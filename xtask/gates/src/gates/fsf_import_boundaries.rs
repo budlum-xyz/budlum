@@ -1,18 +1,21 @@
-//! Copyleft projects are a clean-room input, not a source import.
+//! FSF/FSD research is a clean-room input, not a source import.
 //!
-//! Several projects Budlum learns from are GPL/AGPL or have mixed licensing,
-//! while this tree is `PolyForm` Shield. The rule (stated in
-//! `docs/CONTRIBUTING.md`, "Third-party code") is therefore simple: Budlum may
-//! learn protocols, threat models and interface shapes, but product code must
-//! be Budlum-native unless a legal and provenance decision creates an explicit
-//! boundary.
+//! `docs/FSF_PROJECT_FIT.md` maps Free Software Foundation high-priority
+//! projects to Budlum modules. That map is useful only if it cannot silently
+//! become a licence bypass: several of the interesting projects are GPL/AGPL or
+//! have mixed/unknown licensing, while this tree is `PolyForm` Shield. The rule is
+//! therefore simple: Budlum may learn protocols, threat models and interface
+//! shapes, but product code must be Budlum-native unless a later legal and
+//! provenance decision creates an explicit boundary.
 //!
 //! # What this gate checks
 //!
-//! 1. Controlled project names that are design-only / review-first do not
-//!    appear in product code or vendored-looking paths. They may appear in
-//!    attribution/provenance files and this gate.
-//! 2. A directory that looks like an imported source bundle cannot carry a
+//! 1. The phase-0 docs still say they are clean-room curation, not a completed
+//!    port or permission to copy upstream source.
+//! 2. Controlled FSF project names that are design-only / review-first do not
+//!    appear in product code or vendored-looking paths. They may appear in the
+//!    FSF curation docs, attribution/provenance files and this gate.
+//! 3. A directory that looks like an imported source bundle cannot carry a
 //!    GPL/AGPL/LGPL/MPL/copyleft licence marker without an explicit
 //!    `BUDLUM_IMPORT_BOUNDARY.md` note beside it or above it.
 //!
@@ -24,6 +27,9 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+const FIT_DOC: &str = "docs/FSF_PROJECT_FIT.md";
+const PLAN_DOC: &str = "docs/FSF_ADAPTATION_PLAN.md";
+const CURATION_TOOL: &str = "xtask/tools/src/fsf_fit.rs";
 const SELF_PATH: &str = "xtask/gates/src/gates/fsf_import_boundaries.rs";
 const BOUNDARY_NOTE: &str = "BUDLUM_IMPORT_BOUNDARY.md";
 const VACUITY_FLOOR: usize = 100;
@@ -85,7 +91,7 @@ const CONTROLLED: &[ControlledProject] = &[
         name: "Monero Core",
         terms: &["monero"],
         boundary: Boundary::ReviewFirst,
-        reason: "privacy-crypto research needs a BPQS-like review bar before code exists here",
+        reason: "privacy-crypto research needs a BUDL-like review bar before code exists here",
     },
     ControlledProject {
         name: "Ricochet",
@@ -210,10 +216,17 @@ fn contains_term(haystack_lower: &str, term_lower: &str) -> bool {
 }
 
 fn is_allowed_reference(rel: &str) -> bool {
-    rel == SELF_PATH
+    rel == FIT_DOC
+        || rel == PLAN_DOC
+        || rel == CURATION_TOOL
+        || rel == SELF_PATH
         || rel == "docs/NOTICE"
         || rel == "LICENSE.md"
         || rel.ends_with(&format!("/{BOUNDARY_NOTE}"))
+        || (rel.starts_with("docs/FSF_")
+            && std::path::Path::new(rel)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md")))
 }
 
 fn is_import_surface(rel: &str) -> bool {
@@ -313,11 +326,48 @@ fn copyleft_hits(root: &Path, path: &Path, rel: &str, text: &str) -> Vec<String>
         .collect()
 }
 
+fn check_fit_doc(text: &str) -> Vec<String> {
+    let required = [
+        "phase 0",
+        "not a completed implementation",
+        "does **not** copy upstream project code",
+        "design-only",
+        "docs/FSF_ADAPTATION_PLAN.md",
+    ];
+    required
+        .iter()
+        .filter(|needle| !text.contains(**needle))
+        .map(|needle| format!("{FIT_DOC}: missing clean-room phrase `{needle}`"))
+        .collect()
+}
+
+fn check_plan_doc(text: &str) -> Vec<String> {
+    let required = [
+        "No GPL/AGPL source enters",
+        "Phase 1",
+        "Phase 2",
+        "import-boundary gate",
+        "No FSF upstream code has been imported",
+    ];
+    required
+        .iter()
+        .filter(|needle| !text.contains(**needle))
+        .map(|needle| format!("{PLAN_DOC}: missing phased-adaptation phrase `{needle}`"))
+        .collect()
+}
+
+fn read_required(root: &Path, rel: &str) -> Result<String, String> {
+    let path = root.join(rel);
+    std::fs::read_to_string(&path).map_err(|e| format!("cannot read {rel}: {e}"))
+}
+
 /// # Errors
 ///
 /// Returns every clean-room boundary violation found in the tree.
 pub fn run(root: &Path) -> Result<String, String> {
     let mut problems = Vec::new();
+    problems.extend(check_fit_doc(&read_required(root, FIT_DOC)?));
+    problems.extend(check_plan_doc(&read_required(root, PLAN_DOC)?));
 
     let mut scanned = 0usize;
     for path in sorted_walk(root) {
@@ -339,12 +389,12 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     if problems.is_empty() {
         return Ok(format!(
-            "clean-room boundaries held: {scanned} text files scanned, {} controlled project families guarded",
+            "FSF clean-room boundaries held: {scanned} text files scanned, {} controlled project families guarded",
             CONTROLLED.len()
         ));
     }
 
-    let mut msg = format!("{} clean-room boundary problem(s):\n", problems.len());
+    let mut msg = format!("{} FSF clean-room boundary problem(s):\n", problems.len());
     for problem in problems.iter().take(MAX_REPORTED) {
         let _ = writeln!(msg, "  - {problem}");
     }
@@ -352,7 +402,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         let _ = writeln!(msg, "  ... and {} more", problems.len() - MAX_REPORTED);
     }
     msg.push_str(
-        "Budlum may learn from copyleft projects, but source imports require an explicit boundary record.\n",
+        "Budlum may learn from FSF-listed projects, but source imports require an explicit boundary record.\n",
     );
     Err(msg)
 }
@@ -376,19 +426,12 @@ pub fn self_test() -> Result<String, String> {
             "canary 3: product code naming a design-only project was not caught",
         ));
     }
-    if !controlled_hits(
-        "vendor/taler/BUDLUM_IMPORT_BOUNDARY.md",
-        "GNU Taler boundary",
-    )
-    .is_empty()
-    {
-        return Err(String::from(
-            "canary 4: an import-boundary note must be allowed to name its source",
-        ));
+    if !controlled_hits(FIT_DOC, "GNU Taler is design-only").is_empty() {
+        return Err(String::from("canary 4: the FSF fit doc was not exempt"));
     }
-    if controlled_hits("docs/TALER_BRIEF.md", "GNU Taler design brief").is_empty() {
+    if !controlled_hits("docs/FSF_TALER_BRIEF.md", "GNU Taler design brief").is_empty() {
         return Err(String::from(
-            "canary 5: a design brief in docs is not a provenance record",
+            "canary 5: FSF design briefs must be allowed to name their source",
         ));
     }
     if controlled_hits("docs/ARCHITECTURE.md", "GNUnet routing was copied").is_empty() {
@@ -425,7 +468,18 @@ pub fn self_test() -> Result<String, String> {
             "canary 9: normal source text was treated as a vendored bundle",
         ));
     }
-    Ok(String::from("fsf-import-boundaries: 9 canaries"))
+    if !check_fit_doc(
+        "phase 0\nnot a completed implementation\ndoes **not** copy upstream project code\ndesign-only\ndocs/FSF_ADAPTATION_PLAN.md",
+    )
+    .is_empty()
+    {
+        return Err(String::from("canary 10: complete fit-doc wording failed"));
+    }
+    if check_plan_doc("Phase 1\nPhase 2\nimport-boundary gate").is_empty() {
+        return Err(String::from("canary 11: incomplete adaptation plan passed"));
+    }
+
+    Ok(String::from("fsf-import-boundaries: 11 canaries"))
 }
 
 #[cfg(test)]

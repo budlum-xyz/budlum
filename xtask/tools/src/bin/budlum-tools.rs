@@ -38,7 +38,8 @@ use budlum_tools::{
     smoke_rpc, testnet_genesis, testnet_rehearsal,
 };
 use budlum_tools::{
-    audit_guard, clippy_extra_report, merge_gate, pq_measure, stark_soundness, step_reachability,
+    audit_guard, clippy_extra_report, fsf_fit, merge_gate, pq_measure, stark_soundness,
+    step_reachability,
 };
 
 fn usage() -> String {
@@ -60,6 +61,7 @@ fn usage() -> String {
      \x20 step-reachability     which workflow steps can run (guards that point nowhere)\n\
      \x20 clippy-extra-report   per-lint tally and addresses from clippy JSON\n\
      \x20 stark-soundness       BudZero STARK security bits (assumed, provable, quantum)\n\
+     \x20 fsf-project-fit       generate or check docs/FSF_PROJECT_FIT.md\n\
      \x20 pq-measure           post-quantum sizes (checked) and timings (artifact)\n\
      \x20 testnet-genesis       assemble and check the testnet ceremony genesis\n\
      \x20 testnet-rehearsal     preflight or run the local four-validator testnet\n\
@@ -164,6 +166,7 @@ fn main() {
                 "step-reachability",
                 "clippy-extra-report",
                 "stark-soundness",
+                "fsf-project-fit",
                 "pq-measure",
                 "testnet-genesis",
                 "testnet-rehearsal",
@@ -211,6 +214,11 @@ fn main() {
         }
         Some(&"resource-sample") => resource_sample::run(refs.get(1..).unwrap_or_default()),
         Some(&"propagation-sim") => propagation::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"fsf-project-fit") => {
+            let report = fsf_fit::cli(refs.get(1..).unwrap_or_default(), &root);
+            print!("{}", report.stdout);
+            if report.code == 0 { Ok(report.stdout) } else { Err(report.stderr) }
+        }
         Some(&"testnet-rehearsal") => {
             testnet_rehearsal::run(&root, refs.get(1..).unwrap_or_default())
         }
