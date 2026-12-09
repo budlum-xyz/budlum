@@ -51,10 +51,13 @@
 //!    `settlement.external_intake` ([`IntakeState`]), written only by the
 //!    `ExternalDomain` transaction door ([`external_tx`]), folded into the
 //!    state root, and clocked at block end.
-//! 2. An accepted attestation is committed through the intake's
-//!    deterministic state digest (`IntakeState::state_digest`, exposed as
-//!    `bud_getExternalIntakeDigest`); the `GlobalBlockHeader` gains a root
-//!    when the first real external domain earns one.
+//! 2. An accepted attestation is committed through the intake root
+//!    (`IntakeState::state_digest`, exposed as `bud_getExternalIntakeDigest`),
+//!    a sorted-key Merkle tree with one leaf per accepted attestation
+//!    ([`intake_root`]). `bud_getExternalAcceptanceProof` opens one leaf, and
+//!    `LightClient::verify_external_acceptance` checks it against the
+//!    header's `external_intake_root`, so a light client proves one
+//!    acceptance without downloading the intake.
 //!
 //! The production entry points are the `ExternalDomain` transaction variants
 //! (registration, evidence, prover bond, readmission, version fork, quorum
@@ -106,12 +109,8 @@
 //! with their units attached. The judgement is the reader's, and the numbers it
 //! needs are in [`profile`].
 
-pub mod algorand_stateproof;
 pub mod aptos_jolteon_bft;
-pub mod arweave_spora;
-pub mod auxpow_pop;
 pub mod babylon_eots;
-pub mod based_preconf;
 pub mod bitcoin_spv;
 pub mod bitvm_covenant;
 pub mod casper_ffg;
@@ -131,44 +130,31 @@ pub mod hotstuff;
 pub mod intake;
 pub mod intake_guard;
 pub mod intake_quorum;
-pub mod mina_recursive;
+pub mod intake_root;
 pub mod mysticeti_dag;
 pub mod near_doomslug;
 pub mod nipopow;
-pub mod ouroboros_mithril;
 pub mod phase_a_dual;
 pub mod pospace_vdf;
 pub mod profile;
 pub mod prover;
 pub mod quorum;
 pub mod registry;
-pub mod restaking_avs;
 pub mod selftest;
 pub mod sentry;
-pub mod simplex_bft;
 pub mod solana_tower_bft;
 pub mod spec;
 pub mod stark_validity_rollup;
-pub mod stellar_fba;
-pub mod symbiotic_vault;
 pub mod tendermint;
-pub mod ton_catchain;
 pub mod versioning;
+pub mod wire_compatibility;
 pub mod zkvm_proof;
 
-pub use algorand_stateproof::{
-    advance_algorand_verifier, verify_algorand_equivocation, AlgorandStateProofAdapter,
-    AlgorandStateProofMessage, PinnedAlgorandVerifier,
-};
 pub use aptos_jolteon_bft::{
     encode_jolteon_evidence, jolteon_tc_sign_bytes, jolteon_vote_sign_bytes,
     verify_jolteon_equivocation, AptosJolteonAdapter, JolteonBlock, JolteonEquivocationProof,
     JolteonQuorumCert, JolteonTimeoutCert, JolteonTwoChainEvidence, JolteonValidator,
     JolteonValidatorSig, PinnedJolteonEpochState, APTOS_JOLTEON_ADAPTER_NAME,
-};
-pub use arweave_spora::{ArweaveSpOraAdapter, ArweaveSpOraEvidence};
-pub use auxpow_pop::{
-    AuxPowPopAdapter, PinnedAuxPowAnchor, PopAnchorSigner, PopEquivocationProof, U256Bytes,
 };
 pub use babylon_eots::{
     epoch_vote_message, BabylonEotsAdapter, BtcCheckpoint, BtcWeakSubjectivityAnchor,
@@ -176,7 +162,6 @@ pub use babylon_eots::{
     DEFAULT_REQUIRED_BTC_CONFIRMATIONS, EVIDENCE_VERSION as EOTS_EVIDENCE_VERSION,
     SCHNORR_PUBLIC_KEY_LEN, SCHNORR_SIGNATURE_LEN,
 };
-pub use based_preconf::{BasedPreconfAdapter, BasedPreconfValidator, PinnedBasedPreconfCommittee};
 pub use bitcoin_spv::{
     sha256d, BitcoinHeader, BitcoinSpvAdapter, PinnedBitcoinAnchor, EVIDENCE_VERSION, HEADER_LEN,
     MAX_FUTURE_SECONDS, MAX_HEADERS, REQUIRED_DEPTH,
@@ -251,7 +236,7 @@ pub use intake_quorum::{
     QuorumRound, QuorumRounds, RoundEntry, RoundError, RoundKey, RoundProgress, RoundState,
     ROUND_RETENTION_BLOCKS,
 };
-pub use mina_recursive::{PinnedSuccinctGenesis, SuccinctRecursiveAdapter};
+pub use intake_root::{ExternalAcceptanceProof, IntakeLeafKey};
 pub use mysticeti_dag::{
     decode_mysticeti_evidence, encode_mysticeti_evidence, verify_mysticeti_equivocation,
     MysticetiAnchorCommitment, MysticetiDagAdapter, MysticetiEquivocationProof, MysticetiMember,
@@ -267,11 +252,6 @@ pub use nipopow::{
     best_superchain_score, superblock_level, InterlinkHop, InterlinkMerkleStep, NipopowAdapter,
     NipopowEvidence, NipopowHeader, PinnedNipopowGenesis,
 };
-pub use ouroboros_mithril::{
-    mithril_certificate_message, mithril_threshold, praos_vote_message, proof_of_equivocation,
-    EpochSigner, EpochStake, MithrilEvidence, MithrilSignature, OuroborosMithrilAdapter,
-    PraosEquivocationProof, PraosSlotProof, EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
-};
 pub use pospace_vdf::{
     verify_double_signage_equivocation, PinnedPoSpaceAnchor, PoSpaceEquivocationProof,
     PoSpaceVdfAdapter, PoSpaceVdfBlock, PoSpaceVdfEvidence, SignedPoSpaceSignage,
@@ -286,10 +266,6 @@ pub use quorum::{
     LowParticipantsBehavior, QuorumOutcome, QuorumPolicy,
 };
 pub use registry::{no_backing, DomainRegistration, ExternalDomainRegistry, RegistryError};
-pub use restaking_avs::{
-    AvsQuorumMember, PinnedRestakingAvsSet, RestakedOperator, RestakingAvsAdapter,
-    RestakingSlashingProof,
-};
 pub use selftest::{
     admit, admit_observed, apply_patch, run_probe, AdmissionReport, BytePatch, ExpectedRefusal,
     FaultProbe, ProbeOutcome, RefusalKind,
@@ -298,10 +274,6 @@ pub use sentry::{
     evaluate_testnet_readiness, ConsensusSentry, DomainQuantumPosture, SentryAction, SentryAlert,
     SentryCircuitState, SentryDomainPolicy, SentryError, SentryFindingKind, SentryObservation,
     SentrySeverity, TestnetLaunchVerdict, TestnetReadinessSnapshot, WatchedDomainState,
-};
-pub use simplex_bft::{
-    NoEndorsementCertificate, PinnedSimplexCommittee, SimplexBftAdapter, SimplexSlashingProof,
-    SimplexValidator,
 };
 pub use solana_tower_bft::{PinnedSolEpoch, SolanaTowerBftAdapter, SolanaValidator};
 pub use spec::{
@@ -315,14 +287,11 @@ pub use stark_validity_rollup::{
     ContractStateDiff, ForcedInclusionEntry, PinnedStarkRollupConfig, StarkRollupBatchHeader,
     StarkRollupEvidence, StarkValidityRollupAdapter,
 };
-pub use stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode, StellarScpAdapter};
-pub use symbiotic_vault::{SymbioticVaultAdapter, SymbioticVaultEvidence};
 pub use tendermint::{
     quorum_threshold, validator_address_of, validator_set_commitment, validator_set_hash,
     vote_sign_bytes, PinnedTendermintAnchor, TendermintCommitEvidence, TendermintFinalityAdapter,
     TendermintSignature, TendermintValidator,
 };
-pub use ton_catchain::{PinnedTonMasterchainAnchor, TonCatchainAdapter, TonValidator};
 pub use versioning::{ForkError, VersionPolicy, VersionWindow};
 pub use zkvm_proof::{
     ZkFinalityEvidence, ZkVmFinalityAdapter, EVIDENCE_VERSION as ZK_EVIDENCE_VERSION,

@@ -106,6 +106,9 @@ pub struct DagCausalParent {
 
 impl DagCausalParent {
     /// Canonical self-derived digest of a round `r - 1` causal parent header.
+    ///
+    /// Convenience: exposed for the external-domain transaction tests that
+    /// build DAG evidence; production callers are in this file.
     #[must_use]
     pub(crate) fn compute_digest(&self, network: &str, epoch: u64) -> Hash32 {
         crate::core::hash::hash_fields_bytes(&[
@@ -138,6 +141,9 @@ pub struct DagAnchorVertex {
 
 impl DagAnchorVertex {
     /// Canonical self-derived anchor vertex digest.
+    ///
+    /// Convenience: exposed for the external-domain transaction tests that
+    /// build DAG evidence; production callers are in this file.
     #[must_use]
     pub(crate) fn compute_digest(&self, network: &str) -> Hash32 {
         let parent_fold = fold_sorted_digests(&self.parent_digests);
@@ -174,6 +180,9 @@ pub struct DagVoterVertex {
 
 impl DagVoterVertex {
     /// Canonical self-derived voter vertex digest.
+    ///
+    /// Convenience: exposed for the external-domain transaction tests that
+    /// build DAG evidence; production callers are in this file.
     #[must_use]
     pub(crate) fn compute_digest(&self, network: &str, epoch: u64) -> Hash32 {
         let parent_fold = fold_sorted_digests(&self.parent_digests);
