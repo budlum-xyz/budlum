@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::bud3::content_ref::ContentRef;
+use crate::bud::content_ref::ContentRef;
 
 /// The content types a site may serve.
 ///
@@ -44,7 +44,7 @@ const MAX_MANIFEST_ROUTES: usize = 4096;
 /// One file of a site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
-    /// The B.U.D. 3.0 object holding the bytes.
+    /// The B.U.D. object holding the bytes.
     pub content: ContentRef,
     /// The `Content-Type` the gateway serves the object with.
     pub mime: String,
@@ -184,7 +184,7 @@ impl SiteManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::bud3::content_id::{ContentId, ContentIdKind};
+    use crate::bud::content_id::{ContentId, ContentIdKind};
 
     fn content(byte: u8) -> ContentRef {
         ContentRef {

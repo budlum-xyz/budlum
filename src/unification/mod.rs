@@ -16,7 +16,7 @@
 //!   projecting typed calls across EVM, SVM, Move, `CosmWasm`, UTXO, Cairo, and
 //!   `BudZero` without altering any domain's inner rules.
 //! - [`storage_fabric`]: Unified Web3 and decentralized storage fabric binding
-//!   B.U.D. 3.0, IPFS, Arweave, Filecoin, Walrus, Swarm, Sia, and Storj under
+//!   B.U.D., IPFS, Arweave, Filecoin, Walrus, Swarm, Sia, and Storj under
 //!   one verified content-addressed URI and failover resolver.
 //!
 //! WIRING: wired through `src/lib.rs` and the read-only JSON-RPC doors
@@ -27,6 +27,7 @@
 
 pub mod abi_bridge;
 pub mod domain_catalog;
+pub mod interop;
 pub mod output_composer;
 pub mod payment_router;
 pub mod storage_fabric;
@@ -329,7 +330,7 @@ const MAX_LEDGER_BUNDLES: usize = 16_384;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchoredDomainState {
     pub domain_id: crate::domain::types::DomainId,
-    pub guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     pub slashable_bond_atoms: u128,
     pub routing_ceiling_atoms: u128,
     pub finalized_height: u64,
@@ -464,7 +465,7 @@ pub enum UnificationExecutionError {
 /// gas, or storage authorization failure.
 #[derive(Debug, Clone)]
 pub struct UnificationLedger {
-    hub_guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+    hub_guarantee: crate::consensus::universal_finality::FinalityGuarantee,
     domains: std::collections::BTreeMap<crate::domain::types::DomainId, AnchoredDomainState>,
     solvers: std::collections::BTreeMap<Hash32, SolverBondRecord>,
     settled_quote_obligations: std::collections::BTreeMap<(Hash32, Hash32), (Hash32, u128)>,
@@ -482,7 +483,7 @@ pub struct UnificationLedger {
 
 impl Default for UnificationLedger {
     fn default() -> Self {
-        Self::new(crate::settlement::universal_finality::FinalityGuarantee::settlement_hub())
+        Self::new(crate::consensus::universal_finality::FinalityGuarantee::settlement_hub())
     }
 }
 
@@ -502,9 +503,9 @@ impl UnificationLedger {
     /// Construct a new ledger anchored on Budlum's `hub_guarantee`.
     ///
     /// WIRING: Atomic in-block state transition coordinator across `payment_router`,
-    /// `output_composer`, `storage_fabric`, and `settlement::universal_finality`.
+    /// `output_composer`, `storage_fabric`, and `consensus::universal_finality`.
     #[must_use]
-    pub fn new(hub_guarantee: crate::settlement::universal_finality::FinalityGuarantee) -> Self {
+    pub fn new(hub_guarantee: crate::consensus::universal_finality::FinalityGuarantee) -> Self {
         Self {
             hub_guarantee,
             domains: std::collections::BTreeMap::new(),
@@ -532,7 +533,7 @@ impl UnificationLedger {
     pub fn anchor_domain_finality(
         &mut self,
         domain_id: crate::domain::types::DomainId,
-        guarantee: crate::settlement::universal_finality::FinalityGuarantee,
+        guarantee: crate::consensus::universal_finality::FinalityGuarantee,
         slashable_bond_atoms: u128,
         routing_ceiling_atoms: u128,
         finalized_height: u64,
@@ -705,7 +706,7 @@ impl UnificationLedger {
                     source_domain: leg.source_domain,
                     target_domain: intent.target_domain,
                 })?;
-                let econ = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+                let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
                     &src.guarantee,
                     src.slashable_bond_atoms,
                     src.routing_ceiling_atoms,
@@ -1284,7 +1285,7 @@ impl UnificationLedger {
     /// `bns_name` to `record.sha3_256_digest`.
     ///
     /// If replica proof verification, object registration, or BNS binding fails
-    /// (for example, claiming `ErasureVerified` without a valid `Bud3Custody`
+    /// (for example, claiming `ErasureVerified` without a valid `BudCustody`
     /// proof or attempting to hijack another owner's `bns://` name), the entire
     /// payment, quote fill, domain outflow, and merchant credit roll back
     /// atomically.
@@ -1606,9 +1607,9 @@ mod tests {
 
     #[test]
     fn unification_ledger_enforces_finality_conservation_slashing_and_atomic_rollback() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::unification::payment_router::RATE_SCALE;
         use budlum_uel_abi::EeId;
         use std::collections::BTreeMap;
@@ -1618,12 +1619,14 @@ mod tests {
             tx_root: true,
             event_root: true,
             parent: true,
+            hub_echo: false,
         };
         let hub_g = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
             quantum_posture: QuantumClass::Lattice,
             attestation: full_att,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let unslashable_g = FinalityGuarantee {
@@ -1755,14 +1758,14 @@ mod tests {
         let mut alice_site = UnifiedContentRecord::from_bytes(b"<h1>alice</h1>", "text/html");
         let alice_digest = alice_site.sha3_256_digest;
         alice_site.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
+            network: StorageNetworkKind::Bud,
             domain_id: 1,
             native_locator: hex::encode(alice_digest),
             verification: VerificationStrength::ErasureVerified,
             available: true,
             latency_ms: 5,
         });
-        let alice_proofs = [StorageReplicaProof::Bud3Custody {
+        let alice_proofs = [StorageReplicaProof::BudCustody {
             data_shards: 4,
             parity_shards: 2,
             custody_merkle_root: [0xA1; 32],
@@ -1806,14 +1809,14 @@ mod tests {
         let mut bob_site = UnifiedContentRecord::from_bytes(b"<h1>hijack</h1>", "text/html");
         let bob_digest = bob_site.sha3_256_digest;
         bob_site.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
+            network: StorageNetworkKind::Bud,
             domain_id: 1,
             native_locator: hex::encode(bob_digest),
             verification: VerificationStrength::ErasureVerified,
             available: true,
             latency_ms: 5,
         });
-        let bob_proofs = [StorageReplicaProof::Bud3Custody {
+        let bob_proofs = [StorageReplicaProof::BudCustody {
             data_shards: 4,
             parity_shards: 2,
             custody_merkle_root: [0xB2; 32],
@@ -1962,7 +1965,7 @@ mod tests {
         let mut unproven_site = UnifiedContentRecord::from_bytes(b"<h1>unproven</h1>", "text/html");
         let unproven_digest = unproven_site.sha3_256_digest;
         unproven_site.replicas.push(StorageReplica {
-            network: StorageNetworkKind::Bud3,
+            network: StorageNetworkKind::Bud,
             domain_id: 1,
             native_locator: hex::encode(unproven_digest),
             verification: VerificationStrength::ErasureVerified,
@@ -2008,9 +2011,9 @@ mod tests {
             ))
         ));
 
-        // (d) Forged Bud3Custody proof (zero custody root) and tampered IPFS preimage
+        // (d) Forged BudCustody proof (zero custody root) and tampered IPFS preimage
         //     both fail closed and leave ledger state untouched.
-        let bad_bud3 = [StorageReplicaProof::Bud3Custody {
+        let bad_bud = [StorageReplicaProof::BudCustody {
             data_shards: 4,
             parity_shards: 2,
             custody_merkle_root: [0u8; 32],
@@ -2020,7 +2023,7 @@ mod tests {
                 AtomicStorageDeal {
                     owner_id: alice,
                     record: unproven_site,
-                    replica_proofs: &bad_bud3,
+                    replica_proofs: &bad_bud,
                     bns_name: Some("unproven.bud"),
                     intent: &deal_intent,
                     bonded_quotes: std::slice::from_ref(bonded_quote),
@@ -2083,9 +2086,9 @@ mod tests {
 
     #[test]
     fn atomic_storage_deal_enforces_anchored_external_merkle_and_multi_replica_proofs() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
 
         let bft = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
@@ -2095,8 +2098,10 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let mut ledger = UnificationLedger::new(bft);
@@ -2198,7 +2203,7 @@ mod tests {
         assert_eq!(ledger.state_root(), root_with_wrong_anchor);
 
         // 3. Once the external domain's finalized_state_root is anchored, a multi-replica
-        //    deal (Bud3 + IPFS + Arweave + Storj) atomically verifies every proof tier.
+        //    deal (Bud + IPFS + Arweave + Storj) atomically verifies every proof tier.
         ledger
             .anchor_domain_finality(ar_domain, bft, 50_000, 10_000, 11, ar_root)
             .unwrap();
@@ -2206,7 +2211,7 @@ mod tests {
         let digest_hex = hex::encode(multi.sha3_256_digest);
         multi.replicas = vec![
             StorageReplica {
-                network: StorageNetworkKind::Bud3,
+                network: StorageNetworkKind::Bud,
                 domain_id: 1,
                 native_locator: digest_hex,
                 verification: VerificationStrength::ErasureVerified,
@@ -2241,7 +2246,7 @@ mod tests {
             },
         ];
         let proofs = [
-            StorageReplicaProof::Bud3Custody {
+            StorageReplicaProof::BudCustody {
                 data_shards: 6,
                 parity_shards: 3,
                 custody_merkle_root: [0xC1; 32],
@@ -2276,7 +2281,7 @@ mod tests {
             .expect("multi-replica verified deal commits");
         assert_eq!(bals[0].available_amount, 750);
         assert_eq!(ledger.merchant_credit(&merchant, 1, &asset), 250);
-        // Requiring MerkleRoot skips offline Bud3/IPFS and weak Storj (AttestedDeal),
+        // Requiring MerkleRoot skips offline Bud/IPFS and weak Storj (AttestedDeal),
         // selecting the anchored Arweave MerkleRoot replica!
         let resolved = ledger
             .storage_fabric()
@@ -2291,10 +2296,10 @@ mod tests {
 
     #[test]
     fn exclusive_spend_lock_and_account_state_freeze_prevent_double_spend_and_bypass() {
+        use crate::consensus::universal_finality::{FinalityGuarantee, FinalityReversibility};
         use crate::crypto::facts::QuantumClass;
         use crate::domain::types::ConsensusKind;
         use crate::settlement::domains::CommitmentAttestation;
-        use crate::settlement::universal_finality::{FinalityGuarantee, FinalityReversibility};
 
         let bft = FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
@@ -2304,8 +2309,10 @@ mod tests {
                 tx_root: true,
                 event_root: true,
                 parent: true,
+                hub_echo: false,
             },
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let mut ledger = UnificationLedger::new(FinalityGuarantee::settlement_hub());

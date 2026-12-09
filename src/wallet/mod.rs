@@ -1,10 +1,22 @@
 //! The command-line wallet.
 //!
-//! A new key file is version 2: its address is the Address V3 of account 0,
-//! index 0 and it signs V7 composite
-//! transactions. A version 1 file (the V5, ML-DSA-87 only address) is still
-//! opened for devnet and cannot sign on mainnet. The text below describes the
-//! entropy and the key file, which both versions share; the ML-DSA-87 seed
+//! A new key file is version 3: its address is the Address V4 of the account
+//! policy of account 0, index 0 (`crate::crypto::auth_policy`), and it signs
+//! policy transactions (version 9) with the Ed25519 key, the ML-DSA-87 key
+//! and the BPQS key of the device the file names. Every device has its own
+//! key file and its own hash key; the root key that adds and removes devices
+//! is derived from the entropy only when a policy change is signed.
+//!
+//! A device spends one leaf of its hash key per signature. The key file is
+//! its own sign-once store: the next leaf is written into the file, durably
+//! and by an atomic replace, before a signature is made, so a crash or a
+//! second process never signs the same leaf twice.
+//!
+//! A version 1 file (the V5, ML-DSA-87 only address) is still opened for
+//! devnet and cannot sign on a public network. A version 2 file named an
+//! Address V3, which no longer exists: its entropy is restored from the
+//! recovery phrase into a version 3 file. The text below describes the
+//! entropy and the key file, which every version shares; the ML-DSA-87 seed
 //! rule it names is the version 1 (V5) derivation.
 //!
 //! - A 24-word BIP39 mnemonic (256 bits of entropy). A 12-word phrase is
@@ -19,6 +31,7 @@
 //!   authentication tag; nothing is ever written in the clear.
 
 use crate::core::address::Address;
+use crate::crypto::hmac::{hmac_sha256, pbkdf2_sha256, sha256};
 use crate::crypto::primitives::WalletKeyPair;
 use serde::{Deserialize, Serialize};
 
@@ -44,14 +57,22 @@ const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 /// Minimum ciphertext length: at least the Poly1305 tag (16 bytes).
 const MIN_CIPHERTEXT_LEN: usize = 16;
-/// The key-file format this module writes: the address is the Address V3 of
-/// account 0, index 0, derived from the entropy with an empty
+/// The key-file format this module writes: the address is the Address V4 of
+/// the policy of account 0, index 0, derived from the entropy with an empty
 /// derivation password.
-const KEY_FILE_VERSION: u32 = 2;
+const KEY_FILE_VERSION: u32 = 3;
 /// The earlier format, whose address is the V5 (ML-DSA-87 only) address. It is
 /// still opened so a devnet wallet keeps working; it cannot sign on mainnet.
 const LEGACY_KEY_FILE_VERSION: u32 = 1;
+/// The retired format whose address was an Address V3.
+const RETIRED_ADDRESS_V3_KEY_FILE_VERSION: u32 = 2;
 const KDF_NAME: &str = "pbkdf2-hmac-sha256";
+/// A key file a device passkey unlocks: the key is the HMAC-SHA256 of the
+/// file's salt under the passkey's WebAuthn PRF output. The passkey only
+/// unlocks the entropy; every chain signature is still the account policy's.
+const PASSKEY_KDF_NAME: &str = "webauthn-prf-hmac-sha256";
+/// The domain tag of the passkey key derivation.
+const PASSKEY_KDF_TAG: &[u8] = b"BUDLUM_PASSKEY_WALLET_V1";
 const CIPHER_NAME: &str = "xchacha20poly1305";
 
 /// Accept a node's chain-id answer only when it is the replay domain the
@@ -92,55 +113,6 @@ pub enum WalletError {
     WrongPassword,
     #[error("the key file names address {0}, but its key derives another")]
     AddressMismatch(String),
-}
-
-/// SHA-256 of the concatenated parts.
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
-/// HMAC-SHA256 (RFC 2104) over the concatenated parts.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut block = [0u8; BLOCK];
-    let hashed;
-    let key = if key.len() > BLOCK {
-        hashed = sha256(&[key]);
-        hashed.as_slice()
-    } else {
-        key
-    };
-    for (slot, byte) in block.iter_mut().zip(key) {
-        *slot = *byte;
-    }
-    let ipad = block.map(|b| b ^ 0x36);
-    let opad = block.map(|b| b ^ 0x5c);
-    let mut inner_parts: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
-    inner_parts.push(&ipad);
-    inner_parts.extend_from_slice(parts);
-    let inner = sha256(&inner_parts);
-    sha256(&[&opad, &inner])
-}
-
-/// PBKDF2-HMAC-SHA256 (RFC 8018) with a 32-byte output (one block).
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut u = hmac_sha256(password, &[salt, &1u32.to_be_bytes()]);
-    let mut out = u;
-    for _ in 1..iterations {
-        u = hmac_sha256(password, &[&u]);
-        for (o, x) in out.iter_mut().zip(u.iter()) {
-            *o ^= x;
-        }
-    }
-    out
 }
 
 /// The 24 words of `entropy`.
@@ -213,21 +185,134 @@ pub fn keypair_from_entropy(entropy: &[u8; 32]) -> WalletKeyPair {
     WalletKeyPair::from_seed(&seed)
 }
 
-/// The V3 account `(account, index)` of `entropy` with an empty derivation
-/// password: the composite keys, the recovery seed and the Address V3.
+/// Device `device` of the policy account `(0, 0)` of `entropy`, with an empty
+/// derivation password, its signer resumed at `next_leaf`.
 ///
 /// # Errors
 ///
 /// [`WalletError::Format`] when a key component cannot be derived.
-/// exposed for: wallet surface - the grant/reveal doors' readers land with the custody path.
-pub fn user_account_from_entropy(
+pub fn policy_account_from_entropy(
     entropy: &[u8; 32],
-    account: u32,
-    index: u32,
-) -> Result<crate::crypto::key_derivation::UserAccount, WalletError> {
+    device: u32,
+    next_leaf: u32,
+) -> Result<crate::crypto::key_derivation::PolicyAccount, WalletError> {
     crate::crypto::key_derivation::RootSecret::derive(entropy, "")
-        .and_then(|root| root.user_account(account, index))
+        .and_then(|root| {
+            root.policy_account(
+                0,
+                0,
+                device,
+                crate::crypto::auth_policy::DeviceRow::L5,
+                next_leaf,
+            )
+        })
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
+}
+
+/// Reserve the next leaf in the key file at `path`: the larger of
+/// `at_least` and the counter the file holds, refused at `limit` (the
+/// device's leaf count). The leaf after it is written into the file before
+/// the leaf is returned, so it is never handed out again.
+///
+/// # Errors
+///
+/// An unreadable file, a spent tree, or a write that did not complete: the
+/// caller must not sign then.
+pub fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32, String> {
+    let mut file = KeyFile::read(path)?;
+    let leaf = file.next_leaf.max(at_least);
+    if leaf >= limit {
+        return Err(
+            "this device's hash key is spent: add a fresh device with `bud wallet device add`"
+                .into(),
+        );
+    }
+    file.next_leaf = leaf
+        .checked_add(1)
+        .ok_or_else(|| String::from("leaf counter overflow"))?;
+    file.replace(path)?;
+    Ok(leaf)
+}
+
+/// One device of a policy account, ready to sign: its signer and the next
+/// leaf, behind a lock so a shared key never hands one leaf to two
+/// signatures.
+pub struct PolicyKey {
+    address: Address,
+    device: crate::crypto::auth_policy::DeviceKey,
+    state: std::sync::Mutex<PolicyKeyState>,
+    key_file: Option<std::path::PathBuf>,
+}
+
+struct PolicyKeyState {
+    signer: crate::crypto::auth_policy::PolicySigner,
+    next_leaf: u32,
+}
+
+impl PolicyKey {
+    /// A key over `account`, continuing at `next_leaf`. With a key file,
+    /// every signature first writes the leaf after it into the file.
+    #[must_use]
+    pub fn new(
+        account: crate::crypto::key_derivation::PolicyAccount,
+        next_leaf: u32,
+        key_file: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            address: Address::from(account.address),
+            device: account.signer.keys().device,
+            state: std::sync::Mutex::new(PolicyKeyState {
+                signer: account.signer,
+                next_leaf,
+            }),
+            key_file,
+        }
+    }
+
+    /// The account address (Address V4).
+    #[must_use]
+    pub fn address(&self) -> Address {
+        self.address
+    }
+
+    /// The device's hash key.
+    #[must_use]
+    pub fn device(&self) -> crate::crypto::auth_policy::DeviceKey {
+        self.device
+    }
+
+    /// Sign `tx` with the next leaf, after the key file has recorded it
+    /// spent.
+    ///
+    /// # Errors
+    ///
+    /// A key file that cannot be written, a spent tree, or a component that
+    /// cannot sign.
+    pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| String::from("the signing key lock is poisoned"))?;
+        let limit = self.device.row.leaves();
+        let leaf = match &self.key_file {
+            Some(path) => reserve_leaf(path, state.next_leaf, limit)?,
+            None if state.next_leaf < limit => state.next_leaf,
+            None => return Err(
+                "this device's hash key is spent: add a fresh device with `bud wallet device add`"
+                    .into(),
+            ),
+        };
+        state.next_leaf = leaf
+            .checked_add(1)
+            .ok_or_else(|| String::from("leaf counter overflow"))?;
+        let mut rnd = [0u8; 32];
+        {
+            use rand::Rng;
+            rand::rng().fill_bytes(&mut rnd);
+        }
+        tx.from = self.address;
+        tx.sign_v9(&mut state.signer, leaf, &rnd)
+    }
 }
 
 /// Fresh entropy from the operating system's generator.
@@ -252,6 +337,16 @@ pub fn open_key_file(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
 ) -> Result<SigningKey, String> {
+    let raw = std::fs::read_to_string(key_file)
+        .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?;
+    let file: KeyFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} is not a wallet key file: {e}", key_file.display()))?;
+    if file.is_passkey() {
+        let prf = zeroize::Zeroizing::new(passkey_prf_from_env()?);
+        let entropy =
+            zeroize::Zeroizing::new(file.open_with_passkey(&prf).map_err(|e| e.to_string())?);
+        return SigningKey::from_key_file(&file, &entropy, key_file);
+    }
     let password = match password_file {
         Some(path) => {
             #[cfg(unix)]
@@ -285,69 +380,115 @@ pub fn open_key_file(
     if password.chars().count() < 8 {
         return Err("the wallet password must have at least 8 characters".into());
     }
-    let raw = std::fs::read_to_string(key_file)
-        .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?;
-    let file: KeyFile = serde_json::from_str(&raw)
-        .map_err(|e| format!("{} is not a wallet key file: {e}", key_file.display()))?;
-    let entropy = file.open(&password).map_err(|e| e.to_string())?;
-    SigningKey::from_entropy(&entropy, file.is_legacy()).map_err(|e| e.to_string())
+    let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
+    SigningKey::from_key_file(&file, &entropy, key_file)
+}
+
+/// The environment variable naming an owner-only file that holds a device
+/// passkey's WebAuthn PRF output (64 hex characters): what the platform
+/// authenticator hands the wallet app after the user's gesture.
+pub const PASSKEY_PRF_FILE_ENV: &str = "BUD_WALLET_PASSKEY_PRF_FILE";
+
+/// Read a passkey PRF output from the owner-only file `path`.
+///
+/// # Errors
+///
+/// An unreadable or group-readable file, or one that does not hold 32 bytes
+/// of hex.
+pub fn read_passkey_prf(path: &std::path::Path) -> Result<[u8; 32], String> {
+    crate::crypto::key_file::require_owner_only(path).map_err(|e| e.to_string())?;
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    );
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(text.trim().trim_start_matches("0x"))
+            .map_err(|_| format!("{} does not hold hex", path.display()))?,
+    );
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("{} does not hold a 32-byte PRF output", path.display()))
+}
+
+fn passkey_prf_from_env() -> Result<[u8; 32], String> {
+    let path = std::env::var(PASSKEY_PRF_FILE_ENV).map_err(|_| {
+        format!(
+            "this wallet opens with its passkey: set {PASSKEY_PRF_FILE_ENV} to the PRF output file"
+        )
+    })?;
+    read_passkey_prf(std::path::Path::new(&path))
 }
 
 /// The key a tool signs its transactions with.
 ///
-/// A V3 wallet signs V7 composite transactions, the only user form a
-/// mainnet node admits. A legacy file opens to the V5 ML-DSA-87 key,
-/// which devnet and testnet still accept.
+/// A version 3 wallet signs policy transactions (version 9), the only user
+/// form a public network admits. A legacy file opens to the V5 ML-DSA-87
+/// key, which devnet still accepts.
 pub enum SigningKey {
-    /// A V3 account (V7 composite).
-    V3(Box<crate::crypto::key_derivation::UserAccount>),
+    /// A device of a policy account.
+    Policy(Box<PolicyKey>),
     /// A legacy V5 key.
     V5(WalletKeyPair),
 }
 
 impl SigningKey {
-    /// The key of `entropy`: the V3 account `(0, 0)`, or the V5 key when the
-    /// file is a legacy one.
+    /// The key of `entropy`: device 0 of the policy account `(0, 0)` from its
+    /// first leaf with no sign-once store, or the V5 key when the file is a
+    /// legacy one.
     ///
     /// # Errors
     ///
-    /// [`WalletError::Format`] when a V3 key component cannot be derived.
+    /// [`WalletError::Format`] when a key component cannot be derived.
     pub fn from_entropy(entropy: &[u8; 32], legacy: bool) -> Result<Self, WalletError> {
         if legacy {
             return Ok(Self::V5(keypair_from_entropy(entropy)));
         }
-        Ok(Self::V3(Box::new(user_account_from_entropy(
-            entropy, 0, 0,
-        )?)))
+        let account = policy_account_from_entropy(entropy, 0, 0)?;
+        Ok(Self::Policy(Box::new(PolicyKey::new(account, 0, None))))
+    }
+
+    /// The key of an opened key file: the device it names, resumed at the
+    /// leaf the file holds. Every signature records its leaf in the file at
+    /// `key_file` first.
+    ///
+    /// # Errors
+    ///
+    /// A key component that cannot be derived.
+    pub fn from_key_file(
+        file: &KeyFile,
+        entropy: &[u8; 32],
+        key_file: &std::path::Path,
+    ) -> Result<Self, String> {
+        if file.is_legacy() {
+            return Ok(Self::V5(keypair_from_entropy(entropy)));
+        }
+        let account = policy_account_from_entropy(entropy, file.device, file.next_leaf)
+            .map_err(|e| e.to_string())?;
+        Ok(Self::Policy(Box::new(PolicyKey::new(
+            account,
+            file.next_leaf,
+            Some(key_file.to_path_buf()),
+        ))))
     }
 
     /// The sender address the key signs for.
     #[must_use]
     pub fn address(&self) -> Address {
         match self {
-            Self::V3(account) => Address::from(account.address),
+            Self::Policy(key) => key.address(),
             Self::V5(key) => key.address(),
         }
     }
 
-    /// Sign `tx` as its sender: V7 for a V3 account, V5 for a legacy key.
+    /// Sign `tx` as its sender: version 9 for a policy key, V5 for a legacy
+    /// key.
     ///
     /// # Errors
     ///
-    /// The composite signer's refusal (a scheme the registry does not allow).
+    /// The policy signer's refusal (a spent tree or a store that cannot be
+    /// written).
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         match self {
-            Self::V3(account) => {
-                use rand::Rng;
-                let mut rnd = [0u8; 32];
-                rand::rng().fill_bytes(&mut rnd);
-                tx.sign_v7(
-                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                    &account.signing,
-                    &account.recovery_public_key,
-                    &rnd,
-                )
-            }
+            Self::Policy(key) => key.sign(tx),
             Self::V5(key) => {
                 tx.sign_v5(key);
                 Ok(())
@@ -369,6 +510,14 @@ pub struct KeyFile {
     /// The account the sealed key opens, so a reader can show it without
     /// the password. Checked against the key on every open.
     pub address: String,
+    /// The device of the account policy this file signs as. Every device has
+    /// its own hash key, so two devices never spend one leaf.
+    #[serde(default)]
+    pub device: u32,
+    /// The next unused leaf of the device's hash key. The stateful counter
+    /// lives in the key file itself and is written before every signature.
+    #[serde(default)]
+    pub next_leaf: u32,
 }
 
 impl KeyFile {
@@ -379,6 +528,20 @@ impl KeyFile {
     /// Only if the cipher refuses its own key, which it does not for a
     /// 32-byte key.
     pub fn seal(entropy: &[u8; 32], password: &str, iterations: u32) -> Result<Self, WalletError> {
+        Self::seal_device(entropy, password, iterations, 0)
+    }
+
+    /// Seal `entropy` under `password` for device `device` of the account.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyFile::seal`], or a key component that cannot be derived.
+    pub fn seal_device(
+        entropy: &[u8; 32],
+        password: &str,
+        iterations: u32,
+        device: u32,
+    ) -> Result<Self, WalletError> {
         use chacha20poly1305::aead::{Aead, KeyInit};
         use chacha20poly1305::{XChaCha20Poly1305, XNonce};
         let mut salt = [0u8; 16];
@@ -405,12 +568,67 @@ impl KeyFile {
             cipher: CIPHER_NAME.into(),
             nonce: hex::encode(nonce),
             ciphertext: hex::encode(ciphertext),
-            address: Address::from(user_account_from_entropy(entropy, 0, 0)?.address).to_hex(),
+            address: Address::from(policy_account_from_entropy(entropy, 0, 0)?.address).to_hex(),
+            device,
+            next_leaf: 0,
         })
     }
 
+    /// Read the key file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable file or one that is not a key file.
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is not a wallet key file: {e}", path.display()))
+    }
+
+    /// Replace the key file at `path` with this one, crash-safe: a sibling
+    /// file (owner-only) is written and synced, then renamed over `path`,
+    /// so the file on disk is always either the old or the new one whole.
+    ///
+    /// # Errors
+    ///
+    /// Any write, sync or rename failure.
+    pub fn replace(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write as _;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        handle
+            .write_all(json.as_bytes())
+            .and_then(|()| handle.write_all(b"\n"))
+            .and_then(|()| handle.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(dir) {
+                // A directory sync makes the rename durable where the
+                // platform supports it; where it does not, the rename alone
+                // still never leaves a torn file.
+                drop(dir.sync_all());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this file holds a legacy V5 wallet (address of the ML-DSA-87
-    /// key alone) rather than a V3 wallet.
+    /// key alone) rather than a policy wallet.
     #[must_use]
     pub fn is_legacy(&self) -> bool {
         self.version == LEGACY_KEY_FILE_VERSION
@@ -423,8 +641,18 @@ impl KeyFile {
     /// A file of another format, a wrong password, or an address that the
     /// sealed key does not derive.
     pub fn open(&self, password: &str) -> Result<[u8; 32], WalletError> {
-        use chacha20poly1305::aead::{Aead, KeyInit};
-        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        if self.version == RETIRED_ADDRESS_V3_KEY_FILE_VERSION {
+            return Err(WalletError::Format(
+                "version 2 named an Address V3, which no longer exists; restore the recovery \
+                 phrase into a new key file"
+                    .into(),
+            ));
+        }
+        if self.kdf == PASSKEY_KDF_NAME {
+            return Err(WalletError::Format(
+                "this key file opens with its passkey, not a password".into(),
+            ));
+        }
         if (self.version != KEY_FILE_VERSION && self.version != LEGACY_KEY_FILE_VERSION)
             || self.kdf != KDF_NAME
             || self.cipher != CIPHER_NAME
@@ -466,20 +694,121 @@ impl KeyFile {
                 ciphertext.len()
             )));
         }
-        let key = pbkdf2_sha256(password.as_bytes(), &salt, self.iterations);
-        let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        let key =
+            zeroize::Zeroizing::new(pbkdf2_sha256(password.as_bytes(), &salt, self.iterations));
+        self.decrypt_entropy(&key)
+    }
+
+    /// Seal `entropy` so the device passkey whose WebAuthn PRF output is
+    /// `prf_output` unlocks it ("Sign in with Budlum"). The passkey is a
+    /// classical key held by the device authenticator; it signs nothing on
+    /// the chain and only opens the file, whose entropy derives the account
+    /// policy (Ed25519, ML-DSA-87 and this device's BPQS-2 key).
+    ///
+    /// # Errors
+    ///
+    /// A key component that cannot be derived, or a cipher failure.
+    pub fn seal_with_passkey(
+        entropy: &[u8; 32],
+        prf_output: &[u8; 32],
+        device: u32,
+    ) -> Result<Self, WalletError> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        {
+            use rand::Rng;
+            let mut rng = rand::rng();
+            rng.fill_bytes(&mut salt);
+            rng.fill_bytes(&mut nonce);
+        }
+        let key = zeroize::Zeroizing::new(hmac_sha256(prf_output, &[PASSKEY_KDF_TAG, &salt]));
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
+            .map_err(|_| WalletError::Format("cipher key".into()))?;
+        let nonce_value =
+            XNonce::try_from(nonce.as_slice()).map_err(|_| WalletError::Format("nonce".into()))?;
+        let ciphertext = cipher
+            .encrypt(&nonce_value, entropy.as_slice())
+            .map_err(|_| WalletError::Format("encryption".into()))?;
+        Ok(Self {
+            version: KEY_FILE_VERSION,
+            kdf: PASSKEY_KDF_NAME.into(),
+            iterations: 1,
+            salt: hex::encode(salt),
+            cipher: CIPHER_NAME.into(),
+            nonce: hex::encode(nonce),
+            ciphertext: hex::encode(ciphertext),
+            address: Address::from(policy_account_from_entropy(entropy, 0, 0)?.address).to_hex(),
+            device,
+            next_leaf: 0,
+        })
+    }
+
+    /// Whether a passkey, not a password, opens this file.
+    #[must_use]
+    pub fn is_passkey(&self) -> bool {
+        self.kdf == PASSKEY_KDF_NAME
+    }
+
+    /// Open a passkey-sealed key file with the passkey's PRF output.
+    ///
+    /// # Errors
+    ///
+    /// A file a password opens, a malformed envelope, a PRF output of
+    /// another passkey (the tag fails), or an address the entropy does not
+    /// derive.
+    fn open_with_passkey(&self, prf_output: &[u8; 32]) -> Result<[u8; 32], WalletError> {
+        if self.kdf != PASSKEY_KDF_NAME
+            || self.version != KEY_FILE_VERSION
+            || self.cipher != CIPHER_NAME
+        {
+            return Err(WalletError::Format(format!(
+                "version {} {}/{} is not a passkey key file",
+                self.version, self.kdf, self.cipher
+            )));
+        }
+        let salt =
+            hex::decode(&self.salt).map_err(|_| WalletError::Format("salt is not hex".into()))?;
+        if salt.len() != SALT_LEN {
+            return Err(WalletError::Format(format!(
+                "salt length {} != expected {SALT_LEN}",
+                salt.len()
+            )));
+        }
+        let key = zeroize::Zeroizing::new(hmac_sha256(prf_output, &[PASSKEY_KDF_TAG, &salt]));
+        self.decrypt_entropy(&key)
+    }
+
+    /// Decrypt the sealed entropy under `key` and check it derives the
+    /// address the file names.
+    fn decrypt_entropy(&self, key: &[u8; 32]) -> Result<[u8; 32], WalletError> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let nonce =
+            hex::decode(&self.nonce).map_err(|_| WalletError::Format("nonce is not hex".into()))?;
+        let ciphertext = hex::decode(&self.ciphertext)
+            .map_err(|_| WalletError::Format("ciphertext is not hex".into()))?;
+        if nonce.len() != NONCE_LEN || ciphertext.len() < MIN_CIPHERTEXT_LEN {
+            return Err(WalletError::Format(
+                "nonce or ciphertext has the wrong length".into(),
+            ));
+        }
+        let cipher = XChaCha20Poly1305::new_from_slice(key)
             .map_err(|_| WalletError::Format("cipher key".into()))?;
         let nonce_value = XNonce::try_from(nonce.as_slice())
             .map_err(|_| WalletError::Format("nonce length".into()))?;
-        let plain = cipher
-            .decrypt(&nonce_value, ciphertext.as_slice())
-            .map_err(|_| WalletError::WrongPassword)?;
+        let plain = zeroize::Zeroizing::new(
+            cipher
+                .decrypt(&nonce_value, ciphertext.as_slice())
+                .map_err(|_| WalletError::WrongPassword)?,
+        );
         let entropy = <[u8; 32]>::try_from(plain.as_slice())
             .map_err(|_| WalletError::Format("sealed entropy length".into()))?;
         let address = if self.is_legacy() {
             keypair_from_entropy(&entropy).address()
         } else {
-            Address::from(user_account_from_entropy(&entropy, 0, 0)?.address)
+            Address::from(policy_account_from_entropy(&entropy, 0, 0)?.address)
         };
         if Address::from_hex(&self.address).ok() != Some(address) {
             return Err(WalletError::AddressMismatch(self.address.clone()));
@@ -500,21 +829,21 @@ mod tests {
     }
 
     #[test]
-    fn hmac_and_pbkdf2_match_their_published_vectors() {
-        // RFC 4231 test case 2.
-        assert_eq!(
-            hex::encode(hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"])),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // PBKDF2-HMAC-SHA256 ("password", "salt"), 1 and 2 iterations.
-        assert_eq!(
-            hex::encode(pbkdf2_sha256(b"password", b"salt", 1)),
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-        );
-        assert_eq!(
-            hex::encode(pbkdf2_sha256(b"password", b"salt", 2)),
-            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-        );
+    fn a_passkey_unlocks_its_wallet_and_nothing_else() {
+        let entropy = [0x42u8; 32];
+        let prf = [0x07u8; 32];
+        let file = KeyFile::seal_with_passkey(&entropy, &prf, 1).unwrap();
+        assert!(file.is_passkey());
+        assert_eq!(file.device, 1);
+        assert_eq!(file.open_with_passkey(&prf).unwrap(), entropy);
+        assert!(file.open_with_passkey(&[0x08u8; 32]).is_err());
+        // A password never opens a passkey file, nor a passkey a password file.
+        assert!(file.open("a long password").is_err());
+        let password_file = KeyFile::seal(&entropy, "a long password", 2).unwrap();
+        assert!(password_file.open_with_passkey(&prf).is_err());
+        // Both forms name the same account: the passkey changes the lock,
+        // not the keys the account policy signs with.
+        assert_eq!(file.address, password_file.address);
     }
 
     #[test]
@@ -587,7 +916,7 @@ mod tests {
         assert_eq!(
             Address::from_hex(&file.address).ok(),
             Some(Address::from(
-                user_account_from_entropy(&entropy, 0, 0)
+                policy_account_from_entropy(&entropy, 0, 0)
                     .expect("derives")
                     .address
             ))
@@ -631,11 +960,11 @@ mod tests {
         );
     }
 
-    /// The V7 composite transfer signing hash, pinned. `crates/wallet-core`
-    /// asserts the same value (`the_v7_signing_hash_matches_the_node_vector`).
+    /// The policy (version 9) transfer signing hash, pinned. `crates/wallet-core`
+    /// asserts the same value (`the_v9_signing_hash_matches_the_node_vector`).
     #[test]
-    fn the_v7_transfer_signing_hash_matches_the_published_vector() {
-        use crate::core::transaction::{Transaction, TransactionType, SIGNATURE_VERSION_V7};
+    fn the_v9_transfer_signing_hash_matches_the_published_vector() {
+        use crate::core::transaction::{Transaction, TransactionType, SIGNATURE_VERSION_V9};
         let mut tx = Transaction::new_with_chain_id(
             Address::from([0x11; 32]),
             Address::from([0x22; 32]),
@@ -649,12 +978,74 @@ mod tests {
         tx.max_fee = 1_000;
         tx.priority_fee = 0;
         tx.timestamp = 1_800_000_000_000;
-        tx.signature_version = SIGNATURE_VERSION_V7;
+        tx.signature_version = SIGNATURE_VERSION_V9;
         tx.authorization = None;
         assert_eq!(
             hex::encode(tx.signing_hash()),
-            "616f18ed47f2a635b224c368855a4e21a8fe6231b7353c6465ac32ce964de3f7"
+            "6dcfefac2a12cd3b43a8d317c163a13220d629744863e488d8a84a918fd152f2"
         );
+    }
+
+    #[test]
+    fn a_key_file_signs_each_leaf_once_and_records_it_first() {
+        use crate::core::transaction::{Transaction, TransactionType};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let entropy = [0x33u8; 32];
+        let file = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
+        file.replace(&path).expect("writes");
+        let key = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
+        let mut tx = Transaction::new_with_chain_id(
+            Address::zero(),
+            Address::from([2u8; 32]),
+            5,
+            1,
+            0,
+            Vec::new(),
+            45_262,
+            TransactionType::Transfer,
+        );
+        key.sign(&mut tx).expect("signs");
+        assert!(tx.verify());
+        assert_eq!(tx.from, key.address());
+        assert_eq!(tx.policy_witness().map(|(_, leaf)| leaf), Some(0));
+        let stored = KeyFile::read(&path).expect("reads");
+        assert_eq!(stored.next_leaf, 1);
+        assert_eq!(stored.open("password1234").expect("still opens"), entropy);
+
+        // A second process that opened the file before the first signed
+        // continues past the counter the file holds now.
+        let again = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
+        let mut next = tx.clone();
+        next.nonce = 1;
+        again.sign(&mut next).expect("signs");
+        assert_eq!(next.policy_witness().map(|(_, leaf)| leaf), Some(1));
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 2);
+        assert!(!dir.path().join("wallet.json.tmp").exists());
+
+        // Another device of the same account has its own key and address.
+        let second = KeyFile::seal_device(&entropy, "password1234", 2, 1).expect("seals");
+        assert_eq!(second.address, file.address);
+        let other_path = dir.path().join("phone.json");
+        second.replace(&other_path).expect("writes");
+        let phone = SigningKey::from_key_file(&second, &entropy, &other_path).expect("opens");
+        let mut from_phone = tx.clone();
+        phone.sign(&mut from_phone).expect("signs");
+        let (phone_keys, phone_leaf) = from_phone.policy_witness().expect("witness");
+        let (desk_keys, _) = tx.policy_witness().expect("witness");
+        assert_eq!(phone_leaf, 0);
+        assert_ne!(phone_keys.device, desk_keys.device);
+    }
+
+    #[test]
+    fn a_version_2_key_file_is_refused_with_a_restore_hint() {
+        let entropy = [0x44u8; 32];
+        let mut file = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
+        file.version = 2;
+        assert!(matches!(
+            file.open("password1234"),
+            Err(WalletError::Format(msg)) if msg.contains("recovery")
+        ));
     }
 
     #[test]
