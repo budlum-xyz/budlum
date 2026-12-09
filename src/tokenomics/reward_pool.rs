@@ -26,8 +26,6 @@ use serde::{Deserialize, Serialize};
 
 /// Default decision: 10% of the fixed 100M supply.
 pub const DEFAULT_VALIDATION_REWARD_POOL: u64 = bud(10_000_000);
-/// Default treasury side-pool (2%) tracked separately from validator rewards.
-pub const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
 pub const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
 
 /// TESTNET-DEFAULT: the epoch budget is split 40 / 50 / 10 (section 11.4).
@@ -44,7 +42,6 @@ const POOL_TENTHS_TOTAL: u64 =
 const DEFAULT_POOL_SCHEDULE: RewardPoolSchedule = RewardPoolSchedule {
     validation_reward_pool: DEFAULT_VALIDATION_REWARD_POOL,
     validation_pool_epochs: DEFAULT_VALIDATION_POOL_EPOCHS,
-    treasury_pool: DEFAULT_TREASURY_POOL,
     reward_pool_start_epoch: 0,
 };
 
@@ -118,7 +115,6 @@ pub const fn storage_share_for(
 pub struct RewardPoolSchedule {
     pub validation_reward_pool: u64,
     pub validation_pool_epochs: u64,
-    pub treasury_pool: u64,
     pub reward_pool_start_epoch: u64,
 }
 
@@ -127,7 +123,6 @@ impl Default for RewardPoolSchedule {
         Self {
             validation_reward_pool: DEFAULT_VALIDATION_REWARD_POOL,
             validation_pool_epochs: DEFAULT_VALIDATION_POOL_EPOCHS,
-            treasury_pool: DEFAULT_TREASURY_POOL,
             reward_pool_start_epoch: 0,
         }
     }
@@ -149,11 +144,7 @@ impl RewardPoolSchedule {
         if self.validation_pool_epochs == 0 {
             return Err(RewardPoolError::EmptyEpochSchedule);
         }
-        if self
-            .validation_reward_pool
-            .saturating_add(self.treasury_pool)
-            > BUD_TOTAL_SUPPLY
-        {
+        if self.validation_reward_pool > BUD_TOTAL_SUPPLY {
             return Err(RewardPoolError::PoolExceedsFixedSupply);
         }
         Ok(())
@@ -427,7 +418,6 @@ mod tests {
         let schedule = RewardPoolSchedule::default();
         assert!(schedule.validate().is_ok());
         assert_eq!(schedule.validation_reward_pool, bud(10_000_000));
-        assert_eq!(schedule.treasury_pool, bud(2_000_000));
     }
 
     #[test]
@@ -445,8 +435,7 @@ mod tests {
     #[test]
     fn reward_pool_rejects_pool_over_fixed_supply() {
         let schedule = RewardPoolSchedule {
-            validation_reward_pool: BUD_TOTAL_SUPPLY,
-            treasury_pool: 1,
+            validation_reward_pool: BUD_TOTAL_SUPPLY + 1,
             ..Default::default()
         };
         assert_eq!(
@@ -460,7 +449,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 100,
             validation_pool_epochs: 10,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         // The epoch budget is 10; the consensus share of it is 4. The 70 / 30
@@ -476,7 +464,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 100,
             validation_pool_epochs: 10,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         let payouts = reward_for_epoch(
@@ -520,7 +507,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: bud(1_000),
             validation_pool_epochs: 10,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         assert_eq!(storage_share_for(0, &schedule, bud(1_000)), bud(50));
@@ -547,7 +533,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 100,
             validation_pool_epochs: 10,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         let payouts = reward_for_epoch(schedule, 0, 100, &[(addr(1), 0), (addr(2), 5)]);
@@ -571,7 +556,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: bud(100),
             validation_pool_epochs: 10,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         // Above the registry's `min_stake`, because a validator that is too
@@ -619,7 +603,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 1_100,
             validation_pool_epochs: 1,
-            treasury_pool: 0,
             reward_pool_start_epoch: 1,
         };
         // The epoch budget is 1,100; the consensus share of it is 440, and the
@@ -669,7 +652,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 1_100,
             validation_pool_epochs: 1,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         // The consensus share of the 1,100 budget is 440.
@@ -761,7 +743,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 1_000,
             validation_pool_epochs: 2,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         // Epoch 1 pays a budget of 500 and a consensus share of 200. The
@@ -795,7 +776,6 @@ mod tests {
         let schedule = RewardPoolSchedule {
             validation_reward_pool: 1_000,
             validation_pool_epochs: 4,
-            treasury_pool: 0,
             reward_pool_start_epoch: 0,
         };
         let producer_before = state.get_balance(&producer);

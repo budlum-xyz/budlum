@@ -61,7 +61,6 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
             pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],
@@ -500,6 +499,32 @@ fn roles_5_and_9_are_reserved_and_refused() {
         10_000_000,
         "a refused bond moves nothing"
     );
+}
+
+#[test]
+fn the_work_lane_role_refuses_a_bare_bond() {
+    use crate::registry::role::roles;
+    let who = Address::from([9u8; 32]);
+    let mut state = funded(&who, 10_000_000);
+    let min = crate::registry::MIN_REGISTRATION_STAKE;
+    assert!(matches!(
+        state.bond_role(&who, roles::WORK_VALIDATOR, min),
+        Err(crate::registry::RegistryError::UnsupportedRole { .. })
+    ));
+    let t = Transaction::new_with_chain_id(
+        who,
+        Address::zero(),
+        min,
+        1,
+        0,
+        Vec::new(),
+        DEFAULT_CHAIN_ID,
+        TransactionType::RoleBond {
+            role: roles::WORK_VALIDATOR.value(),
+        },
+    );
+    assert_eq!(apply(&mut state, &t).unwrap_err(), "role_bond_failed");
+    assert_eq!(state.get_balance(&who), 10_000_000);
 }
 
 #[test]

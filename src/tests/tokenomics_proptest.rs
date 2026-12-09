@@ -65,7 +65,7 @@ mod tests {
             );
             assert!(
                 supply <= u128::from(BUD_TOTAL_SUPPLY),
-                "circulating_supply ({supply}) sabit {BUD_TOTAL_SUPPLY} arz tavanini asamaz"
+                "circulating_supply ({supply}) cannot exceed the fixed supply cap {BUD_TOTAL_SUPPLY}"
             );
         }
 

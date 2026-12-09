@@ -46,7 +46,7 @@ fn vault_tx(from: Address, body: VaultTx, nonce: u64) -> Transaction {
         nonce,
         vec![],
         DEFAULT_CHAIN_ID,
-        TransactionType::Vault(body),
+        TransactionType::NftFolders(body),
     )
 }
 
