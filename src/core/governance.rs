@@ -16,6 +16,12 @@ pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 /// needs time to react before it takes effect.
 pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 
+/// Activation delay for version-upgrade proposals: a new lane kind, a
+/// classical cut-off or a protocol version needs a client release to reach
+/// the operators before it takes effect.
+/// WIRING: the dual-lane decision rule reads it when version upgrades activate on the live chain.
+pub const GOVERNANCE_UPGRADE_ACTIVATION_DELAY_EPOCHS: u64 = 40;
+
 /// Activation delay for proposals that take stake or verifier standing away
 /// from a specific account.
 ///
@@ -65,7 +71,11 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         ProposalType::ChangeBaseFee(_)
         | ProposalType::ChangeBlockReward(_)
         | ProposalType::BnsSetBaseCost { .. }
-        | ProposalType::ParameterUpdate(_, _) => GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS,
+        | ProposalType::ParameterUpdate(_, _)
+        | ProposalType::SetLaneParameter { .. }
+        | ProposalType::SetWitnessArchiveParameters { .. } => {
+            GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS
+        }
 
         // Rules the rest of the system is written against.
         ProposalType::VerifyHubApp { .. }
@@ -75,7 +85,19 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::ResetConsensusDomainTip { .. }
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
-        | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
+        | ProposalType::SetBridgeCeiling { .. }
+        | ProposalType::BnsSetPrimarySellers { .. }
+        | ProposalType::SetSchemeStatus { .. }
+        | ProposalType::SetMinimumPolicyRule(_)
+        | ProposalType::SetEvidenceMode { .. }
+        | ProposalType::ActivateProofParameterSet { .. } => {
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        }
+
+        // Version upgrades: a client change has to reach the operators.
+        ProposalType::RegisterNativeLaneKind { .. }
+        | ProposalType::SetClassicalCutoff { .. }
+        | ProposalType::UpgradeProtocolVersion(_) => GOVERNANCE_UPGRADE_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
         ProposalType::SlashValidator { .. }
@@ -249,7 +271,7 @@ pub enum ProposalType {
     /// Anti-replay: proposal id itself is unique and executed only once (Passed->Executed).
     /// Award the governance verification badge to a `budlum.xyz` app.
     ///
-    /// Distinct from `BudlumxyzAttestApp`, which is the developer's own
+    /// Distinct from `AppRegistryAttestApp`, which is the developer's own
     /// ownership claim. This one is the audited badge, and it moves only
     /// through a vote because the whole point of `verified` is that somebody
     /// other than the developer stood behind it.
@@ -351,6 +373,64 @@ pub enum ProposalType {
     BnsSetBaseCost {
         base_cost: u64,
     },
+    /// Move a signature scheme one rung along its lifecycle. The scheme
+    /// table refuses a step that skips a rung or disables the LDF domain.
+    SetSchemeStatus {
+        scheme: u16,
+        /// `SchemeStatus::to_byte` of the target status.
+        status: u8,
+    },
+    /// Replace the network minimum of account policies. The hash-family
+    /// requirement cannot be dropped.
+    SetMinimumPolicyRule(crate::ldf::policy::MinimumPolicyRule),
+    /// Change one lane parameter inside its coded bounds.
+    SetLaneParameter {
+        param: crate::ldf::params::LaneParam,
+        value: u64,
+    },
+    /// Move the epoch-evidence mode. A move to `Proven` carries the digests
+    /// of its evidence, which the code checks.
+    SetEvidenceMode {
+        mode: crate::ldf::evidence_mode::LdfEvidenceMode,
+        evidence: Option<crate::ldf::policy::ProvenEvidence>,
+    },
+    /// Record and activate a proof parameter set.
+    ActivateProofParameterSet {
+        set_id: u32,
+        verifier_key_digest: [u8; 32],
+    },
+    /// Register a native lane kind. The hash family is derived from the
+    /// scheme table; there is no declaration.
+    RegisterNativeLaneKind {
+        kind: u16,
+        class: crate::ldf::policy::LaneKindClass,
+        scheme: u16,
+    },
+    /// Decide the cut-off of a classical scheme (BLS12-381 or Ed25519).
+    SetClassicalCutoff {
+        scheme: u16,
+        deprecated_epoch: u64,
+        disabled_epoch: u64,
+    },
+    /// Upgrade the protocol version.
+    UpgradeProtocolVersion(crate::ldf::policy::ProtocolUpgrade),
+    /// Set the witness retention, the epoch-blob lifetime and the sample
+    /// count together.
+    SetWitnessArchiveParameters {
+        retention_blocks: u64,
+        epoch_blob_ttl_epochs: u64,
+        sample_openings: u64,
+    },
+    /// Install or replace the bridge ceiling policy of a settlement domain.
+    ///
+    /// The ceiling is a network decision, so a vote is its only door: no
+    /// transaction sender writes it. A bond already held behind the domain
+    /// stays where it is; only the policy moves.
+    SetBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,6 +461,33 @@ pub struct Proposal {
     /// Optional delayed activation epoch after a proposal passes.
     #[serde(default)]
     pub activation_epoch: Option<u64>,
+    /// The two lanes' whole eligible weight when the proposal opened
+    /// (signing lane, work lane). Moving stake later does not change the
+    /// outcome.
+    #[serde(default)]
+    pub lane_totals: Option<(u64, u64)>,
+    /// Work-lane bond voting for.
+    #[serde(default)]
+    pub work_votes_for: u64,
+    /// Work-lane bond voting against.
+    #[serde(default)]
+    pub work_votes_against: u64,
+}
+
+/// Whether `yes` is at least two thirds of the lane's whole eligible weight
+/// `total`. Abstaining counts as no: the denominator is never the turnout.
+/// WIRING: the dual-lane approval threshold; the governance door calls it once both lanes vote on chain.
+#[must_use]
+pub fn two_thirds_of(yes: u64, total: u64) -> bool {
+    u128::from(yes) * 3 >= u128::from(total) * 2
+}
+
+/// Whether `no` exceeds one third of the lane's whole eligible weight: the
+/// proposal can no longer pass.
+/// WIRING: the dual-lane veto threshold; the governance door calls it once both lanes vote on chain.
+#[must_use]
+pub fn more_than_a_third_of(no: u64, total: u64) -> bool {
+    u128::from(no) * 3 > u128::from(total)
 }
 
 /// Stand-in bytes hashed when a governance record cannot be serialized.
@@ -410,7 +517,44 @@ impl Proposal {
             voters: BTreeMap::new(),
             voter_weights: BTreeMap::new(),
             activation_epoch: None,
+            lane_totals: None,
+            work_votes_for: 0,
+            work_votes_against: 0,
         }
+    }
+
+    /// Record a work-lane validator's vote, weighted by its bond. An address
+    /// votes once, in its own lane.
+    ///
+    /// # Errors
+    ///
+    /// When the proposal is closed, the window has ended or the address
+    /// already voted.
+    /// WIRING: the executor's governance-vote arm calls it once the work lane's bond registry is part of the account state; signing-lane votes take `add_vote`.
+    pub fn add_work_vote(
+        &mut self,
+        voter: Address,
+        bond: u64,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        if self.status != ProposalStatus::Active {
+            return Err("Proposal is not active".into());
+        }
+        if current_epoch >= self.end_epoch {
+            return Err("Voting period has ended".into());
+        }
+        if self.voters.contains_key(&voter) {
+            return Err("Already voted".into());
+        }
+        if vote_for {
+            self.work_votes_for = self.work_votes_for.saturating_add(bond);
+        } else {
+            self.work_votes_against = self.work_votes_against.saturating_add(bond);
+        }
+        self.voters.insert(voter, vote_for);
+        self.voter_weights.insert(voter, bond);
+        Ok(())
     }
 
     #[must_use]
@@ -481,25 +625,37 @@ impl Proposal {
             .insert(*voter, current.saturating_sub(applied));
     }
 
-    /// Finalize proposal - now requires `current_epoch` >= `end_epoch`.
-    /// Previously, finalize could be called at any time, allowing early-finalize
-    /// Attacks where a proposal with sufficient votes could be forced through
-    /// Before the voting period ended.
-    pub fn finalize(&mut self, total_stake: u64, quorum_pct: u64, current_epoch: u64) {
+    /// Decide the proposal by the dual-lane rule (the same threshold and
+    /// the same sets as finality):
+    ///
+    /// - accepted as soon as yes is at least two thirds of the whole
+    ///   eligible weight in **both** lanes; the waiting period starts then;
+    /// - rejected as soon as no exceeds one third in **either** lane;
+    /// - expired (failed) once the voting window has ended.
+    ///
+    /// The totals are the snapshot taken when the proposal opened, when one
+    /// was taken; otherwise the totals passed in.
+    pub fn finalize(&mut self, signing_total: u64, work_total: u64, current_epoch: u64) {
         if self.status != ProposalStatus::Active {
             return;
         }
-        // Voting period must have elapsed before finalization
-        if current_epoch < self.end_epoch {
+        let (total_a, total_b) = self.lane_totals.unwrap_or((signing_total, work_total));
+        if more_than_a_third_of(self.votes_against, total_a)
+            || more_than_a_third_of(self.work_votes_against, total_b)
+        {
+            self.status = ProposalStatus::Failed;
             return;
         }
-        // Use u128 to prevent overflow in the quorum calculation
-        let total_votes = u128::from(self.votes_for) + u128::from(self.votes_against);
-        let quorum_threshold = u128::from(total_stake) * u128::from(quorum_pct);
-        let reached_quorum = total_votes * 100 >= quorum_threshold;
-        if reached_quorum && self.votes_for > self.votes_against {
+        if two_thirds_of(self.votes_for, total_a) && two_thirds_of(self.work_votes_for, total_b) {
             self.status = ProposalStatus::Passed;
-        } else {
+            if current_epoch < self.end_epoch {
+                // Early close: the waiting period starts now.
+                let delay = activation_delay_epochs(&self.p_type);
+                self.activation_epoch = Some(current_epoch.saturating_add(delay));
+            }
+            return;
+        }
+        if current_epoch >= self.end_epoch {
             self.status = ProposalStatus::Failed;
         }
     }
@@ -526,6 +682,11 @@ pub struct GovernanceState {
     /// validator more than once.
     #[serde(default)]
     pub consumed_slash_evidence: std::collections::BTreeSet<[u8; 32]>,
+    /// The decision-controlled LDF state: lane parameters, evidence mode,
+    /// minimum policy rule, proof sets, lane kinds, classical cut-offs and
+    /// the protocol version.
+    #[serde(default)]
+    pub ldf: crate::ldf::policy::LdfPolicyState,
 }
 
 mod proposer_epoch_count_as_seq {
@@ -622,7 +783,21 @@ impl GovernanceState {
                 hasher.update(digest);
             }
         }
+        if !self.ldf.is_genesis() {
+            hasher.update(b"ldf_policy_v1");
+            hasher.update(self.ldf.commitment());
+        }
         hasher.finalize().into()
+    }
+
+    /// Record the two lanes' whole eligible weight at the opening of a
+    /// proposal.
+    pub fn snapshot_lane_totals(&mut self, id: u64, signing_total: u64, work_total: u64) {
+        if let Some(p) = self.find_proposal_mut(id) {
+            if p.lane_totals.is_none() {
+                p.lane_totals = Some((signing_total, work_total));
+            }
+        }
     }
 
     /// Performs the requested operation.
@@ -747,6 +922,102 @@ impl GovernanceState {
                 // The absolute bounds only: the tenfold step is relative to the
                 // live price, which the proposal cannot know at submission.
                 crate::bns::BnsRegistry::check_base_cost_bounds(*base_cost)?;
+            }
+            ProposalType::SetSchemeStatus { scheme, status } => {
+                use crate::crypto::scheme::{SchemeId, SchemeStatus};
+                let to = SchemeStatus::from_byte(*status)
+                    .ok_or("SetSchemeStatus status byte is not a status")?;
+                if SchemeId(*scheme).info().is_none() {
+                    return Err("SetSchemeStatus names no registered scheme".into());
+                }
+                if *scheme == SchemeId::LDF_V1.0 && to == SchemeStatus::Disabled {
+                    return Err("the LDF domain is never disabled".into());
+                }
+            }
+            ProposalType::SetMinimumPolicyRule(rule) => {
+                rule.validate().map_err(|e| e.to_string())?;
+            }
+            ProposalType::SetLaneParameter { param, value } => {
+                let bound = param.bound();
+                if !(bound.min..=bound.max).contains(value) {
+                    return Err(format!(
+                        "SetLaneParameter {param:?} must be between {} and {}",
+                        bound.min, bound.max
+                    ));
+                }
+            }
+            ProposalType::SetEvidenceMode { mode, evidence } => {
+                if *mode == crate::ldf::evidence_mode::LdfEvidenceMode::Proven {
+                    evidence
+                        .as_ref()
+                        .ok_or("a Proven decision carries its evidence digests")?
+                        .validate()
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            ProposalType::ActivateProofParameterSet {
+                verifier_key_digest,
+                ..
+            } => {
+                if verifier_key_digest == &[0u8; 32] {
+                    return Err("ActivateProofParameterSet verifier key digest is zero".into());
+                }
+            }
+            ProposalType::RegisterNativeLaneKind { scheme, .. } => {
+                if crate::ldf::policy::hash_family_of(crate::crypto::scheme::SchemeId(*scheme))
+                    .is_none()
+                {
+                    return Err("a native lane signs with a hash-based scheme".into());
+                }
+            }
+            ProposalType::SetClassicalCutoff {
+                scheme,
+                deprecated_epoch,
+                disabled_epoch,
+            } => {
+                crate::ldf::policy::check_classical_cutoff(
+                    *scheme,
+                    *deprecated_epoch,
+                    *disabled_epoch,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            ProposalType::UpgradeProtocolVersion(upgrade) => {
+                crate::ldf::policy::check_protocol_upgrade(upgrade).map_err(|e| e.to_string())?;
+            }
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks,
+                epoch_blob_ttl_epochs,
+                sample_openings,
+            } => {
+                use crate::ldf::params::LaneParam;
+                for (param, value) in [
+                    (LaneParam::WitnessRetentionBlocks, retention_blocks),
+                    (LaneParam::EpochBlobTtlEpochs, epoch_blob_ttl_epochs),
+                    (LaneParam::SampleOpenings, sample_openings),
+                ] {
+                    let bound = param.bound();
+                    if !(bound.min..=bound.max).contains(value) {
+                        return Err(format!(
+                            "SetWitnessArchiveParameters {param:?} must be between {} and {}",
+                            bound.min, bound.max
+                        ));
+                    }
+                }
+            }
+            ProposalType::SetBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if *domain_id == 0 {
+                    return Err("SetBridgeCeiling domain_id 0 is reserved".into());
+                }
+                if justification_hash == &[0u8; 32] {
+                    return Err("SetBridgeCeiling justification_hash must be non-zero".into());
+                }
+                crate::cross_domain::economic_guard::validate_policy(policy)
+                    .map_err(|e| format!("SetBridgeCeiling: {e}"))?;
             }
             _ => {}
         }
@@ -970,6 +1241,15 @@ impl GovernanceState {
                         base_cost: *base_cost,
                     })
                 }
+                ProposalType::SetBridgeCeiling {
+                    domain_id,
+                    policy,
+                    justification_hash,
+                } => Some(GovernanceAction::SetBridgeCeiling {
+                    domain_id: *domain_id,
+                    policy: policy.clone(),
+                    justification_hash: *justification_hash,
+                }),
                 // Applied (and marked Executed) by the account state at the
                 // epoch boundary, see the doc comment.
                 ProposalType::ChangeBaseFee(_)
@@ -980,7 +1260,16 @@ impl GovernanceState {
                 | ProposalType::PoaAddAdmin { .. }
                 | ProposalType::PoaRemoveAdmin { .. }
                 | ProposalType::FreezePoaAccount { .. }
-                | ProposalType::UnfreezePoaAccount { .. } => None,
+                | ProposalType::UnfreezePoaAccount { .. }
+                | ProposalType::SetSchemeStatus { .. }
+                | ProposalType::SetMinimumPolicyRule(_)
+                | ProposalType::SetLaneParameter { .. }
+                | ProposalType::SetEvidenceMode { .. }
+                | ProposalType::ActivateProofParameterSet { .. }
+                | ProposalType::RegisterNativeLaneKind { .. }
+                | ProposalType::SetClassicalCutoff { .. }
+                | ProposalType::UpgradeProtocolVersion(_)
+                | ProposalType::SetWitnessArchiveParameters { .. } => None,
             };
             if let Some(a) = action {
                 proposal.status = ProposalStatus::Executed;
@@ -1060,6 +1349,14 @@ pub enum GovernanceAction {
     /// Replace the `.bud` renewal base cost. Only the price moves.
     BnsSetBaseCost {
         base_cost: u64,
+    },
+    /// Install a settlement domain's bridge ceiling policy. Applied in block
+    /// execution by `execution::executor` through
+    /// `cross_domain::bridge_tx::install_bridge_ceiling`.
+    SetBridgeCeiling {
+        domain_id: u32,
+        policy: crate::cross_domain::economic_guard::DomainCeilingPolicy,
+        justification_hash: [u8; 32],
     },
 }
 
@@ -1894,5 +2191,61 @@ mod l4_tests {
         assert!(gov
             .create_proposal(proposer, vote("noble-mainnet", real, [0x42; 32]), 0, 10)
             .is_ok());
+    }
+
+    /// A bridge ceiling vote waits the policy delay and installs the policy
+    /// it carries; a vote naming Budlum itself, carrying no justification or
+    /// an out-of-bounds policy is refused before it takes a slot.
+    #[test]
+    fn a_bridge_ceiling_vote_is_checked_then_installed_after_the_policy_delay() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([0x01; 32]);
+        let policy = DomainCeilingPolicy {
+            window_blocks: 100,
+            ..DomainCeilingPolicy::default()
+        };
+        let vote = |domain_id: u32, policy: DomainCeilingPolicy, justification: [u8; 32]| {
+            ProposalType::SetBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash: justification,
+            }
+        };
+        assert!(gov
+            .create_proposal(proposer, vote(0, policy.clone(), [0x42; 32]), 0, 10)
+            .is_err());
+        assert!(gov
+            .create_proposal(proposer, vote(3, policy.clone(), [0u8; 32]), 0, 10)
+            .is_err());
+        let broken = DomainCeilingPolicy {
+            window_blocks: 0,
+            ..policy.clone()
+        };
+        assert!(gov
+            .create_proposal(proposer, vote(3, broken, [0x42; 32]), 0, 10)
+            .is_err());
+        assert!(gov.proposals.is_empty());
+
+        let p_type = vote(3, policy.clone(), [0x42; 32]);
+        assert_eq!(
+            activation_delay_epochs(&p_type),
+            GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
+        );
+        gov.create_proposal(proposer, p_type, 0, 10)
+            .expect("a checked ceiling vote is accepted");
+        let proposal = gov.find_proposal_mut(0).expect("stored");
+        proposal.add_vote(proposer, 100_000, true, 0).expect("vote");
+        proposal.status = ProposalStatus::Passed;
+        assert!(gov.execute_passed_proposals(0).is_empty());
+        assert_eq!(
+            gov.execute_passed_proposals(u64::MAX),
+            vec![GovernanceAction::SetBridgeCeiling {
+                domain_id: 3,
+                policy,
+                justification_hash: [0x42; 32],
+            }]
+        );
     }
 }

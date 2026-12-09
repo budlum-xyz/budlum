@@ -110,8 +110,12 @@ pub struct PoSEngine {
     validator_keys: Option<ValidatorKeys>,
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
-    /// This node's Filiz Chain, when it produces with one.
-    filiz_chain: Option<Arc<crate::consensus::filiz::FilizChain>>,
+    /// The leader election chain this node was handed explicitly: the one
+    /// built from a seed file. Mainnet requires it.
+    election_chain: Option<Arc<crate::consensus::hash_chain_election::ElectionChain>>,
+    /// Otherwise the chain of the local key set, built once on first use.
+    key_set_chain:
+        std::sync::OnceLock<Option<Arc<crate::consensus::hash_chain_election::ElectionChain>>>,
     round_prices: RoundPriceBook,
 }
 impl PoSEngine {
@@ -137,7 +141,8 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            election_chain: None,
+            key_set_chain: std::sync::OnceLock::new(),
             round_prices: RoundPriceBook::new(),
         }
     }
@@ -157,46 +162,73 @@ impl PoSEngine {
             validator_keys,
             signer: Some(signer),
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            election_chain: None,
+            key_set_chain: std::sync::OnceLock::new(),
             round_prices: RoundPriceBook::new(),
         }
     }
 
-    /// Produce with `chain` once its commitment is registered and active.
-    /// Until then the engine keeps the VRF path.
+    /// Produce with `chain`, built from a seed file, instead of the chain of
+    /// the local key set.
     #[must_use]
-    pub fn with_filiz_chain(mut self, chain: crate::consensus::filiz::FilizChain) -> Self {
-        self.filiz_chain = Some(Arc::new(chain));
+    pub fn with_election_chain(
+        mut self,
+        chain: crate::consensus::hash_chain_election::ElectionChain,
+    ) -> Self {
+        self.election_chain = Some(Arc::new(chain));
         self
     }
 
-    /// The Filiz reveal this node opens for `validator` at `epoch`: `None`
-    /// when the validator has no active registration (the VRF path applies).
+    /// The chain this node opens: the explicit one, else the local key set's.
+    fn held_election_chain(
+        &self,
+        chain_id: u64,
+    ) -> Option<Arc<crate::consensus::hash_chain_election::ElectionChain>> {
+        if let Some(chain) = &self.election_chain {
+            return Some(Arc::clone(chain));
+        }
+        let keys = self.validator_keys.as_ref()?;
+        self.key_set_chain
+            .get_or_init(|| keys.leader_chain(chain_id).ok().map(Arc::new))
+            .clone()
+    }
+
+    /// The election reveal this node opens for `validator` at `epoch`.
     ///
     /// # Errors
     ///
-    /// The validator registered a chain this node does not hold, or the held
-    /// chain does not open the registered commitment.
-    fn own_filiz_reveal(
+    /// The validator has no chain active at `epoch` (it may not propose), the
+    /// registered chain is one this node does not hold, or the held chain does
+    /// not open the registered commitment.
+    fn own_election_reveal(
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
-    ) -> Result<Option<crate::consensus::filiz::Link>, ConsensusError> {
-        let Some(commitment) = validator.filiz.as_ref().and_then(|r| r.at_epoch(epoch)) else {
-            return Ok(None);
-        };
-        let chain = self.filiz_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a Filiz Chain this node does not hold".into())
+        chain_id: u64,
+    ) -> Result<crate::consensus::hash_chain_election::Link, ConsensusError> {
+        let commitment = validator
+            .leader_election
+            .as_ref()
+            .and_then(|r| r.at_epoch(epoch))
+            .ok_or_else(|| {
+                ConsensusError(
+                    "The validator has no leader election chain active in this epoch".into(),
+                )
+            })?;
+        let chain = self.held_election_chain(chain_id).ok_or_else(|| {
+            ConsensusError(
+                "The validator registered a election chain this node does not hold".into(),
+            )
         })?;
         let reveal = chain
             .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("Filiz reveal unavailable: {e:?}")))?;
+            .map_err(|e| ConsensusError(format!("Election reveal unavailable: {e:?}")))?;
         if !commitment.accepts(&reveal) {
             return Err(ConsensusError(
-                "This node's Filiz Chain does not open the registered commitment".into(),
+                "This node's election chain does not open the registered commitment".into(),
             ));
         }
-        Ok(Some(reveal))
+        Ok(reveal)
     }
 
     pub fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
@@ -349,10 +381,10 @@ impl PoSEngine {
             .is_some_and(|block| block.index == height && block.hash == hash)
     }
 
-    /// Derive epoch randomness from a canonical, already-established VRF
-    /// Transcript. Epoch `E` consumes epoch `E - 2`, giving the source transcript
+    /// Derive epoch randomness from a canonical, already-established leader
+    /// chain (HCLE) transcript. Epoch `E` consumes epoch `E - 2`, giving the source transcript
     /// A full epoch to settle before it controls leader selection. Only verified
-    /// VRF outputs and producer identities enter the transcript: block hashes,
+    /// eligibility outputs and producer identities enter the transcript: block hashes,
     /// Timestamps and transaction ordering are deliberately excluded so a
     /// Proposer cannot grind future leadership by changing header fields.
     /// # Errors
@@ -414,7 +446,7 @@ impl PoSEngine {
                         "PoS randomness source block {height} is not canonical"
                     )));
                 }
-                // Genesis has no VRF output. Its hash is already committed above.
+                // Genesis has no eligibility output. Its hash is already committed above.
                 if height == 0 {
                     continue;
                 }
@@ -423,15 +455,15 @@ impl PoSEngine {
                         "PoS randomness source block {height} has no producer"
                     ))
                 })?;
-                if source.vrf_output.len() != 32 || source.vrf_proof.is_empty() {
+                if source.eligibility_output.len() != 32 || source.eligibility_proof.is_empty() {
                     return Err(ConsensusError(format!(
-                        "PoS randomness source block {height} has no verified VRF transcript"
+                        "PoS randomness source block {height} has no verified eligibility transcript"
                     )));
                 }
                 hasher.update(b"vrf_contribution");
                 hasher.update(height.to_le_bytes());
                 hasher.update(producer.as_bytes());
-                hasher.update(&source.vrf_output);
+                hasher.update(&source.eligibility_output);
             }
         } else {
             // Epochs 0 and 1 use a deterministic genesis-anchored bootstrap.
@@ -445,7 +477,7 @@ impl PoSEngine {
     /// Canonical slot seed used by both local production and remote validation.
     ///
     /// `round` is the leader-election retry term: slot `s` runs
-    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different VRF
+    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different
     /// seed, so a slot with no eligible leader in round 0 re-rolls instead of
     /// stalling forever. Validation recovers the round from `block.nonce`.
     /// # Errors
@@ -526,16 +558,16 @@ impl PoSEngine {
     /// factor removed, a retry buys a fresh draw at the base rate, which is
     /// the liveness property the round term exists for, and nothing more.
     fn calculate_leadership_threshold(&self, stake: u64, total_stake: u64) -> u64 {
-        use crate::core::chain_config::{FIXED_POINT_SCALE, VRF_BASE_PROB};
+        use crate::core::chain_config::{FIXED_POINT_SCALE, LEADER_BASE_PROB};
         if total_stake == 0 || stake == 0 {
             return 0;
         }
 
-        // Threshold = (stake * VRF_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
+        // Threshold = (stake * LEADER_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
         let base_threshold =
             u128::from(stake).saturating_mul(u128::from(u64::MAX)) / u128::from(total_stake);
 
-        let threshold = (base_threshold.saturating_mul(u128::from(VRF_BASE_PROB)))
+        let threshold = (base_threshold.saturating_mul(u128::from(LEADER_BASE_PROB)))
             / u128::from(FIXED_POINT_SCALE);
 
         u64::try_from(threshold).unwrap_or(u64::MAX)
@@ -545,14 +577,14 @@ impl PoSEngine {
     ///
     /// Kept as a distinct name so a call site that still has a `round` in hand
     /// reads correctly: the round selects the seed, not the bar.
-    fn calculate_vrf_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
+    fn calculate_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
         let _ = round;
         self.calculate_leadership_threshold(stake, total_stake)
     }
 
-    pub fn check_vrf_threshold(&self, vrf_output: &[u8], threshold: u64) -> bool {
+    fn check_eligibility_threshold(&self, eligibility_output: &[u8], threshold: u64) -> bool {
         let mut hasher = Sha3_256::new();
-        hasher.update(vrf_output);
+        hasher.update(eligibility_output);
         let hash = hasher.finalize();
         let y = u64::from_le_bytes(hash[0..8].try_into().unwrap_or([0; 8]));
         y < threshold
@@ -601,7 +633,7 @@ impl PoSEngine {
         block.slot = slot;
 
         let active_validators = state.get_active_validators();
-        // Stake plus Mikoriza restaked weight; equal to the stake on
+        // Stake plus shared security restaked weight; equal to the stake on
         // a chain without allocations.
         let total_stake = state.get_total_voting_weight();
 
@@ -617,9 +649,8 @@ impl PoSEngine {
         }
 
         // The producer identity is the signing backend's when there is one
-        // (an HSM), else the local key set's. With an active Filiz Chain the
-        // election needs no VRF key, so an HSM-only validator produces too
-        //.
+        // (an HSM), else the local key set's. The election needs no key of
+        // its own, so an HSM-only validator produces too.
         let identity = self
             .signer
             .as_ref()
@@ -638,7 +669,7 @@ impl PoSEngine {
                 if validator.is_eligible(state.epoch_index)
                     && validator.stake >= self.config.min_stake
                 {
-                    if block.vrf_output.is_empty() || block.vrf_proof.is_empty() {
+                    if block.eligibility_output.is_empty() || block.eligibility_proof.is_empty() {
                         // Leader rounds. A stalled slot widens the
                         // threshold and re-rolls the seed as wall time
                         // advances, instead of retrying the same losing draw
@@ -661,7 +692,7 @@ impl PoSEngine {
                                 now_millis(),
                             )
                         });
-                        let filiz_reveal = self.own_filiz_reveal(validator, epoch)?;
+                        let reveal = self.own_election_reveal(validator, epoch, block.chain_id)?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -671,43 +702,26 @@ impl PoSEngine {
                                 round,
                                 chain,
                             )?;
-                            // Filiz: the proof is the reveal and the
-                            // output is bound to the seed of this round. The
-                            // VRF path stays for a validator with no active
-                            // registration.
-                            let (vrf_output, proof_bytes) = if let Some(reveal) = filiz_reveal {
-                                (
-                                    crate::consensus::filiz::eligibility_output(
-                                        &pubkey.0,
-                                        &reveal,
-                                        &seed,
-                                        block.chain_id,
-                                        slot,
-                                    ),
-                                    reveal.to_vec(),
-                                )
-                            } else {
-                                let keys = self.validator_keys.as_ref().ok_or_else(|| {
-                                    ConsensusError(
-                                        "No VRF key and no active Filiz Chain for this validator"
-                                            .into(),
-                                    )
-                                })?;
-                                let (vrf_io, vrf_proof, _) = keys.vrf_key.vrf_sign(
-                                    schnorrkel::context::signing_context(b"BUDLUM_VRF")
-                                        .bytes(&seed),
+                            // The proof is the reveal and the output is
+                            // bound to the seed of this round.
+                            let eligibility_output =
+                                crate::consensus::hash_chain_election::eligibility_output(
+                                    &pubkey.0,
+                                    &reveal,
+                                    &seed,
+                                    block.chain_id,
+                                    slot,
                                 );
-                                (vrf_io.to_preout().to_bytes(), vrf_proof.to_bytes().to_vec())
-                            };
+                            let proof_bytes = reveal.to_vec();
 
-                            let threshold = self.calculate_vrf_threshold_for_round(
+                            let threshold = self.calculate_threshold_for_round(
                                 validator.voting_weight(),
                                 total_stake,
                                 round,
                             );
-                            if self.check_vrf_threshold(&vrf_output, threshold) {
-                                block.vrf_output = vrf_output.to_vec();
-                                block.vrf_proof = proof_bytes;
+                            if self.check_eligibility_threshold(&eligibility_output, threshold) {
+                                block.eligibility_output = eligibility_output.to_vec();
+                                block.eligibility_proof = proof_bytes;
                                 // The block nonce carries the round: it is
                                 // the retry term both sides read back.
                                 block.nonce = round;
@@ -730,7 +744,7 @@ impl PoSEngine {
                         }
                         if !elected {
                             return Err(ConsensusError(
-                                "Not selected as VRF leader for this slot".into(),
+                                "Not selected as leader for this slot".into(),
                             ));
                         }
                     }
@@ -781,7 +795,7 @@ impl PoSEngine {
         }
 
         Err(ConsensusError(
-            "Not selected as VRF leader for this slot".into(),
+            "Not selected as leader for this slot".into(),
         ))
     }
 }
@@ -1024,11 +1038,11 @@ impl ConsensusEngine for PoSEngine {
                 }
             }
 
-            // The block nonce carries the leader round. Read it before the
-            // VRF key is parsed: a round the verifier refuses must not depend
-            // on a later check passing.
+            // The block nonce carries the leader round. It is priced before
+            // the election proof is read: a round the verifier refuses must
+            // not depend on a later check passing.
             let round = block.nonce;
-            if schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_ok() {
+            {
                 // The round is capped and time-priced: a block claiming round
                 // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
                 // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
@@ -1085,80 +1099,54 @@ impl ConsensusEngine for PoSEngine {
                 round,
                 chain,
             )?;
-            if block.vrf_output.len() != 32 {
-                return Err(ConsensusError("Invalid VRF output length".into()));
+            if block.eligibility_output.len() != 32 {
+                return Err(ConsensusError("Invalid election output length".into()));
             }
 
-            if let Some(commitment) = validator
-                .filiz
+            // Leader election has one mechanism: the hash chain. The proof is
+            // the reveal opening the producer's commitment, and the output is
+            // the eligibility value of that reveal for this round's seed.
+            // Nobody but the owner knew the reveal before. A producer with no
+            // chain active in this epoch has no right to propose.
+            let commitment = validator
+                .leader_election
                 .as_ref()
                 .and_then(|registration| registration.at_epoch(block.epoch))
-            {
-                // Filiz: an active registration replaces the
-                // VRF. The proof is the reveal opening the commitment, and the
-                // output is the eligibility value of that reveal for this
-                // round's seed. Nobody but the owner knew the reveal before.
-                let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
-                    ConsensusError("A Filiz block must carry a 32-byte reveal".into())
-                })?;
-                if !commitment.accepts(&reveal) {
-                    return Err(ConsensusError(
-                        "Filiz reveal does not open the producer's registered commitment".into(),
-                    ));
-                }
-                let expected = crate::consensus::filiz::eligibility_output(
-                    &producer.0,
-                    &reveal,
-                    &seed,
-                    block.chain_id,
-                    block.slot,
-                );
-                if block.vrf_output.as_slice() != expected.as_slice() {
-                    return Err(ConsensusError(
-                        "Filiz eligibility output does not match the reveal".into(),
-                    ));
-                }
-            } else {
-                if crate::core::chain_config::Network::from_chain_id(block.chain_id)
-                    == Some(crate::core::chain_config::Network::Mainnet)
-                {
-                    return Err(ConsensusError(
-                        "A mainnet producer must elect itself with a registered Filiz Chain".into(),
-                    ));
-                }
-                if validator.vrf_public_key.is_empty() {
-                    return Err(ConsensusError(
-                        "Producer has no registered VRF public key".into(),
-                    ));
-                }
-                let public_key = schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key)
-                    .map_err(|_| ConsensusError("Invalid VRF public key format".into()))?;
-                let mut output_bytes = [0u8; 32];
-                output_bytes.copy_from_slice(&block.vrf_output);
-                let vrf_preout = schnorrkel::vrf::VRFPreOut::from_bytes(&output_bytes)
-                    .map_err(|_| ConsensusError("Invalid VRF output format".into()))?;
-                let vrf_proof = schnorrkel::vrf::VRFProof::from_bytes(&block.vrf_proof)
-                    .map_err(|_| ConsensusError("Invalid VRF proof format".into()))?;
-                if public_key
-                    .vrf_verify(
-                        schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed),
-                        &vrf_preout,
-                        &vrf_proof,
+                .ok_or_else(|| {
+                    ConsensusError(
+                        "Producer has no leader election chain active in this epoch".into(),
                     )
-                    .is_err()
-                {
-                    return Err(ConsensusError("VRF proof verification failed".into()));
-                }
+                })?;
+            let reveal =
+                <[u8; 32]>::try_from(block.eligibility_proof.as_slice()).map_err(|_| {
+                    ConsensusError("A Election block must carry a 32-byte reveal".into())
+                })?;
+            if !commitment.accepts(&reveal) {
+                return Err(ConsensusError(
+                    "Election reveal does not open the producer's registered commitment".into(),
+                ));
+            }
+            let expected = crate::consensus::hash_chain_election::eligibility_output(
+                &producer.0,
+                &reveal,
+                &seed,
+                block.chain_id,
+                block.slot,
+            );
+            if block.eligibility_output.as_slice() != expected.as_slice() {
+                return Err(ConsensusError(
+                    "Election eligibility output does not match the reveal".into(),
+                ));
             }
 
-            let threshold = self.calculate_vrf_threshold_for_round(
+            let threshold = self.calculate_threshold_for_round(
                 validator.voting_weight(),
                 state.get_total_voting_weight(),
                 block.nonce,
             );
-            if !self.check_vrf_threshold(&block.vrf_output, threshold) {
+            if !self.check_eligibility_threshold(&block.eligibility_output, threshold) {
                 return Err(ConsensusError(
-                    "VRF output does not meet leadership threshold".into(),
+                    "Election output does not meet leadership threshold".into(),
                 ));
             }
 
@@ -1666,6 +1654,42 @@ impl ConsensusEngine for PoSEngine {
 #[cfg(test)]
 mod tests {
 
+    /// `bud validator join` registers the leader chain its key file derives,
+    /// and a node started on that key file without a seed file opens it: the
+    /// joiner is elected from the third epoch boundary, and never without the
+    /// registration.
+    #[test]
+    fn a_joiner_opens_the_leader_chain_its_key_file_registered() {
+        use crate::consensus::hash_chain_election::{
+            ElectionRegistration, ELECTION_ACTIVATION_DELAY_EPOCHS,
+        };
+        let chain_id = crate::core::chain_config::Network::Devnet.chain_id().0;
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().expect("keys");
+        let address = keys.address();
+        let chain = keys.leader_chain(chain_id).expect("leader chain");
+        let mut registration = ElectionRegistration::default();
+        registration
+            .register(address.0, chain.commitment(), chain.length(), 0)
+            .expect("register");
+        let mut validator = crate::core::account::Validator::new(address, 1);
+        validator.leader_election = Some(registration.clone());
+        let engine = PoSEngine::new(PoSConfig::default(), Some(keys));
+
+        assert!(engine.own_election_reveal(&validator, 0, chain_id).is_err());
+        let reveal = engine
+            .own_election_reveal(&validator, ELECTION_ACTIVATION_DELAY_EPOCHS, chain_id)
+            .expect("the key file's chain opens the registered commitment");
+        let commitment = registration
+            .at_epoch(ELECTION_ACTIVATION_DELAY_EPOCHS)
+            .expect("active commitment");
+        assert!(commitment.accepts(&reveal));
+
+        let bare = crate::core::account::Validator::new(address, 1);
+        assert!(engine
+            .own_election_reveal(&bare, ELECTION_ACTIVATION_DELAY_EPOCHS, chain_id)
+            .is_err());
+    }
+
     /// A poisoned checkpoint lock must not read as "no checkpoint yet".
     ///
     /// `last_checkpoint` used to fold the poisoning into `None` with `.ok()`,
@@ -1770,7 +1794,7 @@ mod tests {
         Executor::apply_transaction(&mut state, &tx).unwrap();
 
         let engine = PoSEngine::new(PoSConfig::default(), None);
-        let threshold = engine.calculate_vrf_threshold_for_round(1000, 1000, 0);
+        let threshold = engine.calculate_threshold_for_round(1000, 1000, 0);
         assert_eq!(threshold, u64::MAX);
     }
 
@@ -1990,10 +2014,12 @@ mod tests {
 
         // User-approved policy: stake can exist before the validator completes
         // Its consensus key ceremony, but the validator stays bonded/inactive
-        // Until VRF + BLS + PoP + PQ are present.
+        // Until the leader commitment, BLS + PoP and PQ keys are present.
         assert!(!engine.is_validator(&alice_addr, &state));
         let validator = state.get_validator_mut(&alice_addr).unwrap();
-        validator.vrf_public_key = vec![1, 2, 3];
+        validator.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            validator.address.0,
+        ));
         validator.bls_public_key = vec![4, 5, 6];
         validator.pop_signature = vec![7, 8, 9];
         validator.pq_public_key = vec![10, 11, 12];
@@ -2010,8 +2036,8 @@ mod tests {
             let previous_hash = chain.last().unwrap().hash.clone();
             let mut block = Block::new_with_chain_id(height, previous_hash, vec![], chain_id);
             block.producer = Some(Address::from([height as u8; 32]));
-            block.vrf_output = vec![height as u8; 32];
-            block.vrf_proof = vec![height as u8; 64];
+            block.eligibility_output = vec![height as u8; 32];
+            block.eligibility_proof = vec![height as u8; 64];
             block.hash = block.calculate_hash();
             chain.push(block);
         }
@@ -2068,10 +2094,10 @@ mod tests {
         );
 
         // The two transcripts below have the same byte-wise XOR (1^2 == 0^3),
-        // But their ordered VRF commitments must produce different randomness.
+        // But their ordered eligibility commitments must produce different randomness.
         let mut same_xor_variant = chain.clone();
-        same_xor_variant[1].vrf_output = vec![0; 32];
-        same_xor_variant[2].vrf_output = vec![3; 32];
+        same_xor_variant[1].eligibility_output = vec![0; 32];
+        same_xor_variant[2].eligibility_output = vec![3; 32];
         assert_ne!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &same_xor_variant)
@@ -2098,7 +2124,7 @@ mod tests {
 
         let mut recent_epoch_variant = chain.clone();
         for block in &mut recent_epoch_variant[4..8] {
-            block.vrf_output.fill(0xEE);
+            block.eligibility_output.fill(0xEE);
             block.hash = format!("alternate-recent-epoch-{}", block.index);
         }
         assert_eq!(
@@ -2134,7 +2160,7 @@ mod tests {
         let base = engine.calculate_leadership_threshold(1_000, 4_000);
         for round in [0, 1, 2, MAX_LEADER_ROUNDS] {
             assert_eq!(
-                engine.calculate_vrf_threshold_for_round(1_000, 4_000, round),
+                engine.calculate_threshold_for_round(1_000, 4_000, round),
                 base,
                 "round {round} must not widen the election threshold"
             );

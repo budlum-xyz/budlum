@@ -167,7 +167,7 @@ impl Network {
             Self::Mainnet => ConsensusParams {
                 epoch_len: 100,
                 // 1 BUD (10^6 atoms). Written in BUD so the unit is explicit;
-                // the mainnet value is Ayaz's decision (DECISIONS.md).
+                // the mainnet value is set after the testnet measurement.
                 min_stake: crate::tokenomics::bud(1),
                 // Never above the Full floor.
                 min_stake_mobile: crate::tokenomics::bud(1),
@@ -208,8 +208,8 @@ impl Network {
     /// The validation reward pool this profile pays from, if any.
     ///
     /// Testnet: the default schedule, 10M BUD over 100 000 epochs.
-    /// Mainnet waits for Ayaz. Devnet has
-    /// no distribution to fund a pool from.
+    /// Mainnet has no schedule until the testnet measurement sets one.
+    /// Devnet has no distribution to fund a pool from.
     #[must_use]
     pub fn reward_pool(&self) -> Option<crate::tokenomics::reward_pool::RewardPoolSchedule> {
         match self {
@@ -427,7 +427,7 @@ pub fn finality_checkpoint_interval_for_chain_id(chain_id: u64) -> u64 {
 pub const FINALITY_QUORUM_NUMERATOR: u64 = 2;
 pub const FINALITY_QUORUM_DENOMINATOR: u64 = 3;
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-pub const VRF_BASE_PROB: u64 = FIXED_POINT_SCALE;
+pub const LEADER_BASE_PROB: u64 = FIXED_POINT_SCALE;
 
 /// The penalty a slash of `slash_ratio_fixed` takes from `stake`, capped at
 /// the bond.
@@ -476,7 +476,7 @@ pub fn slash_penalty(stake: u64, slash_ratio_fixed: u64) -> u64 {
     }
 }
 pub const QC_BLOB_TTL_EPOCHS: u64 = 10;
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
 pub const MAX_QC_BLOB_BYTES: usize = 1_048_576;
 pub const MAX_VOTES_PER_MSG: usize = 128;
 

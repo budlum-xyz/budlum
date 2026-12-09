@@ -544,25 +544,23 @@ pub struct Validator {
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     pub votes_against: u64,
     #[serde(default)]
-    pub vrf_public_key: Vec<u8>,
-    #[serde(default)]
     pub bls_public_key: Vec<u8>,
     #[serde(default)]
     pub pop_signature: Vec<u8>,
     #[serde(default)]
     pub pq_public_key: Vec<u8>,
-    /// Mikoriza restaked weight: written only by
+    /// shared security restaked weight: written only by
     /// `settlement::shared_security::apply_restaked_weights` at the epoch
     /// boundary, already capped. Zero for a validator with no allocation.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
     pub restaked_weight: u64,
-    /// Filiz Chain leader-election commitment: written by the
-    /// `RegisterFiliz` door and advanced by each canonical block the
+    /// election chain leader-election commitment: written by the
+    /// `RegisterHashChainElection` door and advanced by each canonical block the
     /// validator produced. `None` until the validator registers a chain.
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     #[serde(default)]
-    pub filiz: Option<crate::consensus::filiz::FilizRegistration>,
+    pub leader_election: Option<crate::consensus::hash_chain_election::ElectionRegistration>,
     /// Multi-role architecture: tracks which roles this validator has bonded for.
     /// A single validator can simultaneously serve as:
     /// - VALIDATOR (`RoleId` 1): consensus block production + finality
@@ -590,12 +588,11 @@ impl Validator {
             last_proposed_block: None,
             votes_for: 0,
             votes_against: 0,
-            vrf_public_key: Vec::new(),
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             pq_public_key: Vec::new(),
             restaked_weight: 0,
-            filiz: None,
+            leader_election: None,
             roles,
         }
     }
@@ -669,19 +666,20 @@ impl Validator {
     }
 
     /// Check if this validator has the minimum
-    /// Consensus keys required for mainnet block production and hybrid finality.
-    /// VRF, BLS, and PQ keys must all belong to the same validator stake set.
+    /// Consensus keys required for mainnet block production and hybrid finality:
+    /// a leader election commitment, a BLS key and a PQ key.
     #[must_use]
     pub fn has_consensus_keys(&self) -> bool {
-        !self.vrf_public_key.is_empty()
+        self.leader_election.is_some()
             && !self.bls_public_key.is_empty()
             && !self.pq_public_key.is_empty()
     }
 
     /// Full readiness gate for entering the active consensus set.
     ///
-    /// This is stricter than `has_consensus_keys`: a validator must have
-    /// VRF + BLS + Proof-of-Possession before it can count toward quorum.
+    /// This is stricter than `has_consensus_keys`: a validator must have a
+    /// leader commitment, a BLS key and its proof of possession before it can
+    /// count toward quorum.
     #[must_use]
     pub fn is_consensus_ready(&self) -> bool {
         self.has_consensus_keys() && !self.pop_signature.is_empty()
@@ -707,14 +705,14 @@ impl Validator {
         .is_ok()
     }
 
-    /// Full readiness check - VRF + BLS + `PoP` signature.
+    /// Full readiness check - leader commitment, BLS key, `PoP` signature and PQ key.
     /// Mainnet validators MUST pass this check before participating in
     /// Consensus. Returns list of missing key types.
     #[must_use]
     pub fn missing_consensus_keys(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.vrf_public_key.is_empty() {
-            missing.push("vrf_public_key");
+        if self.leader_election.is_none() {
+            missing.push("leader_commitment");
         }
         if self.bls_public_key.is_empty() {
             missing.push("bls_public_key");
@@ -729,7 +727,7 @@ impl Validator {
     }
 
     /// Leader-election and finality weight: the bonded BUD stake plus the
-    /// Mikoriza restaked weight, capped and recomputed at every epoch
+    /// shared security restaked weight, capped and recomputed at every epoch
     /// boundary.
     #[must_use]
     pub fn voting_weight(&self) -> u64 {
@@ -892,18 +890,14 @@ pub struct AccountState {
     /// application.
     pub current_block_unix_secs: u64,
     /// Entropy of the block being applied, derived from the previous block
-    /// hash and the block VRF output. A signer cannot know it when signing,
+    /// hash and the block eligibility output. A signer cannot know it when signing,
     /// so in-block execution may use it as a randomness source. Block context
     /// like `current_block_unix_secs`: not hashed, not persisted, and set
     /// before every application. Transaction validity must not depend on it,
-    /// because the block producer selects transactions before the VRF exists.
+    /// because the block producer selects transactions before the eligibility output exists.
     pub current_block_entropy: [u8; 32],
     pub governance: GovernanceState,
     pub base_fee: u64,
-    /// Legacy EIP-1559 preview records. Not part of live flat-fee settlement.
-    /// NOT included in `calculate_state_root` - this is an audit log, not
-    /// Consensus state. Overwritten each block (not appended).
-    pub fee_distributions: Vec<crate::chain::fee_market::FeeDistribution>,
     pub(crate) dirty_accounts: HashSet<Address>,
     pub(crate) keys_dirty: bool,
     cached_leaves: Vec<[u8; 32]>,
@@ -976,18 +970,22 @@ pub struct AccountState {
     /// only once non-empty, so a chain that has never opened a proof task
     /// sees no root change from this field existing.
     pub proof_market: crate::settlement::ProofMarketState,
-    /// Unified cross-domain settlement, payment router, and output-bundle ledger.
-    pub unification: crate::unification::UnificationLedger,
 }
 /// Shared quantum-alarm intake gate for cross-domain message registration doors
 /// (`AccountState::register_relayed_cross_domain_message` and
-/// `settlement::domains::deliver_message`).
+/// `settlement::domains::deliver_message`). A hash break stops every class; the
+/// curve levels then hold or stop classical-class messages.
 pub(crate) fn enforce_classical_message_intake(
     message: &crate::cross_domain::message::CrossDomainMessage,
     alarm: &crate::security::quantum_canary::QuantumAlarmState,
     anchored_budlum_height: Option<u64>,
     current_block_height: u64,
 ) -> Result<(), String> {
+    if !crate::security::alarm_effects::cross_domain_value_open(alarm) {
+        return Err(
+            "a hash break has stopped the intake of cross-domain messages of every class".into(),
+        );
+    }
     if message.source_quantum_class == Some(crate::crypto::facts::QuantumClass::Classical) {
         use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
         match classical_intake(alarm) {
@@ -1071,7 +1069,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1096,7 +1093,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
     /// # Errors
@@ -1142,7 +1138,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1167,7 +1162,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         };
         state.load_from_storage()?;
         Ok(state)
@@ -1223,7 +1217,6 @@ impl AccountState {
             pool_deposit_rows: BTreeMap::new(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1248,7 +1241,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -1365,7 +1357,6 @@ impl AccountState {
             pool_deposit_rows: snapshot.pool_deposit_rows.clone().unwrap_or_default(),
             settlement: snapshot.settlement.clone().unwrap_or_default(),
             base_fee: snapshot.base_fee,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1406,7 +1397,6 @@ impl AccountState {
             // restored rather than started fresh; a snapshot from before the
             // field existed restores as empty, which is what it was.
             proof_market: snapshot.proof_market.clone().unwrap_or_default(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -1777,7 +1767,7 @@ impl AccountState {
 
     /// Bond `amount` from the account's balance into the Relayer role. The
     /// Bond remains locked but slashable until the relayer begins unbonding.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     pub fn bond_relayer(
         &mut self,
         address: &Address,
@@ -1800,7 +1790,7 @@ impl AccountState {
     /// # Errors
     ///
     /// A message naming the rule that refused; the registry is unchanged.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     pub fn register_relayed_cross_domain_message(
         &mut self,
         signer: &Address,
@@ -1852,7 +1842,7 @@ impl AccountState {
                 .observed(message.source_domain)
                 .quantum_class()
                 .unwrap_or_else(|| {
-                    crate::settlement::pq_anchor::domain_quantum_class(&source_domain.kind)
+                    crate::settlement::domains::domain_quantum_class(&source_domain.kind)
                 }),
         );
         if message.source_quantum_class != derived {
@@ -2110,9 +2100,13 @@ impl AccountState {
         amount: u64,
     ) -> Result<u64, crate::registry::RegistryError> {
         // STORAGE_OPERATOR (5) and CONTENT_VALIDATOR (9) are reserved ids: the
-        // validator who stores content is the validator .
+        // validator who stores content is the validator. WORK_VALIDATOR (10)
+        // seats lane B of locked dual finality, whose seat table admits a bond
+        // only together with the hash-based key it signs with, and only for an
+        // address with no lane A seat; a bare bond here would seat neither.
         if role == crate::registry::role::roles::STORAGE_OPERATOR
             || role == crate::registry::role::roles::CONTENT_VALIDATOR
+            || role == crate::registry::role::roles::WORK_VALIDATOR
         {
             return Err(crate::registry::RegistryError::UnsupportedRole { role });
         }
@@ -2137,9 +2131,10 @@ impl AccountState {
             roles::ATTESTER => {
                 self.registry.register_attester(*address, amount, epoch)?;
             }
-            // DeEd participant roles: permissionless
+            // Education domain seats: permissionless
             // seats at the same floor; the artifact bytes live in B.U.D.
-            crate::deed::roles::INDUSTRY_SPONSOR | crate::deed::roles::RESEARCH_CONTRIBUTOR => {
+            crate::education_domain::ROLE_INDUSTRY_SPONSOR
+            | crate::education_domain::ROLE_RESEARCH_CONTRIBUTOR => {
                 self.registry.register(*address, role, amount, epoch)?;
             }
             other => {
@@ -2265,7 +2260,7 @@ impl AccountState {
             .max(1);
         let mut signers = std::collections::BTreeSet::new();
         for (address, validator) in &self.validators {
-            let needed = if validator.filiz.is_some() {
+            let needed = if validator.leader_election.is_some() {
                 full_floor
             } else {
                 base_floor
@@ -2335,7 +2330,7 @@ impl AccountState {
         )
     }
 
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     pub fn get_total_stake(&self) -> u64 {
         let total = self
             .validators
@@ -2348,7 +2343,7 @@ impl AccountState {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
     /// The total leader-election and finality weight of the eligible
-    /// validators: stake plus Mikoriza restaked weight.
+    /// validators: stake plus shared security restaked weight.
     #[must_use]
     pub fn get_total_voting_weight(&self) -> u64 {
         let total = self
@@ -2378,7 +2373,6 @@ impl AccountState {
         for validator in validators {
             if !validator.is_consensus_ready()
                 || !validator.verify_pop_is_valid(chain_id)
-                || schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_err()
                 || crate::crypto::primitives::PqKeyPair::validate_public_key(
                     &validator.pq_public_key,
                 )
@@ -2397,7 +2391,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                Some(&validator.vrf_public_key),
                 &validator.bls_public_key,
                 &validator.pop_signature,
                 &validator.pq_public_key,
@@ -2506,39 +2499,6 @@ impl AccountState {
         )
     }
 
-    /// Legacy EIP-1559 distribution preview retained for API compatibility.
-    ///
-    /// This method is deliberately side-effect free. The live flat-fee protocol
-    /// Rejects `priority_fee`, and `Executor::apply_block_checked` is the only
-    /// Authority that credits `fee - metabolic_burn` to the block producer.
-    pub fn distribute_block_fees(
-        &mut self,
-        _proposer: &Address,
-        _treasury: Option<&Address>,
-        txs: &[&Transaction],
-    ) -> Vec<crate::chain::fee_market::FeeDistribution> {
-        let mut distributions = Vec::with_capacity(txs.len());
-        let treasury_rate = crate::chain::fee_market::DEFAULT_TREASURY_RATE_PPM;
-
-        for tx in txs {
-            let bid = tx.fee_bid();
-            // Gas_used defaults to 1 for simple tx (fee is flat, not gas-based)
-            let gas_used = 1u64;
-
-            if let Ok(dist) = crate::chain::fee_market::distribute_fee(
-                bid,
-                self.base_fee,
-                gas_used,
-                treasury_rate,
-            ) {
-                distributions.push(dist);
-            }
-        }
-
-        self.fee_distributions = distributions.clone();
-        distributions
-    }
-
     /// Hold the ML-DSA-65 half of a V7 validator transaction to the key the
     /// validator registered.
     ///
@@ -2559,7 +2519,7 @@ impl AccountState {
     ///
     /// A message naming the mismatch, or the refusal of an unregistered
     /// validator transaction.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the key-config doors (wiring pending).
     pub fn check_validator_v7_binding(&self, tx: &Transaction) -> Result<(), String> {
         let Some(pq) = tx.v7_validator_pq_key() else {
             return Ok(());
@@ -3251,7 +3211,11 @@ impl AccountState {
                 if validator.active {
                     return Err("Active validator key rotation is forbidden".into());
                 }
-                registration.validate(tx.from, tx.chain_id)?;
+                crate::consensus::registration::verify_consensus_keys(
+                    registration,
+                    tx.from,
+                    tx.chain_id,
+                )?;
             }
             TransactionType::Redelegate {
                 from_validator,
@@ -3281,20 +3245,21 @@ impl AccountState {
                     return Err("Claiming rewards needs a validator".into());
                 }
             }
-            TransactionType::RegisterFiliz { commitment, length } => {
+            TransactionType::RegisterHashChainElection { commitment, length } => {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(
-                        "Filiz registration requires zero amount/recipient and empty data".into(),
+                        "Election registration requires zero amount/recipient and empty data"
+                            .into(),
                     );
                 }
                 let validator = self
                     .validators
                     .get(&tx.from)
-                    .ok_or_else(|| "Only a validator can register a Filiz Chain".to_string())?;
-                let mut probe = validator.filiz.clone().unwrap_or_default();
+                    .ok_or_else(|| "Only a validator can register a election chain".to_string())?;
+                let mut probe = validator.leader_election.clone().unwrap_or_default();
                 probe
                     .register(tx.from.0, commitment, length, self.epoch_index)
-                    .map_err(|e| format!("Filiz registration refused: {e:?}"))?;
+                    .map_err(|e| format!("Election registration refused: {e:?}"))?;
             }
             TransactionType::AiOperatorBond => {
                 let required = self.required_ai_bond(tx.chain_id);
@@ -3461,7 +3426,7 @@ impl AccountState {
                 }
             }
             TransactionType::StateUpdate { .. } => {
-                // /: commitment nonce writes are applied by the
+                // Commitment nonce writes are applied by the
                 // settlement door, beside the finality proof they follow.
                 return Err(
                     "State update transactions are retired: commitment nonce writes are \
@@ -4014,18 +3979,18 @@ impl AccountState {
         seat: &crate::validators::SeatFields,
         chain_id: u64,
     ) -> Result<(), crate::validators::ValidatorError> {
-        crate::core::transaction::ConsensusKeyRegistration {
+        let registration = crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: seat.vrf_key.clone(),
+            leader_commitment: seat.leader_commitment,
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
             pq_public_key: seat.pq_vote_key.clone(),
-        }
-        .validate(*owner, chain_id)
-        .map_err(|message| crate::validators::ValidatorError {
-            code: "validator_seat_keys_invalid",
-            message,
-        })
+        };
+        crate::consensus::registration::verify_consensus_keys(&registration, *owner, chain_id)
+            .map_err(|error| crate::validators::ValidatorError {
+                code: "validator_seat_keys_invalid",
+                message: error.to_string(),
+            })
     }
 
     /// Put a Full validator into the consensus set: keys, stake, readiness and
@@ -4056,7 +4021,7 @@ impl AccountState {
         {
             return Err("leader commitment epoch or chain length out of range".into());
         }
-        let mut leader_reg = crate::consensus::filiz::FilizRegistration::default();
+        let mut leader_reg = crate::consensus::hash_chain_election::ElectionRegistration::default();
         leader_reg
             .register(
                 owner.0,
@@ -4072,15 +4037,14 @@ impl AccountState {
             .validators
             .get_mut(&owner)
             .ok_or_else(|| "the validator was not created".to_string())?;
-        validator.vrf_public_key = seat.vrf_key.clone();
         validator.bls_public_key = bls_key.to_vec();
         validator.pop_signature = bls_pop.to_vec();
         validator.pq_public_key = seat.pq_vote_key.clone();
+        validator.leader_election = Some(leader_reg);
         validator.active = validator.stake >= floor
             && validator.is_consensus_ready()
             && validator.verify_pop_is_valid(chain_id)
             && !validator.jailed;
-        validator.filiz = Some(leader_reg);
         self.sync_validator_registration_with_floor(&owner, floor);
         self.keys_dirty = true;
         Ok(())
@@ -4153,16 +4117,17 @@ impl AccountState {
 
     pub fn advance_epoch(&mut self, current_timestamp: u128, chain_id: u64) {
         let total_stake = self.get_total_stake();
-        let quorum_pct = 33; // 33% stake required for quorum
+        // The work lane's bond registry is not part of the account state
+        // yet: its eligible weight is zero, which no certificate can form
+        // over either, so the condition on it holds vacuously until then.
+        let work_total = 0;
 
         let current_epoch = self.epoch_index;
         let mut to_execute = Vec::new();
 
         for proposal in &mut self.governance.proposals {
-            if proposal.status == crate::core::governance::ProposalStatus::Active
-                && current_epoch >= proposal.end_epoch
-            {
-                proposal.finalize(total_stake, quorum_pct, current_epoch);
+            if proposal.status == crate::core::governance::ProposalStatus::Active {
+                proposal.finalize(total_stake, work_total, current_epoch);
             }
             if proposal.status == crate::core::governance::ProposalStatus::Passed
                 && proposal.activation_ready(current_epoch)
@@ -4172,7 +4137,7 @@ impl AccountState {
         }
 
         for proposal in to_execute {
-            self.execute_proposal(&proposal);
+            self.execute_proposal_on_chain(&proposal, chain_id);
             if let Some(p) = self.governance.find_proposal_mut(proposal.id) {
                 p.status = crate::core::governance::ProposalStatus::Executed;
             }
@@ -4215,7 +4180,7 @@ impl AccountState {
             }
         }
 
-        // Mikoriza weights move only here, at the boundary.
+        // shared security weights move only here, at the boundary.
         let shared_security = crate::core::chain_config::shared_security_for_chain_id(chain_id);
         crate::settlement::shared_security::apply_restaked_weights(self, &shared_security);
 
@@ -4335,8 +4300,22 @@ impl AccountState {
         }
     }
 
+    /// Apply a proposal under the default network profile (unknown chain
+    /// id), for tests that drive one proposal outside an epoch transition.
+    #[cfg(test)]
     pub(crate) fn execute_proposal(&mut self, proposal: &crate::core::governance::Proposal) {
+        self.execute_proposal_on_chain(proposal, 0);
+    }
+
+    pub(crate) fn execute_proposal_on_chain(
+        &mut self,
+        proposal: &crate::core::governance::Proposal,
+        chain_id: u64,
+    ) {
         use crate::core::governance::ProposalType;
+        let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(chain_id);
+        let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(chain_id);
+        let current_epoch = self.epoch_index;
         match &proposal.p_type {
             ProposalType::ChangeBaseFee(new_fee) => {
                 // Clamp to protocol bounds (never accept unbounded fee).
@@ -4674,6 +4653,107 @@ impl AccountState {
                     }
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
+            }
+            ProposalType::SetSchemeStatus { scheme, status } => {
+                let outcome = crate::crypto::scheme::SchemeStatus::from_byte(*status)
+                    .ok_or_else(|| "not a status byte".to_string())
+                    .and_then(|to| {
+                        self.scheme_transition_by_decision(
+                            crate::crypto::scheme::SchemeId(*scheme),
+                            to,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                log_ldf_decision("SetSchemeStatus", outcome);
+            }
+            ProposalType::SetMinimumPolicyRule(rule) => {
+                let outcome = self.governance.ldf.set_minimum_rule(*rule);
+                log_ldf_decision("SetMinimumPolicyRule", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetLaneParameter { param, value } => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .set_lane_param(*param, *value, epoch_len, slot_ms);
+                log_ldf_decision("SetLaneParameter", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetEvidenceMode { mode, evidence } => {
+                let outcome =
+                    self.governance
+                        .ldf
+                        .set_evidence_mode(*mode, evidence.as_ref(), current_epoch);
+                log_ldf_decision("SetEvidenceMode", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::ActivateProofParameterSet {
+                set_id,
+                verifier_key_digest,
+            } => {
+                let outcome = self.governance.ldf.activate_proof_set(
+                    *set_id,
+                    *verifier_key_digest,
+                    current_epoch,
+                );
+                log_ldf_decision(
+                    "ActivateProofParameterSet",
+                    outcome.map_err(|e| e.to_string()),
+                );
+            }
+            ProposalType::RegisterNativeLaneKind {
+                kind,
+                class,
+                scheme,
+            } => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .register_lane_kind(*kind, *class, *scheme);
+                log_ldf_decision("RegisterNativeLaneKind", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetClassicalCutoff {
+                scheme,
+                deprecated_epoch,
+                disabled_epoch,
+            } => {
+                let outcome = self.governance.ldf.set_classical_cutoff(
+                    *scheme,
+                    *deprecated_epoch,
+                    *disabled_epoch,
+                    current_epoch,
+                );
+                log_ldf_decision("SetClassicalCutoff", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::UpgradeProtocolVersion(upgrade) => {
+                let outcome = self
+                    .governance
+                    .ldf
+                    .upgrade_protocol(*upgrade, current_epoch);
+                log_ldf_decision("UpgradeProtocolVersion", outcome.map_err(|e| e.to_string()));
+            }
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks,
+                epoch_blob_ttl_epochs,
+                sample_openings,
+            } => {
+                let outcome = self.governance.ldf.set_witness_archive(
+                    *retention_blocks,
+                    *epoch_blob_ttl_epochs,
+                    *sample_openings,
+                    epoch_len,
+                    slot_ms,
+                );
+                log_ldf_decision(
+                    "SetWitnessArchiveParameters",
+                    outcome.map_err(|e| e.to_string()),
+                );
+            }
+            ProposalType::SetBridgeCeiling { domain_id, .. } => {
+                // Applied by the executor's `GovernanceAction::SetBridgeCeiling`
+                // arm, inside block execution. A second writer here would
+                // install the same vote twice on two different paths.
+                tracing::warn!(
+                    "SetBridgeCeiling for domain {domain_id} reached execute_proposal; \
+                     the ceiling is installed by the GovernanceAction path"
+                );
             }
         }
     }
@@ -5879,15 +5959,14 @@ impl AccountState {
         )
     }
 
-    /// Move a scheme one rung because the cold committee signed an emergency
-    /// record.
+    /// Move a scheme one rung by a protocol decision (two thirds of each
+    /// lane). The ldf-v1 domain is never disabled.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_transition_from_cold_committee(
+    /// forward or would disable the ldf-v1 domain.
+    pub fn scheme_transition_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
@@ -5895,25 +5974,7 @@ impl AccountState {
         self.scheme_registry.transition_scheme(
             id,
             to,
-            crate::crypto::scheme::TransitionSource::ColdCommittee,
-        )
-    }
-
-    /// Open a `Reserved` scheme by an ordinary governance decision. The only
-    /// step governance may take is `Reserved -> Active`.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::crypto::scheme::SchemeError`] when the scheme is not `Reserved`.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_activate_by_governance(
-        &mut self,
-        id: crate::crypto::scheme::SchemeId,
-    ) -> Result<(), crate::crypto::scheme::SchemeError> {
-        self.scheme_registry.transition_scheme(
-            id,
-            crate::crypto::scheme::SchemeStatus::Active,
-            crate::crypto::scheme::TransitionSource::Governance,
+            crate::crypto::scheme::TransitionSource::ProtocolDecision,
         )
     }
 
@@ -6213,22 +6274,21 @@ impl AccountState {
             // See `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha2(
                 &mut h,
-                Some(&val.vrf_public_key),
                 &val.bls_public_key,
                 &val.pop_signature,
                 &val.pq_public_key,
             );
-            // Only once it is non-zero, so a chain without Mikoriza keeps its
+            // Only once it is non-zero, so a chain without shared security keeps its
             // pinned roots.
             if val.restaked_weight != 0 {
                 h.update(b"restaked_weight_v1");
                 h.update(val.restaked_weight.to_le_bytes());
             }
-            // Same rule: only a validator that registered a Filiz Chain adds
+            // Same rule: only a validator that registered a election chain adds
             // the field, length-prefixed.
-            if let Some(filiz) = &val.filiz {
-                let encoded = bincode::serialize(filiz).unwrap_or_default();
-                h.update(b"filiz_v1");
+            if let Some(leader_election) = &val.leader_election {
+                let encoded = bincode::serialize(leader_election).unwrap_or_default();
+                h.update(b"leader_election_v1");
                 h.update((encoded.len() as u64).to_le_bytes());
                 h.update(&encoded);
             }
@@ -6317,10 +6377,6 @@ impl AccountState {
         if !self.proof_market.is_empty() {
             final_hasher.update(b"proof_market_v1");
             final_hasher.update(self.proof_market.root());
-        }
-        if !self.unification.is_empty() {
-            final_hasher.update(b"unification_v1");
-            final_hasher.update(self.unification.state_root());
         }
         if !self.bns_registry.is_empty() {
             final_hasher.update(b"bns_v1");
@@ -6731,6 +6787,15 @@ mod redelegation_and_claim_tests {
         assert_eq!(state.get_balance(&addr(9)), 442);
         assert!(state.claim_delegator_rewards(&addr(9), &addr(1)).is_err());
         assert_eq!(state.get_balance(&addr(9)), 442);
+    }
+}
+
+/// Log the outcome of an LDF decision. A refused decision changes nothing:
+/// the vote passed, but the state the code guards stays inside its bounds.
+fn log_ldf_decision(kind: &str, outcome: Result<(), String>) {
+    match outcome {
+        Ok(()) => tracing::info!("Executing Governance: {kind} applied"),
+        Err(e) => tracing::warn!("Rejecting {kind}: {e}"),
     }
 }
 
@@ -7258,48 +7323,6 @@ mod tests {
         assert!(err.contains("max_fee == fee"));
     }
 
-    #[test]
-    fn legacy_eip_preview_has_no_balance_side_effects() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let distributions = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(distributions.len(), 1);
-        assert_eq!(distributions[0].base_fee_burned, 10);
-        assert_eq!(distributions[0].priority_fee_to_proposer, 5);
-        assert_eq!(state.get_balance(&proposer), 0);
-    }
-
-    #[test]
-    fn legacy_eip_preview_cannot_mint_tip() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let proposer_before = state.get_balance(&proposer);
-        let _ = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(state.get_balance(&proposer), proposer_before);
-    }
-
-    /// A start-up add must not reset a slashed validator to an
-    /// active one with stake 1.
     #[test]
     fn ensure_validator_keeps_a_stored_validator() {
         let validator = test_addr_from_byte(9u8);
@@ -8325,6 +8348,161 @@ mod tests {
     }
 
     #[test]
+    fn the_ldf_proposal_types_change_the_decision_state_inside_its_bounds() {
+        use crate::core::governance::{Proposal, ProposalType};
+        use crate::crypto::scheme::{SchemeId, SchemeStatus};
+        use crate::ldf::evidence_mode::LdfEvidenceMode;
+        use crate::ldf::params::LaneParam;
+        use crate::ldf::policy::{LaneKindClass, MinimumPolicyRule, ProtocolUpgrade};
+
+        let mut state = AccountState::new();
+        state.epoch_index = 5;
+        let proposer = test_addr_from_byte(4u8);
+        let root_before = state.governance.root();
+        let mut id = 0;
+        let mut apply = |state: &mut AccountState, p_type: ProposalType| {
+            id += 1;
+            state.execute_proposal(&Proposal::new(id, proposer, p_type, 0, 10));
+        };
+
+        apply(
+            &mut state,
+            ProposalType::SetLaneParameter {
+                param: LaneParam::WorkCommitteeSeats,
+                value: 64,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::WorkCommitteeSeats),
+            64
+        );
+        assert_ne!(state.governance.root(), root_before);
+        apply(
+            &mut state,
+            ProposalType::SetLaneParameter {
+                param: LaneParam::WorkCommitteeSeats,
+                value: 1,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::WorkCommitteeSeats),
+            64,
+            "a value outside the coded bounds changes nothing"
+        );
+
+        apply(
+            &mut state,
+            ProposalType::SetMinimumPolicyRule(MinimumPolicyRule {
+                live_hash: false,
+                ..MinimumPolicyRule::default()
+            }),
+        );
+        assert!(state.governance.ldf.minimum_rule.live_hash);
+
+        apply(
+            &mut state,
+            ProposalType::ActivateProofParameterSet {
+                set_id: 1,
+                verifier_key_digest: [7; 32],
+            },
+        );
+        apply(
+            &mut state,
+            ProposalType::SetEvidenceMode {
+                mode: LdfEvidenceMode::Shadow,
+                evidence: None,
+            },
+        );
+        assert_eq!(state.governance.ldf.evidence.mode, LdfEvidenceMode::Shadow);
+        apply(
+            &mut state,
+            ProposalType::SetEvidenceMode {
+                mode: LdfEvidenceMode::Proven,
+                evidence: None,
+            },
+        );
+        assert_eq!(
+            state.governance.ldf.evidence.mode,
+            LdfEvidenceMode::Shadow,
+            "proven without evidence is refused"
+        );
+
+        apply(
+            &mut state,
+            ProposalType::RegisterNativeLaneKind {
+                kind: 3,
+                class: LaneKindClass::WorkCommittee,
+                scheme: SchemeId::LMS_SHA256_M32_H20_W8.0,
+            },
+        );
+        assert!(state.governance.ldf.lane_kinds.contains_key(&3));
+
+        apply(
+            &mut state,
+            ProposalType::SetClassicalCutoff {
+                scheme: SchemeId::BLS12381_MINSIG.0,
+                deprecated_epoch: 100,
+                disabled_epoch: 200,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .classical_status(SchemeId::BLS12381_MINSIG.0, 150),
+            Some(SchemeStatus::Deprecated)
+        );
+
+        apply(
+            &mut state,
+            ProposalType::UpgradeProtocolVersion(ProtocolUpgrade {
+                version: 2,
+                activation_epoch: 50,
+                artifact_digest: [3; 32],
+            }),
+        );
+        assert_eq!(state.governance.ldf.protocol.map(|p| p.version), Some(2));
+
+        apply(
+            &mut state,
+            ProposalType::SetWitnessArchiveParameters {
+                retention_blocks: 200_000,
+                epoch_blob_ttl_epochs: 2_000,
+                sample_openings: 32,
+            },
+        );
+        assert_eq!(
+            state
+                .governance
+                .ldf
+                .lane_params
+                .get(LaneParam::SampleOpenings),
+            32
+        );
+
+        apply(
+            &mut state,
+            ProposalType::SetSchemeStatus {
+                scheme: SchemeId::LDF_V1.0,
+                status: SchemeStatus::Disabled.to_byte(),
+            },
+        );
+        assert_ne!(
+            state.scheme_registry.scheme_status(SchemeId::LDF_V1),
+            Some(SchemeStatus::Disabled),
+            "the LDF domain is never disabled"
+        );
+    }
+
+    #[test]
     fn governance_parameter_update_waits_for_activation_epoch() {
         use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
 
@@ -8722,16 +8900,18 @@ mod c3_validator_readiness_tests {
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
         assert_eq!(missing.len(), 4);
-        assert!(missing.contains(&"vrf_public_key"));
+        assert!(missing.contains(&"leader_commitment"));
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
         assert!(missing.contains(&"pq_public_key"));
     }
 
     #[test]
-    fn c3_validator_with_vrf_and_bls_still_needs_pq() {
+    fn a_validator_with_leader_commitment_and_bls_still_needs_pq() {
         let mut v = Validator::new(test_addr(2), 2000);
-        v.vrf_public_key = vec![1, 2, 3, 4];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = vec![5, 6, 7, 8];
         assert!(!v.has_consensus_keys());
         assert!(v.missing_consensus_keys().contains(&"pq_public_key"));
@@ -8740,7 +8920,9 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_validator_missing_only_bls() {
         let mut v = Validator::new(test_addr(3), 3000);
-        v.vrf_public_key = vec![1, 2, 3];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
         assert_eq!(missing.len(), 3);
@@ -8752,7 +8934,9 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_fully_ready_validator() {
         let mut v = Validator::new(test_addr(4), 4000);
-        v.vrf_public_key = vec![1; 32];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = vec![2; 48];
         v.pop_signature = vec![3; 64];
         v.pq_public_key = vec![4; 32];
@@ -8766,7 +8950,9 @@ mod c3_validator_readiness_tests {
         let bls = crate::crypto::primitives::BlsKeypair::generate().unwrap();
         let addr = test_addr(5);
         let mut v = Validator::new(addr, 5000);
-        v.vrf_public_key = vec![1; 32];
+        v.leader_election = Some(crate::consensus::hash_chain_election::idle_registration(
+            v.address.0,
+        ));
         v.bls_public_key = bls.public_key.clone();
         v.pop_signature = bls.generate_pop(DEFAULT_CHAIN_ID, &addr);
         // Has_consensus_keys also requires the PQ key (see c3_fully_ready_validator);
@@ -9067,7 +9253,10 @@ mod validator_v7_binding_tests {
         let public = key.public_key().expect("public");
         let registration = crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: Vec::new(),
+            leader_commitment: crate::validators::LeaderCommitment {
+                commitment: [0u8; 32],
+                length: 0,
+            },
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             pq_public_key: public.pq.clone(),
