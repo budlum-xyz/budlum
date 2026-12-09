@@ -2,30 +2,16 @@ name: Supply Chain Extra (udeps + geiger)
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   # Both jobs here are required checks on main. A required check that never
   # runs on a pull request leaves every PR permanently "expected" and
   # unmergeable, so this has to fire on PRs too. The path filter is gone for
   # the same reason: a filtered-out run reports nothing rather than success,
   # which branch protection reads as still-waiting.
-  # Heavy battery. It runs on pull requests to `main` (the PR that merges the
-  # stack), on the schedule and on demand. A stacked pull request (base
-  # `testnet-quantum` or `testnet`) runs the PR gates in ci.yml,
-  # security-audit.yml, semgrep.yml and the other light workflows, and skips the
-  # jobs of this file through the job-level condition: GitHub evaluates the
-  # `branches` filter of a stacked pull request against the root of the stack,
-  # so the filter alone does not keep it out. This keeps one push from queueing
-  # more work than the shared runner pool can finish before the next push cancels it.
-  #
-  # 2026-11-27: `testnet-50` was added to this trigger and to the job
-  # condition(s) below. It was a delivery base with an open pull request into
-  # it, and the condition named only `main` and `consensus-of-consensuses`, so
-  # the job(s) of this file reported `skipped` there. GitHub counts a skipped
-  # job as a passing check, so the branch looked gated and was not. The gate
-  # `ci-full-battery-parity` now fails when a branch listed in
-  # `.github/workflows/ci-full-battery-branches.txt` is left out of either place.
+  # Heavy battery. It runs on pull requests into a branch listed in
+  # `.github/ci-full-battery-branches.txt`, on demand and on pushes to `main`.
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-50]
+    branches: [main]
   schedule:
     # Weekly hygiene scan (effects of cargo update + new deps)
     - cron: '17 16 * * 3' # Wednesday 16:17 UTC
@@ -34,18 +20,17 @@ on:
 # Read-only.
 concurrency:
   group: supply-chain-extra-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   udeps:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: "Udeps: the unused dependency gate"
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -104,11 +89,10 @@ jobs:
           cargo run --release --manifest-path ../xtask/gates/Cargo.toml -- udeps /tmp/udeps2.txt
 
   geiger:
-    # Heavy battery: a pull request whose base is `testnet-quantum` or `testnet`
-    # does not start this job; a pull request into a delivery base listed in
-    # `.github/workflows/ci-full-battery-branches.txt` always does. See the note
-    # at the top of the file; the gate is `ci-full-battery-parity`.
-    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main","consensus-of-consensuses","testnet-50"]'), github.event.pull_request.base.ref) }}
+    # Heavy battery: a pull request into a base listed in
+    # `.github/ci-full-battery-branches.txt` always starts this job; the gate
+    # `ci-full-battery-parity` keeps this condition and that list in step.
+    if: ${{ github.event_name != 'pull_request' || contains(fromJSON('["main"]'), github.event.pull_request.base.ref) }}
     name: "Geiger: unsafe visibility (the first-party 0 evidence layer)"
     runs-on: ubuntu-latest
     permissions:
@@ -212,7 +196,7 @@ jobs:
             sarif cargo-geiger /tmp/geiger-all.txt cargo-geiger.sarif
       - name: Upload cargo-geiger SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: cargo-geiger.sarif
           category: cargo-geiger

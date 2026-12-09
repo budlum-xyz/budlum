@@ -1,8 +1,8 @@
 # deny.toml: the Budlum Core supply chain gate
 #
 # This file is a required CI gate through `cargo deny check` (strict mode:
-# a failing gate from day one; NO loosening). Its counterpart on the BudZero side
-# is budzero/deny.toml; the two graphs are checked in separate matrix steps.
+# a failing gate from day one; NO loosening). The BudZero workspace is checked
+# against `.quality/deny.toml` too, in a matrix step of its own.
 #
 # Schema: cargo-deny 0.20+ (the old keys were removed).
 # In the modern semantics every licence NOT on the `allow` list is an automatic FAIL
@@ -107,7 +107,6 @@ skip = [
     { crate = "cipher@0.4.4", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "cpufeatures@0.2.17", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "crypto-common@0.1.7", reason = "transitive major-semver split across pinned upstream ecosystems" },
-    { crate = "curve25519-dalek@4.1.3", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "digest@0.10.7", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "ed25519@2.2.3", reason = "transitive major-semver split across pinned upstream ecosystems" },
     { crate = "ed25519-dalek@2.2.0", reason = "transitive major-semver split across pinned upstream ecosystems" },
@@ -180,8 +179,8 @@ allow-git = ["https://github.com/libp2p/rust-libp2p"]
 # as an artifact. The job came back green and not a single advisory name appeared
 # in the log.
 #
-# Somut bedeli: RUSTSEC-2024-0380 (`pqcrypto-dilithium` - `pqcrypto-mldsa`
-# was superseded by) sits on the mainnet default PQ signature path. The decision
+# Somut bedeli: RUSTSEC-2024-0380 (the round-3 PQClean signature crate that
+# `pqcrypto-mldsa` superseded) sits on the mainnet default PQ signature path. The decision
 # was made and is recorded with its reason in `osv-scanner.toml`; even so
 # it never appeared on the cargo audit side in any run. Of the two tools scanning the
 # same tree only one result was readable - the visibility the "warn, no fail" decision
@@ -209,13 +208,4 @@ ignore = [
     # Before adding an entry here: upgrade the dependency. An exception needs a
     # reachability proof locked by a test in src/tests/advisory_reachability.rs,
     # not a note.
-    # RUSTSEC-2026-0620 - curve25519-dalek 4.1.3, the lock schnorrkel 0.11.5
-    # keeps (`^4.1.3`, and 0.11.5 is the newest release). The 5.1.0 line this
-    # repository pins directly is patched and taken; this entry is only for the
-    # schnorrkel lock, and the reachability proof is the same test the root
-    # config cites: src/tests/advisory_reachability.rs::
-    # curve25519_avx512_backend_is_never_selected - no build may select the
-    # AVX-512 backend, which is the advisory's own workaround. See
-    # .quality/deny.toml for the full argument.
-    "RUSTSEC-2026-0620",
 ]
