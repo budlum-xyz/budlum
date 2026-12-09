@@ -20,10 +20,10 @@
 //! 2 952, 2 824, 2 696 and 2 568 bytes.
 //!
 //! The name reads as the three rules above: **B**lock-bound, **U**se-once,
-//! **D**erived **L**eaf. The scheme was called BPQS-2 until 2026-12-06. The
-//! rename moved its domain tags from `BDLM_BPQS2_*` to `BDLM_BUDL_*`, so no
-//! signature, seed or known-answer vector of the old name carries over.
-//! Not to be confused with BudL, the BudZero programming language (`.bud`).
+//! **D**erived **L**eaf. Domain tags are `BDLM_BUDL_*`; each earlier tag
+//! namespace is retired, so no signature, seed or known-answer vector of it
+//! carries over. Not to be confused with BudL, the BudZero programming
+//! language (`.bud`).
 //!
 //! The security argument is in `SECURITY-ARGUMENT.md`. It is written as an
 //! obligation: the reduction is adapted from the published line for the
