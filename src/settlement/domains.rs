@@ -95,7 +95,7 @@ pub enum SettlementTx {
     /// Register an `AppBinding` application, move value into its mirror, prove a
     /// claim, or use the `AppBinding` relayer-intent adapter.
     AppBinding(Box<crate::settlement::app_binding::AppBindingTx>),
-    /// Name a Mikoriza registrar or record a proven restaking allocation.
+    /// Name a shared security registrar or record a proven restaking allocation.
     SharedSecurity(Box<crate::settlement::shared_security::SharedSecurityTx>),
     /// Carry a cross-domain message one domain emitted into the settlement
     /// message registry, proven against the event root of an accepted
@@ -195,7 +195,7 @@ fn deliver_message(
                 .domains
                 .observed(message.source_domain)
                 .quantum_class()
-                .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind))
+                .unwrap_or_else(|| domain_quantum_class(&domain.kind))
         });
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
@@ -308,6 +308,23 @@ pub enum CommitmentOutcome {
     /// The commitment contradicted the domain's committed history and the
     /// domain was frozen. The reason names the conflict.
     Frozen(String),
+}
+
+/// The quantum class of one domain by its consensus kind: the composite
+/// classical plus post-quantum blocks of `PoS`, BFT and `PoA` are lattice based,
+/// proof of work and zk proofs are hash based, and a kind the node cannot
+/// assess counts as classical (the weakest reading, never the strongest).
+#[must_use]
+pub const fn domain_quantum_class(
+    kind: &crate::domain::ConsensusKind,
+) -> crate::crypto::facts::QuantumClass {
+    use crate::crypto::facts::QuantumClass;
+    use crate::domain::ConsensusKind;
+    match kind {
+        ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::PoA => QuantumClass::Lattice,
+        ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
+        _ => QuantumClass::Classical,
+    }
 }
 
 /// The shape rules every domain registration passes, genesis bootstrap
@@ -2428,6 +2445,8 @@ fn execute_object_layer_tx(
 /// intents whenever the universal finality certificate covers `source_domain`
 /// or `target_domain`.
 ///
+/// - A hash break refuses every route, covered or not: no digest on it can be
+///   told apart from a forgery.
 /// - Any covered leg whose certificate verdict is `Pending` or `Refuted` is
 ///   refused fail-closed ("Pending domain legs are never taken").
 /// - Every covered leg's route guarantee is composed via
@@ -2441,6 +2460,11 @@ fn enforce_relayer_route_finality_and_ceiling(
     target_domain: u32,
     amount_atoms: u128,
 ) -> Result<(), SettlementTxError> {
+    if !crate::security::alarm_effects::cross_domain_value_open(state.settlement.quantum.alarm()) {
+        return Err(SettlementTxError::Refused(format!(
+            "a hash break has stopped cross-domain value from domain {source_domain} to {target_domain}"
+        )));
+    }
     let Some(cert) = state
         .settlement
         .universal_finality_certificate(state.current_block_height)
@@ -5400,6 +5424,35 @@ mod tests {
             restrict_err.contains("stopped the intake"),
             "got: {restrict_err}"
         );
+
+        // A hash break stops every class, the post-quantum ones included, and
+        // the curve levels it leaves untouched do not reopen it.
+        let hash_break = alarm_with(&[CanaryId::HashSha3]);
+        for class in [
+            QuantumClass::Classical,
+            QuantumClass::Lattice,
+            QuantumClass::Hash,
+        ] {
+            let mut any_class = msg.clone();
+            any_class.source_quantum_class = Some(class);
+            let err = crate::core::account::enforce_classical_message_intake(
+                &any_class,
+                &hash_break,
+                Some(1),
+                10_000_000,
+            )
+            .expect_err("a hash break must stop every class");
+            assert!(err.contains("hash break"), "{class:?}: {err}");
+            let mut pq_open = any_class.clone();
+            pq_open.source_quantum_class = Some(QuantumClass::Hash);
+            assert!(crate::core::account::enforce_classical_message_intake(
+                &pq_open,
+                &restrict,
+                Some(1),
+                10_000_000,
+            )
+            .is_ok());
+        }
     }
 
     #[test]
