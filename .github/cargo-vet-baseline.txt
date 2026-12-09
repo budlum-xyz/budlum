@@ -1,7 +1,7 @@
 399
 #
 # 2026-12-07: 405 -> 399. Dropped stale dependencies no longer pulled by any
-# of the three lockfiles after the dual-lane finality merge (BPQS-2 crate
+# of the three lockfiles after the dual-lane finality merge (BUDL crate
 # retirement and PQ anchor/cold-committee removal).
 # ---------------------------------------------------------------------------
 # cargo-vet ratchet baseline: the number of unvetted dependencies.
