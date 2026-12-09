@@ -3442,7 +3442,7 @@ impl Blockchain {
                 // RFC 9380 PoP + PQ are all mandatory for the same stake set.
                 let entry = ValidatorEntry {
                     address: v.address,
-                    // Finality weight: stake plus Mikoriza restaked weight.
+                    // Finality weight: stake plus shared security restaked weight.
                     stake: v.voting_weight(),
                     bls_public_key: v.bls_public_key.clone(),
                     pop_signature: v.pop_signature.clone(),
@@ -13815,7 +13815,6 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     blockchain.state.add_validator(alice_pub, 10_000);
     if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
         v.leader_election = Some(alice_leader);
-
     }
 
     let mut b1 = Block::new(10, "prev".into(), vec![]);
