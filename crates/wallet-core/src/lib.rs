@@ -4,9 +4,9 @@
 //! Budlum Wallet Core - BIP39 mnemonic + FIPS 204 ML-DSA-87 post-quantum key derivation + signing.
 //!
 //! The signing scheme is ML-DSA-87 (NIST FIPS 204, Category 5, formerly
-//! CRYSTALS-Dilithium5). It is the same parameter set validators use for the
-//! post-quantum leg of hybrid finality, so user and validator signatures sit
-//! at one security level. The 32-byte seed is hashed through a domain-separated
+//! CRYSTALS-Dilithium5). The account policy (`wallet_v3`, mounted from the
+//! node's `crypto/auth_policy.rs`) carries the same parameter set beside an
+//! Ed25519 key and a per-device BPQS key, all three required. The 32-byte seed is hashed through a domain-separated
 //! SHA3-256 and then expanded by ML-DSA's `KeyGen_internal`; this is a
 //! hardened-only derivation (non-hardened public derivation is not defined for
 //! ML-DSA and is intentionally absent).
@@ -55,20 +55,24 @@ pub mod bns;
 /// Wallet-side blinded consent confirmation screen, Padme buckets, and Shamir escrow.
 pub mod consent_screen;
 /// The cryptographic core shared with the node: scheme registry, FIPS 204 and
-/// FIPS 205 context strings, the dual-verifier facade and the composite
-/// signature. The files are the node's own (`src/crypto`), mounted by path.
+/// FIPS 205 context strings, the dual-verifier facade and the account policy
+/// keys. The files are the node's own (`src/crypto`), mounted by path.
 pub mod crypto;
+/// B.U.D. data keys under the Data Root, the same bytes the node derives.
+pub mod data_root;
+/// Dual-lane finality checkpoints and deep locks, verified without a node.
+pub mod ldf;
 mod privacy_crypto;
 mod privacy_transfer;
 /// JSON-RPC bodies and answers for the node's public listener.
 #[cfg(feature = "rpc")]
 pub mod rpc;
 mod tee;
-/// V5 transfers the node accepts, and the V7 composite transfer.
+/// V5 transfers the node accepts, and the policy (version 9) transfer.
 pub mod transfer;
 /// Pre-sign stale simulation guard, agent spending caps, and sender-bound proof nullifiers.
 pub mod tx_safety;
-/// The V3 wallet: 24 words, SHAKE256 branches, Address V3.
+/// The V3 wallet: 24 words, SHAKE256 branches, Address V4.
 pub mod wallet_v3;
 
 pub use privacy_crypto::{
@@ -948,6 +952,26 @@ pub mod uniffi_bindings {
         headers: &crate::bns::BnsHeaderBook,
     ) -> Result<String, String> {
         crate::bns::resolve_bns(name, answers, headers).map(|v| v.to_json())
+    }
+
+    /// Verify a `bud_getLdfCheckpointProof` answer against the stored trust
+    /// and return the checkpoint as JSON.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::verify_ldf_checkpoint_json`].
+    pub fn verify_ldf_checkpoint(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::verify_ldf_checkpoint_json(trust_json, proof_json)
+    }
+
+    /// Follow a deep lock and return the trust to store in place of the old
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::follow_deep_lock_json`].
+    pub fn follow_deep_lock(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::follow_deep_lock_json(trust_json, proof_json)
     }
 }
 
@@ -3299,8 +3323,8 @@ mod tests {
         let v3_decomposed =
             WalletV3::from_mnemonic(&compat, "resum\u{0065}\u{0301}").expect("v3 NFKD");
         assert_eq!(
-            v3_canonical.account(0, 0).unwrap().address,
-            v3_decomposed.account(0, 0).unwrap().address
+            v3_canonical.account(0, 0, 0, 0).unwrap().address,
+            v3_decomposed.account(0, 0, 0, 0).unwrap().address
         );
     }
 
