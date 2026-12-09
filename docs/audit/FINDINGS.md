@@ -36,7 +36,7 @@ is no longer true moves to **closed** with its evidence.
 | A proven break of the hash family changed no state: cross-domain value kept moving | high | closed | `only_a_hash_break_closes_cross_domain_value` (`src/security/alarm_effects.rs`); the intake checks in `src/core/account.rs`, `src/cross_domain/bridge_tx.rs` and `src/settlement/domains.rs` refuse while it holds |
 | An operator could not see the alarm level, the solved canaries or the status of each scheme | medium | closed | `the_quantum_posture_follows_the_alarm_and_the_registry` (`src/core/metrics.rs`); alerts in `ops/monitoring/alerts.yml`, group `budlum-quantum`, each with a runbook row in [OPERATIONS.md](../OPERATIONS.md) |
 | The witness response limit could fall below the block's witness budget, so an honest peer could not serve a full block | medium | closed | Compile-time assertion in `src/network/witness_protocol.rs`; the request limit is the transaction size limit of `src/consensus/budget.rs` |
-| The timing harness for the in-VM hash drew correlated inputs, so a timing leak could hide | low | closed | the dudect timing harness for the retired BPQS-2 reference line was removed with that crate; BUDL's own timing posture is in `crates/budl/` |
+| The timing harness for the in-VM hash drew correlated inputs, so a timing leak could hide | low | closed | the dudect timing harness for the retired reference line was removed with that crate; BUDL's own timing posture is in `crates/budl/` |
 
 ## External domains
 
