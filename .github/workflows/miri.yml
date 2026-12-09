@@ -4,13 +4,12 @@ on:
   pull_request:
     # `main` is the delivery branch: a pull request into it pays the full
     # battery, same as the other promised branches in
-    # `.github/workflows/ci-full-battery-branches.txt`.
-    branches: [main, consensus-of-consensuses]
+    # `.github/ci-full-battery-branches.txt`.
+    branches: [main]
   push:
     branches: [main]
   # Heavy battery. It runs on pull requests into a promised branch, on the
-  # schedule, on demand (the evidence-window owner dispatches it on the wave
-  # head), and on pushes to `main`. The fan-out budget gate
+  # schedule, on demand, and on pushes to `main`. The fan-out budget gate
   # `ci-pull-request-fanout-is-budgeted` still pins the shared runner pool's
   # total size.
   workflow_dispatch:
@@ -20,16 +19,14 @@ on:
 
 concurrency:
   group: miri-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   miri-crypto:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
-    # CI Expansion item 4: Miri undefined behavior inspection.
+    # Miri undefined behavior inspection.
     # It looks for UB in the crypto and budzero modules.
     #
     # Hardening (2026-07-21): nightly is now DATE-PINNED (nightly-2026-07-19).
@@ -40,7 +37,7 @@ jobs:
     # Note: src/ and budzero carry `#![forbid(unsafe_code)]` and a clean 0-unsafe
     # base; this gate is an early warning for UB surfacing through the
     # dependency chain and for MIR-level errors.
-    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19) (item 4)
+    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19)
     runs-on: ubuntu-latest
     # Raising this number is not what fixes the storage step, and the two
     # previous attempts to fix it that way are why the measurement is written
@@ -85,11 +82,14 @@ jobs:
           # hash-tree KAT and full keygen/sign vectors (covered by native CI and
           # ASan, where SLH-DSA/ML-DSA/ML-KEM execute millions of sponge/NTT ops
           # that exceed the 6 h hosted-runner ceiling under Miri interpretation).
+          # The account-policy tests that derive or sign with SLH-DSA-SHAKE-256s
+          # keys are of that kind: four of them took 21 of the selection's 23
+          # native debug seconds, which Miri stretches past the job timeout.
           cargo +nightly-2026-07-19 test -p budlum-core --lib -- crypto --list \
             > /tmp/miri-crypto-list.txt
           mapfile -t selected < <(
             sed -n 's/: test$//p' /tmp/miri-crypto-list.txt \
-            | grep -vE '^(crypto::pq::vector_tests::|crypto::tls::tests::|crypto::hpke::tests::(kat_seed_expands|modified_ciphertext|round_trip_opens|wire_encoding_round_trips|wrong_info_or_aad|wrong_recipient)|crypto::address_v3::tests::(address_is_deterministic|field_boundaries|multisig_address|suite_is_part|the_address_is_not)|crypto::composite::tests::composite_(encodings_round_trip|rejects_|respects_|round_trips|slh_dsa_)|crypto::pq::tests::(ml_dsa_round_trips|the_two_ml_dsa|a_wrong_context|a_disabled_scheme|slh_dsa_128s_round_trips|an_empty_or_long_context|unknown_reserved_and_wrong_length)|crypto::key_derivation::tests::user_account_is_deterministic|crypto::signer::tests::(a_signer_backend_makes|keypair_signer_advertises)|crypto::primitives::(bls_|test_bls_|test_mainnet_disk|keypair_generate_does_not_leak)|crypto::primitives::tests::(bls_|pq_from_bytes|validator_key_file|test_keypair_generation|test_sign_and_verify|test_deterministic_signature|test_standalone_verification|test_save_and_load)|domain::finality_adapter::tests::|registry::identity::tests::)'
+            | grep -vE '^(crypto::pq::vector_tests::|crypto::tls::tests::|crypto::hpke::tests::(kat_seed_expands|modified_ciphertext|round_trip_opens|wire_encoding_round_trips|wrong_info_or_aad|wrong_recipient)|crypto::address_v3::tests::(address_is_deterministic|field_boundaries|multisig_address|suite_is_part|the_address_is_not)|crypto::composite::tests::composite_(encodings_round_trip|rejects_|respects_|round_trips|slh_dsa_)|crypto::pq::tests::(ml_dsa_round_trips|the_two_ml_dsa|a_wrong_context|a_disabled_scheme|slh_dsa_128s_round_trips|an_empty_or_long_context|unknown_reserved_and_wrong_length|a_burned_slh_dsa_set_is_never_verifiable_or_activated)|crypto::key_derivation::tests::(user_account_is_deterministic|the_policy_address_follows_the_first_policy)|crypto::auth_policy::tests::(the_wallet_mirror_derives_the_policy_address|every_live_domain_signs_the_same_message)|crypto::signer::tests::(a_signer_backend_makes|keypair_signer_advertises)|crypto::primitives::(bls_|test_bls_|test_mainnet_disk|keypair_generate_does_not_leak)|crypto::primitives::tests::(bls_|pq_from_bytes|validator_key_file|test_keypair_generation|test_sign_and_verify|test_deterministic_signature|test_standalone_verification|test_save_and_load)|domain::finality_adapter::tests::|registry::identity::tests::)'
           )
           echo "Selected ${#selected[@]} crypto tests for Miri UB inspection"
           if [ "${#selected[@]}" -lt 80 ]; then
@@ -348,8 +348,6 @@ jobs:
           done
 
   asan:
-    # Heavy battery: out of the pull-request path on purpose. See the note at
-    # the top of the file.
     # An alternative to cargo-careful. With the pinned nightly the 0.4.7 tool
 # cannot build a sysroot (std moved `panic_unwind` behind `dep:` while the tool
     # as a feature). Moving nightly to suit the tool would mean giving up the
@@ -382,7 +380,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust (nightly, tarih-pinli)
+      - name: Install Rust (nightly, date-pinned)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: nightly-2026-07-19
@@ -462,7 +460,7 @@ jobs:
             exit 1
           fi
 
-      - name: ASan + debug std (lib testleri)
+      - name: ASan + debug std (lib tests)
         run: |
           set -euo pipefail
           export RUSTFLAGS="-Zsanitizer=address -Cdebug-assertions=on -Copt-level=1"

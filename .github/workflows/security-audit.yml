@@ -24,7 +24,7 @@ name: Security Audit
 
 on:
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims, agg-phase-2, agg/phase-2-sig-claims, agg/phase-3-recursion-stark, agg/phase-4-program-claims, audit-2026-11-16, audit-testnet-2026-11, budlum, budlum-4-you, budlum-osv-coverage-agent, budlum-unification, budlum-universal, diag-rehearsal-a, diag-rehearsal-b, ortak-teslim]
+    branches: [main]
   push:
     branches: [main]
   schedule:
@@ -33,7 +33,7 @@ on:
 
 concurrency:
   group: security-audit-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -180,7 +180,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: rust
           queries: security-extended
@@ -198,7 +198,7 @@ jobs:
       - name: Build (CodeQL extraction)
         run: cargo build --lib --locked
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
   msrv:
     name: MSRV check (1.97.1)
@@ -254,10 +254,9 @@ jobs:
     # What it inspects is not cheap either. `--each-feature` verifies a feature
     # compiles ON ITS OWN. If features are only ever tried together, code behind a
     # `#[cfg]` disappears and the tree still builds: the defect only shows up when
-    # that feature is enabled alone. `pq-ml-dsa` is exactly such a feature, the
-    # alternative PQ signature backend, and `p2p-mdns` is a non-production
-    # capability. Neither is enabled in the everyday build, so only this job tries
-    # them alone.
+    # that feature is enabled alone. `p2p-mdns` and `agg-native-backend` are such
+    # features, non-production capabilities that are not enabled in the everyday
+    # build, so only this job tries them alone.
     #
     # If it goes red the meaning is clear: a feature combination does not compile,
     # which is the one thing that must not reach main.
@@ -333,15 +332,9 @@ jobs:
           fi
           echo "canary OK: the matrix caught the feature that breaks when enabled alone."
       - name: Feature matrix check
-        # `pq-ml-dsa` stays in the matrix: it is the feature the comment above
-        # says only this job compiles alone. `--each-feature` never combines
-        # two features, so the two PQ backends (mutually exclusive by the
-        # duplicate-definition refusal in crypto/primitives.rs) each go
-        # through singly. Without an `--exclude-features` list cargo-hack
-        # appends one extra `--all-features` run, and that run enables both
-        # backends at once; measured on 233c9b6, it failed with the duplicate
-        # definitions the refusal exists to produce. `--exclude-all-features`
-        # drops that one run and keeps every single-feature run.
+        # `--each-feature` never combines two features. `--exclude-all-features`
+        # drops the extra `--all-features` run cargo-hack would append; the
+        # `budlum-quality` job already builds `--all-features`.
         run: cargo hack check --each-feature --exclude-no-default-features --exclude-all-features --locked
 
   hadolint:
@@ -417,7 +410,7 @@ jobs:
           publish_results: false
       - name: Upload Scorecard SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: scorecard.sarif
           category: scorecard

@@ -28,11 +28,7 @@ name: Native Security Review
 
 on:
   push:
-    # Only branches that are not event heads belong here.
-    # `garden` and `budlum-stack` are retired staging heads (closed per the
-    # repository constitution); their pull_request events already cover the
-    # open testnet -> main flow, so they are removed from the push trigger
-    # to stop double-running on every forward-merge.
+    # Pull request heads are covered by the pull_request event below.
     branches: [main]
   pull_request:
   # On demand, for issue 203: a blocked merge queue can be drained by hand
@@ -46,7 +42,7 @@ permissions:
 
 concurrency:
   group: native-security-review-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   native-security-review:

@@ -22,7 +22,7 @@ name: OSV Scanner
 
 on:
   pull_request:
-    branches: [main, consensus-of-consensuses, testnet-quantum, testnet, garden, budlum-stack, agg/phase-5-pcs-claims]
+    branches: [main]
   push:
     branches: [main]
   schedule:
@@ -35,7 +35,7 @@ permissions:
 
 concurrency:
   group: osv-scanner-${{ github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'testnet' && github.base_ref != 'ortak-teslim' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   osv-scan:
@@ -117,7 +117,7 @@ jobs:
             --lockfile=Cargo.lock \
             --lockfile=budzero/Cargo.lock \
             --lockfile=crates/ai-inference/Cargo.lock \
-            --lockfile=crates/bpqs/Cargo.lock \
+            --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
             --lockfile=crates/budlum-nipopow/Cargo.lock \
@@ -141,7 +141,7 @@ jobs:
           fi
       - name: Upload OSV SARIF (Security tab)
         if: always()
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: osv-scanner.sarif
           category: osv-scanner
@@ -153,7 +153,7 @@ jobs:
             --lockfile=Cargo.lock \
             --lockfile=budzero/Cargo.lock \
             --lockfile=crates/ai-inference/Cargo.lock \
-            --lockfile=crates/bpqs/Cargo.lock \
+            --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
             --lockfile=crates/budlum-nipopow/Cargo.lock \
@@ -180,7 +180,7 @@ jobs:
           while IFS= read -r lock; do
             rel="${lock#./}"
             if ! grep -q -- "--lockfile=${rel}" .github/workflows/osv-scanner.yml; then
-              echo "TARANMIYOR: ${rel}"
+              echo "NOT SCANNED: ${rel}"
               missing=1
             fi
           done < <(find . -name Cargo.lock -not -path './target/*' -not -path '*/target/*')
