@@ -161,6 +161,8 @@ pub enum TxSafetyError {
         /// Account acting as both sender and recipient.
         account: [u8; 32],
     },
+    /// A signing path depends on a retired signature profile.
+    SignatureProfileDisabled,
 }
 
 impl std::fmt::Display for TxSafetyError {

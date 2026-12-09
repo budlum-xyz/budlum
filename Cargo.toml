@@ -8,13 +8,14 @@ rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
-# NIST FIPS 204: the only active ML-DSA profile is ML-DSA-87 for AuthPolicy.
-# Validator/QC use is removed; no feature may restore burned identifier 0x0102.
-# The PQ crates are unconditional dependencies for the approved account policy
-# and shared verification facade; these features select key-pair consumers.
-default = ["pq-ml-dsa", "wallet-ml-dsa"]
+# NIST FIPS 204: ML-DSA-87 is available only as the AuthPolicy/account-policy
+# component. Generic wallet, validator/QC, and application-role paths refuse it.
+# The PQ crates are unconditional dependencies for the approved policy and
+# shared verification facade; the compatibility wallet feature is not default.
+default = ["pq-ml-dsa"]
 pq-ml-dsa = []
-# User/wallet ML-DSA-87 signatures are always required (FIPS 204 Category 5).
+# Compatibility gate for legacy V5/V6 API shapes. Enabling it exposes only
+# inert fail-closed placeholders; it cannot derive, sign, or verify ML-DSA-87.
 wallet-ml-dsa = []
 p2p-mdns = ["libp2p/mdns"]
 # F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the

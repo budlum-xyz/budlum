@@ -1,17 +1,11 @@
-//! V5 and policy (version 9) transfers the node accepts.
+//! Policy (version 9) transfers. The raw V5 wallet path is retired.
 //!
-//! A wallet built on this crate (browser, mobile) signs a transfer here and
-//! submits the JSON [`signed_transfer_json`] returns through
-//! `bud_sendRawTransaction`. The signing hash is the node's
-//! `Transaction::signing_hash` for a V5 `Transfer`: SHA3-256 over the domain
-//! tag `BDLM_TX_V5` and the preimage below, fields little endian. Both sides
-//! pin the same test vector, so a change on either side fails a test.
+//! Browser/mobile callers may sign only through the V9 account-policy API.
+//! The former V5 JSON helper remains as a fail-closed compatibility function.
 
 use crate::Wallet;
 use sha3::{Digest, Sha3_256};
 
-/// The signature version of an ML-DSA-87 single-signer transaction.
-pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// The signature version of a transaction signed under the sender's account
 /// policy: Ed25519, ML-DSA-87 and a device BPQS key, all three.
 pub const SIGNATURE_VERSION_V9: u32 = 9;
@@ -110,12 +104,6 @@ impl UnsignedTransfer {
         Ok(())
     }
 
-    /// The hash the node verifies the signature over (V5).
-    #[must_use]
-    pub fn signing_hash(&self) -> [u8; 32] {
-        self.signing_hash_for(SIGNATURE_VERSION_V5, b"BDLM_TX_V5")
-    }
-
     /// The hash of the policy transaction (`BDLM_TX_V9`).
     #[must_use]
     pub fn signing_hash_v9(&self) -> [u8; 32] {
@@ -154,39 +142,17 @@ fn byte_array(bytes: &[u8]) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// Sign `transfer` with `wallet` and return the transaction JSON
-/// `bud_sendRawTransaction` takes. The sender is the wallet's address,
-/// whatever `transfer.from` held.
-#[must_use]
-pub fn signed_transfer_json(wallet: &Wallet, transfer: &UnsignedTransfer) -> String {
-    let mut transfer = transfer.clone();
-    transfer.from = wallet.address();
-    let hash = transfer.signing_hash();
-    let signature = wallet.sign(&hash);
-    let public_key = wallet.public_key();
-    format!(
-        concat!(
-            "{{\"from\":\"{from}\",\"to\":\"{to}\",\"amount\":{amount},\"fee\":{fee},",
-            "\"max_fee\":{max_fee},\"priority_fee\":{priority_fee},\"nonce\":{nonce},",
-            "\"data\":[],\"timestamp\":{timestamp},\"hash\":\"{hash}\",",
-            "\"signature\":{signature},\"signer_public_key\":{public_key},",
-            "\"authorization\":null,\"chain_id\":{chain_id},",
-            "\"signature_version\":{version},\"tx_type\":\"Transfer\"}}"
-        ),
-        from = hex::encode(transfer.from),
-        to = hex::encode(transfer.to),
-        amount = transfer.amount,
-        fee = transfer.fee,
-        max_fee = transfer.max_fee,
-        priority_fee = transfer.priority_fee,
-        nonce = transfer.nonce,
-        timestamp = transfer.timestamp_ms,
-        hash = hex::encode(hash),
-        signature = byte_array(signature.as_ref()),
-        public_key = byte_array(public_key.as_ref()),
-        chain_id = transfer.chain_id,
-        version = SIGNATURE_VERSION_V5,
-    )
+/// Refuse the retired V5 transfer signing surface.
+///
+/// # Errors
+///
+/// Always returns an explicit ML-DSA-87 role refusal. Use
+/// [`signed_transfer_v9_json`] for AuthPolicy/account-policy transfers.
+pub fn signed_transfer_json(
+    _wallet: &Wallet,
+    _transfer: &UnsignedTransfer,
+) -> Result<String, String> {
+    Err("raw ML-DSA-87 V5 transfer signing is outside AuthPolicy".into())
 }
 
 /// Sign `transfer` under the account policy (version 9) with the device leaf
@@ -246,18 +212,13 @@ pub fn signed_transfer_v9_json(
     ))
 }
 
-/// Verify a pre-sign simulation snapshot against live wallet state, refuse
-/// self-transfers, authorize optional agent session limits, and sign `transfer`
-/// only if every check passes.
-///
-/// WIRING: Client wallet pre-sign wrapper combining [`crate::tx_safety`] simulation
-/// freshness, wash-loop guard, and autonomous agent cap checks with [`signed_transfer_json`].
+/// Retired V5 pre-sign wrapper. It refuses before inspecting simulation data
+/// or mutating the optional agent spend guard; callers must not bypass the
+/// AuthPolicy fence to revive raw-wallet signing.
 ///
 /// # Errors
 ///
-/// Returns [`crate::tx_safety::TxSafetyError`] when simulation state drifted,
-/// an approval trap is present, sender equals recipient, or agent spending
-/// guardrails refuse the spend.
+/// Always returns [`crate::tx_safety::TxSafetyError::SignatureProfileDisabled`].
 pub fn signed_transfer_after_simulation(
     wallet: &Wallet,
     transfer: &UnsignedTransfer,
@@ -269,19 +230,8 @@ pub fn signed_transfer_after_simulation(
         bool,
     )>,
 ) -> Result<String, crate::tx_safety::TxSafetyError> {
-    crate::tx_safety::verify_simulation_freshness(sim, live)?;
-    let sender = wallet.address();
-    crate::tx_safety::enforce_non_self_agent_transfer(&sender, &transfer.to)?;
-    if let Some((guard, policy, human_countersigned)) = agent_guard {
-        guard.authorize_spend(
-            policy,
-            live.current_height,
-            &transfer.to,
-            u128::from(transfer.amount),
-            human_countersigned,
-        )?;
-    }
-    Ok(signed_transfer_json(wallet, transfer))
+    let _ = (wallet, transfer, sim, live, agent_guard);
+    Err(crate::tx_safety::TxSafetyError::SignatureProfileDisabled)
 }
 
 #[cfg(test)]
@@ -442,137 +392,6 @@ mod tests {
         // A leaf signs once: the same leaf is refused for the next transfer.
         assert!(signed_transfer_v9_json(&mut account, &transfer, 0, &[1u8; 32]).is_err());
         assert!(signed_transfer_v9_json(&mut account, &transfer, 1, &[1u8; 32]).is_ok());
-    }
-
-    /// The same vector the node pins in `src/wallet/mod.rs`
-    /// (`the_v5_transfer_signing_hash_matches_the_published_vector`).
-    #[test]
-    fn the_signing_hash_matches_the_node_vector() {
-        let transfer = UnsignedTransfer {
-            from: [0x11; 32],
-            to: [0x22; 32],
-            amount: 1_000_000,
-            fee: 1_000,
-            max_fee: 1_000,
-            priority_fee: 0,
-            nonce: 3,
-            timestamp_ms: 1_800_000_000_000,
-            chain_id: 45_261,
-        };
-        assert_eq!(
-            hex::encode(transfer.signing_hash()),
-            "fb982bceadd9bbd150970eda0e6103abcbba874b3d3622452d8e6a0bb1c22d8e"
-        );
-    }
-
-    #[test]
-    fn a_signed_transfer_names_the_wallet_and_carries_the_hash() {
-        let wallet = Wallet::from_entropy(&[7u8; 32]).expect("a 256-bit entropy");
-        let transfer = UnsignedTransfer {
-            from: [0u8; 32],
-            to: [0x22; 32],
-            amount: 5,
-            fee: 1,
-            max_fee: 1,
-            priority_fee: 0,
-            nonce: 0,
-            timestamp_ms: 1,
-            chain_id: 45_261,
-        };
-        let json = signed_transfer_json(&wallet, &transfer);
-        assert!(json.contains(&format!(
-            "\"from\":\"{}\"",
-            wallet.address_hex().trim_start_matches("0x")
-        )));
-        let mut named = transfer.clone();
-        named.from = wallet.address();
-        assert!(json.contains(&hex::encode(named.signing_hash())));
-        assert!(json.contains("\"signature_version\":5"));
-    }
-
-    #[test]
-    fn signed_transfer_after_simulation_gates_stale_state_and_agent_caps() {
-        use crate::tx_safety::{
-            AgentExecutionPolicy, AgentSpendGuard, LiveSignContext, SimulationSnapshot,
-            TxSafetyError,
-        };
-
-        let wallet = Wallet::from_entropy(&[9u8; 32]).expect("256-bit entropy");
-        let recipient = [0x44; 32];
-        let transfer = UnsignedTransfer {
-            from: [0u8; 32],
-            to: recipient,
-            amount: 50,
-            fee: 1,
-            max_fee: 1,
-            priority_fee: 0,
-            nonce: 3,
-            timestamp_ms: 1,
-            chain_id: 45_261,
-        };
-        let sim = SimulationSnapshot {
-            chain_id: 45_261,
-            sender_nonce: 3,
-            block_height: 100,
-            state_epoch: 2,
-            quoted_min_out_atoms: 100,
-            expected_delegate: None,
-            approval_grant: None,
-        };
-        let mut live = LiveSignContext {
-            chain_id: 45_261,
-            current_nonce: 3,
-            current_height: 101,
-            current_epoch: 2,
-            tx_min_out_atoms: 100,
-            active_delegate: None,
-            max_simulation_age_blocks: 5,
-        };
-        let policy = AgentExecutionPolicy {
-            expires_at_height: 200,
-            per_tx_cap_atoms: 60,
-            epoch_cap_atoms: 80,
-            human_veto_above_atoms: 100,
-            allowed_targets: vec![recipient],
-        };
-        let mut guard = AgentSpendGuard::new(2);
-
-        let signed = signed_transfer_after_simulation(
-            &wallet,
-            &transfer,
-            &sim,
-            &live,
-            Some((&mut guard, &policy, false)),
-        )
-        .expect("fresh simulation within agent policy must sign");
-        assert!(signed.contains("\"signature_version\":5"));
-        assert_eq!(guard.epoch_spent_atoms(), 50);
-
-        // Second spend (50 + 50 = 100 > epoch_cap 80) must be refused before signing.
-        let err = signed_transfer_after_simulation(
-            &wallet,
-            &transfer,
-            &sim,
-            &live,
-            Some((&mut guard, &policy, false)),
-        )
-        .expect_err("epoch cap breach must refuse signing");
-        assert!(matches!(err, TxSafetyError::EpochCapExceeded { .. }));
-
-        // Self-transfer wash loop must be refused before signing.
-        let mut self_transfer = transfer.clone();
-        self_transfer.to = wallet.address();
-        assert!(matches!(
-            signed_transfer_after_simulation(&wallet, &self_transfer, &sim, &live, None),
-            Err(TxSafetyError::SelfTransferProhibited { .. })
-        ));
-
-        // Stale nonce must be refused even without agent policy.
-        live.current_nonce = 4;
-        assert!(matches!(
-            signed_transfer_after_simulation(&wallet, &transfer, &sim, &live, None),
-            Err(TxSafetyError::StaleNonce { .. })
-        ));
     }
 
     #[test]

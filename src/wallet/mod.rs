@@ -12,20 +12,15 @@
 //! and by an atomic replace, before a signature is made, so a crash or a
 //! second process never signs the same leaf twice.
 //!
-//! A version 1 file (the V5, ML-DSA-87 only address) is still opened for
-//! devnet and cannot sign on a public network. A version 2 file named an
-//! Address V3, which no longer exists: its entropy is restored from the
-//! recovery phrase into a version 3 file. The text below describes the
-//! entropy and the key file, which every version shares; the ML-DSA-87 seed
-//! rule it names is the version 1 (V5) derivation.
+//! Legacy version 1 files named a raw ML-DSA-87 V5 address and are refused;
+//! that profile is outside AuthPolicy. Version 2 named an Address V3, which
+//! no longer exists. Only version 3 policy files can be opened for signing.
 //!
 //! - A 24-word BIP39 mnemonic (256 bits of entropy). A 12-word phrase is
 //!   refused here as on mainnet: the testnet is the mainnet rehearsal.
-//! - The ML-DSA-87 key is derived from the entropy exactly as
-//!   `crates/wallet-core` derives it: `SHA3-256("BUDLUM_MLDSA87_SEED_V1" ‖
-//!   entropy)` is the FIPS 204 `KeyGen_internal` seed
-//!   ([`WalletKeyPair::from_seed`]). The BIP39 word list is wallet-core's own
-//!   file, so a phrase made by either opens the same account in the other.
+//! - The account-policy keys are derived by `crypto::key_derivation` and
+//!   signed only through the AuthPolicy V9 path. This wallet does not derive
+//!   standalone ML-DSA-87 V5 keys.
 //! - The key file holds the entropy sealed with a password: PBKDF2-HMAC-SHA256
 //!   derives the key, XChaCha20-Poly1305 seals. A wrong password fails the
 //!   authentication tag; nothing is ever written in the clear.
@@ -61,8 +56,8 @@ const MIN_CIPHERTEXT_LEN: usize = 16;
 /// the policy of account 0, index 0, derived from the entropy with an empty
 /// derivation password.
 const KEY_FILE_VERSION: u32 = 3;
-/// The earlier format, whose address is the V5 (ML-DSA-87 only) address. It is
-/// still opened so a devnet wallet keeps working; it cannot sign on mainnet.
+/// The retired format whose address was a raw ML-DSA-87 V5 address. It is
+/// recognized only so open can return an explicit refusal.
 const LEGACY_KEY_FILE_VERSION: u32 = 1;
 /// The retired format whose address was an Address V3.
 const RETIRED_ADDRESS_V3_KEY_FILE_VERSION: u32 = 2;
@@ -113,6 +108,8 @@ pub enum WalletError {
     WrongPassword,
     #[error("the key file names address {0}, but its key derives another")]
     AddressMismatch(String),
+    #[error("the legacy raw ML-DSA-87 wallet profile is outside AuthPolicy and is disabled")]
+    LegacyProfileDisabled,
 }
 
 /// The 24 words of `entropy`.
@@ -170,19 +167,13 @@ pub fn entropy_from_mnemonic(mnemonic: &str) -> Result<[u8; 32], WalletError> {
     Ok(entropy)
 }
 
-/// The ML-DSA-87 key of `entropy`, as wallet-core derives it.
-#[must_use]
-/// exposed for: wallet surface - the grant/reveal doors' readers land with the custody path.
-pub fn keypair_from_entropy(entropy: &[u8; 32]) -> WalletKeyPair {
-    use sha3::{Digest, Sha3_256};
-    let mut hasher = Sha3_256::new();
-    hasher.update(b"BUDLUM_MLDSA87_SEED_V1");
-    hasher.update(entropy);
-    let digest = hasher.finalize();
-    // The derived seed is wiped when it goes out of scope.
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(&digest);
-    WalletKeyPair::from_seed(&seed)
+/// Refuse deriving a raw ML-DSA-87 key from wallet entropy.
+///
+/// # Errors
+///
+/// Always [`WalletError::LegacyProfileDisabled`].
+pub fn keypair_from_entropy(_entropy: &[u8; 32]) -> Result<WalletKeyPair, WalletError> {
+    Err(WalletError::LegacyProfileDisabled)
 }
 
 /// Device `device` of the policy account `(0, 0)` of `entropy`, with an empty
@@ -420,9 +411,9 @@ fn passkey_prf_from_env() -> Result<[u8; 32], String> {
 
 /// The key a tool signs its transactions with.
 ///
-/// A version 3 wallet signs policy transactions (version 9), the only user
-/// form a public network admits. A legacy file opens to the V5 ML-DSA-87
-/// key, which devnet still accepts.
+/// Version 3 files use the account-policy (V9) signer. The V5 variant is an
+/// inert compatibility shape: legacy raw ML-DSA-87 keys are never derived or
+/// opened, and any attempt to sign through this variant is refused.
 pub enum SigningKey {
     /// A device of a policy account.
     Policy(Box<PolicyKey>),
@@ -440,7 +431,7 @@ impl SigningKey {
     /// [`WalletError::Format`] when a key component cannot be derived.
     pub fn from_entropy(entropy: &[u8; 32], legacy: bool) -> Result<Self, WalletError> {
         if legacy {
-            return Ok(Self::V5(keypair_from_entropy(entropy)));
+            return Err(WalletError::LegacyProfileDisabled);
         }
         let account = policy_account_from_entropy(entropy, 0, 0)?;
         Ok(Self::Policy(Box::new(PolicyKey::new(account, 0, None))))
@@ -459,7 +450,7 @@ impl SigningKey {
         key_file: &std::path::Path,
     ) -> Result<Self, String> {
         if file.is_legacy() {
-            return Ok(Self::V5(keypair_from_entropy(entropy)));
+            return Err(WalletError::LegacyProfileDisabled.to_string());
         }
         let account = policy_account_from_entropy(entropy, file.device, file.next_leaf)
             .map_err(|e| e.to_string())?;
@@ -479,8 +470,8 @@ impl SigningKey {
         }
     }
 
-    /// Sign `tx` as its sender: version 9 for a policy key, V5 for a legacy
-    /// key.
+    /// Sign `tx` as its sender with the account-policy (V9) key.
+    /// Legacy V5 keys return an explicit refusal.
     ///
     /// # Errors
     ///
@@ -489,10 +480,9 @@ impl SigningKey {
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         match self {
             Self::Policy(key) => key.sign(tx),
-            Self::V5(key) => {
-                tx.sign_v5(key);
-                Ok(())
-            }
+            Self::V5(_key) => Err(String::from(
+                "raw ML-DSA-87 V5 transaction signing is outside AuthPolicy",
+            )),
         }
     }
 }
@@ -648,15 +638,15 @@ impl KeyFile {
                     .into(),
             ));
         }
+        if self.version == LEGACY_KEY_FILE_VERSION {
+            return Err(WalletError::LegacyProfileDisabled);
+        }
         if self.kdf == PASSKEY_KDF_NAME {
             return Err(WalletError::Format(
                 "this key file opens with its passkey, not a password".into(),
             ));
         }
-        if (self.version != KEY_FILE_VERSION && self.version != LEGACY_KEY_FILE_VERSION)
-            || self.kdf != KDF_NAME
-            || self.cipher != CIPHER_NAME
-        {
+        if self.version != KEY_FILE_VERSION || self.kdf != KDF_NAME || self.cipher != CIPHER_NAME {
             return Err(WalletError::Format(format!(
                 "version {} {}/{}",
                 self.version, self.kdf, self.cipher
@@ -805,11 +795,7 @@ impl KeyFile {
         );
         let entropy = <[u8; 32]>::try_from(plain.as_slice())
             .map_err(|_| WalletError::Format("sealed entropy length".into()))?;
-        let address = if self.is_legacy() {
-            keypair_from_entropy(&entropy).address()
-        } else {
-            Address::from(policy_account_from_entropy(&entropy, 0, 0)?.address)
-        };
+        let address = Address::from(policy_account_from_entropy(&entropy, 0, 0)?.address);
         if Address::from_hex(&self.address).ok() != Some(address) {
             return Err(WalletError::AddressMismatch(self.address.clone()));
         }
@@ -933,33 +919,6 @@ mod tests {
             .contains(&hex::encode(entropy)));
     }
 
-    /// The V5 transfer signing hash, pinned. `crates/wallet-core`
-    /// (`transfer::UnsignedTransfer`) asserts the same value, so the browser
-    /// and mobile wallets sign exactly what the node verifies.
-    #[test]
-    fn the_v5_transfer_signing_hash_matches_the_published_vector() {
-        use crate::core::transaction::{Transaction, TransactionType, SIGNATURE_VERSION_V5};
-        let mut tx = Transaction::new_with_chain_id(
-            Address::from([0x11; 32]),
-            Address::from([0x22; 32]),
-            1_000_000,
-            1_000,
-            3,
-            Vec::new(),
-            45_261,
-            TransactionType::Transfer,
-        );
-        tx.max_fee = 1_000;
-        tx.priority_fee = 0;
-        tx.timestamp = 1_800_000_000_000;
-        tx.signature_version = SIGNATURE_VERSION_V5;
-        tx.authorization = None;
-        assert_eq!(
-            hex::encode(tx.signing_hash()),
-            "fb982bceadd9bbd150970eda0e6103abcbba874b3d3622452d8e6a0bb1c22d8e"
-        );
-    }
-
     /// The policy (version 9) transfer signing hash, pinned. `crates/wallet-core`
     /// asserts the same value (`the_v9_signing_hash_matches_the_node_vector`).
     #[test]
@@ -1049,21 +1008,28 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_v5_transfer_verifies() {
-        use crate::core::transaction::{Transaction, TransactionType};
-        let key = keypair_from_entropy(&[7u8; 32]);
-        let mut tx = Transaction::new_with_chain_id(
-            key.address(),
-            Address::from([2u8; 32]),
-            5,
-            1,
-            0,
-            Vec::new(),
-            45261,
-            TransactionType::Transfer,
+    fn legacy_v5_key_derivation_and_open_are_refused() {
+        assert!(matches!(
+            keypair_from_entropy(&[7u8; 32]),
+            Err(WalletError::LegacyProfileDisabled)
+        ));
+        assert!(matches!(
+            SigningKey::from_entropy(&[7u8; 32], true),
+            Err(WalletError::LegacyProfileDisabled)
+        ));
+
+        let entropy = [7u8; 32];
+        let mut legacy = KeyFile::seal(&entropy, "password1234", 0).expect("seals policy file");
+        legacy.version = LEGACY_KEY_FILE_VERSION;
+        assert!(legacy.is_legacy());
+        assert_eq!(
+            legacy.open("password1234"),
+            Err(WalletError::LegacyProfileDisabled)
         );
-        tx.sign_v5(&key);
-        assert!(tx.verify());
+        assert!(matches!(
+            SigningKey::from_key_file(&legacy, &entropy, std::path::Path::new("legacy.json")),
+            Err(message) if message.contains("outside AuthPolicy")
+        ));
     }
 
     #[test]

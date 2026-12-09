@@ -18,20 +18,14 @@ use tracing::debug;
 /// Was 1337, which is Geth Testnet in the public `chainid.network` registry.
 /// See `Network::chain_id` for why the three ids moved.
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
-/// The three signing formats admission accepts, each in its own signing
-/// domain (`BDLM_TX_V4` / `_V5` / `_V6`) with its own address derivation.
+/// Version tags carried by transaction wire data. V4 (Ed25519) remains a
+/// dev/test compatibility format and V9 is the account-policy form. Legacy V5
+/// raw ML-DSA-87 and V6 standalone multisig tags remain identifiable but are
+/// rejected by admission: ML-DSA-87 is permitted only inside AuthPolicy.
 ///
-/// V4 is the Ed25519 format: `from` is the 32-byte Ed25519 public key
-/// itself. It is what the validator and relayer tooling signs with
-/// ([`Transaction::sign`], consensus-key registration, relay results), so it
-/// stays admissible. V5 is the wallet format: `from` is the hash of an
-/// ML-DSA-87 (FIPS 204) public key, which `verify` recomputes from the
-/// carried key. V6 is the multisig form.
-///
-/// There is no downgrade between them: a V4 signature verifies only against
-/// `from` read as an Ed25519 public key, and a V5 account's `from` is a hash
-/// no Ed25519 secret key is known for, so a V4 signature cannot spend a V5
-/// account (pinned by `a_v4_signature_cannot_spend_a_v5_account`).
+/// There is no downgrade between active forms: a V4 signature verifies only
+/// against `from` read as an Ed25519 public key, while V9 binds all three
+/// account-policy domains and the device leaf.
 pub const SIGNATURE_VERSION_V4: u32 = 4;
 pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// The transaction form that carries multisig authorization.
@@ -56,14 +50,10 @@ pub const SIGNATURE_VERSION_V6: u32 = 6;
 /// its own; the account state holds the keys to the sender's policy and the
 /// leaf to the device's counter (`AuthPolicyRegistry::check`).
 pub const SIGNATURE_VERSION_V9: u32 = 9;
-/// Explicit wire/profile identifier for V6 authorizations. The feature gate
-/// selects whether this verifier exists; this identifier selects the exact
-/// algorithm and encoding on the wire. Missing or different values refuse at
-/// admission instead of being guessed from key length.
-///
-/// WIRING: consumed cross-file by the identity verification-method encoding
-/// (`registry::identity`, `MethodKind::MlDsa87`) when the identity transaction
-/// door lands; until then the account-identity absorb in this file pins it.
+/// Legacy V6 wire label. V6 is disabled because standalone ML-DSA-87
+/// multisig is outside the approved AuthPolicy/account-policy role. The label
+/// is retained only so old payloads can be identified and rejected; it is not
+/// an active or migratable profile.
 pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 
 /// Wire-level owner/signature cap for V6 threshold authorizations, kept
@@ -1529,11 +1519,9 @@ impl Transaction {
         self.hash = self.calculate_hash();
     }
 
-    /// Sign with an ML-DSA-87 (FIPS 204) wallet keypair, producing a V5
-    /// post-quantum transaction. The 2592-byte public key is attached so the
-    /// verifier can check both the ML-DSA-87 signature and that `from` is the
-    /// V2 address derived from the key.
-    #[cfg(feature = "wallet-ml-dsa")]
+    /// Legacy V5 compatibility wrapper. The raw-wallet keypair is inert and
+    /// V5 transactions are rejected by admission; this writes only the invalid
+    /// all-zero signature sentinel. Use [`Self::sign_v9`] for AuthPolicy.
     pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
         let pubkey = keypair.public_key_bytes();
         let expected_from = keypair.address();
@@ -1558,16 +1546,9 @@ impl Transaction {
         self.signature = Some(signature.to_vec());
         self.hash = self.calculate_hash();
     }
-    /// Signs on behalf of a multisig account.
-    ///
-    /// `from` does not come from the caller but is derived from the set and the
-    /// threshold: pointing at somebody else's address must be impossible here
-    /// too. The signatures are taken **after** the authorization set has entered
-    /// the preimage, because what is signed covers the set as well.
-    ///
-    /// If the caller supplies fewer signatures than the threshold the transaction is produced but
-    /// does not verify; silently filling the gap would make the threshold meaningless.
-    #[cfg(feature = "wallet-ml-dsa")]
+    /// Legacy V6 compatibility wrapper. Standalone ML-DSA-87 multisig is
+    /// outside AuthPolicy; the inert signer writes invalid zero sentinels and
+    /// admission rejects every non-genesis V6 transaction.
     pub fn sign_v6(
         &mut self,
         owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
@@ -1786,8 +1767,6 @@ impl Transaction {
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
         if self.signature_version != SIGNATURE_VERSION_V9
-            && self.signature_version != SIGNATURE_VERSION_V6
-            && self.signature_version != SIGNATURE_VERSION_V5
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
@@ -1807,10 +1786,10 @@ impl Transaction {
             debug!("a claimed transaction cannot be verified on its own");
             return false;
         }
-        // A mainnet genesis accepts the account policy form alone. V4
-        // (Ed25519 only), V5 (ML-DSA-87 only) and V6 (ML-DSA-87 multisig) lack
-        // a domain of the policy, so none of them may stand on mainnet. They
-        // stay valid on devnet and testnet.
+        // Mainnet accepts the account-policy form alone. Legacy V4
+        // (Ed25519), V5 (raw ML-DSA-87) and V6 (ML-DSA-87 multisig) do not
+        // meet the policy's three-domain rule; V5/V6 are rejected above and
+        // V4 is refused on mainnet here.
         if self.signature_version != SIGNATURE_VERSION_V9
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
@@ -1824,14 +1803,10 @@ impl Transaction {
         if self.signature_version == SIGNATURE_VERSION_V9 {
             return self.verify_v9(registry);
         }
-        // Authorization belongs to V6 only. A V4/V5 transaction carrying it is
-        // refused: with two authority sources side by side which one binds is left to
-        // the reader, and that is exactly the shape of a silent divergence.
-        if self.signature_version == SIGNATURE_VERSION_V6 {
-            return self.verify_v6(registry);
-        }
+        // Legacy authorization payloads have no active signer profile. V4
+        // transactions cannot carry a second authority source.
         if self.authorization.is_some() {
-            debug!("only a V6 transaction may carry a multisig authorization");
+            debug!("a V4 transaction cannot carry a legacy multisig authorization");
             return false;
         }
         let signature = if let Some(s) = &self.signature {
@@ -1841,40 +1816,6 @@ impl Transaction {
             return false;
         };
         let signing_hash = self.signing_hash();
-        if self.signature_version == SIGNATURE_VERSION_V5 {
-            // The 32-byte address is a hash of the ML-DSA-87 public key.
-            // Verifying it here prevents an attacker from attaching a valid
-            // signature for a different key that spends this account.
-            match crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-                &self.signer_public_key,
-            ) {
-                Ok(addr) if addr == self.from => {}
-                Ok(addr) => {
-                    debug!(
-                        "TX signer public key does not match from address: expected {} got {}",
-                        self.from, addr
-                    );
-                    return false;
-                }
-                Err(e) => {
-                    debug!("TX signer public key invalid: {e}");
-                    return false;
-                }
-            }
-            return match crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-                registry,
-                crate::crypto::ctx::TX_V5,
-                &signing_hash,
-                signature,
-                &self.signer_public_key,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    debug!("TX ML-DSA-87 signature verification failed: {e}");
-                    false
-                }
-            };
-        }
         // V4 (retired Ed25519) path.
         //
         // The wallet crate is ML-DSA-87 only. V4 signatures are accepted only
@@ -1890,96 +1831,6 @@ impl Transaction {
             Ok(()) => true,
             Err(e) => {
                 debug!("TX Ed25519 signature verification failed: {e}");
-                false
-            }
-        }
-    }
-
-    /// V6 verification: the owner set must hold the address and the threshold must be met.
-    ///
-    /// There are two separate gates and both are required. The first is **binding**:
-    /// `from` must be the address derived from the supplied set and threshold. Without it
-    /// an attacker who collects valid signatures could associate their own set
-    /// with somebody else's address. The second is **authority**:
-    /// the signatures are verified one by one through `MultisigPolicy`, a repeated owner
-    /// does not count twice, and a transaction below the threshold is refused.
-    /// Without `wallet-ml-dsa` the ML-DSA-87 verifier is not compiled.
-    ///
-    /// In that configuration V6 **fails closed**: a signature that cannot be verified cannot be
-    /// accepted. Letting a version pass silently would mean spending without a signature.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    fn verify_v6(&self, _registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        debug!("V6 requires the wallet-ml-dsa backend; refusing fail-closed");
-        false
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
-    fn verify_v6(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::account_abstraction::threshold_mldsa::{
-            MultisigPolicy, OwnerSignature, MAX_THRESHOLD_OWNERS,
-        };
-        use crate::crypto::primitives::{ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN};
-
-        let Some(auth) = &self.authorization else {
-            debug!("V6 transaction carries no authorization");
-            return false;
-        };
-        if auth.scheme_id != ML_DSA_87_SCHEME_ID {
-            debug!("V6 authorization scheme id is not the supported ML-DSA-87 profile");
-            return false;
-        }
-        // The single signature field stays empty in V6: authority lives in the authorization.
-        if self.signature.is_some() || !self.signer_public_key.is_empty() {
-            debug!("V6 transaction must not carry a single-key signature");
-            return false;
-        }
-        if auth.owners.is_empty() || auth.owners.len() > MAX_THRESHOLD_OWNERS {
-            debug!("V6 owner set size is out of range");
-            return false;
-        }
-        let mut owners = Vec::with_capacity(auth.owners.len());
-        for owner in &auth.owners {
-            let Ok(key) = <[u8; ML_DSA_87_PUBLIC_KEY_LEN]>::try_from(owner.as_slice()) else {
-                debug!("V6 owner key is not an ML-DSA-87 public key");
-                return false;
-            };
-            owners.push(key);
-        }
-        let Ok(threshold) = usize::try_from(auth.threshold) else {
-            debug!("V6 threshold does not fit this platform");
-            return false;
-        };
-        if multisig_address(&owners, threshold) != self.from {
-            debug!("V6 owner set does not derive the from address");
-            return false;
-        }
-        let Ok(policy) = MultisigPolicy::new(owners, threshold) else {
-            debug!("V6 multisig policy is unsatisfiable");
-            return false;
-        };
-        if auth.signatures.len() > MAX_THRESHOLD_OWNERS {
-            debug!("V6 signature count exceeds the maximum owner set size");
-            return false;
-        }
-        let mut signatures = Vec::with_capacity(auth.signatures.len());
-        for (key, sig) in &auth.signatures {
-            let Ok(public_key) = <[u8; ML_DSA_87_PUBLIC_KEY_LEN]>::try_from(key.as_slice()) else {
-                debug!("V6 signer key is not an ML-DSA-87 public key");
-                return false;
-            };
-            let Ok(signature) = <[u8; ML_DSA_87_SIGNATURE_LEN]>::try_from(sig.as_slice()) else {
-                debug!("V6 signature is not an ML-DSA-87 signature");
-                return false;
-            };
-            signatures.push(OwnerSignature {
-                public_key,
-                signature,
-            });
-        }
-        match policy.verify_in(registry, &self.signing_hash(), &signatures) {
-            Ok(()) => true,
-            Err(e) => {
-                debug!("V6 multisig authorization refused: {e}");
                 false
             }
         }
@@ -7412,216 +7263,45 @@ mod v29_signing_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
-    mod v6 {
-        use super::*;
-        use crate::crypto::primitives::{WalletKeyPair, ML_DSA_87_PUBLIC_KEY_LEN};
+    #[test]
+    fn legacy_v5_and_v6_wallet_profiles_are_rejected() {
+        let from = test_addr_from_byte(8);
+        let to = test_addr_from_byte(9);
+        let mut v5 = Transaction::new_with_fee(from, to, 5, 1, 0, vec![]);
+        v5.signature_version = SIGNATURE_VERSION_V5;
+        v5.signer_public_key = vec![0xA5; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN];
+        v5.signature = Some(vec![
+            0x5A;
+            crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN
+        ]);
+        v5.hash = v5.calculate_hash();
+        assert!(!v5.verify(), "raw ML-DSA-87 V5 is outside AuthPolicy");
 
-        fn owner_set(n: usize) -> (Vec<WalletKeyPair>, Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>) {
-            let keys: Vec<WalletKeyPair> = (0..n).map(|_| WalletKeyPair::generate()).collect();
-            let pubs = keys.iter().map(WalletKeyPair::public_key_bytes).collect();
-            (keys, pubs)
-        }
+        let mut v6 = Transaction::new_with_fee(from, to, 5, 1, 0, vec![]);
+        v6.signature_version = SIGNATURE_VERSION_V6;
+        v6.signature = None;
+        v6.authorization = Some(MultisigAuthorizationV6 {
+            scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
+            owners: vec![vec![
+                0xA5;
+                crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN
+            ]],
+            threshold: 1,
+            signatures: vec![(
+                vec![0xA5; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
+                vec![0x5A; crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN],
+            )],
+        });
+        v6.hash = v6.calculate_hash();
+        assert!(
+            !v6.verify(),
+            "standalone ML-DSA-87 multisig is outside AuthPolicy"
+        );
 
-        fn tx_for(from: Address) -> Transaction {
-            Transaction::new_with_fee(from, test_addr_from_byte(7u8), 5, 1, 0, vec![])
-        }
-
-        /// An authorization that meets the threshold makes the transaction valid.
-        #[test]
-        fn a_threshold_of_owners_authorizes_the_transaction() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify(), "2-of-3 esigi karsilanmali");
-            assert_eq!(tx.signature_version, SIGNATURE_VERSION_V6);
-        }
-
-        /// A transaction below the threshold is refused. The rule was written in
-        /// `MultisigPolicy`; this test shows it applied to a transaction.
-        #[test]
-        fn one_signature_does_not_meet_a_threshold_of_two() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0]]);
-            assert!(
-                !tx.verify(),
-                "a single signature does not meet the 2-of-3 threshold"
-            );
-        }
-
-        /// Two signatures from the same owner do not meet the threshold.
-        #[test]
-        fn the_same_owner_signing_twice_does_not_reach_the_threshold() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[0]]);
-            assert!(!tx.verify(), "a repeated signer counts once");
-        }
-
-        /// A signer from outside the set is not accepted.
-        #[test]
-        fn an_outsider_signature_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let outsider = WalletKeyPair::generate();
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &outsider]);
-            assert!(!tx.verify(), "a signer outside the set must be refused");
-        }
-
-        /// The address is bound to the set: another account's address cannot
-        /// be pointed at.
-        #[test]
-        fn an_authorization_cannot_point_at_another_address() {
-            let (keys, owners) = owner_set(3);
-            let (_other_keys, other_owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify());
-            // The attacker attaches the target account address: the signatures are still valid
-            // but the address is not derived from the set, so the binding breaks.
-            tx.from = multisig_address(&other_owners, 2);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the address must derive from the set");
-        }
-
-        /// The threshold is part of the address: a lower-threshold version of the same set
-        /// cannot point at the address of the higher-threshold account.
-        #[test]
-        fn lowering_the_threshold_changes_the_address() {
-            let (keys, owners) = owner_set(3);
-            let strict = multisig_address(&owners, 3);
-            let mut tx = tx_for(strict);
-            tx.sign_v6(&owners, 1, &[&keys[0]]);
-            assert_ne!(
-                tx.from, strict,
-                "when the threshold changes the address changes too"
-            );
-        }
-
-        /// The set is inside the signature scope: an intermediary cannot change it.
-        #[test]
-        fn rewriting_the_owner_set_breaks_the_signatures() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            let (_others, other_owners) = owner_set(3);
-            if let Some(auth) = &mut tx.authorization {
-                auth.owners = other_owners.iter().map(|o| o.to_vec()).collect();
-            }
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the set is signed and cannot be altered");
-        }
-
-        /// A profile relabel is not accepted, even when the transaction hash is
-        /// recomputed: the scheme id is an admission binding, not a hint.
-        #[test]
-        fn an_unknown_mldsa_scheme_id_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.authorization.as_mut().unwrap().scheme_id = "ml-dsa-87-unknown".into();
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "unknown ML-DSA profile must fail closed");
-        }
-
-        /// A transaction that arrives at `sign_v5` under another version marker
-        /// is still signed and verified in the V5 domain.
-        #[test]
-        fn sign_v5_signs_in_the_v5_domain_whatever_the_prior_version() {
-            let keypair = WalletKeyPair::generate();
-            for prior in [SIGNATURE_VERSION_V4, SIGNATURE_VERSION_V6] {
-                let mut tx = tx_for(keypair.address());
-                tx.signature_version = prior;
-                // A stale multisig authorization is dropped by the V5 signer
-                // rather than being signed into a transaction that cannot verify.
-                tx.authorization = Some(MultisigAuthorizationV6 {
-                    scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-                    owners: vec![keypair.public_key_bytes().to_vec()],
-                    threshold: 1,
-                    signatures: Vec::new(),
-                });
-                tx.sign_v5(&keypair);
-                assert_eq!(tx.signature_version, SIGNATURE_VERSION_V5);
-                assert!(tx.authorization.is_none());
-                assert!(
-                    tx.verify(),
-                    "prior version {prior} must not leak into the hash"
-                );
-                assert_eq!(tx.hash, tx.calculate_hash());
-            }
-        }
-
-        /// A V5 transaction cannot carry an authorization.
-        #[test]
-        fn a_v5_transaction_carrying_an_authorization_is_refused() {
-            let keypair = WalletKeyPair::generate();
-            let mut tx = tx_for(keypair.address());
-            tx.sign_v5(&keypair);
-            assert!(tx.verify());
-            tx.authorization = Some(MultisigAuthorizationV6 {
-                scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-                owners: vec![keypair.public_key_bytes().to_vec()],
-                threshold: 1,
-                signatures: Vec::new(),
-            });
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V5 yetkilendirme tasiyamaz");
-        }
-
-        /// A V6 transaction cannot carry a single signature: there are no two authority sources.
-        #[test]
-        fn a_v6_transaction_carrying_a_single_signature_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.signature = Some(vec![0u8; 8]);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V6 cannot carry a single signature");
-        }
-
-        /// A V6 transaction without an authorization is refused.
-        #[test]
-        fn a_v6_transaction_without_an_authorization_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.authorization = None;
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V6 does not exist without an authorization");
-        }
-
-        /// What is signed is the transaction itself: change the amount and the authority falls.
-        #[test]
-        fn tampering_with_the_amount_invalidates_the_authorization() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.amount = tx.amount.saturating_add(1);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the amount is signed");
-        }
-
-        #[test]
-        fn a_v6_transaction_carrying_more_signatures_than_max_owners_is_refused() {
-            use crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS;
-
-            let (keys, owners) = owner_set(2);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            let sample_sig = tx.authorization.as_ref().unwrap().signatures[0].clone();
-            tx.authorization.as_mut().unwrap().signatures =
-                vec![sample_sig; MAX_THRESHOLD_OWNERS + 1];
-            assert!(
-                !tx.verify(),
-                "V6 must reject signature vectors larger than MAX_THRESHOLD_OWNERS before allocating"
-            );
-            let encoded = bincode::serialize(&tx).unwrap();
-            assert!(
-                bincode::deserialize::<Transaction>(&encoded).is_err(),
-                "bounded serde deserializer must refuse oversized V6 signature vectors"
-            );
-        }
+        assert!(
+            Transaction::genesis().verify(),
+            "canonical genesis remains valid"
+        );
     }
 }
 

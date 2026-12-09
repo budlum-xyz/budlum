@@ -1,9 +1,5 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-#[cfg(feature = "pq-ml-dsa")]
-use super::ctx;
-#[cfg(any(feature = "pq-ml-dsa", feature = "wallet-ml-dsa"))]
-use super::{pq, scheme::SchemeId};
 use bls12_381::{G1Affine, G2Affine, G2Projective, Scalar};
 use ed25519_dalek::{
     Signature, Signer, SigningKey, VerifyingKey, SECRET_KEY_LENGTH, SIGNATURE_LENGTH,
@@ -800,115 +796,71 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length (wallet/user signatures).
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 
-/// V5 user keypair backed by FIPS 204 ML-DSA-87.
+/// Disabled placeholder for the retired raw V5 wallet keypair surface.
 ///
-/// This type is for user-visible transaction signing. It is intentionally
-/// separate from validator [`KeyPair`]: validators use disabled signature profile, while user
-/// wallets are pinned to ML-DSA-87 (NIST Category 5).
-#[cfg(feature = "wallet-ml-dsa")]
-#[derive(Clone)]
-pub struct WalletKeyPair {
-    signing_key: ml_dsa::SigningKey<ml_dsa::MlDsa87>,
-}
+/// ML-DSA-87 signing is available only through the three-domain AuthPolicy
+/// signer. This compatibility type never derives or stores a key; its legacy
+/// infallible methods return zero sentinels that cannot authorize a transaction.
+#[derive(Clone, Default)]
+pub struct WalletKeyPair;
 
-// The drop below replaces the key, and the inner `ml_dsa::SigningKey` wipes
-// itself on drop (the `zeroize` feature of `ml-dsa`).
-#[cfg(feature = "wallet-ml-dsa")]
-impl zeroize::ZeroizeOnDrop for WalletKeyPair {}
-
-/// Overwrite the wallet signing key when the pair is dropped.
-#[cfg(feature = "wallet-ml-dsa")]
-impl Drop for WalletKeyPair {
-    fn drop(&mut self) {
-        self.signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed((&[0u8; 32]).into());
-    }
-}
-
-#[cfg(feature = "wallet-ml-dsa")]
 impl WalletKeyPair {
-    pub fn generate() -> Self {
-        use ml_dsa::signature::Keypair;
-        // FIPS 204 uses 32 bytes of seed xi as input to KeyGen_internal. The
-        // seed buffer is wiped on drop.
-        let mut seed = Zeroizing::new([0u8; 32]);
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut_slice());
-        let signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed((&*seed).into());
-        let _ = signing_key.verifying_key();
-        Self { signing_key }
+    /// Fail-closed key generation API.
+    pub fn try_generate() -> Result<Self, CryptoError> {
+        Err(CryptoError::KeyGeneration(
+            "raw ML-DSA-87 wallet key generation is outside AuthPolicy".into(),
+        ))
     }
 
-    /// Rebuild the keypair from its 32-byte FIPS 204 seed (`xi`), the form a
-    /// key file holds. The same seed always yields the same key, so a
-    /// service that signs with a long-lived address (the testnet faucet)
-    /// reloads it from disk instead of keeping key material in memory
-    /// between runs.
+    /// Legacy compatibility constructor. It returns an inert placeholder.
     #[must_use]
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(seed.into());
-        Self { signing_key }
+    pub fn generate() -> Self {
+        Self
     }
 
+    /// Fail-closed seed import API.
+    pub fn try_from_seed(_seed: &[u8; 32]) -> Result<Self, CryptoError> {
+        Err(CryptoError::InvalidKey(
+            "raw ML-DSA-87 wallet keys are outside AuthPolicy".into(),
+        ))
+    }
+
+    /// Legacy compatibility constructor. The seed is deliberately ignored.
+    #[must_use]
+    pub fn from_seed(_seed: &[u8; 32]) -> Self {
+        Self
+    }
+
+    /// Invalid sentinel; no raw ML-DSA-87 public key is created here.
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; ML_DSA_87_PUBLIC_KEY_LEN] {
-        use ml_dsa::signature::Keypair;
-        let vk = self.signing_key.verifying_key();
-        let enc = vk.encode();
-        let mut out = [0u8; ML_DSA_87_PUBLIC_KEY_LEN];
-        out.copy_from_slice(enc.as_ref());
-        out
+        [0u8; ML_DSA_87_PUBLIC_KEY_LEN]
     }
 
-    /// # Panics
-    /// Only if the derived address is invalid, which cannot happen: the
-    /// public key comes from a generated ML-DSA-87 keypair, and address
-    /// derivation only rejects malformed keys. The panic is allowed here
-    /// deliberately rather than by the workspace default: a silent
-    /// zero-address fallback would let a malformed key spend as
-    /// `[0u8; 32]`.
-    #[allow(clippy::expect_used)]
+    /// Zero address sentinel for the disabled V2 wallet profile.
     #[must_use]
     pub fn address(&self) -> crate::core::address::Address {
-        wallet_address_from_ml_dsa_87_public_key(&self.public_key_bytes())
-            .expect("Valid ML-DSA-87 public key must yield a valid address")
+        crate::core::address::Address::zero()
     }
 
-    /// Sign `message` under the FIPS 204 context `ctx`.
-    ///
-    /// Hedged per FIPS 204 3.6.1: fresh randomness per signature keeps repeated
-    /// signatures of one message from repeating intermediate values
-    /// (fault-injection and side-channel defence). A dead OS rng must not
-    /// strand a transaction mid-flight, so the deterministic variant (also
-    /// FIPS 204 approved) takes over, and losing the hedge is an incident, not
-    /// a quiet detail: it is logged at error level.
-    ///
-    /// The one other failure is an unusable context (empty or longer than 255
-    /// bytes), a programming error at the call site since every context is a
-    /// constant from `crypto::ctx`. It is never papered over with a
-    /// context-free signature: the result is an all-zero array, which no
-    /// verifier accepts, and the error is logged.
-    pub fn sign(&self, ctx: &[u8], message: &[u8]) -> [u8; ML_DSA_87_SIGNATURE_LEN] {
-        let mut rnd = Zeroizing::new([0u8; 32]);
-        if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, rnd.as_mut_slice()).is_err() {
-            tracing::error!(
-                "Wallet ML-DSA randomized signing failed (OS rng unavailable); fell back to deterministic signing"
-            );
-            rnd.fill(0);
-        }
-        let seed_slice: &[u8] = self.signing_key.as_seed().as_ref();
-        let signed = <&[u8; pq::ML_DSA_SEED_LEN]>::try_from(seed_slice)
-            .map_err(|_| pq::PqError::Signing)
-            .and_then(|seed| pq::ml_dsa_sign(SchemeId::ML_DSA_87, seed, message, ctx, &rnd));
-        let mut out = [0u8; ML_DSA_87_SIGNATURE_LEN];
-        match signed {
-            Ok(sig) if sig.len() == out.len() => out.copy_from_slice(&sig),
-            Ok(_) => tracing::error!("Wallet ML-DSA-87 signature has an unexpected length"),
-            Err(e) => tracing::error!("Wallet ML-DSA-87 signing refused: {e}"),
-        }
-        out
+    /// Fail-closed signing API.
+    pub fn try_sign(
+        &self,
+        _ctx: &[u8],
+        _message: &[u8],
+    ) -> Result<[u8; ML_DSA_87_SIGNATURE_LEN], CryptoError> {
+        Err(CryptoError::Signing(
+            "raw ML-DSA-87 wallet signing is outside AuthPolicy".into(),
+        ))
     }
 
-    /// Reads the statuses of a fresh genesis. A chain reads its own registry
-    /// through [`Self::verify_in`].
+    /// Legacy compatibility wrapper. Returns an invalid all-zero sentinel.
+    #[must_use]
+    pub fn sign(&self, _ctx: &[u8], _message: &[u8]) -> [u8; ML_DSA_87_SIGNATURE_LEN] {
+        [0u8; ML_DSA_87_SIGNATURE_LEN]
+    }
+
+    /// Verification routes through the generic facade, which refuses ML-DSA-87.
     pub fn verify(
         public_key: &[u8],
         ctx: &[u8],
@@ -918,7 +870,7 @@ impl WalletKeyPair {
         verify_ml_dsa_87_signature(ctx, message, signature, public_key)
     }
 
-    /// Verify under the scheme statuses of a chain.
+    /// Chain-registry-aware verification; still refused outside AuthPolicy.
     pub fn verify_in(
         registry: &super::scheme::SchemeStatusRegistry,
         public_key: &[u8],
@@ -936,39 +888,16 @@ impl WalletKeyPair {
 /// share the single canonical constant with `account_abstraction::quantum_account`.
 pub const ADDRESS_DOMAIN_V2: &[u8] = b"BUDLUM_ADDRESS_V2";
 
-#[cfg(feature = "wallet-ml-dsa")]
-/// Compute the 32-byte user address from an ML-DSA-87 public key.
-///
-/// This must match `budlum_wallet_core::Wallet::address_from_public_key`:
-/// `SHA3-256("BUDLUM_ADDRESS_V2" || public_key)`.
+/// Refuse the retired V2 raw-wallet address profile.
 pub fn wallet_address_from_ml_dsa_87_public_key(
-    public_key: &[u8],
+    _public_key: &[u8],
 ) -> Result<crate::core::address::Address, CryptoError> {
-    if public_key.len() != ML_DSA_87_PUBLIC_KEY_LEN {
-        return Err(CryptoError::Verification(format!(
-            "invalid ML-DSA-87 public key length: expected {ML_DSA_87_PUBLIC_KEY_LEN}, got {}",
-            public_key.len()
-        )));
-    }
-    let mut hasher = Sha3_256::new();
-    hasher.update(b"BUDLUM_ADDRESS_V2");
-    hasher.update(public_key);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Ok(crate::core::address::Address::from(digest))
+    Err(CryptoError::Verification(
+        "ML-DSA-87 V2 wallet addresses are outside AuthPolicy".into(),
+    ))
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
-/// Verify an ML-DSA-87 signature under the FIPS 204 context `ctx`.
-///
-/// The signature must be exactly 4627 bytes and the public key exactly 2592
-/// bytes. The check runs through the dual-verifier facade (`crypto::pq`,
-/// `RustCrypto` `ml-dsa` and `libcrux-ml-dsa` must both accept. This path
-/// is intentionally separate from validator PQ signatures (disabled signature profile): user
-/// wallets are pinned to ML-DSA-87 for Category 5 security.
-///
-/// This form reads the statuses of a fresh genesis: every path that decides on
-/// behalf of a chain calls [`verify_ml_dsa_87_signature_in`] with the
-/// chain-state registry.
+/// Refuse raw ML-DSA-87 verification outside the AuthPolicy capability.
 pub fn verify_ml_dsa_87_signature(
     ctx: &[u8],
     message: &[u8],
@@ -984,10 +913,7 @@ pub fn verify_ml_dsa_87_signature(
     )
 }
 
-#[cfg(feature = "wallet-ml-dsa")]
-/// [`verify_ml_dsa_87_signature`] under the scheme statuses of a chain.
-/// A family the registry marks
-/// `Disabled` or not yet `Active` is refused before any key is decoded.
+/// Chain-registry-aware raw ML-DSA-87 verification; generic facade refuses it.
 pub fn verify_ml_dsa_87_signature_in(
     registry: &super::scheme::SchemeStatusRegistry,
     ctx: &[u8],
@@ -995,9 +921,9 @@ pub fn verify_ml_dsa_87_signature_in(
     signature: &[u8],
     public_key: &[u8],
 ) -> Result<(), CryptoError> {
-    pq::verify_in(
+    super::pq::verify_in(
         registry,
-        SchemeId::ML_DSA_87,
+        super::scheme::SchemeId::ML_DSA_87,
         public_key,
         message,
         ctx,
@@ -1013,28 +939,6 @@ pub fn hash_message(message: &[u8]) -> [u8; 32] {
     let mut digest = Sha3_256::new();
     digest.update(message);
     digest.finalize().into()
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn wallet_address_from_ml_dsa_87_public_key(
-    _public_key: &[u8],
-) -> Result<crate::core::address::Address, CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
-}
-
-#[cfg(not(feature = "wallet-ml-dsa"))]
-pub fn verify_ml_dsa_87_signature_in(
-    _registry: &super::scheme::SchemeStatusRegistry,
-    _ctx: &[u8],
-    _message: &[u8],
-    _signature: &[u8],
-    _public_key: &[u8],
-) -> Result<(), CryptoError> {
-    Err(CryptoError::Verification(
-        "wallet ML-DSA-87 support is not compiled in (enable wallet-ml-dsa)".into(),
-    ))
 }
 
 #[cfg(test)]

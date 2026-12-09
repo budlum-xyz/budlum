@@ -1,58 +1,11 @@
-//! Threshold ML-DSA-87 authorization: t-of-n signature verification.
+//! Retired standalone ML-DSA-87 threshold authorization profile.
 //!
-//! # What this module used to be
-//!
-//! This file was once a skeleton, and it said so in its own comments:
-//! `shamir_split` was not real Shamir but `secret XOR index`,
-//! `shamir_reconstruct` returned with a fixed mask ("This is NOT secure, just
-//! for skeleton"), and `verify` only looked at the length of the array. The
-//! names, meanwhile, read like real security: `ThresholdMldsaSignature`,
-//! `kq_threshold_mldsa_sig`. A caller looking at that surface could have
-//! assumed threshold signing was being verified.
-//!
-//! The skeleton did not even compile, because the `src/account_abstraction/`
-//! directory was never reached from `lib.rs`. That was measured: when invalid
-//! Rust was written into the file, `cargo check` still passed. Code that does
-//! not compile is code no gate can see.
-//!
-//! # What it does now
-//!
-//! Secret sharing was removed from this module entirely. There is no reason for
-//! a chain verifier to be splitting a private key: what the chain sees is
-//! signatures, not keys. The `t-of-n` question is "did at least t of the n
-//! owners sign this message", and each signature is verified on its own with
-//! `verify_ml_dsa_87_signature`.
-//!
-//! This is not a substitute for threshold signing, a protocol that produces one
-//! aggregate signature. It is a multisig that verifies `t` separate signatures
-//! one by one. The difference is by design and is not hidden in the naming: the
-//! type is `MultisigAuthorization`, because that is what it does.
-//!
-//! # What is refused
-//!
-//! * Counting the same signer twice. If the owner list repeats, or the same
-//!   owner sends two signatures, the threshold would be met fraudulently.
-//! * A signature from an owner who is not on the list.
-//! * `t == 0`. A zero threshold means "it is enough that nobody signs".
-//! * `t > n`. A threshold that can never be met quietly produces an account
-//!   that always refuses; that is a lockout, and it is reported as an error.
-//!
-//! # Where it is called from
-//!
-//! `Transaction::verify` brings V6 transactions here
-//! (`src/core/transaction.rs`, `verify_v6`). For a long time it did not: the
-//! `t-of-n` check here ran on real ML-DSA-87, but because the transaction
-//! schema carried a single signature, no transaction could bring it an
-//! authorization. The rule existed in the code, but there was no path along
-//! which it would be applied.
-//!
-//! V6 opens that path: the transaction carries the owner set and the
-//! signatures, the `from` address is derived from the set, and a transaction
-//! that does not meet the threshold is refused.
+//! ML-DSA-87 is approved only as the ML component of the existing
+//! AuthPolicy/account-policy signature. This module's V6 multi-key profile is
+//! outside that role and is deliberately disabled. The shape types remain for
+//! decoding old data, but constructors and verification fail closed.
 
-use crate::crypto::primitives::{
-    verify_ml_dsa_87_signature_in, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN,
-};
+use crate::crypto::primitives::{ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN};
 
 /// The largest number of owners an account can carry.
 ///
@@ -76,6 +29,8 @@ pub enum ThresholdError {
     ThresholdAboveOwnerCount { threshold: usize, owners: usize },
     /// The number of valid signatures stayed below the threshold.
     ThresholdNotMet { valid: usize, threshold: usize },
+    /// The standalone ML-DSA-87 threshold profile is outside AuthPolicy.
+    ProfileDisabled,
     /// The signature belongs to a key that is not in the owner list.
     UnknownSigner { index: usize },
     /// The same owner sent more than one signature.
@@ -103,6 +58,10 @@ impl core::fmt::Display for ThresholdError {
             Self::ThresholdNotMet { valid, threshold } => write!(
                 f,
                 "threshold mldsa: {valid} valid signatures below the threshold of {threshold}"
+            ),
+            Self::ProfileDisabled => write!(
+                f,
+                "standalone ML-DSA-87 threshold authorization is outside AuthPolicy"
             ),
             Self::UnknownSigner { index } => write!(
                 f,
@@ -141,48 +100,17 @@ pub struct MultisigPolicy {
 }
 
 impl MultisigPolicy {
-    /// Builds the policy and refuses an unmeetable configuration at
-    /// construction.
-    ///
-    /// Refusing here rather than at verification time matters: an account with
-    /// `t > n` refuses every transaction and, from the outside, looks as though
-    /// "the signatures are wrong". If the error is reported at construction,
-    /// the locked-out account is never created.
+    /// Refuses construction: standalone ML-DSA-87 threshold signing is not an
+    /// approved role. The legacy owner and threshold arguments are ignored.
     ///
     /// # Errors
     ///
-    /// [`ThresholdError::NoOwners`], [`ThresholdError::TooManyOwners`],
-    /// [`ThresholdError::DuplicateOwner`], [`ThresholdError::ZeroThreshold`],
-    /// [`ThresholdError::ThresholdAboveOwnerCount`].
+    /// Always [`ThresholdError::ProfileDisabled`].
     pub fn new(
-        owners: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
-        threshold: usize,
+        _owners: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
+        _threshold: usize,
     ) -> Result<Self, ThresholdError> {
-        if owners.is_empty() {
-            return Err(ThresholdError::NoOwners);
-        }
-        if owners.len() > MAX_THRESHOLD_OWNERS {
-            return Err(ThresholdError::TooManyOwners {
-                count: owners.len(),
-            });
-        }
-        let mut sorted = owners.clone();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        if sorted.len() != before {
-            return Err(ThresholdError::DuplicateOwner);
-        }
-        if threshold == 0 {
-            return Err(ThresholdError::ZeroThreshold);
-        }
-        if threshold > owners.len() {
-            return Err(ThresholdError::ThresholdAboveOwnerCount {
-                threshold,
-                owners: owners.len(),
-            });
-        }
-        Ok(Self { owners, threshold })
+        Err(ThresholdError::ProfileDisabled)
     }
 
     #[must_use]
@@ -195,65 +123,31 @@ impl MultisigPolicy {
         &self.owners
     }
 
-    /// Whether the signatures sent for `message` meet the threshold.
-    ///
-    /// Each signature is verified on its own; two signatures from the same
-    /// owner count as one, or more precisely the second is refused. That is the
-    /// cheapest way to bypass a threshold: a party holding one key would send
-    /// `t` copies and meet `t-of-n` single-handedly.
+    /// Refuses the retired standalone threshold profile.
     ///
     /// # Errors
     ///
-    /// [`ThresholdError::UnknownSigner`], [`ThresholdError::RepeatedSigner`],
-    /// [`ThresholdError::InvalidSignature`], [`ThresholdError::ThresholdNotMet`].
+    /// Always [`ThresholdError::ProfileDisabled`].
     pub fn verify(
         &self,
-        message: &[u8],
-        signatures: &[OwnerSignature],
+        _message: &[u8],
+        _signatures: &[OwnerSignature],
     ) -> Result<(), ThresholdError> {
-        self.verify_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            message,
-            signatures,
-        )
+        Err(ThresholdError::ProfileDisabled)
     }
 
-    /// [`Self::verify`] under the scheme statuses of a chain.
+    /// Refuses the retired profile regardless of registry status.
     ///
     /// # Errors
     ///
-    /// See [`Self::verify`].
+    /// Always [`ThresholdError::ProfileDisabled`].
     pub fn verify_in(
         &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        message: &[u8],
-        signatures: &[OwnerSignature],
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        _message: &[u8],
+        _signatures: &[OwnerSignature],
     ) -> Result<(), ThresholdError> {
-        let mut seen: Vec<&[u8; ML_DSA_87_PUBLIC_KEY_LEN]> = Vec::with_capacity(signatures.len());
-        for (index, entry) in signatures.iter().enumerate() {
-            if !self.owners.contains(&entry.public_key) {
-                return Err(ThresholdError::UnknownSigner { index });
-            }
-            if seen.contains(&&entry.public_key) {
-                return Err(ThresholdError::RepeatedSigner { index });
-            }
-            verify_ml_dsa_87_signature_in(
-                registry,
-                crate::crypto::ctx::TX_V6,
-                message,
-                &entry.signature,
-                &entry.public_key,
-            )
-            .map_err(|_| ThresholdError::InvalidSignature { index })?;
-            seen.push(&entry.public_key);
-        }
-        if seen.len() < self.threshold {
-            return Err(ThresholdError::ThresholdNotMet {
-                valid: seen.len(),
-                threshold: self.threshold,
-            });
-        }
-        Ok(())
+        Err(ThresholdError::ProfileDisabled)
     }
 }
 
@@ -288,151 +182,16 @@ impl ThresholdGates {
     }
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::primitives::WalletKeyPair;
-
-    fn owner() -> (WalletKeyPair, [u8; ML_DSA_87_PUBLIC_KEY_LEN]) {
-        let kp = WalletKeyPair::generate();
-        let pk = kp.public_key_bytes();
-        (kp, pk)
-    }
-
-    fn sign_with(kp: &WalletKeyPair, msg: &[u8]) -> OwnerSignature {
-        OwnerSignature {
-            public_key: kp.public_key_bytes(),
-            signature: kp.sign(crate::crypto::ctx::TX_V6, msg),
-        }
-    }
 
     #[test]
-    fn two_of_three_accepts_two_real_signatures() {
-        let (a, pa) = owner();
-        let (b, pb) = owner();
-        let (_c, pc) = owner();
-        let policy = MultisigPolicy::new(vec![pa, pb, pc], 2).expect("valid policy");
-        let msg = b"transfer 100";
-        let auth = MultisigAuthorization {
-            signatures: vec![sign_with(&a, msg), sign_with(&b, msg)],
-        };
-        assert_eq!(auth.authorize(&policy, msg), Ok(()));
-    }
-
-    #[test]
-    fn one_signature_does_not_meet_a_threshold_of_two() {
-        let (a, pa) = owner();
-        let (_b, pb) = owner();
-        let policy = MultisigPolicy::new(vec![pa, pb], 2).expect("valid policy");
-        let msg = b"transfer 100";
-        let auth = MultisigAuthorization {
-            signatures: vec![sign_with(&a, msg)],
-        };
+    fn standalone_threshold_profile_is_disabled() {
+        let owners = vec![[0xA5; ML_DSA_87_PUBLIC_KEY_LEN]];
         assert_eq!(
-            auth.authorize(&policy, msg),
-            Err(ThresholdError::ThresholdNotMet {
-                valid: 1,
-                threshold: 2
-            })
-        );
-    }
-
-    /// The cheapest way to bypass a threshold: the holder of a single key sends
-    /// the same signature `t` times. If the count does not eliminate the
-    /// repeated signer, `2-of-3` is met by one person.
-    #[test]
-    fn the_same_owner_signing_twice_does_not_meet_a_threshold_of_two() {
-        let (a, pa) = owner();
-        let (_b, pb) = owner();
-        let (_c, pc) = owner();
-        let policy = MultisigPolicy::new(vec![pa, pb, pc], 2).expect("valid policy");
-        let msg = b"transfer 100";
-        let auth = MultisigAuthorization {
-            signatures: vec![sign_with(&a, msg), sign_with(&a, msg)],
-        };
-        assert_eq!(
-            auth.authorize(&policy, msg),
-            Err(ThresholdError::RepeatedSigner { index: 1 })
-        );
-    }
-
-    #[test]
-    fn a_signature_from_outside_the_owner_set_is_refused() {
-        let (_a, pa) = owner();
-        let (_b, pb) = owner();
-        let (outsider, _po) = owner();
-        let policy = MultisigPolicy::new(vec![pa, pb], 1).expect("valid policy");
-        let msg = b"transfer 100";
-        let auth = MultisigAuthorization {
-            signatures: vec![sign_with(&outsider, msg)],
-        };
-        assert_eq!(
-            auth.authorize(&policy, msg),
-            Err(ThresholdError::UnknownSigner { index: 0 })
-        );
-    }
-
-    /// A valid signature produced over another message does not authorize this
-    /// one. The skeleton version could not see that: it only looked at the
-    /// length.
-    #[test]
-    fn a_signature_over_another_message_is_refused() {
-        let (a, pa) = owner();
-        let policy = MultisigPolicy::new(vec![pa], 1).expect("valid policy");
-        let auth = MultisigAuthorization {
-            signatures: vec![sign_with(&a, b"transfer 1")],
-        };
-        assert_eq!(
-            auth.authorize(&policy, b"transfer 1000"),
-            Err(ThresholdError::InvalidSignature { index: 0 })
-        );
-    }
-
-    /// Corrupting a single bit must invalidate the signature.
-    #[test]
-    fn a_tampered_signature_is_refused() {
-        let (a, pa) = owner();
-        let policy = MultisigPolicy::new(vec![pa], 1).expect("valid policy");
-        let msg = b"transfer 100";
-        let mut entry = sign_with(&a, msg);
-        entry.signature[0] ^= 0x01;
-        let auth = MultisigAuthorization {
-            signatures: vec![entry],
-        };
-        assert_eq!(
-            auth.authorize(&policy, msg),
-            Err(ThresholdError::InvalidSignature { index: 0 })
-        );
-    }
-
-    #[test]
-    fn an_unmeetable_or_empty_policy_is_refused_at_construction() {
-        let (_a, pa) = owner();
-        assert_eq!(
-            MultisigPolicy::new(vec![], 1),
-            Err(ThresholdError::NoOwners)
-        );
-        assert_eq!(
-            MultisigPolicy::new(vec![pa], 0),
-            Err(ThresholdError::ZeroThreshold)
-        );
-        assert_eq!(
-            MultisigPolicy::new(vec![pa], 2),
-            Err(ThresholdError::ThresholdAboveOwnerCount {
-                threshold: 2,
-                owners: 1
-            })
-        );
-        assert_eq!(
-            MultisigPolicy::new(vec![pa, pa], 1),
-            Err(ThresholdError::DuplicateOwner)
-        );
-        let many = vec![pa; MAX_THRESHOLD_OWNERS + 1];
-        assert_eq!(
-            MultisigPolicy::new(many, 1),
-            Err(ThresholdError::TooManyOwners {
-                count: MAX_THRESHOLD_OWNERS + 1
-            })
+            MultisigPolicy::new(owners, 1),
+            Err(ThresholdError::ProfileDisabled)
         );
     }
 }
