@@ -67,7 +67,7 @@ pub const MAX_ULP_DOMAINS: usize = 6;
 pub const MAX_ULP_MERKLE_DEPTH: usize = 8;
 /// Hard per-domain and per-route settlement outflow ceiling in basis points (25%).
 pub const MAX_ULP_OUTFLOW_BPS: u16 = 2_500;
-/// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`).
+/// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`); code 13 is retired.
 ///
 /// WIRING: range-checked inside `compile_ulp_program` and [`UlpDomainKind::from_code`].
 pub const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
@@ -103,17 +103,15 @@ pub enum UlpDomainKind {
     AuxPowPop = 11,
     /// 2-round Simplex / tail-forking-resistant `MonadBFT` finality.
     SimplexBft = 12,
-    /// Forward-secure post-quantum ML-DSA-65 Algorand `StateProof` finality.
-    AlgorandStateProof = 13,
     /// Hash-based STARK / zkVM validity-rollup state-transition finality.
     ZkValidityRollup = 14,
 }
 
 impl UlpDomainKind {
-    /// Exhaustive table of every registered `ULP-1` consensus family (`1..=14`).
+    /// Exhaustive table of every registered `ULP-1` consensus family (13 active codes; 13 is unassigned).
     ///
     /// WIRING: exercised by round-trip discriminator and circuit-binding checks.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::TendermintBft,
         Self::BitcoinSpv,
         Self::EthereumSync,
@@ -126,7 +124,6 @@ impl UlpDomainKind {
         Self::RestakingAvs,
         Self::AuxPowPop,
         Self::SimplexBft,
-        Self::AlgorandStateProof,
         Self::ZkValidityRollup,
     ];
 
@@ -154,7 +151,6 @@ impl UlpDomainKind {
             10 => Some(Self::RestakingAvs),
             11 => Some(Self::AuxPowPop),
             12 => Some(Self::SimplexBft),
-            13 => Some(Self::AlgorandStateProof),
             14 => Some(Self::ZkValidityRollup),
             _ => None,
         }
@@ -162,12 +158,11 @@ impl UlpDomainKind {
 
     /// Returns whether a domain of this consensus family remains sound under an
     /// active CRQC Frost Alarm emergency given whether it carried a verified
-    /// post-quantum (`ML-DSA-65` / `ML-DSA-87` / hash-STARK) attestation.
+    /// verified, approved post-quantum or hash-STARK attestation.
     ///
     /// Every family fails closed under Frost Alarm unless `pq_attested` is
-    /// `true`: hash-work, recursive hash-STARK, validity-rollup, and ML-DSA-65
-    /// `StateProof` domains must attach their verified PQ attestation or relay
-    /// binding, and hybrid committee domains (`TendermintBft`, `EthereumSync`,
+    /// `true`: hash-work, recursive hash-STARK, validity-rollup, and hybrid
+    /// committee domains (`TendermintBft`, `EthereumSync`,
     /// `DagBft`, `BasedPreconf`, `TonCatchain`, `StellarScp`, `RestakingAvs`,
     /// `AuxPowPop`, `SimplexBft`) must carry full PQ co-signature quorums.
     #[must_use]
@@ -185,7 +180,6 @@ impl UlpDomainKind {
             | Self::RestakingAvs
             | Self::AuxPowPop
             | Self::SimplexBft
-            | Self::AlgorandStateProof
             | Self::ZkValidityRollup => pq_attested,
         }
     }
@@ -1803,14 +1797,16 @@ mod modern_domain_kind_tests {
 
     #[test]
     fn ulp_proves_and_verifies_extended_2026_consensus_families_and_binds_kind_code() {
-        // 1. All 14 discriminators round-trip uniquely and enforce strict Frost Alarm PQ gating.
+        // Active discriminators round-trip; code 13 stays unassigned.
         assert_eq!(UlpDomainKind::from_code(0), None);
+        assert_eq!(UlpDomainKind::from_code(13), None);
         assert_eq!(
             UlpDomainKind::from_code(MAX_ULP_DOMAIN_KIND_CODE.saturating_add(1)),
             None
         );
-        for (idx, kind) in UlpDomainKind::ALL.iter().copied().enumerate() {
-            let expected = u8::try_from(idx + 1).expect("14 fits in u8");
+        assert_eq!(UlpDomainKind::ALL.len(), 13);
+        for kind in UlpDomainKind::ALL.iter().copied() {
+            let expected = kind.code();
             assert_eq!(kind.code(), expected);
             assert_eq!(UlpDomainKind::from_code(expected), Some(kind));
             assert!(kind.is_post_quantum_safe(true));
@@ -1818,13 +1814,13 @@ mod modern_domain_kind_tests {
         }
 
         // 2. Prove and verify a real 128-bit BudAir FRI-STARK + Phase 5 split-STARK bundle
-        //    aggregating 6 modern external consensus families (codes 7..=14).
+        //    aggregating six modern external consensus families (codes 6..=14; 13 stays unassigned).
         let families = [
             (71u32, UlpDomainKind::BasedPreconf, 7_100u64),
             (72u32, UlpDomainKind::TonCatchain, 8_200u64),
             (73u32, UlpDomainKind::StellarScp, 9_300u64),
             (74u32, UlpDomainKind::RestakingAvs, 10_400u64),
-            (75u32, UlpDomainKind::AlgorandStateProof, 13_500u64),
+            (75u32, UlpDomainKind::PoSpaceVdf, 13_500u64),
             (76u32, UlpDomainKind::ZkValidityRollup, 14_600u64),
         ];
         let snapshots: Vec<UlpDomainSnapshot> = families
@@ -1907,16 +1903,16 @@ mod modern_domain_kind_tests {
             families.iter().map(|(_, _, w)| *w).sum::<u64>()
         );
 
-        // Verify domain inclusion fails if a relayer lies about UlpDomainKind.
-        let inc = prove_ulp_domain_inclusion(&sorted, 75).expect("Algorand inclusion proof");
-        let algo_snap = sorted
+        // Verify domain inclusion fails if a relayer lies about the family code.
+        let inc = prove_ulp_domain_inclusion(&sorted, 75).expect("domain inclusion proof");
+        let snapshot = sorted
             .iter()
             .find(|s| s.domain_id == 75)
-            .expect("Algorand snapshot")
+            .expect("domain snapshot")
             .clone();
-        inc.verify(&algo_snap, &verified.domains_merkle_root)
-            .expect("honest Algorand inclusion verifies");
-        let mut spoofed = algo_snap;
+        inc.verify(&snapshot, &verified.domains_merkle_root)
+            .expect("honest inclusion verifies");
+        let mut spoofed = snapshot;
         spoofed.kind = UlpDomainKind::SimplexBft;
         assert!(inc.verify(&spoofed, &verified.domains_merkle_root).is_err());
 

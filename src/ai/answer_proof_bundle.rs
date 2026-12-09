@@ -19,7 +19,7 @@ use bud_isa::{Instruction, Opcode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::primitives::PqKeyPair;
+use crate::crypto::primitives::DisabledSignatureProfile;
 
 use super::execution::{field_to_i32, i32_to_field, stark_program_hash_from_words};
 use super::verification_level::{LevelRecord, LevelRefusal, VerificationLevel};
@@ -411,7 +411,7 @@ pub struct VerifiedSentence {
 /// on chain, bound to the prose it certifies.
 ///
 /// Fields are private so callers cannot forge an attestation without passing a
-/// valid post-quantum ML-DSA-65 signature under a trusted verifier key through
+/// valid post-quantum disabled signature profile signature under a trusted verifier key through
 /// [`Self::verified`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelAttestation {
@@ -419,7 +419,7 @@ pub struct LevelAttestation {
     level: VerificationLevel,
     /// Prose digest the recording was made against.
     prose_digest: [u8; 32],
-    /// SHA-256 digest of the trusted ML-DSA-65 verifying key that certified
+    /// SHA-256 digest of the trusted disabled signature profile verifying key that certified
     /// `(level, prose_digest)`.
     verifier_key_hash: [u8; 32],
 }
@@ -443,13 +443,13 @@ impl LevelAttestation {
         h.finalize().into()
     }
 
-    /// Verify a post-quantum ML-DSA-65 signature from `trusted_verifier_key`
+    /// Verify a post-quantum disabled signature profile signature from `trusted_verifier_key`
     /// over `(level, prose_digest)` before minting a [`LevelAttestation`].
     ///
     /// # Errors
     ///
     /// Returns [`ApbError::InvalidAttestationSignature`] if the key is malformed
-    /// or ML-DSA-65 verification rejects the signature.
+    /// or disabled signature profile verification rejects the signature.
     /// Convenience: exposed for chain verifiers and proof-bundle consumers.
     pub fn verified(
         level: VerificationLevel,
@@ -458,7 +458,7 @@ impl LevelAttestation {
         signature: &[u8],
     ) -> Result<Self, ApbError> {
         let digest = Self::signing_digest(level, prose_digest);
-        PqKeyPair::verify(
+        DisabledSignatureProfile::verify(
             trusted_verifier_key,
             crate::crypto::ctx::APB_LEVEL_V1,
             &digest,
@@ -819,7 +819,7 @@ mod tests {
         // A chain-side post-quantum attestation signed by a trusted verifier for
         // this exact prose arrives -> the level rises to VL-2 -> VL-3, prose
         // text and prose_digest stay identical.
-        let verifier_kp = PqKeyPair::generate();
+        let verifier_kp = DisabledSignatureProfile::generate();
         let verifier_pk = verifier_kp.public_key_bytes().to_vec();
         let attest = |level: VerificationLevel, digest: [u8; 32]| {
             let msg = LevelAttestation::signing_digest(level, digest);

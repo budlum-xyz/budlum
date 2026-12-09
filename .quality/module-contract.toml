@@ -1,0 +1,378 @@
+# The module contract: every leaf of the Module Root Tree answers the same
+# six questions. `xtask/gates module-contract` checks each answer against the
+# tree, and fails when a leaf has no row or a row has no leaf.
+#
+#   tag       The leaf tag in `AccountState::module_tree` (src/core/account.rs).
+#   state     Where the state lives: the `AccountState` field the leaf's root
+#             is computed from.
+#   doors     The `TransactionType` variants that write it, each matched in
+#             src/execution/executor.rs. Empty only with `written_by`: a
+#             module only the block transition writes.
+#   finality  What its operations wait for before they take effect:
+#             `in_block`, `final` (the LDF certificate) or `final_dual_family`
+#             (LDF plus an echo from another consensus family, for high-value
+#             releases).
+#   data      Where its large data lives: `bud` (B.U.D.; the module keeps a
+#             32-byte commitment) or `none` (it holds no large data).
+#             `no-private-blob-store` refuses a module store of its own.
+#   phase     `base` (part of the chain itself) or the row of
+#             `.quality/testnet-feature-matrix.toml` that opens it.
+version = 1
+
+[[module]]
+tag = "consensus_v1"
+state = "validators"
+doors = [
+    "Stake",
+    "Unstake",
+    "Delegate",
+    "Undelegate",
+    "WithdrawDelegation",
+    "SetValidatorCommission",
+    "Redelegate",
+    "ClaimRewards",
+    "RegisterConsensusKeys",
+    "RegisterHcle",
+]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "bridge_v1"
+state = "bridge_root"
+doors = ["Bridge", "BridgeBurn"]
+finality = "final_dual_family"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "message_v1"
+state = "message_root"
+doors = ["CrossDomainMessage", "RelayCrossDomainMessage"]
+finality = "final"
+data = "none"
+phase = "carriage_fact_ledger"
+
+[[module]]
+tag = "settlement_window_v1"
+state = "settlement_root"
+doors = []
+written_by = "the block transition: the settlement window root of every block"
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "ai_v1"
+state = "ai_registry"
+doors = [
+    "AiModelRegister",
+    "AiInferenceRequest",
+    "AiInferenceResult",
+    "AiFeeReclaim",
+    "AiModelDeactivate",
+    "AiModelReactivate",
+    "AiRequestCancel",
+    "AiDisputeSlash",
+    "AiAgentPayment",
+    "AiAgentPaymentRelease",
+    "AiAgentPaymentReclaim",
+    "AiAttachExecutionProof",
+    "AiOperatorBond",
+    "AiOperatorUnbond",
+    "AiOperatorWithdraw",
+]
+finality = "final"
+data = "bud"
+phase = "ai_layer"
+
+[[module]]
+tag = "note_v1"
+state = "note_registry"
+doors = ["PrivacyNoteInsert", "PrivateTransferSubmit"]
+finality = "final"
+data = "none"
+phase = "private_transfer"
+
+[[module]]
+tag = "proof_market_v1"
+state = "proof_market"
+doors = ["Settlement"]
+finality = "final"
+data = "bud"
+phase = "base"
+
+[[module]]
+tag = "unification_v1"
+state = "unification"
+doors = []
+written_by = "the block transition: the unified view of every domain's finality"
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "bns_v1"
+state = "bns_registry"
+doors = [
+    "BnsCreateOffer",
+    "BnsCancelOffer",
+    "BnsBuyName",
+    "BnsSetAddress",
+    "BnsSetPrimary",
+    "BnsSetRecords",
+    "BnsSetContent",
+    "BnsRegisterSubdomain",
+    "BnsRemoveSubdomain",
+    "BnsSetSubdomainContent",
+    "BnsSetStorage",
+    "BnsRenew",
+    "BnsTransfer",
+]
+finality = "in_block"
+data = "bud"
+phase = "base"
+
+[[module]]
+tag = "socialfi_v1"
+state = "nft_registry"
+doors = [
+    "NftMint",
+    "NftTransfer",
+    "NftBurn",
+    "NftBoost",
+    "NftUpdateLight",
+    "NftTag",
+]
+finality = "final"
+data = "bud"
+phase = "base"
+
+[[module]]
+tag = "identity_v1"
+state = "identity"
+doors = ["Identity"]
+finality = "in_block"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "vault_v1"
+state = "vault"
+doors = ["Vault"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "quantum_accounts_v1"
+state = "quantum_accounts"
+doors = []
+written_by = "the block transition: the epoch of the account scheme table"
+finality = "in_block"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "scheme_registry_v1"
+state = "scheme_registry"
+doors = ["CanaryCommit", "CanaryReveal"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "pollen_v1"
+state = "marketplace"
+doors = [
+    "PollenRegisterDataAsset",
+    "PollenAuthorizeSale",
+    "PollenGrantAccess",
+    "PollenRevokeGrant",
+    "PollenRevokeDataAsset",
+    "AiOfferData",
+    "AiPurchaseData",
+]
+finality = "final"
+data = "bud"
+phase = "polen"
+
+[[module]]
+tag = "hub_v1"
+state = "budlumxyz"
+doors = ["BudlumxyzRegisterApp", "BudlumxyzAttestApp"]
+finality = "in_block"
+data = "bud"
+phase = "app_binding"
+
+[[module]]
+tag = "registry_v1"
+state = "registry"
+doors = ["RoleBond", "RoleUnbond", "RoleWithdraw"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "liveness_v1"
+state = "liveness"
+doors = []
+written_by = "the block transition: participation recorded at every epoch close"
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "invalid_votes_v1"
+state = "invalid_votes"
+doors = []
+written_by = "the block transition: invalid votes counted per epoch"
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "poa_admission_v1"
+state = "poa_onboarding"
+doors = ["PoaOnboarding"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "poa_compliance_v1"
+state = "poa_compliance"
+doors = []
+written_by = "the block transition: suspicious authorities frozen"
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "validator_directory_v1"
+state = "validator_directory"
+doors = ["Validator"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "bud_v1"
+state = "bud"
+doors = ["Bud"]
+finality = "final"
+data = "bud"
+phase = "bud_core"
+
+[[module]]
+tag = "key_release_v1"
+state = "bud"
+doors = ["Bud"]
+finality = "final"
+data = "bud"
+phase = "key_release_board"
+
+[[module]]
+tag = "auth_policy_v1"
+state = "auth_policies"
+doors = ["AuthPolicy"]
+finality = "in_block"
+data = "none"
+phase = "wallet_catalog"
+
+[[module]]
+tag = "uel_execution_v1"
+state = "execution_state"
+doors = ["ContractCall", "VerifyStark"]
+finality = "in_block"
+data = "bud"
+phase = "base"
+
+[[module]]
+tag = "external_roots_v1"
+state = "external_roots"
+doors = ["RelayerResult", "Settlement"]
+finality = "final"
+data = "none"
+phase = "pull_profiles"
+
+[[module]]
+tag = "external_bond_escrow_v1"
+state = "external_bond_escrow"
+doors = ["ExternalDomain", "Settlement"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "pool_deposit_escrow_v1"
+state = "pool_deposit_escrow"
+doors = ["PrivacyNoteInsert", "Identity"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "pool_deposit_rows_v1"
+state = "pool_deposit_rows"
+doors = ["AiOfferData", "PrivacyNoteInsert", "Identity"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "settlement_v1"
+state = "settlement"
+doors = ["Settlement"]
+finality = "final"
+data = "bud"
+phase = "carriage_fact_ledger"
+
+[[module]]
+tag = "ldf_v1"
+state = "settlement"
+doors = ["Lane"]
+finality = "final"
+data = "bud"
+phase = "locked_block_ldf"
+
+[[module]]
+tag = "work_lane_v1"
+state = "settlement"
+doors = ["Lane"]
+finality = "final"
+data = "none"
+phase = "locked_block_ldf"
+
+[[module]]
+tag = "notary_v1"
+state = "settlement"
+doors = ["Settlement"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "governance_v1"
+state = "governance"
+doors = ["Vote"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "domain_unfreeze_v1"
+state = "pending_domain_unfreezes"
+doors = ["Vote"]
+finality = "final"
+data = "none"
+phase = "base"
+
+[[module]]
+tag = "domain_tip_reset_v1"
+state = "pending_domain_tip_resets"
+doors = ["Vote"]
+finality = "final"
+data = "none"
+phase = "base"

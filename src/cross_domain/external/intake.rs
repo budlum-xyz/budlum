@@ -320,7 +320,7 @@ pub enum AdapterSpec {
     ///
     /// This is the first family here whose finality is *protocol* finality
     /// under an honest majority rather than a work bound: an epoch's
-    /// asynchronous common subset is decided by an `N - f` ML-DSA-65 quorum, so
+    /// asynchronous common subset is decided by an `N - f` disabled signature profile quorum, so
     /// the pin that matters is the committee (genesis, epoch, validator keys)
     /// and not a difficulty. A spec without that committee is the closed
     /// admission state: a certificate signed by keys nobody pinned certifies
@@ -2874,6 +2874,38 @@ impl IntakeState {
         Ok(hash_fields_bytes(&[b"BDLM_EXTERNAL_INTAKE_V1", &bytes]))
     }
 
+    /// The ordered keyed Merkle root the global header carries: one leaf per
+    /// registered domain, keyed `domain/<key>`, over its intake entry and its
+    /// registry record, and one leaf `state` over the whole intake digest, so
+    /// a light client opens one domain with a logarithmic path while the root
+    /// still binds every byte of the intake.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's message when the state cannot be encoded.
+    pub fn keyed_root(&self) -> Result<[u8; 32], String> {
+        let mut tree = crate::core::module_tree::KeyedMerkle::new(
+            crate::core::module_tree::EXTERNAL_INTAKE_TREE_DOMAIN,
+        );
+        for (key, entry) in &self.entries {
+            let entry_bytes = bincode::serialize(entry).map_err(|e| e.to_string())?;
+            let record_bytes = bincode::serialize(&self.registry.domain(key).map(|r| &r.record))
+                .map_err(|e| e.to_string())?;
+            let mut leaf_key = b"domain/".to_vec();
+            leaf_key.extend_from_slice(&key.0);
+            tree.insert(
+                leaf_key,
+                hash_fields_bytes(&[
+                    b"BDLM_EXTERNAL_INTAKE_DOMAIN_V1",
+                    &entry_bytes,
+                    &record_bytes,
+                ]),
+            );
+        }
+        tree.insert(b"state".to_vec(), self.state_digest()?);
+        Ok(tree.root())
+    }
+
     /// Constructs the node's production BLS verifier. One function, so the
     /// call sites (chain actor, RPC) cannot end up with two different pairing
     /// configurations for the same chain.
@@ -4770,12 +4802,12 @@ mod tests {
         };
         use crate::cross_domain::external::profile::DomainState;
         use crate::crypto::ctx;
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
         let mut intake = IntakeState::new();
         intake.on_block_committed(50);
         let ed = KeyPair::from_seed(&[0x31; 32]).expect("ed");
-        let pq = PqKeyPair::generate();
+        let pq = DisabledSignatureProfile::generate();
         let pub_ed = ed.public_key_bytes();
         let pub_pq = pq.public_key_bytes().to_vec();
         let mut non_slash_policy = VerificationPolicy::strict(0);
@@ -4983,12 +5015,12 @@ mod tests {
         };
         use crate::cross_domain::external::profile::DomainState;
         use crate::crypto::ctx;
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
         let mut intake = IntakeState::new();
         intake.on_block_committed(50);
         let op_ed = KeyPair::from_seed(&[0x32; 32]).expect("ed");
-        let op_pq = PqKeyPair::generate();
+        let op_pq = DisabledSignatureProfile::generate();
         let pub_ed = op_ed.public_key_bytes();
         let pub_pq = op_pq.public_key_bytes().to_vec();
         let mut non_slash_policy = VerificationPolicy::strict(0);
@@ -5188,7 +5220,7 @@ mod tests {
         let mut proof = sign_hotstuff_equivocation_proof(
             net, 7, 45, [0xA1; 32], [0xB2; 32], culprit_ed, culprit_pq,
         );
-        // Missing ML-DSA-65 signature is rejected without faulting or adding adverse rounds.
+        // Missing disabled signature profile signature is rejected without faulting or adding adverse rounds.
         let saved_pq = std::mem::take(&mut proof.vote_b.pq_sig);
         assert!(intake
             .adjudicate_hotstuff_equivocation(&hs_key, &proof)
@@ -6075,35 +6107,39 @@ mod tests {
         // And the settlement layer reads the same pin: probabilistic work with
         // the pinned suffix depth, never a slashable quorum.
         let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::NipopowSuperblock {
                     network: network.clone(),
                     genesis: Some(pinned.clone()),
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::Work {
-                    difficulty_bits: 96,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::Work {
+                        difficulty_bits: 96,
+                    },
+                ),
             );
         assert_eq!(
             guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: pinned.min_suffix_k as u64
             }
         );
         assert!(!guarantee.slashable_backing);
         let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::NipopowSuperblock {
                     network,
                     genesis: None,
                 },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::Work {
-                    difficulty_bits: 96,
-                }),
+                Some(
+                    &crate::cross_domain::external::spec::SecurityBacking::Work {
+                        difficulty_bits: 96,
+                    },
+                ),
             );
         assert_eq!(
             unpinned.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: 0
             },
             "an unpinned spec promises no depth at all"
@@ -6273,7 +6309,7 @@ mod tests {
             difficulty_bits: 96,
         };
         let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::Ghostdag {
                     network: network.clone(),
                     anchor: Some(pinned.clone()),
@@ -6282,13 +6318,13 @@ mod tests {
             );
         assert_eq!(
             guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: pinned.required_blue_depth
             }
         );
         assert!(!guarantee.slashable_backing);
         let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &AdapterSpec::Ghostdag {
                     network,
                     anchor: None,
@@ -6297,234 +6333,10 @@ mod tests {
             );
         assert_eq!(
             unpinned.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::ProbabilisticWork {
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork {
                 confirmations: 0
             },
             "an unpinned spec promises no depth at all"
-        );
-    }
-
-    /// The HoneyBadgerBFT registration under the fixture committee pin. This
-    /// family's finality is a protocol quorum, so the pin that matters is the
-    /// validator table: an ACS certificate is a theorem about its signers, and
-    /// a registrant may not nominate its own signers.
-    fn honeybadger_request(
-        committee: Option<
-            crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee,
-        >,
-        economics: DomainEconomics,
-        poster: Address,
-        golden: crate::cross_domain::external::RawConsensusEvidence,
-    ) -> RegistrationRequest {
-        use crate::cross_domain::external::honeybadger_bft::tests::FIXTURE_NETWORK;
-        let spec = AdapterSpec::HoneyBadgerBft {
-            network: FIXTURE_NETWORK.to_string(),
-            committee,
-        };
-        let mut policy = VerificationPolicy::strict(15);
-        policy.require_slashable = false;
-        policy.max_age = 10;
-        RegistrationRequest {
-            versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
-            spec,
-            policy,
-            economics,
-            bond_atoms: economics.required_bond_atoms(),
-            poster,
-            golden,
-        }
-    }
-
-    #[test]
-    fn honeybadger_admission_requires_the_governance_committee_pin() {
-        use crate::cross_domain::external::honeybadger_bft::tests::FIXTURE_NETWORK;
-
-        let mut intake = IntakeState::new();
-        intake.on_block_committed(50);
-        let (_keys, pinned, _ev, golden) =
-            crate::cross_domain::external::honeybadger_bft::tests::fixture();
-        let econ = DomainEconomics {
-            routing_ceiling_atoms: 1_000,
-            fee: ProverFee {
-                base_atoms: 10_000,
-                value_bps: 0,
-            },
-            challenge: ChallengeReward {
-                bps_of_slash: 500,
-                floor_atoms: 1,
-            },
-            unbonding_heights: 10,
-        };
-        let economics = IntakeState::conservative_economics(1_000);
-
-        // No committee installed: a quorum nobody pinned certifies nothing.
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(None, economics, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::CommitteeNotPinned
-        );
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(Some(pinned.clone()), economics, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::CommitteeNotPinned
-        );
-
-        // Installed, but the registration carries a different genesis, a
-        // swapped validator key, or a lower minimum ACS epoch: refused.
-        intake.pin_honeybadger_committee(FIXTURE_NETWORK.to_string(), pinned.clone());
-        let mut foreign_genesis = pinned.clone();
-        foreign_genesis.genesis_hash = [0x43; 32];
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(Some(foreign_genesis), economics, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::CommitteeNotPinned
-        );
-        let mut swapped = pinned.clone();
-        let first_key = swapped.validators[0].mldsa65_pubkey.clone();
-        swapped.validators[0].mldsa65_pubkey = swapped.validators[1].mldsa65_pubkey.clone();
-        assert_ne!(swapped.validators[0].mldsa65_pubkey, first_key);
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(Some(swapped), economics, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::CommitteeNotPinned
-        );
-        let mut relaxed = pinned.clone();
-        relaxed.min_acs_epoch = 0;
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(Some(relaxed), economics, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::CommitteeNotPinned
-        );
-
-        // The governance pin, echoed exactly: past the door, and then the
-        // honest economics admits while the lying one is refused.
-        assert_eq!(
-            intake
-                .register_domain(
-                    honeybadger_request(Some(pinned.clone()), econ, addr(9), golden.clone()),
-                    None
-                )
-                .unwrap_err(),
-            IntakeError::DishonestEconomics
-        );
-        let key = intake
-            .register_domain(
-                honeybadger_request(Some(pinned.clone()), economics, addr(9), golden.clone()),
-                None,
-            )
-            .expect("the governance committee pin admits the HoneyBadgerBFT domain");
-        assert_eq!(
-            intake
-                .registry
-                .domain(&key)
-                .expect("dom")
-                .record
-                .descriptor
-                .id,
-            crate::cross_domain::external::AdapterId::from_name(
-                crate::cross_domain::external::honeybadger_bft::ADAPTER_NAME
-            )
-        );
-        assert_eq!(
-            intake
-                .pinned_anchor(AnchorFamily::HoneyBadger, FIXTURE_NETWORK)
-                .map(|a| a.family()),
-            Some(AnchorFamily::HoneyBadger)
-        );
-
-        // The checked install door refuses a degenerate committee by name and
-        // leaves the good pin in place.
-        let mut empty = pinned.clone();
-        empty.validators.clear();
-        assert!(
-            intake
-                .install_honeybadger_committee(FIXTURE_NETWORK.to_string(), empty)
-                .unwrap_err()
-                .contains("validator count"),
-            "an empty validator table is not a quorum"
-        );
-        let mut zero_genesis = pinned.clone();
-        zero_genesis.genesis_hash = [0u8; 32];
-        assert!(
-            intake
-                .install_honeybadger_committee(FIXTURE_NETWORK.to_string(), zero_genesis)
-                .unwrap_err()
-                .ends_with("HoneyBadgerBFT pinned genesis_hash is zero"),
-            "the install door names the zero field"
-        );
-        assert_eq!(
-            intake
-                .pinned_honeybadger_committees
-                .get(FIXTURE_NETWORK)
-                .cloned(),
-            Some(pinned.clone())
-        );
-
-        // Settlement reads the same pin: deterministic quorum finality, not a
-        // depth, and no Budlum-side slashability over a foreign committee.
-        let guarantee =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
-                &AdapterSpec::HoneyBadgerBft {
-                    network: FIXTURE_NETWORK.to_string(),
-                    committee: Some(pinned.clone()),
-                },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
-                    scheme: crate::crypto::facts::ObservedScheme::Scheme(
-                        crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    ),
-                    signers: 3,
-                    required: 3,
-                    total_weight: 100,
-                    slashable: true,
-                }),
-            );
-        assert_eq!(
-            guarantee.reversibility,
-            crate::settlement::universal_finality::FinalityReversibility::DeterministicQuorum
-        );
-        assert!(
-            !guarantee.slashable_backing,
-            "a foreign committee is never slashable from Budlum"
-        );
-        let unpinned =
-            crate::settlement::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
-                &AdapterSpec::HoneyBadgerBft {
-                    network: FIXTURE_NETWORK.to_string(),
-                    committee: None,
-                },
-                Some(&crate::cross_domain::external::spec::SecurityBacking::SignatureSet {
-                    scheme: crate::crypto::facts::ObservedScheme::Scheme(
-                        crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    ),
-                    signers: 3,
-                    required: 3,
-                    total_weight: 100,
-                    slashable: true,
-                }),
-            );
-        assert_eq!(
-            unpinned.fault_tolerance_bps, 0,
-            "no pinned committee means no fault tolerance at all"
         );
     }
 
@@ -6718,7 +6530,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_new_adapters_report_pinned_trust_anchor_honestly() {
+    fn all_ten_new_adapters_report_pinned_trust_anchor_honestly() {
         use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
 
         let mut pinned_specs = additional_family_specs_with_pins();
@@ -6738,14 +6550,7 @@ mod tests {
             network: ghostdag_golden.network,
             anchor: Some(ghostdag_pin),
         });
-        let (_hb_keys, hb_pin, _hb_ev, hb_golden) =
-            crate::cross_domain::external::honeybadger_bft::tests::fixture();
-        pinned_specs.push(AdapterSpec::HoneyBadgerBft {
-            network: hb_golden.network,
-            committee: Some(hb_pin),
-        });
-
-        assert_eq!(pinned_specs.len(), 11);
+        assert_eq!(pinned_specs.len(), 10);
         for spec in &pinned_specs {
             assert!(
                 spec.build(None, None).has_pinned_trust_anchor(),
@@ -6786,10 +6591,6 @@ mod tests {
             AdapterSpec::Ghostdag {
                 network: "kaspa-mainnet".to_string(),
                 anchor: None,
-            },
-            AdapterSpec::HoneyBadgerBft {
-                network: "hb-mainnet".to_string(),
-                committee: None,
             },
             AdapterSpec::HeterogeneousMultiProver {
                 network: "multiprover-mainnet".to_string(),

@@ -93,6 +93,9 @@ fn main() -> Result<(), String> {
         sequence: 11,
         producer: None,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
     let batch_digest = [0xAB; 32];
 

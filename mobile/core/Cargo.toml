@@ -16,11 +16,11 @@ path = "src/lib.rs"
 # node binds too (K-4), so the phone signs the bytes the node verifies.
 budlum-types = { path = "../../crates/budlum-types" }
 sha2 = "=0.11.1"
-# The operator key (section 7.9.6) signs through the node's own signature
-# code, mounted in src/crypto.rs (K-4). These are the lines
-# crates/wallet-core compiles the same three files with.
+# Shared crypto sources mounted by src/crypto.rs (K-4). ML-DSA support is
+# retained for the approved account-policy verifier; mobile operator signing
+# has been removed.
 ml-dsa = { version = "=0.1.1", features = ["alloc", "zeroize", "rand_core"] }
-libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
+libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa87"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # scheme.rs hashes with it; the shared presence vector test uses it as an
 # implementation independent of budlum-types' sha3 0.12.

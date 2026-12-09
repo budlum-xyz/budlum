@@ -2,27 +2,26 @@
 //!
 //! # The failure this gate closes
 //!
-//! Measured 2026-11-27 on `src/cross_domain/external`, production code only
-//! (`#[cfg(test)]` stripped, and a `pub use` in `mod.rs` not counted - the
-//! sibling gate [`super::no_idle_code`] already states why: a re-export is an
-//! import, not a use). Thirty-two `pub struct *Adapter*`, and three different
-//! fates:
+//! Measured on the source tree, production code only (`#[cfg(test)]` stripped,
+//! and a `pub use` in `mod.rs` not counted - the sibling gate
+//! [`super::no_idle_code`] already states why: a re-export is an import, not a
+//! use). Twenty-nine `pub struct *Adapter*` remain in three fates:
 //!
 //! | class | count | what it means |
 //! |---|---|---|
 //! | named by `intake.rs` | 21 | a verified finality proof can reach a global header |
-//! | named only by `economic_guard.rs` | **8** | the family is verified and tested, and its finality cannot be recorded |
-//! | named by neither | 3 | not wired at all |
+//! | named only by `economic_guard.rs` | **7** | the family is verified and tested, and its finality cannot be recorded |
+//! | named by neither | 1 | not wired at all |
 //!
-//! The three in the last row each carry `WIRING: unwired - ... awaits
+//! The remaining adapter in the last row carries `WIRING: unwired - ... awaits
 //! AdapterSpec` in their own module header. They are declared debt, and the
 //! `unwired declarations` ratchet shrinks them.
 //!
-//! The eight in the middle row carry nothing. They are not dead code - they
-//! have tests and they pass the `selftest::admit` probes - but eight consensus
-//! families (Algorand state proofs, merged-mining `AuxPoW`, based
-//! preconfirmation, restaking AVS, Simplex BFT, Stellar SCP, Mina recursion,
-//! TON Catchain) can be *verified* and cannot be *recorded*. For a layer whose
+//! The seven in the middle row carry nothing. They are not dead code - they
+//! have tests and they pass the `selftest::admit` probes - but seven consensus
+//! families (merged-mining `AuxPoW`, based preconfirmation, restaking AVS,
+//! Simplex BFT, Stellar SCP, Mina recursion, TON Catchain) can be *verified*
+//! and cannot be *recorded*. For a layer whose
 //! whole claim is "we fold every family's finality into one header", that is
 //! the claim being half true in a way nothing in the tree reports.
 //!
@@ -39,7 +38,7 @@
 //!
 //! An adapter in none of them fails by name. The point is not to force any
 //! particular wiring: it is that the answer to "can this family's finality
-//! reach a global header" is written down for all thirty-two, so the count of
+//! reach a global header" is written down for all twenty-nine, so the count of
 //! families Budlum settles is a number anyone can read off the tree instead of
 //! a claim.
 //!
@@ -344,9 +343,9 @@ pub fn self_test() -> Result<String, String> {
 
     // Declared unwired is the other accepted class.
     let unwired = (
-        "arweave_spora.rs".to_string(),
+        "unwired_sample.rs".to_string(),
         String::from(
-            "//! WIRING: unwired - awaits AdapterSpec.\npub struct ArweaveSpOraAdapter {\n    n: \
+            "//! WIRING: unwired - awaits AdapterSpec.\npub struct DeferredAdapter {\n    n: \
              u8,\n}\n",
         ),
     );

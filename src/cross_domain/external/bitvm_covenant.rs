@@ -10,7 +10,7 @@
 //!    the `PoW` checkpoint `(height, block_hash, bits)`, the verified guest
 //!    `program_hash`, minimum `PoW` confirmations (`>= 6`), minimum challenge
 //!    maturity (`challenge_blocks >= 1`), and the bonded operator's hybrid
-//!    `Ed25519` + FIPS 204 `ML-DSA-65` public keys.
+//!    `Ed25519` + FIPS 204 `disabled signature profile` public keys.
 //! 2. **Contiguous 80-Byte `PoW` Header Chain & SPV Inclusion:** Evidence carries
 //!    contiguous 80-byte `PoW` headers building directly on `anchor.block_hash`,
 //!    checked against compact `nBits` work target (`sha256d(hdr) <= target`),
@@ -100,7 +100,7 @@ pub struct PinnedBitVmAnchor {
     pub challenge_blocks: u64,
     /// Bonded operator `Ed25519` verifying key (`!= 0`).
     pub operator_ed25519_pubkey: [u8; 32],
-    /// Bonded operator FIPS 204 `ML-DSA-65` public key (`1952` bytes when non-empty).
+    /// Bonded operator public key for the disabled signature profile, when present.
     #[serde(default)]
     pub operator_pq_pubkey: Vec<u8>,
 }
@@ -111,7 +111,7 @@ impl PinnedBitVmAnchor {
     /// # Errors
     ///
     /// Returns [`AdapterError::ConsensusRule`] on zero roots/keys, unsafe confirmation
-    /// floors, invalid compact `nBits`, or malformed `ML-DSA-65` operator key.
+    /// floors, invalid compact `nBits`, or malformed `disabled signature profile` operator key.
     pub fn validate(&self) -> Result<Self, AdapterError> {
         if self.block_hash == [0u8; 32]
             || self.program_hash == [0u8; 32]
@@ -141,11 +141,14 @@ impl PinnedBitVmAnchor {
             });
         }
         if !self.operator_pq_pubkey.is_empty() {
-            crate::crypto::primitives::PqKeyPair::validate_public_key(&self.operator_pq_pubkey)
-                .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "BitVM2 anchor carries malformed operator ML-DSA-65 public key"
+            crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                &self.operator_pq_pubkey,
+            )
+            .map_err(|_| AdapterError::ConsensusRule {
+                rule:
+                    "BitVM2 anchor carries malformed operator disabled signature profile public key"
                         .to_string(),
-                })?;
+            })?;
         }
         Ok(self.clone())
     }
@@ -238,7 +241,7 @@ pub struct BitVmPegClaim {
     pub claim_pow_height: u64,
     /// Operator `Ed25519` signature over [`Self::signing_digest`].
     pub operator_ed25519_sig: Vec<u8>,
-    /// Operator `ML-DSA-65` co-signature over [`Self::signing_digest`].
+    /// Operator `disabled signature profile` co-signature over [`Self::signing_digest`].
     #[serde(default)]
     pub operator_pq_sig: Vec<u8>,
 }
@@ -639,17 +642,17 @@ fn verify_operator_claim_signature(
     } else {
         if claim.operator_pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: "missing BitVM2 operator ML-DSA-65 co-signature".to_string(),
+                what: "missing BitVM2 operator disabled signature profile co-signature".to_string(),
             });
         }
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &anchor.operator_pq_pubkey,
             ctx::CROSS_DOMAIN_V1,
             &digest,
             &claim.operator_pq_sig,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: "invalid BitVM2 operator ML-DSA-65 co-signature".to_string(),
+            what: "invalid BitVM2 operator disabled signature profile co-signature".to_string(),
         })?;
         Ok(true)
     }
@@ -1057,7 +1060,7 @@ impl ExternalFinalityAdapter for BitVmCovenantAdapter {
         let (att, _, used_pq) = self.verify_envelope_and_policy(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if used_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1118,7 +1121,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     const NET: &str = "bitcoin-bitvm2-regtest";
     const REGTEST_BITS: u32 = 0x207f_ffff;
@@ -1155,14 +1158,14 @@ mod tests {
 
     fn fixture() -> (
         KeyPair,
-        PqKeyPair,
+        DisabledSignatureProfile,
         PinnedBitVmAnchor,
         TraceChunkStep,
         BitVmCovenantEvidence,
         RawConsensusEvidence,
     ) {
         let op_ed = KeyPair::from_seed(&[0x42; 32]).expect("ed");
-        let op_pq = PqKeyPair::generate();
+        let op_pq = DisabledSignatureProfile::generate();
         let program_hash = [0x55; 32];
         let anchor = PinnedBitVmAnchor {
             height: ANCHOR_HEIGHT,
@@ -1281,7 +1284,7 @@ mod tests {
         assert!(obs
             .observed()
             .iter()
-            .any(|c| c.scheme == ObservedScheme::Scheme(SchemeId::ML_DSA_65)));
+            .any(|c| c.scheme == ObservedScheme::Scheme(SchemeId::BURNED_0102)));
         assert_eq!(adapter.attested_parent(&raw), Some(anchor.block_hash));
     }
 

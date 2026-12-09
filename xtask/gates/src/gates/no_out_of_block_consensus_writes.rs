@@ -61,12 +61,12 @@ const CALLS: &[(&str, Class)] = &[
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
     ("apply_state_snapshot", Sync),
-    ("bud3_symbol_source", Read),
+    ("bud_symbol_source", Read),
     ("build_global_header", Read),
     ("consensus", Read),
     ("consensus_domains_with_garden", Read),
     ("credit_development_account", DevnetOnly),
-    ("decode_bud3_paid_content", Read),
+    ("decode_bud_paid_content", Read),
     ("domain_commitments_with_garden", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
@@ -76,13 +76,13 @@ const CALLS: &[(&str, Class)] = &[
     ("validate_and_extract_domain_block", Read),
     ("external_quorum_round", Read),
     ("external_quorum_rounds", Read),
-    ("fetch_verified_bud3_symbol_page", Read),
+    ("fetch_verified_bud_symbol_page", Read),
     ("find_common_height", Read),
     ("fund_development_account", DevnetOnly),
     ("get_aggregator_state", Read),
     ("global_header", Read),
     ("global_header_proof", Read),
-    ("get_qc_blob", Read),
+    ("get_ldf_certificate", Read),
     ("get_locator", Read),
     ("get_state_root", Read),
     ("get_state_snapshot", Read),
@@ -92,24 +92,24 @@ const CALLS: &[(&str, Class)] = &[
     ("pq_sealed_heights", Read),
     ("pq_stage_observation", NodeLocal),
     ("quantum_view", Read),
-    ("storage_economics_events", Read),
     ("try_reorg_suffix", BlockPath),
     ("get_transaction_receipt", Read),
     ("get_validator_set_hash", Read),
     ("handle_finality_cert", NodeLocal),
     ("handle_precommit", NodeLocal),
     ("handle_prevote", NodeLocal),
-    ("handle_qc_fault_proof", NodeLocal),
+    ("handle_ldf_attestation", NodeLocal),
     ("vote_is_from_registered_validator", Read),
-    ("import_qc_blob", NodeLocal),
+    ("import_ldf_certificate", NodeLocal),
     ("last_block", Read),
     ("produce_block", BlockPath),
+    ("produce_lane_b_attestation", NodeLocal),
     ("receive_frame", NodeLocal),
     ("receive_object", NodeLocal),
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
-    ("store_verified_bud3_symbols", NodeLocal),
+    ("store_verified_bud_symbols", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),
@@ -147,20 +147,15 @@ const READ_PREFIXES: &[&str] = &[
 ];
 
 /// Read methods whose names no prefix above covers, matched exactly: an
-/// identity record and credential lookup, a protected-content lookup, the
-/// coding-audit answer check (`&self`, it judges an answer and stores
-/// nothing), and the admission-fee quote (`&self`, it only computes a fee).
+/// identity record and credential lookup, a protected-content lookup, and
+/// the admission-fee quote (`&self`, it only computes a fee).
 const READ_NAMES: &[&str] = &[
     "record",
     "credential",
     "asset_for",
-    "verify_coding_audit",
     "delegations_for",
     "delegation_unbonding_for",
     "latest",
-    "deals_for_manifest",
-    "deals_for_shard",
-    "under_replicated_shards",
     // The fee floor is a pure `&self` calculation shared by admission and
     // `bud_estimateGas`. `chain_actor` answers `get_required_fee` with it;
     // reading the quote never writes consensus state.
@@ -178,7 +173,7 @@ const READ_NAMES: &[&str] = &[
 /// name alone is not enough: `query_json` is read-only on these two types,
 /// but that does not make every future `query_json` a state read.
 const READ_CHAINS: &[&str] = &[
-    ".bud3_registry.query_json(",
+    ".bud.query_json(",
     ".validator_directory.query_json(",
     // Read-only snapshot of owned `ConsensusSentry` fields returned by
     // `ChainCommand::GetConsensusSentry`; no generic `clone` exemption.
@@ -555,13 +550,13 @@ pub fn self_test() -> Result<String, String> {
         break_and_expect_refusal(&tmp, &root, rel, anchor, to, why)?;
     }
     // A node-local method that starts writing the state: the injected body
-    // is the first `fn import_qc_blob(` the gate finds.
+    // is the first `fn import_ldf_certificate(` the gate finds.
     break_and_expect_refusal(
         &tmp,
         &root,
         "src/chain/blockchain.rs",
-        "pub fn import_qc_blob(",
-        "pub fn import_qc_blob(&mut self) { self.state.add_balance(&Address::zero(), 1); }\n    pub fn import_qc_blob_original(",
+        "pub fn import_ldf_certificate(",
+        "pub fn import_ldf_certificate(&mut self) { self.state.add_balance(&Address::zero(), 1); }\n    pub fn import_ldf_certificate_original(",
         "a node-local method that credits a balance passed",
     )?;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -603,7 +598,7 @@ mod tests {
     #[test]
     fn subregistry_queries_are_reads_only_on_the_named_paths() {
         for path in [
-            "self.blockchain.state.bud3_registry.query_json(&query);",
+            "self.blockchain.state.bud.query_json(&query);",
             "self.blockchain.state.validator_directory.query_json(query);",
         ] {
             assert!(check_actor_state_access(path).is_ok(), "{path}");
@@ -611,8 +606,8 @@ mod tests {
         for path in [
             "self.blockchain.state.query_json(&query);",
             "self.blockchain.state.accounts.query_json(&query);",
-            "self.blockchain.state.bud3_registry.query_json_mut(&query);",
-            "self.blockchain.state.bud3_registry.query_json(&query).insert(key, value);",
+            "self.blockchain.state.bud.query_json_mut(&query);",
+            "self.blockchain.state.bud.query_json(&query).insert(key, value);",
         ] {
             assert!(check_actor_state_access(path).is_err(), "{path}");
         }
@@ -678,7 +673,7 @@ mod tests {
     #[test]
     fn exact_reads_reject_methods_after_try_postfix() {
         for receiver in [
-            "bud3_registry.query_json(())",
+            "bud.query_json(())",
             "validator_directory.query_json(())",
             "bridge_state.consensus_sentry.clone()",
             "settlement.universal_finality_certificate(height)",
@@ -696,7 +691,7 @@ mod tests {
     #[test]
     fn exact_reads_allow_standalone_try_postfix() {
         for receiver in [
-            "bud3_registry.query_json(())",
+            "bud.query_json(())",
             "validator_directory.query_json(())",
             "bridge_state.consensus_sentry.clone()",
             "settlement.universal_finality_certificate(height)",

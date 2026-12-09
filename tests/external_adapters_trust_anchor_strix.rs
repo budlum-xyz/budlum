@@ -1,7 +1,3 @@
-use budlum_core::cross_domain::external::algorand_stateproof::{
-    AlgorandStateProofAdapter, PinnedAlgorandVerifier,
-};
-use budlum_core::cross_domain::external::arweave_spora::ArweaveSpOraAdapter;
 use budlum_core::cross_domain::external::auxpow_pop::{AuxPowPopAdapter, PinnedAuxPowAnchor};
 use budlum_core::cross_domain::external::based_preconf::{
     BasedPreconfAdapter, BasedPreconfValidator, PinnedBasedPreconfCommittee,
@@ -22,50 +18,12 @@ use budlum_core::cross_domain::external::spec::ExternalFinalityAdapter;
 use budlum_core::cross_domain::external::stellar_fba::{
     PinnedScpTier, ScpQuorumSet, ScpValidatorNode, StellarScpAdapter,
 };
-use budlum_core::cross_domain::external::symbiotic_vault::SymbioticVaultAdapter;
 use budlum_core::cross_domain::external::ton_catchain::{
     PinnedTonMasterchainAnchor, TonCatchainAdapter, TonValidator,
 };
 
 #[test]
-fn all_eleven_external_adapters_enforce_fail_closed_pinned_trust_anchor() {
-    assert!(!AlgorandStateProofAdapter::new("algorand-mainnet", None).has_pinned_trust_anchor());
-    let zero_algo = PinnedAlgorandVerifier {
-        genesis_hash: [1u8; 32],
-        interval_index: 1,
-        first_round: 1,
-        last_round: 100,
-        voters_commitment: [0u8; 32],
-        voter_count: 1,
-        total_weight: 100,
-        threshold_bps: 6667,
-    };
-    assert!(
-        !AlgorandStateProofAdapter::new("algorand-mainnet", Some(zero_algo))
-            .has_pinned_trust_anchor()
-    );
-    let ok_algo = PinnedAlgorandVerifier {
-        genesis_hash: [1u8; 32],
-        interval_index: 1,
-        first_round: 1,
-        last_round: 100,
-        voters_commitment: [2u8; 32],
-        voter_count: 4,
-        total_weight: 1000,
-        threshold_bps: 6667,
-    };
-    assert!(
-        AlgorandStateProofAdapter::new("algorand-mainnet", Some(ok_algo)).has_pinned_trust_anchor()
-    );
-
-    assert!(!ArweaveSpOraAdapter::new("arweave-mainnet").has_pinned_trust_anchor());
-    assert!(!ArweaveSpOraAdapter::new("arweave-mainnet")
-        .with_pinned_operator([0u8; 32], vec![1, 2, 3])
-        .has_pinned_trust_anchor());
-    assert!(ArweaveSpOraAdapter::new("arweave-mainnet")
-        .with_pinned_operator([7u8; 32], vec![1, 2, 3])
-        .has_pinned_trust_anchor());
-
+fn all_eight_external_adapters_enforce_fail_closed_pinned_trust_anchor() {
     assert!(!AuxPowPopAdapter::new("doge-mainnet", None).has_pinned_trust_anchor());
     let zero_aux = PinnedAuxPowAnchor {
         aux_chain_id: 1,
@@ -182,11 +140,6 @@ fn all_eleven_external_adapters_enforce_fail_closed_pinned_trust_anchor() {
         }],
     };
     assert!(StellarScpAdapter::new("stellar-mainnet", Some(ok_scp)).has_pinned_trust_anchor());
-
-    assert!(!SymbioticVaultAdapter::new("symbiotic-mainnet").has_pinned_trust_anchor());
-    assert!(SymbioticVaultAdapter::new("symbiotic-mainnet")
-        .with_pinned_committee_keys(&[vec![1u8; 32]], &[vec![2u8; 32]])
-        .has_pinned_trust_anchor());
 
     assert!(!TonCatchainAdapter::new("ton-mainnet", None).has_pinned_trust_anchor());
     let ok_ton = PinnedTonMasterchainAnchor {

@@ -589,7 +589,7 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2)
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
     ///
     /// # Errors
     ///

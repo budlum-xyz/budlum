@@ -71,13 +71,13 @@ public final class OpportunisticValidatorEngine {
         }
         self.quotaBytes = quotaBytes
         self.auditSigner = auditSigner
-        var bud3Directory = baseDirectory.appendingPathComponent("bud3", isDirectory: true)
-        try FileManager.default.createDirectory(at: bud3Directory, withIntermediateDirectories: true)
+        var budDirectory = baseDirectory.appendingPathComponent("bud", isDirectory: true)
+        try FileManager.default.createDirectory(at: budDirectory, withIntermediateDirectories: true)
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
-        try bud3Directory.setResourceValues(resourceValues)
-        try Self.applyFileProtection(to: bud3Directory)
-        self.storageDirectory = bud3Directory
+        try budDirectory.setResourceValues(resourceValues)
+        try Self.applyFileProtection(to: budDirectory)
+        self.storageDirectory = budDirectory
     }
 
     public func setQuotaBytes(_ newQuotaBytes: UInt64) throws {

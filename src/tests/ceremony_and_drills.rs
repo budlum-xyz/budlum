@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::bud::params::BudParams;
+use crate::bud::placement::{place_segment, Class, Directory, Holder, Rule};
 use crate::chain::genesis_ceremony::{assemble, genesis_hash, CeremonyInputs, OperatorRecord};
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
@@ -9,7 +11,6 @@ use crate::crypto::pq::ml_dsa_public_key;
 use crate::crypto::primitives::ValidatorKeys;
 use crate::crypto::scheme::SchemeId;
 use crate::rpc::method_class::{Effect, Listener, METHOD_CLASSES};
-use crate::storage::bud3::placement::PlacementTable;
 use crate::tokenomics::{TokenomicsAddresses, BUD_TOTAL_SUPPLY};
 use crate::validators::handover::{
     handover_spec, is_finality_stalled, DutyKind, HandoverBound, RecoveryTracker,
@@ -54,6 +55,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             timestamp_ms: Some(1_800_000_000_000),
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
+            work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
+            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
+            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
         },
     )
     .expect("8-validator rehearsal ceremony must assemble");
@@ -66,6 +70,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             timestamp_ms: Some(1_800_000_000_000),
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
+            work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
+            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
+            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
         },
     )
     .expect("reversed operator order must assemble identically");
@@ -85,6 +92,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             timestamp_ms: Some(1_800_000_000_000),
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
+            work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
+            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
+            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
         },
     )
     .is_err());
@@ -106,16 +116,41 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
 
 #[test]
 fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
-    // T-1: When all Mobile validators stop simultaneously (mobile = 0),
-    // the Full-only placement row still reconstructs every segment (>= k + 2 symbols)
-    // and finality seats never include Mobile or MobileOpportunistic validators (V-1, V-2).
-    let table = PlacementTable::testnet_default();
-    table.validate().expect("default placement table valid");
-    let row = table
-        .lookup(64, 0)
-        .expect("Full-only placement row exists when all Mobile nodes are offline");
-    assert_eq!(row.n_mobile, 0);
-    assert!(row.total_symbols() >= u64::from(table.k) + 2);
+    // T-1: When all Mobile validators stop simultaneously, the rule still
+    // places every segment on the Full holders alone, and the n - f of them
+    // that survive any f failures hold at least k + 2 symbols; finality seats
+    // never include Mobile or MobileOpportunistic validators (V-1, V-2).
+    let params = BudParams::default();
+    let k = 64u32;
+    let space = u32::try_from(crate::bud::placement::repair_space(
+        k,
+        params.repair.space_multiplier,
+        params.placement.max_full_holders,
+    ))
+    .expect("space fits");
+    let full_only = Directory::new(
+        (0..64u8)
+            .map(|i| Holder {
+                address: [i + 1; 32],
+                class: Class::Full,
+                quota_bytes: 1 << 40,
+                domain: u32::from(i % 4),
+            })
+            .collect(),
+    );
+    let placed = place_segment(
+        &[0x71; 32],
+        &[0x72; 32],
+        0,
+        k,
+        &full_only,
+        &Rule::new(&params.placement, space),
+    )
+    .expect("Full-only placement exists when all Mobile nodes are offline");
+    assert!(placed.shares.iter().all(|s| s.class == Class::Full));
+    assert!(
+        u64::from(placed.full - placed.faults) * u64::from(placed.per_holder) >= u64::from(k) + 2
+    );
 
     let candidates = [
         ([1u8; 32], ValidatorClass::Full),
@@ -132,7 +167,7 @@ fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     // T-4: Mobile quota / class changes activate strictly at E + 1 via activate_due.
     let mut dir = ValidatorDirectory::new();
     let owner = Address::from([0x81; 32]);
-    let op_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x81; 32]).expect("keygen");
+    let op_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &[0x81; 32]).expect("keygen");
     let vkeys = crate::crypto::primitives::ValidatorKeys::generate().expect("validator keys");
     let bls = vkeys.bls_key.as_ref().expect("bls key");
     let reg = ValidatorRegistration {

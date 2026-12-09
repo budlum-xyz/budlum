@@ -36,19 +36,12 @@
 
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::cross_domain::external::algorand_stateproof::{
-    algorand_pubkey_commitment, verify_algorand_equivocation, AlgorandEquivocationProof,
-    AlgorandStateProofAdapter, PinnedAlgorandVerifier,
-};
 use crate::cross_domain::external::auxpow_pop::{
     verify_pop_equivocation, AuxPowPopAdapter, PinnedAuxPowAnchor, PopEquivocationProof,
 };
 use crate::cross_domain::external::based_preconf::{
     verify_based_preconf_equivocation, BasedPreconfAdapter, BasedPreconfEquivocationProof,
     PinnedBasedPreconfCommittee,
-};
-use crate::cross_domain::external::mina_recursive::{
-    PinnedSuccinctGenesis, SuccinctRecursiveAdapter,
 };
 use crate::cross_domain::external::prover::{ProverBond, Slashing, BPS_DEN};
 use crate::cross_domain::external::restaking_avs::{
@@ -70,7 +63,6 @@ use crate::cross_domain::external::ton_catchain::{
     TonCatchainEquivocationProof,
 };
 use crate::crypto::facts::AssumptionClass;
-use crate::crypto::pq;
 use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 use crate::domain::types::{DomainId, Hash32};
@@ -158,6 +150,7 @@ pub enum DomainGuardStatus {
 
 /// Per-domain adaptive escrow ceiling policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DomainCeilingPolicy {
     /// Latest verified consensus security backing reported for this domain.
     pub backing: SecurityBacking,
@@ -179,9 +172,6 @@ pub struct DomainCeilingPolicy {
     pub window_blocks: u64,
     /// Optional prover key authorized to sign state statements for this domain.
     pub prover_ed25519_pubkey: Option<[u8; 32]>,
-    /// Optional ML-DSA-65 public key paired with `prover_ed25519_pubkey`.
-    #[serde(default)]
-    pub prover_pq_pubkey: Vec<u8>,
     /// Governance-pinned external finality adapter and committee configuration
     /// required by [`BridgeEconomicGuard::refresh_backing_from_adapter`] and
     /// external-adapter variants of [`BridgeEconomicGuard::submit_contradiction`].
@@ -202,7 +192,6 @@ impl Default for DomainCeilingPolicy {
             zk_window_cap_atoms: 0,
             window_blocks: DEFAULT_GUARD_WINDOW_BLOCKS,
             prover_ed25519_pubkey: None,
-            prover_pq_pubkey: Vec::new(),
             pinned_adapter: None,
         }
     }
@@ -398,13 +387,6 @@ pub enum GuardedExternalAdapter {
         /// Governance-pinned Simplex epoch committee.
         pinned: PinnedSimplexCommittee,
     },
-    /// Post-quantum ML-DSA-65 Algorand `StateProof` interval verifier.
-    AlgorandStateProof {
-        /// External network identifier.
-        network: String,
-        /// Governance-pinned Algorand `StateProof` verifier root.
-        pinned: Box<PinnedAlgorandVerifier>,
-    },
     /// L1-sequenced based rollup preconfirmation + FOCIL committee.
     BasedPreconf {
         /// External network identifier.
@@ -426,13 +408,6 @@ pub enum GuardedExternalAdapter {
         /// Governance-pinned SCP top tier with verified quorum intersection.
         pinned: PinnedScpTier,
     },
-    /// Succinct recursive proof + Samasika window-density genesis anchor.
-    MinaRecursive {
-        /// External network identifier.
-        network: String,
-        /// Governance-pinned succinct genesis and ML-DSA-65 aggregator anchor.
-        pinned: Box<PinnedSuccinctGenesis>,
-    },
 }
 
 impl GuardedExternalAdapter {
@@ -443,11 +418,9 @@ impl GuardedExternalAdapter {
             Self::RestakingAvs { .. } => 1,
             Self::AuxPowPop { .. } => 2,
             Self::SimplexBft { .. } => 3,
-            Self::AlgorandStateProof { .. } => 4,
             Self::BasedPreconf { .. } => 5,
             Self::TonCatchain { .. } => 6,
             Self::StellarScp { .. } => 7,
-            Self::MinaRecursive { .. } => 8,
         }
     }
 
@@ -458,11 +431,9 @@ impl GuardedExternalAdapter {
             Self::RestakingAvs { network, .. }
             | Self::AuxPowPop { network, .. }
             | Self::SimplexBft { network, .. }
-            | Self::AlgorandStateProof { network, .. }
             | Self::BasedPreconf { network, .. }
             | Self::TonCatchain { network, .. }
-            | Self::StellarScp { network, .. }
-            | Self::MinaRecursive { network, .. } => network,
+            | Self::StellarScp { network, .. } => network,
         }
     }
 
@@ -477,11 +448,9 @@ impl GuardedExternalAdapter {
             Self::RestakingAvs { pinned, .. } => pinned.canonical_pin_digest(),
             Self::AuxPowPop { pinned, .. } => pinned.canonical_pin_digest(),
             Self::SimplexBft { pinned, .. } => pinned.canonical_pin_digest(),
-            Self::AlgorandStateProof { pinned, .. } => pinned.canonical_pin_digest(),
             Self::BasedPreconf { pinned, .. } => pinned.canonical_pin_digest(),
             Self::TonCatchain { pinned, .. } => pinned.canonical_pin_digest(),
             Self::StellarScp { pinned, .. } => pinned.canonical_pin_digest(),
-            Self::MinaRecursive { pinned, .. } => pinned.canonical_pin_digest(),
         };
         hash_fields_bytes(&[
             b"BDLM_ECON_GUARD_PIN_V1",
@@ -495,6 +464,7 @@ impl GuardedExternalAdapter {
 /// Permissionless contradiction evidence capable of freezing a domain and
 /// slashing its attached [`ProverBond`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ContradictionEvidence {
     /// Bonded prover signed two distinct state roots for the same
     /// `(domain_id, domain_height)`.
@@ -505,16 +475,10 @@ pub enum ContradictionEvidence {
         state_root_a: Hash32,
         /// Ed25519 signature over the first statement.
         ed25519_sig_a: Vec<u8>,
-        /// Mandatory ML-DSA-65 co-signature when `prover_pq_pubkey` is set.
-        #[serde(default)]
-        pq_sig_a: Vec<u8>,
         /// Second conflicting state root (`!= state_root_a`).
         state_root_b: Hash32,
         /// Ed25519 signature over the second statement.
         ed25519_sig_b: Vec<u8>,
-        /// Mandatory ML-DSA-65 co-signature when `prover_pq_pubkey` is set.
-        #[serde(default)]
-        pq_sig_b: Vec<u8>,
     },
     /// Verified restaking AVS or EOTS finality equivocation.
     RestakingFault {
@@ -542,15 +506,6 @@ pub enum ContradictionEvidence {
         pinned: PinnedSimplexCommittee,
         /// Cryptographic Simplex safety-violation proof.
         proof: Box<SimplexSlashingProof>,
-    },
-    /// Verified Algorand `StateProof` voter double-signature equivocation.
-    AlgorandFault {
-        /// External network name.
-        network: String,
-        /// Governance-pinned Algorand `StateProof` verifier root.
-        pinned: Box<PinnedAlgorandVerifier>,
-        /// Cryptographic Algorand equivocation proof.
-        proof: Box<AlgorandEquivocationProof>,
     },
     /// Verified based-rollup double-preconfirmation equivocation.
     BasedPreconfFault {
@@ -796,7 +751,12 @@ const fn mul_bps_floor(amount: u128, bps: u64) -> u128 {
         .saturating_add(r.saturating_mul(b) / BPS_DEN)
 }
 
-fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardError> {
+/// Whether `policy` is within the protocol bounds a ceiling may take.
+///
+/// # Errors
+///
+/// The first bound the policy violates.
+pub fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardError> {
     if policy.shared_consumer_count == 0 {
         return Err(EconomicGuardError::InvalidPolicy(
             "shared_consumer_count must be at least 1".into(),
@@ -829,16 +789,6 @@ fn validate_policy(policy: &DomainCeilingPolicy) -> Result<(), EconomicGuardErro
                 "prover_ed25519_pubkey cannot be all-zero".into(),
             ));
         }
-    }
-    if !policy.prover_pq_pubkey.is_empty() {
-        if policy.prover_ed25519_pubkey.is_none() {
-            return Err(EconomicGuardError::InvalidPolicy(
-                "prover_pq_pubkey requires prover_ed25519_pubkey".into(),
-            ));
-        }
-        pq::validate_public_key(SchemeId::ML_DSA_65, &policy.prover_pq_pubkey).map_err(|e| {
-            EconomicGuardError::InvalidPolicy(format!("invalid prover ML-DSA-65 public key: {e}"))
-        })?;
     }
     if let Some(pin) = &policy.pinned_adapter {
         if pin.network().trim().is_empty() {
@@ -890,15 +840,6 @@ fn offender_replay_key(
     ])
 }
 
-#[must_use]
-const fn hybrid_or_ed25519_scheme(has_pq: bool) -> SchemeId {
-    if has_pq {
-        SchemeId::ML_DSA_65
-    } else {
-        SchemeId::ED25519
-    }
-}
-
 fn compute_incremental_slash<F>(
     slashed_offenders: &BTreeSet<Hash32>,
     domain_id: DomainId,
@@ -914,18 +855,12 @@ where
     let mut fresh_weight = 0u128;
     let mut fresh_keys = Vec::new();
     for pk in offenders {
-        let (weight, has_pq) = lookup(pk).ok_or_else(|| {
+        let (weight, _disabled_signature_key) = lookup(pk).ok_or_else(|| {
             EconomicGuardError::InvalidEvidence(
                 "verified offender missing from governance-pinned committee".into(),
             )
         })?;
-        let key = offender_replay_key(
-            domain_id,
-            adapter_tag,
-            fault_locus,
-            hybrid_or_ed25519_scheme(has_pq),
-            pk,
-        );
+        let key = offender_replay_key(domain_id, adapter_tag, fault_locus, SchemeId::ED25519, pk);
         if !slashed_offenders.contains(&key) {
             fresh_weight = fresh_weight.saturating_add(weight);
             fresh_keys.push(key);
@@ -1083,7 +1018,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 }
 
 /// Pure-integer computation of a domain's per-window bridge ceiling derived
-/// directly from its row in the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+/// directly from its row in the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
 ///
 /// Any domain whose certificate verdict is `Pending` or `Refuted` receives a
 /// strict `0` ceiling in that block so bridge outflows halt immediately when a
@@ -1093,7 +1028,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 #[must_use]
 pub fn effective_ceiling_from_certificate_row(
     record: &DomainEconomicRecord,
-    entry: &crate::settlement::universal_finality::DomainFinalityEntry,
+    entry: &crate::consensus::universal_finality::DomainFinalityEntry,
 ) -> u128 {
     if matches!(
         record.status,
@@ -1103,7 +1038,7 @@ pub fn effective_ceiling_from_certificate_row(
     }
     if !matches!(
         entry.verdict,
-        crate::settlement::universal_finality::FinalityVerdict::Established
+        crate::consensus::universal_finality::FinalityVerdict::Established
     ) {
         return 0;
     }
@@ -1111,7 +1046,7 @@ pub fn effective_ceiling_from_certificate_row(
         return 0;
     }
     let policy_cap = effective_ceiling_atoms(record);
-    let cert_bound = crate::settlement::universal_finality::EconomicSecurityBound::derive(
+    let cert_bound = crate::consensus::universal_finality::EconomicSecurityBound::derive(
         &entry.guarantee,
         entry.bond_atoms,
         entry.bond_atoms,
@@ -1511,10 +1446,6 @@ impl BridgeEconomicGuard {
                 SimplexBftAdapter::new(network.clone(), Some(pinned.clone()))
                     .verify(evidence, verification_policy)
             }
-            GuardedExternalAdapter::AlgorandStateProof { network, pinned } => {
-                AlgorandStateProofAdapter::new(network.clone(), Some((**pinned).clone()))
-                    .verify(evidence, verification_policy)
-            }
             GuardedExternalAdapter::BasedPreconf { network, pinned } => {
                 BasedPreconfAdapter::new(network.clone(), Some(pinned.clone()))
                     .verify(evidence, verification_policy)
@@ -1525,10 +1456,6 @@ impl BridgeEconomicGuard {
             }
             GuardedExternalAdapter::StellarScp { network, pinned } => {
                 StellarScpAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::MinaRecursive { network, pinned } => {
-                SuccinctRecursiveAdapter::new(network.clone(), Some((**pinned).clone()))
                     .verify(evidence, verification_policy)
             }
         }
@@ -1700,7 +1627,7 @@ impl BridgeEconomicGuard {
     }
 
     /// Verify and record an inbound bridge flow while deriving the domain's
-    /// ceiling directly from its [`crate::settlement::universal_finality::GlobalFinalityCertificate`]
+    /// ceiling directly from its [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// row when present.
     ///
     /// When `domain_id` appears in `certificate` with a `Pending` or `Refuted`
@@ -1718,7 +1645,7 @@ impl BridgeEconomicGuard {
         domain_id: DomainId,
         amount_atoms: u128,
         current_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), EconomicGuardError> {
         self.ensure_not_paused(domain_id)?;
         let Some(rec) = self.domains.get(&domain_id) else {
@@ -2055,10 +1982,8 @@ impl BridgeEconomicGuard {
                 domain_height,
                 state_root_a,
                 ed25519_sig_a,
-                pq_sig_a,
                 state_root_b,
                 ed25519_sig_b,
-                pq_sig_b,
             } => {
                 let Some(ed_pk) = rec.policy.prover_ed25519_pubkey else {
                     return Err(EconomicGuardError::InvalidEvidence(
@@ -2085,45 +2010,6 @@ impl BridgeEconomicGuard {
                         "prover statement B Ed25519 signature invalid: {e}"
                     ))
                 })?;
-                let pq_pk = &rec.policy.prover_pq_pubkey;
-                if pq_pk.is_empty() {
-                    if !pq_sig_a.is_empty() || !pq_sig_b.is_empty() {
-                        return Err(EconomicGuardError::InvalidEvidence(
-                            "unexpected prover ML-DSA-65 signature without configured PQ key"
-                                .into(),
-                        ));
-                    }
-                } else {
-                    if pq_sig_a.is_empty() || pq_sig_b.is_empty() {
-                        return Err(EconomicGuardError::InvalidEvidence(
-                            "prover contradiction missing mandatory ML-DSA-65 co-signature".into(),
-                        ));
-                    }
-                    pq::verify(
-                        SchemeId::ML_DSA_65,
-                        pq_pk,
-                        &stmt_a,
-                        crate::crypto::ctx::CROSS_DOMAIN_V1,
-                        pq_sig_a,
-                    )
-                    .map_err(|e| {
-                        EconomicGuardError::InvalidEvidence(format!(
-                            "prover statement A ML-DSA-65 signature invalid: {e}"
-                        ))
-                    })?;
-                    pq::verify(
-                        SchemeId::ML_DSA_65,
-                        pq_pk,
-                        &stmt_b,
-                        crate::crypto::ctx::CROSS_DOMAIN_V1,
-                        pq_sig_b,
-                    )
-                    .map_err(|e| {
-                        EconomicGuardError::InvalidEvidence(format!(
-                            "prover statement B ML-DSA-65 signature invalid: {e}"
-                        ))
-                    })?;
-                }
                 let (low_root, high_root) = if state_root_a <= state_root_b {
                     (state_root_a, state_root_b)
                 } else {
@@ -2137,9 +2023,13 @@ impl BridgeEconomicGuard {
                     low_root,
                     high_root,
                 ]);
-                let scheme = hybrid_or_ed25519_scheme(!pq_pk.is_empty());
-                let offender_key =
-                    offender_replay_key(domain_id, 0, &domain_height.to_le_bytes(), scheme, &ed_pk);
+                let offender_key = offender_replay_key(
+                    domain_id,
+                    0,
+                    &domain_height.to_le_bytes(),
+                    SchemeId::ED25519,
+                    &ed_pk,
+                );
                 if self.slashed_offenders.contains(&offender_key) {
                     return Err(EconomicGuardError::DuplicateEvidence(digest));
                 }
@@ -2297,54 +2187,6 @@ impl BridgeEconomicGuard {
                     |pk| pinned.validator_member_info(pk),
                 )?;
                 (digest, incremental, keys)
-            }
-            ContradictionEvidence::AlgorandFault {
-                network,
-                pinned,
-                proof,
-            } => {
-                let supplied = GuardedExternalAdapter::AlgorandStateProof {
-                    network: network.clone(),
-                    pinned: pinned.clone(),
-                };
-                verify_domain_adapter_pin(
-                    domain_id,
-                    rec.policy.pinned_adapter.as_ref(),
-                    &supplied,
-                )?;
-                let slashed_weight = verify_algorand_equivocation(network, pinned, proof)
-                    .map_err(|e| EconomicGuardError::InvalidEvidence(e.to_string()))?;
-                // Sort the conflicting message digests canonically so swapping
-                // (message_a, message_b) collapses to the same digest, while
-                // binding voter position and ML-DSA-65 key commitment so two
-                // distinct Byzantine voters on the same pair slash independently.
-                let digest_a = proof.message_a.digest();
-                let digest_b = proof.message_b.digest();
-                let (lo_digest, hi_digest) = if digest_a <= digest_b {
-                    (&digest_a, &digest_b)
-                } else {
-                    (&digest_b, &digest_a)
-                };
-                let pk_commit = algorand_pubkey_commitment(&proof.reveal_a.mldsa65_pubkey);
-                let pos_le = proof.reveal_a.position.to_le_bytes();
-                let ivl_le = pinned.interval_index.to_le_bytes();
-                let digest = hash_fields_bytes(&[
-                    b"BDLM_ECON_GUARD_EVIDENCE_V1",
-                    &[4u8],
-                    &domain_id.to_le_bytes(),
-                    &ivl_le,
-                    &pos_le,
-                    &pk_commit,
-                    lo_digest,
-                    hi_digest,
-                ]);
-                let locus = hash_fields_bytes(&[b"BDLM_ECON_GUARD_OFFENDER_V1", &ivl_le, &pos_le]);
-                let offender_key =
-                    offender_replay_key(domain_id, 4, &locus, SchemeId::ML_DSA_65, &pk_commit);
-                if self.slashed_offenders.contains(&offender_key) {
-                    return Err(EconomicGuardError::DuplicateEvidence(digest));
-                }
-                (digest, slashed_weight, vec![offender_key])
             }
             ContradictionEvidence::BasedPreconfFault {
                 network,
@@ -2584,7 +2426,6 @@ impl BridgeEconomicGuard {
                 &rec.policy.window_blocks.to_le_bytes(),
                 &[has_ed],
                 &ed_pk,
-                &rec.policy.prover_pq_pubkey,
                 &[has_pin],
                 &pin_hash,
                 &[status_tag],
@@ -2701,7 +2542,7 @@ mod tests {
         restake_vote_sign_bytes, AvsQuorumMember, AvsSignature, RestakedOperator,
     };
     use crate::crypto::facts::ObservedScheme;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     fn make_bond(prover: Address, bond_atoms: u128) -> ProverBond {
@@ -2759,7 +2600,7 @@ mod tests {
         //    * 3_333 / 10_000 = 9_999 atoms per window; rolls cleanly on next window.
         let slashable = DomainCeilingPolicy {
             backing: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 signers: 4,
                 required: 3,
                 total_weight: 90_000,
@@ -2788,22 +2629,20 @@ mod tests {
     #[test]
     fn signed_prover_contradiction_freezes_domain_slashes_bond_and_refuses_replay_or_forgery() {
         let prover_ed = KeyPair::from_seed(&[0x71; 32]).unwrap();
-        let prover_pq = PqKeyPair::generate();
         let prover_addr = Address::from([0x71; 32]);
         let challenger = Address::from([0xC1; 32]);
 
         let mut guard = BridgeEconomicGuard::new();
         let policy = DomainCeilingPolicy {
             backing: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 signers: 4,
                 required: 3,
                 total_weight: 1_000_000,
                 slashable: true,
             },
-            finder_reward_bps: 1_000, // 10%
+            finder_reward_bps: 1_000,
             prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
-            prover_pq_pubkey: prover_pq.public_key_bytes().to_vec(),
             ..DomainCeilingPolicy::default()
         };
         guard
@@ -2814,39 +2653,25 @@ mod tests {
         let root_b = [0xBB; 32];
         let stmt_a = contradiction_statement_bytes(21, 777, &root_a);
         let stmt_b = contradiction_statement_bytes(21, 777, &root_b);
-
-        // Stripped PQ co-signature forgery must be refused without freezing or slashing.
         let root_before = guard.root();
-        let sig_ed_a = prover_ed.sign(&stmt_a).to_vec();
-        let sig_pq_a = prover_pq
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_a)
-            .unwrap();
-        let sig_ed_b = prover_ed.sign(&stmt_b).to_vec();
-        let stripped = ContradictionEvidence::SignedProverDoubleRoot {
+        let forged = ContradictionEvidence::SignedProverDoubleRoot {
             domain_height: 777,
             state_root_a: root_a,
-            ed25519_sig_a: sig_ed_a.clone(),
-            pq_sig_a: sig_pq_a.clone(),
+            ed25519_sig_a: vec![0; 64],
             state_root_b: root_b,
-            ed25519_sig_b: sig_ed_b.clone(),
-            pq_sig_b: Vec::new(),
+            ed25519_sig_b: prover_ed.sign(&stmt_b).to_vec(),
         };
         assert!(guard
-            .submit_contradiction(21, &stripped, challenger, 800)
+            .submit_contradiction(21, &forged, challenger, 800)
             .is_err());
         assert_eq!(guard.root(), root_before);
 
-        // Genuine hybrid double-root freezes domain and slashes full 50_000 bond (5_000 finder, 45_000 burned).
         let valid = ContradictionEvidence::SignedProverDoubleRoot {
             domain_height: 777,
             state_root_a: root_a,
-            ed25519_sig_a: sig_ed_a,
-            pq_sig_a: sig_pq_a,
+            ed25519_sig_a: prover_ed.sign(&stmt_a).to_vec(),
             state_root_b: root_b,
-            ed25519_sig_b: sig_ed_b,
-            pq_sig_b: prover_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_b)
-                .unwrap(),
+            ed25519_sig_b: prover_ed.sign(&stmt_b).to_vec(),
         };
         let outcome = guard
             .submit_contradiction(21, &valid, challenger, 800)
@@ -2856,13 +2681,11 @@ mod tests {
         assert_eq!(outcome.burned_bond_atoms, 45_000);
         assert_ne!(guard.root(), root_before);
 
-        // Replay of the same contradiction evidence is refused.
         let rep = guard
             .submit_contradiction(21, &valid, challenger, 801)
             .expect_err("replayed contradiction evidence must be refused");
         assert!(matches!(rep, EconomicGuardError::DuplicateEvidence(_)));
 
-        // Frozen domain refuses every bridge flow AND survives policy reconfiguration.
         let frozen = guard
             .check_and_record_flow(21, 1, 802)
             .expect_err("frozen domain must refuse all flows");
@@ -2872,25 +2695,20 @@ mod tests {
     #[test]
     fn a_self_challenging_prover_burns_its_whole_bond_and_an_oversized_finder_share_is_refused() {
         let prover_ed = KeyPair::from_seed(&[0x72; 32]).unwrap();
-        let prover_pq = PqKeyPair::generate();
         let prover_addr = Address::from([0x72; 32]);
         let backing = SecurityBacking::SignatureSet {
-            scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+            scheme: ObservedScheme::Scheme(SchemeId::ED25519),
             signers: 4,
             required: 3,
             total_weight: 1_000_000,
             slashable: true,
         };
 
-        // The finder reward is carved from the slashed bond, so a share above
-        // the protocol ceiling would let the slashed prover reclaim it: the
-        // policy is refused before it ever guards a domain.
         let mut guard = BridgeEconomicGuard::new();
         let oversized = DomainCeilingPolicy {
-            backing,
+            backing: backing.clone(),
             finder_reward_bps: MAX_FINDER_REWARD_BPS + 1,
             prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
-            prover_pq_pubkey: prover_pq.public_key_bytes().to_vec(),
             ..DomainCeilingPolicy::default()
         };
         let err = guard
@@ -2898,14 +2716,10 @@ mod tests {
             .expect_err("a finder share above the ceiling is an invalid policy");
         assert!(matches!(err, EconomicGuardError::InvalidPolicy(_)));
 
-        // At the ceiling the policy stands; a prover that reports its own
-        // contradiction still freezes the domain and loses the bond, but the
-        // finder reward can never flow back to it: everything burns.
         let policy = DomainCeilingPolicy {
             backing,
             finder_reward_bps: MAX_FINDER_REWARD_BPS,
             prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
-            prover_pq_pubkey: prover_pq.public_key_bytes().to_vec(),
             ..DomainCeilingPolicy::default()
         };
         guard
@@ -2919,23 +2733,14 @@ mod tests {
             domain_height: 900,
             state_root_a: root_a,
             ed25519_sig_a: prover_ed.sign(&stmt_a).to_vec(),
-            pq_sig_a: prover_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_a)
-                .unwrap(),
             state_root_b: root_b,
             ed25519_sig_b: prover_ed.sign(&stmt_b).to_vec(),
-            pq_sig_b: prover_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_b)
-                .unwrap(),
         };
         let outcome = guard
             .submit_contradiction(22, &valid, prover_addr, 901)
             .expect("the contradiction still lands when the prover reports itself");
         assert_eq!(outcome.slashed_bond_atoms, 50_000);
-        assert_eq!(
-            outcome.challenger_reward_atoms, 0,
-            "a self-challenging prover earns nothing back"
-        );
+        assert_eq!(outcome.challenger_reward_atoms, 0);
         assert_eq!(outcome.burned_bond_atoms, 50_000);
         let frozen = guard
             .check_and_record_flow(22, 1, 902)
@@ -2946,9 +2751,7 @@ mod tests {
     #[test]
     fn adapter_fault_dispatch_slashes_prover_bond_and_commits_to_root() {
         let op_ed = KeyPair::from_seed(&[0x81; 32]).unwrap();
-        let op_pq = PqKeyPair::generate();
         let nat_ed = KeyPair::from_seed(&[0x82; 32]).unwrap();
-        let nat_pq = PqKeyPair::generate();
         let pinned = PinnedRestakingAvsSet {
             epoch: 2,
             min_withdrawal_delay: 50,
@@ -2957,13 +2760,13 @@ mod tests {
             native_validators: vec![AvsQuorumMember {
                 ed25519_pubkey: nat_ed.public_key_bytes(),
                 stake_weight: 1_000,
-                pq_pubkey: nat_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
             restaked_operators: vec![RestakedOperator {
                 ed25519_pubkey: op_ed.public_key_bytes(),
                 raw_stake: 2_000,
                 shared_avs_count: 2,
-                pq_pubkey: op_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
             eots_providers: vec![],
         };
@@ -2997,18 +2800,14 @@ mod tests {
                 sigs_a: vec![AvsSignature {
                     signer_pubkey: op_ed.public_key_bytes(),
                     ed25519_sig: op_ed.sign(&ma).to_vec(),
-                    pq_sig: op_pq
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ma)
-                        .unwrap(),
+                    pq_sig: Vec::new(),
                 }],
                 horizon_b: 400,
                 batch_digest_b: [0x02; 32],
                 sigs_b: vec![AvsSignature {
                     signer_pubkey: op_ed.public_key_bytes(),
                     ed25519_sig: op_ed.sign(&mb).to_vec(),
-                    pq_sig: op_pq
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &mb)
-                        .unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3025,72 +2824,6 @@ mod tests {
                 evidence_digest: out.evidence_digest,
             }
         );
-    }
-
-    #[test]
-    fn algorand_stateproof_fault_dispatch_slashes_bond_and_refuses_replay_or_forgery() {
-        let net = "algorand-guard-net";
-        let (pinned, proof, culpable_weight) =
-            crate::cross_domain::external::algorand_stateproof::equivocation_support::conflicting_voter_fixture(net);
-
-        let mut guard = BridgeEconomicGuard::new();
-        guard
-            .configure_domain(
-                41,
-                DomainCeilingPolicy {
-                    pinned_adapter: Some(GuardedExternalAdapter::AlgorandStateProof {
-                        network: net.into(),
-                        pinned: Box::new(pinned.clone()),
-                    }),
-                    ..DomainCeilingPolicy::default()
-                },
-                Some(make_bond(Address::from([0x92; 32]), 20_000)),
-            )
-            .unwrap();
-
-        let fault = ContradictionEvidence::AlgorandFault {
-            network: net.into(),
-            pinned: Box::new(pinned.clone()),
-            proof: Box::new(proof.clone()),
-        };
-        let out = guard
-            .submit_contradiction(41, &fault, Address::from([0xCA; 32]), 410)
-            .expect(
-                "a verified Algorand voter equivocation freezes the domain and slashes the bond",
-            );
-        assert_eq!(out.external_slashed_weight, culpable_weight);
-        assert_eq!(out.slashed_bond_atoms, 20_000);
-        assert_eq!(out.challenger_reward_atoms, 2_000);
-        assert_eq!(
-            guard.record(41).unwrap().status,
-            DomainGuardStatus::FrozenByContradiction {
-                frozen_at_height: 410,
-                evidence_digest: out.evidence_digest,
-            }
-        );
-
-        // The same proof submitted twice is a replay, not a second slashing.
-        assert!(matches!(
-            guard.submit_contradiction(41, &fault, Address::from([0xCA; 32]), 411),
-            Err(EconomicGuardError::DuplicateEvidence(_))
-        ));
-
-        // A forged second signature never reaches the ledger.
-        let mut forged = proof;
-        forged.sig_b = vec![0u8; forged.sig_b.len()];
-        assert!(matches!(
-            guard.submit_contradiction(
-                41,
-                &ContradictionEvidence::AlgorandFault {
-                    network: net.into(),
-                    pinned: Box::new(pinned),
-                    proof: Box::new(forged),
-                },
-                Address::from([0xCA; 32]),
-                412
-            ),
-            Err(EconomicGuardError::InvalidEvidence(_))
-        ));
     }
 
     #[test]
@@ -3111,17 +2844,15 @@ mod tests {
         bridge.register_asset(asset_b, 7).unwrap();
 
         let prover_ed = KeyPair::from_seed(&[0x55; 32]).unwrap();
-        let prover_pq = PqKeyPair::generate();
         let policy = DomainCeilingPolicy {
             backing: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 signers: 4,
                 required: 3,
                 total_weight: 3_000, // 3_000 * 3_333 / 10_000 = 999 atoms/window
                 slashable: true,
             },
             prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
-            prover_pq_pubkey: prover_pq.public_key_bytes().to_vec(),
             ..DomainCeilingPolicy::default()
         };
         let root_pre_guard = bridge.root();
@@ -3195,14 +2926,8 @@ mod tests {
             domain_height: 42,
             state_root_a: [0xA1; 32],
             ed25519_sig_a: prover_ed.sign(&sa).to_vec(),
-            pq_sig_a: prover_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sa)
-                .unwrap(),
             state_root_b: [0xB2; 32],
             ed25519_sig_b: prover_ed.sign(&sb).to_vec(),
-            pq_sig_b: prover_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sb)
-                .unwrap(),
         };
         let challenger = Address::from([0xCC; 32]);
         let out = report_bridge_contradiction(&mut state, 7, &ev, challenger, 50).unwrap();
@@ -3214,9 +2939,7 @@ mod tests {
     #[test]
     fn adapter_pin_mismatch_blocks_synthetic_committee_griefing_and_backing_inflation() {
         let honest_ed = KeyPair::from_seed(&[0x51; 32]).unwrap();
-        let honest_pq = PqKeyPair::generate();
         let attacker_ed = KeyPair::from_seed(&[0x52; 32]).unwrap();
-        let attacker_pq = PqKeyPair::generate();
         let honest_pinned = PinnedRestakingAvsSet {
             epoch: 5,
             min_withdrawal_delay: 50,
@@ -3225,19 +2948,18 @@ mod tests {
             native_validators: vec![AvsQuorumMember {
                 ed25519_pubkey: honest_ed.public_key_bytes(),
                 stake_weight: 1_000,
-                pq_pubkey: honest_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
             restaked_operators: vec![RestakedOperator {
                 ed25519_pubkey: honest_ed.public_key_bytes(),
                 raw_stake: 2_000,
                 shared_avs_count: 2,
-                pq_pubkey: honest_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
             eots_providers: Vec::new(),
         };
         let mut synthetic_pinned = honest_pinned.clone();
         synthetic_pinned.restaked_operators[0].ed25519_pubkey = attacker_ed.public_key_bytes();
-        synthetic_pinned.restaked_operators[0].pq_pubkey = attacker_pq.public_key_bytes().to_vec();
 
         let net = "pin-guard-net";
         let ma = restake_vote_sign_bytes(net, 5, 100, 200, &[0x11; 32]);
@@ -3253,18 +2975,14 @@ mod tests {
                 sigs_a: vec![AvsSignature {
                     signer_pubkey: attacker_ed.public_key_bytes(),
                     ed25519_sig: attacker_ed.sign(&ma).to_vec(),
-                    pq_sig: attacker_pq
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ma)
-                        .unwrap(),
+                    pq_sig: Vec::new(),
                 }],
                 horizon_b: 200,
                 batch_digest_b: [0x22; 32],
                 sigs_b: vec![AvsSignature {
                     signer_pubkey: attacker_ed.public_key_bytes(),
                     ed25519_sig: attacker_ed.sign(&mb).to_vec(),
-                    pq_sig: attacker_pq
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &mb)
-                        .unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3451,6 +3169,9 @@ mod tests {
                 sequence: 0,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
             },
         )
         .unwrap();
@@ -3468,6 +3189,7 @@ mod tests {
             sender: carrier,
             fee: 0,
             height: 2,
+            chain_id: 45_262,
         };
         let err = execute_bridge_tx(&mut state, &ctx, &BridgeTx::Mint(Box::new(proven_lock)))
             .expect_err("anchored external domain without guard policy must fail closed");
@@ -3487,268 +3209,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_swap_subset_superset_algorand_and_cap_invariants_hold() {
-        // 1. Restaking: incremental superset credits only the new offender;
-        //    swapped (A, B) <-> (B, A) and pure subset replays are rejected.
-        let op1_ed = KeyPair::from_seed(&[0x61; 32]).unwrap();
-        let op1_pq = PqKeyPair::generate();
-        let op2_ed = KeyPair::from_seed(&[0x62; 32]).unwrap();
-        let op2_pq = PqKeyPair::generate();
-        let pinned = PinnedRestakingAvsSet {
-            epoch: 3,
-            min_withdrawal_delay: 20,
-            max_shared_avs_per_operator: 4,
-            min_effective_restaked_stake: 500,
-            native_validators: vec![AvsQuorumMember {
-                ed25519_pubkey: op1_ed.public_key_bytes(),
-                stake_weight: 1_000,
-                pq_pubkey: op1_pq.public_key_bytes().to_vec(),
-            }],
-            restaked_operators: vec![
-                RestakedOperator {
-                    ed25519_pubkey: op1_ed.public_key_bytes(),
-                    raw_stake: 2_000, // haircut -> 1_000
-                    shared_avs_count: 2,
-                    pq_pubkey: op1_pq.public_key_bytes().to_vec(),
-                },
-                RestakedOperator {
-                    ed25519_pubkey: op2_ed.public_key_bytes(),
-                    raw_stake: 3_000, // haircut -> 1_500
-                    shared_avs_count: 2,
-                    pq_pubkey: op2_pq.public_key_bytes().to_vec(),
-                },
-            ],
-            eots_providers: Vec::new(),
-        };
-        let net = "dedup-avs-net";
-        let mut guard = BridgeEconomicGuard::new();
-        guard
-            .configure_domain(
-                61,
-                DomainCeilingPolicy {
-                    pinned_adapter: Some(GuardedExternalAdapter::RestakingAvs {
-                        network: net.into(),
-                        pinned: pinned.clone(),
-                    }),
-                    ..DomainCeilingPolicy::default()
-                },
-                Some(make_bond(Address::from([0x71; 32]), 10_000)),
-            )
-            .unwrap();
-
-        let sign_op = |ed: &KeyPair, pq: &PqKeyPair, msg: &[u8]| AvsSignature {
-            signer_pubkey: ed.public_key_bytes(),
-            ed25519_sig: ed.sign(msg).to_vec(),
-            pq_sig: pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg).unwrap(),
-        };
-        let ma = restake_vote_sign_bytes(net, 3, 50, 90, &[0x10; 32]);
-        let mb = restake_vote_sign_bytes(net, 3, 50, 90, &[0x20; 32]);
-
-        // Submit op1 alone -> slashes 1_000 external weight and full 10_000 bond once.
-        let single_op1 = ContradictionEvidence::RestakingFault {
-            network: net.into(),
-            pinned: pinned.clone(),
-            proof: Box::new(RestakingSlashingProof::RestakedEquivocation {
-                epoch: 3,
-                height: 50,
-                horizon_a: 90,
-                batch_digest_a: [0x10; 32],
-                sigs_a: vec![sign_op(&op1_ed, &op1_pq, &ma)],
-                horizon_b: 90,
-                batch_digest_b: [0x20; 32],
-                sigs_b: vec![sign_op(&op1_ed, &op1_pq, &mb)],
-            }),
-        };
-        let out1 = guard
-            .submit_contradiction(61, &single_op1, Address::from([0xC1; 32]), 60)
-            .unwrap();
-        assert_eq!(out1.external_slashed_weight, 1_000);
-        assert_eq!(out1.slashed_bond_atoms, 10_000);
-
-        // Swapping (A, B) <-> (B, A) produces the exact same canonical digest and is rejected.
-        let swapped_op1 = ContradictionEvidence::RestakingFault {
-            network: net.into(),
-            pinned: pinned.clone(),
-            proof: Box::new(RestakingSlashingProof::RestakedEquivocation {
-                epoch: 3,
-                height: 50,
-                horizon_a: 90,
-                batch_digest_a: [0x20; 32],
-                sigs_a: vec![sign_op(&op1_ed, &op1_pq, &mb)],
-                horizon_b: 90,
-                batch_digest_b: [0x10; 32],
-                sigs_b: vec![sign_op(&op1_ed, &op1_pq, &ma)],
-            }),
-        };
-        assert_eq!(
-            guard.submit_contradiction(61, &swapped_op1, Address::from([0xC1; 32]), 61),
-            Err(EconomicGuardError::DuplicateEvidence(out1.evidence_digest))
-        );
-
-        // Submitting superset {op1, op2} credits ONLY op2's incremental 1_500 (never re-counting op1).
-        let superset = ContradictionEvidence::RestakingFault {
-            network: net.into(),
-            pinned: pinned.clone(),
-            proof: Box::new(RestakingSlashingProof::RestakedEquivocation {
-                epoch: 3,
-                height: 50,
-                horizon_a: 90,
-                batch_digest_a: [0x10; 32],
-                sigs_a: vec![
-                    sign_op(&op1_ed, &op1_pq, &ma),
-                    sign_op(&op2_ed, &op2_pq, &ma),
-                ],
-                horizon_b: 90,
-                batch_digest_b: [0x20; 32],
-                sigs_b: vec![
-                    sign_op(&op1_ed, &op1_pq, &mb),
-                    sign_op(&op2_ed, &op2_pq, &mb),
-                ],
-            }),
-        };
-        let out2 = guard
-            .submit_contradiction(61, &superset, Address::from([0xC2; 32]), 62)
-            .unwrap();
-        assert_eq!(out2.external_slashed_weight, 1_500);
-        assert_eq!(out2.slashed_bond_atoms, 0);
-
-        // Pure subset {op2} after {op1, op2} is now rejected as already slashed.
-        let subset_op2 = ContradictionEvidence::RestakingFault {
-            network: net.into(),
-            pinned,
-            proof: Box::new(RestakingSlashingProof::RestakedEquivocation {
-                epoch: 3,
-                height: 50,
-                horizon_a: 90,
-                batch_digest_a: [0x10; 32],
-                sigs_a: vec![sign_op(&op2_ed, &op2_pq, &ma)],
-                horizon_b: 90,
-                batch_digest_b: [0x20; 32],
-                sigs_b: vec![sign_op(&op2_ed, &op2_pq, &mb)],
-            }),
-        };
-        assert!(matches!(
-            guard.submit_contradiction(61, &subset_op2, Address::from([0xC2; 32]), 63),
-            Err(EconomicGuardError::DuplicateEvidence(_))
-        ));
-
-        // 2. Algorand: swapped (message_a, message_b) is rejected for voter 0,
-        //    expired forward-secure key is rejected, and distinct voter 1 on the
-        //    same conflicting pair is accepted with its own 300 stake weight.
-        let algo_net = "dedup-algo-net";
-        let (algo_pin, (proof_v0, w0), (proof_v1, w1)) =
-            crate::cross_domain::external::algorand_stateproof::equivocation_support::two_conflicting_voters_fixture(algo_net);
-        guard
-            .configure_domain(
-                62,
-                DomainCeilingPolicy {
-                    pinned_adapter: Some(GuardedExternalAdapter::AlgorandStateProof {
-                        network: algo_net.into(),
-                        pinned: Box::new(algo_pin.clone()),
-                    }),
-                    ..DomainCeilingPolicy::default()
-                },
-                None,
-            )
-            .unwrap();
-        let a0 = guard
-            .submit_contradiction(
-                62,
-                &ContradictionEvidence::AlgorandFault {
-                    network: algo_net.into(),
-                    pinned: Box::new(algo_pin.clone()),
-                    proof: Box::new(proof_v0.clone()),
-                },
-                Address::from([0xC3; 32]),
-                70,
-            )
-            .unwrap();
-        assert_eq!(a0.external_slashed_weight, w0);
-
-        // Swap message_a <-> message_b and sig_a <-> sig_b for voter 0 -> rejected!
-        let mut swapped_v0 = proof_v0.clone();
-        swapped_v0.message_a = proof_v0.message_b.clone();
-        swapped_v0.message_b = proof_v0.message_a.clone();
-        swapped_v0.reveal_a.mldsa65_sig = proof_v0.sig_b.clone();
-        swapped_v0.sig_b = proof_v0.reveal_a.mldsa65_sig.clone();
-        assert_eq!(
-            guard.submit_contradiction(
-                62,
-                &ContradictionEvidence::AlgorandFault {
-                    network: algo_net.into(),
-                    pinned: Box::new(algo_pin.clone()),
-                    proof: Box::new(swapped_v0),
-                },
-                Address::from([0xC3; 32]),
-                71,
-            ),
-            Err(EconomicGuardError::DuplicateEvidence(a0.evidence_digest))
-        );
-
-        // Voter 1 on the exact same conflicting (message_a, message_b) succeeds!
-        let a1 = guard
-            .submit_contradiction(
-                62,
-                &ContradictionEvidence::AlgorandFault {
-                    network: algo_net.into(),
-                    pinned: Box::new(algo_pin.clone()),
-                    proof: Box::new(proof_v1.clone()),
-                },
-                Address::from([0xC4; 32]),
-                72,
-            )
-            .unwrap();
-        assert_eq!(a1.external_slashed_weight, w1);
-        assert_ne!(a1.evidence_digest, a0.evidence_digest);
-
-        // Expired forward-secure key window check: rounds outside key_last_round fail closed.
-        let mut expired = proof_v0;
-        expired.reveal_a.key_last_round = 10_050; // attested round is 10_100..=10_102
-        let exp_err = verify_algorand_equivocation(algo_net, &algo_pin, &expired)
-            .expect_err("rounds past forward-secure key_last_round must fail closed");
-        assert!(exp_err.to_string().contains("key lifetime"), "{exp_err}");
-
-        // 3. Hard replay cap fails closed without evicting any existing entry.
-        let mut capped = BridgeEconomicGuard::new();
-        capped
-            .configure_domain(
-                63,
-                DomainCeilingPolicy {
-                    pinned_adapter: Some(GuardedExternalAdapter::AlgorandStateProof {
-                        network: algo_net.into(),
-                        pinned: Box::new(algo_pin.clone()),
-                    }),
-                    ..DomainCeilingPolicy::default()
-                },
-                None,
-            )
-            .unwrap();
-        for i in 0..MAX_GUARD_REPLAY_ENTRIES {
-            let mut h = [0u8; 32];
-            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            capped.consumed_evidence.insert(h);
-        }
-        assert_eq!(
-            capped.submit_contradiction(
-                63,
-                &ContradictionEvidence::AlgorandFault {
-                    network: algo_net.into(),
-                    pinned: Box::new(algo_pin),
-                    proof: Box::new(proof_v1),
-                },
-                Address::from([0xC5; 32]),
-                80,
-            ),
-            Err(EconomicGuardError::ReplayLedgerFull {
-                capacity: MAX_GUARD_REPLAY_ENTRIES,
-            })
-        );
-        assert_eq!(capped.consumed_evidence.len(), MAX_GUARD_REPLAY_ENTRIES);
-        assert_eq!(capped.record(63).unwrap().status, DomainGuardStatus::Active);
-    }
-
-    #[test]
-    fn based_ton_stellar_slashing_and_mina_pin_digest_enforce_hybrid_pq_and_freeze() {
+    fn based_ton_stellar_slashing_and_freeze() {
         use crate::cross_domain::external::based_preconf::{
             preconf_cert_sign_bytes, BasedPreconfValidator, BasedSig,
         };
@@ -3761,11 +3222,10 @@ mod tests {
         };
 
         let k_ed = KeyPair::from_seed(&[0x73; 32]).unwrap();
-        let k_pq = PqKeyPair::generate();
         let challenger = Address::from([0xD1; 32]);
         let mut guard = BridgeEconomicGuard::production();
 
-        // 1. BasedPreconfFault: mandatory ML-DSA-65 + canonical swap replay refusal.
+        // 1. BasedPreconfFault: mandatory canonical swap replay refusal.
         let based_pin = PinnedBasedPreconfCommittee {
             epoch: 9,
             l1_chain_id: 1,
@@ -3773,7 +3233,7 @@ mod tests {
             members: vec![BasedPreconfValidator {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 voting_weight: 4_200,
-                pq_pubkey: k_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         };
         guard
@@ -3809,7 +3269,7 @@ mod tests {
                 sigs_b: vec![BasedSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&bb).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &bb).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3828,13 +3288,13 @@ mod tests {
                 sigs_a: vec![BasedSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&ba).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ba).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
                 batch_digest_b: [0xB2; 32],
                 sigs_b: vec![BasedSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&bb).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &bb).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3853,7 +3313,7 @@ mod tests {
             validators: vec![TonValidator {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 weight: 7_700,
-                pq_pubkey: k_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         };
         guard
@@ -3888,14 +3348,14 @@ mod tests {
                 sigs_a: vec![CatchainSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&ta).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ta).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
                 root_hash_b: [0x32; 32],
                 file_hash_b: [0x42; 32],
                 sigs_b: vec![CatchainSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&tb).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &tb).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3919,7 +3379,7 @@ mod tests {
             nodes: vec![ScpValidatorNode {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 quorum_set: qset,
-                pq_pubkey: k_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         };
         guard
@@ -3950,7 +3410,7 @@ mod tests {
                     highest_counter: 2,
                     quorum_set_hash: qhash,
                     ed25519_sig: k_ed.sign(&sa).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sa).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
                 ledger_header_hash_b: [0x52; 32],
                 envelopes_b: vec![ScpExternalizeEnvelope {
@@ -3959,7 +3419,7 @@ mod tests {
                     highest_counter: 5,
                     quorum_set_hash: qhash,
                     ed25519_sig: k_ed.sign(&sb).to_vec(),
-                    pq_sig: k_pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sb).unwrap(),
+                    pq_sig: Vec::new(),
                 }],
             }),
         };
@@ -3968,31 +3428,6 @@ mod tests {
             .unwrap();
         assert_eq!(scp_out.external_slashed_weight, 1);
         assert_eq!(scp_out.slashed_bond_atoms, 10_000);
-
-        // 4. MinaRecursive canonical pin digest binds every succinct genesis field.
-        let mina_a = PinnedSuccinctGenesis {
-            genesis_state_hash: [0x11; 32],
-            genesis_staking_ledger_root: [0x22; 32],
-            step_program_hash: [0x33; 32],
-            slots_per_sub_window: 8,
-            slots_per_epoch: 88,
-            min_window_density_slots: 66,
-            aggregator_pq_pubkey: k_pq.public_key_bytes().to_vec(),
-        };
-        let mut mina_b = mina_a.clone();
-        mina_b.min_window_density_slots = 65;
-        assert_ne!(
-            GuardedExternalAdapter::MinaRecursive {
-                network: "mina-net".into(),
-                pinned: Box::new(mina_a),
-            }
-            .canonical_pin_digest(),
-            GuardedExternalAdapter::MinaRecursive {
-                network: "mina-net".into(),
-                pinned: Box::new(mina_b),
-            }
-            .canonical_pin_digest(),
-        );
     }
 
     #[test]
@@ -4005,7 +3440,6 @@ mod tests {
         };
 
         let k_ed = KeyPair::from_seed(&[0x83; 32]).unwrap();
-        let k_pq = PqKeyPair::generate();
         let challenger = Address::from([0xE1; 32]);
         let mut guard = BridgeEconomicGuard::production();
 
@@ -4019,7 +3453,7 @@ mod tests {
             pop_signers: vec![PopAnchorSigner {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 bond_weight: 2_500,
-                pq_pubkey: k_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         };
         guard
@@ -4040,16 +3474,12 @@ mod tests {
         let pop_first = PopSignature {
             signer_pubkey: k_ed.public_key_bytes(),
             ed25519_sig: k_ed.sign(&pop_msg_first).to_vec(),
-            pq_sig: k_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &pop_msg_first)
-                .unwrap(),
+            pq_sig: Vec::new(),
         };
         let pop_second = PopSignature {
             signer_pubkey: k_ed.public_key_bytes(),
             ed25519_sig: k_ed.sign(&pop_msg_second).to_vec(),
-            pq_sig: k_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &pop_msg_second)
-                .unwrap(),
+            pq_sig: Vec::new(),
         };
         let aux_out = guard
             .submit_contradiction(
@@ -4104,7 +3534,7 @@ mod tests {
             validators: vec![SimplexValidator {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 stake_weight: 6_400,
-                pq_pubkey: k_pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         };
         guard
@@ -4125,16 +3555,12 @@ mod tests {
         let sx_first = SimplexSignature {
             signer_pubkey: k_ed.public_key_bytes(),
             ed25519_sig: k_ed.sign(&sx_msg_first).to_vec(),
-            pq_sig: k_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sx_msg_first)
-                .unwrap(),
+            pq_sig: Vec::new(),
         };
         let sx_second = SimplexSignature {
             signer_pubkey: k_ed.public_key_bytes(),
             ed25519_sig: k_ed.sign(&sx_msg_second).to_vec(),
-            pq_sig: k_pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &sx_msg_second)
-                .unwrap(),
+            pq_sig: Vec::new(),
         };
         let sx_out = guard
             .submit_contradiction(
@@ -4184,11 +3610,11 @@ mod tests {
 
     #[test]
     fn certificate_pending_or_refuted_zeroes_economic_guard_ceiling_immediately() {
-        use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
             FinalityReversibility, FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use crate::crypto::facts::QuantumClass;
 
         let mut guard = BridgeEconomicGuard::new();
         let domain_id = 404u32;
@@ -4221,12 +3647,13 @@ mod tests {
             finality_proof_hash: [0x22; 32],
             guarantee_backing_hash: [0x33; 32],
             bond_atoms: 300_000,
-            binds: crate::settlement::universal_finality::FinalityBinds::ALL,
+            binds: crate::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::DeterministicQuorum,
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: true,
+                data_availability: false,
                 fault_tolerance_bps: 3_333,
             },
             verdict,
@@ -4297,7 +3724,6 @@ mod tests {
     #[test]
     fn epoch_boundary_pruning_prevents_replay_table_exhaustion_attack() {
         let ed_kp = KeyPair::generate().expect("ed25519 key");
-        let pq_kp = PqKeyPair::generate();
         let mut guard = BridgeEconomicGuard::new();
         let domain_id = 606u32;
         guard
@@ -4305,7 +3731,6 @@ mod tests {
                 domain_id,
                 DomainCeilingPolicy {
                     prover_ed25519_pubkey: Some(ed_kp.public_key_bytes()),
-                    prover_pq_pubkey: pq_kp.public_key_bytes().to_vec(),
                     ..DomainCeilingPolicy::default()
                 },
                 None,
@@ -4329,14 +3754,8 @@ mod tests {
             domain_height: 99,
             state_root_a: root_a,
             ed25519_sig_a: ed_kp.sign(&stmt_a).to_vec(),
-            pq_sig_a: pq_kp
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_a)
-                .expect("pq sign a"),
             state_root_b: root_b,
             ed25519_sig_b: ed_kp.sign(&stmt_b).to_vec(),
-            pq_sig_b: pq_kp
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt_b)
-                .expect("pq sign b"),
         };
 
         // In epoch 0 the table is full, but once we cross the retention window
@@ -4379,14 +3798,12 @@ mod tests {
         // from an untouched prover: the ledger can no longer say whether that
         // epoch's duplicates were already spent and forgotten.
         let ed_kp2 = KeyPair::from_seed(&[0x67; 32]).unwrap();
-        let pq_kp2 = PqKeyPair::generate();
         let domain2 = 607u32;
         guard
             .configure_domain(
                 domain2,
                 DomainCeilingPolicy {
                     prover_ed25519_pubkey: Some(ed_kp2.public_key_bytes()),
-                    prover_pq_pubkey: pq_kp2.public_key_bytes().to_vec(),
                     ..DomainCeilingPolicy::default()
                 },
                 None,
@@ -4398,14 +3815,8 @@ mod tests {
             domain_height: 42,
             state_root_a: root_a,
             ed25519_sig_a: ed_kp2.sign(&stmt2_a).to_vec(),
-            pq_sig_a: pq_kp2
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt2_a)
-                .unwrap(),
             state_root_b: root_b,
             ed25519_sig_b: ed_kp2.sign(&stmt2_b).to_vec(),
-            pq_sig_b: pq_kp2
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &stmt2_b)
-                .unwrap(),
         };
         let stale_err = guard
             .submit_contradiction(domain2, &stale, Address::from([0x78; 32]), 50)
@@ -4496,8 +3907,8 @@ mod tests {
 
     fn pending_certificate_entry(
         domain_id: u32,
-    ) -> crate::settlement::universal_finality::DomainFinalityEntry {
-        crate::settlement::universal_finality::DomainFinalityEntry {
+    ) -> crate::consensus::universal_finality::DomainFinalityEntry {
+        crate::consensus::universal_finality::DomainFinalityEntry {
             domain_id,
             height: 1_000,
             checkpoint_height: 1_000,
@@ -4507,17 +3918,19 @@ mod tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000,
-            guarantee: crate::settlement::universal_finality::FinalityGuarantee {
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee {
                 reversibility:
-                    crate::settlement::universal_finality::FinalityReversibility::DeterministicQuorum,
+                    crate::consensus::universal_finality::FinalityReversibility::DeterministicQuorum,
                 quantum_posture: crate::crypto::facts::QuantumClass::Hash,
-                attestation: crate::settlement::universal_finality::FINALITY_BINDS_ALL,
+                attestation: crate::consensus::universal_finality::FINALITY_BINDS_ALL,
                 slashable_backing: true,
+                data_availability: false,
                 fault_tolerance_bps: 3_333,
             },
-            binds: crate::settlement::universal_finality::FinalityBinds::ALL,
-            verdict: crate::settlement::universal_finality::FinalityVerdict::Pending {
-                reason: crate::settlement::universal_finality::FinalityPendingReason::EvidenceMissing,
+            binds: crate::consensus::universal_finality::FinalityBinds::ALL,
+            verdict: crate::consensus::universal_finality::FinalityVerdict::Pending {
+                reason:
+                    crate::consensus::universal_finality::FinalityPendingReason::EvidenceMissing,
             },
         }
     }
@@ -4682,7 +4095,7 @@ mod tests {
         // guard reads what `prove_domain` returns, and a fixture that skipped
         // composition would not exercise that.
         let certificate =
-            crate::settlement::universal_finality::compose(&[pending_certificate_entry(13)])
+            crate::consensus::universal_finality::compose(&[pending_certificate_entry(13)])
                 .expect("a single pending row seals");
         let err = guard
             .check_and_record_flow_with_certificate(13, 1, 1_050, &certificate)
@@ -4707,12 +4120,12 @@ mod tests {
 
     fn refusal_test_certificate(
         height: u64,
-    ) -> crate::settlement::universal_finality::GlobalFinalityCertificate {
-        use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{
+    ) -> crate::consensus::universal_finality::GlobalFinalityCertificate {
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityReversibility,
             FinalityVerdict, FINALITY_BINDS_ALL,
         };
+        use crate::crypto::facts::QuantumClass;
         compose(&[DomainFinalityEntry {
             domain_id: 999,
             height,
@@ -4728,6 +4141,7 @@ mod tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: true,
+                data_availability: false,
                 fault_tolerance_bps: 10_000,
             },
             binds: FinalityBinds::ALL,

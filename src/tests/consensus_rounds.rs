@@ -41,12 +41,9 @@ mod consensus_round_tests {
             validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
-            validator.pq_public_key = keys
-                .pq_key
-                .as_ref()
-                .expect("fixture has PQ keys")
-                .public_key_bytes()
-                .to_vec();
+            validator.lane_key = keys
+                .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+                .expect("the fixture has a lane key");
             validator.active = true;
         }
         (state, address)
@@ -450,20 +447,22 @@ mod consensus_round_tests {
         }
     }
 
-    /// once a Filiz Chain is active, the block's election proof is
+    /// once a HCLE Chain is active, the block's election proof is
     /// the reveal opening it and the output is that reveal's eligibility
     /// value; a reveal that opens nothing is refused before the threshold.
     #[test]
-    fn pos_validate_reads_a_filiz_reveal_once_the_chain_is_active() {
-        use crate::consensus::filiz::{eligibility_output, FilizChain, FilizRegistration};
+    fn pos_validate_reads_a_hcle_reveal_once_the_chain_is_active() {
+        use crate::consensus::hash_chain_election::{
+            eligibility_output, HcleChain, HcleRegistration,
+        };
         let keys = ValidatorKeys::generate().unwrap();
         let (mut state, address) = ready_validator_state(&keys);
-        let chain = FilizChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();
-        let mut registration = FilizRegistration::default();
+        let chain = HcleChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();
+        let mut registration = HcleRegistration::default();
         registration
             .register(address.0, chain.commitment(), chain.length(), 0)
             .unwrap();
-        state.get_validator_mut(&address).unwrap().filiz = Some(registration);
+        state.get_validator_mut(&address).unwrap().hcle = Some(registration);
         let engine = PoSEngine::new(
             PoSConfig {
                 min_stake: 1,
@@ -506,7 +505,7 @@ mod consensus_round_tests {
         let honest = build(chain.next_reveal().unwrap());
         if let Err(error) = engine.validate_block(&honest, &parents, &state) {
             assert!(
-                !error.0.contains("Filiz") && !error.0.contains("VRF proof"),
+                !error.0.contains("HCLE") && !error.0.contains("VRF proof"),
                 "an honest reveal must pass the election check, got: {error:?}"
             );
         }
@@ -516,7 +515,7 @@ mod consensus_round_tests {
             .validate_block(&forged, &parents, &state)
             .expect_err("a reveal that opens nothing must be refused");
         assert!(
-            error.0.contains("Filiz reveal does not open"),
+            error.0.contains("HCLE reveal does not open"),
             "got: {error:?}"
         );
     }
@@ -794,12 +793,9 @@ mod round_determinism_tests {
             validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
-            validator.pq_public_key = keys
-                .pq_key
-                .as_ref()
-                .expect("fixture has PQ keys")
-                .public_key_bytes()
-                .to_vec();
+            validator.lane_key = keys
+                .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+                .expect("the fixture has a lane key");
             validator.active = true;
         }
         (state, address)

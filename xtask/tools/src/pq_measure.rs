@@ -8,10 +8,11 @@
 //! Two outputs, and only one of them is compared:
 //!
 //! - `tables` (scheme and suite sizes read from the registry, signature material per
-//!   transaction, QC blob bounds for 50 to 1000 validators, daily anchor and seal traffic) is
+//!   transaction, LDF certificate bounds for 50 to 1000 lane A signers, daily LDF traffic) is
 //!   deterministic. `--check` fails when the document differs from it.
-//! - `--timings` (sign and verify of ML-DSA-65 and 87, SLH-DSA-SHAKE-256s, Ed25519, the
-//!   composite and the dual-library verifier) depends on the machine. It is printed, uploaded as
+//! - `--timings` (sign and verify of disabled signature profile and 87, SLH-DSA-SHAKE-256s, Ed25519, the
+//!   account policy, the `PoA` authority pair and the dual-library verifier) depends on the
+//!   machine. It is printed, uploaded as
 //!   a CI artifact, and never compared.
 
 use crate::report::Report;

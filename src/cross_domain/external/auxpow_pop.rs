@@ -31,7 +31,7 @@
 //!    `pinned.pop_signers` is non-empty, strictly more than `2/3` of bonded
 //!    `PoP` anchor stake must co-sign `(network, aux_chain_id, aux_height,
 //!    parent_anchor_hash, aux_block.digest)` with hybrid Ed25519 + mandatory
-//!    ML-DSA-65 ([`crate::crypto::ctx::CROSS_DOMAIN_V1`]); anchoring two
+//!    disabled signature profile ([`crate::crypto::ctx::CROSS_DOMAIN_V1`]); anchoring two
 //!    distinct auxiliary blocks at the same `aux_height` is slashable through
 //!    [`verify_pop_equivocation`].
 //!
@@ -87,7 +87,7 @@ pub struct PopAnchorSigner {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable `PoP` bond weight.
     pub bond_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, ML-DSA-65 co-signatures
+    /// Optional disabled signature profile public key; when non-empty, disabled signature profile co-signatures
     /// under `CROSS_DOMAIN_V1` are mandatory.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -100,7 +100,7 @@ pub struct PopSignature {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is registered.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is registered.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -155,7 +155,7 @@ impl PinnedAuxPowAnchor {
         acc
     }
 
-    /// Return the bonded `PoP` weight and whether an ML-DSA-65 key is attached
+    /// Return the bonded `PoP` weight and whether an disabled signature profile key is attached
     /// for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -749,9 +749,9 @@ fn index_pop_signers(
             });
         }
         if !signer.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &signer.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &signer.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: "invalid pinned ML-DSA-65 public key in auxpow PoP committee".into(),
+                    rule: "invalid pinned disabled signature profile public key in auxpow PoP committee".into(),
                 }
             })?;
         }
@@ -787,25 +787,25 @@ fn verify_pop_sig(
     if pq_pk.is_empty() {
         if !sig.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: "auxpow PoP carries unexpected ML-DSA-65 signature".into(),
+                what: "auxpow PoP carries unexpected disabled signature profile signature".into(),
             });
         }
         return Ok(false);
     }
     if sig.pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: "auxpow PoP missing mandatory ML-DSA-65 co-signature".into(),
+            what: "auxpow PoP missing mandatory disabled signature profile co-signature".into(),
         });
     }
     pq::verify(
-        SchemeId::ML_DSA_65,
+        SchemeId::BURNED_0102,
         pq_pk,
         msg,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &sig.pq_sig,
     )
     .map_err(|e| AdapterError::Crypto {
-        what: format!("auxpow PoP ML-DSA-65 verification failed: {e}"),
+        what: format!("auxpow PoP disabled signature profile verification failed: {e}"),
     })?;
     Ok(true)
 }
@@ -1338,7 +1338,7 @@ impl AuxPowPopAdapter {
                     .unwrap_or(u64::MAX)
                     .max(1);
                 let scheme = if all_pq {
-                    ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+                    ObservedScheme::Scheme(SchemeId::BURNED_0102)
                 } else {
                     ObservedScheme::Scheme(SchemeId::ED25519)
                 };
@@ -1490,7 +1490,7 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "doge-pop-mainnet";
@@ -1533,7 +1533,7 @@ mod tests {
 
     struct PopTestSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         bond: u64,
     }
 
@@ -1541,7 +1541,7 @@ mod tests {
         fn new(seed: u8, bond: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
+                pq: DisabledSignatureProfile::generate(),
                 bond,
             }
         }
@@ -1723,7 +1723,7 @@ mod tests {
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 total_weight: 1_600,
                 slashable: true,
                 ..

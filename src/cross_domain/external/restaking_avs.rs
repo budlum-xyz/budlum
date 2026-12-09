@@ -29,7 +29,7 @@
 //!    exceeding `2/3` of total EOTS stake must sign the randomness-committed
 //!    finality digest binding `(epoch, height, eots_rand_root, batch.digest)`.
 //! 5. **Hybrid post-quantum non-downgrade**: every signer in any quorum with a
-//!    non-empty ML-DSA-65 public key MUST attach a valid ML-DSA-65 signature
+//!    non-empty disabled signature profile public key MUST attach a valid disabled signature profile signature
 //!    under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! 6. **Dual slashing verification ([`verify_restaking_slashing`])**: proves
 //!    either restaked-quorum double-attestation at the same `(epoch, height)`
@@ -78,8 +78,8 @@ pub struct AvsQuorumMember {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero bonded stake weight in atomic units.
     pub stake_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, every signature by this
-    /// member MUST carry a valid ML-DSA-65 co-signature.
+    /// Optional disabled signature profile public key; when non-empty, every signature by this
+    /// member MUST carry a valid disabled signature profile co-signature.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -93,7 +93,7 @@ pub struct RestakedOperator {
     pub raw_stake: u64,
     /// Number of concurrent AVS consumers sharing this collateral (`>= 1`).
     pub shared_avs_count: u32,
-    /// Optional ML-DSA-65 public key for mandatory hybrid PQ co-signing.
+    /// Optional disabled signature profile public key for mandatory hybrid PQ co-signing.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -189,7 +189,7 @@ impl PinnedRestakingAvsSet {
         acc
     }
 
-    /// Return the haircut-adjusted restaked stake and whether an ML-DSA-65
+    /// Return the haircut-adjusted restaked stake and whether an disabled signature profile
     /// co-signing key is bound for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -202,7 +202,7 @@ impl PinnedRestakingAvsSet {
             .map(|op| (u128::from(op.haircut_stake()), !op.pq_pubkey.is_empty()))
     }
 
-    /// Return the EOTS finality stake and whether an ML-DSA-65 co-signing key
+    /// Return the EOTS finality stake and whether an disabled signature profile co-signing key
     /// is bound for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -223,7 +223,7 @@ pub struct AvsSignature {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when the signer registers `pq_pubkey`.
+    /// Mandatory disabled signature profile co-signature when the signer registers `pq_pubkey`.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -498,9 +498,11 @@ fn index_standard_quorum<'a>(
             });
         }
         if !member.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &member.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &member.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: format!("invalid ML-DSA-65 public key in {label} quorum"),
+                    rule: format!(
+                        "invalid disabled signature profile public key in {label} quorum"
+                    ),
                 }
             })?;
         }
@@ -585,9 +587,10 @@ fn index_restaked_quorum(
             });
         }
         if !op.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &op.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &op.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in restaked operator set".into(),
+                    rule: "invalid disabled signature profile public key in restaked operator set"
+                        .into(),
                 }
             })?;
         }
@@ -621,25 +624,25 @@ fn verify_hybrid_avs_sig(
     if pq_pubkey.is_empty() {
         if !sig.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("{label} carries unexpected ML-DSA-65 signature for classical key"),
+                what: format!("{label} carries unexpected disabled signature profile signature for classical key"),
             });
         }
         return Ok(false);
     }
     if sig.pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: format!("{label} missing mandatory ML-DSA-65 co-signature"),
+            what: format!("{label} missing mandatory disabled signature profile co-signature"),
         });
     }
     pq::verify(
-        SchemeId::ML_DSA_65,
+        SchemeId::BURNED_0102,
         pq_pubkey,
         msg,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &sig.pq_sig,
     )
     .map_err(|e| AdapterError::Crypto {
-        what: format!("{label} ML-DSA-65 verification failed: {e}"),
+        what: format!("{label} disabled signature profile verification failed: {e}"),
     })?;
     Ok(true)
 }
@@ -1161,7 +1164,7 @@ impl RestakingAvsAdapter {
             .max(1);
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1220,7 +1223,7 @@ impl ExternalFinalityAdapter for RestakingAvsAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         } else {
             observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         }
@@ -1308,14 +1311,14 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "eigen-babylon-mainnet";
 
     struct HybridSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         weight: u64,
         shared_avs: u32,
     }
@@ -1324,7 +1327,7 @@ mod tests {
         fn new(seed: u8, weight: u64, shared_avs: u32) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
+                pq: DisabledSignatureProfile::generate(),
                 weight,
                 shared_avs,
             }
@@ -1503,7 +1506,7 @@ mod tests {
                 slashable,
                 ..
             } => {
-                assert_eq!(scheme, ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+                assert_eq!(scheme, ObservedScheme::Scheme(SchemeId::BURNED_0102));
                 assert!(slashable);
                 // Conservative min of total effective restaked (1900) and EOTS (2000) = 1900.
                 assert_eq!(total_weight, 1_900);
@@ -1576,13 +1579,13 @@ mod tests {
             "{oerr:?}"
         );
 
-        // 4. Stripped ML-DSA-65 co-signature forgery fails closed.
+        // 4. Stripped disabled signature profile co-signature forgery fails closed.
         let mut pq_stripped = fx.bundle.clone();
         pq_stripped.native_sigs[0].pq_sig.clear();
         raw.payload = encode_restaking_evidence(&pq_stripped).unwrap();
         let perr = adapter
             .verify(&raw, &policy)
-            .expect_err("stripping mandatory ML-DSA-65 signature must be refused");
+            .expect_err("stripping mandatory disabled signature profile signature must be refused");
         assert!(matches!(perr, AdapterError::Crypto { .. }), "{perr:?}");
 
         // 5. Missing EOTS quorum when pinned set carries EOTS providers.

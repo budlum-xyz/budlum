@@ -91,10 +91,6 @@ pub struct PoAEngine {
     /// Addresses can be considered for `PoA` leadership even if other validators
     /// Are active in the permissionless state.
     authorities: Vec<Address>,
-    /// The validator-suite composite key of the
-    /// same authority, when its key set holds an ML-DSA-65 key. Blocks are
-    /// then signed in the composite form, the only one mainnet admits.
-    composite: Option<Arc<crate::crypto::composite::CompositeKeypair>>,
     round_prices: RoundPriceBook,
 }
 
@@ -106,20 +102,8 @@ impl PoAEngine {
             keypair,
             signer: None,
             authorities: Vec::new(),
-            composite: None,
             round_prices: RoundPriceBook::new(),
         }
-    }
-
-    /// Sign with `keypair` (validator suite) instead of the bare Ed25519 key
-    /// when its Ed25519 half is the leader.
-    #[must_use]
-    pub fn with_composite_key(
-        mut self,
-        keypair: crate::crypto::composite::CompositeKeypair,
-    ) -> Self {
-        self.composite = Some(Arc::new(keypair));
-        self
     }
 
     pub fn with_signer(
@@ -132,7 +116,6 @@ impl PoAEngine {
             keypair,
             signer: Some(signer),
             authorities: Vec::new(),
-            composite: None,
             round_prices: RoundPriceBook::new(),
         }
     }
@@ -147,7 +130,6 @@ impl PoAEngine {
             keypair,
             signer: None,
             authorities: validators,
-            composite: None,
             round_prices: RoundPriceBook::new(),
         }
     }
@@ -441,22 +423,8 @@ impl PoAEngine {
                 }
             } else if let Some(kp) = &self.keypair {
                 let our_addr = Address::from(kp.public_key_bytes());
-                let composite = self.composite.as_ref().filter(|keypair| {
-                    keypair
-                        .public_key()
-                        .is_ok_and(|public| Address::from(public.ed) == our_addr)
-                });
                 if our_addr == expected_signer_addr {
-                    if let Some(keypair) = composite {
-                        use rand::Rng;
-                        let mut rnd = [0u8; 32];
-                        rand::rng().fill_bytes(&mut rnd);
-                        block
-                            .sign_composite(keypair, &rnd)
-                            .map_err(ConsensusError)?;
-                    } else {
-                        block.sign(kp);
-                    }
+                    block.sign(kp);
                     info!(
                         "PoA: Block {} signed by us ({})",
                         block.index, expected_signer_addr
@@ -657,23 +625,6 @@ impl ConsensusEngine for PoAEngine {
                     block.index, expected.address, producer
                 )));
             }
-            if !expected.pq_public_key.is_empty() {
-                match block.composite_pq_key() {
-                    Some(pq) if pq == expected.pq_public_key.as_slice() => {}
-                    _ => {
-                        return Err(ConsensusError(
-                            "PoA block signature's ML-DSA-65 key is not the authority's registered key"
-                                .into(),
-                        ));
-                    }
-                }
-            } else if block.composite_pq_key().is_some() {
-                return Err(ConsensusError(
-                    "PoA block signature's ML-DSA-65 key is not the authority's registered key"
-                        .into(),
-                ));
-            }
-
             info!(
                 "PoA: Block {} signature verified (producer: {})",
                 block.index, producer
@@ -1071,71 +1022,6 @@ mod tests {
         assert!(
             engine_two.active_authorities(&state).is_empty(),
             "domain 2 authorised an account only domain 1's admin touched"
-        );
-    }
-
-    /// an authority whose key set holds its ML-DSA-65 key signs the
-    /// composite block form, and the block verifies only against the
-    /// authority's registered `pq_public_key`.
-    #[test]
-    fn a_poa_authority_with_a_pq_key_signs_composite_blocks() {
-        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let pubkey = Address::from(keys.sig_key.public_key_bytes());
-        let mut state = AccountState::new();
-        state.validators.insert(pubkey, Validator::new(pubkey, 0));
-        state.validators.get_mut(&pubkey).unwrap().active = true;
-        let composite = keys.composite_keypair().unwrap();
-        let engine = PoAEngine::new(PoAConfig::default(), Some(keys.sig_key.clone()))
-            .with_composite_key(composite);
-        let mut block = Block::new(1, "prev".into(), vec![]);
-        engine.prepare_block(&mut block, &state).unwrap();
-        assert_eq!(block.producer, Some(pubkey));
-        assert!(block.composite_pq_key().is_some());
-        assert!(block.verify_signature());
-
-        let pq_bytes = block.composite_pq_key().unwrap().clone();
-        let unregistered_err = engine.validate_block(&block, &[], &state).unwrap_err();
-        assert!(
-            unregistered_err
-                .to_string()
-                .contains("ML-DSA-65 key is not the authority's registered key"),
-            "composite PoA block with unregistered PQ key must be rejected: {unregistered_err}"
-        );
-
-        let wrong_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let mut wrong_block = Block::new(1, "prev".into(), vec![]);
-        PoAEngine::new(PoAConfig::default(), Some(wrong_keys.sig_key.clone()))
-            .with_composite_key(wrong_keys.composite_keypair().unwrap())
-            .sign_prepared(
-                &mut wrong_block,
-                Some(Address::from(wrong_keys.sig_key.public_key_bytes())),
-            )
-            .unwrap();
-        state.validators.get_mut(&pubkey).unwrap().pq_public_key =
-            wrong_block.composite_pq_key().unwrap().clone();
-        let mismatch_err = engine.validate_block(&block, &[], &state).unwrap_err();
-        assert!(
-            mismatch_err
-                .to_string()
-                .contains("ML-DSA-65 key is not the authority's registered key"),
-            "composite PoA block with mismatched PQ key must be rejected: {mismatch_err}"
-        );
-
-        state.validators.get_mut(&pubkey).unwrap().pq_public_key = pq_bytes;
-        engine.validate_block(&block, &[], &state).unwrap();
-
-        let mut classical_only = Block::new(1, "prev".into(), vec![]);
-        classical_only.producer = Some(pubkey);
-        classical_only.sign(&keys.sig_key);
-        assert!(classical_only.composite_pq_key().is_none());
-        let skip_err = engine
-            .validate_block(&classical_only, &[], &state)
-            .expect_err("Ed25519-only PoA block must not bypass registered ML-DSA-65 key");
-        assert!(
-            skip_err
-                .to_string()
-                .contains("ML-DSA-65 key is not the authority's registered key"),
-            "missing composite PQ signature must be rejected: {skip_err}"
         );
     }
 

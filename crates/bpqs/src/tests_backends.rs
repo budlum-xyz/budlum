@@ -285,18 +285,18 @@ fn to_hex(bytes: &[u8]) -> alloc::string::String {
 const KAT_ROWS: [KatRow; 3] = [
     KatRow {
         backend: "sha3-256",
-        root_hex: "1023b0e0a0e245836313896ffce20769b19afb4563bb66b656fe6d9087416aad",
-        sig_digest_hex: "7e03cd0bdb981acfe9e3eb42560508a24a9d30f881bc517603cb75d6ec8088ce",
+        root_hex: "4c8d13c5a4898ba985ac46befeb7fced4a92dfca9125209fb7eba4a4503da763",
+        sig_digest_hex: "5d7401700ab4ffdbf2ed2795ef33e3e8e80663360aa43549ed362b281753cb96",
     },
     KatRow {
         backend: "shake256",
-        root_hex: "a6835b7dd45ca360bd8f691bfbd8243c7533b1d00ee0219466f60f6995bda868",
-        sig_digest_hex: "c1c9f6c932c3aa9eb1aef82714bcd6167d94be63af964bc26af43fe614f61bc8",
+        root_hex: "edefec721f91617ab509bedb9028e704a15bae85f1ae3393f5a682a70a6099d6",
+        sig_digest_hex: "ed85aae3bc8d201821a6a2b63ad5c13bd7c5b999dd8fc3955da3aef67c670353",
     },
     KatRow {
         backend: "poseidon2-goldilocks-16",
-        root_hex: "e04fe8c8fda7460170d01d250ffaea2933a9c6bbd303b42fc8fdb8c45389b611",
-        sig_digest_hex: "10b944e971fa0a9b8ac15dcec4469fd6f38dcb59740a8e731506df802ca6ba65",
+        root_hex: "595565a34a69b873c4d1d98a679199dd5616af200cb23ea87d9f9396acd23a68",
+        sig_digest_hex: "b6930027189185fa70bacd5c284c5deb844b0a29a5ffa19cf83b2e5790d18dd1",
     },
 ];
 
@@ -347,10 +347,11 @@ fn kat_file_writer() {
         kat_compute::<Poseidon2GoldilocksHash>(),
     ];
     std::println!("# Budlum-BPQS known-answer vectors v1 (milestone M2, 2026-09-22;");
-    std::println!("#       regenerated 2026-10-19 for the step-bound chains below)");
+    std::println!("#       regenerated 2026-12-06 for the BPQS-2 forward-secure seed chain)");
     std::println!("# construction: epoch-chained Winternitz (one-time per epoch, q_max=1,");
-    std::println!("#       PRF-derived 16B randomizer, MESSAGE_BIND_V1, chain steps bound");
-    std::println!("#       to their absolute position (absolute-position binding)");
+    std::println!("#       PRF-derived 16B randomizer keyed by the absolute position,");
+    std::println!("#       MESSAGE_BIND_V1, chain steps bound to their absolute position,");
+    std::println!("#       leaf seeds drawn from the forward-secure seed chain)");
     std::println!("# row: ParamsTestFast lane (N=32, LEN=67, T_LOG2=4) - identical hash");
     std::println!("#      discipline to the canonical L5/L3 rows, ceremony depth pruned.");
     std::println!("# pins: root_seed=0xA5*32, window=3, msg='bpqs-backend-differential-payload',");

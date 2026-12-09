@@ -11,13 +11,13 @@
 
 use std::fmt;
 
-use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
-use crate::settlement::registries::SettlementRegistries;
-use crate::settlement::universal_finality::{
+use crate::consensus::universal_finality::{
     compose_cross_domain_route, EconomicSecurityBound, FinalityBinds, FinalityBucket,
     FinalityGuarantee, FinalityPendingReason, FinalityVerdict, GlobalFinalityCertificate,
     RouteFinalityBound,
 };
+use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
+use crate::settlement::registries::SettlementRegistries;
 
 /// Minimum batch-proof liveness level required by a value gate.
 ///
@@ -96,7 +96,7 @@ pub enum ValueGateRefusal {
         present_binds: FinalityBinds,
     },
     /// The certificate does not re-derive from its own rows: it was built by
-    /// hand instead of by [`crate::settlement::universal_finality::compose`].
+    /// hand instead of by [`crate::consensus::universal_finality::compose`].
     ///
     /// `compose` is the only place an `Established` row's commitment bindings
     /// are checked (`FINALITY_BINDS_ALL` and positive fault tolerance). The rows
@@ -599,11 +599,11 @@ pub fn enforce_sentry_circuit_clear(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::facts::QuantumClass;
-    use crate::settlement::universal_finality::{
+    use crate::consensus::universal_finality::{
         compose, DomainFinalityEntry, FinalityBinds, FinalityComposeError, FinalityReversibility,
         FINALITY_BINDS_ALL,
     };
+    use crate::crypto::facts::QuantumClass;
 
     /// A certificate above the threshold needs no sentry: with no alarm the
     /// posture question is not asked. This helper represents an *out of scope* sentry.
@@ -646,6 +646,7 @@ mod tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: slashable,
+                data_availability: false,
                 fault_tolerance_bps: bps,
             },
             verdict,
@@ -955,6 +956,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let hub = FinalityGuarantee::settlement_hub();
@@ -963,6 +965,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: false,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(
@@ -975,6 +978,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(
@@ -1144,7 +1148,7 @@ mod tests {
     // -- Gate 3: binds the caller required --------------------------------
     #[test]
     fn required_binds_are_enforced() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // `compose` says "fully bound". But if the caller only requires the event
         // root, the set the row carries must be asked: if it is not, the `binds`
         // field is decoration and a later narrowed row passes silently.
@@ -1173,7 +1177,7 @@ mod tests {
 
     #[test]
     fn compose_rejects_unclaimed_binds() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // The row says "fully bound" but only carries the state root. If `compose`
         // accepts that, the `binds` field has no force left.
         let eksik = DomainFinalityEntry {
@@ -1194,7 +1198,7 @@ mod tests {
 
     #[test]
     fn a_row_that_lacks_a_demanded_binding_is_refused_with_both_sets() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // A pending row may carry a narrow binding set (`compose` polices the
         // binding claim only for established rows), so this is the one shape
         // that reaches the refusal without hand-building a certificate.

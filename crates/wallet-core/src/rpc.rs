@@ -66,8 +66,8 @@ pub fn get_balance(address_hex: &str) -> String {
     request("bud_getBalance", &format!("[\"{address}\"]"), 1)
 }
 
-/// `bud_sendRawTransaction` of a signed transaction's JSON
-/// (`transfer::signed_transfer_json`).
+/// `bud_sendRawTransaction` of a signed transaction's JSON, such as the
+/// AuthPolicy V9 object returned by `transfer::signed_transfer_v9_json`.
 ///
 /// Re-serializes a validated single JSON object so malformed or injected input
 /// can never break out of the outer JSON-RPC `params` envelope.

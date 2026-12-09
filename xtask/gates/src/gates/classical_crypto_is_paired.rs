@@ -1,8 +1,8 @@
 //! Every classical cryptographic use in production code is on the list.
 //!
 //! no object is accepted on a classical signature alone. The
-//! only classical components allowed are (a) the Ed25519 half of a composite
-//! signature, (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
+//! only classical components allowed are (a) the Ed25519 component of a
+//! paired signature (the account policy, the `PoA` authority pair), (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
 //! (d) proofs of external networks, marked in the profile, (e) TEE
 //! attestation, which is not on a security path, and (f) the UEL foreign
 //! Compatibility Lane (`src/execution/coordinator/foreign/`), where a
@@ -329,7 +329,7 @@ pub fn self_test() -> Result<String, String> {
         return Err(format!("site extraction is off: {names:?}"));
     }
 
-    let list = "unregistered_baseline = 1\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"verify_it\"\npq_companion = \"ML-DSA-65\"\ncategory = \"a\"\n";
+    let list = "unregistered_baseline = 1\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"verify_it\"\npq_companion = \"disabled signature profile\"\ncategory = \"a\"\n";
     let (baseline, entries) = parse_allowlist(list)?;
     if evaluate(&sites, &entries, baseline).is_err() {
         return Err(String::from(
@@ -356,7 +356,7 @@ pub fn self_test() -> Result<String, String> {
     if evaluate(&sites, &stale, baseline).is_ok() {
         return Err(String::from("a stale entry passed"));
     }
-    let whole_file = "unregistered_baseline = 0\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"*\"\npq_companion = \"ML-DSA-65\"\ncategory = \"a\"\n";
+    let whole_file = "unregistered_baseline = 0\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"*\"\npq_companion = \"disabled signature profile\"\ncategory = \"a\"\n";
     let (b0, e0) = parse_allowlist(whole_file)?;
     if evaluate(&sites, &e0, b0).is_err() {
         return Err(String::from("a whole-file entry did not cover its sites"));

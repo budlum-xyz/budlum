@@ -19,10 +19,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
-/// First byte of `producer_public_key` for a composite (validator suite)
-/// block signature. `0x05` is the ML-DSA-87 producer form.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const PRODUCER_KEY_COMPOSITE: u8 = 0x06;
 use crate::consensus::pos::SlashingEvidence;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -32,10 +28,9 @@ pub struct BlockHeader {
     pub previous_hash: String,
     pub hash: String,
     pub producer: Option<Address>,
-    /// The producer key of a composite or ML-DSA-87 block signature, as the
-    /// block carries it: evidence over two headers needs it to
-    /// verify a composite signature. Empty for an Ed25519 block. Not part of
-    /// the hash preimage, like the signature.
+    /// The producer key of an ML-DSA-87 block signature, as the block
+    /// carries it. Empty for an Ed25519 block. Not part of the hash
+    /// preimage, like the signature.
     #[serde(default)]
     pub producer_public_key: Vec<u8>,
     pub chain_id: u64,
@@ -50,7 +45,36 @@ pub struct BlockHeader {
     pub vrf_output: Vec<u8>,
     pub vrf_proof: Vec<u8>,
     pub validator_set_hash: String,
-    pub storage_root: Option<crate::domain::types::Hash32>,
+    /// Lane A's commitment to the block (T0 block lock): the
+    /// [`Block::proposal_commitment`] of the block's content. The lane B lock
+    /// over this block signs it.
+    #[serde(default)]
+    pub proposal_commit: [u8; 32],
+    /// The hash of the latest lane B lock as of this block: the lock of the
+    /// parent when this block carries it, else the parent's own value.
+    #[serde(default)]
+    pub parent_lock_hash: [u8; 32],
+    /// The ladder index as of this block.
+    #[serde(default)]
+    pub ladder_index: u64,
+    /// The ladder value as of this block.
+    #[serde(default)]
+    pub ladder_value: [u8; 32],
+    /// The lock state of the block ([`crate::consensus::ldf::lock::LaneFlags`]).
+    #[serde(default)]
+    pub lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    /// The hub checkpoint a domain block in the tree echoes; `None` on every
+    /// hub block.
+    #[serde(default)]
+    pub hub_echo: Option<[u8; 32]>,
+    /// The next epoch's lane A seat table root; only on the last checkpoint
+    /// block of an epoch.
+    #[serde(default)]
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The next epoch's lane set root (lane A and the lane B committee);
+    /// only on the last checkpoint block of an epoch.
+    #[serde(default)]
+    pub next_lane_set_root: Option<[u8; 32]>,
     /// Shards commitment (state-machine sharding, Whitepaper v1.3). `None`
     /// when sharding is not active for this block. When present it is folded
     /// into the block hash, so the BLS finality certificate seals it.
@@ -78,6 +102,12 @@ pub struct BlockHeader {
     /// another chain.
     #[serde(default)]
     pub frame_hash: Option<[u8; 32]>,
+    /// The digest of the LDF certificate the block carries
+    /// ([`crate::consensus::ldf::certificate::LdfCertificate::digest`]). A
+    /// checkpoint's certificate digest must appear in a header within two
+    /// checkpoints. Folded into the block hash when present.
+    #[serde(default)]
+    pub ldf_certificate_digest: Option<[u8; 32]>,
 }
 
 /// Stand-in bytes hashed when slashing evidence cannot be serialized.
@@ -106,14 +136,58 @@ struct BlockPreimage<'a> {
     vrf_output: &'a [u8],
     vrf_proof: &'a [u8],
     validator_set_hash: &'a str,
-    storage_root: Option<crate::domain::types::Hash32>,
+    lock: LockPreimage,
     shards_root: Option<&'a [u8; 32]>,
     witness_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
+    ldf_certificate_digest: Option<&'a [u8; 32]>,
+}
+
+/// The lock fields of the header, as they enter the hash.
+#[derive(Clone, Copy)]
+struct LockPreimage {
+    proposal_commit: [u8; 32],
+    parent_lock_hash: [u8; 32],
+    ladder_index: u64,
+    ladder_value: [u8; 32],
+    lane_flags: u8,
+    hub_echo: Option<[u8; 32]>,
+    next_validator_set_hash: Option<[u8; 32]>,
+    next_lane_set_root: Option<[u8; 32]>,
+}
+
+impl LockPreimage {
+    /// The fixed-width encoding: every field always present, the optional
+    /// ones presence-tagged, so no two lock states share bytes.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 * 3 + 8 + 1 + 33 * 3);
+        out.extend_from_slice(&self.proposal_commit);
+        out.extend_from_slice(&self.parent_lock_hash);
+        out.extend_from_slice(&self.ladder_index.to_le_bytes());
+        out.extend_from_slice(&self.ladder_value);
+        out.push(self.lane_flags);
+        out.extend_from_slice(&presence_tagged(self.hub_echo));
+        out.extend_from_slice(&presence_tagged(self.next_validator_set_hash));
+        out.extend_from_slice(&presence_tagged(self.next_lane_set_root));
+        out
+    }
 }
 
 fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
+    let fields = block_preimage_fields(p);
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    hash_fields_bytes(&refs)
+}
+
+/// Where the lock fields sit in the block hash preimage, and where the
+/// presence-tagged `next_lane_set_root` sits inside them: what an export
+/// target reads the committee rotation from.
+pub const PREIMAGE_LOCK_FIELD: usize = 16;
+/// Offset of the presence tag of `next_lane_set_root` in the lock field.
+pub const LOCK_NEXT_LANE_SET_ROOT_AT: usize = 32 + 32 + 8 + 32 + 1 + 33 + 33;
+
+fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
     let producer_bytes = p
         .producer
         .map(|addr| addr.as_bytes().to_vec())
@@ -137,18 +211,18 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
     // Presence-tagged: an absent root and a present all-zero root used to
     // fold into the same 32 zero bytes, so two distinct headers hashed
     // (and signed) identically. The tag byte keeps them apart, the way
-    // `shards_root` below already is; the domain tag moved to V4 so no
-    // V3 hash can be replayed as a V4 one.
+    // `shards_root` below already is. The domain tag is V5: the lock fields
+    // replaced the storage root, so no V4 hash can be replayed as a V5 one.
     //
     // Hash-format activation policy (this header hash, the full-block
     // hash below, and the settlement global header alike):
-    // `BDLM_BLOCK_V4` is the only hash domain from the USL genesis
+    // `BDLM_BLOCK_V5` is the only hash domain from the hub genesis
     // onward. There is no V3-imaged chain state to carry over - mainnet
     // has not launched (its genesis timestamp is still TBD) and
     // devnet/testnet data resets with its genesis - so no dual-path
     // verification, persisted hash-format version or activation height
     // exists or is needed. The cost is deliberate: any node holding
-    // pre-USL blocks must resync from the new genesis. A format change
+    // pre-hub-genesis blocks must resync from the new genesis. A format change
     // AFTER launch is a different matter: it needs an explicit
     // activation height, a persisted format version, and verification
     // routed through the preimage of the block's own format, recorded
@@ -157,7 +231,7 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         .slashing_reports
         .map(|r| bincode::serialize(r).unwrap_or_else(|_| EVIDENCE_SERIALIZE_FAILED.to_vec()));
 
-    let storage_root_bytes = presence_tagged(p.storage_root);
+    let lock_bytes = p.lock.encode();
     // The seat participation record is consensus data: the next seat table is
     // derived from it, so the block hash seals it. Encoded here beside the
     // other buffers so the borrow outlives `fields`.
@@ -171,7 +245,7 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         bytes
     });
     let mut fields: Vec<&[u8]> = vec![
-        b"BDLM_BLOCK_V4",
+        b"BDLM_BLOCK_V5",
         &index_bytes,
         &timestamp_bytes,
         p.previous_hash.as_bytes(),
@@ -186,7 +260,8 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         &p.vrf_output,
         &p.vrf_proof,
         p.validator_set_hash.as_bytes(),
-        &storage_root_bytes,
+        b"BDLM_BLOCK_LOCK_FIELDS_V1",
+        &lock_bytes,
     ];
     if let Some(shards_root) = &p.shards_root {
         fields.push(shards_root.as_slice());
@@ -212,7 +287,12 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
         fields.push(b"BDLM_BLOCK_FRAME_HASH_V1");
         fields.push(frame_hash.as_slice());
     }
-    hash_fields_bytes(&fields)
+    // Tagged and folded only when present: most blocks carry no certificate.
+    if let Some(digest) = &p.ldf_certificate_digest {
+        fields.push(b"BDLM_BLOCK_LDF_CERT_V1");
+        fields.push(digest.as_slice());
+    }
+    fields.iter().map(|f| f.to_vec()).collect()
 }
 
 impl BlockHeader {
@@ -236,11 +316,19 @@ impl BlockHeader {
             vrf_output: block.vrf_output.clone(),
             vrf_proof: block.vrf_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
-            storage_root: block.storage_root,
+            proposal_commit: block.proposal_commit,
+            parent_lock_hash: block.parent_lock_hash,
+            ladder_index: block.ladder_index,
+            ladder_value: block.ladder_value,
+            lane_flags: block.lane_flags,
+            hub_echo: block.hub_echo,
+            next_validator_set_hash: block.next_validator_set_hash,
+            next_lane_set_root: block.next_lane_set_root,
             shards_root: block.shards_root,
             witness_root: block.witness_root,
             seat_participation: block.seat_participation.clone(),
             frame_hash: block.frame_hash,
+            ldf_certificate_digest: block.ldf_certificate_digest,
         }
     }
 
@@ -267,11 +355,21 @@ impl BlockHeader {
             vrf_output: &self.vrf_output,
             vrf_proof: &self.vrf_proof,
             validator_set_hash: &self.validator_set_hash,
-            storage_root: self.storage_root,
+            lock: LockPreimage {
+                proposal_commit: self.proposal_commit,
+                parent_lock_hash: self.parent_lock_hash,
+                ladder_index: self.ladder_index,
+                ladder_value: self.ladder_value,
+                lane_flags: self.lane_flags.0,
+                hub_echo: self.hub_echo,
+                next_validator_set_hash: self.next_validator_set_hash,
+                next_lane_set_root: self.next_lane_set_root,
+            },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
+            ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
         })
     }
 
@@ -285,18 +383,6 @@ impl BlockHeader {
         let calculated_hash = hex::encode(binary_hash);
         if calculated_hash != self.hash {
             return false;
-        }
-        // A composite block signature verifies with the key the
-        // header carries; its Ed25519 half must be the producer.
-        if self.producer_public_key.first() == Some(&PRODUCER_KEY_COMPOSITE) {
-            return crate::consensus::block_signature::verify_block(
-                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                producer_addr.as_bytes(),
-                &self.producer_public_key[1..],
-                &binary_hash,
-                signature,
-            )
-            .is_ok();
         }
         verify_signature(&binary_hash, signature, producer_addr.as_bytes()).is_ok()
     }
@@ -332,8 +418,36 @@ pub struct Block {
     pub vrf_output: Vec<u8>,
     pub vrf_proof: Vec<u8>,
     pub validator_set_hash: String,
+    /// Lane A's commitment to the block (T0 block lock): the
+    /// [`Block::proposal_commitment`] of the block's content. The lane B lock
+    /// over this block signs it.
     #[serde(default)]
-    pub storage_root: Option<crate::domain::types::Hash32>,
+    pub proposal_commit: [u8; 32],
+    /// The hash of the latest lane B lock as of this block: the lock of the
+    /// parent when this block carries it, else the parent's own value.
+    #[serde(default)]
+    pub parent_lock_hash: [u8; 32],
+    /// The ladder index as of this block.
+    #[serde(default)]
+    pub ladder_index: u64,
+    /// The ladder value as of this block.
+    #[serde(default)]
+    pub ladder_value: [u8; 32],
+    /// The lock state of the block ([`crate::consensus::ldf::lock::LaneFlags`]).
+    #[serde(default)]
+    pub lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    /// The hub checkpoint a domain block in the tree echoes; `None` on every
+    /// hub block.
+    #[serde(default)]
+    pub hub_echo: Option<[u8; 32]>,
+    /// The next epoch's lane A seat table root; only on the last checkpoint
+    /// block of an epoch.
+    #[serde(default)]
+    pub next_validator_set_hash: Option<[u8; 32]>,
+    /// The next epoch's lane set root (lane A and the lane B committee);
+    /// only on the last checkpoint block of an epoch.
+    #[serde(default)]
+    pub next_lane_set_root: Option<[u8; 32]>,
     /// Shards commitment (state-machine sharding, Whitepaper v1.3). `None`
     /// when sharding is not active for this block. When present it is folded
     /// into the block hash, so the BLS finality certificate seals it.
@@ -366,6 +480,20 @@ pub struct Block {
     /// body; the header commits to it through `frame_hash`.
     #[serde(default)]
     pub claim_frame: Option<crate::aggregation::frame::ClaimFrame>,
+    /// The lane B lock over the parent block. Part of the body; the header
+    /// commits to it through `parent_lock_hash`.
+    #[serde(default)]
+    pub parent_lock: Option<crate::consensus::ldf::lock::BlockLock>,
+    /// The digest of the LDF certificate the block carries (see
+    /// [`BlockHeader::ldf_certificate_digest`]).
+    #[serde(default)]
+    pub ldf_certificate_digest: Option<[u8; 32]>,
+    /// The LDF certificate the block carries: the next one of the
+    /// certificate chain, for a checkpoint at most two checkpoints back. Part
+    /// of the body; the header commits to it through
+    /// `ldf_certificate_digest`.
+    #[serde(default)]
+    pub ldf_certificate: Option<Box<crate::consensus::ldf::certificate::LdfCertificate>>,
 }
 
 impl Block {
@@ -406,12 +534,22 @@ impl Block {
             vrf_output: Vec::new(),
             vrf_proof: Vec::new(),
             validator_set_hash: String::new(),
-            storage_root: None,
+            proposal_commit: [0u8; 32],
+            parent_lock_hash: [0u8; 32],
+            ladder_index: 0,
+            ladder_value: [0u8; 32],
+            lane_flags: crate::consensus::ldf::lock::LaneFlags::positional(index, chain_id),
+            hub_echo: None,
+            next_validator_set_hash: None,
+            next_lane_set_root: None,
             shards_root: None,
             witness_root: None,
             seat_participation: None,
             frame_hash: None,
             claim_frame: None,
+            parent_lock: None,
+            ldf_certificate_digest: None,
+            ldf_certificate: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
@@ -423,6 +561,31 @@ impl Block {
         block.timestamp = 0;
         block.hash = block.calculate_hash();
         block
+    }
+
+    /// Lane A's commitment to this block's content, the value the lane B
+    /// lock signs: chain, height, slot, epoch, parent, producer, timestamp
+    /// and the transaction, state and witness roots. The lock fields are
+    /// not in it, so the commitment exists before the lock does.
+    #[must_use]
+    pub fn proposal_commitment(&self) -> [u8; 32] {
+        let producer = self
+            .producer
+            .map(|addr| *addr.as_bytes())
+            .unwrap_or([0u8; 32]);
+        hash_fields_bytes(&[
+            b"BDLM_PROPOSAL_COMMIT_V1",
+            &self.chain_id.to_le_bytes(),
+            &self.index.to_le_bytes(),
+            &self.slot.to_le_bytes(),
+            &self.epoch.to_le_bytes(),
+            self.previous_hash.as_bytes(),
+            &producer,
+            &self.timestamp.to_le_bytes(),
+            self.tx_root.as_bytes(),
+            self.state_root.as_bytes(),
+            &presence_tagged(self.witness_root),
+        ])
     }
 
     /// The witness root of this block's transactions: each
@@ -443,20 +606,49 @@ impl Block {
         crate::network::witness_protocol::witness_root(&ids, &witnesses)
     }
 
-    /// Whether every transaction's witness was pruned: the body is
-    /// complete, the signatures are gone. Such a block is admitted only
-    /// inside a segment that a finality certificate and its QC end.
+    /// Whether the block's witnesses were pruned: every transaction's
+    /// witness, or the signature of the lock it carries, is gone and the
+    /// body is complete. Such a block is admitted only where this node
+    /// pruned it, or inside a segment that a finality certificate and its QC
+    /// end.
     #[must_use]
     pub fn witness_is_stripped(&self) -> bool {
-        !self.transactions.is_empty()
+        let transactions = !self.transactions.is_empty()
             && self
                 .transactions
                 .iter()
-                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default())
+                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
+        transactions || self.carries_pruned_lock()
     }
 
-    /// This block with every transaction witness removed. The block hash
-    /// and the witness root stay: neither covers the witnesses themselves.
+    /// Whether the lock this block carries was pruned to its kept leaf and
+    /// hash.
+    #[must_use]
+    pub fn carries_pruned_lock(&self) -> bool {
+        self.parent_lock
+            .as_ref()
+            .is_some_and(crate::consensus::ldf::lock::BlockLock::is_pruned)
+    }
+
+    /// The bytes of the block's witness section: every transaction witness
+    /// and the lock record the block carries. The witness budget
+    /// ([`crate::consensus::budget::WITNESS_BUDGET_BYTES`]) bounds it.
+    #[must_use]
+    pub fn witness_section_bytes(&self) -> usize {
+        let witnesses = self.transactions.iter().fold(0usize, |acc, tx| {
+            acc.saturating_add(tx.witness_bytes().len())
+        });
+        witnesses.saturating_add(
+            self.parent_lock
+                .as_ref()
+                .map_or(0, crate::consensus::ldf::lock::BlockLock::record_bytes),
+        )
+    }
+
+    /// This block with every witness removed: the transaction witnesses and
+    /// the signature of the lock it carries (the lock keeps its LMS leaf and
+    /// its hash). The block hash, the witness root and the header's lock and
+    /// ladder fields stay: none of them covers the witnesses themselves.
     #[must_use]
     pub fn without_witnesses(&self) -> Self {
         let mut block = self.clone();
@@ -465,6 +657,10 @@ impl Block {
             .into_iter()
             .map(|tx| tx.split_witness().0)
             .collect();
+        block.parent_lock = block
+            .parent_lock
+            .as_ref()
+            .map(crate::consensus::ldf::lock::BlockLock::without_signature);
         block
     }
 
@@ -577,9 +773,8 @@ impl Block {
         hex::encode(self.calculate_hash_bytes())
     }
 
-    #[must_use]
-    pub fn calculate_hash_bytes(&self) -> [u8; 32] {
-        hash_block_preimage(&BlockPreimage {
+    fn preimage(&self) -> BlockPreimage<'_> {
+        BlockPreimage {
             index: self.index,
             timestamp: self.timestamp,
             previous_hash: &self.previous_hash,
@@ -595,13 +790,38 @@ impl Block {
             vrf_output: &self.vrf_output,
             vrf_proof: &self.vrf_proof,
             validator_set_hash: &self.validator_set_hash,
-            storage_root: self.storage_root,
+            lock: LockPreimage {
+                proposal_commit: self.proposal_commit,
+                parent_lock_hash: self.parent_lock_hash,
+                ladder_index: self.ladder_index,
+                ladder_value: self.ladder_value,
+                lane_flags: self.lane_flags.0,
+                hub_echo: self.hub_echo,
+                next_validator_set_hash: self.next_validator_set_hash,
+                next_lane_set_root: self.next_lane_set_root,
+            },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
-        })
+            ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
+        }
     }
+
+    #[must_use]
+    pub fn calculate_hash_bytes(&self) -> [u8; 32] {
+        hash_block_preimage(&self.preimage())
+    }
+
+    /// The fields the block hash frames, in order: `hash_fields_bytes` of
+    /// them is [`Self::calculate_hash_bytes`]. An export target recomputes
+    /// the hash from them and reads `next_lane_set_root` at
+    /// [`PREIMAGE_LOCK_FIELD`] and [`LOCK_NEXT_LANE_SET_ROOT_AT`].
+    #[must_use]
+    pub fn hash_preimage_fields(&self) -> Vec<Vec<u8>> {
+        block_preimage_fields(&self.preimage())
+    }
+
     pub fn sign(&mut self, keypair: &KeyPair) {
         // Block producer signatures are intentionally still Ed25519 in V3
         // block headers. The block producer's authority ultimately comes from
@@ -629,103 +849,15 @@ impl Block {
         );
     }
 
-    /// Sign with the validator suite (`0x0002`, ML-DSA-65 and Ed25519) under
-    /// the `BDLM/BLOCK/V6` context. The producer stays the
-    /// Ed25519 half; `producer_public_key` carries
-    /// [`PRODUCER_KEY_COMPOSITE`] then the composite public key.
-    ///
-    /// # Errors
-    ///
-    /// A key that is not of the validator suite or cannot sign.
-    pub fn sign_composite(
-        &mut self,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        if keypair.suite() != crate::crypto::scheme::SuiteId::VALIDATOR {
-            return Err("a block is signed with the validator suite".into());
-        }
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        self.producer = Some(Address::from(public.ed));
-        let mut key = vec![PRODUCER_KEY_COMPOSITE];
-        key.extend_from_slice(&public.encode());
-        self.producer_public_key = key;
-        let binary_hash = self.calculate_hash_bytes();
-        self.hash = hex::encode(binary_hash);
-        let signature = crate::consensus::block_signature::sign_block(keypair, &binary_hash, rnd)
-            .map_err(|e| e.to_string())?;
-        self.signature = Some(signature);
-        Ok(())
-    }
-
-    /// [`Self::sign_composite`] through a signer backend (an HSM): the
-    /// secrets stay in the backend.
-    ///
-    /// # Errors
-    ///
-    /// The backend has no PQ key or cannot sign a component.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub fn sign_composite_with_signer(
-        &mut self,
-        signer: &dyn ConsensusSigner,
-    ) -> Result<(), String> {
-        let public = crate::crypto::signer::composite_public_key(signer)
-            .ok_or("the signer holds no ML-DSA-65 key")?;
-        self.producer = Some(Address::from(public.ed));
-        let mut key = vec![PRODUCER_KEY_COMPOSITE];
-        key.extend_from_slice(&public.encode());
-        self.producer_public_key = key;
-        let binary_hash = self.calculate_hash_bytes();
-        self.hash = hex::encode(binary_hash);
-        let signature = crate::crypto::signer::sign_composite_with(
-            signer,
-            crate::crypto::ctx::BLOCK_V6,
-            &binary_hash,
-        )
-        .map_err(|e| format!("composite block signing failed: {e}"))?;
-        self.signature = Some(signature.encode());
-        Ok(())
-    }
-
-    /// The ML-DSA-65 half of a composite block signature's key, for the
-    /// consensus check against the producer's registered key.
-    #[must_use]
-    pub fn composite_pq_key(&self) -> Option<Vec<u8>> {
-        let (version, key) = self.producer_public_key.split_first()?;
-        if *version != PRODUCER_KEY_COMPOSITE {
-            return None;
-        }
-        crate::crypto::composite::CompositePublicKey::decode(key)
-            .ok()
-            .map(|public| public.pq)
-    }
-
     /// Performs the requested operation.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn sign_with_signer(&mut self, signer: &dyn ConsensusSigner) -> Result<(), String> {
-        // A backend that holds the validator's ML-DSA-65 key signs the
-        // composite form, the only one mainnet admits. Off mainnet a
-        // backend that cannot assemble it keeps the Ed25519 form.
-        if signer.has_pq_key() {
-            match self.sign_composite_with_signer(signer) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if self.chain_id
-                        == crate::core::chain_config::Network::Mainnet
-                            .chain_id()
-                            .value() =>
-                {
-                    return Err(e);
-                }
-                Err(e) => {
-                    tracing::warn!("composite block signing unavailable, signing Ed25519: {e}");
-                    self.producer_public_key = Vec::new();
-                }
-            }
-        }
+        // The block carries the classical producer signature; its
+        // post-quantum finality is the checkpoint's LDF certificate.
+        self.producer_public_key = Vec::new();
         self.producer = Some(signer.address());
         let binary_hash = self.calculate_hash_bytes();
         self.hash = hex::encode(binary_hash);
@@ -778,31 +910,6 @@ impl Block {
         // where it will carry the 2592-byte ML-DSA-87 key and producer will
         // become a hash. For an unsigned/legacy block the producer bytes are
         // the public key, matching the prior consensus behavior.
-        // Mainnet admits only the composite block signature.
-        if self.chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
-            && self.producer_public_key.first() != Some(&PRODUCER_KEY_COMPOSITE)
-        {
-            warn!("Mainnet refuses a block without the composite signature");
-            return false;
-        }
-        if self.producer_public_key.first() == Some(&PRODUCER_KEY_COMPOSITE) {
-            return match crate::consensus::block_signature::verify_block(
-                registry,
-                producer_addr.as_bytes(),
-                &self.producer_public_key[1..],
-                &binary_hash,
-                signature,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!("Composite block signature refused: {e:?}");
-                    false
-                }
-            };
-        }
         if self.producer_public_key.is_empty() {
             match crate::crypto::primitives::verify_signature(
                 &binary_hash,
@@ -926,7 +1033,8 @@ mod tests {
     fn header_and_block_share_one_hash_preimage() {
         let mut block = Block::new(3, "ab".repeat(32), vec![]);
         block.shards_root = Some([5u8; 32]);
-        block.storage_root = Some([6u8; 32]);
+        block.next_lane_set_root = Some([6u8; 32]);
+        block.ladder_index = 4;
         block.nonce = 9;
         let header = BlockHeader::from_block(&block);
         assert_eq!(header.calculate_hash(), block.calculate_hash());
@@ -1059,42 +1167,45 @@ mod tests {
         assert!(block.verify_signature());
     }
 
+    /// Every lock field is sealed by the block hash, and an absent optional
+    /// commitment never hashes like a present all-zero one.
     #[test]
-    fn test_storage_root_hashing() {
-        let mut block = Block::new(1, "0".repeat(64), vec![]);
-        let hash_none = block.calculate_hash();
+    fn every_lock_field_enters_the_block_hash() {
+        let base = Block::new(1, "0".repeat(64), vec![]);
+        let h0 = base.calculate_hash();
+        type Change = Box<dyn Fn(&mut Block)>;
+        let changes: Vec<Change> = vec![
+            Box::new(|b| b.proposal_commit = [1; 32]),
+            Box::new(|b| b.parent_lock_hash = [1; 32]),
+            Box::new(|b| b.ladder_index = 1),
+            Box::new(|b| b.ladder_value = [1; 32]),
+            Box::new(|b| b.lane_flags.0 ^= crate::consensus::ldf::lock::LaneFlags::LOCKED),
+            Box::new(|b| b.hub_echo = Some([0; 32])),
+            Box::new(|b| b.next_validator_set_hash = Some([0; 32])),
+            Box::new(|b| b.next_lane_set_root = Some([0; 32])),
+        ];
+        let mut seen = std::collections::BTreeSet::from([h0.clone()]);
+        for change in &changes {
+            let mut block = base.clone();
+            change(&mut block);
+            let h = block.calculate_hash();
+            assert_eq!(h, BlockHeader::from_block(&block).calculate_hash());
+            assert!(seen.insert(h), "two lock states share a hash");
+        }
+    }
 
-        // An absent root and a present all-zero root are different headers
-        // and must not share a hash (or a producer signature).
-        block.storage_root = Some([0u8; 32]);
-        assert_ne!(
-            hash_none,
-            block.calculate_hash(),
-            "None and Some(zeros) storage_root must not collide"
-        );
-        assert_ne!(
-            BlockHeader::from_block(&block).calculate_hash_bytes(),
-            {
-                block.storage_root = None;
-                BlockHeader::from_block(&block).calculate_hash_bytes()
-            },
-            "the header preimage keeps the presence tag too"
-        );
-
-        block.storage_root = Some([42u8; 32]);
-        let hash_some = block.calculate_hash();
-
-        assert_ne!(
-            hash_none, hash_some,
-            "Different storage_root must produce different hash"
-        );
-
-        block.storage_root = Some([99u8; 32]);
-        let hash_other = block.calculate_hash();
-        assert_ne!(
-            hash_some, hash_other,
-            "Different storage_root values must produce different hash"
-        );
+    /// The proposal commitment binds the content and leaves the lock fields
+    /// out, so it exists before the lock.
+    #[test]
+    fn the_proposal_commitment_binds_content_not_lock_fields() {
+        let mut block = Block::new(2, "ab".repeat(32), vec![]);
+        block.state_root = "cd".repeat(32);
+        let c = block.proposal_commitment();
+        block.ladder_index = 9;
+        block.parent_lock_hash = [7; 32];
+        assert_eq!(block.proposal_commitment(), c);
+        block.state_root = "ce".repeat(32);
+        assert_ne!(block.proposal_commitment(), c);
     }
 }
 
@@ -1297,44 +1408,21 @@ mod merkle_duplicate_leaf_locks {
         assert!(devnet.witness_root_is_valid());
     }
 
-    fn composite_key(tag: u8) -> crate::crypto::composite::CompositeKeypair {
-        crate::crypto::composite::CompositeKeypair::from_seeds(
-            crate::crypto::scheme::SuiteId::VALIDATOR,
-            &[tag; crate::crypto::pq::ML_DSA_SEED_LEN],
-            &[tag.wrapping_add(1); 32],
-        )
-        .expect("validator suite seeds")
-    }
-
     #[test]
-    fn a_composite_block_signature_verifies_on_the_block_and_its_header() {
-        let mut block = Block::new(4, "ab".repeat(32), vec![]);
-        block
-            .sign_composite(&composite_key(3), &[0u8; 32])
-            .expect("signs");
+    fn an_ed25519_block_signature_verifies_on_the_block_and_its_header() {
+        let mainnet = crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value();
+        let key = KeyPair::generate().expect("key");
+        let mut block = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
+        block.sign(&key);
         assert!(block.verify_signature());
-        assert!(block.composite_pq_key().is_some());
+        assert!(block.producer_public_key.is_empty());
         let header = BlockHeader::from_block(&block);
         let signature = block.signature.clone().expect("signed");
         assert!(header.verify_signature(&signature));
         let mut other = block.clone();
         other.nonce += 1;
         assert!(!other.verify_signature(), "the hash no longer matches");
-    }
-
-    #[test]
-    fn mainnet_refuses_an_ed25519_only_block() {
-        let mainnet = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let key = KeyPair::generate().expect("key");
-        let mut classical = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
-        classical.sign(&key);
-        assert!(!classical.verify_signature());
-        let mut composite = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
-        composite
-            .sign_composite(&composite_key(3), &[0u8; 32])
-            .expect("signs");
-        assert!(composite.verify_signature());
     }
 }

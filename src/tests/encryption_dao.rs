@@ -8,8 +8,8 @@ fn addr(byte: u8) -> Address {
     Address::from([byte; 32])
 }
 
-fn policy(version: u32, max_grant_duration_blocks: u64) -> crate::pollen::EncryptionPolicy {
-    crate::pollen::EncryptionPolicy {
+fn policy(version: u32, max_grant_duration_blocks: u64) -> crate::data_market::EncryptionPolicy {
+    crate::data_market::EncryptionPolicy {
         version,
         hpke_suite_id: 0x20,
         min_public_key_bytes: 32,

@@ -1,6 +1,6 @@
 //! `AptosBFT` / `Jolteon` Two-Chain Pipelined Quorum Certificate + Timeout
 //! Certificate (`TC`) Round-Skip + `EpochState` Rotation + Equivocation Slash
-//! Proof + Post-Quantum `ML-DSA-65` Hybrid Finality Adapter.
+//! Proof + Post-Quantum `disabled signature profile` Hybrid Finality Adapter.
 //!
 //! Serves as the consensus-layer twin of `EeId::MOVE` (`0x04`):
 //! 1. Under Gelashvili et al. (*Jolteon and Ditto*, FC 2022), a proposed block
@@ -57,7 +57,7 @@ pub struct JolteonValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero bonded voting power in this epoch.
     pub voting_power: u64,
-    /// Mandatory or enrolled `ML-DSA-65` post-quantum public key (`CROSS_DOMAIN_V1`).
+    /// Mandatory or enrolled `disabled signature profile` post-quantum public key (`CROSS_DOMAIN_V1`).
     pub pq_pubkey: Vec<u8>,
 }
 
@@ -155,7 +155,7 @@ impl JolteonBlock {
     }
 }
 
-/// One validator's hybrid Ed25519 + `ML-DSA-65` signature inside a Jolteon QC or TC.
+/// One validator's hybrid Ed25519 + `disabled signature profile` signature inside a Jolteon QC or TC.
 ///
 /// WIRING: verified by [`AptosJolteonAdapter`] and [`verify_jolteon_equivocation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +164,7 @@ pub struct JolteonValidatorSig {
     pub signer_pubkey: [u8; 32],
     /// 64-byte Ed25519 signature.
     pub ed25519_sig: Vec<u8>,
-    /// `ML-DSA-65` co-signature under `CROSS_DOMAIN_V1`.
+    /// `disabled signature profile` co-signature under `CROSS_DOMAIN_V1`.
     pub pq_sig: Vec<u8>,
 }
 
@@ -372,17 +372,17 @@ fn verify_validator_sig_set(
         } else {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in Jolteon {label}"),
+                    what: format!("missing mandatory disabled signature profile co-signature in Jolteon {label}"),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 digest,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in Jolteon {label}"),
+                what: format!("invalid disabled signature profile co-signature in Jolteon {label}"),
             })?;
         }
         signed_power = signed_power.saturating_add(u128::from(member.voting_power));
@@ -567,14 +567,14 @@ pub fn verify_jolteon_equivocation(
             },
         )?;
         if !member.pq_pubkey.is_empty() {
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &digest,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 signature on {label} Jolteon equivocation vote"),
+                what: format!("invalid disabled signature profile signature on {label} Jolteon equivocation vote"),
             })?;
         }
     }
@@ -735,7 +735,7 @@ impl AptosJolteonAdapter {
         .div_ceil(3)
         .max(1);
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -792,7 +792,7 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -867,12 +867,12 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     struct TestSigner {
         ed: KeyPair,
         ed_pk: [u8; 32],
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
     }
 
     fn make_signers() -> (Vec<TestSigner>, PinnedJolteonEpochState) {
@@ -881,7 +881,7 @@ mod tests {
         for i in 1u8..=4 {
             let ed = KeyPair::from_seed(&[i; 32]).unwrap();
             let ed_pk = ed.public_key_bytes();
-            let pq = PqKeyPair::generate();
+            let pq = DisabledSignatureProfile::generate();
             validators.push(JolteonValidator {
                 ed25519_pubkey: ed_pk,
                 voting_power: 100,

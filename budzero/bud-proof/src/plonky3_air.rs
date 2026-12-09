@@ -2594,11 +2594,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let four = AB::Expr::from(AB::F::from_u64(4));
             let one_val = AB::Expr::from(AB::F::from_u64(1));
             let two_val = AB::Expr::from(AB::F::from_u64(2));
-            let three_val = AB::Expr::from(AB::F::from_u64(3));
+            let val_three = AB::Expr::from(AB::F::from_u64(3));
 
             let clk_rs1 = clk.clone() * four.clone() + one_val;
             let clk_rs2 = clk.clone() * four.clone() + two_val;
-            let clk_rd = clk.clone() * four.clone() + three_val;
+            let clk_rd = clk.clone() * four.clone() + val_three;
             let clk_reg = reg_clk.clone() * four.clone() + reg_sub_clk;
 
             let c_rs1 = term(
@@ -2758,11 +2758,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + (is_pop.clone() + is_ret.clone()) * (cur_stack_ptr.clone() - one.clone());
             let storage_addr: AB::Expr = storage_slot.clone();
             let two_val_tid = AB::Expr::from(AB::F::from_u64(2));
-            let three_val_tid = AB::Expr::from(AB::F::from_u64(3));
+            let val_three_tid = AB::Expr::from(AB::F::from_u64(3));
             let cpu_mem_tid = is_real_mem_op.clone()
                 + is_merkle_mem_op.clone()
                 + two_val_tid * is_stack_op.clone()
-                + three_val_tid * is_storage_op.clone();
+                + val_three_tid * is_storage_op.clone();
 
             // The path buffer starts at the instruction's immediate. The key
             // is the word at `path_addr`; expansion round `r` reads the

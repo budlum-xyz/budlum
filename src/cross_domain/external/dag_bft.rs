@@ -24,8 +24,8 @@
 //!    stake strictly exceeding `2/3 * S` each include `A.digest` in their
 //!    strictly ordered causal parent edge list.
 //!
-//! Every validator with a registered ML-DSA-65 public key MUST attach a valid
-//! ML-DSA-65 co-signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`];
+//! Every validator with a registered disabled signature profile public key MUST attach a valid
+//! disabled signature profile co-signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`];
 //! classical-only stripping is refused fail-closed.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
@@ -63,8 +63,8 @@ pub struct DagBftValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero bonded voting weight.
     pub voting_weight: u64,
-    /// Optional ML-DSA-65 post-quantum public key; when non-empty, every
-    /// certificate and voter vertex signature MUST include a valid ML-DSA-65
+    /// Optional disabled signature profile post-quantum public key; when non-empty, every
+    /// certificate and voter vertex signature MUST include a valid disabled signature profile
     /// co-signature.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -252,17 +252,19 @@ fn verify_member_sig(
     } else {
         if pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("missing mandatory ML-DSA-65 co-signature on {what}"),
+                what: format!(
+                    "missing mandatory disabled signature profile co-signature on {what}"
+                ),
             });
         }
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &member.pq_pubkey,
             crate::crypto::ctx::CROSS_DOMAIN_V1,
             msg,
             pq_sig,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature on {what}"),
+            what: format!("invalid disabled signature profile co-signature on {what}"),
         })?;
         Ok(true)
     }
@@ -436,7 +438,7 @@ impl BullsharkDagAdapter {
             let pq = matches!(
                 att.security,
                 SecurityBacking::SignatureSet {
-                    scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                    scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                     ..
                 }
             );
@@ -729,7 +731,7 @@ impl BullsharkDagAdapter {
         let required_signers =
             min_signers_for_quorum(pinned.members.iter().map(|m| m.voting_weight), total_stake);
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -784,7 +786,7 @@ impl ExternalFinalityAdapter for BullsharkDagAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1081,7 +1083,7 @@ pub fn verify_indirect_dag_wave_commit(
             signers, scheme, ..
         } => (
             signers,
-            scheme == ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+            scheme == ObservedScheme::Scheme(SchemeId::BURNED_0102),
         ),
         _ => (0, false),
     };
@@ -1234,7 +1236,7 @@ pub fn verify_indirect_dag_wave_commit(
     }
 
     let scheme = if all_pq && direct_pq {
-        ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+        ObservedScheme::Scheme(SchemeId::BURNED_0102)
     } else {
         ObservedScheme::Scheme(SchemeId::ED25519)
     };
@@ -1311,7 +1313,7 @@ pub struct DagSlashVerdict {
 }
 
 /// Verify slashable DAG-BFT equivocation (double availability certification or
-/// same-round vertex fork) with full Ed25519 + mandatory ML-DSA-65 verification.
+/// same-round vertex fork) with full Ed25519 + mandatory disabled signature profile verification.
 ///
 /// # Errors
 ///
@@ -1500,11 +1502,11 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     fn dag_wave_fixture() -> (
         PinnedDagCommittee,
-        Vec<(KeyPair, PqKeyPair)>,
+        Vec<(KeyPair, DisabledSignatureProfile)>,
         DagWaveCommitEvidence,
         RawConsensusEvidence,
     ) {
@@ -1515,7 +1517,7 @@ mod tests {
         let mut members = Vec::new();
         for _ in 0..4 {
             let ek = KeyPair::generate().expect("ed25519");
-            let pk = PqKeyPair::generate();
+            let pk = DisabledSignatureProfile::generate();
             members.push(DagBftValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
@@ -1638,7 +1640,10 @@ mod tests {
         assert_eq!(att.state_root, [0xA1; 32]);
         assert_eq!(att.attested_tx_root, Some([0xA2; 32]));
         assert_eq!(att.attested_event_root, Some([0xA3; 32]));
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         // 1. Forgery: voter vertex in round r + 1 signed validly but omitting anchor.digest.
         let mut missing_edge = bundle.clone();
@@ -1674,7 +1679,7 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // 3. Forgery: stripped ML-DSA-65 co-signature on anchor availability certificate.
+        // 3. Forgery: stripped disabled signature profile co-signature on anchor availability certificate.
         let mut stripped_pq = bundle;
         stripped_pq.anchor_cert_sigs[0].pq_sig.clear();
         let mut stripped_ev = golden;
@@ -1933,7 +1938,7 @@ mod tests {
         network: &str,
         pinned: &PinnedDagCommittee,
         ek0: &KeyPair,
-        pk0: &PqKeyPair,
+        pk0: &DisabledSignatureProfile,
         bundle: &DagWaveCommitEvidence,
         v0: DagVoterVertex,
     ) -> DagIndirectWaveCommitProof {

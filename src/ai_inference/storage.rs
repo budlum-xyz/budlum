@@ -1,28 +1,31 @@
-//! B.U.D. storage + AI dataset entegrasyonu.
+//! B.U.D. objects labelled as AI datasets.
 //!
-//! Binds AI-dataset metadata to a `StorageDeal` - a training corpus or an
-//! inference cache. This completes the storage side of the closed-circuit
-//! principle: AI inference layer only reads data from B.U.D. storage that is labelled as an
-//! AI dataset.
+//! Binds AI-dataset metadata to a registered B.U.D. object: a training corpus
+//! or an inference cache. This completes the data side of the closed-circuit
+//! principle: the AI inference layer only reads data from B.U.D. that is
+//! labelled as an AI dataset.
 
-use crate::domain::storage_deal::StorageDeal;
+use crate::bud::ContentId;
 
 use super::{AiDatasetKind, AiDatasetMetadata};
 
-/// A B.U.D. `StorageDeal` labelled as an AI dataset.
+/// A B.U.D. object labelled as an AI dataset.
 #[derive(Clone, Debug)]
-pub struct AiDatasetStorageDeal {
-    /// Temel storage deal (B.U.D. depolama).
-    pub deal: StorageDeal,
+pub struct AiDatasetObject {
+    /// The content id of the registered B.U.D. object.
+    pub object: ContentId,
     /// The AI dataset metadata: kind, model target and sample count.
     pub ai_metadata: AiDatasetMetadata,
 }
 
-impl AiDatasetStorageDeal {
-    /// Binds AI metadata to a `StorageDeal`.
+impl AiDatasetObject {
+    /// Binds AI metadata to a B.U.D. object.
     #[must_use]
-    pub fn new(deal: StorageDeal, ai_metadata: AiDatasetMetadata) -> Self {
-        Self { deal, ai_metadata }
+    pub const fn new(object: ContentId, ai_metadata: AiDatasetMetadata) -> Self {
+        Self {
+            object,
+            ai_metadata,
+        }
     }
 
     /// Is this a training corpus?

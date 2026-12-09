@@ -30,7 +30,7 @@ extend-exclude = [
   "config/naming/concept_map.toml",
   ".github/concept-names-baseline.txt",
   "docs/NAMING.md",
-  "xtask/gates/src/gates/bud3_forbidden_phrases.rs",
+  "xtask/gates/src/gates/bud_forbidden_phrases.rs",
 ]
 
 [default]
@@ -151,7 +151,7 @@ PN = "PN"           # typos splits the acronym PNG and offers ON for the PN half
 Ponit = "Ponit"
 
 # -- Deliberate test data and a filter name ----------------------------------
-# abd   : mutated opaque payload in src/storage/bud3/bof1.rs, not English prose.
+# abd   : mutated opaque payload in src/bud/bof1.rs, not English prose.
 abd = "abd"
 # tru   : json.rs negative test input, a deliberately truncated "true" literal.
 # paeth : the PNG Paeth predictor (src/storage/qr_video.rs), named after its author.

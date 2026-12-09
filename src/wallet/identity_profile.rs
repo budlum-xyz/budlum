@@ -19,11 +19,12 @@
 
 use crate::bns::registry::BnsRegistry;
 use crate::bns::types::{BnsResolved, BnsStateProof, NameStatus};
+use crate::bud::content_ref::ContentRef;
+use crate::bud::pipeline::ObjectRecord;
+use crate::bud::ContentId;
 use crate::core::address::Address;
-use crate::pollen::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
+use crate::data_market::{AccessGrant, AccessGrantStatus, DataAsset, SaleAuthorization};
 use crate::registry::params::{MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES};
-use crate::storage::bud3::content_ref::ContentRef;
-use crate::storage::{ContentId, ContentManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -99,7 +100,7 @@ impl EvidenceCard {
 pub struct PassportManifestSummary {
     pub manifest_id: String,
     pub found: bool,
-    pub shard_count: Option<u32>,
+    pub segment_count: Option<u32>,
     pub total_size: Option<u64>,
 }
 
@@ -385,7 +386,7 @@ pub fn build_passport_proof_bundle(
             hasher.update([1]);
             update_str(&mut hasher, &m.manifest_id);
             hasher.update([u8::from(m.found)]);
-            match m.shard_count {
+            match m.segment_count {
                 Some(sc) => {
                     hasher.update([1]);
                     hasher.update(sc.to_le_bytes());
@@ -460,7 +461,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn content_hex(id: &ContentId) -> String {
-    format!("0x{}", hex::encode(id.0))
+    format!("0x{}", hex::encode(id.digest))
 }
 
 fn owned_by(address: &Address, asset: &DataAsset) -> bool {
@@ -471,7 +472,7 @@ fn owned_by(address: &Address, asset: &DataAsset) -> bool {
 pub fn build_passport_profile(
     name: String,
     resolved: Option<BnsResolved>,
-    manifest: Option<ContentManifest>,
+    object: Option<ObjectRecord>,
     data_assets: &[DataAsset],
     access_grants: &[AccessGrant],
     sale_authorizations: &[SaleAuthorization],
@@ -479,7 +480,7 @@ pub fn build_passport_profile(
     build_identity_profile_verified(
         name,
         resolved,
-        manifest,
+        object,
         data_assets,
         access_grants,
         sale_authorizations,
@@ -494,7 +495,7 @@ pub fn build_passport_profile(
 pub fn build_identity_profile_verified(
     name: String,
     resolved: Option<BnsResolved>,
-    manifest: Option<ContentManifest>,
+    object: Option<ObjectRecord>,
     data_assets: &[DataAsset],
     access_grants: &[AccessGrant],
     sale_authorizations: &[SaleAuthorization],
@@ -542,9 +543,12 @@ pub fn build_identity_profile_verified(
     };
 
     let owner = resolved.owner;
-    let content_id = resolved.content.map(|c| ContentId(c.content_id.digest));
+    let content_id = resolved
+        .content
+        .map(|c| ContentId::from_public_digest(c.content_id.digest, 0));
     let storage_root = resolved.storage_root;
-    let manifest_id = content_id.or_else(|| storage_root.map(ContentId));
+    let manifest_id =
+        content_id.or_else(|| storage_root.map(|root| ContentId::from_public_digest(root, 0)));
 
     let assets_owned = data_assets
         .iter()
@@ -574,18 +578,21 @@ pub fn build_identity_profile_verified(
         .count();
 
     let manifest_summary = manifest_id.map(|id| {
-        if let Some(ref manifest) = manifest {
+        if let Some(ref record) = object {
             PassportManifestSummary {
                 manifest_id: content_hex(&id),
                 found: true,
-                shard_count: Some(manifest.shard_count),
-                total_size: Some(manifest.total_size),
+                segment_count: Some(
+                    crate::bud::segment::Segmentation::new(record.object_len, &record.profile)
+                        .map_or(0, |s| u32::try_from(s.count()).unwrap_or(u32::MAX)),
+                ),
+                total_size: Some(record.object_len),
             }
         } else {
             PassportManifestSummary {
                 manifest_id: content_hex(&id),
                 found: false,
-                shard_count: None,
+                segment_count: None,
                 total_size: None,
             }
         }
@@ -606,30 +613,30 @@ pub fn build_identity_profile_verified(
         root: verified_bns_root.clone(),
         warning: bns_warning,
     });
-    if let Some(ref bud3) = resolved.content {
+    if let Some(ref bud) = resolved.content {
         evidence.push(EvidenceCard {
-            subject: "bud3".into(),
+            subject: "bud".into(),
             status: if resolved.is_expired || bns_status != EvidenceStatus::Verified {
                 EvidenceStatus::Unverified
             } else {
                 EvidenceStatus::Verified
             },
-            source: "BNS B.U.D. 3.0 ContentRef".into(),
-            root: Some(hex32(&bud3.object_commitment)),
+            source: "BNS B.U.D. ContentRef".into(),
+            root: Some(hex32(&bud.object_commitment)),
             warning: resolved
                 .is_expired
-                .then(|| "B.U.D. 3.0 reference belongs to an expired .bud record".into()),
+                .then(|| "B.U.D. reference belongs to an expired .bud record".into()),
         });
     }
     // Serving bytes is not proof: the name has to be proven, and the bytes
     // have to be the manifest the profile's commitment names.
-    let manifest_root_matches = match (&manifest_summary, &manifest) {
-        (Some(summary), Some(m)) => content_hex(&m.manifest_id) == summary.manifest_id,
+    let manifest_root_matches = match (&manifest_summary, &object) {
+        (Some(summary), Some(m)) => content_hex(&m.content_id) == summary.manifest_id,
         _ => false,
     };
     evidence.push(EvidenceCard {
         subject: "manifest".into(),
-        status: match (&manifest_summary, &manifest) {
+        status: match (&manifest_summary, &object) {
             (Some(_), Some(_))
                 if bns_status == EvidenceStatus::Verified && manifest_root_matches =>
             {
@@ -640,14 +647,14 @@ pub fn build_identity_profile_verified(
         },
         source: "B.U.D. manifest registry".into(),
         root: manifest_summary.as_ref().map(|m| m.manifest_id.clone()),
-        warning: if manifest.is_some() && !manifest_root_matches {
+        warning: if object.is_some() && !manifest_root_matches {
             Some(
                 "Manifest bytes served by this node do not match the commitment this profile publishes"
                     .into(),
             )
-        } else if manifest.is_some() && bns_status != EvidenceStatus::Verified {
+        } else if object.is_some() && bns_status != EvidenceStatus::Verified {
             Some("Manifest bytes are available but the name's BNS evidence is not verified".into())
-        } else if manifest_summary.is_some() && manifest.is_none() {
+        } else if manifest_summary.is_some() && object.is_none() {
             Some(
                 "Manifest commitment exists but full manifest bytes are not available in this node"
                     .into(),
@@ -884,10 +891,11 @@ pub enum AccountOwnershipProof {
     /// Unproven text record (e.g., raw `addr.eth` / `addr.sol` record without
     /// cryptographic ownership proof). Always evaluates to `Unverified`.
     UnprovenTextRecord,
-    /// Post-quantum hybrid composite signature from the keypair that owns the
-    /// Budlum address (`Address::from(pk.ed) == linked_address_bytes`).
-    BudlumCompositeSignature {
-        composite_pubkey: Vec<u8>,
+    /// An account policy signature by the keys that open the Budlum address
+    /// (`PolicyKeys::opening_address() == linked_address_bytes`): Ed25519,
+    /// ML-DSA-87 and the opening device's hash key, all required.
+    BudlumPolicySignature {
+        policy_keys: Vec<u8>,
         signature: Vec<u8>,
     },
     /// External-domain finalized state Merkle inclusion proof anchoring an
@@ -947,9 +955,9 @@ pub fn build_external_attestation_proof(
 /// Enforces fail-closed honesty:
 /// - Invalid `subject_name`, `account_label`, or empty `linked_address_bytes` -> `Unverified`.
 /// - [`AccountOwnershipProof::UnprovenTextRecord`] -> ALWAYS `Unverified`.
-/// - [`AccountOwnershipProof::BudlumCompositeSignature`] -> `Verified` only when
-///   `linked_address_bytes` equals the 32-byte `Address::from(pk.ed)` derived
-///   from `composite_pubkey` AND `composite::verify` succeeds over `claim.binding_digest()`.
+/// - [`AccountOwnershipProof::BudlumPolicySignature`] -> `Verified` only when
+///   `linked_address_bytes` equals the Address V4 the policy keys open AND
+///   `auth_policy::verify` succeeds over `claim.binding_digest()`.
 /// - [`AccountOwnershipProof::ExternalDomainAttestation`] -> `Verified` only when
 ///   `domain_id == claim.target_domain`, `finalized_state_root` and
 ///   `attestation_digest` are non-zero, and the Merkle inclusion proof verifies.
@@ -987,56 +995,36 @@ pub fn evaluate_linked_account_evidence(
                     .into(),
             ),
         },
-        AccountOwnershipProof::BudlumCompositeSignature {
-            composite_pubkey,
+        AccountOwnershipProof::BudlumPolicySignature {
+            policy_keys,
             signature,
         } => {
-            let Ok(pk) = crate::crypto::composite::CompositePublicKey::decode(composite_pubkey)
-            else {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Malformed composite public key".into()),
-                };
+            let refuse = |warning: &str| EvidenceCard {
+                subject: subject.clone(),
+                status: EvidenceStatus::Unverified,
+                source: "Account policy ownership signature".into(),
+                root: None,
+                warning: Some(warning.into()),
             };
-            let derived_addr = Address::from(pk.ed);
-            if claim.linked_address_bytes.as_slice() != derived_addr.as_bytes() {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some(
-                        "Composite public key does not derive the claimed linked address".into(),
-                    ),
-                };
+            let Ok(keys) = crate::crypto::auth_policy::PolicyKeys::decode(policy_keys) else {
+                return refuse("Malformed policy keys");
+            };
+            if claim.linked_address_bytes.as_slice() != keys.opening_address().as_slice() {
+                return refuse("Policy keys do not open the claimed linked address");
             }
-            let Ok(sig) = crate::crypto::composite::CompositeSignature::decode(signature) else {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Malformed composite signature".into()),
-                };
+            let Ok(sig) = crate::crypto::auth_policy::PolicySignature::decode(signature) else {
+                return refuse("Malformed policy signature");
             };
             let digest = claim.binding_digest();
-            if crate::crypto::composite::verify(&pk, IDENTITY_ADDR_LINK_CTX, &digest, &sig).is_err()
+            if crate::crypto::auth_policy::verify(&keys, IDENTITY_ADDR_LINK_CTX, &digest, &sig)
+                .is_err()
             {
-                return EvidenceCard {
-                    subject,
-                    status: EvidenceStatus::Unverified,
-                    source: "PQ-hybrid ownership signature".into(),
-                    root: None,
-                    warning: Some("Ownership binding signature verification failed".into()),
-                };
+                return refuse("Ownership binding signature verification failed");
             }
             EvidenceCard {
                 subject,
                 status: EvidenceStatus::Verified,
-                source: "PQ-hybrid ownership signature".into(),
+                source: "Account policy ownership signature".into(),
                 root: Some(hex32(&digest)),
                 warning: None,
             }
@@ -1112,7 +1100,7 @@ mod tests {
     #[test]
     fn profile_counts_pollen_without_exposing_plaintext() {
         let owner = addr(1);
-        let manifest_id = ContentId::of(b"site");
+        let manifest_id = ContentId::public(b"site");
         let resolved = BnsResolved {
             name: "ayaz.bud".into(),
             owner,
@@ -1222,7 +1210,7 @@ mod tests {
     #[test]
     fn proof_bundle_binds_all_profile_fields_and_ignores_revoked_assets() {
         let owner = addr(3);
-        let cid = ContentId::of(b"doc");
+        let cid = ContentId::public(b"doc");
         let resolved = BnsResolved {
             name: "doc.bud".into(),
             owner,
@@ -1238,7 +1226,7 @@ mod tests {
             is_expired: false,
         };
         let mut revoked_asset = DataAsset::new(owner, cid, [9u8; 32], true);
-        revoked_asset.status = crate::pollen::DataAssetStatus::Revoked;
+        revoked_asset.status = crate::data_market::DataAssetStatus::Revoked;
         let profile = build_passport_profile(
             "doc.bud".into(),
             Some(resolved.clone()),
@@ -1264,7 +1252,7 @@ mod tests {
     #[test]
     fn bundle_commits_all_fields_and_excludes_revoked_lineage() {
         let owner = addr(9);
-        let cid = ContentId::of(b"site-v2");
+        let cid = ContentId::public(b"site-v2");
         let resolved = BnsResolved {
             name: "alice.bud".into(),
             owner,
@@ -1310,11 +1298,10 @@ mod tests {
     }
 
     #[test]
-    fn verified_identity_profile_binds_merkle_proof_v3_social_records_primary_name_and_bud3_ref() {
-        use crate::storage::bud3::limits::{Bud3Limits, Profile};
-        use crate::storage::bud3::pipeline::prepare_public_upload;
-        use crate::storage::bud3::placement::{Class, Share};
-        use crate::storage::bud3::registry::Bud3Registry;
+    fn verified_identity_profile_binds_merkle_proof_v3_social_records_primary_name_and_bud_ref() {
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::registry::BudRegistry;
 
         const PROFILE: Profile = Profile {
             id: 0,
@@ -1340,37 +1327,17 @@ mod tests {
         reg.set_records("ayaz.bud", &owner, &recs, 15).unwrap();
 
         let html = b"<html><body>Ayaz profile site</body></html>".repeat(4);
-        let up = prepare_public_upload(&html, &PROFILE, &Bud3Limits::default(), 8).unwrap();
-        let bud3_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
-        let mut bud3 = Bud3Registry::default();
-        bud3.register_object(
-            owner.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [7u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [8u8; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            15,
-            100,
+        let up = prepare_public_upload(
+            &html,
+            &PROFILE,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&PROFILE),
         )
         .unwrap();
-        reg.set_content("ayaz.bud", &owner, &bud3, Some(bud3_ref), 16)
+        let bud_ref = ContentRef::new(up.record.content_id, up.record.commitment, None).unwrap();
+        let mut bud = BudRegistry::default();
+        bud.register_placed(owner.0, up.record, 15, 100).unwrap();
+        reg.set_content("ayaz.bud", &owner, &bud, Some(bud_ref), 16)
             .unwrap();
 
         let resolved = reg.resolve_full("ayaz.bud", 20).unwrap();
@@ -1397,7 +1364,7 @@ mod tests {
         );
         assert_eq!(profile.primary_name.as_deref(), Some("ayaz.bud"));
         assert_eq!(profile.status, Some(NameStatus::Active));
-        assert_eq!(profile.content, Some(bud3_ref));
+        assert_eq!(profile.content, Some(bud_ref));
         assert_eq!(profile.social.bio.as_deref(), Some("Budlum core builder"));
         assert_eq!(profile.social.github.as_deref(), Some("ayaz"));
         assert_eq!(
@@ -1413,7 +1380,7 @@ mod tests {
             profile
                 .evidence
                 .iter()
-                .find(|c| c.subject == "bud3")
+                .find(|c| c.subject == "bud")
                 .unwrap()
                 .status,
             EvidenceStatus::Verified
@@ -1431,7 +1398,7 @@ mod tests {
         let bundle = try_build_passport_proof_bundle(&profile, 88).unwrap();
         assert!(bundle.validate_against_profile(&profile).is_ok());
 
-        // Tampered bns_root downgrades BNS + BUD3 evidence to Unverified!
+        // Tampered bns_root downgrades BNS + BUD evidence to Unverified!
         let bad_ctx = IdentityProofContext {
             bns_proof: Some(proof),
             expected_bns_anchor: Some(BnsAnchor {
@@ -1462,7 +1429,7 @@ mod tests {
             bad_profile
                 .evidence
                 .iter()
-                .find(|c| c.subject == "bud3")
+                .find(|c| c.subject == "bud")
                 .unwrap()
                 .status,
             EvidenceStatus::Unverified
@@ -1476,7 +1443,7 @@ mod tests {
     /// A profile may only print what the root commits to.
     ///
     /// The leaf digest binds `address`, the records, the subdomains and the
-    /// B.U.D. 3.0 reference through one opaque `extras_digest`, and the branch
+    /// B.U.D. reference through one opaque `extras_digest`, and the branch
     /// discloses those values next to it. Before the extras pre-image was
     /// shipped and checked, the disclosure was whatever the answering node
     /// chose: a relayer could keep a valid proof for a name and swap the
@@ -1581,10 +1548,10 @@ mod tests {
         let mut reg = BnsRegistry::new();
         reg.register("shop.bud".to_string(), owner, 10, 100)
             .unwrap();
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let site = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"shop site");
-        let other_site = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"other");
-        reg.set_content("shop.bud", &owner, &bud3, Some(site), 11)
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let site = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"shop site");
+        let other_site = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"other");
+        reg.set_content("shop.bud", &owner, &bud, Some(site), 11)
             .unwrap();
         reg.register_subdomain("shop.bud", "pay".to_string(), sub_owner, &owner, 12)
             .unwrap();
@@ -1651,22 +1618,28 @@ mod tests {
         let mut reg = BnsRegistry::new();
         reg.register("anchor.bud".to_string(), owner, 10, 100)
             .unwrap();
-        let matching_manifest =
-            ContentManifest::from_shards(vec![crate::storage::manifest::ShardRef::from_bytes(
-                0,
-                b"anchored-manifest",
-            )])
-            .unwrap();
-        let wrong_manifest =
-            ContentManifest::from_shards(vec![crate::storage::manifest::ShardRef::from_bytes(
-                0,
-                b"other-manifest",
-            )])
-            .unwrap();
+        let record = |payload: &[u8]| ObjectRecord {
+            content_id: ContentId::public(payload),
+            object_len: u64::try_from(payload.len()).unwrap(),
+            commitment: [0x5A; 32],
+            profile: crate::bud::limits::Profile {
+                id: 0,
+                qr_version: 40,
+                symbol_size: 128,
+                fps: 10,
+                k_max: 16,
+            },
+            codec: 0,
+            symbols_per_segment: 12,
+            segments_root: [0x5B; 32],
+            reference: Default::default(),
+        };
+        let matching_manifest = record(b"anchored-manifest");
+        let wrong_manifest = record(b"other-manifest");
         reg.set_storage(
             "anchor.bud",
             owner,
-            *matching_manifest.manifest_id.as_bytes(),
+            *matching_manifest.content_id.as_bytes(),
             5,
             11,
         )

@@ -16,7 +16,7 @@ on:
 #
 # The same run then showed why name-filtering alone cannot finish this job:
 # with that test excluded, shard 0/32 died one test later, on
-# `storage::bud3::registry::tests::paid_view_receipts_cap_per_payer_and_reap_stale_entries`
+# `bud::registry::tests::paid_view_receipts_cap_per_payer_and_reap_stale_entries`
 # - `unsupported operation: can't call foreign function
 # ZSTD_createCCtx` through `zstd-safe`. The storage modules reach the
 # compression and key-generation crates, so "a storage test that is pure
@@ -133,8 +133,7 @@ jobs:
             nft_burn_prunes_matching_storage_manifest_on_produce
             a_storage_registry_row_from_before_the_tag_still_loads
             pruning_witnesses_keeps_the_block_hash_and_happens_once
-            qc_blob_binary_storage_and_legacy_bincode_are_readable
-            qc_blob_storage_rejects_corruption_and_cross_height_rows
+            ldf_certificate_storage_round_trips_and_refuses_another_height
             # Not a storage state machine: it builds a chain actor and an RPC
             # handle, and the first thing that handle does is generate an EC
             # key through `aws-lc-rs` FFI. Miri says so in as many words -
@@ -157,8 +156,8 @@ jobs:
             rpc::tests::
             network::node::
             test_bns_full_resolve_with_storage
-            bud3_context_codec_vectors
-            bud3_every_format_round_trips_and_two_paths_are_identical
+            bud_context_codec_vectors
+            bud_every_format_round_trips_and_two_paths_are_identical
           )
 
           # Filter FFI-bound entries FIRST and shard across the surviving pure-Rust

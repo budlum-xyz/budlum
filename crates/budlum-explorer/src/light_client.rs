@@ -5,7 +5,7 @@
 //!
 //! * **Content bytes** cannot lie: if the hash does not match, the bytes are
 //!   thrown away ([`crate::fetch`]).
-//! * **BNS resolution** can lie: a node that returns the attacker's manifest ID
+//! * **BNS resolution** can lie: a node that returns the attacker's content ID
 //!   shows a page that is *verified and wrong*. Resolution has to be bound to a
 //!   state proof ([`crate::bns_proof`]).
 //! * **Chain headers**: knowing which state root is valid means following a

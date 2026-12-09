@@ -18,7 +18,7 @@ pub struct PoSConfig {
 impl Default for PoSConfig {
     /// Devnet-shaped defaults.
     ///
-    /// C-12: `epoch_length` must always agree with
+    /// `epoch_length` must always agree with
     /// `chain_config::epoch_len_for_chain_id`, because the chain layer derives
     /// Epoch boundaries from that function while this engine validates
     /// `block.epoch == block.index / self.config.epoch_length` (see
@@ -93,6 +93,10 @@ use tracing::{info, warn};
 type SeenBlocks = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 
+/// The lane B signer of a node that is also a work-lane member, with its
+/// member id; `None` on a node outside the work lane.
+type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
+
 pub struct PoSEngine {
     pub config: PoSConfig,
     seen_blocks: RwLock<SeenBlocks>,
@@ -110,9 +114,24 @@ pub struct PoSEngine {
     validator_keys: Option<ValidatorKeys>,
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
-    /// This node's Filiz Chain, when it produces with one.
-    filiz_chain: Option<Arc<crate::consensus::filiz::FilizChain>>,
+    /// This node's HCLE Chain, when it produces with one.
+    hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
     round_prices: RoundPriceBook,
+    /// The lane A signer (BPQS), built from the validator keys' lane seed on
+    /// first use: the key generation is the expensive step.
+    lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// The key of the era handover this node last computed, kept so the
+    /// handover notice does not rebuild a tree on every checkpoint.
+    lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
+    /// The lane B signer (LMS) of a node that is also a work-lane member,
+    /// with its member id.
+    lane_b: Arc<std::sync::Mutex<LaneBSeat>>,
+    /// The work-lane HCLE chain of that member: each lock it leads opens one
+    /// link.
+    lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
+    /// The sign-once store of the lane B leaf counter, written before every
+    /// lane B signature.
+    lane_b_store: Option<std::path::PathBuf>,
 }
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -137,8 +156,13 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
+            lane_b_store: None,
         }
     }
 
@@ -157,43 +181,79 @@ impl PoSEngine {
             validator_keys,
             signer: Some(signer),
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
+            lane_b_store: None,
         }
+    }
+
+    /// Attest and lock for the work lane (lane B) as member `member` with
+    /// `signer`, an LMS key whose leaf counter the operator restored, and
+    /// `hcle`, the member's work-lane HCLE chain.
+    #[must_use]
+    pub fn with_lane_b_signer(
+        mut self,
+        member: [u8; 32],
+        signer: crate::consensus::ldf::sig::LaneSigner,
+        hcle: crate::consensus::ldf::lanes::WorkHcleChain,
+    ) -> Self {
+        if let Ok(mut slot) = self.lane_b.lock() {
+            *slot = Some((member, signer));
+        }
+        self.lane_b_hcle = Some(Arc::new(hcle));
+        self
+    }
+
+    /// Lock and attest for the work lane with a loaded work-lane key; its
+    /// leaf counter is written to the key's sign-once store before every
+    /// signature.
+    #[must_use]
+    pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
+        let store = key.counter_path.clone();
+        let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
+        engine.lane_b_store = Some(store);
+        engine
     }
 
     /// Produce with `chain` once its commitment is registered and active.
     /// Until then the engine keeps the VRF path.
     #[must_use]
-    pub fn with_filiz_chain(mut self, chain: crate::consensus::filiz::FilizChain) -> Self {
-        self.filiz_chain = Some(Arc::new(chain));
+    pub fn with_hcle_chain(
+        mut self,
+        chain: crate::consensus::hash_chain_election::HcleChain,
+    ) -> Self {
+        self.hcle_chain = Some(Arc::new(chain));
         self
     }
 
-    /// The Filiz reveal this node opens for `validator` at `epoch`: `None`
+    /// The HCLE reveal this node opens for `validator` at `epoch`: `None`
     /// when the validator has no active registration (the VRF path applies).
     ///
     /// # Errors
     ///
     /// The validator registered a chain this node does not hold, or the held
     /// chain does not open the registered commitment.
-    fn own_filiz_reveal(
+    fn own_hcle_reveal(
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
-    ) -> Result<Option<crate::consensus::filiz::Link>, ConsensusError> {
-        let Some(commitment) = validator.filiz.as_ref().and_then(|r| r.at_epoch(epoch)) else {
+    ) -> Result<Option<crate::consensus::hash_chain_election::Link>, ConsensusError> {
+        let Some(commitment) = validator.hcle.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.filiz_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a Filiz Chain this node does not hold".into())
+        let chain = self.hcle_chain.as_ref().ok_or_else(|| {
+            ConsensusError("The validator registered a HCLE Chain this node does not hold".into())
         })?;
         let reveal = chain
             .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("Filiz reveal unavailable: {e:?}")))?;
+            .map_err(|e| ConsensusError(format!("HCLE reveal unavailable: {e:?}")))?;
         if !commitment.accepts(&reveal) {
             return Err(ConsensusError(
-                "This node's Filiz Chain does not open the registered commitment".into(),
+                "This node's HCLE Chain does not open the registered commitment".into(),
             ));
         }
         Ok(Some(reveal))
@@ -601,7 +661,7 @@ impl PoSEngine {
         block.slot = slot;
 
         let active_validators = state.get_active_validators();
-        // Stake plus Mikoriza restaked weight; equal to the stake on
+        // Stake plus shared security restaked weight; equal to the stake on
         // a chain without allocations.
         let total_stake = state.get_total_voting_weight();
 
@@ -617,7 +677,7 @@ impl PoSEngine {
         }
 
         // The producer identity is the signing backend's when there is one
-        // (an HSM), else the local key set's. With an active Filiz Chain the
+        // (an HSM), else the local key set's. With an active HCLE Chain the
         // election needs no VRF key, so an HSM-only validator produces too
         //.
         let identity = self
@@ -661,7 +721,7 @@ impl PoSEngine {
                                 now_millis(),
                             )
                         });
-                        let filiz_reveal = self.own_filiz_reveal(validator, epoch)?;
+                        let hcle_reveal = self.own_hcle_reveal(validator, epoch)?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -671,13 +731,13 @@ impl PoSEngine {
                                 round,
                                 chain,
                             )?;
-                            // Filiz: the proof is the reveal and the
+                            // HCLE: the proof is the reveal and the
                             // output is bound to the seed of this round. The
                             // VRF path stays for a validator with no active
                             // registration.
-                            let (vrf_output, proof_bytes) = if let Some(reveal) = filiz_reveal {
+                            let (vrf_output, proof_bytes) = if let Some(reveal) = hcle_reveal {
                                 (
-                                    crate::consensus::filiz::eligibility_output(
+                                    crate::consensus::hash_chain_election::eligibility_output(
                                         &pubkey.0,
                                         &reveal,
                                         &seed,
@@ -689,7 +749,7 @@ impl PoSEngine {
                             } else {
                                 let keys = self.validator_keys.as_ref().ok_or_else(|| {
                                     ConsensusError(
-                                        "No VRF key and no active Filiz Chain for this validator"
+                                        "No VRF key and no active HCLE Chain for this validator"
                                             .into(),
                                     )
                                 })?;
@@ -910,21 +970,7 @@ impl ConsensusEngine for PoSEngine {
 
         if let Some(keys) = &self.validator_keys {
             if block.producer == Some(Address::from(keys.sig_key.public_key_bytes())) {
-                // A key set with its ML-DSA-65 key signs the composite block
-                // form, the only one mainnet admits.
-                if keys.pq_key.is_some() {
-                    use rand::Rng;
-                    let keypair = keys
-                        .composite_keypair()
-                        .map_err(|e| ConsensusError(format!("composite key: {e}")))?;
-                    let mut rnd = [0u8; 32];
-                    rand::rng().fill_bytes(&mut rnd);
-                    block
-                        .sign_composite(&keypair, &rnd)
-                        .map_err(ConsensusError)?;
-                } else {
-                    block.sign(&keys.sig_key);
-                }
+                block.sign(&keys.sig_key);
                 if let Ok(mut signed) = self.signed_rounds.write() {
                     signed.insert(round_key, block.hash.clone());
                 }
@@ -1010,20 +1056,6 @@ impl ConsensusEngine for PoSEngine {
             {
                 return Err(ConsensusError("Producer is not an active validator".into()));
             }
-            // The ML-DSA-65 half of a composite block signature must be the
-            // key the producer registered: the stateless check only
-            // knows that the Ed25519 half is the producer.
-            // A producer with no registered ML-DSA-65 key (a devnet genesis
-            // validator) has nothing to bind; mainnet readiness requires one.
-            if let Some(pq) = block.composite_pq_key() {
-                if !validator.pq_public_key.is_empty() && validator.pq_public_key != pq {
-                    return Err(ConsensusError(
-                        "Block signature's ML-DSA-65 key is not the producer's registered key"
-                            .into(),
-                    ));
-                }
-            }
-
             // The block nonce carries the leader round. Read it before the
             // VRF key is parsed: a round the verifier refuses must not depend
             // on a later check passing.
@@ -1090,23 +1122,23 @@ impl ConsensusEngine for PoSEngine {
             }
 
             if let Some(commitment) = validator
-                .filiz
+                .hcle
                 .as_ref()
                 .and_then(|registration| registration.at_epoch(block.epoch))
             {
-                // Filiz: an active registration replaces the
+                // HCLE: an active registration replaces the
                 // VRF. The proof is the reveal opening the commitment, and the
                 // output is the eligibility value of that reveal for this
                 // round's seed. Nobody but the owner knew the reveal before.
                 let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
-                    ConsensusError("A Filiz block must carry a 32-byte reveal".into())
+                    ConsensusError("An HCLE block must carry a 32-byte reveal".into())
                 })?;
                 if !commitment.accepts(&reveal) {
                     return Err(ConsensusError(
-                        "Filiz reveal does not open the producer's registered commitment".into(),
+                        "HCLE reveal does not open the producer's registered commitment".into(),
                     ));
                 }
-                let expected = crate::consensus::filiz::eligibility_output(
+                let expected = crate::consensus::hash_chain_election::eligibility_output(
                     &producer.0,
                     &reveal,
                     &seed,
@@ -1115,7 +1147,7 @@ impl ConsensusEngine for PoSEngine {
                 );
                 if block.vrf_output.as_slice() != expected.as_slice() {
                     return Err(ConsensusError(
-                        "Filiz eligibility output does not match the reveal".into(),
+                        "HCLE eligibility output does not match the reveal".into(),
                     ));
                 }
             } else {
@@ -1123,7 +1155,7 @@ impl ConsensusEngine for PoSEngine {
                     == Some(crate::core::chain_config::Network::Mainnet)
                 {
                     return Err(ConsensusError(
-                        "A mainnet producer must elect itself with a registered Filiz Chain".into(),
+                        "A mainnet producer must elect itself with a registered HCLE Chain".into(),
                     ));
                 }
                 if validator.vrf_public_key.is_empty() {
@@ -1232,18 +1264,120 @@ impl ConsensusEngine for PoSEngine {
             .map(|b| b.public_key.clone())
             .or_else(|| self.signer.as_ref().and_then(|s| s.bls_public_key()))
     }
-    fn pq_sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-        if let Some(key) = self.validator_keys.as_ref().and_then(|k| k.pq_key.as_ref()) {
-            return key
-                .sign(ctx, msg)
-                .map_err(|e| format!("PQ signer failed: {e}"));
+    fn lane_sign(
+        &self,
+        lane: crate::consensus::ldf::sig::Lane,
+        chain_id: u64,
+        height: u64,
+        msg: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        use crate::consensus::ldf::sig::Lane;
+        match lane {
+            Lane::A => {
+                let keys = self
+                    .validator_keys
+                    .as_ref()
+                    .ok_or("no validator keys on this node")?;
+                let mut slot = self
+                    .lane_a
+                    .lock()
+                    .map_err(|_| "lane A signer lock is poisoned")?;
+                if slot.is_none() {
+                    *slot = Some(keys.lane_signer(chain_id).map_err(|e| e.to_string())?);
+                }
+                let signer = slot.as_mut().ok_or("no lane A signer")?;
+                let signature = signer.sign(height, msg)?;
+                Ok((keys.address().0, signature))
+            }
+            Lane::B => {
+                let mut slot = self
+                    .lane_b
+                    .lock()
+                    .map_err(|_| "lane B signer lock is poisoned")?;
+                let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
+                // Write-ahead: the leaf is marked spent on disk before it
+                // signs, so a crash between the two loses a leaf, never
+                // reuses one.
+                if let (Some(store), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
+                    crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
+                        .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
+                }
+                let signature = signer.sign(height, msg)?;
+                Ok((*member, signature))
+            }
         }
-        match self.signer() {
-            Some(signer) => signer
-                .pq_sign(ctx, msg)
-                .map_err(|e| format!("PQ signer backend failed: {e}")),
-            None => Err("no PQ signing key on this node".into()),
+    }
+    fn lane_b_member(&self) -> Option<[u8; 32]> {
+        self.lane_b
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+    }
+    fn lane_a_member(&self) -> Option<[u8; 32]> {
+        self.validator_keys.as_ref().map(|keys| keys.address().0)
+    }
+    fn sync_lane_a(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent_through: Option<u32>,
+    ) -> Result<(), String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        let mut slot = self
+            .lane_a
+            .lock()
+            .map_err(|_| "lane A signer lock is poisoned")?;
+        if slot.as_ref().is_some_and(|signer| signer.key() == *key) {
+            return Ok(());
         }
+        let signer = keys
+            .lane_signer_for(key, spent_through)
+            .map_err(|e| e.to_string())?;
+        *slot = Some(signer);
+        Ok(())
+    }
+    fn lane_a_handover_key(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        let keys = self.validator_keys.as_ref()?;
+        let mut cached = self.lane_a_handover.lock().ok()?;
+        let fresh = cached
+            .as_ref()
+            .and_then(crate::consensus::ldf::sig::LaneKey::leaf_map)
+            .is_some_and(|map| map.era_start == era_start);
+        if !fresh {
+            *cached = Some(
+                keys.lane_signer_in_era(chain_id, era_start, None)
+                    .ok()?
+                    .key(),
+            );
+        }
+        cached.clone()
+    }
+    fn sign_transaction(
+        &self,
+        tx: &mut crate::core::transaction::Transaction,
+    ) -> Result<(), String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        if tx.from != keys.address() {
+            return Err("the transaction names another sender".into());
+        }
+        tx.sign(&keys.sig_key);
+        Ok(())
+    }
+    fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
+        let chain = self.lane_b_hcle.as_ref()?;
+        if Some(*chain.member()) != self.lane_b_member() {
+            return None;
+        }
+        chain.reveal_for(head)
     }
     fn info(&self) -> String {
         format!(
@@ -1694,7 +1828,7 @@ mod tests {
         );
     }
 
-    /// C-12 regression: the `PoS` engine validates `block.epoch == block.index /
+    /// Regression: the `PoS` engine validates `block.epoch == block.index /
     /// Config.epoch_length`, while the chain layer derives epoch boundaries
     /// From `chain_config::epoch_len_for_chain_id`. If the default drifts away
     /// From every real network, a caller that forgets to override it silently
@@ -1996,7 +2130,7 @@ mod tests {
         validator.vrf_public_key = vec![1, 2, 3];
         validator.bls_public_key = vec![4, 5, 6];
         validator.pop_signature = vec![7, 8, 9];
-        validator.pq_public_key = vec![10, 11, 12];
+        validator.lane_key = vec![10, 11, 12];
         validator.active = validator.is_consensus_ready();
 
         assert!(engine.is_validator(&alice_addr, &state));

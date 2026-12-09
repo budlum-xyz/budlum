@@ -1,6 +1,6 @@
 //! Proof-of-Space coupled with sequential hash-VDF external finality adapter
 //! (`Chia` / Cohen-Pietrzak 2019 lineage, hardened to pure post-quantum
-//! `AssumptionClass::Hash` + `ML-DSA-65`).
+//! `AssumptionClass::Hash` + `disabled signature profile`).
 //!
 //! Classical Proof-of-Space-and-Time chains pair a `k`-bit Beyond-Hellman graph
 //! pebbling space table with a sequential Verifiable Delay Function (`VDF`) so
@@ -27,7 +27,7 @@
 //!    segment must contain at least `pinned.required_depth` contiguous blocks
 //!    above the claimed finalized block, and strictly accumulating integer
 //!    `cumulative_weight` must clear `pinned.min_cumulative_weight`.
-//! 5. **Post-quantum farmer / timelord signage (`ML-DSA-65`)**: verified under
+//! 5. **Post-quantum farmer / timelord signage (`disabled signature profile`)**: verified under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`] when present and strictly
 //!    mandatory whenever `pinned.require_pq_attestation` is true (including all
 //!    CRQC Frost Alarm deployments).
@@ -88,7 +88,7 @@ pub const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
 pub const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
 /// Domain tag for finalized block infusion hash derivation (external adapter namespace).
 pub const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
-/// Domain tag for ML-DSA-65 timelord/farmer finality attestation (external adapter namespace).
+/// Domain tag for disabled signature profile timelord/farmer finality attestation (external adapter namespace).
 pub const TAG_POSPACE_ATTEST: &[u8] = b"BDLM_POSPACE_EXT_ATTEST_V1";
 /// Domain tag for slashable per-signage-point block commitment (external adapter namespace).
 pub const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
@@ -108,9 +108,9 @@ pub struct PinnedPoSpaceAnchor {
     pub required_depth: u32,
     /// Minimum cumulative space-time weight at the tip of the segment.
     pub min_cumulative_weight: u128,
-    /// Whether an ML-DSA-65 post-quantum attestation is strictly mandatory.
+    /// Whether an disabled signature profile post-quantum attestation is strictly mandatory.
     pub require_pq_attestation: bool,
-    /// Optional pinned ML-DSA-65 timelord/farmer public key (`CROSS_DOMAIN_V1`).
+    /// Optional pinned disabled signature profile timelord/farmer public key (`CROSS_DOMAIN_V1`).
     pub pq_attestor_pubkey: Option<Vec<u8>>,
 }
 
@@ -225,7 +225,7 @@ pub struct PoSpaceVdfEvidence {
     pub blocks: Vec<PoSpaceVdfBlock>,
     /// Index in `blocks` whose finality is attested (`blocks[target_index]`).
     pub target_index: u32,
-    /// Optional/mandated ML-DSA-65 signature over the segment tip and target block.
+    /// Optional/mandated disabled signature profile signature over the segment tip and target block.
     pub pq_attestation_sig: Vec<u8>,
 }
 
@@ -240,16 +240,16 @@ pub struct SignedPoSpaceSignage {
     pub signage_index: u8,
     /// Attested infusion block hash at `(sub_slot, signage_index)`.
     pub infusion_block_hash: Hash32,
-    /// ML-DSA-65 public key of the farmer or timelord.
+    /// disabled signature profile public key of the farmer or timelord.
     pub signer_pq_pubkey: Vec<u8>,
-    /// ML-DSA-65 signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
+    /// disabled signature profile signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
     pub signature: Vec<u8>,
 }
 
 /// Verified double-signage equivocation record suitable for slasher execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoSpaceEquivocationProof {
-    /// `SHA-256` identity digest of the equivocating ML-DSA-65 public key.
+    /// `SHA-256` identity digest of the equivocating disabled signature profile public key.
     pub offender_key_digest: Hash32,
     /// Sub-slot at which the double-signage occurred.
     pub sub_slot: u64,
@@ -324,7 +324,7 @@ pub const fn block_space_time_weight(plot_k: u8, difficulty: u64, vdf_iterations
     k_weight.saturating_mul(d_weight).saturating_mul(i_weight)
 }
 
-/// Canonical message signed by an ML-DSA-65 attestor over a verified PoSpace+VDF segment.
+/// Canonical message signed by an disabled signature profile attestor over a verified PoSpace+VDF segment.
 #[must_use]
 pub fn pospace_attest_sign_bytes(
     network: &str,
@@ -360,14 +360,14 @@ pub fn pospace_signage_sign_bytes(
     ])
 }
 
-/// Verifies cryptographic double-signage equivocation: the same ML-DSA-65 key
+/// Verifies cryptographic double-signage equivocation: the same disabled signature profile key
 /// signed two distinct non-zero block hashes at identical `(network, sub_slot, signage_index)`.
 ///
 /// # Errors
 ///
 /// Returns [`AdapterError`] if the statements target different networks or
 /// signage slots, sign the same block hash, carry different keys, or fail
-/// `ML-DSA-65` verification under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
+/// `disabled signature profile` verification under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 pub fn verify_double_signage_equivocation(
     expected_network: &str,
     first: &SignedPoSpaceSignage,
@@ -403,11 +403,11 @@ pub fn verify_double_signage_equivocation(
             rule: "double-signage statements carry different signer public keys".into(),
         });
     }
-    crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &first.signer_pq_pubkey).map_err(
-        |_| AdapterError::Crypto {
-            what: "double-signage signer key is not a valid ML-DSA-65 public key".into(),
-        },
-    )?;
+    crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &first.signer_pq_pubkey)
+        .map_err(|_| AdapterError::Crypto {
+            what: "double-signage signer key is not a valid disabled signature profile public key"
+                .into(),
+        })?;
 
     let msg_a = pospace_signage_sign_bytes(
         &first.network,
@@ -421,23 +421,23 @@ pub fn verify_double_signage_equivocation(
         second.signage_index,
         &second.infusion_block_hash,
     );
-    crate::crypto::primitives::PqKeyPair::verify(
+    crate::crypto::primitives::DisabledSignatureProfile::verify(
         &first.signer_pq_pubkey,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &msg_a,
         &first.signature,
     )
     .map_err(|_| AdapterError::Crypto {
-        what: "first double-signage ML-DSA-65 signature invalid".into(),
+        what: "first double-signage disabled signature profile signature invalid".into(),
     })?;
-    crate::crypto::primitives::PqKeyPair::verify(
+    crate::crypto::primitives::DisabledSignatureProfile::verify(
         &second.signer_pq_pubkey,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &msg_b,
         &second.signature,
     )
     .map_err(|_| AdapterError::Crypto {
-        what: "second double-signage ML-DSA-65 signature invalid".into(),
+        what: "second double-signage disabled signature profile signature invalid".into(),
     })?;
 
     let offender_key_digest: Hash32 = Sha256::digest(&first.signer_pq_pubkey).into();
@@ -585,13 +585,14 @@ impl PoSpaceVdfAdapter {
         }
         if pinned.require_pq_attestation && pinned.pq_attestor_pubkey.is_none() {
             return Err(AdapterError::ConsensusRule {
-                rule: "require_pq_attestation set without pinned ML-DSA-65 pubkey".into(),
+                rule: "require_pq_attestation set without pinned disabled signature profile pubkey"
+                    .into(),
             });
         }
         if let Some(pk) = &pinned.pq_attestor_pubkey {
-            crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, pk).map_err(|_| {
+            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, pk).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: "pinned pospace pq_attestor_pubkey is not a valid ML-DSA-65 key".into(),
+                    rule: "pinned pospace pq_attestor_pubkey is not a valid disabled signature profile key".into(),
                 }
             })?;
         }
@@ -842,17 +843,18 @@ impl PoSpaceVdfAdapter {
             });
         }
 
-        // Verify optional or mandated ML-DSA-65 post-quantum attestation.
+        // Verify optional or mandated disabled signature profile post-quantum attestation.
         let pq_verified = if pinned.require_pq_attestation || !decoded.pq_attestation_sig.is_empty()
         {
             let Some(pk) = &pinned.pq_attestor_pubkey else {
                 return Err(AdapterError::Crypto {
-                    what: "pospace-vdf carries PQ signature without pinned ML-DSA-65 key".into(),
+                    what: "pospace-vdf carries PQ signature without pinned disabled signature profile key".into(),
                 });
             };
             if decoded.pq_attestation_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 pospace-vdf attestation".into(),
+                    what: "missing mandatory disabled signature profile pospace-vdf attestation"
+                        .into(),
                 });
             }
             let msg = pospace_attest_sign_bytes(
@@ -862,14 +864,14 @@ impl PoSpaceVdfAdapter {
                 &tip.infusion_block_hash,
                 tip.cumulative_weight,
             );
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 pk,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &msg,
                 &decoded.pq_attestation_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 signature on pospace-vdf finality attestation".into(),
+                what: "invalid disabled signature profile signature on pospace-vdf finality attestation".into(),
             })?;
             true
         } else {
@@ -883,7 +885,7 @@ impl PoSpaceVdfAdapter {
         let weight_bits = 128u32.saturating_sub(verified_segment_weight.leading_zeros());
         let security = if pq_verified {
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 signers: 1,
                 required: 1,
                 total_weight: verified_segment_weight,
@@ -942,7 +944,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
         let (att, pq_verified) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         if pq_verified {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1003,7 +1005,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
             .is_some_and(|p| p.require_pq_attestation)
         {
             probes.push(FaultProbe {
-                name: "refuses corrupted ML-DSA-65 pospace-vdf attestation".into(),
+                name: "refuses corrupted disabled signature profile pospace-vdf attestation".into(),
                 patch: BytePatch::InPayload {
                     offset: sig_tail,
                     bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
@@ -1024,7 +1026,7 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, admit_observed};
-    use crate::crypto::primitives::PqKeyPair;
+    use crate::crypto::primitives::DisabledSignatureProfile;
 
     fn mine_valid_block(
         network: &str,
@@ -1098,9 +1100,9 @@ mod tests {
         PinnedPoSpaceAnchor,
         PoSpaceVdfEvidence,
         RawConsensusEvidence,
-        PqKeyPair,
+        DisabledSignatureProfile,
     ) {
-        let kp = PqKeyPair::generate();
+        let kp = DisabledSignatureProfile::generate();
         let genesis_challenge = [0x77; 32];
         let mut blocks = Vec::with_capacity(block_count);
         let mut parent = genesis_challenge;
@@ -1171,7 +1173,7 @@ mod tests {
         let (observed, facts) = admit_observed(&adapter, &policy);
         assert!(observed.admitted);
         assert!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)) >= 1);
-        assert!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)) >= 1);
+        assert!(facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)) >= 1);
 
         let att = adapter.verify(&raw, &policy).unwrap();
         assert_eq!(att.height, 101);
@@ -1183,7 +1185,7 @@ mod tests {
         assert!(report_h.admitted, "hash-only probes: {:?}", report_h.probes);
         assert!(hash_facts.count(ObservedScheme::Proof(AssumptionClass::Hash)) >= 1);
         assert_eq!(
-            hash_facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+            hash_facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
             0
         );
     }
@@ -1302,8 +1304,8 @@ mod tests {
 
     #[test]
     fn double_signage_equivocation_accepts_real_conflict_and_rejects_honest_or_forged() {
-        let farmer = PqKeyPair::generate();
-        let bystander = PqKeyPair::generate();
+        let farmer = DisabledSignatureProfile::generate();
+        let bystander = DisabledSignatureProfile::generate();
         let net = "chia-pq-mainnet";
         let block_a = [0x11; 32];
         let block_b = [0x22; 32];

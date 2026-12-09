@@ -9,6 +9,9 @@ use budlum_core::aggregation::params::AggParams;
 use budlum_core::aggregation::pool::PoolItem;
 use budlum_core::aggregation::programs::prog_claim::{verify_vm_proof, StarkProofObject};
 use budlum_core::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
+use budlum_core::consensus::universal_finality::{
+    FinalityBucket, FinalityReversibility, FinalityVerdict,
+};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
@@ -20,9 +23,6 @@ use budlum_core::domain::types::{
 };
 use budlum_core::domain::VerifiedDomainCommitment;
 use budlum_core::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};
-use budlum_core::settlement::universal_finality::{
-    FinalityBucket, FinalityReversibility, FinalityVerdict,
-};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -114,6 +114,9 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
         sequence: 1,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
 
     let stark_obj = must(

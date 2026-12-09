@@ -43,7 +43,8 @@
 //! "is the data true" - the chain holds commitments to claims, the claims
 //! live with their holders, and an issuer's signature is verified where the
 //! signature is made (the grant-side precedent:
-//! [`crate::storage::view_grant::GrantAuthorization::verify`]).
+//! [`crate::bud::grants::GrantRow::verify_revocation`], checked by the
+//! transaction door that revokes).
 //!
 //! # Disclosure binding
 //!
@@ -546,6 +547,12 @@ pub struct IdentityRegistry {
     revoked: BTreeSet<String>,
     #[serde(default)]
     retired: BTreeSet<Address>,
+    /// Accounts on other chains bound to hub addresses.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::registry::account_binding::AccountBindings::is_empty"
+    )]
+    bindings: crate::registry::account_binding::AccountBindings,
 }
 
 /// Enforces the domain boundary shared by registry operations and the
@@ -595,6 +602,12 @@ impl IdentityRegistry {
     #[must_use]
     pub fn is_revoked(&self, id: &[u8; 32]) -> bool {
         self.revoked.contains(hex32(id).as_str())
+    }
+
+    /// The accounts bound to hub addresses.
+    #[must_use]
+    pub fn account_bindings(&self) -> &crate::registry::account_binding::AccountBindings {
+        &self.bindings
     }
 
     /// The registry's mutation door. A non-PoA `domain` refuses anything
@@ -802,11 +815,9 @@ impl IdentityRegistry {
     /// Guardian recovery: a quorum of guardians rotates the DID to a new key
     /// and revokes every method older than `now`. The approvals are checked
     /// as *set membership and count* here - signature verification belongs
-    /// to the transaction door that calls this (the [`GrantAuthorization`]
-    /// pattern: `verify_ml_dsa_87_signature` over a recovery digest), so
-    /// this layer stays testable without key material.
-    ///
-    /// [`GrantAuthorization`]: crate::storage::view_grant::GrantAuthorization
+    /// to the transaction door that calls this (`verify_ml_dsa_87_signature`
+    /// over a recovery digest), so this layer stays testable without key
+    /// material.
     ///
     /// # Errors
     ///
@@ -879,7 +890,10 @@ impl IdentityRegistry {
     /// must not become the same anchor the day a real registry appears.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.credentials.is_empty() && self.revoked.is_empty()
+        self.records.is_empty()
+            && self.credentials.is_empty()
+            && self.revoked.is_empty()
+            && self.bindings.is_empty()
     }
 
     /// The deterministic root of the whole registry: every record (subject,
@@ -990,6 +1004,9 @@ impl IdentityRegistry {
             for subject in &self.retired {
                 acc = hash_fields_bytes(&[&acc, b"retired", subject.as_bytes()]);
             }
+        }
+        if !self.bindings.is_empty() {
+            acc = hash_fields_bytes(&[&acc, b"account-bindings", &self.bindings.root()]);
         }
         acc
     }
@@ -1140,6 +1157,21 @@ pub enum IdentityTx {
         subject: Address,
         new_key: [u8; 32],
         approvals: Vec<GuardianApproval>,
+    },
+    /// Bind an account on another chain to the sender's hub address, with
+    /// the account key's signature over the binding statement.
+    BindAccount {
+        /// The account, CAIP-10.
+        account: String,
+        /// The remote account the hub identity drives there, CAIP-10.
+        remote_account: Option<String>,
+        /// The account key's signature.
+        proof: crate::registry::account_binding::ControlProof,
+    },
+    /// Revoke a binding of the sender's hub address.
+    UnbindAccount {
+        /// The account, CAIP-10.
+        account: String,
     },
 }
 
@@ -1405,10 +1437,41 @@ pub fn execute_identity_tx_in(
     epoch: u64,
     chain_id: u64,
 ) -> Result<(), IdentityError> {
+    // An account binding proves both of its halves itself (the sender's hub
+    // signature on the transaction, the account key's signature over the
+    // binding statement) and writes only the sender's own binding list, so
+    // it needs no PoA write authority. It touches no DID record.
+    match &tx {
+        IdentityTx::BindAccount {
+            account,
+            remote_account,
+            proof,
+        } => {
+            let hub = crate::unification::interop::AccountId::hub(chain_id, from);
+            return registry
+                .bindings
+                .bind(
+                    *from,
+                    &hub,
+                    account,
+                    remote_account.as_deref(),
+                    proof,
+                    epoch,
+                )
+                .map_err(|e| IdentityError::BadApproval(format!("bind account: {e}")));
+        }
+        IdentityTx::UnbindAccount { account } => {
+            return registry
+                .bindings
+                .unbind(from, account)
+                .map_err(|e| IdentityError::BadApproval(format!("unbind account: {e}")));
+        }
+        _ => {}
+    }
     // `Recover` validates signatures and writes through `authorize_recovery_in`
     // rather than `IdentityRegistry::apply`. Enforce the registry's domain
-    // boundary here as well so every transaction variant, including recovery,
-    // is gated before inspecting its payload or touching registry state.
+    // boundary here as well so every DID variant, including recovery, is
+    // gated before inspecting its payload or touching registry state.
     require_poa_domain(domain)?;
 
     match tx {
@@ -1494,6 +1557,10 @@ pub fn execute_identity_tx_in(
                 chain_id,
             )
         }
+        // Applied above, before the PoA gate; never reached.
+        IdentityTx::BindAccount { .. } | IdentityTx::UnbindAccount { .. } => Err(
+            IdentityError::BadApproval("an account binding has its own door".to_string()),
+        ),
     }
 }
 

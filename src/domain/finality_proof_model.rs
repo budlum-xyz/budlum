@@ -110,9 +110,7 @@ pub struct FinalityProofShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(crate) enum ExternalVerifierFamily {
-    AlgorandStateProof = 0,
     AptosJolteonBft = 1,
-    ArweaveSpOra = 2,
     AuxPowPop = 3,
     BabylonEots = 4,
     BasedPreconf = 5,
@@ -138,7 +136,6 @@ pub(crate) enum ExternalVerifierFamily {
     SolanaTowerBft = 25,
     StarkValidityRollup = 26,
     StellarScp = 27,
-    SymbioticVault = 28,
     TendermintBft = 29,
     TonCatchainBft = 30,
     BudZkVmExecution = 31,
@@ -242,9 +239,7 @@ impl ExternalVerifierFamily {
     #[must_use]
     pub(crate) fn from_consensus_kind(kind: &str) -> Option<Self> {
         match kind {
-            "algorand-pure-pos-stateproof-pq" => Some(Self::AlgorandStateProof),
             "aptos-jolteon-2chain-bft" => Some(Self::AptosJolteonBft),
-            "arweave-spora-recall" => Some(Self::ArweaveSpOra),
             "auxpow-pop-merged-mining" => Some(Self::AuxPowPop),
             "babylon-btc-restaking-eots" => Some(Self::BabylonEots),
             "based-preconf-focil" => Some(Self::BasedPreconf),
@@ -270,7 +265,6 @@ impl ExternalVerifierFamily {
             "solana-tower-bft" => Some(Self::SolanaTowerBft),
             "stark-state-diff-validity-rollup" => Some(Self::StarkValidityRollup),
             "federated-bft-scp" => Some(Self::StellarScp),
-            "symbiotic-curated-vault" => Some(Self::SymbioticVault),
             "tendermint-bft" => Some(Self::TendermintBft),
             "ton-masterchain-catchain-bft" => Some(Self::TonCatchainBft),
             "zkvm-execution" => Some(Self::BudZkVmExecution),
@@ -282,9 +276,7 @@ impl ExternalVerifierFamily {
     #[must_use]
     pub(crate) const fn consensus_kind(self) -> &'static str {
         match self {
-            Self::AlgorandStateProof => "algorand-pure-pos-stateproof-pq",
             Self::AptosJolteonBft => "aptos-jolteon-2chain-bft",
-            Self::ArweaveSpOra => "arweave-spora-recall",
             Self::AuxPowPop => "auxpow-pop-merged-mining",
             Self::BabylonEots => "babylon-btc-restaking-eots",
             Self::BasedPreconf => "based-preconf-focil",
@@ -310,7 +302,6 @@ impl ExternalVerifierFamily {
             Self::SolanaTowerBft => "solana-tower-bft",
             Self::StarkValidityRollup => "stark-state-diff-validity-rollup",
             Self::StellarScp => "federated-bft-scp",
-            Self::SymbioticVault => "symbiotic-curated-vault",
             Self::TendermintBft => "tendermint-bft",
             Self::TonCatchainBft => "ton-masterchain-catchain-bft",
             Self::BudZkVmExecution => "zkvm-execution",
@@ -375,7 +366,7 @@ impl ExternalVerifierFamily {
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && matches!(descriptor.time_unit, TimeUnit::Slot | TimeUnit::Epoch)
             }
-            Self::AlgorandStateProof | Self::MysticetiDag => {
+            Self::MysticetiDag => {
                 descriptor.finality_kind == FinalityKind::ProtocolFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Round
@@ -408,12 +399,12 @@ impl ExternalVerifierFamily {
                 ) && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Height
             }
-            Self::ArweaveSpOra | Self::BasedPreconf | Self::CelestiaDas | Self::RestakingAvs => {
+            Self::BasedPreconf | Self::CelestiaDas | Self::RestakingAvs => {
                 descriptor.finality_kind == FinalityKind::EconomicFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Height
             }
-            Self::BabylonEots | Self::CasperFfg | Self::OuroborosMithril | Self::SymbioticVault => {
+            Self::BabylonEots | Self::CasperFfg | Self::OuroborosMithril => {
                 descriptor.finality_kind == FinalityKind::EconomicFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Epoch
@@ -520,9 +511,7 @@ impl FinalityProofShape {
                     attestation.security,
                     SecurityBacking::Work { .. } | SecurityBacking::SignatureSet { .. }
                 ),
-                ExternalVerifierFamily::AlgorandStateProof
-                | ExternalVerifierFamily::AptosJolteonBft
-                | ExternalVerifierFamily::ArweaveSpOra
+                ExternalVerifierFamily::AptosJolteonBft
                 | ExternalVerifierFamily::BabylonEots
                 | ExternalVerifierFamily::BasedPreconf
                 | ExternalVerifierFamily::CasperFfg
@@ -539,7 +528,6 @@ impl FinalityProofShape {
                 | ExternalVerifierFamily::SimplexBft
                 | ExternalVerifierFamily::SolanaTowerBft
                 | ExternalVerifierFamily::StellarScp
-                | ExternalVerifierFamily::SymbioticVault
                 | ExternalVerifierFamily::TendermintBft
                 | ExternalVerifierFamily::TonCatchainBft => {
                     matches!(attestation.security, SecurityBacking::SignatureSet { .. })
@@ -632,7 +620,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }],
             set_hash: hex::encode([2u8; 32]),
             total_stake: 1,
@@ -801,23 +789,9 @@ mod tests {
         let majority = TrustModel::HonestMajority { set_size: 4 };
         let canonical_profiles = [
             (
-                ExternalVerifierFamily::AlgorandStateProof,
-                "algorand-pure-pos-stateproof-pq",
-                FinalityKind::ProtocolFinality,
-                majority,
-                TimeUnit::Round,
-            ),
-            (
                 ExternalVerifierFamily::AptosJolteonBft,
                 "aptos-jolteon-2chain-bft",
                 FinalityKind::ProtocolFinality,
-                majority,
-                TimeUnit::Height,
-            ),
-            (
-                ExternalVerifierFamily::ArweaveSpOra,
-                "arweave-spora-recall",
-                FinalityKind::EconomicFinality,
                 majority,
                 TimeUnit::Height,
             ),
@@ -996,13 +970,7 @@ mod tests {
                 majority,
                 TimeUnit::Height,
             ),
-            (
-                ExternalVerifierFamily::SymbioticVault,
-                "symbiotic-curated-vault",
-                FinalityKind::EconomicFinality,
-                majority,
-                TimeUnit::Epoch,
-            ),
+            (FinalityKind::EconomicFinality, majority, TimeUnit::Epoch),
             (
                 ExternalVerifierFamily::TendermintBft,
                 "tendermint-bft",

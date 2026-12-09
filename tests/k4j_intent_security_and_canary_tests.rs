@@ -346,7 +346,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         "register pq domain",
     );
     let mut pq_facts = CryptoFacts::new();
-    pq_facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+    pq_facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
     pq_facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
     state
         .settlement

@@ -3,29 +3,28 @@
 # Lower it with: BUDLUM_CONCEPT_NAMES_WRITE=1 budlum-gates concept-names
 # The map moves to `absolute` mode once every line is zero.
 Anaç|0|0
-Atlas|6|49
+Atlas|6|48
 Budscan|0|0
-D-Web Passport|9|78
-DeEd|12|31
+D-Web Passport|8|76
+DeEd|0|0
 Developer OS|0|0
-Filiz (faucet)|1|14
-Filiz (leader election)|11|221
+Filiz (faucet)|0|0
+Filiz (leader election)|0|0
 Fotosentez|6|14
 GT-1|0|0
 Gonca|0|0
 Graft|2|5
-Gövde|1|1
-Kiragi|6|16
+Gövde|0|0
+Kiragi|5|15
 Liquid storage|0|0
-Living Threshold|6|16
-Mikoriza|19|65
-Mobile Self|10|69
+Living Threshold|0|0
+Mikoriza|0|0
+Mobile Self|1|2
 PUL|12|98
-Pollen|62|725
-Regeneration|26|106
+Pollen|48|539
+Regeneration|22|98
 Sera|0|0
-Tarif|51|1408
-Universal Gateway|4|7
+Tarif|5|12
+Universal Gateway|0|0
 Vault (SocialFi)|7|152
-budlumxyz|25|204
-three_* modules|29|192
+budlumxyz|24|194

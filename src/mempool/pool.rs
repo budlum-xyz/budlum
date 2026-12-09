@@ -2394,9 +2394,8 @@ mod tests {
             );
             tx.nonce = nonce;
             tx.fee = 0;
-            tx.tx_type = TransactionType::StorageV3(Box::new(
-                crate::storage::bud3::tx::StorageTxV3::CustodyAck { object },
-            ));
+            tx.tx_type =
+                TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAck { object }));
             tx.hash = tx.calculate_hash();
             tx.sign(kp);
             tx
@@ -2445,9 +2444,8 @@ mod tests {
             );
             tx.nonce = nonce;
             tx.fee = 0;
-            tx.tx_type = TransactionType::StorageV3(Box::new(
-                crate::storage::bud3::tx::StorageTxV3::CustodyAck { object },
-            ));
+            tx.tx_type =
+                TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAck { object }));
             tx.hash = tx.calculate_hash();
             tx.sign(kp);
             tx
@@ -2570,9 +2568,9 @@ mod tests {
 
         let mut duty = Transaction::new(validator_addr, Address::zero(), 0, Vec::new());
         duty.fee = 0;
-        duty.tx_type = TransactionType::StorageV3(Box::new(
-            crate::storage::bud3::tx::StorageTxV3::CustodyAck { object: [7u8; 32] },
-        ));
+        duty.tx_type = TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAck {
+            object: [7u8; 32],
+        }));
         duty.hash = duty.calculate_hash();
         duty.sign(&validator);
         pool.admit_at(duty.clone(), 1)
@@ -2620,9 +2618,9 @@ mod tests {
 
         let mut duty = Transaction::new(validator_addr, Address::zero(), 0, Vec::new());
         duty.fee = 0;
-        duty.tx_type = TransactionType::StorageV3(Box::new(
-            crate::storage::bud3::tx::StorageTxV3::CustodyAck { object: [9u8; 32] },
-        ));
+        duty.tx_type = TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAck {
+            object: [9u8; 32],
+        }));
         duty.hash = duty.calculate_hash();
         duty.sign(&validator);
         pool.admit_at(duty.clone(), 2)
@@ -2641,11 +2639,9 @@ mod tests {
             let mut tx = Transaction::new(addr, Address::zero(), 0, Vec::new());
             tx.nonce = nonce;
             tx.fee = 0;
-            tx.tx_type = TransactionType::StorageV3(Box::new(
-                crate::storage::bud3::tx::StorageTxV3::CustodyAck {
-                    object: [object_tag; 32],
-                },
-            ));
+            tx.tx_type = TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAck {
+                object: [object_tag; 32],
+            }));
             tx.hash = tx.calculate_hash();
             tx.sign(kp);
             tx

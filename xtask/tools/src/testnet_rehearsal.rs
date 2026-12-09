@@ -462,6 +462,9 @@ impl LocalStack {
         let out = Command::new(&exe)
             .args(args)
             .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            // The validator and work-lane key files are sealed with the node
+            // key password; the testnet node refuses an unsealed one.
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
             .current_dir(root)
             .output()
             .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
@@ -525,6 +528,43 @@ impl LocalStack {
             .map(|raw| raw.trim_matches('"').to_string())
             .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))?;
         self.bootnodes.push(boot);
+        self.init_work_member(root, seat)
+    }
+
+    /// The seat's work-lane member (lane B): a wallet for the member account
+    /// and the LMS key the seat locks and attests with, recorded for the
+    /// ceremony.
+    fn init_work_member(&mut self, root: &Path, seat: usize) -> Result<(), String> {
+        let work_dir = self.ceremony_dir.join("work");
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("cannot create {}: {e}", work_dir.display()))?;
+        let wallet = self.ceremony_dir.join(format!("work{seat}.wallet"));
+        let wallet_out = self.run_bin(
+            root,
+            "bud",
+            &["wallet", "create", "--key-file", &wallet.to_string_lossy()],
+        )?;
+        let member = line_value(&wallet_out, "address: 0x")
+            .ok_or_else(|| format!("bud wallet create printed no address for work{seat}"))?;
+        let key_file = self.ceremony_dir.join(format!("work{seat}.key"));
+        let record = work_dir.join(format!("work{seat}.json"));
+        let moniker = format!("work{seat}");
+        self.run_bin(
+            root,
+            "bud",
+            &[
+                "work",
+                "init",
+                "--member",
+                &member,
+                "--moniker",
+                &moniker,
+                "--key-file",
+                &key_file.to_string_lossy(),
+                "--record-out",
+                &record.to_string_lossy(),
+            ],
+        )?;
         Ok(())
     }
 
@@ -592,6 +632,26 @@ impl LocalStack {
                 "5454545454545454545454545454545454545454545454545454545454545454",
                 "--bns-primary-seller",
                 &alice_addr,
+                "--work-members",
+                &self.ceremony_dir.join("work").to_string_lossy(),
+                // Stand-in sets of the PoA and BFT echo domains: the
+                // rehearsal runs the hub, not the domains' producers.
+                "--poa-authority",
+                "6161616161616161616161616161616161616161616161616161616161616161",
+                "--poa-authority",
+                "6262626262626262626262626262626262626262626262626262626262626262",
+                "--poa-authority",
+                "6363636363636363636363636363636363636363636363636363636363636363",
+                "--poa-authority",
+                "6464646464646464646464646464646464646464646464646464646464646464",
+                "--bft-validator",
+                "7171717171717171717171717171717171717171717171717171717171717171",
+                "--bft-validator",
+                "7272727272727272727272727272727272727272727272727272727272727272",
+                "--bft-validator",
+                "7373737373737373737373737373737373737373737373737373737373737373",
+                "--bft-validator",
+                "7474747474747474747474747474747474747474747474747474747474747474",
                 "--out",
                 &genesis_out.to_string_lossy(),
             ],
@@ -670,6 +730,12 @@ impl LocalStack {
             ))
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
+            // The seat also runs its lane B member.
+            .env(
+                "BUDLUM_WORK_LANE_KEY_FILE",
+                self.ceremony_dir.join(format!("work{seat}.key")),
+            )
             .current_dir(root)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))

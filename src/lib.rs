@@ -7,17 +7,17 @@
 // default depth of 128; the depth is raised instead of splitting the reply, so
 // no client has to learn a second shape.
 #![recursion_limit = "256"]
-/// Quantum-safe account abstraction. Signature verification is bound to ML-DSA-87
-/// it therefore requires the `wallet-ml-dsa` feature for its signing
-/// doors, but the registry itself is consensus state (folded into the
-/// block state root and the snapshot digest) and consensus state cannot
-/// depend on an optional feature: the module is always compiled.
+/// Account abstraction. ML-DSA-87 is permitted only as the TX_V9 AuthPolicy
+/// component; legacy wallet, threshold, TEE, and application-role profiles
+/// fail closed. The registry is consensus state (folded into the block state
+/// root and snapshot digest), so this module is always compiled.
 pub mod account_abstraction;
 pub mod aggregation;
 pub mod ai;
 pub mod ai_inference;
 pub mod bat3;
 pub mod bns;
+pub mod bud;
 pub mod budlumxyz;
 pub mod chain;
 pub mod cli;
@@ -26,7 +26,6 @@ pub mod core;
 pub mod cross_domain;
 pub mod crypto;
 pub mod data_market;
-pub mod deed;
 pub mod domain;
 pub mod education_domain;
 pub mod error;
@@ -37,7 +36,6 @@ pub mod mempool;
 pub mod network;
 pub mod object_layer;
 pub mod persistence;
-pub mod pollen;
 pub mod privacy;
 pub mod project_manifest;
 pub mod prover;
@@ -50,7 +48,6 @@ pub mod security;
 pub mod settlement;
 pub mod sharding;
 pub mod socialfi;
-pub mod storage;
 pub mod tokenomics;
 pub mod unification;
 pub mod validators;

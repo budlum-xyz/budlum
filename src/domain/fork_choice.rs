@@ -88,9 +88,9 @@ impl ConsensusDomainForkChoice for DomainForkChoice {
             }
             ConsensusKind::PoA => resolve_poa(candidates)?,
             ConsensusKind::Zk => resolve_zk(candidates)?,
-            ConsensusKind::StorageAttestation(_)
-            | ConsensusKind::AiInference
-            | ConsensusKind::Custom(_) => return Err(ForkChoiceError::UnsupportedConsensusKind),
+            ConsensusKind::AiInference | ConsensusKind::Custom(_) => {
+                return Err(ForkChoiceError::UnsupportedConsensusKind)
+            }
         };
         if candidates.len() == 1
             && !matches!(

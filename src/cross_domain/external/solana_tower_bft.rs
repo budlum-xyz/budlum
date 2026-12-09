@@ -37,7 +37,7 @@
 //!    must fall inside the pinned epoch `[first_slot, last_slot]` and
 //!    `parent_slot < slot`.
 //! 5. **Hybrid post-quantum non-downgrade**: every validator with a registered
-//!    ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature under
+//!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`]. Ed25519 alone remains valid for
 //!    pinned validators that carry no PQ key (Solana mainnet today), and the
 //!    attestation reports exactly which combination was checked.
@@ -89,7 +89,7 @@ pub struct SolanaValidator {
     pub stake_lamports: u64,
     /// Classical Ed25519 signing key for votes.
     pub ed25519_pubkey: [u8; 32],
-    /// Optional ML-DSA-65 post-quantum key enforced on every vote from this
+    /// Optional disabled signature profile post-quantum key enforced on every vote from this
     /// validator.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -355,13 +355,17 @@ impl SolanaTowerBftAdapter {
                 });
             }
             if !validator.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &validator.pq_pubkey)
+                crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &validator.pq_pubkey)
                     .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in pinned Solana epoch".into(),
-                })?;
+                        rule:
+                            "invalid disabled signature profile public key in pinned Solana epoch"
+                                .into(),
+                    })?;
                 if !seen_pq.insert(validator.pq_pubkey.as_slice()) {
                     return Err(AdapterError::ConsensusRule {
-                        rule: "duplicate ML-DSA-65 public key in pinned Solana epoch".into(),
+                        rule:
+                            "duplicate disabled signature profile public key in pinned Solana epoch"
+                                .into(),
                     });
                 }
             }
@@ -547,18 +551,19 @@ impl SolanaTowerBftAdapter {
             } else {
                 if vote.pq_sig.is_empty() {
                     return Err(AdapterError::Crypto {
-                        what: "missing mandatory ML-DSA-65 co-signature on Solana Tower vote"
+                        what: "missing mandatory disabled signature profile co-signature on Solana Tower vote"
                             .into(),
                     });
                 }
-                crate::crypto::primitives::PqKeyPair::verify(
+                crate::crypto::primitives::DisabledSignatureProfile::verify(
                     &validator.pq_pubkey,
                     crate::crypto::ctx::CROSS_DOMAIN_V1,
                     &msg,
                     &vote.pq_sig,
                 )
                 .map_err(|_| AdapterError::Crypto {
-                    what: "invalid ML-DSA-65 co-signature on Solana Tower vote".into(),
+                    what: "invalid disabled signature profile co-signature on Solana Tower vote"
+                        .into(),
                 })?;
             }
             signed_stake = signed_stake
@@ -576,7 +581,7 @@ impl SolanaTowerBftAdapter {
         }
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -635,7 +640,7 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -711,7 +716,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     const NETWORK: &str = "mainnet-beta";
     const GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -722,7 +727,7 @@ mod tests {
 
     struct StakeNode {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         vote_account: [u8; 32],
         stake: u64,
     }
@@ -735,7 +740,7 @@ mod tests {
             vote_account[1] = 0x5A;
             Self {
                 ed,
-                pq: PqKeyPair::generate(),
+                pq: DisabledSignatureProfile::generate(),
                 vote_account,
                 stake,
             }
@@ -886,7 +891,10 @@ mod tests {
             }
         ));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         // Honest disclosure: bare mainnet stake fails require_slashable.
         let mut slash_req = policy.clone();
@@ -1009,7 +1017,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
             1
         );
 

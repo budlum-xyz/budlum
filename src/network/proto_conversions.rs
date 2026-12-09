@@ -16,6 +16,82 @@ fn decode_optional_hash32(bytes: Vec<u8>, field: &str) -> Result<Option<[u8; 32]
         .map_err(|_| format!("Invalid {field} length: expected 32 bytes, got {actual_len}"))
 }
 const MAX_TRANSACTION_TYPE_PAYLOAD_BYTES: usize = crate::network::protocol::MAX_TX_SIZE;
+
+/// Decode a hash that is always present: 32 bytes, or empty for zero.
+fn decode_hash32_or_zero(bytes: Vec<u8>, field: &str) -> Result<[u8; 32], String> {
+    Ok(decode_optional_hash32(bytes, field)?.unwrap_or([0u8; 32]))
+}
+
+/// The lock fields of a header or block, as they travel.
+struct LockFieldsRef<'a> {
+    proposal_commit: &'a [u8; 32],
+    parent_lock_hash: &'a [u8; 32],
+    ladder_index: u64,
+    ladder_value: &'a [u8; 32],
+    lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    hub_echo: &'a Option<[u8; 32]>,
+    next_validator_set_hash: &'a Option<[u8; 32]>,
+    next_lane_set_root: &'a Option<[u8; 32]>,
+}
+
+fn encode_lock_fields(f: LockFieldsRef<'_>) -> Option<pb::ProtoBlockLockFields> {
+    Some(pb::ProtoBlockLockFields {
+        proposal_commit: f.proposal_commit.to_vec(),
+        parent_lock_hash: f.parent_lock_hash.to_vec(),
+        ladder_index: f.ladder_index,
+        ladder_value: f.ladder_value.to_vec(),
+        lane_flags: u32::from(f.lane_flags.0),
+        hub_echo: f.hub_echo.map(Vec::from).unwrap_or_default(),
+        next_validator_set_hash: f.next_validator_set_hash.map(Vec::from).unwrap_or_default(),
+        next_lane_set_root: f.next_lane_set_root.map(Vec::from).unwrap_or_default(),
+    })
+}
+
+/// The decoded lock fields. An absent message decodes to the zero fields of
+/// a block that carries no lock.
+struct LockFields {
+    proposal_commit: [u8; 32],
+    parent_lock_hash: [u8; 32],
+    ladder_index: u64,
+    ladder_value: [u8; 32],
+    lane_flags: crate::consensus::ldf::lock::LaneFlags,
+    hub_echo: Option<[u8; 32]>,
+    next_validator_set_hash: Option<[u8; 32]>,
+    next_lane_set_root: Option<[u8; 32]>,
+}
+
+fn decode_lock_fields(
+    proto: Option<pb::ProtoBlockLockFields>,
+    what: &str,
+) -> Result<LockFields, String> {
+    let p = proto.unwrap_or_default();
+    let lane_flags = u8::try_from(p.lane_flags).map_err(|_| {
+        format!(
+            "Invalid {what} lane_flags: {} exceeds one byte",
+            p.lane_flags
+        )
+    })?;
+    Ok(LockFields {
+        proposal_commit: decode_hash32_or_zero(p.proposal_commit, "proposal_commit")?,
+        parent_lock_hash: decode_hash32_or_zero(p.parent_lock_hash, "parent_lock_hash")?,
+        ladder_index: p.ladder_index,
+        ladder_value: decode_hash32_or_zero(p.ladder_value, "ladder_value")?,
+        lane_flags: crate::consensus::ldf::lock::LaneFlags(lane_flags),
+        hub_echo: decode_optional_hash32(p.hub_echo, "hub_echo")?,
+        next_validator_set_hash: decode_optional_hash32(
+            p.next_validator_set_hash,
+            "next_validator_set_hash",
+        )?,
+        next_lane_set_root: decode_optional_hash32(p.next_lane_set_root, "next_lane_set_root")?,
+    })
+}
+
+/// Ceiling for one encoded block lock: the fixed fields and an LMS H10
+/// signature, with room to spare.
+const MAX_BLOCK_LOCK_BYTES: usize = 16 * 1024;
+/// The most attestations (both lanes) of the LDF certificate a block
+/// carries; the decode bound follows from it.
+const MAX_BLOCK_LDF_MEMBERS: usize = crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS;
 const MAX_SLASHING_REPORT_BYTES: usize = crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
 
 /// Encode the seat participation record for the wire. Absent stays absent.
@@ -83,13 +159,19 @@ fn decode_validator_tx(data: &[u8]) -> Result<crate::validators::ValidatorTx, St
         .map_err(|e| format!("Invalid validator transaction payload: {e}"))
 }
 
-/// The largest `StorageTx` v3 payload a peer may send.
+/// The largest `BudTx` payload a peer may send.
 const MAX_STORAGE_V3_TX_BYTES: usize = 1 << 20;
 
-fn decode_storage_v3_tx(data: &[u8]) -> Result<crate::storage::bud3::tx::StorageTxV3, String> {
+fn decode_bud_tx(data: &[u8]) -> Result<crate::bud::tx::BudTx, String> {
     decode_bounded_bincode(data, MAX_STORAGE_V3_TX_BYTES)
-        .map_err(|e| format!("Invalid StorageTx v3 payload: {e}"))
+        .map_err(|e| format!("Invalid BudTx payload: {e}"))
 }
+
+/// The largest `LaneTx` payload a peer may send: a whole transaction. Two
+/// conflicting certificates fit once the submitter trims both to the members
+/// who signed both; a large double-signing group is convicted over several
+/// submissions.
+const MAX_LANE_TX_BYTES: usize = crate::network::protocol::MAX_TX_SIZE;
 
 /// The largest `VerifyStarkTx` payload a peer may send.
 const MAX_VERIFY_STARK_TX_BYTES: usize = 1 << 20;
@@ -191,7 +273,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         vrf_public_key: registration.vrf_public_key.clone(),
                         bls_public_key: registration.bls_public_key.clone(),
                         pop_signature: registration.pop_signature.clone(),
-                        pq_public_key: registration.pq_public_key.clone(),
+                        lane_key: registration.lane_key.clone(),
                     },
                 )),
             ),
@@ -287,7 +369,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 pb::ProtoTransactionType::AiOfferData as i32,
                 Some(pb::proto_transaction::TypePayload::AiOfferData(
                     pb::ProtoAiOfferData {
-                        cid: cid.0.to_vec(),
+                        cid: cid.digest.to_vec(),
                         price: *price,
                     },
                 )),
@@ -312,7 +394,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         name: name.clone(),
                         category: convert_app_category_to_proto(category) as i32,
                         website_url: website_url.clone(),
-                        manifest_id: manifest_id.map(|m| m.0.to_vec()).unwrap_or_default(),
+                        manifest_id: manifest_id.map(|m| m.digest.to_vec()).unwrap_or_default(),
                     },
                 )),
             ),
@@ -380,11 +462,23 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::StorageV3(storage_tx) => (
-                pb::ProtoTransactionType::StorageV3 as i32,
-                Some(pb::proto_transaction::TypePayload::StorageV3(
-                    pb::ProtoStorageV3Tx {
-                        data: bincode_payload_or_log("StorageTxV3", storage_tx.as_ref()),
+            TransactionType::Bud(storage_tx) => (
+                pb::ProtoTransactionType::Bud as i32,
+                Some(pb::proto_transaction::TypePayload::Bud(pb::ProtoBudTx {
+                    data: bincode_payload_or_log("BudTx", storage_tx.as_ref()),
+                })),
+            ),
+            TransactionType::Lane(lane_tx) => (
+                pb::ProtoTransactionType::Lane as i32,
+                Some(pb::proto_transaction::TypePayload::Lane(pb::ProtoLaneTx {
+                    data: bincode_payload_or_log("LaneTx", lane_tx),
+                })),
+            ),
+            TransactionType::AuthPolicy(policy_tx) => (
+                pb::ProtoTransactionType::AuthPolicy as i32,
+                Some(pb::proto_transaction::TypePayload::AuthPolicy(
+                    pb::ProtoAuthPolicyTx {
+                        data: bincode_payload_or_log("AuthPolicyTx", policy_tx.as_ref()),
                     },
                 )),
             ),
@@ -424,10 +518,10 @@ impl From<&Transaction> for pb::ProtoTransaction {
                     },
                 )),
             ),
-            TransactionType::RegisterFiliz { commitment, length } => (
-                pb::ProtoTransactionType::RegisterFiliz as i32,
-                Some(pb::proto_transaction::TypePayload::RegisterFiliz(
-                    pb::ProtoFilizRegistration {
+            TransactionType::RegisterHcle { commitment, length } => (
+                pb::ProtoTransactionType::RegisterHcle as i32,
+                Some(pb::proto_transaction::TypePayload::RegisterHcle(
+                    pb::ProtoHcleRegistration {
                         commitment: commitment.to_vec(),
                         length: *length,
                     },
@@ -453,14 +547,6 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 Some(pb::proto_transaction::TypePayload::Vault(
                     pb::ProtoVaultTx {
                         data: bincode_payload_or_log("VaultTx", vault_tx),
-                    },
-                )),
-            ),
-            TransactionType::Storage(storage_tx) => (
-                pb::ProtoTransactionType::Storage as i32,
-                Some(pb::proto_transaction::TypePayload::Storage(
-                    pb::ProtoStorageTx {
-                        data: bincode_payload_or_log("StorageTx", storage_tx),
                     },
                 )),
             ),
@@ -541,7 +627,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         effort_tenths: u32::from(req.effort.tenths()),
                         perception: req.perception.clone().map(|p| pb::ProtoPerceptionRequest {
                             asset_id: p.asset_id.0.to_vec(),
-                            content_id: p.content_id.0.to_vec(),
+                            content_id: p.content_id.digest.to_vec(),
                             kind_tag: u32::from(p.kind.perception_tag()),
                             declared_units: p.declared_units,
                         }),
@@ -769,6 +855,12 @@ impl From<&Transaction> for pb::ProtoTransaction {
             type_payload,
             auth_claim: tx.auth_claim.map(Vec::from).unwrap_or_default(),
             claim_refs: tx.claim_refs.concat(),
+            proofs: if tx.proofs.is_empty() {
+                Vec::new()
+            } else {
+                bincode::serialize(&tx.proofs)
+                    .unwrap_or_else(|_| b"budlum/serialize-failed/proofs".to_vec())
+            },
             signer_public_key: tx.signer_public_key.clone(),
             authorization: tx
                 .authorization
@@ -1190,6 +1282,24 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             ));
         }
         let claim_refs: Vec<[u8; 32]> = proto.claim_refs.as_chunks::<32>().0.to_vec();
+        let proofs: Vec<crate::settlement::binding_proof::ProofAttachment> =
+            if proto.proofs.is_empty() {
+                Vec::new()
+            } else {
+                use bincode::Options;
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
+                    .deserialize(&proto.proofs)
+                    .map_err(|e| format!("Invalid transaction proofs: {e}"))?
+            };
+        if proofs.len() > crate::settlement::binding_proof::MAX_PROOFS_PER_TX {
+            return Err(format!(
+                "Too many transaction proofs: {} > {}",
+                proofs.len(),
+                crate::settlement::binding_proof::MAX_PROOFS_PER_TX
+            ));
+        }
         let tx_type_proto = pb::ProtoTransactionType::try_from(proto.tx_type)
             .map_err(|_| "Invalid transaction type in proto payload")?;
 
@@ -1272,7 +1382,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         vrf_public_key: payload.vrf_public_key,
                         bls_public_key: payload.bls_public_key,
                         pop_signature: payload.pop_signature,
-                        pq_public_key: payload.pq_public_key,
+                        lane_key: payload.lane_key,
                     },
                 )
             }
@@ -1292,9 +1402,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 return Err("BnsRegister is retired; a name is bought through an offer".into())
             }
             pb::ProtoTransactionType::BnsSetContent => TransactionType::BnsSetContent,
-            pb::ProtoTransactionType::BnsSetBud3Content => {
+            pb::ProtoTransactionType::BnsSetBudContent => {
                 return Err(
-                    "BnsSetBud3Content is retired; BnsSetContent carries the reference".into(),
+                    "BnsSetBudContent is retired; BnsSetContent carries the reference".into(),
                 )
             }
             pb::ProtoTransactionType::BnsRegisterSubdomain => TransactionType::BnsRegisterSubdomain,
@@ -1363,7 +1473,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 cid_bytes.copy_from_slice(&payload.cid);
                 TransactionType::AiOfferData {
-                    cid: crate::storage::content_id::ContentId(cid_bytes),
+                    cid: crate::bud::ContentId::from_public_digest(cid_bytes, 0),
                     price: payload.price,
                 }
             }
@@ -1389,7 +1499,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     }
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&payload.manifest_id);
-                    Some(crate::storage::content_id::ContentId(arr))
+                    Some(crate::bud::ContentId::from_public_digest(arr, 0))
                 };
                 TransactionType::BudlumxyzRegisterApp {
                     name: payload.name,
@@ -1468,12 +1578,32 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 };
                 TransactionType::Validator(decode_validator_tx(&payload.data)?)
             }
-            pb::ProtoTransactionType::StorageV3 => {
+            pb::ProtoTransactionType::Bud => {
                 let payload = match proto.type_payload {
-                    Some(pb::proto_transaction::TypePayload::StorageV3(p)) => p,
-                    _ => return Err("Missing or mismatched StorageV3 payload".into()),
+                    Some(pb::proto_transaction::TypePayload::Bud(p)) => p,
+                    _ => return Err("Missing or mismatched Bud payload".into()),
                 };
-                TransactionType::StorageV3(Box::new(decode_storage_v3_tx(&payload.data)?))
+                TransactionType::Bud(Box::new(decode_bud_tx(&payload.data)?))
+            }
+            pb::ProtoTransactionType::Lane => {
+                let payload = match proto.type_payload {
+                    Some(pb::proto_transaction::TypePayload::Lane(p)) => p,
+                    _ => return Err("Missing or mismatched Lane payload".into()),
+                };
+                TransactionType::Lane(
+                    decode_bounded_bincode(&payload.data, MAX_LANE_TX_BYTES)
+                        .map_err(|e| format!("Invalid lane transaction payload: {e}"))?,
+                )
+            }
+            pb::ProtoTransactionType::AuthPolicy => {
+                let payload = match proto.type_payload {
+                    Some(pb::proto_transaction::TypePayload::AuthPolicy(p)) => p,
+                    _ => return Err("Missing or mismatched AuthPolicy payload".into()),
+                };
+                TransactionType::AuthPolicy(Box::new(
+                    decode_bounded_bincode(&payload.data, MAX_LANE_TX_BYTES)
+                        .map_err(|e| format!("Invalid policy change payload: {e}"))?,
+                ))
             }
             pb::ProtoTransactionType::VerifyStark => {
                 let payload = match proto.type_payload {
@@ -1515,14 +1645,14 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .map_err(|_| "CanaryCommit commitment is not 32 bytes".to_string())?;
                 TransactionType::CanaryCommit { commitment }
             }
-            pb::ProtoTransactionType::RegisterFiliz => {
+            pb::ProtoTransactionType::RegisterHcle => {
                 let payload = match proto.type_payload {
-                    Some(pb::proto_transaction::TypePayload::RegisterFiliz(p)) => p,
-                    _ => return Err("Missing or mismatched RegisterFiliz payload".into()),
+                    Some(pb::proto_transaction::TypePayload::RegisterHcle(p)) => p,
+                    _ => return Err("Missing or mismatched RegisterHcle payload".into()),
                 };
                 let commitment = <[u8; 32]>::try_from(payload.commitment.as_slice())
-                    .map_err(|_| "RegisterFiliz commitment is not 32 bytes".to_string())?;
-                TransactionType::RegisterFiliz {
+                    .map_err(|_| "RegisterHCLE commitment is not 32 bytes".to_string())?;
+                TransactionType::RegisterHcle {
                     commitment,
                     length: payload.length,
                 }
@@ -1552,13 +1682,6 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     _ => return Err("Missing or mismatched Vault payload".into()),
                 };
                 TransactionType::Vault(decode_tx_payload(&payload.data, "VaultTx")?)
-            }
-            pb::ProtoTransactionType::Storage => {
-                let payload = match proto.type_payload {
-                    Some(pb::proto_transaction::TypePayload::Storage(p)) => p,
-                    _ => return Err("Missing or mismatched Storage payload".into()),
-                };
-                TransactionType::Storage(decode_tx_payload(&payload.data, "StorageTx")?)
             }
             pb::ProtoTransactionType::ExternalDomain => {
                 let payload = match proto.type_payload {
@@ -1725,8 +1848,8 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 format!("unknown perception kind tag: {}", p.kind_tag)
                             })?;
                             Some(crate::ai_inference::perception::PerceptionRequest {
-                                asset_id: crate::pollen::AssetId(aid),
-                                content_id: crate::storage::content_id::ContentId(cid),
+                                asset_id: crate::data_market::AssetId(aid),
+                                content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                                 kind,
                                 declared_units: p.declared_units,
                             })
@@ -1931,7 +2054,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeGrant(crate::pollen::AssetId(id))
+                TransactionType::PollenRevokeGrant(crate::data_market::AssetId(id))
             }
             pb::ProtoTransactionType::PollenRevokeDataAsset => {
                 let payload = match proto.type_payload {
@@ -1943,7 +2066,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&payload.id);
-                TransactionType::PollenRevokeDataAsset(crate::pollen::AssetId(id))
+                TransactionType::PollenRevokeDataAsset(crate::data_market::AssetId(id))
             }
             pb::ProtoTransactionType::PrivateTransferSubmit => {
                 let payload = match proto.type_payload {
@@ -2084,19 +2207,10 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             signer_public_key: proto.signer_public_key,
             authorization: match proto.authorization {
                 Some(auth) => {
-                    let (max_owners, max_sigs) = if proto.signature_version
-                        == crate::core::transaction::SIGNATURE_VERSION_V8
-                    {
-                        (
-                            crate::crypto::address_v3::MAX_MULTISIG_OWNERS,
-                            crate::core::transaction::MAX_V8_SIGNERS,
-                        )
-                    } else {
-                        (
-                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
-                            crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
-                        )
-                    };
+                    let (max_owners, max_sigs) = (
+                        crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                        crate::core::transaction::MAX_V6_THRESHOLD_OWNERS,
+                    );
                     if auth.owners.len() > max_owners {
                         return Err(format!(
                             "authorization carries {} owners; maximum is {max_owners}",
@@ -2127,6 +2241,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             tx_type,
             auth_claim,
             claim_refs,
+            proofs,
         })
     }
 }
@@ -2180,11 +2295,24 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             vrf_output: header.vrf_output.clone(),
             vrf_proof: header.vrf_proof.clone(),
             validator_set_hash: header.validator_set_hash.clone(),
-            storage_root: header.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
+            lock_fields: encode_lock_fields(LockFieldsRef {
+                proposal_commit: &header.proposal_commit,
+                parent_lock_hash: &header.parent_lock_hash,
+                ladder_index: header.ladder_index,
+                ladder_value: &header.ladder_value,
+                lane_flags: header.lane_flags,
+                hub_echo: &header.hub_echo,
+                next_validator_set_hash: &header.next_validator_set_hash,
+                next_lane_set_root: &header.next_lane_set_root,
+            }),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
+            ldf_certificate_digest: header
+                .ldf_certificate_digest
+                .map(Vec::from)
+                .unwrap_or_default(),
             producer_public_key: header.producer_public_key.clone(),
             slashing_reports: header
                 .slashing_reports
@@ -2243,6 +2371,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
         } else {
             Some(reports)
         };
+        let lock = decode_lock_fields(proto.lock_fields, "block header")?;
         Ok(Self {
             index: proto.index,
             timestamp,
@@ -2261,14 +2390,25 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             vrf_output: proto.vrf_output,
             vrf_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
-            storage_root: decode_optional_hash32(proto.storage_root, "block header storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block header shards_root")?,
+            proposal_commit: lock.proposal_commit,
+            parent_lock_hash: lock.parent_lock_hash,
+            ladder_index: lock.ladder_index,
+            ladder_value: lock.ladder_value,
+            lane_flags: lock.lane_flags,
+            hub_echo: lock.hub_echo,
+            next_validator_set_hash: lock.next_validator_set_hash,
+            next_lane_set_root: lock.next_lane_set_root,
             witness_root: decode_optional_hash32(proto.witness_root, "block header witness_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
                 "block header seat_participation",
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block header frame_hash")?,
+            ldf_certificate_digest: decode_optional_hash32(
+                proto.ldf_certificate_digest,
+                "block header ldf_certificate_digest",
+            )?,
         })
     }
 }
@@ -2303,11 +2443,34 @@ impl From<&Block> for pb::ProtoBlock {
             vrf_output: block.vrf_output.clone(),
             vrf_proof: block.vrf_proof.clone(),
             validator_set_hash: block.validator_set_hash.clone(),
-            storage_root: block.storage_root.map(Vec::from).unwrap_or_default(),
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
+            lock_fields: encode_lock_fields(LockFieldsRef {
+                proposal_commit: &block.proposal_commit,
+                parent_lock_hash: &block.parent_lock_hash,
+                ladder_index: block.ladder_index,
+                ladder_value: &block.ladder_value,
+                lane_flags: block.lane_flags,
+                hub_echo: &block.hub_echo,
+                next_validator_set_hash: &block.next_validator_set_hash,
+                next_lane_set_root: &block.next_lane_set_root,
+            }),
+            parent_lock: block
+                .parent_lock
+                .as_ref()
+                .and_then(|l| bincode::serialize(l).ok())
+                .unwrap_or_default(),
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
+            ldf_certificate_digest: block
+                .ldf_certificate_digest
+                .map(Vec::from)
+                .unwrap_or_default(),
+            ldf_certificate: block
+                .ldf_certificate
+                .as_ref()
+                .and_then(|c| c.to_wire().ok())
+                .unwrap_or_default(),
             claim_frame: block
                 .claim_frame
                 .as_ref()
@@ -2385,6 +2548,29 @@ impl TryFrom<pb::ProtoBlock> for Block {
         for t in proto.transactions {
             transactions.push(Transaction::try_from(t)?);
         }
+        let lock = decode_lock_fields(proto.lock_fields, "block")?;
+        let parent_lock = if proto.parent_lock.is_empty() {
+            None
+        } else {
+            Some(
+                decode_bounded_bincode::<crate::consensus::ldf::lock::BlockLock>(
+                    &proto.parent_lock,
+                    MAX_BLOCK_LOCK_BYTES,
+                )
+                .map_err(|e| format!("Invalid block parent_lock: {e}"))?,
+            )
+        };
+        let ldf_certificate = if proto.ldf_certificate.is_empty() {
+            None
+        } else {
+            Some(Box::new(
+                crate::consensus::ldf::certificate::LdfCertificate::from_wire(
+                    &proto.ldf_certificate,
+                    MAX_BLOCK_LDF_MEMBERS,
+                )
+                .map_err(|e| format!("Invalid block ldf_certificate: {e}"))?,
+            ))
+        };
 
         Ok(Self {
             index: proto.index,
@@ -2406,8 +2592,16 @@ impl TryFrom<pb::ProtoBlock> for Block {
             vrf_output: proto.vrf_output,
             vrf_proof: proto.vrf_proof,
             validator_set_hash: proto.validator_set_hash,
-            storage_root: decode_optional_hash32(proto.storage_root, "block storage_root")?,
             shards_root: decode_optional_hash32(proto.shards_root, "block shards_root")?,
+            proposal_commit: lock.proposal_commit,
+            parent_lock_hash: lock.parent_lock_hash,
+            ladder_index: lock.ladder_index,
+            ladder_value: lock.ladder_value,
+            lane_flags: lock.lane_flags,
+            hub_echo: lock.hub_echo,
+            next_validator_set_hash: lock.next_validator_set_hash,
+            next_lane_set_root: lock.next_lane_set_root,
+            parent_lock,
             witness_root: decode_optional_hash32(proto.witness_root, "block witness_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
@@ -2415,6 +2609,11 @@ impl TryFrom<pb::ProtoBlock> for Block {
             )?,
             frame_hash: decode_optional_hash32(proto.frame_hash, "block frame_hash")?,
             claim_frame: crate::aggregation::chain::decode_wire_frame(&proto.claim_frame)?,
+            ldf_certificate_digest: decode_optional_hash32(
+                proto.ldf_certificate_digest,
+                "block ldf_certificate_digest",
+            )?,
+            ldf_certificate,
         })
     }
 }
@@ -2551,7 +2750,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 voter_id,
                 sig_bls,
                 auth_sig,
-                pq_sig,
+                lane_sig,
             } => pb::proto_network_message::Payload::Precommit(pb::ProtoPrecommit {
                 epoch: *epoch,
                 checkpoint_height: *checkpoint_height,
@@ -2559,7 +2758,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 voter_id: voter_id.clone(),
                 sig_bls: sig_bls.clone(),
                 auth_sig: auth_sig.clone(),
-                pq_sig: pq_sig.clone(),
+                lane_sig: lane_sig.clone(),
             }),
             NetworkMessage::FinalityCert {
                 epoch,
@@ -2614,35 +2813,48 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     },
                 },
             ),
-            NetworkMessage::GetQcBlob {
+            NetworkMessage::GetLdfCertificate {
                 epoch,
                 checkpoint_height,
                 chunk_index,
-            } => pb::proto_network_message::Payload::GetQcBlob(pb::ProtoGetQcBlob {
-                epoch: *epoch,
-                checkpoint_height: *checkpoint_height,
-                chunk_index: *chunk_index,
-            }),
-            NetworkMessage::QcBlobResponse {
+            } => {
+                pb::proto_network_message::Payload::GetLdfCertificate(pb::ProtoGetLdfCertificate {
+                    epoch: *epoch,
+                    checkpoint_height: *checkpoint_height,
+                    chunk_index: *chunk_index,
+                })
+            }
+            NetworkMessage::LdfCertificateResponse {
                 epoch,
                 checkpoint_height,
                 checkpoint_hash,
-                blob_data,
+                certificate_data,
                 found,
                 chunk_index,
                 chunk_count,
-            } => pb::proto_network_message::Payload::QcBlobResponse(pb::ProtoQcBlobResponse {
-                epoch: *epoch,
-                checkpoint_height: *checkpoint_height,
-                checkpoint_hash: checkpoint_hash.clone(),
-                blob_data: blob_data.clone(),
-                found: *found,
-                chunk_index: *chunk_index,
-                chunk_count: *chunk_count,
-            }),
-            NetworkMessage::QcFaultProof { proof_data } => {
-                pb::proto_network_message::Payload::QcFaultProof(pb::ProtoQcFaultProof {
-                    proof_data: proof_data.clone(),
+            } => pb::proto_network_message::Payload::LdfCertificateResponse(
+                pb::ProtoLdfCertificateResponse {
+                    epoch: *epoch,
+                    checkpoint_height: *checkpoint_height,
+                    checkpoint_hash: checkpoint_hash.clone(),
+                    certificate_data: certificate_data.clone(),
+                    found: *found,
+                    chunk_index: *chunk_index,
+                    chunk_count: *chunk_count,
+                },
+            ),
+            NetworkMessage::LdfAttestation(att) => {
+                pb::proto_network_message::Payload::LdfAttestation(pb::ProtoLdfAttestation {
+                    lane: u32::from(att.lane.tag()),
+                    checkpoint_height: att.checkpoint_height,
+                    subject_digest: att.subject_digest.to_vec(),
+                    member: att.member.to_vec(),
+                    signature: att.signature.clone(),
+                })
+            }
+            NetworkMessage::BlockLock(lock) => {
+                pb::proto_network_message::Payload::BlockLock(pb::ProtoBlockLock {
+                    data: bincode::serialize(lock).unwrap_or_default(),
                 })
             }
             NetworkMessage::DomainCommitment(commitment) => {
@@ -2659,7 +2871,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
             }
             NetworkMessage::SlashingEvidence(evidence) => {
                 pb::proto_network_message::Payload::SlashingEvidence(
-                    pb::ProtoSlashingEvidence::from(evidence),
+                    pb::ProtoSlashingEvidence::from(evidence.as_ref()),
                 )
             }
             NetworkMessage::AggObject {
@@ -2818,7 +3030,7 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 voter_id: v.voter_id,
                 sig_bls: v.sig_bls,
                 auth_sig: v.auth_sig,
-                pq_sig: v.pq_sig,
+                lane_sig: v.lane_sig,
             }),
             pb::proto_network_message::Payload::FinalityCert(f) => Ok(Self::FinalityCert {
                 epoch: f.epoch,
@@ -2867,23 +3079,65 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     seat_table_version: f.seat_table_version,
                 })
             }
-            pb::proto_network_message::Payload::GetQcBlob(q) => Ok(Self::GetQcBlob {
-                epoch: q.epoch,
-                checkpoint_height: q.checkpoint_height,
-                chunk_index: q.chunk_index,
-            }),
-            pb::proto_network_message::Payload::QcBlobResponse(q) => Ok(Self::QcBlobResponse {
-                epoch: q.epoch,
-                checkpoint_height: q.checkpoint_height,
-                checkpoint_hash: q.checkpoint_hash,
-                blob_data: q.blob_data,
-                found: q.found,
-                chunk_index: q.chunk_index,
-                chunk_count: q.chunk_count,
-            }),
-            pb::proto_network_message::Payload::QcFaultProof(p) => Ok(Self::QcFaultProof {
-                proof_data: p.proof_data,
-            }),
+            pb::proto_network_message::Payload::GetLdfCertificate(q) => {
+                Ok(Self::GetLdfCertificate {
+                    epoch: q.epoch,
+                    checkpoint_height: q.checkpoint_height,
+                    chunk_index: q.chunk_index,
+                })
+            }
+            pb::proto_network_message::Payload::LdfCertificateResponse(q) => {
+                if q.certificate_data.len() > crate::consensus::ldf::wire::LDF_CHUNK_BYTES {
+                    return Err("LDF certificate chunk exceeds the chunk size".into());
+                }
+                Ok(Self::LdfCertificateResponse {
+                    epoch: q.epoch,
+                    checkpoint_height: q.checkpoint_height,
+                    checkpoint_hash: q.checkpoint_hash,
+                    certificate_data: q.certificate_data,
+                    found: q.found,
+                    chunk_index: q.chunk_index,
+                    chunk_count: q.chunk_count,
+                })
+            }
+            pb::proto_network_message::Payload::LdfAttestation(a) => {
+                use crate::consensus::ldf::sig::Lane;
+                let lane = if a.lane == u32::from(Lane::A.tag()) {
+                    Lane::A
+                } else if a.lane == u32::from(Lane::B.tag()) {
+                    Lane::B
+                } else {
+                    return Err(format!("unknown lane tag {}", a.lane));
+                };
+                if a.signature.len() > crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES {
+                    return Err("lane signature exceeds the largest lane signature".into());
+                }
+                let subject_digest: [u8; 32] = a
+                    .subject_digest
+                    .try_into()
+                    .map_err(|_| "subject digest must be 32 bytes".to_string())?;
+                let member: [u8; 32] = a
+                    .member
+                    .try_into()
+                    .map_err(|_| "lane member id must be 32 bytes".to_string())?;
+                Ok(Self::LdfAttestation(
+                    crate::consensus::ldf::aggregate::LdfAttestation {
+                        lane,
+                        checkpoint_height: a.checkpoint_height,
+                        subject_digest,
+                        member,
+                        signature: a.signature,
+                    },
+                ))
+            }
+            pb::proto_network_message::Payload::BlockLock(l) => {
+                let lock = decode_bounded_bincode::<crate::consensus::ldf::lock::BlockLock>(
+                    &l.data,
+                    MAX_BLOCK_LOCK_BYTES,
+                )
+                .map_err(|e| format!("Invalid block lock: {e}"))?;
+                Ok(Self::BlockLock(lock))
+            }
             pb::proto_network_message::Payload::DomainCommitment(c) => {
                 let commitment = decode_bounded_json(&c.data, "domain commitment payload")?;
                 Ok(Self::DomainCommitment(commitment))
@@ -2892,9 +3146,9 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                 let payload = decode_bounded_json(&c.data, "verified domain commitment payload")?;
                 Ok(Self::VerifiedDomainCommitment(payload))
             }
-            pb::proto_network_message::Payload::SlashingEvidence(e) => {
-                Ok(Self::SlashingEvidence(SlashingEvidence::try_from(e)?))
-            }
+            pb::proto_network_message::Payload::SlashingEvidence(e) => Ok(Self::SlashingEvidence(
+                Box::new(SlashingEvidence::try_from(e)?),
+            )),
             pb::proto_network_message::Payload::AggObject(object) => {
                 if object.envelope.is_empty()
                     || object.envelope.len() > crate::network::protocol::MAX_AGG_OBJECT_BYTES
@@ -3220,7 +3474,7 @@ mod tests {
                     vrf_public_key: vec![1; 32],
                     bls_public_key: vec![2; 96],
                     pop_signature: vec![3; 48],
-                    pq_public_key: vec![4; 64],
+                    lane_key: vec![4; 64],
                 },
             ),
             TransactionType::AiOperatorBond,
@@ -3272,7 +3526,7 @@ mod tests {
                 external_state_root: [5u8; 32],
             }),
             TransactionType::AiOfferData {
-                cid: crate::storage::content_id::ContentId([7u8; 32]),
+                cid: crate::bud::ContentId::from_public_digest([7u8; 32], 0),
                 price: 500,
             },
             TransactionType::AiPurchaseData { offer_id: 888 },
@@ -3280,7 +3534,7 @@ mod tests {
                 name: "BudApp".into(),
                 category: crate::budlumxyz::types::AppCategory::DeFi,
                 website_url: "https://budlum.ai".into(),
-                manifest_id: Some(crate::storage::content_id::ContentId([8u8; 32])),
+                manifest_id: Some(crate::bud::ContentId::from_public_digest([8u8; 32], 0)),
             },
             TransactionType::BudlumxyzAttestApp { app_id: 4242 },
             TransactionType::AiModelRegister(crate::ai::types::AiModelSpec {
@@ -3333,69 +3587,6 @@ mod tests {
                 from: 3,
                 to: 4,
                 member: 5,
-            }),
-            TransactionType::Storage(crate::domain::StorageTx::RegisterManifest {
-                manifest: {
-                    let mut m = crate::storage::encode_object(
-                        &[5u8; 2048],
-                        crate::storage::ErasureScheme { k: 4, n: 6 },
-                    )
-                    .expect("encode")
-                    .to_manifest()
-                    .expect("manifest");
-                    m.owner = from;
-                    m
-                },
-            }),
-            TransactionType::Storage(crate::domain::StorageTx::DeclareOperatorClass {
-                class: crate::domain::storage_deal::OperatorClass::Mobile,
-            }),
-            TransactionType::Storage(crate::domain::StorageTx::DeclareSelfHostPolicy {
-                manifest_id: crate::storage::ContentId([1u8; 32]),
-                policy: crate::storage::MobileSelfContentPolicy {
-                    content_id: crate::storage::ContentId([2u8; 32]),
-                    owner: from,
-                    critical: true,
-                    required_paid_replicas: 2,
-                    self_host_allowed: false,
-                },
-                profile: crate::storage::MobileSelfProfile {
-                    owner: from,
-                    device_commitment: [3u8; 32],
-                    availability: crate::storage::MobileAvailabilityClass::Scheduled,
-                    max_storage_bytes: 1 << 20,
-                    metered_network_ok: true,
-                    battery_saver_aware: false,
-                    last_seen_block: 9,
-                },
-            }),
-            TransactionType::Storage(crate::domain::StorageTx::OpenDeal(Box::new(
-                crate::domain::StorageDealOpen {
-                    domain_id: 7,
-                    manifest_id: crate::storage::ContentId([1u8; 32]),
-                    shard_id: crate::storage::ContentId([2u8; 32]),
-                    shard_size: 512,
-                    operator: to,
-                    replica_index: 1,
-                    start_epoch: 3,
-                    end_epoch: 13,
-                    economics: crate::domain::StorageEconomicsParams {
-                        operator_bond: 1_000_000,
-                        fee_per_byte_epoch: 17,
-                    },
-                    merkle_proof: vec![9u8; 40],
-                    storage_root: [4u8; 32],
-                    operator_consent: crate::storage::GrantAuthorization {
-                        owner_key: [5u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
-                        signature: vec![6u8; 64],
-                    },
-                },
-            ))),
-            TransactionType::Storage(crate::domain::StorageTx::AnswerCodingAudit {
-                audit_id: 11,
-                data_column: vec![1, 2, 3, 4],
-                parity_byte: 5,
-                column_proof: vec![[6u8; 32], [7u8; 32]],
             }),
             TransactionType::Identity(crate::registry::IdentityTx::Register {
                 record: crate::registry::IdentityRecord::new(
@@ -3538,6 +3729,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
 
         assert!(Transaction::try_from(proto.clone()).is_err());
@@ -3546,9 +3738,6 @@ mod tests {
         assert!(Transaction::try_from(proto.clone()).is_err());
 
         proto.tx_type = pb::ProtoTransactionType::Vault as i32;
-        assert!(Transaction::try_from(proto.clone()).is_err());
-
-        proto.tx_type = pb::ProtoTransactionType::Storage as i32;
         assert!(Transaction::try_from(proto.clone()).is_err());
 
         proto.tx_type = pb::ProtoTransactionType::ExternalDomain as i32;
@@ -3591,12 +3780,13 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         assert!(Transaction::try_from(proto.clone()).is_err());
 
-        proto.tx_type = pb::ProtoTransactionType::Storage as i32;
-        proto.type_payload = Some(pb::proto_transaction::TypePayload::Storage(
-            pb::ProtoStorageTx {
+        proto.tx_type = pb::ProtoTransactionType::Vault as i32;
+        proto.type_payload = Some(pb::proto_transaction::TypePayload::Vault(
+            pb::ProtoVaultTx {
                 data: vec![0u8; MAX_TRANSACTION_TYPE_PAYLOAD_BYTES + 1],
             },
         ));
@@ -3651,7 +3841,17 @@ mod tests {
         let mut block = Block::new(10, "aa".repeat(32), vec![]);
         block.state_root = "STATE_ROOT".to_string();
         block.tx_root = "TX_ROOT".to_string();
-        block.storage_root = Some([0x11; 32]);
+        block.proposal_commit = [0x61; 32];
+        block.parent_lock_hash = [0x62; 32];
+        block.ladder_index = 9;
+        block.ladder_value = [0x63; 32];
+        block.lane_flags = crate::consensus::ldf::lock::LaneFlags(
+            crate::consensus::ldf::lock::LaneFlags::LOCKED
+                | crate::consensus::ldf::lock::LaneFlags::CHECKPOINT,
+        );
+        block.hub_echo = Some([0x64; 32]);
+        block.next_validator_set_hash = Some([0x65; 32]);
+        block.next_lane_set_root = Some([0x66; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
         block.vrf_output = vec![0x44; 32];
@@ -3688,7 +3888,20 @@ mod tests {
         let mut block = Block::new(10, "PREV_HASH".to_string(), vec![tx]);
         block.state_root = "STATE_ROOT".to_string();
         block.tx_root = "TX_ROOT".to_string();
-        block.storage_root = Some([0x5a; 32]);
+        block.parent_lock = Some(crate::consensus::ldf::lock::BlockLock {
+            chain_id: block.chain_id,
+            height: 9,
+            round: 0,
+            proposal_commit: [0x5a; 32],
+            parent_lock_hash: [0x5b; 32],
+            ladder_index: 3,
+            ladder_value: [0x5c; 32],
+            rank: 0,
+            leader: [0x5d; 32],
+            hcle_reveal: [0x5e; 32],
+            signature: vec![0x5f; 64],
+            pruned: None,
+        });
         block.producer = Some(from);
         block.sign(&keypair);
 
@@ -3723,24 +3936,31 @@ mod tests {
     }
 
     #[test]
-    fn test_qc_fault_proof_message_conversion() {
-        let proof_data = br#"{"version":1}"#.to_vec();
-        let msg = NetworkMessage::QcFaultProof {
-            proof_data: proof_data.clone(),
+    fn ldf_attestation_message_round_trips_and_refuses_bad_fields() {
+        let att = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: crate::consensus::ldf::sig::Lane::B,
+            checkpoint_height: 50,
+            subject_digest: [3; 32],
+            member: [4; 32],
+            signature: vec![5; 64],
         };
-
+        let msg = NetworkMessage::LdfAttestation(att.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
-        let decoded_msg =
-            NetworkMessage::try_from(proto_msg).expect("Failed to decode QcFaultProof message");
-
-        match decoded_msg {
-            NetworkMessage::QcFaultProof {
-                proof_data: decoded,
-            } => {
-                assert_eq!(decoded, proof_data);
-            }
-            _ => panic!("Expected QcFaultProof message"),
+        match NetworkMessage::try_from(proto_msg).expect("decodes") {
+            NetworkMessage::LdfAttestation(decoded) => assert_eq!(decoded, att),
+            _ => panic!("Expected LdfAttestation message"),
         }
+        let mut bad = pb::ProtoNetworkMessage::from(&msg);
+        if let Some(pb::proto_network_message::Payload::LdfAttestation(a)) = bad.payload.as_mut() {
+            a.lane = 7;
+        }
+        assert!(NetworkMessage::try_from(bad).is_err());
+        let mut short = pb::ProtoNetworkMessage::from(&msg);
+        if let Some(pb::proto_network_message::Payload::LdfAttestation(a)) = short.payload.as_mut()
+        {
+            a.member = vec![1; 31];
+        }
+        assert!(NetworkMessage::try_from(short).is_err());
     }
 
     #[test]
@@ -3760,6 +3980,9 @@ mod tests {
             sequence: 9,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let msg = NetworkMessage::DomainCommitment(commitment.clone());
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
@@ -3792,6 +4015,9 @@ mod tests {
             sequence: 9,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let payload = crate::domain::VerifiedDomainCommitment {
             commitment: commitment.clone(),
@@ -3818,7 +4044,7 @@ mod tests {
 
     #[test]
     fn test_global_header_message_conversion() {
-        let header = crate::settlement::GlobalBlockHeader {
+        let header = crate::consensus::global_block::GlobalBlockHeader {
             version: 1,
             global_height: 7,
             previous_global_hash: [1u8; 32],
@@ -3831,7 +4057,16 @@ mod tests {
             replay_nonce_root: [6u8; 32],
             proposer: None,
             settlement_finality_root: [7u8; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: 70,
@@ -4016,11 +4251,10 @@ mod tests {
     }
 
     #[test]
-    fn qc_fault_proof_decode_rejects_oversized_payload_before_json_parse() {
+    fn nested_json_decode_rejects_oversized_payload_before_json_parse() {
         let oversized = vec![b' '; MAX_WIRE_NESTED_PAYLOAD_BYTES + 1];
-        let err =
-            decode_bounded_json::<crate::consensus::qc::QcFaultProof>(&oversized, "qc fault proof")
-                .unwrap_err();
+        let err = decode_bounded_json::<crate::domain::DomainCommitment>(&oversized, "payload")
+            .unwrap_err();
         assert!(
             err.contains("exceeds size limit"),
             "expected size limit refusal, got: {err}"

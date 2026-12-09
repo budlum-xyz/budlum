@@ -16,7 +16,7 @@
 //!    (proven into `row_roots_root`) AND its column root (proven into
 //!    `col_roots_root`) so withheld shares cannot pass without breaking both axes.
 //! 4. **Stake-Weighted `> 2/3` Committee Attestation**: verifies Ed25519 (plus
-//!    optional paired ML-DSA-65 PQ) signatures over the DA header.
+//!    optional paired disabled signature profile PQ) signatures over the DA header.
 
 use crate::cross_domain::external::selftest::{
     BytePatch, ExpectedRefusal, FaultProbe, RefusalKind,
@@ -115,7 +115,7 @@ pub struct DaHeader {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// Committee attestation signature (Ed25519 plus optional ML-DSA-65 co-signature)
+/// Committee attestation signature (Ed25519 plus optional disabled signature profile co-signature)
 /// over a committed [`DaHeader`].
 ///
 /// WIRING: Verified by [`DataAvailabilityAdapter`] and [`verify_da_fraud_proof`].
@@ -727,18 +727,18 @@ impl DataAvailabilityAdapter {
             } else {
                 if sig.pq_sig.is_empty() {
                     return Err(AdapterError::Crypto {
-                        what: "DA committee member requires mandatory ML-DSA-65 co-signature"
+                        what: "DA committee member requires mandatory disabled signature profile co-signature"
                             .into(),
                     });
                 }
-                crate::crypto::primitives::PqKeyPair::verify(
+                crate::crypto::primitives::DisabledSignatureProfile::verify(
                     &member.pq_pubkey,
                     crate::crypto::ctx::CROSS_DOMAIN_V1,
                     &vote_bytes,
                     &sig.pq_sig,
                 )
                 .map_err(|_| AdapterError::Crypto {
-                    what: "DA committee ML-DSA-65 co-signature invalid".into(),
+                    what: "DA committee disabled signature profile co-signature invalid".into(),
                 })?;
             }
             signed_stake = signed_stake.saturating_add(u128::from(member.voting_weight));
@@ -754,7 +754,7 @@ impl DataAvailabilityAdapter {
         let required_signers =
             min_signers_for_quorum(pinned.members.iter().map(|m| m.voting_weight), total_stake);
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -810,7 +810,7 @@ impl ExternalFinalityAdapter for DataAvailabilityAdapter {
         observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1413,17 +1413,18 @@ fn verify_da_header_signatures(
         if !member.pq_pubkey.is_empty() {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "DA fraud proof omits mandatory ML-DSA-65 co-signature".into(),
+                    what: "DA fraud proof omits mandatory disabled signature profile co-signature"
+                        .into(),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &member.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &vote,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "DA fraud proof ML-DSA-65 co-signature invalid".into(),
+                what: "DA fraud proof disabled signature profile co-signature invalid".into(),
             })?;
         }
     }
@@ -1442,7 +1443,7 @@ fn verify_da_header_signatures(
 /// # Errors
 ///
 /// Returns [`AdapterError`] if any committee signature (including mandatory
-/// ML-DSA-65 co-signatures) or Merkle opening fails, or if the challenged square
+/// disabled signature profile co-signatures) or Merkle opening fails, or if the challenged square
 /// is in fact validly encoded (no fraud established).
 ///
 /// WIRING: Settlement dispute and committee-slashing entry point complementing
@@ -1719,7 +1720,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     fn da_2x2_fixture() -> (
         PinnedDaCommittee,
@@ -1815,7 +1816,7 @@ mod tests {
         let vote = da_header_sign_bytes("celestia-mainnet", &header, &ns_target);
         for i in 0..3 {
             let ek = KeyPair::generate().expect("keypair");
-            let pk = PqKeyPair::generate();
+            let pk = DisabledSignatureProfile::generate();
             let pub32 = ek.public_key_bytes();
             members.push(DaCommitteeMember {
                 ed25519_pubkey: pub32,
@@ -1876,7 +1877,10 @@ mod tests {
         assert_eq!(att.attested_tx_root, Some([0xAB; 32]));
         assert_eq!(att.attested_event_root, None);
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            1
+        );
 
         // Duplicate (row, col) sample coordinate cannot satisfy min_samples = 2.
         let mut dup = bundle.clone();
@@ -1899,7 +1903,7 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // Forgery: stripping ML-DSA-65 co-signatures from PQ-enrolled
+        // Forgery: stripping disabled signature profile co-signatures from PQ-enrolled
         // DA committee members must fail closed with a crypto error.
         let mut stripped_pq = bundle.clone();
         for sig in &mut stripped_pq.signatures {
@@ -2014,8 +2018,13 @@ mod tests {
         }
 
         // Helper to build Merkle commitments and PQ-signed header over a 4x4 digest grid.
-        let keys: Vec<(KeyPair, PqKeyPair)> = (0..3)
-            .map(|_| (KeyPair::generate().expect("ek"), PqKeyPair::generate()))
+        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..3)
+            .map(|_| {
+                (
+                    KeyPair::generate().expect("ek"),
+                    DisabledSignatureProfile::generate(),
+                )
+            })
             .collect();
         let members: Vec<DaCommitteeMember> = keys
             .iter()
@@ -2156,7 +2165,7 @@ mod tests {
         assert!(verdict.quorum_safety_breached);
         assert_eq!(verdict.slashable_signers.len(), 2);
 
-        // Stripping mandatory ML-DSA-65 co-signature from fraud proof must fail closed.
+        // Stripping mandatory disabled signature profile co-signature from fraud proof must fail closed.
         let mut stripped = bad_col_proof;
         stripped.signatures[0].pq_sig.clear();
         assert!(matches!(

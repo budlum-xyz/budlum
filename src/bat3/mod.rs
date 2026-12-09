@@ -134,7 +134,7 @@ mod tests {
             finalized_at: 500,
             time_unit: TimeUnit::Height,
             security: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 signers: 3,
                 required: 3,
                 total_weight: 400,

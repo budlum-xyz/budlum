@@ -1,5 +1,5 @@
+use crate::bud::content_ref::ContentRef;
 use crate::core::address::Address;
-use crate::storage::bud3::content_ref::ContentRef;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -10,7 +10,7 @@ use std::fmt;
 /// uses this one shape: `{kind, digest, len, object_commitment, nft_id}`.
 #[must_use]
 pub fn content_ref_to_json(content: &ContentRef) -> serde_json::Value {
-    use crate::storage::bud3::content_id::ContentIdKind;
+    use crate::bud::content_id::ContentIdKind;
     serde_json::json!({
         "kind": match content.content_id.kind {
             ContentIdKind::Public => "public",
@@ -30,7 +30,7 @@ pub fn content_ref_to_json(content: &ContentRef) -> serde_json::Value {
 /// Returns the name of the field that is missing or malformed. A malformed
 /// field is never read as absent: the reference feeds a proof digest.
 pub fn content_ref_from_json(value: &serde_json::Value) -> Result<ContentRef, String> {
-    use crate::storage::bud3::content_id::{ContentId, ContentIdKind};
+    use crate::bud::content_id::{ContentId, ContentIdKind};
     fn hex32(value: Option<&serde_json::Value>, field: &str) -> Result<[u8; 32], String> {
         let text = value
             .and_then(serde_json::Value::as_str)
@@ -145,7 +145,7 @@ pub struct NameRecord {
     pub storage_domain_id: Option<u32>,
     pub storage_root_height: Option<u64>,
 
-    /// What the name serves: one B.U.D. 3.0 content reference, or nothing.
+    /// What the name serves: one B.U.D. content reference, or nothing.
     pub content: Option<ContentRef>,
     pub subdomains: std::collections::BTreeMap<String, SubdomainRecord>,
     #[serde(default)]

@@ -8,21 +8,20 @@ rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
-# NIST FIPS 204 FINAL: the PQ backend is ML-DSA-65 (validator) + ML-DSA-87 (wallet).
-# The round-3 Dilithium5 path (PQClean) was removed by: only the NIST final
-# schemes exist. The ML-DSA crates themselves are unconditional dependencies (the
-# verification facade in `src/crypto/pq.rs` always links them); these two features
-# only choose which key-pair types are compiled.
-default = ["pq-ml-dsa", "wallet-ml-dsa"]
+# NIST FIPS 204: ML-DSA-87 is available only as the AuthPolicy/account-policy
+# component. Generic wallet, validator/QC, and application-role paths refuse it.
+# The PQ crates are unconditional dependencies for the approved policy and
+# shared verification facade; the compatibility wallet feature is not default.
+default = ["pq-ml-dsa"]
 pq-ml-dsa = []
-# User/wallet ML-DSA-87 signatures are always required (FIPS 204 Category 5).
+# Compatibility gate for legacy V5/V6 API shapes. Enabling it exposes only
+# inert fail-closed placeholders; it cannot derive, sign, or verify ML-DSA-87.
 wallet-ml-dsa = []
 p2p-mdns = ["libp2p/mdns"]
 # F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
 # Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
 # production `BudlumBpqsReserved` slot stays fail-closed until the four
 # promotion-bar items land; nothing in the default build links this crate.
-bpqs-research = ["dep:budlum-bpqs"]
 # Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
 # plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
 # and it only builds when somebody turns this on by hand. Cargo warns about a
@@ -37,16 +36,16 @@ __bench_domain_throughput_disabled = []
 
 [dependencies]
 sha2 = "0.11"
-# B.U.D. 3.0 segment coding: RFC 6330 (RaptorQ), pinned exactly so the
+# B.U.D. segment coding: RFC 6330 (RaptorQ), pinned exactly so the
 # golden symbol vectors lock the encoder version.
 raptorq = { version = "=2.0.2", default-features = false, features = ["std"] }
-# zlib for Three payload pack (only when it shrinks).
+# zlib for the B.U.D. payload pack (only when it shrinks).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # G1 payload AEAD (T11): content bytes encrypted before A1 pack.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 # HPKE RFC 9180 with KEM 0x647a (X-Wing), HKDF-SHA256, ChaCha20-Poly1305.
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
-# ISO QR encode for Three optical frames (EC=L, mask pin). MIT/Apache.
+# ISO QR encode for B.U.D. optical frames (EC=L, mask pin). MIT/Apache.
 qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
 rqrr = "0.11"
@@ -133,7 +132,7 @@ sha2_010 = { package = "sha2", version = "0.10" }
 # backend only: `simd128` and `simd256` stay off, so the AVX2 advisories
 # RUSTSEC-2026-0125 and RUSTSEC-2026-0126 have no code path here).
 ml-dsa = { version = "=0.1.2", features = ["alloc", "rand_core", "zeroize"] }
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
 # SLH-DSA (FIPS 205): recovery key, Root Seal, cold committee. One library, so
 # the ACVP vectors in `tests/vectors/pq` are mandatory.
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
@@ -180,7 +179,6 @@ rayon = "1.10"
 bud-isa = { path = "budzero/bud-isa" }
 bud-vm = { path = "budzero/bud-vm" }
 bud-proof = { path = "budzero/bud-proof" }
-bud-node = { path = "budzero/bud-node" }
 # The node indexes commitments and nullifiers by the bytes the wallet packed.
 # That packing had three independent copies, one here, one in the wallet and
 # one in the zkVM state layer, and nothing forced them to stay equal. They now
@@ -190,14 +188,14 @@ budlum-note-packing = { path = "crates/note-packing" }
 # types, framing and socket transport between the Execution Coordinator in this
 # process and the `budlum-ee-*` worker binaries.
 budlum-uel-abi = { path = "crates/uel-abi" }
-# B.U.D. 3.0 A0 codec registry.
+# B.U.D. A0 codec registry.
 bud-codec = { path = "crates/bud-codec" }
 # The wire types the node and the mobile core both bind (K-4). The phone must
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
 # In-tree, feature-gated (2026-09-19 user decision: no separate repository).
-budlum-bpqs = { path = "crates/bpqs", optional = true }
+budlum-bpqs = { path = "crates/bpqs" }
 
 [build-dependencies]
 prost-build = "0.14.3"
@@ -296,17 +294,19 @@ name = "ratio_rayon"
 path = "benches/micro/ratio_rayon.rs"
 harness = false
 
-# Parity-row throughput and the generate-to-reference roundtrip, printed by
-# the CI step `Erasure parity rows rayon vs serial throughput`; its numbers
-# belong to the host that ran the step, so nothing in the tree pins them.
+# B.U.D. measurements: codec ratios per corpus class, the JPEG codec, an
+# upload's digest and symbols, the Embedded Link read rate and the chain
+# state per object. `cargo bench --bench bud_measure -- <corpus-dir>...`
+# prints a Markdown report; its numbers belong to the host and corpus that
+# ran it.
 [[bench]]
-name = "erasure_rows"
-path = "benches/micro/erasure_rows.rs"
+name = "bud_measure"
+path = "benches/bud_measure.rs"
 harness = false
 
 # Aggregation Phase 0 baseline: what a post-quantum witness costs today, per
-# scheme and per block of 100 and 1000 transfers. A plain `main` like the two
-# benches above; `cargo bench --bench agg_baseline` runs it in CI and its
+# scheme and per block of 100 and 1000 transfers. A plain `main` like the
+# bench above; `cargo bench --bench agg_baseline` runs it in CI and its
 # numbers belong to the host that ran the step.
 [[bench]]
 name = "agg_baseline"
@@ -434,7 +434,7 @@ debug = false
 # `test` inherits `dev`'s `debug-assertions = true`. raptorq 2.0.0's hot paths
 # (GF(256) table setup, RNG) carry debug assertions that turn the k=4096
 # `SourceBlockEncoder::new` into ~179 s instead of ~13 ms (measured A/B on the
-# same tree), which is why `bud3_fountain_acceptance` never finishes and why
+# same tree), which is why `bud_fountain_acceptance` never finishes and why
 # `Budlum Core library test` sits in_progress for over an hour. The
 # `[profile.dev.package.raptorq] opt-level = 3` override below was already in
 # place and is *not* the culprit: cargo applies it to this profile too. Turn

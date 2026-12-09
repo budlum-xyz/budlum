@@ -169,7 +169,7 @@ mod aggregation_network_tests {
                 peer.tick().await;
             }
             sleep(Duration::from_millis(1500)).await;
-            let Some((block, _)) = producer.chain.produce_block(producer.address).await else {
+            let Some(block) = producer.chain.produce_block(producer.address).await else {
                 continue;
             };
             if let Some(frame) = block.claim_frame.as_ref() {

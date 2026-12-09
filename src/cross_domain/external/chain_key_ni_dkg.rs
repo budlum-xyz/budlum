@@ -1,17 +1,17 @@
 //! Chain-Key Non-Interactive DKG (`NiDKG`) + Constant-Size Threshold `BLS12-381`
-//! Catch-Up Package (`CUP`) + Post-Quantum `ML-DSA-65` Hybrid Finality Adapter.
+//! Catch-Up Package (`CUP`) + Post-Quantum `disabled signature profile` Hybrid Finality Adapter.
 //!
 //! Models the Internet Computer / Chain-Key consensus family where:
 //! 1. A governance-pinned Root Subnet (`NNS`) delegates finality authority to an
 //!    application subnet for `dkg_epoch` via a [`ChainKeySubnetDelegation`]
 //!    carrying the non-interactive DKG transcript digest, dealer threshold,
 //!    96-byte compressed `G2` subnet threshold `BLS12-381` public key, and
-//!    mandatory `ML-DSA-65` subnet post-quantum public key, dual-signed by the
-//!    pinned root `BLS12-381` + `ML-DSA-65` keys.
+//!    mandatory `disabled signature profile` subnet post-quantum public key, dual-signed by the
+//!    pinned root `BLS12-381` + `disabled signature profile` keys.
 //! 2. At every certified catch-up boundary (`height > 0`, aligned to
 //!    `dkg_interval_length`), the subnet committee produces a constant-size
 //!    `O(1)` [`ChainKeyCatchUpPackage`] (`48-byte G1` threshold `BLS12-381`
-//!    signature paired with a subnet `ML-DSA-65` signature under
+//!    signature paired with a subnet `disabled signature profile` signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`]), enabling stateless light-client
 //!    verification without downloading per-validator bitmaps or historical epochs.
 //!
@@ -53,7 +53,7 @@ pub struct PinnedChainKeyRoot {
     pub subnet_id: [u8; 32],
     /// Root NNS 96-byte compressed `G2` threshold `BLS12-381` public key.
     pub root_bls_pubkey: Vec<u8>,
-    /// Root NNS `ML-DSA-65` post-quantum public key.
+    /// Root NNS `disabled signature profile` post-quantum public key.
     pub root_pq_pubkey: Vec<u8>,
     /// Required catch-up interval stride (`>= 1`; `height % dkg_interval_length == 0`).
     pub dkg_interval_length: u64,
@@ -80,11 +80,11 @@ pub struct ChainKeySubnetDelegation {
     pub nidkg_transcript_digest: Hash32,
     /// Derived 96-byte `G2` subnet threshold `BLS12-381` public key.
     pub subnet_bls_pubkey: Vec<u8>,
-    /// Derived subnet `ML-DSA-65` post-quantum public key.
+    /// Derived subnet `disabled signature profile` post-quantum public key.
     pub subnet_pq_pubkey: Vec<u8>,
     /// Root NNS 48-byte `G1` threshold `BLS12-381` signature over the delegation digest.
     pub root_bls_sig: Vec<u8>,
-    /// Root NNS `ML-DSA-65` co-signature under `CROSS_DOMAIN_V1`.
+    /// Root NNS `disabled signature profile` co-signature under `CROSS_DOMAIN_V1`.
     pub root_pq_sig: Vec<u8>,
 }
 
@@ -109,7 +109,7 @@ pub struct ChainKeyCatchUpPackage {
     pub block_hash: Hash32,
     /// Constant-size 48-byte `G1` threshold `BLS12-381` signature over the CUP digest.
     pub threshold_bls_sig: Vec<u8>,
-    /// Subnet `ML-DSA-65` post-quantum co-signature under `CROSS_DOMAIN_V1`.
+    /// Subnet `disabled signature profile` post-quantum co-signature under `CROSS_DOMAIN_V1`.
     pub subnet_pq_sig: Vec<u8>,
 }
 
@@ -303,7 +303,7 @@ fn verify_delegation_and_cup(
         });
     }
 
-    // 1. Verify Root NNS hybrid BLS12-381 + ML-DSA-65 delegation signatures.
+    // 1. Verify Root NNS hybrid BLS12-381 + disabled signature profile delegation signatures.
     let del_digest = delegation_signing_digest(network, del);
     crate::chain::finality::verify_bls_sig(&pinned.root_bls_pubkey, &del_digest, &del.root_bls_sig)
         .map_err(|_| AdapterError::Crypto {
@@ -311,20 +311,21 @@ fn verify_delegation_and_cup(
         })?;
     if pinned.root_pq_pubkey.is_empty() || del.root_pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: "missing mandatory Root NNS ML-DSA-65 delegation signature".into(),
+            what: "missing mandatory Root NNS disabled signature profile delegation signature"
+                .into(),
         });
     }
-    crate::crypto::primitives::PqKeyPair::verify(
+    crate::crypto::primitives::DisabledSignatureProfile::verify(
         &pinned.root_pq_pubkey,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &del_digest,
         &del.root_pq_sig,
     )
     .map_err(|_| AdapterError::Crypto {
-        what: "invalid Root NNS ML-DSA-65 signature on NiDKG delegation".into(),
+        what: "invalid Root NNS disabled signature profile signature on NiDKG delegation".into(),
     })?;
 
-    // 2. Verify Subnet constant-size threshold BLS12-381 + ML-DSA-65 CUP signatures.
+    // 2. Verify Subnet constant-size threshold BLS12-381 + disabled signature profile CUP signatures.
     let cup_digest = cup_signing_digest(network, &del.subnet_id, cup);
     crate::chain::finality::verify_bls_sig(
         &del.subnet_bls_pubkey,
@@ -336,17 +337,19 @@ fn verify_delegation_and_cup(
     })?;
     if del.subnet_pq_pubkey.is_empty() || cup.subnet_pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: "missing mandatory Subnet ML-DSA-65 signature on Catch-Up Package".into(),
+            what:
+                "missing mandatory Subnet disabled signature profile signature on Catch-Up Package"
+                    .into(),
         });
     }
-    crate::crypto::primitives::PqKeyPair::verify(
+    crate::crypto::primitives::DisabledSignatureProfile::verify(
         &del.subnet_pq_pubkey,
         crate::crypto::ctx::CROSS_DOMAIN_V1,
         &cup_digest,
         &cup.subnet_pq_sig,
     )
     .map_err(|_| AdapterError::Crypto {
-        what: "invalid Subnet ML-DSA-65 signature on Catch-Up Package".into(),
+        what: "invalid Subnet disabled signature profile signature on Catch-Up Package".into(),
     })?;
 
     Ok(())
@@ -475,7 +478,7 @@ impl ChainKeyNiDkgAdapter {
             finalized_at: cup.height,
             time_unit: TimeUnit::Height,
             security: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
                 signers: del.signing_threshold,
                 required: del.signing_threshold,
                 total_weight: u128::from(del.committee_size),
@@ -516,7 +519,7 @@ impl ExternalFinalityAdapter for ChainKeyNiDkgAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let att = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
-        observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         Ok(att)
     }
 
@@ -591,15 +594,15 @@ mod tests {
     use crate::chain::finality::sign_bls;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
-    use crate::crypto::primitives::{BlsKeypair, PqKeyPair};
+    use crate::crypto::primitives::{BlsKeypair, DisabledSignatureProfile};
 
     fn sample_adapter_with_golden() -> (ChainKeyNiDkgAdapter, RawConsensusEvidence) {
         let network = "icp-mainnet";
         let subnet_id = [0x42; 32];
         let root_bls = BlsKeypair::from_seed(&[0x11; 64]).unwrap();
-        let root_pq = PqKeyPair::generate();
+        let root_pq = DisabledSignatureProfile::generate();
         let sub_bls = BlsKeypair::from_seed(&[0x33; 64]).unwrap();
-        let sub_pq = PqKeyPair::generate();
+        let sub_pq = DisabledSignatureProfile::generate();
 
         let nidkg_digest =
             compute_nidkg_transcript_digest(network, &subnet_id, 9, 105, &[0x77; 32]);

@@ -25,6 +25,7 @@
 //! | `[u8; 32]` (`Hash32`, `MessageId`) | 64 lowercase hex characters |
 //! | `AiModelId`, `AiRequestId`, `ContentId` | the inner 32 bytes as hex |
 //! | `(DomainId, Address)` | `"<domain>:<address hex>"` |
+//! | `(DomainId, [u8; 32])` (domain, message) | `"<domain>:<id hex>"` |
 //! | `(DomainId, DomainId, Address)` | `"<src>:<dst>:<address hex>"` |
 //! | `(DomainId, u64, u64)` | `"<domain>:<height>:<index>"` |
 //! | `(u64, u32)` (height, evidence version) | `"<height>:<version>"` |
@@ -35,7 +36,7 @@
 //! | `ProofClaimKey` | `"<domain>:<target height>"` |
 //! | `IpAddr` | canonical IPv4/IPv6 string |
 //! | `([u8; 32], u64)` | `"<hash hex>:<index>"` |
-//! | `bud3::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
+//! | `bud::ContentId` | `"<public|sealed>:<digest hex>:<len>"` |
 //!
 //! The parser is strict: wrong length, non-hex characters, a missing tuple
 //! part or a duplicate key is a deserialisation error, never a silent skip.
@@ -62,9 +63,9 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::ai::types::AiRequestId;
+use crate::bud::ContentId;
 use crate::core::Address;
 use crate::domain::types::DomainId;
-use crate::storage::content_id::ContentId;
 
 /// A map key with a canonical string form for human-readable formats.
 ///
@@ -163,6 +164,16 @@ impl MapKey for ([u8; 32], u64) {
     }
 }
 
+impl MapKey for (DomainId, [u8; 32]) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{}", self.0, hex::encode(self.1))
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [domain, id] = parts::<2>(s)?;
+        Ok((parse_uint(domain, "domain")?, parse_hex32(id)?))
+    }
+}
+
 impl MapKey for (DomainId, Address) {
     fn to_key_string(&self) -> String {
         format!("{}:{}", self.0, self.1.to_hex())
@@ -239,26 +250,30 @@ impl MapKey for (AiRequestId, [u8; 32]) {
 
 impl MapKey for (ContentId, ContentId) {
     fn to_key_string(&self) -> String {
-        format!("{}:{}", hex::encode(self.0 .0), hex::encode(self.1 .0))
+        format!(
+            "{}:{}",
+            hex::encode(self.0.digest),
+            hex::encode(self.1.digest)
+        )
     }
     fn from_key_string(s: &str) -> Result<Self, String> {
         let [content, shard] = parts::<2>(s)?;
         Ok((
-            ContentId(parse_hex32(content)?),
-            ContentId(parse_hex32(shard)?),
+            ContentId::from_public_digest(parse_hex32(content)?, 0),
+            ContentId::from_public_digest(parse_hex32(shard)?, 0),
         ))
     }
 }
 
 impl MapKey for (Address, ContentId) {
     fn to_key_string(&self) -> String {
-        format!("{}:{}", self.0.to_hex(), hex::encode(self.1 .0))
+        format!("{}:{}", self.0.to_hex(), hex::encode(self.1.digest))
     }
     fn from_key_string(s: &str) -> Result<Self, String> {
         let [address, content] = parts::<2>(s)?;
         Ok((
             Address(parse_hex32(address)?),
-            ContentId(parse_hex32(content)?),
+            ContentId::from_public_digest(parse_hex32(content)?, 0),
         ))
     }
 }
@@ -267,16 +282,16 @@ impl MapKey for (ContentId, ContentId, Address) {
     fn to_key_string(&self) -> String {
         format!(
             "{}:{}:{}",
-            hex::encode(self.0 .0),
-            hex::encode(self.1 .0),
+            hex::encode(self.0.digest),
+            hex::encode(self.1.digest),
             self.2.to_hex()
         )
     }
     fn from_key_string(s: &str) -> Result<Self, String> {
         let [manifest, shard, address] = parts::<3>(s)?;
         Ok((
-            ContentId(parse_hex32(manifest)?),
-            ContentId(parse_hex32(shard)?),
+            ContentId::from_public_digest(parse_hex32(manifest)?, 0),
+            ContentId::from_public_digest(parse_hex32(shard)?, 0),
             Address(parse_hex32(address)?),
         ))
     }
@@ -518,12 +533,15 @@ mod tests {
         check([5u8; 32]);
         check(AiModelId([6u8; 32]));
         check(AiRequestId([7u8; 32]));
-        check(ContentId([8u8; 32]));
+        check(ContentId::from_public_digest([8u8; 32], 0));
         check((3u32, Address([1u8; 32])));
         check((3u32, 4u32, Address([2u8; 32])));
         check((3u32, u64::MAX, 0u64));
         check((AiRequestId([9u8; 32]), [10u8; 32]));
-        check((ContentId([11u8; 32]), ContentId([12u8; 32])));
+        check((
+            ContentId::from_public_digest([11u8; 32], 0),
+            ContentId::from_public_digest([12u8; 32], 0),
+        ));
         check(ProofClaimKey {
             domain_id: 7,
             target_height: 99,

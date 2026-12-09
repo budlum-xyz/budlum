@@ -19,7 +19,7 @@
 //!    verified round-`(r + 1)` voting vertices (*certified link* to `A`).
 //!
 //! Every vertex digest binds `BDLM_MYSTICETI_VERTEX_V1` and `network`; every
-//! committee member with a pinned FIPS 204 `ML-DSA-65` key must co-sign under
+//! committee member with a pinned FIPS 204 `disabled signature profile` key must co-sign under
 //! `CROSS_DOMAIN_V1`; and [`verify_mysticeti_equivocation`] proves objective
 //! same-`(author, epoch, round)` fork equivocation.
 //!
@@ -69,7 +69,7 @@ pub struct MysticetiMember {
     pub ed25519_pubkey: [u8; 32],
     /// Stake-derived voting weight (`> 0`).
     pub voting_weight: u64,
-    /// Optional FIPS 204 `ML-DSA-65` public key (`1952` bytes when non-empty).
+    /// Optional public key for the disabled signature profile.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -89,7 +89,7 @@ impl PinnedMysticetiCommittee {
     /// # Errors
     ///
     /// Returns [`AdapterError::ConsensusRule`] on zero epoch, empty/oversized
-    /// committee, zero key or weight, duplicate key, or malformed `ML-DSA-65` key.
+    /// committee, zero key or weight, duplicate key, or malformed `disabled signature profile` key.
     pub fn new(epoch: u64, mut members: Vec<MysticetiMember>) -> Result<Self, AdapterError> {
         if epoch == 0 {
             return Err(AdapterError::ConsensusRule {
@@ -119,12 +119,13 @@ impl PinnedMysticetiCommittee {
                 });
             }
             if !m.pq_pubkey.is_empty() {
-                crate::crypto::primitives::PqKeyPair::validate_public_key(&m.pq_pubkey).map_err(
-                    |_| AdapterError::ConsensusRule {
-                        rule: "Mysticeti committee member has malformed ML-DSA-65 public key"
-                            .to_string(),
-                    },
-                )?;
+                crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                    &m.pq_pubkey,
+                )
+                .map_err(|_| AdapterError::ConsensusRule {
+                    rule: "Mysticeti committee member has malformed disabled signature profile public key"
+                        .to_string(),
+                })?;
             }
         }
         Ok(Self { epoch, members })
@@ -215,7 +216,7 @@ pub struct MysticetiVertex {
     pub parents: Vec<[u8; 32]>,
     /// Ed25519 signature over [`Self::digest`].
     pub ed25519_sig: Vec<u8>,
-    /// Optional `ML-DSA-65` co-signature over [`Self::digest`].
+    /// Optional `disabled signature profile` co-signature over [`Self::digest`].
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -302,17 +303,21 @@ fn verify_vertex_crypto(
     } else {
         if vertex.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("missing ML-DSA-65 co-signature on Mysticeti {role} vertex"),
+                what: format!(
+                    "missing disabled signature profile co-signature on Mysticeti {role} vertex"
+                ),
             });
         }
-        crate::crypto::primitives::PqKeyPair::verify(
+        crate::crypto::primitives::DisabledSignatureProfile::verify(
             &member.pq_pubkey,
             ctx::CROSS_DOMAIN_V1,
             &digest,
             &vertex.pq_sig,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature on Mysticeti {role} vertex"),
+            what: format!(
+                "invalid disabled signature profile co-signature on Mysticeti {role} vertex"
+            ),
         })?;
         Ok((digest, true))
     }
@@ -929,7 +934,7 @@ impl MysticetiDagAdapter {
             (anchor_round, decision_round, anchor_digest, anchor_pq),
         )?;
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -989,7 +994,7 @@ impl ExternalFinalityAdapter for MysticetiDagAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1051,7 +1056,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     const NET: &str = "sui-mysticeti-testnet";
     const EPOCH: u64 = 7;
@@ -1059,7 +1064,7 @@ mod tests {
 
     struct ValSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
+        pq: DisabledSignatureProfile,
         pub_ed: [u8; 32],
     }
 
@@ -1068,7 +1073,7 @@ mod tests {
         let mut members = Vec::new();
         for seed in 1u8..=4 {
             let ed = KeyPair::from_seed(&[seed; 32]).expect("ed");
-            let pq = PqKeyPair::generate();
+            let pq = DisabledSignatureProfile::generate();
             let pub_ed = ed.public_key_bytes();
             members.push(MysticetiMember {
                 ed25519_pubkey: pub_ed,
@@ -1216,7 +1221,7 @@ mod tests {
         assert_eq!(att.attested_block_hash, Some(wave.commitment.block_hash));
         assert_eq!(
             att.security.observed_scheme(),
-            Some(ObservedScheme::Scheme(SchemeId::ML_DSA_65))
+            Some(ObservedScheme::Scheme(SchemeId::BURNED_0102))
         );
         assert_eq!(
             adapter.attested_parent(&raw),

@@ -1,8 +1,9 @@
-pub mod address_v3;
-pub mod composite;
+pub mod auth_policy;
+pub mod authority;
 pub mod ctx;
 pub mod domain_tags;
 pub mod facts;
+pub mod hmac;
 pub mod hpke;
 pub mod key_derivation;
 pub mod key_file;

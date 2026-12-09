@@ -25,7 +25,7 @@
 //!    `1/3` of total epoch stake committing a slashable Doomslug approval violation.
 //! 4. **Hybrid PQ co-signature gate.** Every block producer with a registered
 //!    `pq_pubkey` must supply BOTH a valid Ed25519 approval AND a valid NIST
-//!    ML-DSA-65 co-signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
+//!    disabled signature profile co-signature under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! 5. **Verified `next_bp_hash` epoch rotation.** [`advance_near_epoch`] rotates
 //!    a [`PinnedNearEpoch`] to `next_epoch_id` only after verifying a finalized
 //!    block in the current epoch AND matching `compute_near_bp_hash(next_bps)`
@@ -79,7 +79,7 @@ pub struct NearBlockProducer {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero staked yoctoNEAR weight (`u128` native in NEAR consensus).
     pub stake: u128,
-    /// Optional NIST ML-DSA-65 public key; mandatory co-sig when non-empty.
+    /// Optional NIST disabled signature profile public key; mandatory co-sig when non-empty.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -237,7 +237,7 @@ pub struct NearApprovalSig {
     pub signer_pubkey: [u8; 32],
     /// Ed25519 signature over [`near_approval_sign_bytes`].
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when the producer has a `pq_pubkey`.
+    /// Mandatory disabled signature profile co-signature when the producer has a `pq_pubkey`.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -564,18 +564,20 @@ fn verify_doomslug_bundle(
         } else {
             if approval.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 co-signature for PQ-enrolled NEAR producer"
+                    what: "missing mandatory disabled signature profile co-signature for PQ-enrolled NEAR producer"
                         .into(),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &bp.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &sign_digest,
                 &approval.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in NEAR approvals_after_next".into(),
+                what:
+                    "invalid disabled signature profile co-signature in NEAR approvals_after_next"
+                        .into(),
             })?;
         }
         signed_stake =
@@ -742,17 +744,19 @@ pub fn verify_near_approval_slash(
         if !bp.pq_pubkey.is_empty() {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
-                    what: "missing ML-DSA-65 co-signature in NEAR approval slash proof".into(),
+                    what: "missing disabled signature profile co-signature in NEAR approval slash proof".into(),
                 });
             }
-            crate::crypto::primitives::PqKeyPair::verify(
+            crate::crypto::primitives::DisabledSignatureProfile::verify(
                 &bp.pq_pubkey,
                 crate::crypto::ctx::CROSS_DOMAIN_V1,
                 &digest,
                 &sig.pq_sig,
             )
             .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in NEAR approval slash proof".into(),
+                what:
+                    "invalid disabled signature profile co-signature in NEAR approval slash proof"
+                        .into(),
             })?;
         }
     }
@@ -886,7 +890,7 @@ impl NearDoomslugAdapter {
         let (signers, required, total_weight, all_pq) =
             verify_doomslug_bundle(&self.network, pinned, &bundle)?;
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -943,7 +947,7 @@ impl ExternalFinalityAdapter for NearDoomslugAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1018,14 +1022,14 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
 
     const NET: &str = "near-mainnet";
 
     struct NearFixture {
         pinned: PinnedNearEpoch,
         ed_keys: Vec<KeyPair>,
-        pq_keys: Vec<PqKeyPair>,
+        pq_keys: Vec<DisabledSignatureProfile>,
         next_bps: Vec<NearBlockProducer>,
         b0: NearLightHeader,
         b1: NearLightHeader,
@@ -1063,7 +1067,7 @@ mod tests {
 
     fn sign_approval(
         ed: &KeyPair,
-        pq: &PqKeyPair,
+        pq: &DisabledSignatureProfile,
         epoch_id: &Hash32,
         inner: &NearApprovalInner,
         target_height: u64,
@@ -1074,13 +1078,15 @@ mod tests {
             ed25519_sig: ed.sign(&digest).to_vec(),
             pq_sig: pq
                 .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &digest)
-                .expect("ML-DSA-65 sign"),
+                .expect("disabled signature profile sign"),
         }
     }
 
     fn build_near_fixture() -> NearFixture {
         let ed_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
-        let pq_keys: Vec<PqKeyPair> = (0..4).map(|_| PqKeyPair::generate()).collect();
+        let pq_keys: Vec<DisabledSignatureProfile> = (0..4)
+            .map(|_| DisabledSignatureProfile::generate())
+            .collect();
         let stakes = [300u128, 250, 250, 200]; // total = 1000; first 3 = 800 > 666
 
         let bps: Vec<NearBlockProducer> = (0..4)
@@ -1093,7 +1099,7 @@ mod tests {
             .collect();
 
         let next_ed = KeyPair::generate().unwrap();
-        let next_pq = PqKeyPair::generate();
+        let next_pq = DisabledSignatureProfile::generate();
         let next_bps = vec![NearBlockProducer {
             account_id: "next0.poolv1.near".into(),
             ed25519_pubkey: next_ed.public_key_bytes(),
@@ -1334,7 +1340,7 @@ mod tests {
         };
         let target = fx.b2.height + 1;
 
-        // 1. Strip ML-DSA-65 co-signature on PQ-enrolled validator => Crypto refusal!
+        // 1. Strip disabled signature profile co-signature on PQ-enrolled validator => Crypto refusal!
         let mut stripped: Vec<NearApprovalSig> = (0..3)
             .map(|i| {
                 sign_approval(

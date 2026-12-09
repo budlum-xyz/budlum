@@ -3,13 +3,12 @@
 //! gateway rendering, identity profiles, and market/hub template builders.
 
 use crate::bns::MIN_DURATION;
+use crate::bud::ContentId;
 use crate::chain::blockchain::Blockchain;
 use crate::chain::chain_actor::{ChainActor, ChainHandle};
 use crate::consensus::pow::PoWEngine;
-use crate::consensus::qc::{QcFaultProof, QcProofKind};
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
-use crate::core::tx_bundle::TxBundle;
 use crate::cross_domain::external::ethereum::{build_deneb_update_payload, PinnedCommittee};
 use crate::cross_domain::external::intake::{AdapterSpec, IntakeState, RegistrationRequest};
 use crate::cross_domain::external::spec::{RawConsensusEvidence, VerificationPolicy};
@@ -21,7 +20,6 @@ use crate::cross_domain::external::tendermint::{
 use crate::cross_domain::external::VersionPolicy;
 use crate::crypto::key_derivation::RootSecret;
 use crate::crypto::primitives::KeyPair;
-use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::DomainId;
 use crate::network::node::Node;
 use crate::network::sentry::{SentryConfig, SentryPolicy};
@@ -30,10 +28,6 @@ use crate::registry::role::roles;
 use crate::registry::PresentationReceipt;
 use crate::rpc::api::BudlumApiServer;
 use crate::rpc::server::{RpcMode, RpcSecurityConfig, RpcServer};
-use crate::storage::generated::{generate_content, ContentSource};
-use crate::storage::manifest::ShardRef;
-use crate::storage::render::{render_id, RenderFormat};
-use crate::storage::ContentId;
 use libp2p::PeerId;
 use serde_json::Value;
 use std::sync::Arc;
@@ -560,11 +554,11 @@ async fn settlement_app_binding_external_domain_and_ethereum_inspect_endpoints_r
 async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_and_refusal() {
     let mut bc = fresh_blockchain();
 
-    // Fund a post-quantum composite account so its signed TxBundle is admitted atomically.
-    let acct = RootSecret::derive(&[0x39; 32], "")
+    // Fund a policy account so its signed bundle is admitted atomically.
+    let mut acct = RootSecret::derive(&[0x39; 32], "")
         .expect("derive root secret")
-        .user_account(0, 0)
-        .expect("derive user account");
+        .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        .expect("derive policy account");
     let sender_addr = Address::from(acct.address);
     let sender_hex = format!("0x{}", sender_addr.to_hex());
     let recipient = Address::from([0x55; 32]);
@@ -572,39 +566,9 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .try_mint_balance(&sender_addr, 50_000_000)
         .expect("fund composite account");
 
-    // Register a BNS name bound to a deterministic generated Avatar object so
-    // gateway fetch/render and identity profile/proof-bundle endpoints execute end-to-end.
-    let seed = vec![7u8; 32];
-    let source: ContentSource = serde_json::from_value(serde_json::json!({
-        "Generated": {
-            "generator": "Avatar",
-            "seed": seed,
-            "output_len": 1024u32,
-            "step_budget": 8000u64
-        }
-    }))
-    .expect("deserialize deterministic Avatar descriptor");
-    let ContentSource::Generated(ref avatar_spec) = source else {
-        panic!("expected Generated variant");
-    };
-    let expected_avatar = generate_content(avatar_spec).expect("run deterministic Avatar spec");
-    let shard = ShardRef::from_bytes(0, &expected_avatar);
-    let base_entry = serde_json::from_value(serde_json::json!({
-        "manifest_id": ContentId([0u8; 32]),
-        "total_size": expected_avatar.len() as u64,
-        "shard_count": 1u32,
-        "shards": [shard],
-    }))
-    .expect("deserialize base storage entry");
-    let mut tmp_map = std::mem::take(&mut bc.state.storage_registry.manifests);
-    tmp_map.insert(ContentId([0u8; 32]), base_entry);
-    let entry = tmp_map
-        .remove(&ContentId([0u8; 32]))
-        .expect("pop base entry")
-        .with_source(source);
-    let manifest_cid = entry.manifest_id;
-    tmp_map.insert(manifest_cid, entry);
-    bc.state.storage_registry.manifests = tmp_map;
+    // Register a BNS name bound to a content root so the gateway and the
+    // identity profile/proof-bundle endpoints execute end-to-end.
+    let manifest_cid = ContentId::public(b"studio content");
 
     bc.state
         .bns_registry
@@ -612,7 +576,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .expect("register studio.bud");
     bc.state
         .bns_registry
-        .set_storage("studio.bud", sender_addr, manifest_cid.0, 0, 0)
+        .set_storage("studio.bud", sender_addr, manifest_cid.digest, 0, 0)
         .expect("bind studio.bud to content root");
 
     let (server, chain) = spawn_rpc(bc, RpcMode::Operator);
@@ -624,36 +588,19 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .expect("account Merkle proof resolves funded sender");
     assert!(acct_proof.is_object());
 
-    // 2. bud_gatewayFetchContent & bud_gatewayRenderContent.
-    let fetched_hex = server
+    // 2. bud_gatewayFetchContent: a name whose record holds only a
+    // storage root serves no B.U.D. object, and an unknown name is refused.
+    let fetch_rootless = server
         .gateway_fetch_content("studio.bud".to_string())
         .await
-        .expect("gateway regenerates and verifies studio.bud bytes");
-    assert_eq!(fetched_hex, hex::encode(&expected_avatar));
+        .unwrap_err();
+    assert_eq!(fetch_rootless.code(), -32000);
 
     let fetch_missing = server
         .gateway_fetch_content("unregistered-name.bud".to_string())
         .await
         .unwrap_err();
     assert_eq!(fetch_missing.code(), -32000);
-
-    let rendered = server
-        .gateway_render_content("studio.bud".to_string(), "svg".to_string())
-        .await
-        .expect("gateway renders studio.bud into deterministic SVG");
-    let svg_bytes =
-        hex::decode(rendered["bytes"].as_str().expect("hex svg bytes")).expect("valid svg hex");
-    assert!(svg_bytes.starts_with(b"<svg"));
-    assert_eq!(
-        rendered["renderId"].as_str(),
-        Some(hex::encode(render_id(&RenderFormat::Svg, &svg_bytes)).as_str())
-    );
-
-    let render_bad_fmt = server
-        .gateway_render_content("studio.bud".to_string(), "bmp:64".to_string())
-        .await
-        .unwrap_err();
-    assert_eq!(render_bad_fmt.code(), -32602);
 
     // 3. bud_passportGetProfile & bud_passportGetProofBundle.
     let profile = server
@@ -681,7 +628,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
     assert_eq!(bundle_bad_name.code(), -32602);
 
     // 4. bud_marketPrepareOffer, bud_marketPreparePurchase, bud_hubPrepareRegister.
-    let cid_hex = format!("0x{}", hex::encode(manifest_cid.0));
+    let cid_hex = format!("0x{}", hex::encode(manifest_cid.digest));
     let offer_ok = server
         .market_prepare_offer(sender_hex.clone(), cid_hex.clone(), 2_500)
         .await
@@ -706,10 +653,10 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .unwrap_err();
     assert_eq!(purchase_bad.code(), -32602);
 
-    // 5. bud_sendTxBundle: atomic post-quantum bundle admission + tampered refusal.
-    let make_leg = |nonce: u64, amount: u64| {
-        Transaction::new_with_chain_id(
-            Address::zero(),
+    // 5. bud_sendTxBundle: atomic bundle admission + tampered refusal.
+    let mut leg = |nonce: u64, amount: u64, leaf: u32| {
+        let mut tx = Transaction::new_with_chain_id(
+            sender_addr,
             recipient,
             amount,
             1_000,
@@ -717,18 +664,13 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
             Vec::new(),
             TEST_CHAIN_ID,
             TransactionType::Transfer,
-        )
+        );
+        tx.sign_v9(&mut acct.signer, leaf, &[0x11; 32])
+            .expect("sign bundle member");
+        tx
     };
-    let registry = SchemeStatusRegistry::genesis();
-    let mut bad_bundle = TxBundle::sign(
-        &registry,
-        &acct.signing,
-        &acct.recovery_public_key,
-        vec![make_leg(0, 100), make_leg(1, 200)],
-        &[0x11; 32],
-    )
-    .expect("sign test bundle");
-    bad_bundle.members[1].amount = 999_999;
+    let mut bad_bundle = vec![leg(0, 100, 0), leg(1, 200, 1)];
+    bad_bundle[1].amount = 999_999;
     let bundle_err = server.send_tx_bundle(bad_bundle).await.unwrap_err();
     assert_eq!(bundle_err.code(), -32602);
     assert_eq!(
@@ -737,14 +679,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         "tampered bundle must leave mempool untouched"
     );
 
-    let good_bundle = TxBundle::sign(
-        &registry,
-        &acct.signing,
-        &acct.recovery_public_key,
-        vec![make_leg(0, 250)],
-        &[0x22; 32],
-    )
-    .expect("sign valid bundle");
+    let good_bundle = vec![leg(0, 250, 2)];
     let admitted = server
         .send_tx_bundle(good_bundle)
         .await
@@ -824,22 +759,6 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .await
         .unwrap_err();
     assert_eq!(pres_err.code(), -32602);
-
-    let qc_proof = QcFaultProof {
-        version: 99,
-        epoch: 0,
-        checkpoint_height: 0,
-        checkpoint_hash: "00".repeat(32),
-        validator_index: 0,
-        validator_address: Address::from([0x44; 32]).to_hex(),
-        kind: QcProofKind::InvalidDilithiumV1 {
-            pq_signature: vec![0u8; 8],
-            merkle_proof: Vec::new(),
-            leaf_index: 0,
-        },
-    };
-    let qc_err = server.submit_qc_fault_proof(qc_proof).await.unwrap_err();
-    assert_eq!(qc_err.code(), -32602);
 
     let slash_report = SlashingReport::new(
         Address::from([0x66; 32]),

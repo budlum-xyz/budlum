@@ -9,12 +9,12 @@
 //! door are one rule seen twice: nobody walks away from a folder leaving
 //! somebody else's screen full of broken links.
 
+use crate::bud::ContentId;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
 use crate::socialfi::VaultTx;
-use crate::storage::content_id::ContentId;
 
 fn addr(byte: u8) -> Address {
     Address::from([byte; 32])
@@ -30,7 +30,15 @@ fn alice_state() -> (AccountState, Address, Vec<u64>) {
         ids.push(
             state
                 .nft_registry
-                .mint(alice, ContentId::of(tag.as_bytes()), 0, None)
+                .mint(
+                    alice,
+                    crate::socialfi::NftMint::public(
+                        [0x0Bu8; 32],
+                        ContentId::public(tag.as_bytes()),
+                        None,
+                    ),
+                    0,
+                )
                 .expect("mint on a fresh registry"),
         );
     }

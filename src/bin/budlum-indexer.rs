@@ -11,7 +11,7 @@
 //! transactions, and each block producer's record (blocks produced, first and
 //! last height). Current-state reads (domains, global headers and BNS names)
 //! are answered from the node, so they are never stale copies. The legacy
-//! manifest route is retired until the explorer moves to B.U.D. 3.0 objects.
+//! manifest route is retired until the explorer moves to B.U.D. objects.
 //! The contract is `docs/explorer-api.openapi.yaml`.
 //!
 //! # Usage
@@ -646,7 +646,7 @@ async fn route(
         ["v1", "manifests", _] => json_response(
             StatusCode::GONE,
             &serde_json::json!({
-                "error": "legacy manifests are retired; no B.U.D. 3.0 explorer object route is exposed yet"
+                "error": "legacy manifests are retired; no B.U.D. explorer object route is exposed yet"
             }),
         ),
         _ => json_response(

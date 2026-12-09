@@ -175,6 +175,22 @@ impl HpkeKeyPair {
         )
         .map_err(|_| HpkeError::Open)
     }
+
+    /// The shared secret an encapsulated key holds for this key pair: the
+    /// recipient's side of [`encapsulate_seeded`].
+    ///
+    /// # Errors
+    ///
+    /// [`HpkeError::BadKey`] for bytes that are not an X-Wing encapsulated
+    /// key, [`HpkeError::Open`] if decapsulation fails.
+    pub fn decapsulate(&self, encapsulated: &[u8]) -> Result<Zeroizing<[u8; 32]>, HpkeError> {
+        let sk = <XWing as KemTrait>::PrivateKey::from_bytes(self.secret.as_slice())
+            .map_err(|_| HpkeError::BadKey("secret key"))?;
+        let enc = <XWing as KemTrait>::EncappedKey::from_bytes(encapsulated)
+            .map_err(|_| HpkeError::BadKey("encapsulated key"))?;
+        let secret = XWing::decap(&sk, None, &enc).map_err(|_| HpkeError::Open)?;
+        shared_secret_bytes(secret.0.as_slice())
+    }
 }
 
 impl std::fmt::Debug for HpkeKeyPair {
@@ -285,6 +301,102 @@ impl HpkeEnvelope {
     }
 }
 
+/// Domain tag of the stream a seeded encapsulation draws its randomness from.
+const SEEDED_ENCAP_TAG: &[u8] = b"bud/seeded-encap/v1";
+
+/// Randomness drawn from a seed alone: 32-byte blocks of
+/// `H(tag, seed, counter)`. X-Wing draws its encapsulation randomness from
+/// it once, so the seed fixes the encapsulated key and the shared secret.
+struct SeedStream {
+    seed: Zeroizing<[u8; 32]>,
+    counter: u64,
+}
+
+impl rand::TryRng for SeedStream {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for chunk in dst.chunks_mut(32) {
+            let block = Zeroizing::new(crate::core::hash::hash_fields_bytes(&[
+                SEEDED_ENCAP_TAG,
+                self.seed.as_slice(),
+                &self.counter.to_le_bytes(),
+            ]));
+            self.counter = self.counter.wrapping_add(1);
+            for (out, byte) in chunk.iter_mut().zip(block.iter()) {
+                *out = *byte;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl rand::TryCryptoRng for SeedStream {}
+
+/// Encapsulate a shared secret to `recipient_public` with randomness drawn
+/// from `seed` alone, returning the encapsulated key
+/// ([`HPKE_ENCAPPED_KEY_LEN`] bytes) and the 32-byte secret.
+///
+/// Whoever learns the seed re-makes the same encapsulated key and secret, so
+/// a seed revealed later proves which secret an encapsulation held without
+/// the recipient's key. The recipient reaches the same secret with
+/// [`HpkeKeyPair::decapsulate`]. A seed is used once.
+///
+/// # Errors
+///
+/// [`HpkeError::BadLength`] or [`HpkeError::BadKey`] for a recipient key
+/// that is not X-Wing, [`HpkeError::Seal`] if the encapsulation fails.
+pub fn encapsulate_seeded(
+    recipient_public: &[u8],
+    seed: &[u8; 32],
+) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), HpkeError> {
+    if recipient_public.len() != HPKE_PUBLIC_KEY_LEN {
+        return Err(HpkeError::BadLength {
+            what: "HPKE recipient public key",
+            expected: HPKE_PUBLIC_KEY_LEN,
+            got: recipient_public.len(),
+        });
+    }
+    let pk = <XWing as KemTrait>::PublicKey::from_bytes(recipient_public)
+        .map_err(|_| HpkeError::BadKey("recipient public key"))?;
+    let mut stream = SeedStream {
+        seed: Zeroizing::new(*seed),
+        counter: 0,
+    };
+    let (secret, enc) =
+        XWing::encap_with_rng(&pk, None, &mut stream).map_err(|_| HpkeError::Seal)?;
+    Ok((
+        enc.to_bytes().to_vec(),
+        shared_secret_bytes(secret.0.as_slice())?,
+    ))
+}
+
+/// A 32-byte X-Wing shared secret.
+fn shared_secret_bytes(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, HpkeError> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    if bytes.len() != out.len() {
+        return Err(HpkeError::BadLength {
+            what: "KEM shared secret",
+            expected: 32,
+            got: bytes.len(),
+        });
+    }
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
 /// The `info` string the suite sees: the tag, then the caller's value, each
 /// length prefixed so no caller value can run into the tag.
 fn bound_info(info: &[u8]) -> Vec<u8> {
@@ -309,6 +421,23 @@ mod tests {
         let mut out = [0u8; N];
         out.copy_from_slice(&hex::decode(s).unwrap());
         out
+    }
+
+    #[test]
+    fn a_seeded_encapsulation_is_remade_from_its_seed_and_opened_by_the_recipient() {
+        let recipient = HpkeKeyPair::from_seed(&[0x21; 32]).unwrap();
+        let (enc, secret) = encapsulate_seeded(recipient.public_key(), &[0x07; 32]).unwrap();
+        assert_eq!(enc.len(), HPKE_ENCAPPED_KEY_LEN);
+        let (again, same) = encapsulate_seeded(recipient.public_key(), &[0x07; 32]).unwrap();
+        assert_eq!((&again, &*same), (&enc, &*secret));
+        assert_eq!(*recipient.decapsulate(&enc).unwrap(), *secret);
+        let (other, other_secret) =
+            encapsulate_seeded(recipient.public_key(), &[0x08; 32]).unwrap();
+        assert_ne!(other, enc);
+        assert_ne!(*other_secret, *secret);
+        let stranger = HpkeKeyPair::from_seed(&[0x22; 32]).unwrap();
+        assert_ne!(*stranger.decapsulate(&enc).unwrap(), *secret);
+        assert!(encapsulate_seeded(&[0u8; 12], &[0x07; 32]).is_err());
     }
 
     /// X-Wing known-answer vectors (RustCrypto/KEMs `x-wing` test vectors 0
@@ -340,7 +469,7 @@ mod tests {
         assert_eq!(HPKE_AEAD_ID, 0x0003);
         assert_eq!(
             HPKE_PUBLIC_KEY_LEN as u16,
-            crate::pollen::data_rights::HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES
+            crate::data_market::data_rights::HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES
         );
     }
 

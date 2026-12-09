@@ -14,7 +14,5 @@
 #   until BudZero STARK verification is integrated.
 # - src/light_client/mod.rs: remote-state verification is not consumed
 #   by a production transition before its post-M7 activation.
-# - src/storage/server_admission.rs: legacy B.U.D. 1.0 admission is excluded
-#   pending legacy storage removal; B.U.D. 3.0 manifest deals own active routing.
 #
 # Any change to these reasons must be backed by the feature matrix and tests.

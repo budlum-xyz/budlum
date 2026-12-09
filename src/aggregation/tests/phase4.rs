@@ -83,6 +83,9 @@ fn test_commitment(height: u64, state_root: Hash32) -> DomainCommitment {
         sequence: height,
         producer: None,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     }
 }
 

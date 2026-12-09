@@ -8,7 +8,6 @@
 //! referenced across `src/unification/` (`output_composer`, `payment_router`,
 //! `storage_fabric`).
 
-use crate::domain::storage_params::StorageDomainParams;
 use crate::domain::types::{ConsensusKind, DomainId, Hash32};
 use crate::object_layer::family::HomeVmFamily;
 use crate::unification::{
@@ -489,9 +488,9 @@ impl UniversalDomainCatalog {
             },
             PresetSpec {
                 domain_id: 14,
-                name: "B.U.D. 3.0 Storage",
-                caip2: "bud-storage:v3",
-                consensus: ConsensusKind::StorageAttestation(StorageDomainParams::default()),
+                name: "Broad Universal Database",
+                caip2: "bud:data",
+                consensus: ConsensusKind::PoS,
                 ee: None,
                 uol: None,
                 symbol: "BUD",
@@ -779,7 +778,7 @@ mod tests {
         let catalog = UniversalDomainCatalog::with_canonical_ecosystems();
         assert_eq!(catalog.len(), 19);
         assert!(catalog.get_by_caip2("eip155:1").is_some());
-        assert!(catalog.get_by_caip2("bud-storage:v3").is_some());
+        assert!(catalog.get_by_caip2("bud:data").is_some());
         assert!(catalog.get_by_caip2("storage:ipfs").is_some());
         assert!(catalog.get_by_caip2("storage:arweave").is_some());
         assert!(

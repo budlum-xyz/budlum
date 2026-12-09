@@ -434,7 +434,7 @@ pub fn self_test() -> Result<String, String> {
     // Clean baseline with legitimate protocol standards must pass.
     fs::write(
         base.join("src/lib.rs"),
-        "//! Clean protocol code using EIP-1559, BIP-340, RFC 6962, FIPS 204, F64, P256 and ML-DSA-65.\npub fn ok() -> u32 { 1 }\n",
+        "//! Clean protocol code using EIP-1559, BIP-340, RFC 6962, FIPS 204, F64, P256 and disabled signature profile.\npub fn ok() -> u32 { 1 }\n",
     )
     .map_err(|e| e.to_string())?;
 
