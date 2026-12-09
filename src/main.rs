@@ -503,7 +503,6 @@ async fn async_main() {
             pq_scheme: network_defaults.pq_scheme.clone(),
             bootstrap_domains: network_defaults.bootstrap_domains.clone(),
             poa_authorities: Vec::new(),
-            anchor_ledger: network_defaults.anchor_ledger.clone(),
             // The generated file states the flag instead of inheriting it from
             // the template, so what the chain pays is readable in the file it
             // was launched from (testnet item 8).
@@ -1063,15 +1062,18 @@ async fn async_main() {
         }
         ConsensusType::PoS => {
             println!("PoS mode - min stake: {}", config.min_stake);
-            // mainnet elects leaders with the Filiz Chain, which needs
-            // no VRF key in the HSM. A mainnet validator must hold its chain.
+            // Leaders are elected with the election chain, which needs no key in
+            // the HSM. A mainnet validator must hold its chain from a seed
+            // file; elsewhere the chain of the local key set is the default.
             if mainnet_signs_consensus
-                && !std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
-                    .is_ok_and(|path| !path.is_empty())
+                && !std::env::var(
+                    budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV,
+                )
+                .is_ok_and(|path| !path.is_empty())
             {
                 eprintln!(
-                    "CRITICAL: a mainnet PoS validator elects itself with a Filiz Chain; set {} to its seed file",
-                    budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV
+                    "CRITICAL: a mainnet PoS validator elects itself with a election chain; set {} to its seed file",
+                    budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV
                 );
                 std::process::exit(1);
             }
@@ -1079,8 +1081,8 @@ async fn async_main() {
                 min_stake: config.min_stake,
                 epoch_length: network_params.epoch_len,
             };
-            // Mainnet forbids disk-backed ValidatorKeys
-            // (BLS + Dilithium secrets stay plaintext on disk today).
+            // Mainnet forbids disk-backed ValidatorKeys, sealed or not: a
+            // stolen file plus a guessed password would sign finality.
             let keys = if config.network == budlum_core::core::chain_config::Network::Mainnet {
                 if config.validator_key_file.is_some() {
                     eprintln!(
@@ -1090,8 +1092,17 @@ async fn async_main() {
                 }
                 None
             } else if let Some(ref path) = config.validator_key_file {
-                match budlum_core::crypto::primitives::ValidatorKeys::load(path) {
-                    Ok(k) => Some(k),
+                match budlum_core::crypto::primitives::ValidatorKeys::load_from_file(path) {
+                    Ok((k, form)) => {
+                        // A testnet validator's finality keys are sealed: a
+                        // plaintext file lets anyone who reads the disk cast
+                        // finality votes for it.
+                        if let Err(e) = k.admit_key_file(config.network, form) {
+                            eprintln!("CRITICAL: --validator-key-file {path}: {e}");
+                            std::process::exit(1);
+                        }
+                        Some(k)
+                    }
                     Err(e) => {
                         // A node told to use a validator key and unable to
                         // read it used to carry on as a spectator: it joined
@@ -1112,42 +1123,44 @@ async fn async_main() {
             } else {
                 None
             };
-            // Filiz Chain: the seed comes from the file the
+            // election chain: the seed comes from the file the
             // environment names, never from the config or a log.
-            let filiz_chain = std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
-                .ok()
-                .filter(|path| !path.is_empty())
-                .and_then(|path| {
-                    let address = hsm_signer
-                        .as_ref()
-                        .map(|signer| signer.address())
-                        .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
-                        .0;
-                    let built =
-                        budlum_core::consensus::filiz::read_seed_file(std::path::Path::new(&path))
-                            .and_then(|seed| {
-                                budlum_core::consensus::filiz::chain_for_network(
-                                    address,
-                                    seed,
-                                    config.network.chain_id().0,
-                                )
-                                .map_err(|e| format!("{e:?}"))
-                            });
-                    match built {
-                        Ok(chain) => Some(chain),
-                        Err(e) => {
-                            eprintln!("Filiz Chain not loaded: {e}");
-                            None
+            let election_chain =
+                std::env::var(budlum_core::consensus::hash_chain_election::ELECTION_SEED_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| {
+                        let address = hsm_signer
+                            .as_ref()
+                            .map(|signer| signer.address())
+                            .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
+                            .0;
+                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                            std::path::Path::new(&path),
+                        )
+                        .and_then(|seed| {
+                            budlum_core::consensus::hash_chain_election::chain_for_network(
+                                address,
+                                seed,
+                                config.network.chain_id().0,
+                            )
+                            .map_err(|e| format!("{e:?}"))
+                        });
+                        match built {
+                            Ok(chain) => Some(chain),
+                            Err(e) => {
+                                eprintln!("election chain not loaded: {e}");
+                                None
+                            }
                         }
-                    }
-                });
+                    });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            Arc::new(match filiz_chain {
-                Some(chain) => engine.with_filiz_chain(chain),
+            Arc::new(match election_chain {
+                Some(chain) => engine.with_election_chain(chain),
                 None => engine,
             })
         }
@@ -1305,110 +1318,6 @@ async fn async_main() {
     )
     .with_metrics(metrics.clone())
     .with_sharding(sharding_config);
-
-    // PQ anchor emission: off unless the node says otherwise.
-    match config.anchor.mode.as_deref().unwrap_or("off") {
-        "off" => {}
-        "devnet" => {
-            let log_path = std::path::PathBuf::from(
-                config
-                    .anchor
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let emission = budlum_core::settlement::AnchorEmission::devnet(chain_id, log_path)
-                .unwrap_or_else(|e| {
-                    eprintln!("CRITICAL: anchor devnet mode: {e}");
-                    std::process::exit(1);
-                });
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                eprintln!("CRITICAL: anchor emission: {e}");
-                std::process::exit(1);
-            }
-            tracing::warn!("PQ anchor emission runs with public development keys (devnet)");
-        }
-        "production" => {
-            let fail = |what: &str| -> ! {
-                eprintln!("CRITICAL: anchor production mode: {what}");
-                std::process::exit(1);
-            };
-            let section = &config.anchor;
-            let Some(ledger) = blockchain.genesis_anchor_ledger().cloned() else {
-                fail("the genesis file carries no anchor_ledger");
-            };
-            let Some(pkcs11) = section.pkcs11.as_ref() else {
-                fail("[anchor.pkcs11] is required (HSM keys only)");
-            };
-            let (Some(module_path), Some(slot_id), Some(pin_env), Some(seal_label)) = (
-                pkcs11.module_path.as_deref(),
-                pkcs11.slot_id,
-                pkcs11.token_pin_env.as_deref(),
-                pkcs11.seal_key_label.as_deref(),
-            ) else {
-                fail(
-                    "[anchor.pkcs11] needs module_path, slot_id, token_pin_env and seal_key_label",
-                );
-            };
-            if budlum_core::crypto::mainnet_policy::is_software_token_path(module_path) {
-                fail("a software token is not allowed for anchor keys");
-            }
-            // The anchor keys are the chain's post-quantum root of trust, and
-            // vendor labels plus a name denylist cannot establish that the
-            // module holding them is hardware. The release pins the module's
-            // bytes; anything else is unknown, and unknown is refused.
-            if !budlum_core::crypto::mainnet_policy::is_sanctioned_module_path(module_path) {
-                fail("anchor keys require a PKCS#11 module the release sanctions");
-            }
-            let anchor_keys: Vec<(u8, String)> = pkcs11
-                .anchor_keys
-                .iter()
-                .flatten()
-                .map(|k| (k.slot, k.label.clone()))
-                .collect();
-            let read_json = |path: Option<&str>, what: &str| -> String {
-                let Some(path) = path else {
-                    fail(&format!("{what} is not configured"));
-                };
-                std::fs::read_to_string(path)
-                    .unwrap_or_else(|e| fail(&format!("cannot read {what} {path}: {e}")))
-            };
-            let ceremony: budlum_core::settlement::CeremonyRecord = serde_json::from_str(
-                &read_json(section.ceremony_file.as_deref(), "ceremony_file"),
-            )
-            .unwrap_or_else(|e| fail(&format!("ceremony file is not a ceremony record: {e}")));
-            let cold: budlum_core::settlement::ColdWalletState = serde_json::from_str(&read_json(
-                section.cold_committee_file.as_deref(),
-                "cold_committee_file",
-            ))
-            .unwrap_or_else(|e| fail(&format!("cold committee file is not a wallet state: {e}")));
-            let log_path = std::path::PathBuf::from(
-                section
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let custody = budlum_core::settlement::anchor_production::HsmCustody {
-                module_path,
-                slot_id,
-                token_pin_env: pin_env,
-                anchor_keys: &anchor_keys,
-                seal_key_label: seal_label,
-            };
-            let emission = budlum_core::settlement::anchor_production::production_emission(
-                log_path, ledger, &custody, &ceremony, &cold, None,
-            )
-            .unwrap_or_else(|e| fail(&e.to_string()));
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                fail(&e);
-            }
-            tracing::info!("PQ anchor emission runs in production mode (HSM keys)");
-        }
-        other => {
-            eprintln!("CRITICAL: anchor mode `{other}` is not available in this build");
-            std::process::exit(1);
-        }
-    }
 
     if let Some((backup_storage, backup_dir, backup_interval, retention_count)) = backup_schedule {
         tokio::spawn(async move {
@@ -2275,8 +2184,9 @@ async fn async_main() {
     // under both PoS and PoW when a producer address is configured.
     //
     // Producer eligibility stays in the engine layer as the single authority:
-    // `preview_common` under PoS (active validator plus VRF leadership, which
-    // needs the daemon's `validator_keys` injected into `PoSEngine`; an
+    // `preview_common` under PoS (active validator plus hash-chain leadership,
+    // which needs a chain this node holds: the seed-file chain or the chain of
+    // the daemon's `validator_keys` injected into `PoSEngine`; an
     // address-only 0x02 CANNOT produce under PoS, see the STATUS_ONLINE
     // backlog), and `mine` under PoW (difficulty from the CLI flag; smoke runs
     // difficulty=0). Broadcast goes over the gossipsub "blocks" channel, and
@@ -2398,6 +2308,9 @@ async fn async_main() {
                let mut line = String::new();
                client.subscribe("blocks".to_string()).await;
                client.subscribe("transactions".to_string()).await;
+               client
+                   .subscribe(budlum_core::network::protocol::TOPIC_LDF_WITNESS.to_string())
+                   .await;
                loop {
                    line.clear();
                    use tokio::io::AsyncBufReadExt;

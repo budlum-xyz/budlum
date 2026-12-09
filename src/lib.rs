@@ -7,11 +7,9 @@
 // default depth of 128; the depth is raised instead of splitting the reply, so
 // no client has to learn a second shape.
 #![recursion_limit = "256"]
-/// Quantum-safe account abstraction. Signature verification is bound to ML-DSA-87
-/// it therefore requires the `wallet-ml-dsa` feature for its signing
-/// doors, but the registry itself is consensus state (folded into the
-/// block state root and the snapshot digest) and consensus state cannot
-/// depend on an optional feature: the module is always compiled.
+/// Account abstraction. Signature verification is bound to ML-DSA-87 and the
+/// registry is consensus state (folded into the block state root and the
+/// snapshot digest), so the module is always compiled.
 pub mod account_abstraction;
 pub mod aggregation;
 pub mod ai;
@@ -26,12 +24,12 @@ pub mod core;
 pub mod cross_domain;
 pub mod crypto;
 pub mod data_market;
-pub mod deed;
 pub mod domain;
 pub mod education_domain;
 pub mod error;
 pub mod execution;
 pub mod explorer_evidence;
+pub mod ldf;
 pub mod light_client;
 pub mod mempool;
 pub mod network;
@@ -56,7 +54,6 @@ pub mod unification;
 pub mod validators;
 pub mod web_gateway;
 // The V5 command-line wallet; its keys are ML-DSA-87.
-#[cfg(feature = "wallet-ml-dsa")]
 pub mod wallet;
 
 // The workspace denies `unwrap`/`expect` because a panic in production code

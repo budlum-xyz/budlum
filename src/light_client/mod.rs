@@ -151,6 +151,25 @@ pub struct VerifiedDomainFinality {
     pub guarantee_label: String,
 }
 
+/// An attestation the external intake accepted, read from a header the light
+/// client verified ([`LightClient::verify_external_acceptance`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedExternalAcceptance {
+    /// The Budlum checkpoint whose global header commits the acceptance.
+    pub checkpoint_height: u64,
+    /// The external domain's key.
+    pub domain: crate::domain::types::Hash32,
+    /// Height in the external system's own numbering.
+    pub height: u64,
+    pub evidence_version: u32,
+    /// The external state root the accepted evidence commits to.
+    pub state_root: crate::domain::types::Hash32,
+    /// The digest of the evidence the attestation was derived from.
+    pub evidence_digest: crate::domain::types::Hash32,
+    /// The external block hash the evidence covers, where it has one.
+    pub attested_block_hash: Option<crate::domain::types::Hash32>,
+}
+
 /// Verified receipt produced by [`LightClient::verify_multi_hop_light_route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedUniversalRoute {
@@ -275,8 +294,9 @@ pub enum TrustMode {
     /// The validator majority: the trusted set's finality certificates (BLS
     /// and ML-DSA-65 QC) and, across set changes, the handoff chain.
     Committee,
-    /// The Budlum anchor key ledger: the last PQ anchor and the root seal.
-    Anchor,
+    /// The deep lock chain: the hourly deep lock followed through the
+    /// bridge rule (`crate::ldf::deep_lock::LightClient`).
+    DeepLock,
 }
 
 impl TrustMode {
@@ -285,7 +305,9 @@ impl TrustMode {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::Committee => "committee mode: trusts a two-thirds majority of the validator set",
-            Self::Anchor => "anchor mode: trusts the Budlum anchor key ledger",
+            Self::DeepLock => {
+                "deep lock mode: trusts the chain of deep locks from its first record"
+            }
         }
     }
 }
@@ -963,6 +985,52 @@ impl LightClient {
             )));
         }
         Ok(())
+    }
+
+    /// Verifies that the external intake accepted one attestation, from a
+    /// global header this client verified.
+    ///
+    /// Re-verifies checkpoint trust and the header's state-root opening, then
+    /// opens the acceptance leaf of the header's `external_intake_root`. A
+    /// header with no intake root proves that nothing was accepted, so it
+    /// refuses every proof. Nothing else is downloaded: the proof carries the
+    /// attestation and its sibling path, and the header carries the root.
+    ///
+    /// # Errors
+    ///
+    /// [`LightClientError::GlobalHeaderBinding`] when the checkpoint, opening
+    /// or header does not bind, or the header carries no intake root;
+    /// [`LightClientError::VerificationFailed`] when the proof does not
+    /// rebuild that root.
+    pub fn verify_external_acceptance(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        state_root_body: &crate::domain::types::Hash32,
+        global_header: &crate::settlement::GlobalBlockHeader,
+        proof: &crate::cross_domain::external::ExternalAcceptanceProof,
+    ) -> Result<VerifiedExternalAcceptance, LightClientError> {
+        self.ensure_checkpoint_bound_to_trust(checkpoint)?;
+        Self::verify_global_header(checkpoint, state_root_body, global_header)?;
+        let Some(root) = global_header.external_intake_root else {
+            return Err(LightClientError::GlobalHeaderBinding(
+                "global header carries no external_intake_root: the intake accepted nothing".into(),
+            ));
+        };
+        proof.verify(&root).map_err(|e| {
+            LightClientError::VerificationFailed(format!(
+                "external acceptance proof does not open external_intake_root: {e}"
+            ))
+        })?;
+        let attestation = &proof.attestation;
+        Ok(VerifiedExternalAcceptance {
+            checkpoint_height: checkpoint.height,
+            domain: attestation.domain.0,
+            height: attestation.height,
+            evidence_version: attestation.evidence_version,
+            state_root: attestation.state_root,
+            evidence_digest: attestation.evidence_digest,
+            attested_block_hash: attestation.attested_block_hash,
+        })
     }
 
     /// Verify a single domain's finality row and Merkle inclusion proof against
@@ -2181,7 +2249,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2193,6 +2260,16 @@ mod tests {
             proven_height: 10,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
@@ -2222,6 +2299,134 @@ mod tests {
         assert!(matches!(
             LightClient::verify_global_header(&checkpoint, &[7u8; 32], &header),
             Err(LightClientError::GlobalHeaderBinding(_))
+        ));
+    }
+
+    /// A global header at `height` committing `external_intake_root`, the
+    /// verified checkpoint whose state root reopens with it, and the opening
+    /// body.
+    fn intake_header(
+        height: u64,
+        external_intake_root: Option<crate::domain::types::Hash32>,
+    ) -> (
+        crate::settlement::GlobalBlockHeader,
+        VerifiedCheckpoint,
+        crate::domain::types::Hash32,
+    ) {
+        use crate::core::account::AccountState;
+        use crate::settlement::GlobalBlockHeader;
+
+        let mut state = AccountState::new();
+        let header = GlobalBlockHeader {
+            version: 2,
+            global_height: 0,
+            previous_global_hash: [0u8; 32],
+            chain_id: TEST_CHAIN_ID,
+            timestamp_ms: 1,
+            domain_registry_root: [1u8; 32],
+            domain_commitment_root: [2u8; 32],
+            message_root: [3u8; 32],
+            bridge_state_root: [4u8; 32],
+            replay_nonce_root: [5u8; 32],
+            proposer: None,
+            settlement_finality_root: [6u8; 32],
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: height,
+            external_intake_root,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
+        };
+        state.global_header_summary = header.calculate_hash_bytes();
+        let body = state.state_root_body();
+        let checkpoint = VerifiedCheckpoint {
+            height,
+            block_hash: "aa".repeat(32),
+            set_hash: "bb".repeat(32),
+            epoch: 1,
+            state_root: state.calculate_state_root(),
+        };
+        (header, checkpoint, body)
+    }
+
+    /// One accepted external attestation is proven from the header alone:
+    /// the proof opens `external_intake_root`; a header without the root, a
+    /// header with another root, a tampered attestation and a checkpoint the
+    /// client does not trust are each refused.
+    #[test]
+    fn an_external_acceptance_is_verified_against_the_global_header() {
+        let (intake, key, attestation) =
+            crate::cross_domain::external::intake::tests::accepted_intake();
+        let root = intake.state_digest().expect("the intake encodes");
+        let proof = intake
+            .prove_acceptance(&key, attestation.height, attestation.evidence_version)
+            .expect("the intake encodes")
+            .expect("the accepted attestation has a leaf");
+        let client = LightClient::new(TrustedCheckpoint {
+            height: 10,
+            block_hash: "aa".repeat(32),
+            set_hash: "bb".repeat(32),
+        })
+        .expect("trust anchor");
+
+        let (header, checkpoint, body) = intake_header(10, Some(root));
+        let verified = client
+            .verify_external_acceptance(&checkpoint, &body, &header, &proof)
+            .expect("the acceptance opens the header's intake root");
+        assert_eq!(verified.checkpoint_height, 10);
+        assert_eq!(verified.domain, key.0);
+        assert_eq!(verified.height, attestation.height);
+        assert_eq!(verified.state_root, attestation.state_root);
+        assert_eq!(verified.evidence_digest, attestation.evidence_digest);
+
+        let (bare, bare_checkpoint, bare_body) = intake_header(10, None);
+        assert!(matches!(
+            client.verify_external_acceptance(&bare_checkpoint, &bare_body, &bare, &proof),
+            Err(LightClientError::GlobalHeaderBinding(_))
+        ));
+
+        let (other, other_checkpoint, other_body) = intake_header(10, Some([0x70; 32]));
+        assert!(matches!(
+            client.verify_external_acceptance(&other_checkpoint, &other_body, &other, &proof),
+            Err(LightClientError::VerificationFailed(_))
+        ));
+
+        let mut forged = proof.clone();
+        forged.attestation.state_root[0] ^= 1;
+        assert!(matches!(
+            client.verify_external_acceptance(&checkpoint, &body, &header, &forged),
+            Err(LightClientError::VerificationFailed(_))
+        ));
+
+        assert!(matches!(
+            client.verify_external_acceptance(&checkpoint, &[7u8; 32], &header, &proof),
+            Err(LightClientError::GlobalHeaderBinding(_))
+        ));
+
+        let stranger = LightClient::new(TrustedCheckpoint {
+            height: 10,
+            block_hash: "cc".repeat(32),
+            set_hash: "bb".repeat(32),
+        })
+        .expect("trust anchor");
+        assert!(matches!(
+            stranger.verify_external_acceptance(&checkpoint, &body, &header, &proof),
+            Err(LightClientError::TrustBinding(_))
         ));
     }
 
@@ -2278,7 +2483,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -2290,6 +2494,16 @@ mod tests {
             proven_height: 10,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
@@ -2478,7 +2692,6 @@ mod tests {
             replay_nonce_root: [0x50; 32],
             proposer: None,
             settlement_finality_root: [0x60; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 25,
@@ -2490,6 +2703,16 @@ mod tests {
             proven_height: 25,
             ulp_domains_root: None,
             finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         let hub_root = global_header.calculate_hash_bytes();
         state.global_header_summary = hub_root;
@@ -3087,7 +3310,6 @@ mod tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
             ai_root: None,
             identity_root: None,
             checkpoint_height: 10,
@@ -3099,6 +3321,16 @@ mod tests {
             proven_height: 0,
             ulp_domains_root: state.settlement.ulp_domains_root(),
             finality_certificate_root: Some(cert.certificate_digest),
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: None,
+            prev_ldf_root: None,
+            final_height: 0,
+            finality_policy_id: crate::ldf::policy::FINALITY_POLICY_LDF_V1,
+            lane_set_roots: None,
+            deep_lock_digest: None,
+            echo_root: None,
+            sidecar_hash: None,
         };
         state.global_header_summary = header.calculate_hash_bytes();
         let body = state.state_root_body();
