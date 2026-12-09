@@ -71,8 +71,8 @@ fn zk_claimed_domain(
 }
 
 #[test]
-fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_prog_and_builds_ulp_proof(
-) {
+fn claimed_domain_finality_certifies_proven_row_only_with_verified_claim_prog_and_builds_ulp_proof()
+{
     let claim_domain = 45_262u32;
     let chain_id = 45_262u64;
     let domain_id = 77u32;
