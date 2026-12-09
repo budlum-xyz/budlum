@@ -116,7 +116,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     workingDir = rootProject.projectDir.parentFile.parentFile
 }
 
-// Zero third-party analytics, tracking, or remote crash SDKs (Section 7.9 /).
+// Zero third-party analytics, tracking, or remote crash SDKs.
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
@@ -128,12 +128,6 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("net.java.dev.jna:jna:5.15.0@aar")
-    // Section 2.5 draws a QR and section 2.6 reads one. zxing core is the
-    // encoder and decoder only: no activity, no camera code of its own.
-    implementation("com.google.zxing:core:3.5.3")
-    implementation("androidx.camera:camera-camera2:1.4.0")
-    implementation("androidx.camera:camera-lifecycle:1.4.0")
-    implementation("androidx.camera:camera-view:1.4.0")
 
     testImplementation("junit:junit:4.13.2")
     // Android's org.json API is stubbed in local JVM unit tests.

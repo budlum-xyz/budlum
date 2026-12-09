@@ -55,9 +55,9 @@ COPY crates/note-packing/ ./crates/note-packing/
 COPY crates/uel-abi/ ./crates/uel-abi/
 COPY crates/budlum-types/ ./crates/budlum-types/
 COPY crates/bud-codec/ ./crates/bud-codec/
-# Optional feature-gated research crate (`bpqs-research`); path dependencies
-# must exist in the build context even when their feature is off.
-COPY crates/bpqs/ ./crates/bpqs/
+# BUDL, the hash-based signature of the signing lane and of account device
+# keys: a path dependency of the node.
+COPY crates/budl/ ./crates/budl/
 # The BIP-39 wordlist is compiled straight into the wallet crate
 # (`mod bip39_wordlist` in `crates/wallet-core/src/lib.rs`), so a context
 # without the crate cannot build the node's wallet feature at all: the
@@ -94,7 +94,7 @@ RUN PROTOC=/usr/bin/protoc cargo build --release --locked && \
     cp target/release/budlum-indexer /usr/local/bin/budlum-indexer
 
 # ── Stage 2: Runtime ────────────────────────────────────────
-FROM cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
+FROM cgr.dev/chainguard/wolfi-base@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd
 
 # Runtime stage migrated from debian:bookworm-slim (which carried 305 unfixed
 # Debian no-dsa Trivy OS advisories) to digest-pinned Chainguard Wolfi glibc

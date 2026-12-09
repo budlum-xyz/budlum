@@ -15,7 +15,6 @@ from pathlib import Path
 
 BLS_SCHEME = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_"
 PUBLIC_KEY_LENGTHS = {
-    "vrf_public_key": 32,
     "bls_public_key": 96,
     "pop_signature": 48,
     "pq_public_key": 1952,
@@ -29,6 +28,8 @@ TEMPLATE_FIELDS = (
     "bud_tokenomics",
     "pq_scheme",
 )
+LEADER_COMMITMENT_BYTES = 32
+LEADER_CHAIN_MAX_LENGTH = 1 << 20
 MIN_FULL_VALIDATORS = 8
 MAX_RECORD_BYTES = 64 * 1024
 
@@ -115,6 +116,27 @@ def public_bytes(value, field, label):
     return bytes(value)
 
 
+def leader_commitment(value, label):
+    """Check a hash-chain leader commitment: a 32-byte head and its length."""
+    if not isinstance(value, dict) or set(value) != {"commitment", "length"}:
+        refuse(f"{label}.leader_commitment must hold exactly commitment and length")
+    head = value["commitment"]
+    if (
+        not isinstance(head, list)
+        or len(head) != LEADER_COMMITMENT_BYTES
+        or any(type(byte) is not int or byte < 0 or byte > 255 for byte in head)
+    ):
+        refuse(f"{label}.leader_commitment.commitment must be a 32-byte public value")
+    if not any(head):
+        refuse(f"{label}.leader_commitment.commitment must not be all zero")
+    length = value["length"]
+    if type(length) is not int or length < 1 or length > LEADER_CHAIN_MAX_LENGTH:
+        refuse(
+            f"{label}.leader_commitment.length must be between 1 and {LEADER_CHAIN_MAX_LENGTH}"
+        )
+    return {"commitment": list(head), "length": length}
+
+
 def validate_template(path):
     template = load_json(path, "rehearsal template", MAX_RECORD_BYTES)
     if not isinstance(template, dict):
@@ -146,7 +168,8 @@ def stage_public_records(registrations_dir, staging_dir):
 
     records = []
     seen_addresses = set()
-    seen_keys = {field: set() for field in ("vrf_public_key", "bls_public_key", "pq_public_key")}
+    seen_keys = {field: set() for field in ("bls_public_key", "pq_public_key")}
+    seen_commitments = set()
     for path in paths:
         if path.is_symlink() or not path.is_file():
             refuse(f"registration entry {path.name!r} is not a regular file")
@@ -162,12 +185,20 @@ def stage_public_records(registrations_dir, staging_dir):
         seen_addresses.add(address)
 
         registration = record["registration"]
-        registration_fields = set(PUBLIC_KEY_LENGTHS) | {"scheme_id"}
+        registration_fields = set(PUBLIC_KEY_LENGTHS) | {"scheme_id", "leader_commitment"}
         check_fields(registration, registration_fields, set(), f"{label}.registration")
         if registration["scheme_id"] != BLS_SCHEME:
             refuse(f"{label}.registration.scheme_id is not the pinned testnet BLS suite")
 
         public_registration = {"scheme_id": BLS_SCHEME}
+        commitment = leader_commitment(
+            registration["leader_commitment"], f"{label}.registration"
+        )
+        head = bytes(commitment["commitment"])
+        if head in seen_commitments:
+            refuse("duplicate leader_commitment across validator records")
+        seen_commitments.add(head)
+        public_registration["leader_commitment"] = commitment
         for field in PUBLIC_KEY_LENGTHS:
             key_bytes = public_bytes(registration[field], field, f"{label}.registration")
             if field in seen_keys:
@@ -282,7 +313,7 @@ def finalize_genesis(template, assembled_path, expected_records, timestamp_ms):
             refuse("assembled genesis contains duplicate consensus-key registrations")
         if not isinstance(registration, dict) or set(registration) != {
             "scheme_id",
-            "vrf_public_key",
+            "leader_commitment",
             "bls_public_key",
             "pop_signature",
             "pq_public_key",
@@ -292,6 +323,7 @@ def finalize_genesis(template, assembled_path, expected_records, timestamp_ms):
             refuse("assembled genesis contains an unexpected BLS scheme")
         for field in PUBLIC_KEY_LENGTHS:
             public_bytes(registration[field], field, "assembled consensus-key record")
+        leader_commitment(registration["leader_commitment"], "assembled consensus-key record")
         keys_by_validator[address] = registration
     if set(keys_by_validator) != set(validators):
         refuse("assembled genesis validator addresses and consensus-key records disagree")

@@ -45,57 +45,10 @@
 //! functions directly. That changes the root manifest and is tracked as a
 //! decision, not done here.
 
-/// Fixed-point denominator, mirroring `core::chain_config::FIXED_POINT_SCALE`.
-pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-
-/// The penalty computation exactly as `core::chain_config::slash_penalty`
-/// performs it (production slashing calls that function).
-///
-/// ```text
-/// let quotient = (stake as u128 * ratio as u128) / FIXED_POINT_SCALE as u128;
-/// // clamped to `stake` instead of narrowed with `as u64`
-/// ```
-#[must_use]
-pub fn penalty_for(stake: u64, slash_ratio_fixed: u64) -> u64 {
-    // The quotient is clamped to `stake` instead of being unwrapped into a
-    // `u64`.
-    //
-    // The previous form was `try_from(...).expect(...)`, which asserted the
-    // quotient always fits. It does not. At `stake = u64::MAX` and any ratio
-    // above `FIXED_POINT_SCALE` the quotient exceeds `u64::MAX`, so the mirror
-    // panicked while production, which spelled the same expression with
-    // `as u64`, wrapped instead: `ratio = FIXED_POINT_SCALE + 1` turned a
-    // 100.0001% slash into one that left 99.9999% of the bond standing. The
-    // two copies did not agree, and the mirror test compared them only over
-    // ratios at or below the ceiling, where they do. See B35.
-    //
-    // Clamping is also what makes the bound provable. Measured against the
-    // same class of bitvector query Kani issues, negating `penalty <= stake`:
-    //
-    //     symbolic udiv, 128 bit       TIMEOUT at 120s
-    //     symbolic product, no divide  TIMEOUT at  45s
-    //     divide by a constant         TIMEOUT at  45s
-    //     clamped form                 PROVED  in 0.37s
-    //
-    // Both terms are walls, not only the divide. The plan recorded earlier,
-    // restating the division as a shift/multiply-high pair, would have removed
-    // one wall and left the other: `sym * sym` with no divide at all still
-    // times out. Clamping moves the property off the arithmetic. `penalty
-    // <= stake` is now a fact about a `min`, and holds with no precondition on
-    // the ratio, which is the point: it does not depend on governance having
-    // validated anything.
-    let quotient =
-        (u128::from(stake) * u128::from(slash_ratio_fixed)) / u128::from(FIXED_POINT_SCALE);
-    if quotient > u128::from(u64::MAX) {
-        return stake;
-    }
-    let narrow = quotient as u64;
-    if narrow > stake {
-        stake
-    } else {
-        narrow
-    }
-}
+// One definition of the arithmetic under proof, included by the proofs here
+// and by the production-vs-proof equality test in `src/registry/permissionless.rs`
+// (`bond_arithmetic_matches_the_kani_mirror`), so the two cannot drift apart.
+include!("penalty_for.inc");
 
 /// The unclamped quotient, for the harnesses that are *about* the overshoot.
 ///
@@ -256,57 +209,21 @@ pub fn merkle_rebuild_root_u64(
 }
 
 // ---------------------------------------------------------------------------
-// PQ signature length classification (mirrors `crypto::primitives`)
+// Locked dual finality quorum (mirrors `ldf::params::quorum`)
 // ---------------------------------------------------------------------------
 //
-// The bounded logic around signature verification is the length admissibility
-// check: a validator registration or an attestation either carries the length
-// the scheme demands or it is malformed before any signature arithmetic runs.
-// The three accepted signature lengths (Dilithium5, ML-DSA-65, ML-DSA-87) are
-// pairwise distinct, so a single length classifies a PQ signature
-// unambiguously. `budlum-core`'s `pq_signature_classification_matches_the_
-// kani_mirror` keeps the constants in step with `crypto::primitives`.
+// Both lanes finalise a checkpoint at `floor(2 total / 3) + 1` of their
+// weight, and governance decides by the same threshold. The scheme of a
+// signature is never inferred from its length (the `scheme-is-never-inferred`
+// gate), so the bounded logic worth proving on the finality path is this
+// threshold: it must be strictly more than two thirds and the smallest such
+// weight. `budlum-core`'s `ldf_quorum_matches_the_kani_mirror` keeps it in
+// step with `ldf::params::quorum`.
 
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set).
-pub const PQ_SIG_LEN_DILITHIUM5: usize = 4595;
-/// FIPS 204 ML-DSA-65 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_65: usize = 3309;
-/// FIPS 204 ML-DSA-87 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_87: usize = 4627;
-
-/// The PQ signature scheme a signature length identifies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqSigClass {
-    Dilithium5,
-    MlDsa65,
-    MlDsa87,
-    Unknown,
-}
-
-/// Classify a PQ signature length, mirroring `crypto::primitives::classify_pq_signature_len`.
+/// The quorum of a lane of `total` weight.
 #[must_use]
-pub fn classify_pq_signature_len(len: usize) -> PqSigClass {
-    if len == PQ_SIG_LEN_DILITHIUM5 {
-        PqSigClass::Dilithium5
-    } else if len == PQ_SIG_LEN_ML_DSA_65 {
-        PqSigClass::MlDsa65
-    } else if len == PQ_SIG_LEN_ML_DSA_87 {
-        PqSigClass::MlDsa87
-    } else {
-        PqSigClass::Unknown
-    }
-}
-
-/// Whether a signature length is acceptable for an expected scheme, mirroring
-/// `crypto::primitives::pq_signature_len_acceptable`.
-#[must_use]
-pub fn pq_signature_len_acceptable(len: usize, expected: PqSigClass) -> bool {
-    match expected {
-        PqSigClass::Dilithium5 => len == PQ_SIG_LEN_DILITHIUM5,
-        PqSigClass::MlDsa65 => len == PQ_SIG_LEN_ML_DSA_65,
-        PqSigClass::MlDsa87 => len == PQ_SIG_LEN_ML_DSA_87,
-        PqSigClass::Unknown => false,
-    }
+pub const fn ldf_quorum(total: u64) -> u64 {
+    (total as u128 * 2 / 3) as u64 + 1
 }
 
 // ---------------------------------------------------------------------------
@@ -559,9 +476,9 @@ pub fn split_uel_fee(base_fee_paid: u64, priority_fee_paid: u64) -> Option<(u64,
 mod proofs {
     use super::{
         allocate_capped_seats, bitmap_voted_stake, checked_add_frac_attos, checked_sub_frac_attos,
-        merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64, merkle_sibling_index,
-        penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM, FIXED_POINT_SCALE,
-        MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
+        ldf_quorum, merkle_parent_layer_fold, merkle_rebuild_root_u64, merkle_root_u64,
+        merkle_sibling_index, penalty_for, raw_quotient, split_uel_fee, stake_sum, ATTO_PER_ATOM,
+        FIXED_POINT_SCALE, MAX_MIRROR_LEAVES, MAX_MIRROR_VALIDATORS, MAX_SEAT_ENTITIES,
     };
 
     /// A slash can never take more stake than the member has.
@@ -1050,6 +967,29 @@ mod proofs {
             voted + u128::from(stakes[pick]),
             "one more signer bit must add exactly that validator's stake"
         );
+    }
+
+    /// The LDF quorum is strictly more than two thirds of the lane and the
+    /// smallest weight that is: one unit less is at most two thirds. Two
+    /// quorums of one lane therefore always share more than a third.
+    #[kani::proof]
+    fn ldf_quorum_is_the_least_weight_above_two_thirds() {
+        let total: u64 = kani::any();
+        let q = ldf_quorum(total);
+        assert!(
+            u128::from(q) * 3 > u128::from(total) * 2,
+            "a quorum must be more than two thirds"
+        );
+        assert!(
+            u128::from(q - 1) * 3 <= u128::from(total) * 2,
+            "one unit less than a quorum must not be more than two thirds"
+        );
+        if total > 0 {
+            assert!(
+                u128::from(q) * 2 > u128::from(total) + u128::from(total) / 3,
+                "two quorums overlap in more than a third"
+            );
+        }
     }
 
     /// Fractional attoBUD addition and subtraction keep `frac_attos < 10^12`
