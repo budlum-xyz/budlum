@@ -7101,9 +7101,10 @@ impl Blockchain {
             parent_lock.as_ref(),
             next_sets.as_ref(),
         );
-        if fields
-            .lane_flags
-            .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
+        if self.state.settlement.ldf.locks_active()
+            && fields
+                .lane_flags
+                .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
         {
             let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
             let parent_slot = self.chain.last().map_or(0, |p| p.slot);

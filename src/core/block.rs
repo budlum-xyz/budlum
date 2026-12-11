@@ -538,7 +538,7 @@ impl Block {
             parent_lock_hash: [0u8; 32],
             ladder_index: 0,
             ladder_value: [0u8; 32],
-            lane_flags: crate::consensus::ldf::lock::LaneFlags::positional(index, chain_id),
+            lane_flags: crate::consensus::ldf::lock::LaneFlags::unlocked(index, chain_id),
             hub_echo: None,
             next_validator_set_hash: None,
             next_lane_set_root: None,

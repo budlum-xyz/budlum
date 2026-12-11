@@ -883,9 +883,9 @@ impl LdfState {
     ///   lock order, the parent lock and the ladder, and the header names its
     ///   hash and ladder step; the locked flag is set, and the catch-up flag
     ///   is set exactly when the lock closes a run of provisional blocks;
-    /// * a block without a lock keeps the parent lock hash and ladder; while
-    ///   the committee holds a seat it is provisional, and only from
-    ///   `provisional_min_round` on.
+    /// * a block without a lock keeps the parent lock hash and ladder and,
+    ///   past the first block, is provisional; while the committee holds a
+    ///   seat, only from `provisional_min_round` on.
     ///
     /// # Errors
     ///
@@ -952,18 +952,26 @@ impl LdfState {
             if flags.has(F::LOCKED) || flags.has(F::CATCH_UP) {
                 return Err(E::StatusFlags("locked or catch-up without a lock"));
             }
-            if self.locks_active() && block.height > 1 {
-                let parent = parent.ok_or(E::MissingParent)?;
-                let round = u32::try_from(block.slot.saturating_sub(parent.slot).saturating_sub(1))
-                    .unwrap_or(u32::MAX);
-                lock::block_status(round, None, params).map_err(E::Lock)?;
+            // Past the first block, a block no lane B member locked is
+            // provisional, and says so: fail closed. While the committee
+            // holds a seat it also waits out the rounds the lock leaders
+            // get; without a seat no lock can come, so there is nothing to
+            // wait for, but the block is no less unlocked.
+            if block.height > 1 {
+                if self.locks_active() {
+                    let parent = parent.ok_or(E::MissingParent)?;
+                    let round =
+                        u32::try_from(block.slot.saturating_sub(parent.slot).saturating_sub(1))
+                            .unwrap_or(u32::MAX);
+                    lock::block_status(round, None, params).map_err(E::Lock)?;
+                }
                 if !flags.has(F::PROVISIONAL) {
-                    return Err(E::StatusFlags("provisional block without the flag"));
+                    return Err(E::StatusFlags("a block without a lock is provisional"));
                 }
                 return Ok(Some(lock::LockStatus::Provisional));
             }
             if flags.has(F::PROVISIONAL) {
-                return Err(E::StatusFlags("provisional while locks are inactive"));
+                return Err(E::StatusFlags("the first block is never provisional"));
             }
             return Ok(None);
         };
@@ -1119,7 +1127,10 @@ impl LdfState {
         next_sets: Option<&PendingSets>,
     ) -> HeaderLockFields {
         use lock::LaneFlags as F;
-        let mut flags = F::positional(height, chain_id).0;
+        let mut flags = match parent_lock {
+            Some(_) => F::positional(height, chain_id).0,
+            None => F::unlocked(height, chain_id).0,
+        };
         let (next_validator_set_hash, next_lane_set_root) = match next_sets {
             Some(sets) if height > 0 && flags & F::EPOCH_LAST != 0 => {
                 let (v, l) = sets.commitments();
@@ -1138,12 +1149,7 @@ impl LdfState {
                 }
                 (lock.record_hash(), (lock.ladder_index, lock.ladder_value))
             }
-            None => {
-                if height > 1 && self.locks_active() {
-                    flags |= F::PROVISIONAL;
-                }
-                (self.last_lock_hash(), self.ladder)
-            }
+            None => (self.last_lock_hash(), self.ladder),
         };
         HeaderLockFields {
             parent_lock_hash,
@@ -1597,7 +1603,7 @@ mod tests {
         }
 
         #[test]
-        fn without_committee_seats_no_lock_and_no_provisional_flag() {
+        fn without_committee_seats_no_lock_and_every_block_is_provisional() {
             let mut l = lanes_with_seats();
             let lock = sign_lock(&mut l, 2, [0x22; 32]);
             l.ldf.committee_seats.clear();
@@ -1608,13 +1614,19 @@ mod tests {
                 apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))),
                 Err(E::LocksInactive)
             );
+            // No lane B member can lock, so the block is provisional - and
+            // a producer that leaves the flag off is refused: an unlocked
+            // block never passes as a locked one.
             let plain = view(&l, 3, 3, None);
-            assert_eq!(plain.lane_flags, F(0));
-            assert_eq!(apply(&mut l, &plain, None), Ok(None));
-            let mut flagged = plain;
-            flagged.lane_flags = F(F::PROVISIONAL);
+            assert_eq!(plain.lane_flags, F(F::PROVISIONAL));
+            assert_eq!(
+                apply(&mut l, &plain, None),
+                Ok(Some(LockStatus::Provisional))
+            );
+            let mut unflagged = plain;
+            unflagged.lane_flags = F(0);
             assert!(matches!(
-                apply(&mut l, &flagged, None),
+                apply(&mut l, &unflagged, None),
                 Err(E::StatusFlags(_))
             ));
         }
