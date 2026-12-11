@@ -236,10 +236,6 @@ pub enum ChainCommand {
         count: u32,
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
-    BudGetContent {
-        receipt: crate::bud::view::PaidViewReceipt,
-        reply: oneshot::Sender<Result<Vec<u8>, crate::bud::view::ViewBudError>>,
-    },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
@@ -316,9 +312,7 @@ pub enum ChainCommand {
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
-    GetDomainCommitmentsWithGarden(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
-    GetConsensusDomainsWithGarden(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -1449,19 +1443,6 @@ impl ChainHandle {
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
-    /// G8 paid public fallback decode via the chain actor's verified symbol store.
-    pub async fn bud_get_content(
-        &self,
-        receipt: crate::bud::view::PaidViewReceipt,
-    ) -> Result<Result<Vec<u8>, crate::bud::view::ViewBudError>, &'static str> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ChainCommand::BudGetContent { receipt, reply })
-            .await
-            .map_err(|_| "B.U.D. chain actor is unavailable")?;
-        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
-    }
-
     /// Resolve a registered validator's 32-byte Ed25519 transport peer key.
     ///
     /// # Errors
@@ -1784,18 +1765,6 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// Canonical in-block domain commitments merged with this node's local
-    /// Garden commitments. Served only on the operator RPC listener so
-    /// public RPC callers never observe node-local Gardens.
-    pub async fn get_domain_commitments_with_garden(&self) -> Vec<crate::domain::DomainCommitment> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetDomainCommitmentsWithGarden(tx))
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
     /// Query the latest committed height of `domain_id`.
     ///
     /// # Errors
@@ -1832,18 +1801,6 @@ impl ChainHandle {
     pub async fn get_consensus_domains(&self) -> Vec<crate::domain::ConsensusDomain> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetConsensusDomains(tx)).await;
-        rx.await.unwrap_or_default()
-    }
-
-    /// Canonical in-block domains merged with this node's local Garden
-    /// domains. Operator-only callers such as `GardenBudlumLink::view` use
-    /// this instead of `get_consensus_domains`, which serves public RPC.
-    pub async fn get_consensus_domains_with_garden(&self) -> Vec<crate::domain::ConsensusDomain> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetConsensusDomainsWithGarden(tx))
-            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -3288,12 +3245,9 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
                 ChainCommand::GetBudObjectRecord(key, tx) => {
-                    let record = self
-                        .blockchain
-                        .state
-                        .bud
-                        .object(&key)
-                        .map(|entry| entry.record.clone());
+                    // A shared borrow: the lookup cannot write the registry.
+                    let registry = &self.blockchain.state.bud;
+                    let record = registry.object(&key).map(|entry| entry.record.clone());
                     let _ = tx.send(record);
                 }
                 ChainCommand::GetBud(query, tx) => {
@@ -3378,10 +3332,6 @@ impl ChainActor {
                         });
                     let _ = reply.send(res);
                 }
-                ChainCommand::BudGetContent { receipt, reply } => {
-                    let res = self.blockchain.decode_bud_paid_content(&receipt);
-                    let _ = reply.send(res);
-                }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
                     let record = self
                         .blockchain
@@ -3438,8 +3388,10 @@ impl ChainActor {
                     ));
                 }
                 ChainCommand::GetBoundAccounts(hub, tx) => {
+                    // A shared borrow: the lookup cannot write the registry.
+                    let identity = &self.blockchain.state.identity;
                     let _ = tx.send(crate::registry::account_binding::accounts_json(
-                        self.blockchain.state.identity.account_bindings(),
+                        identity.account_bindings(),
                         self.blockchain.chain_id,
                         &hub,
                     ));
@@ -3475,13 +3427,9 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.ldf_trust());
                 }
                 ChainCommand::GetAuthPolicy(address, tx) => {
-                    let _ = tx.send(
-                        self.blockchain
-                            .state
-                            .auth_policies
-                            .policy(&address)
-                            .cloned(),
-                    );
+                    // A shared borrow: the lookup cannot write the registry.
+                    let policies = &self.blockchain.state.auth_policies;
+                    let _ = tx.send(policies.policy(&address).cloned());
                 }
                 ChainCommand::GetLdfExportProof(height, profile, tx) => {
                     let _ = tx.send(self.blockchain.ldf_export_proof(height, profile));
@@ -3579,16 +3527,10 @@ impl ChainActor {
                             .commitments_for_global_block(),
                     );
                 }
-                ChainCommand::GetDomainCommitmentsWithGarden(tx) => {
-                    let _ = tx.send(self.blockchain.domain_commitments_with_garden());
-                }
                 ChainCommand::GetConsensusDomains(tx) => {
                     // Public RPC (`bud_getConsensusDomains`) reads canonical
                     // in-block domains only.
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
-                }
-                ChainCommand::GetConsensusDomainsWithGarden(tx) => {
-                    let _ = tx.send(self.blockchain.consensus_domains_with_garden());
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));
@@ -4077,7 +4019,9 @@ impl ChainActor {
                     );
                 }
                 ChainCommand::SchemeRegistry { response } => {
-                    let _ = response.send(self.blockchain.state.scheme_registry.clone());
+                    // A shared borrow: the registry is copied out, never written.
+                    let registry = &self.blockchain.state.scheme_registry;
+                    let _ = response.send(registry.clone());
                 }
                 ChainCommand::IdentityResolve { subject, response } => {
                     // The epoch travels with the record so liveness is

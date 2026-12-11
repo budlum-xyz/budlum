@@ -198,7 +198,7 @@ const TX_WIRE_VERSION: u32 = 2;
 /// the shared decoder above, which additionally bounds collection count hints.
 const MAX_WIRE_NESTED_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn decode_bounded_json<T: serde::de::DeserializeOwned>(
+fn decode_bounded_json<T: serde::de::DeserializeOwned>(
     data: &[u8],
     what: &str,
 ) -> Result<T, String> {

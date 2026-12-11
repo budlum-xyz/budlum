@@ -104,15 +104,6 @@ data = "bud"
 phase = "base"
 
 [[module]]
-tag = "unification_v1"
-state = "unification"
-doors = []
-written_by = "the block transition: the unified view of every domain's finality"
-finality = "final"
-data = "none"
-phase = "base"
-
-[[module]]
 tag = "bns_v1"
 state = "bns_registry"
 doors = [

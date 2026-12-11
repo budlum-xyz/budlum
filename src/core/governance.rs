@@ -409,7 +409,7 @@ pub enum ProposalType {
 
 /// The least number of epochs between opening a forward-dated scheme
 /// retirement and its cutoff.
-pub const SCHEME_CUTOFF_MIN_LEAD_EPOCHS: u64 = 100;
+const SCHEME_CUTOFF_MIN_LEAD_EPOCHS: u64 = 100;
 
 /// A forward-dated scheme retirement written by an executed decision and
 /// waiting for its epoch.
@@ -430,7 +430,7 @@ pub struct ScheduledSchemeCutoff {
 /// # Errors
 ///
 /// A message naming the first rule the step breaks.
-pub fn validate_scheme_step(
+fn validate_scheme_step(
     scheme: u16,
     to: u8,
     cutoff_epoch: Option<u64>,
@@ -559,9 +559,9 @@ impl LaneTotals {
 }
 
 /// The share of each lane's eligible weight a decision needs.
-pub const DECISION_QUORUM_NUMERATOR: u64 = 2;
+const DECISION_QUORUM_NUMERATOR: u64 = 2;
 /// See [`DECISION_QUORUM_NUMERATOR`].
-pub const DECISION_QUORUM_DENOMINATOR: u64 = 3;
+const DECISION_QUORUM_DENOMINATOR: u64 = 3;
 const _: () = assert!(guard::quorum_holds(
     DECISION_QUORUM_NUMERATOR,
     DECISION_QUORUM_DENOMINATOR
@@ -804,17 +804,6 @@ impl GovernanceState {
             .iter()
             .filter(|proposal| proposal.status == ProposalStatus::Active)
             .count()
-    }
-
-    #[must_use]
-    pub fn has_non_default_state(&self) -> bool {
-        !self.proposals.is_empty()
-            || self.next_proposal_id != 0
-            || !self.proposer_epoch_count.is_empty()
-            || self.constitution.has_non_default_updates()
-            || !self.applied_domain_unfreezes.is_empty()
-            || !self.consumed_slash_evidence.is_empty()
-            || !self.scheduled_scheme_cutoffs.is_empty()
     }
 
     #[must_use]
@@ -1074,6 +1063,15 @@ impl GovernanceState {
             .ok_or_else(|| "Proposal end_epoch overflow".to_string())?;
 
         let id = self.next_proposal_id;
+        // Checked before anything is written. `+= 1` at `u64::MAX` panics,
+        // and the release profile pins overflow checks under panic=abort, so
+        // every node executing the proposal would abort on it: a halt, not a
+        // refusal. A wrapping step would instead point old ballots, which
+        // name a proposal by its id alone, at new proposals.
+        let next_proposal_id = self
+            .next_proposal_id
+            .checked_add(1)
+            .ok_or_else(|| "Proposal id space is exhausted".to_string())?;
         let mut proposal = Proposal::new(id, proposer, p_type, current_epoch, duration);
         // Every proposal type gets a delay.
         //
@@ -1092,7 +1090,7 @@ impl GovernanceState {
                 .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?,
         );
         self.proposals.push(proposal);
-        self.next_proposal_id += 1;
+        self.next_proposal_id = next_proposal_id;
         // Increment only after proposal creation succeeds; the next submission
         // Observes the escalated fee multiplier.
         let count = self
@@ -1512,6 +1510,28 @@ mod tests {
     /// here: they stay `Passed` so `advance_epoch` can find and execute them,
     /// and they yield no action, so the executor cannot apply them a second
     /// time.
+    /// The last proposal id is issued once; the counter never wraps back
+    /// onto ids that old ballots name.
+    #[test]
+    fn the_proposal_counter_refuses_to_wrap() {
+        let proposer = Address::from([1u8; 32]);
+        let mut gov = GovernanceState {
+            next_proposal_id: u64::MAX - 1,
+            ..GovernanceState::default()
+        };
+        let last = gov
+            .create_proposal(proposer, ProposalType::ChangeBaseFee(5), 0, 10)
+            .expect("the last id is issued");
+        assert_eq!(last, u64::MAX - 1);
+        assert_eq!(gov.next_proposal_id, u64::MAX);
+        let before = gov.proposals.len();
+        assert!(gov
+            .create_proposal(proposer, ProposalType::ChangeBaseFee(6), 0, 10)
+            .is_err());
+        assert_eq!(gov.proposals.len(), before);
+        assert_eq!(gov.next_proposal_id, u64::MAX);
+    }
+
     #[test]
     fn proposals_the_account_state_applies_stay_passed_here() {
         let proposer = Address::from([1u8; 32]);

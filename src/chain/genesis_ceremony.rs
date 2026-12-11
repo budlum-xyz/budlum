@@ -52,7 +52,7 @@ pub struct WorkMemberRecord {
 impl WorkMemberRecord {
     /// The genesis entry this record contributes.
     #[must_use]
-    pub fn genesis_member(&self) -> crate::chain::genesis::GenesisWorkMember {
+    fn genesis_member(&self) -> crate::chain::genesis::GenesisWorkMember {
         crate::chain::genesis::GenesisWorkMember {
             address: self.address,
             lane_key: self.lane_key.clone(),

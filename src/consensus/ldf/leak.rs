@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use super::lanes::LaneSet;
 use super::params::LdfParams;
 
+/// This constant is exposed for the tests in `src/consensus/ldf/certificate.rs`, `src/tests/ldf_scenarios.rs`.
+///
 /// Checkpoints over which an absent member's weight melts to zero.
 pub const LEAK_SPAN_CHECKPOINTS: u64 = 64;
 
@@ -51,7 +53,8 @@ pub fn apply_leak(
 /// The first `missed` count at which the members in `present` reach two
 /// thirds of the leaked set, if they ever do.
 #[must_use]
-pub fn quorum_returns_at(
+#[cfg(test)]
+pub(crate) fn quorum_returns_at(
     set: &LaneSet,
     present: &BTreeSet<[u8; 32]>,
     params: &LdfParams,

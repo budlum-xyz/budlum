@@ -40,18 +40,6 @@ pub const fn domain_quantum_class(kind: &crate::domain::types::ConsensusKind) ->
     }
 }
 
-/// The weakest class among the given consensus kinds. With no domain at all
-/// only the hub's own LDF finality stands behind the chain, and it signs with
-/// hash signatures: hash.
-pub fn weakest_domain_class<'a>(
-    kinds: impl Iterator<Item = &'a crate::domain::types::ConsensusKind>,
-) -> QuantumClass {
-    kinds
-        .map(domain_quantum_class)
-        .min()
-        .unwrap_or(QuantumClass::Hash)
-}
-
 impl QuantumClass {
     /// The lowercase name the profile prints.
     #[must_use]
@@ -307,8 +295,13 @@ mod tests {
             ),
             (ObservedScheme::Secp256k1, QuantumClass::Classical),
             (
-                ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
                 QuantumClass::Lattice,
+            ),
+            // A burned identifier has no row in the table: it earns no credit.
+            (
+                ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                QuantumClass::Classical,
             ),
             (
                 ObservedScheme::Scheme(SchemeId::SLH_DSA_SHAKE_256S),
@@ -339,7 +332,7 @@ mod tests {
     fn counts_accumulate_and_the_class_is_the_weakest() {
         let mut facts = CryptoFacts::new();
         assert_eq!(facts.quantum_class(), None);
-        facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
+        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_87));
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));

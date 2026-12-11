@@ -64,7 +64,7 @@ pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 /// SHA3-256 reference backend (NIST FIPS 202). M1's only backend; since M2
 /// this is cross-check 1 for the differential battery.
 ///
-/// Exposed for the differential audit battery; the canonical backend is
+/// This backend is exposed for the differential audit battery; the canonical backend is
 /// SHAKE-256 and this stays as its cross-check.
 pub struct Sha3_256Hash;
 

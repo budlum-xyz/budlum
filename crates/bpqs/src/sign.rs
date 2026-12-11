@@ -263,7 +263,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     /// *unknown* and `sign_at_height` refuses until the caller supplies it
     /// through [`BpqsSigner::resume`] (or declares a never-minted device with
     /// [`BpqsSigner::fresh_device`]).
-    pub fn ceremonial_keygen(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BpqsError> {
+    fn ceremonial_keygen(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BpqsError> {
         Self::build_from_seed(root_seed, window, 0)
     }
 
@@ -510,11 +510,11 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         Ok(signer)
     }
 
-    /// The counters a caller must persist before the signer is dropped.
-    ///
-    /// Sorted by leaf, so the same device produces the same bytes on every
-    /// export and a caller can commit them as part of a ceremony log.
-    pub fn epoch_counts(&self) -> Vec<(u32, u32)> {
+    /// The per-epoch counters, sorted by leaf. Tests read them; a validator
+    /// does not persist them, it restarts from the chain log
+    /// ([`Self::from_chain_log`]), which every node shares.
+    #[cfg(test)]
+    fn epoch_counts(&self) -> Vec<(u32, u32)> {
         self.per_epoch_counts
             .iter()
             .map(|(epoch, used)| (*epoch, *used))
@@ -619,6 +619,8 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     }
 }
 
+/// This function is exposed for the crate's tests and the `bench_differential` example, through the root re-export.
+///
 /// The root-key-only ceremony entry point: builds the signer, returns its
 /// public anchor, drops the tree. Callers that only need a keybook entry use
 /// this.

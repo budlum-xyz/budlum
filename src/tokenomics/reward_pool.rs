@@ -312,6 +312,7 @@ pub fn pay_epoch(
     state: &mut crate::core::account::AccountState,
     schedule: &RewardPoolSchedule,
     closed_epoch: u64,
+    chain_id: u64,
 ) -> u64 {
     if schedule.validate().is_err() {
         return 0;
@@ -341,7 +342,7 @@ pub fn pay_epoch(
     let mut payouts = reward_for_epoch(*schedule, closed_epoch, pool_balance, &eligible);
     // The work lane's share of the consensus payout, by the work
     // credit its members earned with locks this epoch.
-    let mut paid = pay_work_lane_share(state, &mut payouts);
+    let mut paid = pay_work_lane_share(state, &mut payouts, chain_id);
     for (address, raw_amount) in payouts {
         let remaining_pool = pool_balance.saturating_sub(paid);
         let amount = raw_amount.min(remaining_pool);
@@ -423,6 +424,7 @@ pub fn pay_epoch(
 fn pay_work_lane_share(
     state: &mut crate::core::account::AccountState,
     payouts: &mut [(Address, u64)],
+    chain_id: u64,
 ) -> u64 {
     let credited: Vec<([u8; 32], u128)> = state
         .settlement
@@ -439,7 +441,8 @@ fn pay_work_lane_share(
     if total_credit == 0 {
         return 0;
     }
-    let bps = crate::consensus::ldf::params::LdfParams::testnet().work_share_of_consensus_bps;
+    let bps =
+        crate::consensus::ldf::params::LdfParams::for_chain(chain_id).work_share_of_consensus_bps;
     let mut work_total = 0u64;
     for (_, amount) in payouts.iter_mut() {
         let cut = u64::try_from(crate::consensus::ldf::lock::penalty(
@@ -471,6 +474,9 @@ fn pay_work_lane_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The testnet chain: the profile these payouts were measured under.
+    const TEST_CHAIN_ID: u64 = 45_261;
 
     fn addr(byte: u8) -> Address {
         Address::from([byte; 32])
@@ -636,7 +642,7 @@ mod tests {
             + state.get_balance(&addr(1))
             + state.get_balance(&addr(2))
             + state.get_balance(&addr(3));
-        let paid = pay_epoch(&mut state, &schedule, 0);
+        let paid = pay_epoch(&mut state, &schedule, 0, TEST_CHAIN_ID);
         // The epoch budget is 10 BUD; the consensus share of it is 4 BUD.
         assert_eq!(paid, bud(4));
         // 3:1 by stake; the jailed validator is paid nothing.
@@ -678,7 +684,7 @@ mod tests {
         };
         // The epoch budget is 1,100; the consensus share of it is 440, and the
         // other 660 stay in the pool.
-        assert_eq!(pay_epoch(&mut state, &schedule, 1), 440);
+        assert_eq!(pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID), 440);
         // The delegated share is 40; 10% is commission, so the validator
         // receives its 400 self share plus 4. The delegator's 36 is a
         // claimable debt until the delegator signs a claim.
@@ -727,7 +733,7 @@ mod tests {
             reward_pool_start_epoch: 0,
         };
         // The consensus share of the 1,100 budget is 440.
-        assert_eq!(pay_epoch(&mut state, &schedule, 0), 440);
+        assert_eq!(pay_epoch(&mut state, &schedule, 0, TEST_CHAIN_ID), 440);
         // No commission was in force for epoch 0, so the whole delegated
         // share of 40 is the delegator's claim and the validator keeps 400.
         assert_eq!(state.get_balance(&validator), 400);
@@ -742,7 +748,7 @@ mod tests {
         let balance = state.get_balance(&pool);
         let account = state.get_or_create(&pool);
         account.balance = 0;
-        assert_eq!(pay_epoch(&mut state, &schedule, 0), 0);
+        assert_eq!(pay_epoch(&mut state, &schedule, 0, TEST_CHAIN_ID), 0);
         assert_eq!(state.get_balance(&addr(1)), 0);
         assert!(balance > 0);
     }
@@ -822,7 +828,7 @@ mod tests {
         // validator's own stake is 500 while its delegators still hold 5,000,
         // so an uncapped split would hand the delegators 2,000 and mint 1,800
         // atoms that the pool never held.
-        let paid = pay_epoch(&mut state, &schedule, 1);
+        let paid = pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID);
         assert_eq!(paid, 200);
         assert_eq!(state.get_balance(&validator), 20);
         assert_eq!(state.registry.claimable_reward(delegator, validator), 180);
@@ -854,7 +860,7 @@ mod tests {
         };
         let producer_before = state.get_balance(&producer);
         let idler_before = state.get_balance(&idler);
-        let paid = pay_epoch(&mut state, &schedule, 1);
+        let paid = pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID);
         assert!(paid > 0, "the serving seat is paid");
         assert!(
             state.get_balance(&producer) > producer_before,
@@ -869,7 +875,7 @@ mod tests {
         // Serving the next epoch clears the streak and restores the share.
         state.liveness.record_epoch(2, &expected, |_| true, &params);
         let idler_mid = state.get_balance(&idler);
-        pay_epoch(&mut state, &schedule, 2);
+        pay_epoch(&mut state, &schedule, 2, TEST_CHAIN_ID);
         assert!(
             state.get_balance(&idler) > idler_mid,
             "participation resumes the payout"

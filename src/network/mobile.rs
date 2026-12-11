@@ -72,7 +72,8 @@ impl BatteryStatus {
     }
 
     #[must_use]
-    pub const fn critical() -> Self {
+    #[cfg(test)]
+    const fn critical() -> Self {
         Self {
             level_pct: 5,
             charging: false,

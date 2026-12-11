@@ -233,14 +233,6 @@ impl SaleFlow {
             payouts: [first, second],
         }
     }
-
-    /// The atoms escrow pays out in all.
-    #[must_use]
-    pub fn paid_out(&self) -> u64 {
-        self.payouts
-            .iter()
-            .fold(0u64, |sum, (_, atoms)| sum.saturating_add(*atoms))
-    }
 }
 
 /// Why a sale step was refused.
@@ -345,7 +337,7 @@ pub struct SaleBook {
 }
 
 impl SaleBook {
-    /// Whether the book holds nothing.
+    /// Whether the book has no listing, sale or lock.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listings.is_empty() && self.sales.is_empty() && self.locks.is_empty()
@@ -758,11 +750,13 @@ impl SaleBook {
         }
         for (id, s) in &self.sales {
             let stage = match &s.stage {
-                Stage::AwaitingKey { answer_by } => [&[0u8][..], &answer_by.to_le_bytes()].concat(),
+                Stage::AwaitingKey { answer_by } => {
+                    [[0u8].as_slice(), &answer_by.to_le_bytes()].concat()
+                }
                 Stage::KeyPosted {
                     masked_key,
                     dispute_until,
-                } => [&[1u8][..], masked_key, &dispute_until.to_le_bytes()].concat(),
+                } => [[1u8].as_slice(), masked_key, &dispute_until.to_le_bytes()].concat(),
                 Stage::AwaitingBoard => vec![2u8],
             };
             fold(&[

@@ -22,29 +22,35 @@
 /// The longest context FIPS 204 and FIPS 205 accept, in bytes.
 pub const MAX_CONTEXT_LEN: usize = 255;
 
+/// This constant is exposed for the tests in `src/tests/regression_ops_crypto.rs`.
+///
 /// Retired with the composite transaction. Kept for the frozen table indices.
 pub const TX_V7: &[u8] = b"BDLM/TX/V7";
 /// Retired with the composite multisig transaction. Kept for the frozen table
 /// indices.
-pub const TX_V8: &[u8] = b"BDLM/TX/V8";
+const TX_V8: &[u8] = b"BDLM/TX/V8";
 /// Block.
 pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
 /// Retired with the quorum certificate blob. Kept for the frozen table
 /// indices.
-pub const QC_V2: &[u8] = b"BDLM/QC/V2";
+const QC_V2: &[u8] = b"BDLM/QC/V2";
 /// Retired with the handoff certificate. Kept for the frozen table indices.
-pub const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
+const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
 /// Retired with the PQ anchor. The slot stays in the frozen table so the
 /// table indices of the golden vectors do not move.
-pub const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
+const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// Retired with the Root Seal. Kept for the frozen table indices.
 pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
 /// Retired with the cold committee. Kept for the frozen table indices.
-pub const COLD_V1: &[u8] = b"BDLM/COLD/V1";
+const COLD_V1: &[u8] = b"BDLM/COLD/V1";
+/// This constant is exposed for the tests in `src/crypto/pkcs11.rs`.
+///
 /// Evidence.
 pub const EVIDENCE_V2: &[u8] = b"BDLM/EVIDENCE/V2";
 /// Snapshot manifest.
-pub const SNAPSHOT_V2: &[u8] = b"BDLM/SNAPSHOT/V2";
+const SNAPSHOT_V2: &[u8] = b"BDLM/SNAPSHOT/V2";
 /// `PoA` authority signature.
 pub const POA_V2: &[u8] = b"BDLM/POA/V2";
 /// Storage deal and channel.
@@ -55,17 +61,17 @@ pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 /// Identity registry.
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 /// Peer identity.
-pub const PEER_V1: &[u8] = b"BDLM/PEER/V1";
+const PEER_V1: &[u8] = b"BDLM/PEER/V1";
 /// Retired with the composite recovery key; the account policy root key signs
 /// under [`AUTH_POLICY_V1`]. Kept for the frozen table indices.
-pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
+const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
 /// Retired with the reseal certificate. Kept for the frozen table indices.
-pub const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
+const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
 /// Release signature.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
@@ -73,9 +79,9 @@ pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
 /// V5 user transaction (ML-DSA-87 alone). Devnet only: `TxV7` replaces it.
 pub const TX_V5: &[u8] = b"BDLM/TX/V5";
 /// V6 threshold multisig transaction. Devnet only: `TxV8` replaces it.
-pub const TX_V6: &[u8] = b"BDLM/TX/V6";
+const TX_V6: &[u8] = b"BDLM/TX/V6";
 /// Guardian vote on a wallet recovery proposal.
-pub const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
+const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
 /// Private transfer authorization.
 pub const PRIVATE_TRANSFER_V1: &[u8] = b"BDLM/PRIVATE_TRANSFER/V1";
 /// Key file pairing probe and HSM key binding message.
@@ -110,7 +116,7 @@ pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
 pub const DATA_PURCHASE_V1: &[u8] = b"BDLM/DATA_PURCHASE/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
-pub const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
+const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
 /// An address owner's policy signature binding the address to a Budlum
 /// identity (`wallet::identity_profile::LinkedAccountClaim`).
 pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
@@ -158,6 +164,8 @@ pub const ACCOUNT_POLICY: [&[u8]; 8] = [
     DATA_PURCHASE_V1,
 ];
 
+/// This constant is exposed for the tests in `src/crypto/primitives.rs` and for library users through the re-export in `src/crypto/domain_tags.rs`.
+///
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
     TX_V7,

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 /// Seats one work-lane member can hold in the committee.
 pub const WORK_SEATS_PER_VALIDATOR: u32 = 2;
 /// The deep lock interval in seconds.
-pub const DEEP_LOCK_INTERVAL_SECS: u64 = 3_600;
+const DEEP_LOCK_INTERVAL_SECS: u64 = 3_600;
 /// Validators each lane needs at the network launch.
 pub const MIN_LANE_VALIDATORS: usize = 8;
 
@@ -212,9 +212,8 @@ impl LdfParams {
             ("work share of consensus", self.work_share_of_consensus_bps),
             ("overlap cap", self.overlap_cap_bps),
         ] {
-            if bps > 10_000 {
-                return Err(format!("the {name} ({bps}) is at most 10000 basis points"));
-            }
+            crate::core::constitution::guard::check_bounds(name, u64::from(bps), 0, 10_000)
+                .map_err(|violation| violation.to_string())?;
         }
         if self.echo_stale_checkpoints == 0 || self.leak_start_checkpoints == 0 {
             return Err("the stale and leak bounds are positive".into());

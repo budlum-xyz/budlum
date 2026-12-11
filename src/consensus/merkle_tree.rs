@@ -132,7 +132,7 @@ pub fn merkle_parent_layer(
 /// with a single-node layer (proved by the Kani harness
 /// `merkle_tree_terminates_with_a_single_root`).
 #[must_use]
-pub fn merkle_layers(
+fn merkle_layers(
     leaves: &[[u8; 32]],
     combine: fn(&[u8; 32], &[u8; 32]) -> [u8; 32],
     promote: fn(&[u8; 32]) -> [u8; 32],

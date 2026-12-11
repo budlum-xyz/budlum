@@ -1484,7 +1484,7 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "doge-pop-mainnet";
@@ -1527,7 +1527,6 @@ mod tests {
 
     struct PopTestSigner {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         bond: u64,
     }
 
@@ -1535,7 +1534,6 @@ mod tests {
         fn new(seed: u8, bond: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: DisabledSignatureProfile::generate(),
                 bond,
             }
         }
@@ -1544,7 +1542,9 @@ mod tests {
             PopAnchorSigner {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 bond_weight: self.bond,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                // The post-quantum co-signature profile is retired: signers
+                // pin no key in it.
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1552,10 +1552,7 @@ mod tests {
             PopSignature {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1713,11 +1710,11 @@ mod tests {
         assert_eq!(att.height, 88_000);
         assert_eq!(att.state_root, [0x51; 32]);
         assert_eq!(att.attested_event_root, Some([0x53; 32]));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 total_weight: 1_600,
                 slashable: true,
                 ..

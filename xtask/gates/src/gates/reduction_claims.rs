@@ -66,10 +66,19 @@ fn one_unit_paragraph(text: &str) -> Option<String> {
 }
 
 /// Parse the JSON row of the corpus table: `| JSON ... | <files_pct> | <bytes_pct> | ...`.
+///
+/// The row is the one whose first cell names the JSON class. Another table
+/// that mentions JSON further into a cell (a measurement of a JSON post, say)
+/// is not the corpus row.
 fn json_row_ratio(text: &str) -> Option<(f64, f64)> {
-    let line = text
-        .lines()
-        .find(|l| l.trim_start().starts_with('|') && l.contains("JSON"))?;
+    let line = text.lines().find(|l| {
+        let row = l.trim_start();
+        row.starts_with('|')
+            && row
+                .split('|')
+                .nth(1)
+                .is_some_and(|cell| cell.trim_start().starts_with("JSON"))
+    })?;
     let cells: Vec<&str> = line.split('|').collect();
     // cells[0] empty, cells[1]="JSON", cells[2]=files%, cells[3]=bytes%
     if cells.len() < 5 {
@@ -192,6 +201,16 @@ pub fn self_test() -> Result<String, String> {
     if run(&dir).is_ok() {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(String::from("canary: a single-unit paragraph passed"));
+    }
+    // A measurement table above the corpus that mentions JSON inside a cell is
+    // not the corpus row.
+    let earlier = format!("| A 146-byte JSON post | 35 bytes | test |\n\n{good}");
+    std::fs::write(dir.join(DOC), earlier).map_err(|e| e.to_string())?;
+    if run(&dir).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: a table that mentions JSON in a cell hid the corpus row",
+        ));
     }
     if has_number("factor 1447 here", "447") || !has_number("factor 447.", "447") {
         let _ = std::fs::remove_dir_all(&dir);

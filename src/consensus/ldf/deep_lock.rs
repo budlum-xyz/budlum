@@ -4,8 +4,8 @@
 //! Every [`super::params::LdfParams::deep_lock_interval`] blocks (3,600 s:
 //! 1,200 testnet blocks, 600 mainnet blocks) the LDF certificate of that
 //! checkpoint becomes a deep lock. Its lane A and lane B signatures are not
-//! pruned with the witness window: they are archived as a public B.U.D.
-//! object ([`DeepLock::archive_bytes`]) and are the local proof of history.
+//! pruned with the witness window: the node keeps them as its local proof of
+//! history.
 //!
 //! # Bridge rule
 //!
@@ -155,12 +155,6 @@ impl DeepLock {
         }
         Ok(verified)
     }
-
-    /// The bytes of the public B.U.D. object that archives this deep lock.
-    #[must_use]
-    pub fn archive_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -206,7 +200,6 @@ mod tests {
         };
         second.verify(20, &l.a, &l.b, P, Some(prev)).unwrap();
         assert_ne!(first.digest(), second.digest());
-        assert!(!second.archive_bytes().is_empty());
     }
 
     #[test]

@@ -24,15 +24,17 @@ use zeroize::Zeroizing;
 /// The domain tag of the message representative.
 const AUTHORITY_TAG: &[u8] = b"BDLM_AUTHORITY_SIG_V1";
 /// The Ed25519 public key length.
-pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
 /// The Ed25519 signature length.
-pub const ED25519_SIGNATURE_LEN: usize = 64;
+const ED25519_SIGNATURE_LEN: usize = 64;
 /// The ML-DSA-87 public key length.
 pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// The ML-DSA-87 signature length.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 /// The encoded public key length.
 pub const PUBLIC_KEY_LEN: usize = ED25519_PUBLIC_KEY_LEN + ML_DSA_87_PUBLIC_KEY_LEN;
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// The encoded signature length.
 pub const SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_87_SIGNATURE_LEN;
 
@@ -72,7 +74,7 @@ fn put(hasher: &mut Sha3_256, bytes: &[u8]) {
 
 /// The message representative both halves sign.
 #[must_use]
-pub fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
+fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     put(&mut hasher, AUTHORITY_TAG);
     put(&mut hasher, ctx);

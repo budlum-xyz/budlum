@@ -40,17 +40,17 @@ use crate::settlement::registries::{FactId, FactKind};
 pub type SwapId = [u8; 32];
 
 /// The shortest window a swap may give its counterparty, in hub blocks.
-pub const MIN_SWAP_WINDOW_BLOCKS: u64 = 10;
+const MIN_SWAP_WINDOW_BLOCKS: u64 = 10;
 
 /// The longest window, in hub blocks: a swap cannot hold value for longer.
-pub const MAX_SWAP_WINDOW_BLOCKS: u64 = 1_000_000;
+const MAX_SWAP_WINDOW_BLOCKS: u64 = 1_000_000;
 
 /// The secret's length: Bitcoin hash-lock scripts pin it with `OP_SIZE 32`
 /// so a longer secret cannot make the other side's claim unspendable.
-pub const SWAP_SECRET_LEN: usize = 32;
+const SWAP_SECRET_LEN: usize = 32;
 
 /// Open swaps a single opener may hold at once.
-pub const MAX_OPEN_SWAPS_PER_OPENER: usize = 64;
+const MAX_OPEN_SWAPS_PER_OPENER: usize = 64;
 
 /// The swap id `opener` gets for `salt`.
 #[must_use]
@@ -58,6 +58,8 @@ pub fn swap_id(opener: &Address, salt: &[u8; 32]) -> SwapId {
     hash_fields_bytes(&[b"BDLM_SWAP_ID_V1", opener.as_bytes(), salt])
 }
 
+/// This type is exposed for readers of the `payment` field(s) that carry it.
+///
 /// The payment the opener wants on the other chain: a fact of `domain`
 /// whose value hash is `value_hash`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

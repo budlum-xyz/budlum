@@ -13,10 +13,10 @@
 //!
 //! | Tier | Cadence | Subject | First leg | Second leg |
 //! |---|---|---|---|---|
-//! | T0 | every block | the proposal | lane A proposer | lane B lock leader (LMS) — [`lock`] |
-//! | T1 | every checkpoint | the checkpoint | 2/3 of lane A | 2/3 of the lane B committee — [`certificate`] |
-//! | T2 | hourly | the deep lock | the same certificate, kept forever | plus the bridge rule — [`deep_lock`] |
-//! | grade | per checkpoint | echo | — | another domain's own finality — [`echo`] |
+//! | T0 | every block | the proposal | lane A proposer | lane B lock leader (LMS) - [`lock`] |
+//! | T1 | every checkpoint | the checkpoint | 2/3 of lane A | 2/3 of the lane B committee - [`certificate`] |
+//! | T2 | hourly | the deep lock | the same certificate, kept forever | plus the bridge rule - [`deep_lock`] |
+//! | grade | per checkpoint | echo | - | another domain's own finality - [`echo`] |
 //!
 //! This module holds the LDF state the chain commits:
 //!
@@ -70,7 +70,7 @@ use crate::core::module_tree::{empty_root, KeyedMerkle};
 /// How many LDF certificates, lock records and echo attestations the state
 /// keeps. Older ones stay committed through the `prev_ldf_root` chain of
 /// the headers.
-pub const LDF_WINDOW: usize = 64;
+const LDF_WINDOW: usize = 64;
 
 fn empty_lane_a() -> LaneSet {
     LaneSet::new(Lane::A)
@@ -94,6 +94,7 @@ pub struct LdfState {
     /// The committee that signed the latest deep lock.
     pub deep_lock_committee: Option<LaneSet>,
     /// Echo attestations of the window, by `(checkpoint, echo domain)`.
+    #[serde(with = "crate::core::map_keys")]
     pub echoes: BTreeMap<(u64, u32), EchoAttestation>,
     /// The checkpoint block hash of every certificate of the window, by
     /// height: what an echo of that checkpoint must name.
@@ -129,10 +130,12 @@ pub struct LdfState {
     /// spends an epoch at or below it is refused, and a restarted validator
     /// resumes its signer above it.
     #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
     pub lane_a_leaves: BTreeMap<[u8; 32], u64>,
     /// The era handovers: the next-era lane A key each member registered.
     /// The lane A set takes it at the first epoch boundary its era covers.
     #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
     pub lane_a_next: BTreeMap<[u8; 32], sig::LaneKey>,
     /// The HCLE reveal digests later epoch seeds read
     /// ([`crate::consensus::epoch_seed`]).
@@ -144,6 +147,8 @@ pub struct LdfState {
     pub epoch_seed: [u8; 32],
 }
 
+/// This type is exposed for readers of the `pending_deep_lock` field(s) that carry it.
+///
 /// A certified deep lock checkpoint waiting for its deep lock record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDeepLock {
@@ -251,6 +256,8 @@ impl Default for LdfState {
     }
 }
 
+/// This type is exposed for the tests in `src/tests/ldf_scenarios.rs`.
+///
 /// Why the LDF state refused a write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LdfError {
@@ -283,6 +290,8 @@ pub struct BlockCertificateView<'a> {
     pub certificate: Option<&'a LdfCertificate>,
 }
 
+/// This type is exposed for callers of `LdfState::apply_block_certificate`, which returns it.
+///
 /// Why the certificate a block carries was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockCertificateError {
@@ -327,6 +336,8 @@ impl std::fmt::Display for BlockCertificateError {
     }
 }
 
+/// This type is exposed for callers of `header_lock_fields`, which name it in their signatures.
+///
 /// The lock fields a producer writes into the next header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderLockFields {
@@ -343,6 +354,8 @@ pub struct HeaderLockFields {
 }
 
 impl LdfState {
+    /// This function is exposed for the tests in `src/settlement/hub_echo.rs`, `src/tests/block_clock.rs` and 2 more.
+    ///
     /// Record the LDF certificate digest of `height` and raise
     /// `final_height`.
     ///
@@ -375,6 +388,8 @@ impl LdfState {
         Ok(())
     }
 
+    /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
+    ///
     /// Verify `cert` against the lanes this state holds, accept its LMS
     /// leaves in `work_lane`, and record it.
     ///
@@ -459,6 +474,8 @@ impl LdfState {
         )
     }
 
+    /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
+    ///
     /// Note a checkpoint that passed without a certificate (feeds the leak).
     pub fn note_missed_checkpoint(&mut self) {
         self.checkpoints_without_quorum = self.checkpoints_without_quorum.saturating_add(1);
@@ -601,7 +618,7 @@ impl LdfState {
     }
 
     /// Record a verified block lock and move the ladder head.
-    pub fn record_lock(&mut self, lock: &BlockLock) {
+    fn record_lock(&mut self, lock: &BlockLock) {
         self.locks.insert(lock.height, lock.record_hash());
         self.ladder = (lock.ladder_index, lock.ladder_value);
         while self.locks.len() > LDF_WINDOW {
@@ -703,7 +720,7 @@ impl LdfState {
 
     /// The root of the window's checkpoint hashes.
     #[must_use]
-    pub fn checkpoint_hashes_root(&self) -> [u8; 32] {
+    fn checkpoint_hashes_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(b"BDLM_LDF_CHECKPOINT_HASHES_V1");
         for (height, hash) in &self.checkpoint_hashes {
             tree.insert(height.to_be_bytes().to_vec(), *hash);
@@ -718,15 +735,6 @@ impl LdfState {
             lane_a: self.lane_a.root(),
             lane_b: self.committee.root(),
         }
-    }
-
-    /// The set commitments the last checkpoint block of an epoch carries:
-    /// `(next_validator_set_hash, next_lane_set_root)`. The first is the
-    /// lane A seat table root, the second commits both lane roots. A light
-    /// client follows a set change by these two values.
-    #[must_use]
-    pub fn next_set_commitments(&self) -> ([u8; 32], [u8; 32]) {
-        set_commitments(&self.lane_a, &self.committee, &self.committee_seats)
     }
 
     /// The sets the last checkpoint of the epoch at `checkpoint` commits:
@@ -760,6 +768,7 @@ impl LdfState {
         } else {
             derived_lane_a
         };
+        let lane_a = lanes::without_shared_members(lane_a, &committee);
         if lane_a.is_empty() && committee.is_empty() {
             return None;
         }
@@ -839,6 +848,8 @@ impl LdfState {
         !self.committee_seats.is_empty() && !self.committee.is_empty()
     }
 
+    /// This function is exposed for the tests in `src/tests/grind_resistant_selection.rs`.
+    ///
     /// The randomness that orders lock leaders: the HCLE seed of the
     /// current epoch. No block content enters it, so a proposer cannot move
     /// the order by choosing what its block holds.
@@ -864,7 +875,7 @@ impl LdfState {
 
     /// The height of the latest locked block, if any.
     #[must_use]
-    pub fn last_locked_height(&self) -> Option<u64> {
+    fn last_locked_height(&self) -> Option<u64> {
         self.locks.keys().next_back().copied()
     }
 
@@ -1162,7 +1173,7 @@ impl LdfState {
 
     /// The lock window root.
     #[must_use]
-    pub fn lock_root(&self) -> [u8; 32] {
+    fn lock_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(b"BDLM_LOCK_WINDOW_V1");
         for (height, hash) in &self.locks {
             tree.insert(height.to_be_bytes().to_vec(), *hash);

@@ -9,7 +9,7 @@
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// The shared secret's length.
-pub const SECRET_LEN: usize = 32;
+const SECRET_LEN: usize = 32;
 
 /// One share. Zeroed on drop.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -70,7 +70,9 @@ fn inv(a: u8) -> u8 {
 fn distinct_nonzero(xs: impl Iterator<Item = u8>) -> bool {
     let mut seen = [false; 256];
     for x in xs {
-        let slot = &mut seen[usize::from(x)];
+        let Some(slot) = seen.get_mut(usize::from(x)) else {
+            return false;
+        };
         if x == 0 || *slot {
             return false;
         }

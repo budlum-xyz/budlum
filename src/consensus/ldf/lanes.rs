@@ -96,6 +96,7 @@ pub struct LaneSet {
     /// Which lane.
     pub lane: Lane,
     /// Members by account id.
+    #[serde(with = "crate::core::map_keys")]
     pub members: BTreeMap<[u8; 32], LaneMember>,
 }
 
@@ -227,6 +228,24 @@ pub fn check_disjoint(a: &LaneSet, b: &LaneSet) -> Result<(), LaneError> {
     Ok(())
 }
 
+/// `lane_a` without any member the committee also seats, by account or by
+/// key ([`check_disjoint`]): the lanes are two houses, and one signer sitting
+/// in both would be counted by each.
+#[must_use]
+pub fn without_shared_members(mut lane_a: LaneSet, committee: &LaneSet) -> LaneSet {
+    while let Err(LaneError::NotDisjoint(id)) = check_disjoint(&lane_a, committee) {
+        let digest = committee.get(&id).map(|m| m.key.digest());
+        let before = lane_a.members.len();
+        lane_a
+            .members
+            .retain(|account, m| *account != id && Some(m.key.digest()) != digest);
+        if lane_a.members.len() == before {
+            break;
+        }
+    }
+    lane_a
+}
+
 /// The intersection of two weighted sets, in basis points of the smaller
 /// set's weight: `10_000 * Σ min(wa, wb) / min(W_a, W_b)` over shared ids.
 #[must_use]
@@ -245,6 +264,8 @@ pub fn intersection_bps(a: &BTreeMap<[u8; 32], u128>, b: &BTreeMap<[u8; 32], u12
     u16::try_from(bps.min(10_000)).unwrap_or(10_000)
 }
 
+/// This type is exposed for the tests in `src/consensus/ldf/mod.rs`, `src/tests/integration.rs` and 1 more.
+///
 /// A registered work-lane member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkMember {
@@ -271,7 +292,7 @@ pub struct WorkMember {
 
 /// How far below a member's highest accepted LMS leaf another leaf of it
 /// is still taken (once).
-pub const LEAF_REORDER_WINDOW: u32 = 64;
+const LEAF_REORDER_WINDOW: u32 = 64;
 
 /// A member that left the work lane, waiting for its bond.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,9 +324,11 @@ pub struct WorkSlash {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkLaneState {
     /// Members by account id.
+    #[serde(with = "crate::core::map_keys")]
     pub members: BTreeMap<[u8; 32], WorkMember>,
     /// Members that left, by account id.
     #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
     pub exits: BTreeMap<[u8; 32], WorkExit>,
     /// Slashed bonds waiting for the execution delay.
     #[serde(default)]
@@ -315,6 +338,8 @@ pub struct WorkLaneState {
     pub used_evidence: std::collections::BTreeSet<[u8; 32]>,
 }
 
+/// This constant is exposed for the tests in `src/consensus/ldf/lane_tx.rs`, `src/consensus/ldf/mod.rs` and 1 more.
+///
 /// The smallest work-lane bond on any chain.
 pub const MIN_WORK_BOND: u128 = 10_000;
 
@@ -610,6 +635,8 @@ pub fn committee_set(lane_b: &LaneSet, seats: &[CommitteeSeat]) -> LaneSet {
     set
 }
 
+/// This function is exposed for the tests in `src/consensus/ldf/lock.rs`.
+///
 /// One link of a work-lane HCLE chain: `SHA-256(tag, member, x)`.
 ///
 /// Lane A's leader election uses the SHA3-256 HCLE chain
@@ -737,6 +764,37 @@ mod tests {
     }
 
     #[test]
+    fn a_member_seated_in_both_lanes_leaves_lane_a() {
+        let mut a = LaneSet::new(Lane::A);
+        for i in 1..=3u8 {
+            a.insert(LaneMember {
+                id: [i; 32],
+                weight: 10,
+                key: bpqs_key(i),
+                export_key: Vec::new(),
+            })
+            .unwrap();
+        }
+        let mut b = LaneSet::new(Lane::B);
+        for i in [2u8, 9] {
+            b.insert(LaneMember {
+                id: [i; 32],
+                weight: 10,
+                key: lms_key(i),
+                export_key: Vec::new(),
+            })
+            .unwrap();
+        }
+        assert_eq!(check_disjoint(&a, &b), Err(LaneError::NotDisjoint([2; 32])));
+        let kept = without_shared_members(a.clone(), &b);
+        assert!(check_disjoint(&kept, &b).is_ok());
+        assert_eq!(kept.len(), 2);
+        assert!(kept.get(&[2; 32]).is_none());
+        let empty = LaneSet::new(Lane::B);
+        assert_eq!(without_shared_members(a.clone(), &empty), a);
+    }
+
+    #[test]
     fn quorum_thresholds_are_two_thirds_and_one_third() {
         let mut s = LaneSet::new(Lane::A);
         for i in 1..=3u8 {
@@ -821,6 +879,25 @@ mod tests {
             Err(LaneError::LeafReused { .. })
         ));
         assert_eq!(w.members[&[2; 32]].recent_leaves, vec![3]);
+    }
+
+    /// The V2 state snapshot is JSON, and JSON keys must be strings: a
+    /// byte-keyed map with one entry failed the whole snapshot write.
+    #[test]
+    fn work_lane_state_with_members_round_trips_through_json() {
+        let a = LaneSet::new(Lane::A);
+        let mut w = WorkLaneState::default();
+        for i in 1..=3u8 {
+            w.register([i; 32], MIN_WORK_BOND, lms_key(i), [0; 32], 0, &a)
+                .unwrap();
+        }
+        let set = w.lane_set();
+        let json = serde_json::to_string(&w).unwrap();
+        assert_eq!(serde_json::from_str::<WorkLaneState>(&json).unwrap(), w);
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(serde_json::from_str::<LaneSet>(&json).unwrap(), set);
+        let bytes = bincode::serialize(&w).unwrap();
+        assert_eq!(bincode::deserialize::<WorkLaneState>(&bytes).unwrap(), w);
     }
 
     #[test]

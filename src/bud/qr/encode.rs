@@ -9,6 +9,8 @@
 //! independently decoded symbol cannot recover the payload, masks 1..=7 are
 //! tried in order and the selected mask index is carried in the QR format word.
 
+/// This constant is exposed for the tests in `src/bud/frame.rs`.
+///
 /// Largest payload a version-40 level-L byte-mode symbol can carry.
 pub const MAX_DATA_BYTES: usize = 2953;
 

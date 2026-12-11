@@ -477,7 +477,7 @@ fn roles_5_and_9_are_reserved_and_refused() {
     let who = Address::from([9u8; 32]);
     let mut state = funded(&who, 10_000_000);
     let min = crate::registry::MIN_REGISTRATION_STAKE;
-    for role in [roles::STORAGE_OPERATOR, roles::CONTENT_VALIDATOR] {
+    for role in [roles::RETIRED[0], roles::CONTENT_VALIDATOR] {
         assert!(matches!(
             state.bond_role(&who, role, min),
             Err(crate::registry::RegistryError::UnsupportedRole { .. })

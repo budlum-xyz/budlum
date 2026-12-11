@@ -47,13 +47,9 @@ pub enum RelayerKey {
 
 impl RelayerKey {
     /// Sign `tx` as its sender.
-    #[allow(clippy::unnecessary_wraps)] // reason: the signing seam keeps a fallible shape for the callers' refusal paths
-    fn sign(&self, tx: &mut Transaction) -> Result<(), String> {
+    fn sign(&self, tx: &mut Transaction) {
         match self {
-            Self::Legacy(kp) => {
-                tx.sign(kp);
-                Ok(())
-            }
+            Self::Legacy(kp) => tx.sign(kp),
         }
     }
 }
@@ -723,10 +719,7 @@ impl RelayerWorker {
             self.chain.get_chain_id().await,
             TransactionType::RelayerResult(result.clone()),
         );
-        if let Err(e) = kp.sign(&mut result_tx) {
-            error!(request, "Relayer: cannot sign the relay result: {e}");
-            return RelayOutcome::Retry;
-        }
+        kp.sign(&mut result_tx);
         let tx_hash = result_tx.hash.clone();
         match self.chain.add_transaction(result_tx).await {
             Ok(()) => {

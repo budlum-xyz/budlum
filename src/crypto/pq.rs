@@ -467,6 +467,8 @@ pub fn validate_public_key(scheme: SchemeId, public_key: &[u8]) -> Result<(), Pq
 /// The seed length of an ML-DSA key (FIPS 204 `xi`).
 pub const ML_DSA_SEED_LEN: usize = 32;
 
+/// This function is exposed for the tests in `src/cross_domain/external/babylon_eots.rs`, `src/crypto/primitives.rs`.
+///
 /// Derive the encoded ML-DSA public key from a 32-byte seed.
 ///
 /// # Errors
@@ -639,6 +641,8 @@ macro_rules! ml_dsa_set {
             use super::PqError;
             use ml_dsa::signature::Keypair as _;
 
+            // This helper is exposed for the parent module, which runs both verifiers on
+            // every signature and refuses when they disagree.
             pub(super) fn rustcrypto_verify(
                 public_key: &[u8],
                 message: &[u8],
@@ -657,6 +661,7 @@ macro_rules! ml_dsa_set {
                 Ok(vk.verify_with_context(message, ctx, &sig))
             }
 
+            // This helper is exposed for the parent module: the second verifier of the pair.
             pub(super) fn libcrux_verify(
                 public_key: &[u8],
                 message: &[u8],
@@ -736,8 +741,11 @@ macro_rules! slh_dsa_set {
             use super::PqError;
             use slh_dsa::{Signature, SigningKey, VerifyingKey};
 
+            /// This constant is exposed for the parent module in this file, which
+            /// answers each scheme's seed length.
+            ///
             /// `sk_seed || sk_prf || pk_seed`.
-            pub(super) const SEED_LEN: usize = 3 * $n;
+            pub const SEED_LEN: usize = 3 * $n;
 
             fn key_from_seed(seed: &[u8]) -> Result<SigningKey<$param>, PqError> {
                 if seed.len() != SEED_LEN {
@@ -956,6 +964,98 @@ mod tests {
             Err(PqError::VerifierDisagreement)
         );
         assert!(verifier_disagreements() >= before + 2);
+    }
+
+    /// The raw ML-DSA-87 fixture the virtual machine program tests sign with
+    /// is the ML-DSA-87 the AND role signs and verifies: same key, same bytes
+    /// for the same randomness, and a fixture signature passes the account
+    /// policy verifier. A fixture that drifted would test a different scheme.
+    #[test]
+    fn the_reference_fixture_is_the_and_role_ml_dsa_87() {
+        let rnd = [1u8; 32];
+        let pk = reference_ml_dsa_87::public_key(&seed(4));
+        assert_eq!(pk, and_role_ml_dsa_public_key(&seed(4)).unwrap());
+        let sig = reference_ml_dsa_87::sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap();
+        assert_eq!(
+            sig,
+            and_role_ml_dsa_sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap()
+        );
+        assert!(reference_ml_dsa_87::verify(&pk, MSG, ctx::TX_V9, &sig));
+        assert!(!reference_ml_dsa_87::verify(
+            &pk,
+            b"another message",
+            ctx::TX_V9,
+            &sig
+        ));
+        assert_eq!(
+            verify_and_role_in(&SchemeStatusRegistry::genesis(), &pk, MSG, ctx::TX_V9, &sig),
+            Ok(())
+        );
+    }
+
+    /// SLH-DSA-SHAKE-256s, the policy root scheme, round trips through the
+    /// chain facade, and its signature holds for its own context and message
+    /// only.
+    #[test]
+    fn slh_dsa_256s_round_trips_and_binds_the_context() {
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let seed = vec![9u8; slh_dsa_seed_len(scheme).unwrap()];
+        let pk = slh_dsa_public_key(scheme, &seed).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        assert_eq!(pk.len(), public_key_len(scheme).unwrap());
+        assert_eq!(sig.len(), signature_len(scheme).unwrap());
+        assert_eq!(verify(scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig), Ok(()));
+        assert_eq!(
+            verify(scheme, &pk, MSG, ctx::TX_V9, &sig),
+            Err(PqError::Rejected)
+        );
+        assert_eq!(
+            verify(scheme, &pk, b"another message", ctx::AUTH_POLICY_V1, &sig),
+            Err(PqError::Rejected)
+        );
+    }
+
+    #[test]
+    fn slh_dsa_refuses_a_wrong_seed_length() {
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let len = slh_dsa_seed_len(scheme).unwrap();
+        assert_eq!(len, 96);
+        for wrong in [0, len - 1, len + 1] {
+            let seed = vec![1u8; wrong];
+            assert!(matches!(
+                slh_dsa_public_key(scheme, &seed),
+                Err(PqError::SeedLength { .. })
+            ));
+            assert!(matches!(
+                slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None),
+                Err(PqError::SeedLength { .. })
+            ));
+        }
+    }
+
+    /// A chain that retires a scheme stops accepting its signatures before
+    /// any key is decoded, even a signature that verified the block before.
+    #[test]
+    fn a_disabled_scheme_is_refused_by_the_chain_registry() {
+        use crate::crypto::scheme::{SchemeStatus, TransitionSource};
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let seed = vec![5u8; slh_dsa_seed_len(scheme).unwrap()];
+        let pk = slh_dsa_public_key(scheme, &seed).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        let mut registry = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            Ok(())
+        );
+        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+            registry
+                .transition_scheme(scheme, to, TransitionSource::CanaryAlarm)
+                .unwrap();
+        }
+        assert_eq!(
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            Err(PqError::SchemeNotVerifiable(scheme))
+        );
     }
 }
 

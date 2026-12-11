@@ -453,9 +453,7 @@ mod consensus_round_tests {
     /// value; a reveal that opens nothing is refused before the threshold.
     #[test]
     fn pos_validate_reads_a_hcle_reveal_once_the_chain_is_active() {
-        use crate::consensus::hash_chain_election::{
-            eligibility_output, HcleChain, HcleRegistration,
-        };
+        use crate::consensus::hash_chain_election::{HcleChain, HcleRegistration};
         let keys = ValidatorKeys::generate().unwrap();
         let (mut state, address) = ready_validator_state(&keys);
         let chain = HcleChain::with_parameters(address.0, [9u8; 32], 64, 8).unwrap();
@@ -478,10 +476,9 @@ mod consensus_round_tests {
         genesis.hash = genesis.calculate_hash();
         let mut first = Block::new(1, genesis.hash.clone(), vec![]);
         // Epoch 1 is the randomness window epoch 3 reads, and a source block
-        // above genesis must carry the VRF transcript of its producer.
+        // above genesis must carry the HCLE reveal of its producer.
         first.producer = Some(address);
-        first.domain_digest = [0x11; 32].to_vec();
-        first.domain_witness = vec![0x22];
+        first.hcle_reveal = [0x11; 32];
         first.hash = first.calculate_hash();
         let parents = vec![genesis, first];
         let parent = parents[1].clone();
@@ -493,12 +490,10 @@ mod consensus_round_tests {
             block.validator_set_hash = state
                 .consensus_validator_set_hash(block.chain_id)
                 .expect("fixture keys are consensus-ready");
-            let seed = engine
-                .calculate_seed_with_chain(block.chain_id, 3, 3, 0, &parents)
-                .expect("seed derivation succeeds");
-            block.domain_digest =
-                eligibility_output(&address.0, &reveal, &seed, block.chain_id, 3).to_vec();
-            block.domain_witness = reveal.to_vec();
+            // A hub block carries its producer's reveal in `hcle_reveal`
+            // and leaves the domain carriers empty; the verifier recomputes
+            // the eligibility output from the reveal and the round seed.
+            block.hcle_reveal = reveal;
             block.sign(&keys.sig_key);
             block
         };

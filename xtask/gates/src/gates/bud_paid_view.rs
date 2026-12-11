@@ -5,7 +5,7 @@
 //!    `src/bud/view.rs` and `bud_storageGetContent` in `src/bud/rpc.rs`)
 //!    requires a `PaidViewReceipt` (`MIN_PAID_VIEW_FEE_ATOMS`) and unconditionally
 //!    refuses `ContentIdKind::Sealed` (`SealedFallbackForbidden`).
-//! 2. Reveal sessions (`RevealSessionManager::open_reveal`) fetch symbols strictly
+//! 2. Symbol collection (`collect_symbols_full_then_mobile`) fetches symbols strictly
 //!    via `NetworkSymbolSource` rather than caller-supplied raw content bytes.
 //! 3. `src/bud/content_ref.rs` carries zero `BudNotReady` placeholders.
 
@@ -19,8 +19,18 @@ fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))
 }
 
+/// The source before its test module. A `#[cfg(test)]` on a single item
+/// above the module (a test-only helper) does not end the production text.
 fn strip_cfg_test(src: &str) -> &str {
-    match src.find("#[cfg(test)]") {
+    let module = [
+        "#[cfg(test)]\nmod ",
+        "#[cfg(test)]\npub mod ",
+        "#[cfg(test)]\npub(crate) mod ",
+    ]
+    .iter()
+    .filter_map(|m| src.find(m))
+    .min();
+    match module {
         Some(idx) => src.get(..idx).unwrap_or(src),
         None => src,
     }
@@ -54,7 +64,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         "SealedFallbackForbidden",
         "UnpaidFallbackView",
         "pub fn fallback_decode_public",
-        "pub fn open_reveal<N: NetworkSymbolSource>",
+        "pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>",
     ] {
         if !view_src.contains(required) {
             return Err(format!(
@@ -68,7 +78,6 @@ pub fn run(root: &Path) -> Result<String, String> {
         "\"bud_storageGetContent\"",
         "fallback_decode_public",
         "PaidViewReceipt",
-        "\"bud_storageOpenReveal\"",
     ] {
         if !rpc_src.contains(required) {
             return Err(format!(
@@ -85,7 +94,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud-paid-view OK: G8 fallback requires PaidViewReceipt and refuses Sealed content; reveal sessions fetch from NetworkSymbolSource.",
+        "bud-paid-view OK: G8 fallback requires PaidViewReceipt and refuses Sealed content; symbol collection fetches from NetworkSymbolSource.",
     ))
 }
 
@@ -111,10 +120,10 @@ pub struct PaidViewReceipt;
 pub trait NetworkSymbolSource {}
 pub enum E { SealedFallbackForbidden, UnpaidFallbackView }
 pub fn fallback_decode_public() {}
-pub fn open_reveal<N: NetworkSymbolSource>() {}
+pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>() {}
 ";
         let clean_rpc = "\
-pub fn h() { let _ = (\"bud_storageGetContent\", \"bud_storageOpenReveal\", fallback_decode_public, PaidViewReceipt); }
+pub fn h() { let _ = (\"bud_storageGetContent\", fallback_decode_public, PaidViewReceipt); }
 ";
         let clean_cref = "pub struct ContentRef;\n";
 

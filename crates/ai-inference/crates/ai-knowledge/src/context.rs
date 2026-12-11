@@ -111,6 +111,9 @@ fn table(headers: &[&str], rows: &[Vec<String>], max_chars: usize) -> String {
 
 /// Turns the context into a compact table. If `max_chars` is exceeded it
 /// truncates (relations first, then low-confidence facts).
+///
+/// This function is exposed for callers that build a model prompt from the
+/// knowledge crate; no inference path in this repository calls it yet.
 #[must_use]
 pub fn render(ctx: &CompactContext, max_chars: Option<usize>) -> String {
     let max_chars = max_chars.unwrap_or(DEFAULT_CONTEXT_MAX_CHARS);

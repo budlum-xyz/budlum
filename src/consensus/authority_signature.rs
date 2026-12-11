@@ -13,6 +13,8 @@ use crate::crypto::authority::{
 use crate::crypto::ctx;
 use crate::crypto::scheme::SchemeStatusRegistry;
 
+/// This type is exposed for callers of `verify_poa`, which returns it.
+///
 /// Why an authority signature was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthoritySignatureError {

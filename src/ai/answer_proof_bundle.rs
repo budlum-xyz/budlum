@@ -816,29 +816,37 @@ mod tests {
             VerificationLevel::Receipt
         );
 
-        // A chain-side post-quantum attestation signed by a trusted verifier for
-        // this exact prose arrives -> the level rises to VL-2 -> VL-3, prose
-        // text and prose_digest stay identical.
+        // The verifier attestation profile is retired: its keys sign nothing
+        // and no signature verifies under it, so no attestation can be
+        // minted and a published bundle keeps the level it was built with.
         let verifier_kp = DisabledSignatureProfile::generate();
         let verifier_pk = verifier_kp.public_key_bytes().to_vec();
-        let attest = |level: VerificationLevel, digest: [u8; 32]| {
-            let msg = LevelAttestation::signing_digest(level, digest);
-            let sig = verifier_kp
-                .sign(crate::crypto::ctx::APB_LEVEL_V1, &msg)
-                .expect("pq sign");
-            LevelAttestation::verified(level, digest, &verifier_pk, &sig).unwrap()
-        };
+        let full_digest =
+            LevelAttestation::signing_digest(VerificationLevel::FullProof, digest_before);
+        assert!(verifier_kp
+            .sign(crate::crypto::ctx::APB_LEVEL_V1, &full_digest)
+            .is_err());
+        for signature in [vec![0u8; 64], vec![0u8; 4_627]] {
+            assert_eq!(
+                LevelAttestation::verified(
+                    VerificationLevel::FullProof,
+                    digest_before,
+                    &verifier_pk,
+                    &signature,
+                ),
+                Err(ApbError::InvalidAttestationSignature)
+            );
+        }
 
-        // A forged signature cannot mint an attestation at all.
-        assert_eq!(
-            LevelAttestation::verified(
-                VerificationLevel::FullProof,
-                digest_before,
-                &verifier_pk,
-                &[0u8; 64],
-            ),
-            Err(ApbError::InvalidAttestationSignature)
-        );
+        // What an attestation does once it exists is fixed all the same: one
+        // built the way `verified` builds it raises the level for this exact
+        // prose, VL-2 then VL-3, and the prose and its digest stay identical.
+        let verifier_key_hash: [u8; 32] = Sha256::digest(&verifier_pk).into();
+        let attest = |level: VerificationLevel, digest: [u8; 32]| LevelAttestation {
+            level,
+            prose_digest: digest,
+            verifier_key_hash,
+        };
 
         bundle
             .upgrade_level(&attest(

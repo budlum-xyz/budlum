@@ -48,6 +48,8 @@ pub const fn padme_bucket_len(raw_len: u64) -> u64 {
     }
 }
 
+/// This type is exposed for readers of the `mode` field(s) that carry it.
+///
 /// Consent mode displayed on the wallet confirmation screen ( Step 9).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConsentMode {
@@ -60,6 +62,9 @@ pub enum ConsentMode {
     PublicPublish { yk6_verified: bool },
 }
 
+/// This type is exposed for wallet front ends, which render it before a
+/// consent signature; no binding in this repository renders it yet.
+///
 /// Human-readable consent prompt rendered locally on the user's wallet screen
 /// prior to signing ( Step 9). Never serialized onto the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +77,9 @@ pub struct ConsentScreenPrompt {
     pub mode: ConsentMode,
 }
 
+/// This type is exposed for callers of `ConsentScreenPrompt::seal_for_chain`,
+/// which returns it.
+///
 /// Blinded on-chain consent record carrying zero plaintext `issuer`, `grantee`,
 /// or `content_id` fields (`KP-9` / `TSO9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

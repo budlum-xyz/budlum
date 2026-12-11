@@ -22,11 +22,13 @@ use sha3::{Digest, Keccak256};
 use crate::core::hash::hash_fields_bytes;
 
 /// The CAIP-2 namespace of the hub.
-pub const BUDLUM_NAMESPACE: &str = "budlum";
+const BUDLUM_NAMESPACE: &str = "budlum";
 
 /// The ERC-7930 version this module writes.
-pub const ERC7930_VERSION: u16 = 1;
+const ERC7930_VERSION: u16 = 1;
 
+/// This type is exposed for callers of `address_bytes`, `interop_json`, `parse`, which name it in their signatures.
+///
 /// Why a name was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InteropError {
@@ -171,7 +173,7 @@ impl std::fmt::Display for AccountId {
 
 /// The CAIP-2 id of an external chain the hub settles.
 #[must_use]
-pub fn external_chain_caip2(chain: crate::core::transaction::ExternalChain) -> String {
+fn external_chain_caip2(chain: crate::core::transaction::ExternalChain) -> String {
     use crate::core::transaction::ExternalChain;
     match chain {
         ExternalChain::Ethereum => "eip155:1".into(),
@@ -321,7 +323,7 @@ pub fn to_erc7930(account: &AccountId) -> Result<Vec<u8>, InteropError> {
 ///
 /// [`InteropError::Malformed`] for a wrong version, a length that runs past
 /// the end, trailing bytes, or an unknown chain type.
-pub fn from_erc7930(bytes: &[u8]) -> Result<AccountId, InteropError> {
+fn from_erc7930(bytes: &[u8]) -> Result<AccountId, InteropError> {
     let bad = |m: &str| InteropError::Malformed(m.to_string());
     if bytes.len() < 6 {
         return Err(bad("shorter than the fixed fields"));
@@ -357,7 +359,7 @@ pub fn from_erc7930(bytes: &[u8]) -> Result<AccountId, InteropError> {
 /// The ERC-7828 checksum: the first four bytes of `keccak256` over the
 /// ERC-7930 form without its version, upper-case hex.
 #[must_use]
-pub fn erc7828_checksum(binary: &[u8]) -> String {
+fn erc7828_checksum(binary: &[u8]) -> String {
     let body = binary.get(2..).unwrap_or_default();
     let digest = Keccak256::digest(body);
     hex::encode_upper(digest.get(..4).unwrap_or_default())
@@ -368,7 +370,7 @@ pub fn erc7828_checksum(binary: &[u8]) -> String {
 /// # Errors
 ///
 /// What [`to_erc7930`] refuses.
-pub fn to_erc7828(account: &AccountId) -> Result<String, InteropError> {
+fn to_erc7828(account: &AccountId) -> Result<String, InteropError> {
     let binary = to_erc7930(account)?;
     Ok(format!(
         "{}@{}#{}",
@@ -383,7 +385,7 @@ pub fn to_erc7828(account: &AccountId) -> Result<String, InteropError> {
 /// # Errors
 ///
 /// A malformed form, or a checksum that does not match.
-pub fn from_erc7828(s: &str) -> Result<AccountId, InteropError> {
+fn from_erc7828(s: &str) -> Result<AccountId, InteropError> {
     let (rest, checksum) = s
         .rsplit_once('#')
         .ok_or_else(|| InteropError::Malformed("no checksum".into()))?;
@@ -426,6 +428,9 @@ pub fn interop_json(input: &str) -> Result<serde_json::Value, InteropError> {
     }))
 }
 
+/// WIRING: library - the hash an ERC-7786 gateway and a hub client both
+/// compute; the EVM side recomputes it in Solidity.
+///
 /// The payload hash of one ERC-7786 message: what the hub registers and
 /// what the EVM gateway recomputes before it calls the recipient.
 #[must_use]
@@ -433,6 +438,8 @@ pub fn erc7786_payload_hash(sender: &[u8], recipient: &[u8; 20], payload: &[u8])
     hash_fields_bytes(&[b"BDLM_ERC7786_PAYLOAD_V1", sender, recipient, payload])
 }
 
+/// This type is exposed for readers of the `max_spent`, `min_received` field(s) that carry it.
+///
 /// One output of an ERC-7683 order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -447,6 +454,8 @@ pub struct Erc7683Output {
     pub chain_id: String,
 }
 
+/// This type is exposed for readers of the `fill_instructions` field(s) that carry it.
+///
 /// One fill instruction of an ERC-7683 order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -459,6 +468,8 @@ pub struct Erc7683FillInstruction {
     pub origin_data: String,
 }
 
+/// This type is exposed for callers of `erc7683_order`, which name it in their signatures.
+///
 /// A relayer intent as an ERC-7683 resolved cross-chain order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -479,6 +490,9 @@ pub struct Erc7683ResolvedOrder {
     pub fill_instructions: Vec<Erc7683FillInstruction>,
 }
 
+/// WIRING: library - the order a solver network reads; wallets and solvers
+/// build it, the hub never fills an order itself.
+///
 /// The ERC-7683 view of a relayer intent. Only an external transaction
 /// intent is an order a solver network fills; the others are hub reads.
 #[must_use]

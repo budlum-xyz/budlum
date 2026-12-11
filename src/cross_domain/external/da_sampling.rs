@@ -17,6 +17,8 @@
 //!    `col_roots_root`) so withheld shares cannot pass without breaking both axes.
 //! 4. **Stake-Weighted `> 2/3` Committee Attestation**: verifies Ed25519 (plus
 //!    optional paired disabled signature profile PQ) signatures over the DA header.
+//!
+//! WIRING: library - verify_da_fraud_proof: the dispute entry point for a DA committee that signed a badly encoded square; no settlement door accepts a DA fraud proof yet, and the door that does calls this check.
 
 use crate::cross_domain::external::selftest::{
     BytePatch, ExpectedRefusal, FaultProbe, RefusalKind,
@@ -723,6 +725,15 @@ impl DataAvailabilityAdapter {
                 what: "DA committee Ed25519 signature invalid".into(),
             })?;
             if member.pq_pubkey.is_empty() {
+                // A classical member signs with Ed25519 alone; co-signature
+                // bytes it did not need would make one attestation encode
+                // two ways.
+                if !sig.pq_sig.is_empty() {
+                    return Err(AdapterError::Crypto {
+                        what: "DA committee signature carries a co-signature its member has no key for"
+                            .into(),
+                    });
+                }
                 all_pq = false;
             } else {
                 if sig.pq_sig.is_empty() {
@@ -1410,6 +1421,12 @@ fn verify_da_header_signatures(
             .map_err(|_| AdapterError::Crypto {
                 what: "DA fraud proof Ed25519 signature invalid".into(),
             })?;
+        if member.pq_pubkey.is_empty() && !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "DA fraud proof signature carries a co-signature its member has no key for"
+                    .into(),
+            });
+        }
         if !member.pq_pubkey.is_empty() {
             if sig.pq_sig.is_empty() {
                 return Err(AdapterError::Crypto {
@@ -1720,7 +1737,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     fn da_2x2_fixture() -> (
         PinnedDaCommittee,
@@ -1816,20 +1833,18 @@ mod tests {
         let vote = da_header_sign_bytes("celestia-mainnet", &header, &ns_target);
         for i in 0..3 {
             let ek = KeyPair::generate().expect("keypair");
-            let pk = DisabledSignatureProfile::generate();
             let pub32 = ek.public_key_bytes();
             members.push(DaCommitteeMember {
                 ed25519_pubkey: pub32,
                 voting_weight: 100,
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                // The post-quantum co-signature profile is retired.
+                pq_pubkey: Vec::new(),
             });
             if i < 3 {
                 sigs.push(DaAttestationSig {
                     signer_pubkey: pub32,
                     ed25519_sig: ek.sign(&vote).to_vec(),
-                    pq_sig: pk
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &vote)
-                        .expect("pq sign"),
+                    pq_sig: Vec::new(),
                 });
             }
         }
@@ -1877,9 +1892,10 @@ mod tests {
         assert_eq!(att.attested_tx_root, Some([0xAB; 32]));
         assert_eq!(att.attested_event_root, None);
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
+        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         // Duplicate (row, col) sample coordinate cannot satisfy min_samples = 2.
@@ -1903,18 +1919,13 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // Forgery: stripping disabled signature profile co-signatures from PQ-enrolled
-        // DA committee members must fail closed with a crypto error.
-        let mut stripped_pq = bundle.clone();
-        for sig in &mut stripped_pq.signatures {
-            sig.pq_sig.clear();
-        }
-        let mut stripped_ev = golden.clone();
-        stripped_ev.payload = encode_da_evidence(&stripped_pq).expect("encode");
-        assert!(matches!(
-            adapter.verify(&stripped_ev, &policy),
-            Err(AdapterError::Crypto { .. })
-        ));
+        // Forgery: a co-signature in the retired post-quantum profile on a
+        // classical member is refused, not ignored.
+        let mut extra_pq = bundle.clone();
+        extra_pq.signatures[0].pq_sig = vec![0x24; 4_627];
+        let mut extra_ev = golden.clone();
+        extra_ev.payload = encode_da_evidence(&extra_pq).expect("encode");
+        assert!(adapter.verify(&extra_ev, &policy).is_err());
 
         // Forgery: substituting valid dual-axis openings at prover-chosen
         // coordinates that omit a required Fiat-Shamir challenge coordinate is refused.
@@ -2018,20 +2029,13 @@ mod tests {
         }
 
         // Helper to build Merkle commitments and PQ-signed header over a 4x4 digest grid.
-        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..3)
-            .map(|_| {
-                (
-                    KeyPair::generate().expect("ek"),
-                    DisabledSignatureProfile::generate(),
-                )
-            })
-            .collect();
+        let keys: Vec<KeyPair> = (0..3).map(|_| KeyPair::generate().expect("ek")).collect();
         let members: Vec<DaCommitteeMember> = keys
             .iter()
-            .map(|(ek, pk)| DaCommitteeMember {
+            .map(|ek| DaCommitteeMember {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let pinned = PinnedDaCommittee {
@@ -2044,12 +2048,9 @@ mod tests {
             let vote = da_header_sign_bytes(network, hdr, &namespace_id);
             idxs.iter()
                 .map(|&i| DaAttestationSig {
-                    signer_pubkey: keys[i].0.public_key_bytes(),
-                    ed25519_sig: keys[i].0.sign(&vote).to_vec(),
-                    pq_sig: keys[i]
-                        .1
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &vote)
-                        .expect("pq sign"),
+                    signer_pubkey: keys[i].public_key_bytes(),
+                    ed25519_sig: keys[i].sign(&vote).to_vec(),
+                    pq_sig: Vec::new(),
                 })
                 .collect()
         };
@@ -2165,13 +2166,11 @@ mod tests {
         assert!(verdict.quorum_safety_breached);
         assert_eq!(verdict.slashable_signers.len(), 2);
 
-        // Stripping mandatory disabled signature profile co-signature from fraud proof must fail closed.
-        let mut stripped = bad_col_proof;
-        stripped.signatures[0].pq_sig.clear();
-        assert!(matches!(
-            verify_da_fraud_proof(network, &pinned, &stripped),
-            Err(AdapterError::Crypto { .. })
-        ));
+        // A co-signature in the retired post-quantum profile on the fraud
+        // proof is refused, not ignored.
+        let mut extra_pq = bad_col_proof;
+        extra_pq.signatures[0].pq_sig = vec![0x24; 4_627];
+        assert!(verify_da_fraud_proof(network, &pinned, &extra_pq).is_err());
 
         // 3. Axis cell mismatch: header uses corrupt row_roots_root with honest col_roots_root.
         let split_hdr = DaHeader {
@@ -2201,7 +2200,7 @@ mod tests {
             verify_da_fraud_proof(network, &pinned, &mismatch_proof).expect("axis mismatch fraud");
         assert_eq!(
             split_verdict.slashable_signers,
-            vec![keys[1].0.public_key_bytes()]
+            vec![keys[1].public_key_bytes()]
         );
         assert_eq!(split_verdict.slashed_weight, 100);
         assert!(split_verdict.quorum_safety_breached);
@@ -2220,7 +2219,7 @@ mod tests {
         let eq_verdict = verify_da_fraud_proof(network, &pinned, &equiv_proof).expect("equivoc");
         assert_eq!(
             eq_verdict.slashable_signers,
-            vec![keys[2].0.public_key_bytes()]
+            vec![keys[2].public_key_bytes()]
         );
         assert_eq!(eq_verdict.slashed_weight, 100);
         assert!(eq_verdict.quorum_safety_breached);

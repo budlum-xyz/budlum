@@ -39,16 +39,18 @@ use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
 
 /// The domain tag of the address.
-pub const ADDRESS_TAG: &[u8] = b"BDLM_ADDRESS_V4";
+const ADDRESS_TAG: &[u8] = b"BDLM_ADDRESS_V4";
 /// The domain tag of the policy commitment.
-pub const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V4";
+const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V4";
 /// The domain tag of a device key digest.
-pub const DEVICE_TAG: &[u8] = b"BDLM_AUTH_DEVICE_V4";
+const DEVICE_TAG: &[u8] = b"BDLM_AUTH_DEVICE_V4";
 /// The domain tag of the signed representative.
-pub const MESSAGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_MSG_V4";
+const MESSAGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_MSG_V4";
 
 /// The Ed25519 public key length.
-pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// The Ed25519 signature length.
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 /// The Ed25519 seed length.
@@ -58,12 +60,14 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// The ML-DSA-87 signature length.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 /// The encoded device key length: row byte and root.
-pub const DEVICE_KEY_LEN: usize = 33;
+const DEVICE_KEY_LEN: usize = 33;
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// The encoded policy keys length.
 pub const POLICY_KEYS_LEN: usize =
     1 + ED25519_PUBLIC_KEY_LEN + ML_DSA_87_PUBLIC_KEY_LEN + DEVICE_KEY_LEN + 32;
 /// The version byte of both encodings.
-pub const ENCODING_VERSION: u8 = 4;
+const ENCODING_VERSION: u8 = 4;
 
 /// The BPQS parameter row of a device key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -302,7 +306,7 @@ pub fn address_v4(policy: &[u8; 32]) -> [u8; 32] {
 
 /// The representative every domain signs.
 #[must_use]
-pub fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
+fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
     fields(&[MESSAGE_TAG, ctx, payload])
 }
 
@@ -849,30 +853,33 @@ mod tests {
         assert_ne!(address_v4(&[0; 32]), address_v4(&[1; 32]));
     }
 
+    /// The ML-DSA-87 half of an account policy signs only the account
+    /// policy's contexts: the authority pair role of a proof-of-authority
+    /// domain and a block are refused before any key is used, and a signature
+    /// under one account context is not a signature under another.
     #[test]
     fn mldsa87_policy_component_cannot_authorize_another_application_role() {
         let mut signer = signer(9);
         let keys = signer.keys().clone();
         let tx_signature = signer.sign(CTX, b"tx", 0, &[0; 32]).unwrap();
         assert_eq!(verify(&keys, CTX, b"tx", &tx_signature), Ok(()));
-        assert_eq!(
-            signer.sign(
-                super::super::ctx::OFFLINE_VOUCHER_V1,
-                b"voucher",
-                1,
-                &[0; 32]
-            ),
-            Err(PolicyError::RoleNotPermitted)
-        );
-        assert_eq!(
-            verify(
-                &keys,
-                super::super::ctx::IDENTITY_ADDR_LINK_V1,
-                b"link",
-                &tx_signature
-            ),
-            Err(PolicyError::RoleNotPermitted)
-        );
+        for outside in [super::super::ctx::POA_V2, super::super::ctx::BLOCK_V6] {
+            assert_eq!(
+                signer.sign(outside, b"payload", 1, &[0; 32]),
+                Err(PolicyError::RoleNotPermitted)
+            );
+            assert_eq!(
+                verify(&keys, outside, b"tx", &tx_signature),
+                Err(PolicyError::RoleNotPermitted)
+            );
+        }
+        assert!(verify(
+            &keys,
+            super::super::ctx::IDENTITY_ADDR_LINK_V1,
+            b"tx",
+            &tx_signature
+        )
+        .is_err());
     }
 
     #[test]

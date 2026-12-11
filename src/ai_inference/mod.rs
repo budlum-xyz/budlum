@@ -33,7 +33,6 @@ pub mod metrics;
 pub mod perception;
 pub mod query;
 pub mod social;
-pub mod storage;
 pub mod verify;
 
 // Operator (validator hardening: a separate compute-bond role)
@@ -259,48 +258,6 @@ impl TrainingDataGrant {
     }
 }
 
-// B.U.D. hardening: AI-dataset metadata (an addition for StorageDeal)
-
-/// AI dataset type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum AiDatasetKind {
-    /// Inference cache (answers to frequent queries).
-    #[default]
-    InferenceCache,
-    /// Training corpus.
-    TrainingCorpus,
-}
-
-/// AI-dataset metadata to attach to a `StorageDeal` (B.U.D. hardening).
-#[derive(Clone, Debug, Default)]
-pub struct AiDatasetMetadata {
-    pub kind: AiDatasetKind,
-    pub model_target: Option<[u8; 32]>,
-    pub sample_count: u64,
-}
-
-impl AiDatasetMetadata {
-    /// Produce training corpus metadata.
-    #[must_use]
-    pub fn training(model_target: [u8; 32], sample_count: u64) -> Self {
-        Self {
-            kind: AiDatasetKind::TrainingCorpus,
-            model_target: Some(model_target),
-            sample_count,
-        }
-    }
-
-    /// Produce inference cache metadata.
-    #[must_use]
-    pub fn inference_cache(model_target: [u8; 32]) -> Self {
-        Self {
-            kind: AiDatasetKind::InferenceCache,
-            model_target: Some(model_target),
-            sample_count: 0,
-        }
-    }
-}
-
 // SocialFi hardening: social content as an AI inference layer data source
 
 /// An AI inference layer data reference from `SocialFi` NFT content (expects a Data Market grant).
@@ -461,16 +418,6 @@ mod tests {
         assert!(g.consume_epoch().is_ok());
         assert!(g.consume_epoch().is_err(), "third epoch must be rejected");
         assert!(!g.is_valid(0), "exhausted grant not valid");
-    }
-
-    #[test]
-    fn ai_dataset_metadata_builders() {
-        let t = AiDatasetMetadata::training([9; 32], 1000);
-        assert_eq!(t.kind, AiDatasetKind::TrainingCorpus);
-        assert_eq!(t.sample_count, 1000);
-        let i = AiDatasetMetadata::inference_cache([9; 32]);
-        assert_eq!(i.kind, AiDatasetKind::InferenceCache);
-        assert_eq!(i.sample_count, 0);
     }
 
     #[test]

@@ -102,6 +102,9 @@ impl UnsignedTransfer {
     }
 
     /// The hash of the policy transaction (`BDLM_TX_V9`).
+    ///
+    /// This method is exposed for callers that sign a policy transfer with
+    /// their own signer, and for the tests in `lib.rs`.
     #[must_use]
     pub fn signing_hash_v9(&self) -> [u8; 32] {
         self.signing_hash_for(SIGNATURE_VERSION_V9, b"BDLM_TX_V9")
@@ -206,6 +209,10 @@ pub fn signed_transfer_v9_json(
 ///
 /// The refusing check, or [`crate::tx_safety::TxSafetyError::SigningFailed`]
 /// when the policy signature itself fails.
+///
+/// This function is exposed for wallet front ends, which sign only after the
+/// simulation guard passes; the browser and mobile bindings do not call it
+/// yet.
 pub fn signed_transfer_after_simulation(
     account: &mut PolicyAccount,
     transfer: &UnsignedTransfer,

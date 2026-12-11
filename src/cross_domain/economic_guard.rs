@@ -3252,7 +3252,7 @@ mod tests {
         let ba = preconf_cert_sign_bytes("based-net", 9, 100, 7, &[0xA1; 32]);
         let bb = preconf_cert_sign_bytes("based-net", 9, 100, 7, &[0xB2; 32]);
         // Stripped PQ signature fails closed.
-        let stripped_based = ContradictionEvidence::BasedPreconfFault {
+        let stray_pq_based = ContradictionEvidence::BasedPreconfFault {
             network: "based-net".into(),
             pinned: based_pin.clone(),
             proof: Box::new(BasedPreconfEquivocationProof {
@@ -3269,12 +3269,14 @@ mod tests {
                 sigs_b: vec![BasedSig {
                     signer_pubkey: k_ed.public_key_bytes(),
                     ed25519_sig: k_ed.sign(&bb).to_vec(),
-                    pq_sig: Vec::new(),
+                    // A co-signature in the retired post-quantum profile riding
+                    // along with a valid Ed25519 signature is refused, not ignored.
+                    pq_sig: vec![0x24; 4_627],
                 }],
             }),
         };
         assert!(matches!(
-            guard.submit_contradiction(71, &stripped_based, challenger, 90),
+            guard.submit_contradiction(71, &stray_pq_based, challenger, 90),
             Err(EconomicGuardError::InvalidEvidence(_))
         ));
         let valid_based = ContradictionEvidence::BasedPreconfFault {

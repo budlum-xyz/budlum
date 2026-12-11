@@ -35,9 +35,13 @@ fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
     let lane_key = signer.key();
     let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
     let commitment = hcle.commitment();
+    // The validator leads its lane A slots with the HCLE chain of its keys,
+    // registered at genesis so that it is active from the first block.
+    let slot_chain = || keys.hcle_chain(DEV).expect("the validator's HCLE chain");
     let engine = if leader {
         PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
             .with_lane_b_signer(MEMBER, signer, hcle)
+            .with_hcle_chain(slot_chain())
     } else {
         PoSEngine::new(PoSConfig::default(), None)
     };
@@ -47,6 +51,20 @@ fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
         .expect("devnet faucet");
     blockchain.state.validators.clear();
     let mut validator = Validator::new(pubkey, 1000);
+    validator.hcle = Some(
+        crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            pubkey.0,
+            slot_chain().commitment(),
+            slot_chain().length(),
+        )
+        .expect("genesis HCLE registration"),
+    );
+    // A validator counts toward the consensus set only with its BLS key, a
+    // proof of possession bound to this chain and its lane A key.
+    let bls = keys.bls_key.as_ref().expect("the keys hold a BLS key");
+    validator.bls_public_key = bls.public_key.clone();
+    validator.pop_signature = bls.generate_pop(DEV, &pubkey);
+    validator.lane_key = keys.lane_key_bytes(DEV).expect("the keys hold a lane key");
     validator.active = true;
     blockchain.state.validators.insert(pubkey, validator);
 

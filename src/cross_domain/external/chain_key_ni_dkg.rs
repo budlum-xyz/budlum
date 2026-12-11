@@ -53,7 +53,8 @@ pub struct PinnedChainKeyRoot {
     pub subnet_id: [u8; 32],
     /// Root NNS 96-byte compressed `G2` threshold `BLS12-381` public key.
     pub root_bls_pubkey: Vec<u8>,
-    /// Root NNS `disabled signature profile` post-quantum public key.
+    /// Must be empty: the post-quantum co-signature profile it named is
+    /// retired, and a root that pins a key in it is refused.
     pub root_pq_pubkey: Vec<u8>,
     /// Required catch-up interval stride (`>= 1`; `height % dkg_interval_length == 0`).
     pub dkg_interval_length: u64,
@@ -80,11 +81,11 @@ pub struct ChainKeySubnetDelegation {
     pub nidkg_transcript_digest: Hash32,
     /// Derived 96-byte `G2` subnet threshold `BLS12-381` public key.
     pub subnet_bls_pubkey: Vec<u8>,
-    /// Derived subnet `disabled signature profile` post-quantum public key.
+    /// Must be empty: the post-quantum co-signature profile it named is retired.
     pub subnet_pq_pubkey: Vec<u8>,
     /// Root NNS 48-byte `G1` threshold `BLS12-381` signature over the delegation digest.
     pub root_bls_sig: Vec<u8>,
-    /// Root NNS `disabled signature profile` co-signature under `CROSS_DOMAIN_V1`.
+    /// Must be empty: the post-quantum co-signature profile it named is retired.
     pub root_pq_sig: Vec<u8>,
 }
 
@@ -109,7 +110,7 @@ pub struct ChainKeyCatchUpPackage {
     pub block_hash: Hash32,
     /// Constant-size 48-byte `G1` threshold `BLS12-381` signature over the CUP digest.
     pub threshold_bls_sig: Vec<u8>,
-    /// Subnet `disabled signature profile` post-quantum co-signature under `CROSS_DOMAIN_V1`.
+    /// Must be empty: the post-quantum co-signature profile it named is retired.
     pub subnet_pq_sig: Vec<u8>,
 }
 
@@ -303,29 +304,22 @@ fn verify_delegation_and_cup(
         });
     }
 
-    // 1. Verify Root NNS hybrid BLS12-381 + disabled signature profile delegation signatures.
+    // 1. Verify the Root NNS threshold BLS12-381 delegation signature.
     let del_digest = delegation_signing_digest(network, del);
     crate::chain::finality::verify_bls_sig(&pinned.root_bls_pubkey, &del_digest, &del.root_bls_sig)
         .map_err(|_| AdapterError::Crypto {
             what: "invalid Root NNS threshold BLS12-381 signature on NiDKG delegation".into(),
         })?;
-    if pinned.root_pq_pubkey.is_empty() || del.root_pq_sig.is_empty() {
+    // The post-quantum co-signature profile is retired, and the Chain-Key
+    // protocol itself signs with threshold BLS alone: a pinned root key or a
+    // delegation co-signature in that profile is refused, never skipped.
+    if !pinned.root_pq_pubkey.is_empty() || !del.root_pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: "missing mandatory Root NNS disabled signature profile delegation signature"
-                .into(),
+            what: "Root NNS delegation names the retired post-quantum co-signature profile".into(),
         });
     }
-    crate::crypto::primitives::DisabledSignatureProfile::verify(
-        &pinned.root_pq_pubkey,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &del_digest,
-        &del.root_pq_sig,
-    )
-    .map_err(|_| AdapterError::Crypto {
-        what: "invalid Root NNS disabled signature profile signature on NiDKG delegation".into(),
-    })?;
 
-    // 2. Verify Subnet constant-size threshold BLS12-381 + disabled signature profile CUP signatures.
+    // 2. Verify the Subnet constant-size threshold BLS12-381 CUP signature.
     let cup_digest = cup_signing_digest(network, &del.subnet_id, cup);
     crate::chain::finality::verify_bls_sig(
         &del.subnet_bls_pubkey,
@@ -335,22 +329,12 @@ fn verify_delegation_and_cup(
     .map_err(|_| AdapterError::Crypto {
         what: "invalid Subnet threshold BLS12-381 signature on Catch-Up Package".into(),
     })?;
-    if del.subnet_pq_pubkey.is_empty() || cup.subnet_pq_sig.is_empty() {
+    if !del.subnet_pq_pubkey.is_empty() || !cup.subnet_pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what:
-                "missing mandatory Subnet disabled signature profile signature on Catch-Up Package"
-                    .into(),
+            what: "Subnet Catch-Up Package names the retired post-quantum co-signature profile"
+                .into(),
         });
     }
-    crate::crypto::primitives::DisabledSignatureProfile::verify(
-        &del.subnet_pq_pubkey,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &cup_digest,
-        &cup.subnet_pq_sig,
-    )
-    .map_err(|_| AdapterError::Crypto {
-        what: "invalid Subnet disabled signature profile signature on Catch-Up Package".into(),
-    })?;
 
     Ok(())
 }
@@ -478,7 +462,7 @@ impl ChainKeyNiDkgAdapter {
             finalized_at: cup.height,
             time_unit: TimeUnit::Height,
             security: SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                scheme: ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG),
                 signers: del.signing_threshold,
                 required: del.signing_threshold,
                 total_weight: u128::from(del.committee_size),
@@ -519,7 +503,6 @@ impl ExternalFinalityAdapter for ChainKeyNiDkgAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let att = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
-        observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         Ok(att)
     }
 
@@ -594,15 +577,13 @@ mod tests {
     use crate::chain::finality::sign_bls;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
-    use crate::crypto::primitives::{BlsKeypair, DisabledSignatureProfile};
+    use crate::crypto::primitives::BlsKeypair;
 
     fn sample_adapter_with_golden() -> (ChainKeyNiDkgAdapter, RawConsensusEvidence) {
         let network = "icp-mainnet";
         let subnet_id = [0x42; 32];
         let root_bls = BlsKeypair::from_seed(&[0x11; 64]).unwrap();
-        let root_pq = DisabledSignatureProfile::generate();
         let sub_bls = BlsKeypair::from_seed(&[0x33; 64]).unwrap();
-        let sub_pq = DisabledSignatureProfile::generate();
 
         let nidkg_digest =
             compute_nidkg_transcript_digest(network, &subnet_id, 9, 105, &[0x77; 32]);
@@ -614,15 +595,12 @@ mod tests {
             signing_threshold: 19,
             nidkg_transcript_digest: nidkg_digest,
             subnet_bls_pubkey: sub_bls.public_key.clone(),
-            subnet_pq_pubkey: sub_pq.public_key_bytes().to_vec(),
+            subnet_pq_pubkey: Vec::new(),
             root_bls_sig: Vec::new(),
             root_pq_sig: Vec::new(),
         };
         let del_digest = delegation_signing_digest(network, &del);
         del.root_bls_sig = sign_bls(&root_bls.secret_key, &del_digest);
-        del.root_pq_sig = root_pq
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &del_digest)
-            .unwrap();
 
         let mut cup = ChainKeyCatchUpPackage {
             dkg_epoch: 9,
@@ -637,9 +615,6 @@ mod tests {
         };
         let cup_digest = cup_signing_digest(network, &subnet_id, &cup);
         cup.threshold_bls_sig = sign_bls(&sub_bls.secret_key, &cup_digest);
-        cup.subnet_pq_sig = sub_pq
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cup_digest)
-            .unwrap();
 
         let payload = encode_chain_key_evidence(&ChainKeyEvidenceBundle {
             delegation: del,
@@ -658,7 +633,7 @@ mod tests {
         let pinned = PinnedChainKeyRoot {
             subnet_id,
             root_bls_pubkey: root_bls.public_key.clone(),
-            root_pq_pubkey: root_pq.public_key_bytes().to_vec(),
+            root_pq_pubkey: Vec::new(),
             dkg_interval_length: 500,
             min_registry_version: 100,
         };
@@ -708,6 +683,27 @@ mod tests {
             ),
             "Chain-Key NiDKG without a local Budlum confiscation bond must refuse require_slashable=true"
         );
+    }
+
+    #[test]
+    fn chain_key_refuses_the_retired_post_quantum_profile_anywhere_in_the_chain() {
+        let (adapter, ev) = sample_adapter_with_golden();
+        let policy = VerificationPolicy::strict(0);
+        let bundle = decode_chain_key_evidence(&ev.payload).unwrap();
+        let mut with_root_sig = bundle.clone();
+        with_root_sig.delegation.root_pq_sig = vec![0x24; 4_627];
+        let mut with_subnet_key = bundle.clone();
+        with_subnet_key.delegation.subnet_pq_pubkey = vec![0x42; 2_592];
+        let mut with_cup_sig = bundle;
+        with_cup_sig.cup.subnet_pq_sig = vec![0x24; 4_627];
+        for tampered in [with_root_sig, with_subnet_key, with_cup_sig] {
+            let mut raw = ev.clone();
+            raw.payload = encode_chain_key_evidence(&tampered).unwrap();
+            assert!(matches!(
+                adapter.verify(&raw, &policy),
+                Err(AdapterError::Crypto { .. })
+            ));
+        }
     }
 
     #[test]

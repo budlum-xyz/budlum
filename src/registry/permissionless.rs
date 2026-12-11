@@ -627,25 +627,6 @@ impl PermissionlessRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn register_storage_operator(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::STORAGE_OPERATOR,
-            stake,
-            current_epoch,
-        )
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
     pub fn register_ai_verifier(
         &mut self,
         account: Address,
@@ -2000,13 +1981,6 @@ impl PermissionlessRegistry {
             && self.delegation_unbonding.is_empty()
             && self.validator_commissions.is_empty()
             && self.claimable_rewards.is_empty()
-    }
-
-    pub fn has_non_default_state(&self) -> bool {
-        !self.is_empty()
-            || !self.slashing_history.is_empty()
-            || !self.charged_offences.is_empty()
-            || self.params != RegistryParams::default()
     }
 
     /// Framed, versioned consensus commitment. Each section has a distinct

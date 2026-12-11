@@ -17,6 +17,8 @@ use crate::error::BpqsError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochWindow(pub u64);
 
+/// This function is exposed for the crate's differential tests (`tests.rs`), through the root re-export.
+///
 /// Self-timestamping derivation: `t = floor(h / W)`.
 ///
 /// Refusal class: a zero window is a configuration error and must be told

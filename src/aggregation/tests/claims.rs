@@ -313,9 +313,12 @@ fn public_inputs_match_the_independent_vectors() {
     assert_eq!(tick_pi(DOMAIN, &segs[0]), t1);
     assert_eq!(tick_pi(DOMAIN, &segs[1]), t2);
     assert_eq!(merge_pi(&t1, &t2), m);
+    // The frame hash commits the segment attestations between the master
+    // public input and the proof: here two zero LMS keys with empty
+    // signatures, `H(TAG_AGG_SEGMENT_AUTH || 2 || (pk || 0)^2)`.
     assert_eq!(
         frame_hash(&m, &segs, b"proof-bytes"),
-        hex32("622f232493130b4e65244d3d2f92d408a067dc4b23c5aa555fbdc07b1265346b")
+        hex32("5cee0ed5262e8bff2d2656e02b37fe6f228783cc4ac2ffe9b7e0e6c7205d1e02")
     );
 }
 

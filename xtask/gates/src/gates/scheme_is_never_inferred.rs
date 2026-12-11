@@ -41,8 +41,16 @@ const INFERENCE_NAMES: &[&str] = &[
 ];
 
 /// Suffixes of the constants that hold a scheme's key or signature length.
-const LENGTH_CONSTANT_SUFFIXES: &[&str] =
-    &["_SIGNATURE_LEN", "_SIG_LEN", "_PUBLIC_KEY_LEN", "_PK_LEN"];
+const LENGTH_CONSTANT_SUFFIXES: &[&str] = &[
+    "_SIGNATURE_LEN",
+    "_SIGNATURE_LENGTH",
+    "_SIG_LEN",
+    "_SIG_LENGTH",
+    "_PUBLIC_KEY_LEN",
+    "_PUBLIC_KEY_LENGTH",
+    "_PK_LEN",
+    "_PK_LENGTH",
+];
 
 /// How far below a `match` or an `if` the gate looks for the other arms.
 const WINDOW: usize = 10;

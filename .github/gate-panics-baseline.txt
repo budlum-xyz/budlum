@@ -12,15 +12,7 @@
 # structurally and never appear here.
 #
 # Format: <path>\t<source line>
-xtask/gates/src/gates/ast_security_gates.rs	1	let attestation = verifier.verify_quote(&quote).unwrap();
 xtask/gates/src/gates/ast_security_gates.rs	1	let bytes = bincode::serialize(&record.report).expect("x");
-xtask/gates/src/gates/ast_security_gates.rs	1	let quote = runtime.quote([0u8; 32]).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	2	let attestation = verifier.verify_quote(&quote).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	2	let quote = runtime.quote([0u8; 32]).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	3	let attestation = verifier.verify_quote(&quote).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	3	let quote = runtime.quote([0u8; 32]).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	4	let attestation = verifier.verify_quote(&quote).unwrap();
-xtask/gates/src/gates/ast_security_gates.rs	4	let quote = runtime.quote([0u8; 32]).unwrap();
 xtask/gates/src/gates/consensus_maps_ordered.rs	1	.expect("writing to a String cannot fail");
 xtask/gates/src/gates/gates_do_not_panic.rs	1	t.contains(".unwrap()") || t.contains(".unwrap_err()") || t.contains(".expect(\"")
 xtask/gates/src/gates/no_idle_code.rs	1	let rel = f.strip_prefix(src).expect("walked file is under src");

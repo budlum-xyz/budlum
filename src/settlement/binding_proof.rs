@@ -43,8 +43,10 @@ use crate::settlement::registries::{Fact, FactId, FactKind};
 pub const MAX_PROOFS_PER_TX: usize = 4;
 
 /// Bytes one opening may carry inline.
-pub const MAX_OPENING_BYTES: usize = 64 * 1024;
+const MAX_OPENING_BYTES: usize = 64 * 1024;
 
+/// This type is exposed for the tests in `src/tests/atomic_bundle.rs`.
+///
 /// How the opening descends from a committed root to the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpeningScheme {
@@ -79,6 +81,8 @@ pub struct Opening {
     pub bytes: Vec<u8>,
 }
 
+/// This type is exposed for the tests in `src/tests/atomic_bundle.rs`.
+///
 /// The established commitment a fact rests on: its sequence at the fact's
 /// height and its block hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +93,8 @@ pub struct CommitmentPointer {
     pub block_hash: [u8; 32],
 }
 
+/// This type is exposed for the tests in `src/tests/atomic_bundle.rs`.
+///
 /// The binding proof envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingProof {
@@ -136,7 +142,7 @@ impl ProofAttachment {
 
 /// The subject of a committed state root.
 #[must_use]
-pub fn state_root_subject() -> [u8; 32] {
+fn state_root_subject() -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_FACT_SUBJECT_V1", b"state_root"])
 }
 
@@ -373,6 +379,8 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
         .map_err(|e| format!("the opening does not decode: {e}"))
 }
 
+/// This function is exposed for the tests in `src/tests/atomic_bundle.rs`.
+///
 /// Encode an opening the way [`BindingProof::verify`] decodes it.
 ///
 /// # Errors

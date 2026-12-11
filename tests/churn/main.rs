@@ -377,6 +377,19 @@ fn custody_assignment_handover_after_the_ack_deadline() {
         .collect();
     // The first holder confirms its share immediately; the others stay silent.
     assert!(registry.ack(&key, &holders[0]).unwrap() > 0);
+    // The placement spreads every segment over every Full custodian, so a
+    // share can only move to a custodian that joined after it was drawn:
+    // five more join before the deadline.
+    registry.set_directory(Directory::new(
+        (0..10u8)
+            .map(|i| Holder {
+                address: [0xA1 + i; 32],
+                class: StorageClass::Full,
+                quota_bytes: 1 << 40,
+                domain: u32::from(i),
+            })
+            .collect(),
+    ));
 
     let deadline = registry.params().ack_deadline_epochs();
     // Before the deadline: no handover yet.

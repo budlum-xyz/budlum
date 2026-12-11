@@ -10,6 +10,8 @@
 //!   a new holder (`1` stream per share, at most `4` concurrent streams per peer).
 //! * Mobile validators serve symbols only on unmetered networks (Wi-Fi) by
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
+//!
+//! WIRING: library - verify_item_symbol: the reader-side check a client runs on one symbol it fetched; the node answers symbol requests and does not verify its own answers.
 
 use super::custody::{
     prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,

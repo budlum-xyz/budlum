@@ -210,7 +210,7 @@ mod tests {
         facts.record(ObservedScheme::Scheme(if bls {
             SchemeId::BLS12381_MINSIG
         } else {
-            SchemeId::BURNED_0102
+            SchemeId::ML_DSA_87
         }));
         state.settlement.domains.record_observed(id, &facts);
     }

@@ -1958,7 +1958,7 @@ mod rpc_tests {
             .unwrap();
         assert_eq!(custody["validator"], hex::encode([3u8; 32]));
         assert_eq!(custody["count"], 0);
-        assert!(custody["shares"].as_array().is_some_and(Vec::is_empty));
+        assert!(custody["objects"].as_array().is_some_and(Vec::is_empty));
         assert!(server
             .storage_get_object(serde_json::json!({"object": id}))
             .await
@@ -2098,6 +2098,12 @@ mod rpc_tests {
             .bud
             .record_paid_view(payer.0, pub_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 0)
             .unwrap();
+        // A second paid view of the same object, spent on its text below.
+        let text_receipt = [0x7Au8; 32];
+        bc.state
+            .bud
+            .record_paid_view(payer.0, pub_key, text_receipt, MIN_PAID_VIEW_FEE_ATOMS, 0)
+            .unwrap();
 
         // A market-bound commitment: the paid view door must refuse it
         // before touching storage, receipts, or symbols.
@@ -2123,6 +2129,24 @@ mod rpc_tests {
                 listed_owner,
             )
             .unwrap();
+
+        // Eight board keys, four in each lane: enough for a board capsule to
+        // name its seven members.
+        for i in 1..=8u8 {
+            let lane = if i <= 4 {
+                crate::consensus::ldf::sig::Lane::A
+            } else {
+                crate::consensus::ldf::sig::Lane::B
+            };
+            bc.state
+                .bud
+                .register_board_key(
+                    [0x80 + i; 32],
+                    Some(lane),
+                    vec![i; crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN],
+                )
+                .unwrap();
+        }
 
         let (op_server, chain) = setup_with_blockchain(bc).await;
         let pub_node = Node::new(chain.clone()).unwrap();
@@ -2295,6 +2319,150 @@ mod rpc_tests {
             -32602
         );
 
+        // A near-copy base search answers a candidate list for a well-formed
+        // sketch, and refuses a sketch that is not 48 hex digits.
+        let bases = pub_server
+            .storage_find_base(serde_json::json!({"sketch": "00".repeat(24)}))
+            .await
+            .unwrap();
+        assert!(bases["candidates"].is_array());
+        assert_eq!(
+            pub_server
+                .storage_find_base(serde_json::json!({"sketch": "0x1234".to_string()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        assert!(pub_server
+            .storage_find_base(serde_json::json!(["not", "an", "object"]))
+            .await
+            .is_err());
+
+        // The read doors answer a well-formed request and refuse a malformed
+        // one with invalid params.
+        let tag = format!("0x{}", hex::encode([0x42u8; 32]));
+        let short = "0x1234".to_string();
+        let catalog = pub_server
+            .storage_get_catalog(serde_json::json!({"tag": tag.clone()}))
+            .await
+            .unwrap();
+        assert!(!catalog.is_string());
+        assert_eq!(
+            pub_server
+                .storage_get_catalog(serde_json::json!({"tag": short.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let board = pub_server
+            .storage_get_board(serde_json::json!({"grant_tag": tag.clone()}))
+            .await
+            .unwrap();
+        assert_eq!(
+            board["members"].as_array().map(Vec::len),
+            Some(crate::bud::key_release::BOARD_MEMBERS)
+        );
+        assert_eq!(
+            pub_server
+                .storage_get_board(serde_json::json!({"grant_tag": short.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let lineage = pub_server
+            .storage_get_lineage(serde_json::json!({"nft": 9_999_999u64}))
+            .await
+            .unwrap();
+        assert!(lineage.is_null(), "an unknown NFT has no lineage");
+        assert_eq!(
+            pub_server
+                .storage_get_lineage(serde_json::json!({}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let retirement = pub_server
+            .storage_get_retirement(serde_json::json!({"object": pub_hex.clone()}))
+            .await
+            .unwrap();
+        assert!(retirement.is_null(), "a live object is not retiring");
+        assert_eq!(
+            pub_server
+                .storage_get_retirement(serde_json::json!({"object": short.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let sale = pub_server
+            .storage_get_sale(serde_json::json!({"object": pub_hex.clone()}))
+            .await
+            .unwrap();
+        assert!(sale["listing"].is_null(), "the object is not listed");
+        assert_eq!(
+            pub_server
+                .storage_get_sale(serde_json::json!({"sale": short.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let link = crate::bud::embed::EmbeddedLink::for_object(&pub_key);
+        let resolved = pub_server
+            .storage_resolve_link(serde_json::json!({"link": hex::encode(link.to_bytes())}))
+            .await
+            .unwrap();
+        assert_eq!(resolved["object"], hex::encode(pub_key));
+        assert!(pub_server
+            .storage_resolve_link(serde_json::json!({"link": "not a link"}))
+            .await
+            .is_err());
+        let plan = pub_server
+            .storage_plan(serde_json::json!({"object_len": 4_096u64, "lifetime_epochs": 10u64}))
+            .await
+            .unwrap();
+        assert!(plan.is_object());
+        assert_eq!(
+            pub_server
+                .storage_plan(serde_json::json!({"lifetime_epochs": 10u64}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let burn = pub_server
+            .storage_prepare_burn(serde_json::json!({"nft": tag.clone()}))
+            .await
+            .unwrap();
+        assert!(burn.to_string().contains("BurnReference"));
+        assert_eq!(
+            pub_server
+                .storage_prepare_burn(serde_json::json!({"nft": short.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+        let renew = pub_server
+            .storage_prepare_renew(
+                serde_json::json!({"object": pub_hex.clone(), "extra_epochs": 5u64}),
+            )
+            .await
+            .unwrap();
+        assert!(renew.to_string().contains("RenewObject"));
+        assert_eq!(
+            pub_server
+                .storage_prepare_renew(serde_json::json!({"object": pub_hex.clone()}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+
         // Paid fallback decodes public payload once, refuses replay, and refuses sealed objects.
         let decoded = pub_server
             .storage_get_content(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": receipt_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
@@ -2318,6 +2486,30 @@ mod rpc_tests {
             -32602
         );
 
+        // The paid text view decodes the same payload as lines, once per
+        // receipt.
+        let text_hex = format!("0x{}", hex::encode(text_receipt));
+        let text = pub_server
+            .storage_get_text(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": text_hex.clone(), "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
+            .await
+            .unwrap();
+        assert_eq!(
+            text["lines"][0],
+            core::str::from_utf8(&payload)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+        );
+        assert_eq!(
+            pub_server
+                .storage_get_text(serde_json::json!({"payer": payer_hex.clone(), "object": pub_hex.clone(), "receipt_id": text_hex, "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS}))
+                .await
+                .unwrap_err()
+                .code(),
+            -32602
+        );
+
         // Market-listed bytes never leave through the paid storage view: the
         // commitment-bound refusal fires before any decode or receipt burn.
         assert_eq!(
@@ -2335,6 +2527,13 @@ mod rpc_tests {
             .await
             .unwrap();
         assert_eq!(bns_res["bytes"], format!("0x{}", hex::encode(&payload)));
+
+        // The gateway serves the same live content, hex-encoded.
+        let fetched = pub_server
+            .gateway_fetch_content("livebud.bud".to_string())
+            .await
+            .expect("the gateway serves a live B.U.D. name");
+        assert_eq!(fetched, hex::encode(&payload));
 
         // NFT object query accepts both SocialFi u64 id and 32-byte hex NftId, refuses malformed.
         let by_id = pub_server

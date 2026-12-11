@@ -536,23 +536,12 @@ fn verify_scp_slash_side(
             .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature in {what}"),
         })?;
-        if !node.pq_pubkey.is_empty() {
-            if env.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!(
-                        "missing mandatory disabled signature profile co-signature in {what}"
-                    ),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &node.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &msg,
-                &env.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid disabled signature profile co-signature in {what}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature
+        // riding along with a valid Ed25519 signature is refused, not ignored.
+        if !node.pq_pubkey.is_empty() || !env.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok(seen)
@@ -725,11 +714,10 @@ impl StellarScpAdapter {
                 });
             }
             if !node.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &node.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "invalid disabled signature profile public key in pinned SCP tier"
-                            .into(),
-                    })?;
+                return Err(AdapterError::ConsensusRule {
+                    rule: "pinned SCP validator names the retired post-quantum signature profile"
+                        .into(),
+                });
             }
             if node_index.insert(node.ed25519_pubkey, idx).is_some() {
                 return Err(AdapterError::ConsensusRule {
@@ -893,25 +881,14 @@ impl StellarScpAdapter {
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature on SCP EXTERNALIZE envelope".into(),
             })?;
-            if node.pq_pubkey.is_empty() {
-                all_pq = false;
-            } else {
-                if env.pq_sig.is_empty() {
-                    return Err(AdapterError::Crypto {
-                        what: "missing mandatory disabled signature profile co-signature on SCP EXTERNALIZE".into(),
-                    });
-                }
-                crate::crypto::primitives::DisabledSignatureProfile::verify(
-                    &node.pq_pubkey,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &msg,
-                    &env.pq_sig,
-                )
-                .map_err(|_| AdapterError::Crypto {
-                    what: "invalid disabled signature profile co-signature on SCP EXTERNALIZE"
-                        .into(),
-                })?;
+            if !node.pq_pubkey.is_empty() || !env.pq_sig.is_empty() {
+                return Err(AdapterError::Crypto {
+                    what:
+                        "SCP EXTERNALIZE carries a co-signature in the retired post-quantum profile"
+                            .into(),
+                });
             }
+            all_pq = false;
             signer_mask |= 1u32 << idx;
         }
 
@@ -1057,18 +1034,16 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct OrgNode {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
     }
 
     impl OrgNode {
         fn new(seed: u8) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: DisabledSignatureProfile::generate(),
             }
         }
 
@@ -1091,10 +1066,7 @@ mod tests {
                 highest_counter: 3,
                 quorum_set_hash: qhash,
                 ed25519_sig: self.ed.sign(&msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1146,7 +1118,7 @@ mod tests {
             .map(|n| ScpValidatorNode {
                 ed25519_pubkey: n.id(),
                 quorum_set: top_qset.clone(),
-                pq_pubkey: n.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let pinned = PinnedScpTier {
@@ -1220,7 +1192,7 @@ mod tests {
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         // Honest disclosure: require_slashable refuses bare unbonded SCP.
@@ -1281,22 +1253,22 @@ mod tests {
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[0].id(),
                     quorum_set: q_left.clone(),
-                    pq_pubkey: split_keys[0].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[1].id(),
                     quorum_set: q_left,
-                    pq_pubkey: split_keys[1].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[2].id(),
                     quorum_set: q_right.clone(),
-                    pq_pubkey: split_keys[2].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[3].id(),
                     quorum_set: q_right,
-                    pq_pubkey: split_keys[3].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
             ],
         };
@@ -1308,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
@@ -1381,7 +1353,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 

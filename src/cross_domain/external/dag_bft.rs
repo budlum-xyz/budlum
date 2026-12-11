@@ -247,27 +247,16 @@ fn verify_member_sig(
             what: format!("invalid Ed25519 signature on {what}"),
         },
     )?;
-    if member.pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!(
-                    "missing mandatory disabled signature profile co-signature on {what}"
-                ),
-            });
-        }
-        crate::crypto::primitives::DisabledSignatureProfile::verify(
-            &member.pq_pubkey,
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            msg,
-            pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid disabled signature profile co-signature on {what}"),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a pinned member never
+    // carries a key in it (see `canonical_committee_map`), and a co-signature
+    // riding along with a valid Ed25519 signature is refused rather than
+    // ignored, so one vote has exactly one accepted encoding.
+    if !member.pq_pubkey.is_empty() || !pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+        });
     }
+    Ok(false)
 }
 
 /// Canonical wire payload of a wave-commit bundle: the magic prefix the
@@ -875,6 +864,13 @@ fn canonical_committee_map(
         if m.ed25519_pubkey == [0u8; 32] || m.voting_weight == 0 {
             return Err(AdapterError::ConsensusRule {
                 rule: "pinned DAG committee has zero pubkey or zero voting_weight".into(),
+            });
+        }
+        if !m.pq_pubkey.is_empty() {
+            return Err(AdapterError::ConsensusRule {
+                rule:
+                    "pinned DAG committee member names the retired post-quantum signature profile"
+                        .into(),
             });
         }
         if map.insert(m.ed25519_pubkey, m).is_some() {
@@ -1502,11 +1498,11 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     fn dag_wave_fixture() -> (
         PinnedDagCommittee,
-        Vec<(KeyPair, DisabledSignatureProfile)>,
+        Vec<KeyPair>,
         DagWaveCommitEvidence,
         RawConsensusEvidence,
     ) {
@@ -1517,18 +1513,17 @@ mod tests {
         let mut members = Vec::new();
         for _ in 0..4 {
             let ek = KeyPair::generate().expect("ed25519");
-            let pk = DisabledSignatureProfile::generate();
             members.push(DagBftValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             });
-            keys.push((ek, pk));
+            keys.push(ek);
         }
 
         // Build 3 certified round 99 causal parents (300/400 = 75% > 2/3 stake).
         let mut causal_parents = Vec::new();
-        for (i, (ek, pk)) in keys.iter().take(3).enumerate() {
+        for (i, ek) in keys.iter().take(3).enumerate() {
             let mut p = DagCausalParent {
                 round: anchor_round - 1,
                 author: ek.public_key_bytes(),
@@ -1539,9 +1534,6 @@ mod tests {
             };
             p.digest = p.compute_digest(network, epoch);
             p.author_ed25519_sig = ek.sign(&p.digest).to_vec();
-            p.author_pq_sig = pk
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &p.digest)
-                .expect("pq sign");
             causal_parents.push(p);
         }
         let mut parent_digests: Vec<Hash32> = causal_parents.iter().map(|p| p.digest).collect();
@@ -1572,18 +1564,16 @@ mod tests {
         let anchor_cert_sigs: Vec<DagBftSig> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| DagBftSig {
+            .map(|ek| DagBftSig {
                 signer_pubkey: ek.public_key_bytes(),
                 ed25519_sig: ek.sign(&cert_msg).to_vec(),
-                pq_sig: pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cert_msg)
-                    .expect("pq sign"),
+                pq_sig: Vec::new(),
             })
             .collect();
 
         // Build 3 round 101 voter vertices each referencing `anchor.digest` plus another edge.
         let mut voter_vertices = Vec::new();
-        for (i, (ek, pk)) in keys.iter().skip(1).enumerate() {
+        for (i, ek) in keys.iter().skip(1).enumerate() {
             let mut edges = vec![anchor.digest, [(i as u8) + 0x50; 32]];
             edges.sort_unstable();
             edges.dedup();
@@ -1597,9 +1587,6 @@ mod tests {
             };
             v.digest = v.compute_digest(network, epoch);
             v.ed25519_sig = ek.sign(&v.digest).to_vec();
-            v.pq_sig = pk
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v.digest)
-                .expect("pq sign");
             voter_vertices.push(v);
         }
 
@@ -1622,10 +1609,10 @@ mod tests {
     }
 
     #[test]
-    fn bullshark_dag_passes_selftest_and_refuses_causal_and_pq_forgery() {
+    fn bullshark_dag_passes_selftest_and_refuses_causal_forgery_and_retired_pq_keys() {
         let (pinned, keys, bundle, golden) = dag_wave_fixture();
-        let adapter =
-            BullsharkDagAdapter::new("sui-bullshark-1", Some(pinned)).with_golden(golden.clone());
+        let adapter = BullsharkDagAdapter::new("sui-bullshark-1", Some(pinned.clone()))
+            .with_golden(golden.clone());
         let policy = VerificationPolicy::strict(110);
 
         let report = admit(&adapter, &policy);
@@ -1640,14 +1627,15 @@ mod tests {
         assert_eq!(att.state_root, [0xA1; 32]);
         assert_eq!(att.attested_tx_root, Some([0xA2; 32]));
         assert_eq!(att.attested_event_root, Some([0xA3; 32]));
+        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         // 1. Forgery: voter vertex in round r + 1 signed validly but omitting anchor.digest.
         let mut missing_edge = bundle.clone();
-        let (ek, pk) = &keys[1];
+        let ek = &keys[1];
         let mut unlinked = DagVoterVertex {
             round: 101,
             author: ek.public_key_bytes(),
@@ -1658,9 +1646,6 @@ mod tests {
         };
         unlinked.digest = unlinked.compute_digest("sui-bullshark-1", 12);
         unlinked.ed25519_sig = ek.sign(&unlinked.digest).to_vec();
-        unlinked.pq_sig = pk
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &unlinked.digest)
-            .expect("pq sign");
         missing_edge.voter_vertices[0] = unlinked;
         let mut bad_ev = golden.clone();
         bad_ev.payload = encode_dag_evidence(&missing_edge).expect("encode");
@@ -1679,15 +1664,16 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // 3. Forgery: stripped disabled signature profile co-signature on anchor availability certificate.
-        let mut stripped_pq = bundle;
-        stripped_pq.anchor_cert_sigs[0].pq_sig.clear();
-        let mut stripped_ev = golden;
-        stripped_ev.payload = encode_dag_evidence(&stripped_pq).expect("encode");
-        assert!(matches!(
-            adapter.verify(&stripped_ev, &policy),
-            Err(AdapterError::Crypto { .. })
-        ));
+        // 3. A committee that pins a member key in the retired post-quantum
+        //    profile is refused before any vote is read.
+        let mut retired = pinned.clone();
+        retired.members[0].pq_pubkey = vec![0x42; 2_592];
+        let refused =
+            BullsharkDagAdapter::new("sui-bullshark-1", Some(retired)).verify(&golden, &policy);
+        assert!(
+            matches!(&refused, Err(AdapterError::ConsensusRule { rule }) if rule.contains("retired")),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -1710,7 +1696,7 @@ mod tests {
         // by the same 3/4 honest committee members with zero equivocation.
         let alt_author = keys
             .iter()
-            .map(|(ek, _)| ek.public_key_bytes())
+            .map(KeyPair::public_key_bytes)
             .find(|pk| *pk != bundle.anchor.author)
             .expect("distinct committee author");
         let mut alt_anchor = DagAnchorVertex {
@@ -1727,16 +1713,14 @@ mod tests {
         let alt_cert_sigs: Vec<DagBftSig> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| DagBftSig {
+            .map(|ek| DagBftSig {
                 signer_pubkey: ek.public_key_bytes(),
                 ed25519_sig: ek.sign(&alt_cert_msg).to_vec(),
-                pq_sig: pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &alt_cert_msg)
-                    .expect("pq sign"),
+                pq_sig: Vec::new(),
             })
             .collect();
         let mut shared_voters = Vec::new();
-        for (ek, pk) in keys.iter().skip(1) {
+        for ek in keys.iter().skip(1) {
             let mut edges = vec![bundle.anchor.digest, alt_anchor.digest];
             edges.sort_unstable();
             let mut v = DagVoterVertex {
@@ -1749,9 +1733,6 @@ mod tests {
             };
             v.digest = v.compute_digest(network, pinned.epoch);
             v.ed25519_sig = ek.sign(&v.digest).to_vec();
-            v.pq_sig = pk
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v.digest)
-                .expect("pq sign");
             shared_voters.push(v);
         }
         let mut ev_a = golden.clone();
@@ -1780,7 +1761,7 @@ mod tests {
         // round-101 relay vertex causally included by a directly committed round-102 wave.
         let relay = bundle.voter_vertices[0].clone();
         let mut r101_parents = Vec::new();
-        for (i, (ek, pk)) in keys.iter().skip(1).enumerate() {
+        for (i, ek) in keys.iter().skip(1).enumerate() {
             let payload_root = if i == 0 {
                 relay.digest
             } else {
@@ -1796,9 +1777,6 @@ mod tests {
             };
             cp.digest = cp.compute_digest(network, pinned.epoch);
             cp.author_ed25519_sig = ek.sign(&cp.digest).to_vec();
-            cp.author_pq_sig = pk
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cp.digest)
-                .expect("pq sign");
             r101_parents.push(cp);
         }
         let mut r102_pdigs: Vec<Hash32> = r101_parents.iter().map(|p| p.digest).collect();
@@ -1821,18 +1799,16 @@ mod tests {
         let cert_102_sigs: Vec<DagBftSig> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| DagBftSig {
+            .map(|ek| DagBftSig {
                 signer_pubkey: ek.public_key_bytes(),
                 ed25519_sig: ek.sign(&cert_102_msg).to_vec(),
-                pq_sig: pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cert_102_msg)
-                    .expect("pq sign"),
+                pq_sig: Vec::new(),
             })
             .collect();
         let voters_103: Vec<DagVoterVertex> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| {
+            .map(|ek| {
                 let mut v = DagVoterVertex {
                     round: 103,
                     author: ek.public_key_bytes(),
@@ -1843,9 +1819,6 @@ mod tests {
                 };
                 v.digest = v.compute_digest(network, pinned.epoch);
                 v.ed25519_sig = ek.sign(&v.digest).to_vec();
-                v.pq_sig = pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v.digest)
-                    .expect("pq sign");
                 v
             })
             .collect();
@@ -1870,14 +1843,11 @@ mod tests {
 
         // Severing the causal bridge from A_102 to relay_101 must fail closed.
         let mut severed = indirect;
-        let (ek1, pk1) = &keys[1];
+        let ek1 = &keys[1];
         severed.committing_wave.causal_parents[0].payload_root = [0xEE; 32];
         let new_d = severed.committing_wave.causal_parents[0].compute_digest(network, pinned.epoch);
         severed.committing_wave.causal_parents[0].digest = new_d;
         severed.committing_wave.causal_parents[0].author_ed25519_sig = ek1.sign(&new_d).to_vec();
-        severed.committing_wave.causal_parents[0].author_pq_sig = pk1
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &new_d)
-            .expect("pq sign");
         assert!(verify_indirect_dag_wave_commit(network, &pinned, &severed, &policy).is_err());
 
         // Slashable equivocation 1: 3 validators co-certified conflicting round-100 anchors.
@@ -1912,14 +1882,11 @@ mod tests {
         .is_err());
 
         // Slashable equivocation 2: validator 0 authors two conflicting round-99 vertices.
-        let (ek0, pk0) = &keys[0];
+        let ek0 = &keys[0];
         let mut fork_parent = bundle.causal_parents[0].clone();
         fork_parent.payload_root = [0xDE; 32];
         fork_parent.digest = fork_parent.compute_digest(network, pinned.epoch);
         fork_parent.author_ed25519_sig = ek0.sign(&fork_parent.digest).to_vec();
-        fork_parent.author_pq_sig = pk0
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &fork_parent.digest)
-            .expect("pq sign");
         let parent_eq = verify_dag_equivocation_proof(
             network,
             &pinned,
@@ -1938,7 +1905,6 @@ mod tests {
         network: &str,
         pinned: &PinnedDagCommittee,
         ek0: &KeyPair,
-        pk0: &DisabledSignatureProfile,
         bundle: &DagWaveCommitEvidence,
         v0: DagVoterVertex,
     ) -> DagIndirectWaveCommitProof {
@@ -1952,9 +1918,6 @@ mod tests {
         };
         cp_101.digest = cp_101.compute_digest(network, pinned.epoch);
         cp_101.author_ed25519_sig = ek0.sign(&cp_101.digest).to_vec();
-        cp_101.author_pq_sig = pk0
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cp_101.digest)
-            .expect("pq sign");
         let leader_102 = elect_dag_wave_leader(network, pinned, 102).expect("leader 102");
         let mut anchor_102 = DagAnchorVertex {
             epoch: pinned.epoch,
@@ -1973,9 +1936,7 @@ mod tests {
         let cert_102_sigs = vec![DagBftSig {
             signer_pubkey: ek0.public_key_bytes(),
             ed25519_sig: ek0.sign(&cert_102_msg).to_vec(),
-            pq_sig: pk0
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cert_102_msg)
-                .expect("pq sign"),
+            pq_sig: Vec::new(),
         }];
         let mut v_103 = DagVoterVertex {
             round: 103,
@@ -1987,9 +1948,6 @@ mod tests {
         };
         v_103.digest = v_103.compute_digest(network, pinned.epoch);
         v_103.ed25519_sig = ek0.sign(&v_103.digest).to_vec();
-        v_103.pq_sig = pk0
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v_103.digest)
-            .expect("pq sign");
         DagIndirectWaveCommitProof {
             target_anchor: bundle.anchor.clone(),
             target_causal_parents: bundle.causal_parents.clone(),
@@ -2013,7 +1971,7 @@ mod tests {
         let (mut pinned, keys, mut bundle, mut ev) = dag_wave_fixture();
 
         // Find which validator is leader under [800, 100, 100, 100] and build a 1-signer >2/3 wave.
-        let (ek0, pk0) = keys.first().expect("key 0");
+        let ek0 = keys.first().expect("key 0");
         pinned.members.first_mut().expect("member 0").voting_weight = 800;
         let leader_100 = elect_dag_wave_leader(network, &pinned, 100).expect("leader 100");
         bundle.causal_parents.truncate(1);
@@ -2025,9 +1983,7 @@ mod tests {
         bundle.anchor_cert_sigs = vec![DagBftSig {
             signer_pubkey: ek0.public_key_bytes(),
             ed25519_sig: ek0.sign(&cert_msg).to_vec(),
-            pq_sig: pk0
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cert_msg)
-                .expect("pq sign"),
+            pq_sig: Vec::new(),
         }];
         let mut v0 = DagVoterVertex {
             round: 101,
@@ -2039,9 +1995,6 @@ mod tests {
         };
         v0.digest = v0.compute_digest(network, pinned.epoch);
         v0.ed25519_sig = ek0.sign(&v0.digest).to_vec();
-        v0.pq_sig = pk0
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v0.digest)
-            .expect("pq sign");
         bundle.voter_vertices = vec![v0.clone()];
         ev.payload = encode_dag_evidence(&bundle).expect("encode skewed");
 
@@ -2068,7 +2021,7 @@ mod tests {
             "future Bullshark round above policy.now must fail closed with AdapterError::Stale"
         );
 
-        let indirect = sign_skewed_indirect_commit(network, &pinned, ek0, pk0, &bundle, v0);
+        let indirect = sign_skewed_indirect_commit(network, &pinned, ek0, &bundle, v0);
         let ind_att = verify_indirect_dag_wave_commit(network, &pinned, &indirect, &policy)
             .expect("skewed indirect wave verifies");
         FinalityProofShape::from_external_attestation(&adapter.descriptor(), &ind_att)

@@ -22,12 +22,6 @@ pub const ADAPTER_NAME: &str = "honeybadger-bft-v1";
 pub const ADAPTER_VERSION: u32 = 1;
 /// Evidence version formerly associated with this profile.
 pub const EVIDENCE_VERSION: u32 = 1;
-/// Minimum committee size formerly used by this profile.
-pub const MIN_HBBFT_VALIDATORS: usize = 4;
-/// Maximum committee size formerly used by this profile.
-pub const MAX_HBBFT_VALIDATORS: usize = 128;
-/// Payload ceiling retained for API compatibility only; no payload is decoded.
-pub const MAX_HBBFT_PAYLOAD_BYTES: usize = 1_536 * 1024;
 
 fn disabled_error() -> AdapterError {
     AdapterError::ConsensusRule {
@@ -35,6 +29,8 @@ fn disabled_error() -> AdapterError {
     }
 }
 
+/// This type is exposed for the tests in `src/core/transaction.rs` and for library users through the re-export in `src/cross_domain/external/mod.rs`.
+///
 /// A validator record without a signature key. The old key-bearing serialized
 /// shape is not accepted by this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,31 +66,6 @@ impl PinnedHoneyBadgerCommittee {
     /// Returns [`AdapterError::ConsensusRule`] for every committee.
     pub fn validate(&self) -> Result<u128, AdapterError> {
         Err(disabled_error())
-    }
-
-    /// Digest of the non-secret committee metadata. It does not authorize use
-    /// of this disabled profile.
-    #[must_use]
-    pub fn canonical_pin_digest(&self) -> Hash32 {
-        let committee_epoch = self.committee_epoch.to_le_bytes();
-        let min_acs_epoch = self.min_acs_epoch.to_le_bytes();
-        let mut validator_digests = Vec::with_capacity(self.validators.len());
-        for validator in &self.validators {
-            let weight = validator.weight.to_le_bytes();
-            validator_digests.push(crate::core::hash::hash_fields_bytes(&[
-                b"BDLM_HBBFT_DISABLED_PIN_V1",
-                &validator.validator_id,
-                &weight,
-            ]));
-        }
-        let mut fields: Vec<&[u8]> = Vec::with_capacity(5 + validator_digests.len());
-        fields.push(b"BDLM_HBBFT_DISABLED_PIN_V1");
-        fields.push(self.network_id.as_bytes());
-        fields.push(&self.genesis_hash);
-        fields.push(&committee_epoch);
-        fields.push(&min_acs_epoch);
-        fields.extend(validator_digests.iter().map(|digest| digest.as_slice()));
-        crate::core::hash::hash_fields_bytes(&fields)
     }
 }
 

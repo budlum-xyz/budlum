@@ -1869,16 +1869,18 @@ fn a_stripped_precommit_cannot_win_the_duplicate_race() -> Result<(), String> {
 
 #[test]
 fn a_stripped_early_precommit_is_not_replayed() -> Result<(), String> {
-    let mut harness = PqPrecommitHarness::new()?;
+    // The lane A signature is only owed where the checkpoint needs its LDF
+    // certificate: a chain with a lane B committee. There the early buffer
+    // must not keep a copy a relay stripped of it.
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    assert!(harness.node.ldf_required());
     let authentic = harness.precommit(0)?;
     let mut stripped = authentic.clone();
     stripped.lane_sig.clear();
     let result = harness.node.handle_precommit(stripped);
     assert!(result.is_err());
-    assert!(result
-        .err()
-        .ok_or("missing error")?
-        .contains("lane A attestation"));
+    let error = result.err().ok_or("missing error")?;
+    assert!(error.contains("lane A attestation"), "{error}");
     harness.drive_prevotes()?;
     assert!(harness.node.handle_precommit(authentic)?.is_none());
     assert_eq!(

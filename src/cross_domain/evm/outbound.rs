@@ -85,6 +85,9 @@ fn word_as_usize(w: &[u8; 32]) -> Result<usize, OutboundError> {
     usize::try_from(u64::from_be_bytes(low)).map_err(|_| OutboundError::Data("number too large"))
 }
 
+/// WIRING: library - the domain reporter's translation of one outbound log;
+/// the node reads the anchored event tree and never an EVM log.
+///
 /// Build the cross-domain message of one outbound log.
 ///
 /// # Errors

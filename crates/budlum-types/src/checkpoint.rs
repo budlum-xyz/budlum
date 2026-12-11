@@ -119,20 +119,28 @@ impl ValidatorSetSnapshot {
         Ok(())
     }
 
+    /// This method is exposed for the node's parity test in `src/chain/finality.rs`, which checks the shared snapshot against the node's own.
+    ///
     #[must_use]
     pub fn find_validator(&self, address: &Address) -> Option<&ValidatorEntry> {
         self.validators.iter().find(|v| &v.address == address)
     }
 
+    /// This method is exposed for the node's parity test in `src/chain/finality.rs`, which checks the shared snapshot against the node's own.
+    ///
     #[must_use]
     pub fn validator_index(&self, address: &Address) -> Option<usize> {
         self.validators.iter().position(|v| &v.address == address)
     }
 
-    fn stake_sum(&self) -> u128 {
+    /// This method is exposed for the node's parity test in `src/chain/finality.rs`, which checks the shared snapshot against the node's own.
+    ///
+    pub fn stake_sum(&self) -> u128 {
         self.validators.iter().map(|v| u128::from(v.stake)).sum()
     }
 
+    /// This method is exposed for the node's parity test in `src/chain/finality.rs`, which checks the shared snapshot against the node's own.
+    ///
     /// Strictly more than two thirds of the exact `u128` summed stake.
     #[must_use]
     pub fn quorum_stake(&self) -> u128 {
@@ -141,6 +149,8 @@ impl ValidatorSetSnapshot {
             + 1
     }
 
+    /// This method is exposed for the node's parity test in `src/chain/finality.rs`, which checks the shared snapshot against the node's own.
+    ///
     /// Signer-count threshold `ceil(2n/3)`.
     #[must_use]
     pub fn quorum_count(&self) -> usize {
@@ -199,6 +209,8 @@ impl TrustedCheckpoint {
     }
 }
 
+/// This type is exposed for the mobile light client (`mobile/core`, `mobile/ffi`), which links this crate.
+///
 /// Minimal header commitment fields verified against a checkpoint certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointSummary {
@@ -237,6 +249,9 @@ impl VerifiedCheckpoint {
     }
 }
 
+/// This type is exposed for callers of `validate`, which names it in its signature,
+/// and for the mobile light client (`mobile/core`, `mobile/ffi`).
+///
 /// Shared verification errors for checkpoint transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointVerifyError {

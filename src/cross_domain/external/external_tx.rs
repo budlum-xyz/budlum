@@ -1507,7 +1507,7 @@ mod tests {
 
     #[test]
     fn submit_fault_proof_freezes_hotstuff_casper_mysticeti_bitvm_and_rejects_replay() {
-        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let mut state = AccountState::new();
         state.settlement.external_intake.on_block_committed(50);
@@ -1519,7 +1519,6 @@ mod tests {
         non_slash.require_slashable = false;
         let econ = IntakeState::conservative_economics(1_000);
         let ed = KeyPair::from_seed(&[0x51; 32]).expect("ed");
-        let pq = DisabledSignatureProfile::generate();
 
         let (hs_key, hs_proof) =
             check_hotstuff_fault_tx(&mut state, poster, challenger, &non_slash, econ);
@@ -1538,11 +1537,10 @@ mod tests {
             &non_slash,
             econ,
             &ed,
-            &pq,
             hs_proof,
         );
-        check_mysticeti_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed, &pq);
-        check_bitvm_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed, &pq);
+        check_mysticeti_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed);
+        check_bitvm_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed);
     }
 
     fn check_hotstuff_fault_tx(
@@ -1592,11 +1590,11 @@ mod tests {
         .expect("register hotstuff");
         let hs_key = DomainKey::from_parts(&hs_adapter.descriptor().id, hs_net);
 
-        let Some((hs_ed, hs_pq)) = hs_keys.first() else {
+        let Some(hs_ed) = hs_keys.first() else {
             panic!("missing hotstuff fixture key");
         };
         let hs_proof =
-            sign_hotstuff_equivocation_proof(hs_net, 7, 45, [0xA1; 32], [0xB2; 32], hs_ed, hs_pq);
+            sign_hotstuff_equivocation_proof(hs_net, 7, 45, [0xA1; 32], [0xB2; 32], hs_ed);
         let mut mainnet_ctx = ctx(challenger);
         mainnet_ctx.chain_id = crate::core::chain_config::Network::Mainnet
             .chain_id()
@@ -1609,8 +1607,9 @@ mod tests {
             execute_external_domain_tx(state, &mainnet_ctx, &bad_tx(hs_proof.clone())),
             Err(ExternalDomainTxError::MainnetDisabled)
         ));
+        // A vote whose Ed25519 signature was tampered with is not evidence.
         let mut forged_hs = hs_proof.clone();
-        forged_hs.vote_a.pq_sig.clear();
+        forged_hs.vote_a.ed25519_sig[0] ^= 0x01;
         assert!(execute_external_domain_tx(state, &ctx(challenger), &bad_tx(forged_hs)).is_err());
         assert_eq!(
             state
@@ -1691,7 +1690,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::DisabledSignatureProfile,
         hs_proof: crate::cross_domain::external::hotstuff::HotStuffEquivocationProof,
     ) {
         use crate::cross_domain::external::casper_ffg::{
@@ -1699,7 +1697,6 @@ mod tests {
             CASPER_FFG_ADAPTER_NAME, FFG_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let pub_ed = ed.public_key_bytes();
         let ffg_net = "eth-ffg-tx";
@@ -1708,7 +1705,7 @@ mod tests {
             vec![FfgValidator {
                 pubkey: pub_ed,
                 stake: 1_000,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         )
         .expect("ffg committee");
@@ -1728,7 +1725,6 @@ mod tests {
             };
             let d = v.digest(ffg_net);
             v.signature = ed.sign(&d).to_vec();
-            v.pq_signature = pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq");
             v
         };
         let fv1 = sign_ffg(8, [0x11; 32], 9, [0x21; 32]);
@@ -1787,7 +1783,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) {
         use crate::cross_domain::external::mysticeti_dag::{
             encode_mysticeti_evidence, MysticetiAnchorCommitment, MysticetiEquivocationProof,
@@ -1795,7 +1790,6 @@ mod tests {
             MYSTICETI_DAG_ADAPTER_NAME, MYSTICETI_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let pub_ed = ed.public_key_bytes();
         let my_net = "sui-mysticeti-tx";
@@ -1804,7 +1798,7 @@ mod tests {
             vec![MysticetiMember {
                 ed25519_pubkey: pub_ed,
                 voting_weight: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         )
         .expect("mysticeti committee");
@@ -1824,7 +1818,6 @@ mod tests {
             };
             let d = v.digest(my_net);
             v.ed25519_sig = ed.sign(&d).to_vec();
-            v.pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq");
             v
         };
         let commit = MysticetiAnchorCommitment {
@@ -1884,12 +1877,10 @@ mod tests {
         chunk: crate::cross_domain::external::bitvm_covenant::TraceChunkStep,
         sib: [u8; 32],
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) -> ObjectiveFaultProof {
         use crate::cross_domain::external::bitvm_covenant::{
             hash_trace_merkle_node, BitVmPegClaim, DisproveScriptProof, MerkleStep, TraceChunkStep,
         };
-        use crate::crypto::ctx;
 
         let bad_chunk = TraceChunkStep {
             claimed_post_state: [0xFE; 32],
@@ -1902,7 +1893,6 @@ mod tests {
         };
         let bad_digest = bad_claim.signing_digest(bv_net);
         bad_claim.operator_ed25519_sig = ed.sign(&bad_digest).to_vec();
-        bad_claim.operator_pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &bad_digest).expect("pq");
         ObjectiveFaultProof::BitVmDisprove(Box::new(DisproveScriptProof {
             claim: bad_claim,
             disputed_chunk: bad_chunk,
@@ -1919,7 +1909,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::DisabledSignatureProfile,
     ) {
         use crate::cross_domain::external::bitvm_covenant::{
             encode_bitvm_evidence, evaluate_chunk_transition, hash_trace_merkle_node,
@@ -1927,7 +1916,6 @@ mod tests {
             BITVM_COVENANT_ADAPTER_NAME, BITVM_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let bv_net = "btc-bitvm2-tx";
         let (bits, prog) = (0x207f_ffffu32, [0x77; 32]);
@@ -1939,7 +1927,7 @@ mod tests {
             min_pow_confirmations: 6,
             challenge_blocks: 4,
             operator_ed25519_pubkey: ed.public_key_bytes(),
-            operator_pq_pubkey: pq.public_key_bytes().to_vec(),
+            operator_pq_pubkey: Vec::new(),
         };
         state
             .settlement
@@ -1967,7 +1955,6 @@ mod tests {
         };
         let claim_digest = claim.signing_digest(bv_net);
         claim.operator_ed25519_sig = ed.sign(&claim_digest).to_vec();
-        claim.operator_pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &claim_digest).expect("pq");
         let headers = mine_bitvm_headers(bv_anchor.block_hash, bits, &claim, bv_net);
         let bv_id = AdapterId::from_name(BITVM_COVENANT_ADAPTER_NAME);
         let payload = encode_bitvm_evidence(&BitVmCovenantEvidence {
@@ -1995,7 +1982,7 @@ mod tests {
             },
             poster,
         );
-        let proof = build_bitvm_disprove_proof(bv_net, claim, chunk, sib, ed, pq);
+        let proof = build_bitvm_disprove_proof(bv_net, claim, chunk, sib, ed);
         execute_external_domain_tx(
             state,
             &ctx(challenger),
@@ -2145,7 +2132,7 @@ mod tests {
             TendermintCommitEvidence, TendermintLightParams, TendermintMisbehaviour,
             TendermintSignature, TendermintValidator, TrustedTendermintState,
         };
-        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let poster = addr(0x31);
         let challenger = addr(0x32);
@@ -2158,19 +2145,14 @@ mod tests {
 
         // --- 1. Bullshark DAG-BFT double-certification equivocation ---
         let dag_net = "bullshark-fault-testnet";
-        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..4)
-            .map(|_| {
-                (
-                    KeyPair::generate().expect("ed25519 key"),
-                    DisabledSignatureProfile::generate(),
-                )
-            })
+        let keys: Vec<KeyPair> = (0..4)
+            .map(|_| KeyPair::generate().expect("ed25519 key"))
             .collect();
         let members: Vec<DagBftValidator> = keys
             .iter()
-            .map(|(ek, pk)| DagBftValidator {
+            .map(|ek| DagBftValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
                 voting_weight: 100,
             })
             .collect();
@@ -2184,7 +2166,7 @@ mod tests {
             .iter()
             .take(3)
             .enumerate()
-            .map(|(idx, (ek, pk))| {
+            .map(|(idx, ek)| {
                 let mut cp = DagCausalParent {
                     round: 99,
                     author: ek.public_key_bytes(),
@@ -2195,9 +2177,6 @@ mod tests {
                 };
                 cp.digest = cp.compute_digest(dag_net, 1);
                 cp.author_ed25519_sig = ek.sign(&cp.digest).to_vec();
-                cp.author_pq_sig = pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cp.digest)
-                    .expect("pq sign");
                 cp
             })
             .collect();
@@ -2227,12 +2206,10 @@ mod tests {
             let msg = dag_anchor_cert_sign_bytes(dag_net, 1, 100, digest);
             keys.iter()
                 .take(3)
-                .map(|(ek, pk)| DagBftSig {
+                .map(|ek| DagBftSig {
                     signer_pubkey: ek.public_key_bytes(),
                     ed25519_sig: ek.sign(&msg).to_vec(),
-                    pq_sig: pk
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                        .expect("pq sign"),
+                    pq_sig: Vec::new(),
                 })
                 .collect()
         };
@@ -2240,7 +2217,7 @@ mod tests {
         let voters: Vec<DagVoterVertex> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| {
+            .map(|ek| {
                 let mut v = DagVoterVertex {
                     round: 101,
                     author: ek.public_key_bytes(),
@@ -2251,9 +2228,6 @@ mod tests {
                 };
                 v.digest = v.compute_digest(dag_net, 1);
                 v.ed25519_sig = ek.sign(&v.digest).to_vec();
-                v.pq_sig = pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v.digest)
-                    .expect("pq sign");
                 v
             })
             .collect();

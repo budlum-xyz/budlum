@@ -29,10 +29,10 @@ use crate::domain::types::DomainId;
 
 /// Checkpoints a queued message may wait before every block of its target
 /// domain must carry it.
-pub const DELIVERY_DEADLINE_CHECKPOINTS: u64 = 8;
+const DELIVERY_DEADLINE_CHECKPOINTS: u64 = 8;
 
 /// Messages a single domain commitment may name as delivered.
-pub const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
+const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
 
 /// Messages waiting for their in-tree target domain to take them in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,8 @@ pub struct DeliveryQueue {
     pending: BTreeMap<(DomainId, MessageId), u64>,
 }
 
+/// This type is exposed for the tests in `src/settlement/hub_echo.rs`.
+///
 /// Why a commitment's delivery list was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryError {
@@ -231,7 +233,7 @@ pub fn check_delivery_binding(
 
 /// The hub height a message queued at `queued` becomes due at.
 #[must_use]
-pub const fn due_height(queued: u64, checkpoint_blocks: u64) -> u64 {
+const fn due_height(queued: u64, checkpoint_blocks: u64) -> u64 {
     queued.saturating_add(DELIVERY_DEADLINE_CHECKPOINTS.saturating_mul(checkpoint_blocks))
 }
 
@@ -260,7 +262,7 @@ pub fn check_domain_block_delivery(
 /// every other waiting one it may carry: all waiting messages, oldest first,
 /// within the per-commitment bound.
 #[must_use]
-pub fn deliveries_for_block(
+fn deliveries_for_block(
     hub: &crate::core::account::AccountState,
     hub_chain_id: u64,
     domain: DomainId,

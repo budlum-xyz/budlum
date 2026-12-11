@@ -24,7 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use budlum_mobile_core::{
-    crypto::{auth_policy, ctx},
+    crypto::{auth_policy, ctx, scheme::SchemeStatusRegistry},
     CheckpointSummary, CheckpointVerifyError, Connection, CoreError, CoreStatus, DutyTx, LastAudit,
     LdfCheckpointProof, LdfTrust, LdfVerifyError, MobileCore, NetworkPolicy, Policy, PowerPolicy,
     RelayOffer, TrustedCheckpoint, ValidatorClass, ValidatorEntry, ValidatorSetSnapshot,
@@ -171,7 +171,12 @@ pub fn verify_owner_wallet_proof(
     if keys.opening_address() != owner {
         return Ok(false);
     }
-    Ok(auth_policy::verify(
+    // The phone checks the owner proof before it holds any chain state, so it
+    // verifies under the genesis scheme statuses: a scheme the chain disabled
+    // later would still verify here. The check binds the phone to its owner
+    // locally; it admits nothing on chain.
+    Ok(auth_policy::verify_in(
+        &SchemeStatusRegistry::genesis(),
         &keys,
         ctx::KEY_BINDING_V1,
         &owner_proof_message(&challenge),

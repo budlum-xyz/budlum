@@ -185,7 +185,7 @@ pub(crate) fn verify_lane(
 
 /// [`verify_lane`] with a quorum rule that sees the signer set itself (the
 /// leak melts the weight of the members outside it).
-pub(crate) fn verify_lane_with(
+fn verify_lane_with(
     lane: Lane,
     set: &LaneSet,
     height: u64,

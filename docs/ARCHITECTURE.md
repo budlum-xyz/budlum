@@ -609,7 +609,7 @@ stateDiagram-v2
 
   note right of Active
     RoleId: VALIDATOR VERIFIER RELAYER
-    PROVER STORAGE_OPERATOR AI_VERIFIER
+    PROVER AI_VERIFIER
     ATTESTER AI_OPERATOR CONTENT_VALIDATOR
     Cross-role: slash one -> jail ALL
   end note
@@ -1149,7 +1149,7 @@ flowchart TB
 ```mermaid
 flowchart LR
   Stake[Stake tx] --> Reg[PermissionlessRegistry]
-  Reg --> Roles["RoleId: VALIDATOR, VERIFIER, RELAYER, PROVER, STORAGE_OPERATOR, AI_VERIF..."]
+  Reg --> Roles["RoleId: VALIDATOR, VERIFIER, RELAYER, PROVER, AI_VERIF..."]
   Reg --> Slash[SlashingReport -> slash]
   Slash --> DoubleSign[DoubleSign -> 100%]
   Slash --> Liveness[LivenessFault -> configurable]
@@ -1198,19 +1198,17 @@ flowchart TD
     AiServe --> AiSlash[Compute fault -> slash]
   end
 
-  subgraph sg3["Role 3: B.U.D. Storage Verification"]
-    Active --> StorageBond[STORAGE_OPERATOR role bond]
-    StorageBond --> StorageStore[Store content shards]
-    StorageStore --> StorageChallenge[Respond to retrieval challenges]
-    StorageChallenge --> StorageProof[VerifyMerkle 64-depth proof]
-    StorageProof --> StorageReward[Storage operator reward]
-    StorageChallenge --> StorageSlash[Challenge failure -> slash]
+  subgraph sg3["Full class: B.U.D. custody"]
+    Active --> Directory[Full validator in the custody directory]
+    Directory --> StorageStore[Hold placed segments]
+    StorageStore --> StorageAck[Acknowledge the share]
+    StorageAck --> StorageSilent[Silent past the deadline -> marked lost]
+    StorageSilent --> StorageRenew[Share renewed on another Full custodian]
   end
 
   subgraph sg4[Cross-Role Slashing]
     Slash[Slashing evidence] --> Jailed[Jailed until epoch N]
     AiSlash --> Jailed
-    StorageSlash --> Jailed
     Jailed --> Release[Jail release]
     Release --> Active
     Liveness["Missed epochs > threshold"] --> LivenessSlash[Liveness report -> slash all roles]

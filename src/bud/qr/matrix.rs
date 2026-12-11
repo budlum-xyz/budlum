@@ -19,7 +19,7 @@ pub const QUIET_ZONE: u32 = 4;
 /// Pixels per module in the deterministic PNG raster.
 pub const MODULE_PX: u32 = 4;
 /// Hard cap on optical frame bytes stuffed into one QR (version 40 ~2.9KB EC-L).
-pub const MAX_QR_PAYLOAD: usize = 2953;
+const MAX_QR_PAYLOAD: usize = 2953;
 
 /// Errors building or reading a QR matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,12 +178,6 @@ impl QrMatrix {
         })
     }
 
-    /// Level this symbol carries.
-    #[must_use]
-    pub const fn ec_level(&self) -> EcLevel {
-        self.ec
-    }
-
     /// ISO mask pattern this symbol carries.
     #[must_use]
     /// Convenience: exposed for reports and tests, which need to state which
@@ -206,12 +200,6 @@ impl QrMatrix {
     #[must_use]
     pub const fn raster_modules(&self) -> u32 {
         self.width.saturating_add(QUIET_ZONE.saturating_mul(2))
-    }
-
-    /// Pixel side of the deterministic PNG.
-    #[must_use]
-    pub const fn pixel_side(&self) -> u32 {
-        self.raster_modules().saturating_mul(MODULE_PX)
     }
 }
 

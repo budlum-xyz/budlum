@@ -31,18 +31,19 @@ const TAG_AGGREGATOR_LMS_ID: &[u8] = b"BDLM_AGGREGATOR_LMS_ID_V1";
 /// The encoded length of an aggregator public key.
 pub const AGGREGATOR_PUBLIC_KEY_LEN: usize = PUBLIC_KEY_LEN;
 
-/// The longest aggregator signature: the production height.
-pub const MAX_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H20.signature_len();
-
 /// The shortest aggregator signature: the test height.
 pub const MIN_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H5.signature_len();
 
 /// The height of an aggregator key on a network that is not a test build.
 pub const NETWORK_HEIGHT: LmsHeight = LmsHeight::H20;
 
+/// This type is exposed for callers of `with_journal`, which name it in their signatures.
+///
 /// Records a new leaf counter before a signature leaves the key.
 pub type LeafJournal = Box<dyn FnMut(u32) -> Result<(), String> + Send>;
 
+/// This type is exposed for callers of `sign`, which name it in their signatures.
+///
 /// Why an aggregator key refused to sign.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AggregatorKeyError {
@@ -94,7 +95,7 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<u32
 fn identifier(seed: &[u8; 32]) -> [u8; 16] {
     let digest = h(&[TAG_AGGREGATOR_LMS_ID, seed]);
     let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
+    out.iter_mut().zip(digest).for_each(|(o, d)| *o = d);
     out
 }
 

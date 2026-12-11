@@ -25,7 +25,7 @@ pub struct SchemeId(pub u16);
 
 /// Wire numbers burned by protocol decision. A burned number has no `SchemeInfo`
 /// row, alias, parameters or implementation and can never be assigned again.
-pub const BURNED_SCHEME_IDS: &[u16] = &[0x0003, 0x0101, 0x0102, 0x0201, 0x0301, 0x0302, 0x0401];
+const BURNED_SCHEME_IDS: &[u16] = &[0x0003, 0x0101, 0x0102, 0x0201, 0x0301, 0x0302, 0x0401];
 
 impl SchemeId {
     /// Ed25519, RFC 8032 (peer component only).
@@ -497,7 +497,8 @@ impl SchemeStatusRegistry {
 
     /// Whether every status is the one a fresh genesis gives it.
     #[must_use]
-    pub fn is_genesis(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_genesis(&self) -> bool {
         *self == Self::genesis()
     }
 

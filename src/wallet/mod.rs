@@ -199,7 +199,7 @@ pub fn policy_account_from_entropy(
 ///
 /// An unreadable file, a spent tree, or a write that did not complete: the
 /// caller must not sign then.
-pub fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32, String> {
+fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32, String> {
     let mut file = KeyFile::read(path)?;
     let leaf = file.next_leaf.max(at_least);
     if leaf >= limit {
@@ -215,6 +215,8 @@ pub fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result
     Ok(leaf)
 }
 
+/// This type is exposed for holders of `SigningKey::Policy`, which carries it.
+///
 /// One device of a policy account, ready to sign: its signer and the next
 /// leaf, behind a lock so a shared key never hands one leaf to two
 /// signatures.
@@ -410,7 +412,8 @@ pub enum SigningKey {
 
 impl SigningKey {
     /// The key of `entropy`: device 0 of the policy account `(0, 0)` from its
-    /// first leaf with no sign-once store.
+    /// first leaf with no sign-once store. This function is exposed for the
+    /// tests of the faucet binary (`src/bin/budlum-faucet.rs`).
     ///
     /// # Errors
     ///

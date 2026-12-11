@@ -38,9 +38,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::ctx::CROSS_DOMAIN_V1;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
-use crate::crypto::primitives::{verify_signature, DisabledSignatureProfile};
+use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 
 use super::selftest::{BytePatch, ExpectedRefusal, FaultProbe, RefusalKind};
@@ -552,26 +551,15 @@ fn verify_fault_leg(
             what: "invalid Ed25519 signature on MultiProver FaultWindow claim".into(),
         }
     })?;
-    let pq_safe = if proposer.pq_pk.is_empty() {
-        false
-    } else {
-        if leg.proposer_pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: "missing mandatory disabled signature profile co-signature on MultiProver FaultWindow".into(),
-            });
-        }
-        DisabledSignatureProfile::verify(
-            &proposer.pq_pk,
-            CROSS_DOMAIN_V1,
-            &digest,
-            &leg.proposer_pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: "invalid disabled signature profile co-signature on MultiProver FaultWindow"
-                .into(),
-        })?;
-        true
-    };
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !proposer.pq_pk.is_empty() || !leg.proposer_pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: "MultiProver FaultWindow claim carries a co-signature in the retired post-quantum profile".into(),
+        });
+    }
+    let pq_safe = false;
     Ok(VerifiedLeg {
         family: ProverFamily::FaultWindow,
         post_state_root: leg.post_state_root,
@@ -652,22 +640,15 @@ fn verify_committee_leg(
                 what: "invalid Ed25519 signature in MultiProver committee leg".into(),
             }
         })?;
-        if member.pq_pk.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory disabled signature profile co-signature in MultiProver committee"
-                        .into(),
-                });
-            }
-            DisabledSignatureProfile::verify(&member.pq_pk, CROSS_DOMAIN_V1, &digest, &sig.pq_sig)
-                .map_err(|_| AdapterError::Crypto {
-                    what:
-                        "invalid disabled signature profile co-signature in MultiProver committee"
-                            .into(),
-                })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pk.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "MultiProver committee leg carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
+        all_pq = false;
         signed_weight = signed_weight
             .checked_add(u128::from(member.weight))
             .ok_or_else(|| AdapterError::ConsensusRule {
@@ -1066,8 +1047,8 @@ mod tests {
         pinned: PinnedMultiProverConfig,
         claim: RollupBatchClaim,
         stark: StarkProverLeg,
-        fault_key: (KeyPair, DisabledSignatureProfile),
-        committee_keys: Vec<(KeyPair, DisabledSignatureProfile)>,
+        fault_key: KeyPair,
+        committee_keys: Vec<KeyPair>,
         measurement: [u8; 32],
     }
 
@@ -1166,9 +1147,9 @@ mod tests {
             proposed_at_secs,
             proposer_bond_atoms: bond,
             open_challenges: 0,
-            proposer_ed25519_pk: fx.fault_key.0.public_key_bytes(),
-            proposer_ed25519_sig: fx.fault_key.0.sign(&digest).to_vec(),
-            proposer_pq_sig: fx.fault_key.1.sign(CROSS_DOMAIN_V1, &digest).unwrap(),
+            proposer_ed25519_pk: fx.fault_key.public_key_bytes(),
+            proposer_ed25519_sig: fx.fault_key.sign(&digest).to_vec(),
+            proposer_pq_sig: Vec::new(),
         }
     }
 
@@ -1189,10 +1170,10 @@ mod tests {
             .committee_keys
             .iter()
             .take(3)
-            .map(|(ed, pq)| CommitteeAttestationSig {
+            .map(|ed| CommitteeAttestationSig {
                 signer_ed25519_pk: ed.public_key_bytes(),
                 ed25519_sig: ed.sign(&digest).to_vec(),
-                pq_sig: pq.sign(CROSS_DOMAIN_V1, &digest).unwrap(),
+                pq_sig: Vec::new(),
             })
             .collect();
         AttestedCommitteeLeg {
@@ -1205,18 +1186,8 @@ mod tests {
 
     fn make_fixture() -> MultiProverFixture {
         let (stark, program_hash, pre_root, post_root) = build_real_stark_leg();
-        let fault_key = (
-            KeyPair::generate().unwrap(),
-            DisabledSignatureProfile::generate(),
-        );
-        let committee_keys: Vec<_> = (0..4)
-            .map(|_| {
-                (
-                    KeyPair::generate().unwrap(),
-                    DisabledSignatureProfile::generate(),
-                )
-            })
-            .collect();
+        let fault_key = KeyPair::generate().unwrap();
+        let committee_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
         let measurement = [0x7A; 32];
         let pinned = PinnedMultiProverConfig {
             stark_program_hash: program_hash,
@@ -1224,15 +1195,16 @@ mod tests {
             challenge_window_secs: WINDOW_SECS,
             min_fault_bond_atoms: 10_000,
             fault_proposers: vec![PinnedFaultProposer {
-                ed25519_pk: fault_key.0.public_key_bytes(),
-                pq_pk: fault_key.1.public_key_bytes().to_vec(),
+                ed25519_pk: fault_key.public_key_bytes(),
+                // The post-quantum co-signature profile is retired.
+                pq_pk: Vec::new(),
             }],
             expected_measurement: measurement,
             committee: committee_keys
                 .iter()
-                .map(|(ed, pq)| MultiProverCommitteeMember {
+                .map(|ed| MultiProverCommitteeMember {
                     ed25519_pk: ed.public_key_bytes(),
-                    pq_pk: pq.public_key_bytes().to_vec(),
+                    pq_pk: Vec::new(),
                     weight: 25,
                 })
                 .collect(),
@@ -1283,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn multiprover_settles_instant_stark_plus_pq_committee_and_passes_admission() {
+    fn multiprover_settles_instant_stark_plus_classical_committee_and_passes_admission() {
         let fx = make_fixture();
         let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
         let bundle = MultiProverEvidence {
@@ -1326,9 +1298,12 @@ mod tests {
             1
         );
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
+        // The committee co-signs with Ed25519 alone: the post-quantum
+        // co-signature profile is retired, so only the STARK leg is
+        // post-quantum here.
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
     }
 
@@ -1433,7 +1408,16 @@ mod tests {
             payload: encode_multiprover_evidence(&non_stark).unwrap(),
             submitter: crate::core::address::Address([0x09; 32]),
         };
-        let adapter2 = HeterogeneousMultiProverAdapter::new(NET, Some(fx2.pinned));
+        // With the post-quantum co-signature profile retired, a fault+committee
+        // quorum carries no post-quantum leg: a pin that requires one refuses it.
+        let pq_required = HeterogeneousMultiProverAdapter::new(NET, Some(fx2.pinned.clone()));
+        assert!(matches!(
+            pq_required.verify(&non_stark_raw, &mature_policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("post-quantum verified leg")
+        ));
+        let mut classical_pin = fx2.pinned;
+        classical_pin.require_pq_leg = false;
+        let adapter2 = HeterogeneousMultiProverAdapter::new(NET, Some(classical_pin));
         let att2 = adapter2
             .verify(&non_stark_raw, &mature_policy)
             .expect("mature fault+committee quorum verifies when slashability is not required");

@@ -1116,13 +1116,15 @@ impl BudRegistry {
 
     /// The tombstone of `key`: why and when it was retired.
     #[must_use]
-    pub fn tombstone_record(&self, key: &ObjectKey) -> Option<Tombstone> {
+    #[cfg(test)]
+    pub(crate) fn tombstone_record(&self, key: &ObjectKey) -> Option<Tombstone> {
         self.tombstones.get(key).copied()
     }
 
     /// Whether governance took the public content `digest` down.
     #[must_use]
-    pub fn is_taken_down(&self, digest: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_taken_down(&self, digest: &[u8; 32]) -> bool {
         self.takedowns.contains(digest)
     }
 
@@ -1386,7 +1388,8 @@ impl BudRegistry {
     /// Sizes of the sets that retire records: tombstones, revoked grants
     /// and declines. Each is bounded by its retention time.
     #[must_use]
-    pub fn retired_set_sizes(&self) -> (usize, usize, usize) {
+    #[cfg(test)]
+    pub(crate) fn retired_set_sizes(&self) -> (usize, usize, usize) {
         (
             self.tombstones.len(),
             self.revoked_grants.len(),
@@ -1812,13 +1815,6 @@ impl BudRegistry {
             .into_iter()
             .filter(|s| s.share.validator == *holder)
             .collect()
-    }
-
-    /// The health of `holder` in `key`.
-    #[must_use]
-    pub fn holder_health(&self, key: &ObjectKey, holder: &Address) -> Option<ShareHealth> {
-        let obj = self.objects.get(key)?;
-        self.view(obj).map(|v| v.health(holder))
     }
 
     /// The replacement of `old`, if one was proposed.
@@ -5636,9 +5632,9 @@ impl BudRegistry {
         }
         for (key, r) in &self.retirements {
             let burning = r.burning.map_or_else(Vec::new, |(n, h)| [n, h].concat());
-            let successor = r
-                .successor
-                .map_or_else(Vec::new, |(s, at)| [&s[..], &at.to_le_bytes()].concat());
+            let successor = r.successor.map_or_else(Vec::new, |(s, at)| {
+                [s.as_slice(), &at.to_le_bytes()].concat()
+            });
             fold(&[
                 b"retire",
                 key,

@@ -33,21 +33,46 @@ fn between<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// The wallet Poseidon is the shared note-packing
-/// permutation, the recipient tag is a full field element, and the recovery
-/// proposal digest binds chain id and account nonce.
+/// permutation, the recipient tag is a full field element, and the account
+/// recovery proposal digest binds chain id and account nonce.
 #[test]
 fn poseidon_tag_and_recovery_digest_are_fixed() {
     let privacy = read_repo("crates/wallet-core/src/privacy_crypto.rs");
     assert!(privacy.contains("use budlum_note_packing::poseidon;"));
     assert!(privacy.contains("poseidon::permute(state)[0]"));
     assert!(privacy.contains("assert_eq!(poseidon::FULL_ROUNDS, 8);"));
-    let transfer = read_repo("crates/wallet-core/src/privacy_transfer.rs");
-    assert!(transfer.contains("pub recipient_tag: u64,"));
-    assert!(!transfer.contains("recipient_tag: i32"));
-    let lib = read_repo("crates/wallet-core/src/lib.rs");
-    let digest = between(&lib, "pub fn digest(&self) -> [u8; 32] {", "\n    }\n");
-    assert!(digest.contains("hasher.update(self.chain_id.to_be_bytes());"));
-    assert!(digest.contains("hasher.update(self.account_nonce.to_be_bytes());"));
+    // The recipient tag is a full field element wherever the wallet builds a
+    // commitment: the note commitment takes it as `u64` and the address
+    // derivation returns one, never a narrower integer.
+    assert!(privacy.contains(
+        "pub fn privacy_commit(amount: u64, blinding: u64, recipient_tag: u64) -> u64 {"
+    ));
+    assert!(privacy.contains("pub fn address_to_recipient_tag(addr: &[u8; 32]) -> u64 {"));
+    for file in
+        std::fs::read_dir(repo_root().join("crates/wallet-core/src")).expect("wallet-core src")
+    {
+        let path = file.expect("entry").path();
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            let text = std::fs::read_to_string(&path).expect("readable");
+            assert!(
+                !text.contains("recipient_tag: i32"),
+                "{} narrows the recipient tag",
+                path.display()
+            );
+        }
+    }
+    // The recovery proposal lives in the node's account abstraction since the
+    // wallet signs under the account policy; its digest still binds the chain
+    // and the account nonce ahead of the owner fields.
+    let account = read_repo("src/account_abstraction/quantum_account.rs");
+    let digest = between(&account, "pub fn digest(&self) -> [u8; 32] {", "\n    }\n");
+    assert!(digest.contains("h.update(self.chain_id.to_be_bytes());"));
+    assert!(digest.contains("h.update(self.account_nonce.to_be_bytes());"));
+    assert!(
+        digest.find("chain_id").expect("chain id")
+            < digest.find("self.current_owner").expect("owner"),
+        "the chain and nonce precede the owner fields"
+    );
 }
 
 /// The default prevote and precommit signatures are
@@ -302,21 +327,27 @@ fn cors_does_not_reflect_request_headers() {
 }
 
 /// Kani carries a harness family for each of the four targets
-/// SECURITY.md names.
+/// SECURITY.md names. Signature identity is carried explicitly by protocol
+/// objects, so there is no length-classification harness to name, and the
+/// document must not claim one.
 #[test]
 fn kani_covers_the_four_security_md_targets() {
     let kani = read_repo("kani/src/lib.rs");
     for harness in [
         "fn penalty_never_exceeds_stake",
         "fn merkle_sibling_index_is_in_bounds",
-        "fn classify_pq_signature_len",
         "fn bitmap_cannot_vote_more_stake_than_the_set_holds",
+        "fn uel_fee_split_conserves_total_fee",
+        "fn committee_seat_allocation_respects_cap_and_budget",
     ] {
         assert!(kani.contains(harness), "missing {harness}");
     }
-    assert!(read_repo("docs/SECURITY.md").contains(
-        "bond arithmetic, QC Merkle paths, PQ signature length classification, finality bitmap accounting"
+    assert!(!kani.contains("fn classify_pq_signature_len"));
+    let security = read_repo("docs/SECURITY.md");
+    assert!(security.contains(
+        "bond arithmetic, QC Merkle paths, finality bitmap accounting, fee and seat arithmetic"
     ));
+    assert!(!security.contains("PQ signature length classification"));
 }
 
 /// The development credit paths refuse every chain id except devnet

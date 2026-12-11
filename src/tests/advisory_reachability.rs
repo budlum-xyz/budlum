@@ -32,6 +32,41 @@ mod tests {
         ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
     ];
 
+    /// The lockfiles whose graph holds the libp2p network stack. `budzero`
+    /// links no network code at all: its graph is checked for the absence of
+    /// every crate the advisories name instead.
+    const NETWORK_LOCKFILES: [(&str, &str); 2] = [LOCKFILES[0], LOCKFILES[2]];
+
+    /// The crates of the network stack the advisories and floors here are about.
+    const NETWORK_CRATES: [&str; 6] = [
+        "libp2p",
+        "libp2p-gossipsub",
+        "yamux",
+        "hickory-proto",
+        "hickory-resolver",
+        "quinn-udp",
+    ];
+
+    /// The zero-knowledge workspace resolves without the network stack, so
+    /// none of the network advisories can reach it. A dependency change that
+    /// pulls libp2p in moves it to `NETWORK_LOCKFILES` and its floors.
+    #[test]
+    fn budzero_links_no_network_stack() {
+        let (name, lock) = LOCKFILES[1];
+        assert_eq!(name, "budzero/Cargo.lock");
+        for crate_name in NETWORK_CRATES {
+            assert!(
+                locked_versions_in(lock, crate_name).is_empty(),
+                "{name}: {crate_name} entered the graph; check it against the \
+                 network floors with the other lockfiles"
+            );
+        }
+        assert!(
+            lock.contains("source = \"registry+"),
+            "{name} names no registry source; the lockfile under test is empty"
+        );
+    }
+
     /// Versions of `crate_name` recorded in one lockfile.
     fn locked_versions_in(lock: &str, crate_name: &str) -> Vec<String> {
         let needle = format!("name = \"{crate_name}\"\n");
@@ -77,7 +112,7 @@ mod tests {
     /// entirely and moves to 0.14.
     #[test]
     fn yamux_is_patched_and_single_version() {
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             let versions = locked_versions_in(lock, "yamux");
             assert!(!versions.is_empty(), "{name}: yamux must be in the graph");
             assert_eq!(
@@ -101,7 +136,7 @@ mod tests {
     /// whole hickory family to 0.26.1.
     #[test]
     fn hickory_is_patched() {
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             for crate_name in ["hickory-proto", "hickory-resolver"] {
                 let versions = locked_versions_in(lock, crate_name);
                 assert!(
@@ -200,7 +235,7 @@ mod tests {
             );
         }
 
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             let libp2p_versions = locked_versions_in(lock, "libp2p");
             assert!(
                 !libp2p_versions.is_empty()
@@ -237,8 +272,6 @@ mod tests {
             ("Cargo.lock", "libp2p"),
             ("Cargo.lock", "quinn-udp"),
             ("Cargo.lock", "libp2p-gossipsub"),
-            ("budzero/Cargo.lock", "libp2p"),
-            ("budzero/Cargo.lock", "quinn-udp"),
             ("fuzz/Cargo.lock", "libp2p"),
             ("fuzz/Cargo.lock", "quinn-udp"),
             ("fuzz/Cargo.lock", "libp2p-gossipsub"),

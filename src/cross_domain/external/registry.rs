@@ -1278,6 +1278,29 @@ mod tests {
         );
         assert_eq!(reg.record.bond_posters, 2);
 
+        // The second prover carries its own accepted attestation; slashing
+        // names that carried digest, never a guessed one.
+        let mut second = att.clone();
+        second.height = att.height.saturating_add(1);
+        second.finalized_at = att.finalized_at.saturating_add(1);
+        second.state_root = [0xAD; 32];
+        second.evidence_digest = [0xAE; 32];
+        registry
+            .commit_attestation(&second, Address::from([8u8; 32]))
+            .expect("the second prover's attestation commits");
+        assert!(matches!(
+            registry.slash_verified_contradiction(
+                &key,
+                Address::from([8u8; 32]),
+                [0xAF; 32],
+                u128::MAX,
+                Address::from([9u8; 32]),
+            ),
+            Err(RegistryError::Adapter(AdapterError::DeclarationMismatch {
+                field: "evidence_digest"
+            }))
+        ));
+
         // The verified-intake handoff slashes the second prover's full bond,
         // dropping its live contribution and active poster count back to 1.
         let (verified_taken, _) = registry

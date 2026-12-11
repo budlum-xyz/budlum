@@ -96,7 +96,8 @@ impl Bat3Blueprint {
 
     /// The declared reconstructed length, in bytes.
     #[must_use]
-    pub const fn output_len(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn output_len(&self) -> u64 {
         self.declared_len
     }
 

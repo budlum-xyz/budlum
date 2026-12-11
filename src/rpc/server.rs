@@ -31,7 +31,7 @@ use tracing::info;
 const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
 
 /// The most members one `bud_sendTxBundle` call admits.
-pub const MAX_BUNDLE_TXS: usize = 16;
+const MAX_BUNDLE_TXS: usize = 16;
 
 /// Retrieval challenges establish only that an operator responded for the
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
@@ -3259,11 +3259,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = if self.mode == RpcMode::Operator {
-            self.chain.get_domain_commitments_with_garden().await
-        } else {
-            self.chain.get_domain_commitments().await
-        };
+        let commitments = self.chain.get_domain_commitments().await;
         let commitments = cap_list_response(commitments);
         Ok(serde_json::Value::Array(
             commitments
@@ -3397,11 +3393,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let domains = if self.mode == RpcMode::Operator {
-            self.chain.get_consensus_domains_with_garden().await
-        } else {
-            self.chain.get_consensus_domains().await
-        };
+        let domains = self.chain.get_consensus_domains().await;
         Ok(serde_json::Value::Array(
             domains
                 .into_iter()

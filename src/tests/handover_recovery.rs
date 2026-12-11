@@ -133,6 +133,9 @@ fn custody_assignment_handover_after_the_ack_deadline() {
     assert!(holders.len() >= 4);
     // One holder acknowledges; the others stay silent.
     assert!(registry.ack(&key, &holders[0]).unwrap() > 0);
+    // The placement spreads every segment over every Full custodian, so a
+    // share can only move to a custodian that joined after it was drawn.
+    registry.set_directory(BudRegistry::full_directory(12));
 
     let deadline = registry.params().ack_deadline_epochs();
     assert_eq!(
@@ -145,9 +148,12 @@ fn custody_assignment_handover_after_the_ack_deadline() {
     // holder; the holder that acknowledged keeps its share.
     let shares = registry.shares_of(&key);
     for silent in &holders[1..] {
-        assert!(shares
-            .iter()
-            .any(|s| s.renewal.is_some() && !s.acked && s.share.validator != *silent));
+        assert!(
+            shares
+                .iter()
+                .any(|s| s.renewal.is_some() && !s.acked && s.share.validator != *silent),
+            "no renewal away from {silent:?}: {shares:?}"
+        );
     }
     assert!(shares
         .iter()

@@ -15,6 +15,8 @@
 use super::registry::ObjectKey;
 use std::fmt::Write as _;
 
+/// This type is exposed for library users through the re-export in `src/bud/mod.rs`.
+///
 /// Health snapshot of one segment for shrink-aware repair scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentRisk {
@@ -31,17 +33,19 @@ pub struct SegmentRisk {
 impl SegmentRisk {
     /// Remaining share losses the segment can absorb (`f - lost_shares`).
     #[must_use]
-    pub const fn remaining_margin(&self) -> u64 {
+    const fn remaining_margin(&self) -> u64 {
         self.max_lost_shares.saturating_sub(self.lost_shares)
     }
 
     /// Whether the segment needs repair: any loss does.
     #[must_use]
-    pub const fn needs_repair(&self) -> bool {
+    const fn needs_repair(&self) -> bool {
         self.lost_shares > 0
     }
 }
 
+/// This function is exposed for library users through the re-export in `src/bud/mod.rs`.
+///
 /// Order due repairs so segments closest to their fault ceiling `f` (smallest
 /// `remaining_margin`) are repaired first during network shrink.
 #[must_use]

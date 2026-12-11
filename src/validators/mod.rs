@@ -413,6 +413,34 @@ impl ValidatorDirectory {
         self.records.get(&owner.0)
     }
 
+    /// Seat `owner` as a Full validator whose storage attestations verify
+    /// under `operator_key`, without the registration transaction. Storage
+    /// tests need the key the executor reads attestations against; the
+    /// record declares no custody quota, so placement is unchanged.
+    #[cfg(test)]
+    pub(crate) fn seat_operator_for_test(&mut self, owner: Address, operator_key: Vec<u8>) {
+        self.records.insert(
+            owner.0,
+            ValidatorRecord {
+                owner,
+                class: ValidatorClass::Full,
+                stake: 0,
+                operator_key,
+                bls_key: Vec::new(),
+                bls_pop: Vec::new(),
+                peer_id: owner.0,
+                custody_quota_bytes: 0,
+                relay_offer: None,
+                gateway_offer: None,
+                registered_epoch: 0,
+                quota_seq: 0,
+                pending_class: None,
+                pending_operator_key: None,
+                pending_quota: None,
+            },
+        );
+    }
+
     /// Every record, in owner order.
     pub fn iter(&self) -> impl Iterator<Item = &ValidatorRecord> {
         self.records.values()

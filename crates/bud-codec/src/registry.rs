@@ -40,6 +40,8 @@ pub enum Speed {
     Slow,
 }
 
+/// This type is exposed for callers of `entry` and readers of `REGISTER`, which carry it.
+///
 /// One frozen row of the register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecEntry {
@@ -258,14 +260,19 @@ const ROWS: [CodecEntry; 28] = [
     },
 ];
 
+/// This static is exposed for the crate's tests in `lib.rs`; it is also the table the `bud_codec_and_replace` gate reads.
+///
 /// The register, in id order.
 pub static REGISTER: [CodecEntry; 28] = ROWS;
 
+/// This constant is exposed for the `bud_codec_decode` fuzz target, which draws ids up to it.
+///
 /// The largest registered id.
 pub const MAX_ID: CodecId = 27;
 
 /// The id that was never a codec. Never valid.
-pub const RESERVED_ID: CodecId = 9;
+#[cfg(test)]
+pub(crate) const RESERVED_ID: CodecId = 9;
 
 /// The state of `id` in a `const` context, or [`None`] past the register.
 const fn row_state(id: CodecId) -> Option<CodecState> {

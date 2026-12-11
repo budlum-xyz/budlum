@@ -119,7 +119,8 @@ impl Segmentation {
     /// Total source symbols of the object (the frame count of the logical
     /// path without repair).
     #[must_use]
-    pub const fn total_source_symbols(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn total_source_symbols(&self) -> u64 {
         if self.object_len == 0 {
             1
         } else {

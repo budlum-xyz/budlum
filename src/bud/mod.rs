@@ -108,7 +108,7 @@ pub use fees::{
 };
 pub use fountain::verify::{
     verify_object_bytes, verify_object_segments, verify_proven, verify_segment, CandidateSegment,
-    ObjectCheckError, VerifiedSegment,
+    ObjectCheckError,
 };
 pub use fountain::{
     encode_stream, FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind,
@@ -138,9 +138,7 @@ pub use live_broadcast::{
 };
 pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk};
 pub use meter::{Meter, MeterError};
-pub use params::{
-    AuditTimes, BudParams, PlacementParams, RepairParams, RetentionParams, BUD_GOVERNANCE_KEYS,
-};
+pub use params::{BudParams, PlacementParams, BUD_GOVERNANCE_KEYS};
 pub use pipeline::{
     decode_object, prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
     prepare_volume_upload, verify_object_symbols, verify_volume_symbols, view_public,
@@ -148,8 +146,8 @@ pub use pipeline::{
     PipelineError, PreparedUpload, PreparedVolume, SmallObject, VolumeRecord,
 };
 pub use placement::{
-    base_bound, fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory,
-    Holder, PlacementError, Rule, SegmentPlacement, Share,
+    fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory, Holder,
+    PlacementError, Rule, SegmentPlacement, Share,
 };
 pub use qr::{
     frame_to_matrix, frame_to_png, png_to_frame, render_optical_seconds, render_p1_optical_seconds,

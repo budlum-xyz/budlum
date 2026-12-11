@@ -32,7 +32,7 @@ pub const P: usize = 67;
 /// Checksum left shift of `LMOTS_SHA256_N32_W4`.
 const LS: u32 = 4;
 /// RFC 8554 type code of `LMOTS_SHA256_N32_W4`.
-pub const LMOTS_SHA256_N32_W4: u32 = 3;
+const LMOTS_SHA256_N32_W4: u32 = 3;
 
 const D_PBLC: u16 = 0x8080;
 const D_MESG: u16 = 0x8181;
@@ -68,7 +68,7 @@ impl LmsHeight {
 
     /// The RFC 8554 type code.
     #[must_use]
-    pub const fn type_code(self) -> u32 {
+    const fn type_code(self) -> u32 {
         match self {
             Self::H5 => 5,
             Self::H10 => 6,
@@ -79,7 +79,7 @@ impl LmsHeight {
 
     /// The height a type code names.
     #[must_use]
-    pub const fn from_type_code(code: u32) -> Option<Self> {
+    const fn from_type_code(code: u32) -> Option<Self> {
         match code {
             5 => Some(Self::H5),
             6 => Some(Self::H10),
@@ -383,6 +383,8 @@ impl LmsSigner {
     }
 }
 
+/// This function is exposed for the tests in `src/aggregation/agg_key.rs`.
+///
 /// The leaf a signature names, without verifying it.
 ///
 /// # Errors

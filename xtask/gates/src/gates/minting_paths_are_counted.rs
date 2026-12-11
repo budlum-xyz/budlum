@@ -61,7 +61,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        6,
+        8,
         "two in `pay_claim_fees`: the aggregator share and the producer share \
          of the claim fees of a block. `ClaimSettlement` charges each claim \
          fee to the transaction that pays for the claim, and \
@@ -76,7 +76,13 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          relayer's cut was already minted on target arrival), and the two \
          fee-split recipients of a transaction fee that was already paid - the \
          application share to the recipient and the protocol share to the \
-         producer. The bridge mint inside a RelayerResult is not on this list: \
+         producer. The protocol share is split two more ways without growing: \
+         a transaction that carried a commitment or delivered a message gets \
+         that share back to its own sender (part of the fee it just paid), \
+         and with a lane B lock the work share of it goes to the lock leader \
+         while the producer keeps the rest - `producer_share` is the protocol \
+         share less the leader share, so the two credits sum to the share. \
+         The bridge mint inside a RelayerResult is not on this list: \
          it creates supply and goes through `try_mint_balance`.",
     ),
     (
@@ -131,10 +137,34 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/tokenomics/reward_pool.rs",
-        1,
+        2,
         "one in `pay_epoch`: the epoch payout moves the pool account's own \
          pre-funded balance to the validators, capped by what the pool holds - \
-         recorded value changing hands, and nothing is minted.",
+         recorded value changing hands, and nothing is minted. One in \
+         `pay_work_lane_share`: the work lane's cut is carved out of those same \
+         validator payouts before they are paid, and what it pays is added to \
+         the `paid` total that `pay_epoch` debits from the pool account.",
+    ),
+    (
+        "src/settlement/binding_proof.rs",
+        1,
+        "the fact usage fee: the same block debits `fee` from the sender, pays \
+         the prover the `fact_usage_split` share and records the rest as \
+         destroyed.",
+    ),
+    (
+        "src/settlement/outbox.rs",
+        1,
+        "`settle`: the message value was debited from the sender into the \
+         outbox escrow when the message was sent; settling pays that escrow \
+         to the payee and removes the message.",
+    ),
+    (
+        "src/settlement/swap.rs",
+        1,
+        "`pay_out`: the swap amount was debited from the opener when the swap \
+         was opened; claim or refund pays that escrow out once and removes \
+         the swap.",
     ),
 ];
 

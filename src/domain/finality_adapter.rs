@@ -568,7 +568,7 @@ pub fn domain_lane_message(cert: &FinalityCert) -> Vec<u8> {
 /// # Errors
 ///
 /// A message naming the first missing, duplicate or invalid signature.
-pub fn verify_lane_quorum(
+fn verify_lane_quorum(
     cert: &FinalityCert,
     snapshot: &ValidatorSetSnapshot,
     lanes: &[crate::consensus::ldf::certificate::LaneAttestation],
@@ -2068,7 +2068,7 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
 /// authority set (PoA, Ed25519 retired by the registry) or a registered
 /// stake set (PoS or BFT certificate) signed this commitment.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct AttestationQuorumFinality;
+struct AttestationQuorumFinality;
 
 impl DomainFinalityAdapter for AttestationQuorumFinality {
     fn adapter_name(&self) -> &'static str {

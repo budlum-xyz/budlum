@@ -26,9 +26,9 @@
 //!
 //! The wire types and the one reference verifier live in
 //! `budlum_types::export`, which the CosmWasm verifier links too; this
-//! module adds the node's pairing ([`NodeBls`]), the proof builders and the
-//! EIP-2537 encodings, and its tests generate the fixture the Foundry tests
-//! replay.
+//! module adds the proof builders and the EIP-2537 encodings. The node builds
+//! export proofs and never verifies one; its tests verify them with a test
+//! pairing (`NodeBls`) and generate the fixture the Foundry tests replay.
 
 pub use budlum_types::export::{
     bls_message, bls_signers, lane_a_root, next_lane_set_root, rotation_root, BlsBackend,
@@ -43,8 +43,10 @@ use crate::consensus::ldf::lanes::LaneSet;
 /// The node's pairing: the `bls12_381` crate, through the same
 /// `verify_bls_sig` the node checks precommits with.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NodeBls;
+#[cfg(test)]
+struct NodeBls;
 
+#[cfg(test)]
 impl BlsBackend for NodeBls {
     fn verify_aggregate(
         &self,
@@ -71,7 +73,8 @@ impl BlsBackend for NodeBls {
 /// # Errors
 ///
 /// [`ExportError`] naming the first check that fails.
-pub fn verify_export_proof(
+#[cfg(test)]
+pub(crate) fn verify_export_proof(
     trust: &ExportTrust,
     proof: &LdfExportProof,
 ) -> Result<VerifiedExport, ExportError> {
@@ -152,6 +155,8 @@ pub fn bls_quorum_from(
     })
 }
 
+/// This function is exposed for the tests in `src/tests/evm_ldf_fixture.rs`.
+///
 /// A compressed G2 point in the EIP-2537 encoding: `x.c0 | x.c1 | y.c0 |
 /// y.c1`, each coordinate left-padded to 64 bytes.
 #[must_use]
@@ -169,6 +174,8 @@ pub fn g2_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// This function is exposed for the tests in `src/tests/evm_ldf_fixture.rs`.
+///
 /// The negation of a compressed G1 point in the EIP-2537 encoding: `x | y`,
 /// each left-padded to 64 bytes.
 #[must_use]
@@ -185,6 +192,8 @@ pub fn g1_neg_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// This function is exposed for the tests in `src/tests/evm_ldf_fixture.rs`.
+///
 /// The LMS public key inside a lane B member's canonical key bytes.
 #[must_use]
 pub fn lms_public_key(member: &LaneMemberWire) -> Option<Vec<u8>> {
@@ -451,6 +460,29 @@ pub(crate) mod tests {
             budlum_types::export::LOCK_NEXT_LANE_SET_ROOT_AT,
             crate::core::block::LOCK_NEXT_LANE_SET_ROOT_AT
         );
+        // The constants are read against the preimage the node hashes, not
+        // only against each other: a header field inserted before the lock
+        // fields moves them, and every export target reads the rotation from
+        // the index named here.
+        let mut block = crate::core::block::Block::new(7, String::new(), Vec::new());
+        block.next_lane_set_root = Some([0x5A; 32]);
+        let fields = block.hash_preimage_fields();
+        let at = crate::core::block::PREIMAGE_LOCK_FIELD;
+        assert_eq!(fields[at - 1], b"BDLM_BLOCK_LOCK_FIELDS_V1".to_vec());
+        let root_at = crate::core::block::LOCK_NEXT_LANE_SET_ROOT_AT;
+        assert_eq!(fields[at][root_at], 1);
+        assert_eq!(fields[at][root_at + 1..root_at + 33], [0x5A; 32]);
+        let solidity = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("contracts/external-domain/BudlumFinalityVerifier.sol"),
+        )
+        .expect("the EVM verifier source");
+        assert!(solidity.contains(&format!(
+            "uint256 internal constant PREIMAGE_LOCK_FIELD = {at};"
+        )));
+        assert!(solidity.contains(&format!(
+            "uint256 internal constant LOCK_NEXT_LANE_SET_ROOT_AT = {root_at};"
+        )));
         assert_eq!(
             budlum_types::export::BLS_SCHEME,
             crate::chain::finality::BLS_SCHEME_RFC9380_V1

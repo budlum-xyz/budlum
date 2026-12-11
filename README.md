@@ -120,6 +120,9 @@ flowchart TB
 Every block carries one `GlobalBlockHeader` (V12) whose module root commits
 to every module's state. Validator keys can live behind a PKCS#11 signer.
 
+On-chain AI inference is not verified end to end: what the AI layer checks
+today, and what it refuses to claim, is in `docs/AI_VERIFICATION_STATUS.md`.
+
 ## Broad Universal Database
 
 ```text
@@ -241,9 +244,10 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push
 
 ## Security
 
-Report vulnerabilities privately as described in `docs/SECURITY.md`. There is
-no public testnet or mainnet evidence yet and no external audit; Locked Dual
-Finality is new and unaudited. Words this project does not use:
+Report vulnerabilities privately as described in `docs/SECURITY.md`.
+Budlum has not launched a mainnet and has not been audited.
+No external audit has been performed. There is no public testnet or mainnet
+evidence yet, and Locked Dual Finality is new and unaudited. Words this project does not use:
 `unbreakable`, `quantum-proof`, `100% quantum safe`, and `quantum-resistant`
 without a named layer.
 

@@ -279,6 +279,8 @@ impl Custody {
         }
     }
 
+    /// This function is exposed for the tests in `src/bud/registry.rs`.
+    ///
     /// Bytes of the fixed part and the bitmap: what a healthy object costs.
     #[must_use]
     pub fn base_bytes(&self) -> usize {
@@ -417,6 +419,10 @@ impl View<'_> {
         shares
     }
 
+    /// This function is exposed for `BudRegistry::holder_shares` in `src/bud/registry.rs`
+    /// (both files define the name, so the idle scan cannot attribute the call)
+    /// and for the tests in `src/bud/symbol_protocol.rs`.
+    ///
     /// Every live share of `holder`, across segments.
     #[must_use]
     pub fn holder_shares(&self, holder: &Address) -> Vec<LiveShare> {

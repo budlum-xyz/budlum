@@ -447,7 +447,8 @@ impl Account {
     /// Creates a program-authorized account (Phase 4) with `balance` and
     /// `auth_program_hash`.
     #[must_use]
-    pub const fn with_auth_program(
+    #[cfg(test)]
+    pub(crate) const fn with_auth_program(
         public_key: Address,
         balance: u64,
         auth_program_hash: [u8; 32],
@@ -534,7 +535,6 @@ pub struct Validator {
     /// Multi-role architecture: tracks which roles this validator has bonded for.
     /// A single validator can simultaneously serve as:
     /// - VALIDATOR (`RoleId` 1): consensus block production + finality
-    /// - `STORAGE_OPERATOR` (`RoleId` 5): B.U.D. storage verification
     /// - `AI_OPERATOR` (`RoleId` 8): AI inference layer AI compute provider
     ///
     /// Cross-role slashing: slashing any role jails ALL roles.
@@ -567,7 +567,7 @@ impl Validator {
         }
     }
 
-    /// Add a role to this validator (e.g. `STORAGE_OPERATOR`, `AI_OPERATOR`).
+    /// Add a role to this validator (e.g. `AI_OPERATOR`).
     /// Returns true if the role was newly added, false if already present.
     pub fn add_role(&mut self, role: RoleId) -> bool {
         self.roles.insert(role)
@@ -589,12 +589,6 @@ impl Validator {
     #[must_use]
     pub fn is_consensus_validator(&self) -> bool {
         self.has_role(&roles::VALIDATOR)
-    }
-
-    /// Check if this validator is a B.U.D. storage operator.
-    #[must_use]
-    pub fn is_storage_operator(&self) -> bool {
-        self.has_role(&roles::STORAGE_OPERATOR)
     }
 
     /// Check if this validator is an AI inference layer compute provider.
@@ -1880,24 +1874,10 @@ impl AccountState {
         self.bond_independent_role(address, crate::registry::role::roles::PROVER, amount)
     }
 
-    /// Bond `amount` into the `STORAGE_OPERATOR` role (permissionless).
-    /// Used for B.U.D. operator reward eligibility and the removed legacy active-operators query.
-    pub fn bond_storage_operator(
-        &mut self,
-        address: &Address,
-        amount: u64,
-    ) -> Result<u64, crate::registry::RegistryError> {
-        self.bond_independent_role(
-            address,
-            crate::registry::role::roles::STORAGE_OPERATOR,
-            amount,
-        )
-    }
-
     /// Begin unbonding an independently-debited role bond (`RELAYER`,
-    /// `PROVER`, `STORAGE_OPERATOR`).
+    /// `PROVER`, or a retired role a bond was recorded under).
     ///
-    /// `bond_relayer` / `bond_prover` / `bond_storage_operator` each debit the
+    /// `bond_relayer` / `bond_prover` each debit the
     /// Account balance and register the bond, and `bond_relayer` documents that
     /// The bond "remains locked but slashable until the relayer begins
     /// Unbonding". There was no path that begins unbonding: no `ChainCommand`,
@@ -2023,9 +2003,11 @@ impl AccountState {
     fn ensure_withdrawable_role(role: crate::registry::role::RoleId) -> Result<(), String> {
         use crate::registry::role::roles;
         match role {
+            // A bond recorded under a retired id before its role was removed
+            // stays withdrawable: retiring a role must not confiscate it.
+            r if roles::RETIRED.contains(&r) => Ok(()),
             roles::RELAYER
             | roles::PROVER
-            | roles::STORAGE_OPERATOR
             | roles::VERIFIER
             | roles::AI_VERIFIER
             | roles::ATTESTER
@@ -2092,9 +2074,10 @@ impl AccountState {
         role: crate::registry::role::RoleId,
         amount: u64,
     ) -> Result<u64, crate::registry::RegistryError> {
-        // STORAGE_OPERATOR (5) and CONTENT_VALIDATOR (9) are reserved ids: the
-        // validator who stores content is the validator .
-        if role == crate::registry::role::roles::STORAGE_OPERATOR
+        // A retired id (5, the removed storage role) and CONTENT_VALIDATOR (9)
+        // are refused: content is stored and checked by the validators
+        // themselves.
+        if crate::registry::role::roles::RETIRED.contains(&role)
             || role == crate::registry::role::roles::CONTENT_VALIDATOR
         {
             return Err(crate::registry::RegistryError::UnsupportedRole { role });
@@ -7758,44 +7741,45 @@ mod tests {
 
     #[test]
     fn destroyed_supply_never_clamps_to_a_smaller_counter() {
+        // The counter saturates upward: it records at least the destruction
+        // that happened, never a smaller value, and never halts the chain.
         let mut state = AccountState::new();
-        state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.record_destroyed(1);
-        }));
-        assert!(result.is_err());
+        state.burned_total = u64::MAX - 1;
+        state.record_destroyed(5);
+        assert_eq!(state.burned_total, u64::MAX);
+        state.record_destroyed(u128::MAX);
         assert_eq!(state.burned_total, u64::MAX);
     }
 
     #[test]
-    fn balance_burn_does_not_move_value_when_its_counter_overflows() {
+    fn balance_burn_saturates_its_counter_instead_of_halting() {
         let address = test_addr_from_byte(21u8);
         let mut state = AccountState::new();
         state.add_balance(&address, 10);
         state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.burn_from(&address, 1);
-        }));
-        assert!(result.is_err());
-        assert_eq!(state.get_balance(&address), 10);
+        let before = state.supply_capacity_remaining();
+        assert_eq!(state.burn_from(&address, 1), 1);
+        assert_eq!(state.get_balance(&address), 9);
         assert_eq!(state.burned_total, u64::MAX);
+        // A saturated counter reopens no mint headroom.
+        assert!(state.supply_capacity_remaining() <= before);
     }
 
     #[test]
-    fn external_slash_checks_its_burn_counter_before_moving_value() {
+    fn external_slash_saturates_its_burn_counter_and_settles() {
         let poster = test_addr_from_byte(21u8);
         let challenger = test_addr_from_byte(22u8);
         let mut state = AccountState::new();
         state.add_balance(&poster, 100);
         state.lock_external_bond(&poster, 80).expect("bond");
         state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.slash_external_bond(&poster, 50, 20, &challenger)
-        }));
-        assert!(result.is_err());
+        let burned = state
+            .slash_external_bond(&poster, 50, 20, &challenger)
+            .expect("a saturated counter does not halt the slash");
+        assert_eq!(burned, 30);
         assert_eq!(state.get_balance(&poster), 20);
-        assert_eq!(state.get_balance(&challenger), 0);
-        assert_eq!(state.external_bond_escrow.get(&poster), Some(&80));
+        assert_eq!(state.get_balance(&challenger), 20);
+        assert_eq!(state.external_bond_escrow.get(&poster), Some(&30));
         assert_eq!(state.burned_total, u64::MAX);
     }
 

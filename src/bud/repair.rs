@@ -14,6 +14,8 @@
 //! A random 1% of repairs are audited against the rebuilt segment
 //! ([`should_audit_repair_batch`], [`verify_repaired_symbol`]); a mismatch
 //! proves a bad repair and slashes 1% of the repairer's stake.
+//!
+//! WIRING: library - verify_renewal_symbol: the check a new holder runs on a renewal symbol before it acknowledges; holders run it, the chain only records the acknowledgement.
 
 use super::custody::{prove_symbol_root_path, symbol_leaf, verify_symbol_root_path, PathStep};
 use super::fountain::verify::{self, VerifiedSymbol};

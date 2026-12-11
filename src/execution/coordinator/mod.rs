@@ -215,32 +215,6 @@ impl UelTx {
         h.finalize().into()
     }
 
-    /// Sign this envelope with one device of the sender's account policy,
-    /// spending the device leaf `leaf`. `self.sender` is left as it is: it is
-    /// the account the policy belongs to.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the policy signer refuses (a spent or
-    /// out-of-range leaf, or a failing component).
-    pub fn sign_with_policy(
-        &mut self,
-        chain_id: u64,
-        signer: &mut crate::crypto::auth_policy::PolicySigner,
-        leaf: u32,
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        let digest = self.signing_message(chain_id);
-        let signature = signer
-            .sign(crate::crypto::ctx::UEL_TX_V1, &digest, leaf, rnd)
-            .map_err(|e| format!("UEL policy signing failed: {e}"))?;
-        self.auth = UelTxAuth {
-            policy_keys: signer.keys().encode(),
-            signature: signature.encode(),
-        };
-        Ok(())
-    }
-
     /// The account a wallet seed opens: device 0 of account 0, index 0 of the
     /// root secret the 32-byte seed derives (empty password).
     ///

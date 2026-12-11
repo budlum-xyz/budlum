@@ -365,6 +365,8 @@ pub mod wasm_bindings {
         WalletBindingCapabilities::current()
     }
 
+    /// This type is exposed for callers of `new`, which name it in their signatures.
+    ///
     /// A browser wallet: one account-policy account of a V3 wallet, signing
     /// policy (version 9) transfers with its three keys.
     #[wasm_bindgen]
@@ -413,6 +415,9 @@ pub mod wasm_bindings {
         ///
         /// A recipient or randomness that is not 32 bytes of hex, or a
         /// signing refusal.
+        ///
+        /// This method is exposed for JavaScript: `#[wasm_bindgen]` exports
+        /// only public methods.
         #[allow(clippy::too_many_arguments)]
         pub fn sign_transfer(
             &mut self,

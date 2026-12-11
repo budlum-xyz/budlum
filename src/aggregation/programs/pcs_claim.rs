@@ -15,7 +15,7 @@
 //! constructors for `ObjectKind::PcsOpening` envelopes and `TransactionType::VerifyStark`
 //! payloads, exercised by `src/aggregation/tests/phase5.rs` and `benches/agg_phase5_pcs.rs`.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use bincode::Options;
 use bud_proof::adapter::{ExecutionPublicInputs, ProofEnvelope};
@@ -25,7 +25,6 @@ use bud_proof::plonky3_prover::{
     extract_bud_envelope_pcs, verify_chip_pcs_openings_u64, ChipCommitments, ChipOpenedValues,
     ChipPcsProof, ChipProof,
 };
-use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,7 @@ use sha3::{Digest, Keccak256};
 
 use super::super::claim::{Claim, Ext, GOLDILOCKS_MODULUS};
 use super::super::hash::{TAG_PCS_EVAL, TAG_PCS_POLY};
-use super::super::object::ObjectError;
+use super::super::object::{inflate_exact, ObjectError};
 use crate::domain::types::Hash32;
 
 /// Magic prefix of a canonical `PcsOpeningObject` wire envelope.
@@ -420,21 +419,9 @@ impl PcsOpeningObject {
         if magic != PCS_OBJECT_MAGIC || version != PCS_OBJECT_VERSION {
             return Err(ObjectError::Invalid);
         }
-        let mut decoder = DeflateDecoder::new(payload);
-        let mut raw = Vec::new();
-        let limit = (MAX_DECOMPRESSED_PCS_BYTES as u64).saturating_add(1);
-        decoder
-            .by_ref()
-            .take(limit)
-            .read_to_end(&mut raw)
-            .map_err(|_| ObjectError::Invalid)?;
-        if raw.len() > MAX_DECOMPRESSED_PCS_BYTES {
-            return Err(ObjectError::Invalid);
-        }
-        // Reject trailing bytes after the deflate stream to prevent ObjectId malleability.
-        if usize::try_from(decoder.total_in()).ok() != Some(payload.len()) {
-            return Err(ObjectError::Invalid);
-        }
+        // Trailing bytes and set padding bits are refused so that
+        // ObjectId = H(TAG_OBJECT || envelope) cannot be altered in transit.
+        let raw = inflate_exact(payload, MAX_DECOMPRESSED_PCS_BYTES)?;
         let raw_limit = u64::try_from(raw.len()).map_err(|_| ObjectError::Invalid)?;
         let obj: Self = bincode::DefaultOptions::new()
             .with_limit(raw_limit)

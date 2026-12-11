@@ -1243,7 +1243,7 @@ impl NodeConfig {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn pruning_policy(&self) -> Result<crate::persistence::PruningPolicy, String> {
+    fn pruning_policy(&self) -> Result<crate::persistence::PruningPolicy, String> {
         let mode = crate::persistence::NodeMode::from_role(&self.role)
             .ok_or_else(|| format!("unknown node role '{}'", self.role))?;
         Ok(crate::persistence::PruningPolicy {

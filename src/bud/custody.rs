@@ -518,19 +518,6 @@ pub fn holder_draw(
     })
 }
 
-/// The audit of one share this epoch, if the draw selects it. Used by a
-/// holder that wants to check a single share it keeps.
-#[must_use]
-pub fn audit_for(
-    seed: &[u8; 32],
-    share: &ShareRef,
-    probability_ppm: u32,
-    sub_blocks: u64,
-) -> Option<Audit> {
-    let object = hash_fields_bytes(&[AUDIT_TAG, &share.segment.to_le_bytes()]);
-    holder_draw(seed, &object, &share.holder, probability_ppm)?.audit(share, sub_blocks)
-}
-
 /// How many symbols a reclaim must prove, spread over the holder's shares.
 pub const RECLAIM_CHALLENGES: usize = 16;
 
@@ -679,6 +666,11 @@ mod tests {
 
     #[test]
     fn the_audit_draw_is_deterministic_and_near_its_rate() {
+        // The draw the registry makes: one per (object, holder), keyed by the
+        // live object key, then the audit of the share it names.
+        let audit_for = |seed: &[u8; 32], share: &ShareRef, ppm: u32, sub_blocks: u64| {
+            holder_draw(seed, &[7u8; 32], &share.holder, ppm)?.audit(share, sub_blocks)
+        };
         let seed = [9u8; 32];
         let mut hits = 0u32;
         for i in 0..20_000u64 {

@@ -36,9 +36,10 @@ pub fn domain_plugin_for(
     domain_id: DomainId,
 ) -> Result<std::sync::Arc<dyn crate::domain::ConsensusDomainPlugin>, String> {
     let domain = chain
-        .consensus_domains_with_garden()
-        .into_iter()
-        .find(|d| d.id == domain_id)
+        .state
+        .settlement
+        .domains
+        .get(domain_id)
         .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
     let plugin = chain.plugin_registry.get(domain_id).ok_or_else(|| {
         format!(
@@ -82,9 +83,10 @@ pub fn validate_domain_block_with_plugin(
     sequence: u64,
 ) -> Result<DomainCommitment, String> {
     let domain = chain
-        .consensus_domains_with_garden()
-        .into_iter()
-        .find(|d| d.id == domain_id)
+        .state
+        .settlement
+        .domains
+        .get(domain_id)
         .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
     let plugin = domain_plugin_for(chain, domain_id)?;
     let plugin_adapter = plugin.finality_adapter().adapter_name();
@@ -97,7 +99,7 @@ pub fn validate_domain_block_with_plugin(
         ));
     }
     let ctx = crate::domain::DomainContext {
-        domain: &domain,
+        domain,
         chain: domain_chain,
         state: &chain.state,
         sequence,

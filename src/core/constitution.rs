@@ -9,6 +9,8 @@
 //! listed in [`FINALITY_GUARDRAILS`] and enforced by the functions of
 //! [`guard`], which the paths they protect call. No decision changes them;
 //! only a client release does.
+//!
+//! WIRING: library - check_quorum, check_signers_per_lane, check_proof_statement_scheme, check_policy_minimum, check_long_lived_hash, check_finality_authority: the rules stand ready for paths the tree does not have yet. The coded quorums are const-asserted with `quorum_holds`, and no quorum is read from configuration; no consensus object carries per-lane signers, no proof states a signature, no network minimum policy, no algebraic long-lived hash and no fixed-key finality claim exists. The path that introduces one calls its check.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -326,11 +328,6 @@ impl ConstitutionRegistry {
             parameter.validate_value()?;
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub fn has_non_default_updates(&self) -> bool {
-        self != &Self::new()
     }
 
     #[must_use]
@@ -721,7 +718,7 @@ mod tests {
             ))
             .unwrap();
         assert_ne!(before, registry.root());
-        assert!(registry.has_non_default_updates());
+        assert_ne!(registry, ConstitutionRegistry::new());
     }
 
     #[test]
