@@ -759,16 +759,43 @@ mod tests {
             epoch: 1,
             state_root: "33".repeat(32),
         };
-        let z = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
-        let json = format!(
-            "{{\"version\":7,\"global_height\":1,\"previous_global_hash\":{z},\
-             \"chain_id\":45261,\"timestamp_ms\":1000,\"domain_registry_root\":{z},\
-             \"domain_commitment_root\":{z},\"message_root\":{z},\"bridge_state_root\":{z},\
-             \"replay_nonce_root\":{z},\"proposer\":null,\"settlement_finality_root\":{z},\
-             \"checkpoint_height\":10}}"
-        );
-        let header: GlobalBlockHeader =
-            serde_json::from_str(&json).expect("valid GlobalBlockHeader JSON");
+        // A struct literal, not hand-written JSON: a field added to the
+        // header must break this build rather than the parse at run time.
+        let header = GlobalBlockHeader {
+            version: budlum_core::consensus::global_block::GLOBAL_HEADER_VERSION,
+            global_height: 1,
+            previous_global_hash: [0u8; 32],
+            chain_id: 45261,
+            timestamp_ms: 1000,
+            domain_registry_root: [0u8; 32],
+            domain_commitment_root: [0u8; 32],
+            message_root: [0u8; 32],
+            bridge_state_root: [0u8; 32],
+            replay_nonce_root: [0u8; 32],
+            proposer: None,
+            settlement_finality_root: [0u8; 32],
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: 10,
+            external_intake_root: None,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: budlum_core::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: budlum_core::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
+        };
         let o1 = GlobalHeaderOpening {
             header: header.clone(),
             state_root_body: "44".repeat(32),
