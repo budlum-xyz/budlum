@@ -17,3 +17,4 @@ e0f622ba0899c4f0afe577feba86c8f35c5a8cc4aa74fba2213b141bedd3519e xtask/gates/pin
 6b32600094d850fcf994ecd58d8a315c20f59002a66f019d470d9c9669c28133 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured two commits after the rustfmt pass changed the gate sources
 70782789c9a3392066f490c9dd010cd27f6a9f56602189f1c638948561e6c81f xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the equality derives moved the proof sources
 1083a1f91f1621b6d0c75c5732bea3787b959d291e48440b8d04f94e552ec519 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured in the first commit after the main merge while the gate tree stood still; shared history, superseded by the re-measure at the tip
+7d417914c6f399ca444752ccecaf06c35793df242ae6f912aca3dcb127b26cac xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated after the node crate removal and proof source edits landed in earlier pushed commits
