@@ -105,6 +105,18 @@ pub enum ExternalDomainTx {
         domain: DomainKey,
         proof: CommitteeRotationProof,
     },
+    /// Begin the sender's exit from a serving domain's prover set. The bond
+    /// stays escrowed and slashable for the chain's unbonding window; nothing
+    /// is returned here. The registrant leaves by retiring the domain instead.
+    /// APPENDED LAST (tag `10`).
+    Unbond { domain: DomainKey },
+    /// Return the sender's bond once its exit has served the unbonding
+    /// window. APPENDED LAST (tag `11`).
+    Withdraw { domain: DomainKey },
+    /// Retire a serving domain at its registrant's request. Terminal: the
+    /// domain never serves again and every bond begins its exit.
+    /// APPENDED LAST (tag `12`).
+    Retire { domain: DomainKey, reason: String },
 }
 
 /// Cryptographic proof authorizing a permissionless committee or validator-set
@@ -229,10 +241,18 @@ pub enum ExternalDomainTxError {
     Intake(String),
     #[error("refused by the version policy: {0}")]
     Fork(String),
+    #[error("the registrant's bond leaves only by retiring the domain")]
+    RegistrantMustRetire,
 }
 
 impl From<IntakeError> for ExternalDomainTxError {
     fn from(e: IntakeError) -> Self {
+        Self::Intake(e.to_string())
+    }
+}
+
+impl From<crate::cross_domain::external::registry::RegistryError> for ExternalDomainTxError {
+    fn from(e: crate::cross_domain::external::registry::RegistryError) -> Self {
         Self::Intake(e.to_string())
     }
 }
@@ -278,7 +298,10 @@ fn uses_ethereum_sync(state: &AccountState, tx: &ExternalDomainTx) -> bool {
         | ExternalDomainTx::ScheduleFork { domain, .. }
         | ExternalDomainTx::SetQuorumPolicy { domain, .. }
         | ExternalDomainTx::SubmitFaultProof { domain, .. }
-        | ExternalDomainTx::RotateCommittee { domain, .. } => entry_is_sync(domain),
+        | ExternalDomainTx::RotateCommittee { domain, .. }
+        | ExternalDomainTx::Unbond { domain }
+        | ExternalDomainTx::Withdraw { domain }
+        | ExternalDomainTx::Retire { domain, .. } => entry_is_sync(domain),
     }
 }
 
@@ -348,7 +371,80 @@ pub fn execute_external_domain_tx(
         ExternalDomainTx::RotateCommittee { domain, proof } => {
             rotate_committee(state, domain, proof)
         }
+        ExternalDomainTx::Unbond { domain } => unbond(state, ctx, domain),
+        ExternalDomainTx::Withdraw { domain } => withdraw(state, ctx, domain),
+        ExternalDomainTx::Retire { domain, reason } => {
+            require_registrant(state, ctx, domain)?;
+            let epoch = state.epoch_index;
+            state
+                .settlement
+                .external_intake
+                .registry
+                .retire(domain, reason, epoch)
+                .map(|_| ())
+                .map_err(ExternalDomainTxError::from)
+        }
     }
+}
+
+/// Begins the sender's exit from `domain`. Moves no atoms: the bond stays
+/// escrowed and slashable until [`withdraw`] after the unbonding window. The
+/// registrant's bond is what admitted the domain, so it leaves only through
+/// retirement.
+fn unbond(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let registrant = state
+        .settlement
+        .external_intake
+        .entries
+        .get(domain)
+        .ok_or(ExternalDomainTxError::UnknownDomain)?
+        .registrant;
+    if registrant == ctx.sender {
+        return Err(ExternalDomainTxError::RegistrantMustRetire);
+    }
+    let epoch = state.epoch_index;
+    let intake = &mut state.settlement.external_intake;
+    let blocking = intake.rounds_block_bond_exit(domain);
+    intake
+        .registry
+        .request_unbond(domain, ctx.sender, epoch, blocking)
+        .map(|_| ())
+        .map_err(ExternalDomainTxError::from)
+}
+
+/// Returns the sender's bond once its exit has served the unbonding window,
+/// which is the chain's evidence window (`RegistryParams::unbonding_epochs`),
+/// the same one validator stake waits. The registry decides the amount and
+/// drops the bond; the escrow release follows, and a failed release restores
+/// the registry so a refusal never moves atoms.
+fn withdraw(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let epoch = state.epoch_index;
+    let window = state.registry.params().unbonding_epochs;
+    let intake_before = state.settlement.external_intake.clone();
+    let intake = &mut state.settlement.external_intake;
+    let blocking = intake.rounds_block_bond_exit(domain);
+    let freed = intake
+        .registry
+        .withdraw_bond(domain, ctx.sender, epoch, window, blocking)?;
+    let Ok(atoms) = u64::try_from(freed) else {
+        state.settlement.external_intake = intake_before;
+        return Err(ExternalDomainTxError::BondTooLarge(freed));
+    };
+    if atoms > 0 {
+        if let Err(err) = state.release_external_bond(&ctx.sender, atoms) {
+            state.settlement.external_intake = intake_before;
+            return Err(ExternalDomainTxError::Intake(err));
+        }
+    }
+    Ok(())
 }
 
 /// The pairing implementation a spec needs, or none for a spec that needs
@@ -1167,6 +1263,193 @@ mod tests {
             .domain(&key)
             .expect("domain");
         assert!(reg.provers.contains_key(&prover));
+    }
+
+    /// Balance plus escrow of every account the bond exit can touch: the exit
+    /// moves atoms between the two and never creates or destroys them.
+    fn held(state: &AccountState, who: &[Address]) -> u128 {
+        who.iter()
+            .map(|a| u128::from(state.get_balance(a)))
+            .sum::<u128>()
+            .saturating_add(state.total_external_bonded_supply())
+    }
+
+    #[test]
+    fn a_prover_bond_leaves_escrow_only_after_the_unbonding_window() {
+        let (mut state, key, poster) = registered();
+        let prover = addr(13);
+        state.add_balance(&prover, bond() * 2);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::BondProver {
+                domain: key,
+                bond_atoms: u128::from(bond()),
+            },
+        )
+        .expect("bonds");
+        let total = held(&state, &[poster, prover]);
+        let escrowed = state.external_bond_escrow[&prover];
+        let balance = state.get_balance(&prover);
+
+        let withdraw = ExternalDomainTx::Withdraw { domain: key };
+        assert!(execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).is_err());
+        state.epoch_index = 3;
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::Unbond { domain: key },
+        )
+        .expect("a serving domain accepts the exit");
+        assert_eq!(state.get_balance(&prover), balance, "no payout yet");
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index = 3 + window - 1;
+        let err = execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).unwrap_err();
+        assert!(
+            matches!(err, ExternalDomainTxError::Intake(ref m) if m.contains("slashable until")),
+            "{err:?}"
+        );
+        assert_eq!(held(&state, &[poster, prover]), total);
+
+        state.epoch_index = 3 + window;
+        execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).expect("matured");
+        assert_eq!(state.get_balance(&prover), balance + escrowed);
+        assert!(!state.external_bond_escrow.contains_key(&prover));
+        assert_eq!(held(&state, &[poster, prover]), total, "supply conserved");
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert!(!reg.provers.contains_key(&prover));
+        assert!(execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).is_err());
+        assert_eq!(state.get_balance(&prover), balance + escrowed);
+    }
+
+    #[test]
+    fn a_faulted_domain_refuses_the_bond_exit() {
+        let (mut state, key, poster) = registered();
+        let prover = addr(13);
+        state.add_balance(&prover, bond() * 2);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::BondProver {
+                domain: key,
+                bond_atoms: u128::from(bond()),
+            },
+        )
+        .expect("bonds");
+        state
+            .settlement
+            .external_intake
+            .registry
+            .mark_faulted(&key, "conflicting finality")
+            .expect("fault");
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::Unbond { domain: key },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExternalDomainTxError::Intake(ref m) if m.contains("faulted")),
+            "{err:?}"
+        );
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::Retire {
+                    domain: key,
+                    reason: "leaving".into()
+                }
+            )
+            .map_err(|e| matches!(e, ExternalDomainTxError::Intake(_))),
+            Err(true),
+            "a faulted domain cannot retire its way out of the dispute"
+        );
+    }
+
+    #[test]
+    fn only_the_bond_owner_exits_and_the_registrant_exits_by_retiring() {
+        let (mut state, key, poster) = registered();
+        let stranger = addr(15);
+        state.add_balance(&stranger, bond());
+        for tx in [
+            ExternalDomainTx::Unbond { domain: key },
+            ExternalDomainTx::Withdraw { domain: key },
+            ExternalDomainTx::Retire {
+                domain: key,
+                reason: "not mine".into(),
+            },
+        ] {
+            assert!(execute_external_domain_tx(&mut state, &ctx(stranger), &tx).is_err());
+        }
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::Unbond { domain: key }
+            ),
+            Err(ExternalDomainTxError::RegistrantMustRetire)
+        );
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert!(reg.record.state.serves());
+        assert_eq!(reg.provers[&poster].unbonding_epoch, None);
+    }
+
+    #[test]
+    fn retirement_returns_the_registrant_bond_after_the_window() {
+        let (mut state, key, poster) = registered();
+        let total = held(&state, &[poster]);
+        let escrowed = state.external_bond_escrow[&poster];
+        let balance = state.get_balance(&poster);
+        state.epoch_index = 7;
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Retire {
+                domain: key,
+                reason: "adapter retired".into(),
+            },
+        )
+        .expect("the registrant retires its serving domain");
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert_eq!(reg.record.state, DomainState::Retired);
+        assert_eq!(state.get_balance(&poster), balance, "retiring pays nothing");
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Readmit {
+                domain: key,
+                reason: "back".into()
+            }
+        )
+        .is_err());
+
+        let withdraw = ExternalDomainTx::Withdraw { domain: key };
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index = 7 + window - 1;
+        assert!(execute_external_domain_tx(&mut state, &ctx(poster), &withdraw).is_err());
+        assert_eq!(held(&state, &[poster]), total);
+        state.epoch_index = 7 + window;
+        execute_external_domain_tx(&mut state, &ctx(poster), &withdraw)
+            .expect("the window after retirement has passed");
+        assert_eq!(state.get_balance(&poster), balance + escrowed);
+        assert!(!state.external_bond_escrow.contains_key(&poster));
+        assert_eq!(held(&state, &[poster]), total, "supply conserved");
     }
 
     #[test]

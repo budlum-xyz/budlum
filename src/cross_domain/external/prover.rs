@@ -53,6 +53,15 @@ pub struct ProverBond {
     pub accepted: u64,
     /// Attestations this prover carried that were refused.
     pub refused: u64,
+    /// The epoch at which this bond began to leave, if it did.
+    ///
+    /// Appended last. The bond stays escrowed and slashable for the chain's
+    /// unbonding window (the evidence window, `RegistryParams::unbonding_epochs`)
+    /// counted from this epoch; only then can it be withdrawn. `None` is a
+    /// standing bond. `serde(default)` is not a bincode migration: a state
+    /// written before this field existed does not decode.
+    #[serde(default)]
+    pub unbonding_epoch: Option<u64>,
 }
 
 /// One slashing.
@@ -83,6 +92,14 @@ impl ProverBond {
     #[must_use]
     pub const fn live_atoms(&self) -> u128 {
         self.bond_atoms
+    }
+
+    /// Whether this bond's exit has served the whole unbonding window at
+    /// `epoch`. A bond that never began to leave is never withdrawable.
+    #[must_use]
+    pub fn unbonding_matured(&self, epoch: u64, window_epochs: u64) -> bool {
+        self.unbonding_epoch
+            .is_some_and(|at| epoch >= at.saturating_add(window_epochs))
     }
 
     /// Applies a slashing. Returns the amount actually taken, which may be

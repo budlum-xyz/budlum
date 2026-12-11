@@ -75,6 +75,20 @@ pub enum RegistryError {
     AdmissionEvidenceVersionMismatch { version: u32 },
     #[error("the external domain's version policy is inconsistent")]
     InvalidVersionPolicy,
+    #[error("the prover {0} is already leaving; its unbonding window is running")]
+    UnbondAlreadyAnnounced(String),
+    #[error("the prover {0} has not begun to leave, so there is nothing to withdraw")]
+    NoUnbondPending(String),
+    #[error("a bond that began to leave at epoch {began} stays slashable until epoch {matures}")]
+    UnbondingWindowOpen { began: u64, matures: u64 },
+    #[error("a bond cannot leave while a quorum round of this domain is open or disputed")]
+    OpenRoundBlocksExit,
+    #[error("a bond cannot leave while the domain is {state}")]
+    StateBlocksExit { state: String },
+    #[error("the retirement reason cannot be empty or whitespace")]
+    RetireReasonEmpty,
+    #[error("the retirement reason is {len} bytes; the limit is {max}")]
+    RetireReasonTooLong { len: usize, max: usize },
 }
 
 /// A domain's full registration.
@@ -292,6 +306,7 @@ impl ExternalDomainRegistry {
                 slashings: Vec::new(),
                 accepted: 0,
                 refused: 0,
+                unbonding_epoch: None,
             },
         );
 
@@ -745,10 +760,162 @@ impl ExternalDomainRegistry {
                 slashings: Vec::new(),
                 accepted: 0,
                 refused: 0,
+                unbonding_epoch: None,
             },
         );
         reg.sync_record_bond_facts();
         Ok(())
+    }
+
+    /// The most bytes a retirement reason may carry. The reason is stored in
+    /// the domain's history, which is consensus state.
+    pub const MAX_RETIRE_REASON_BYTES: usize = 256;
+
+    /// Starts `prover`'s exit from `domain` at `epoch`.
+    ///
+    /// Nothing is released here: the bond stays escrowed and slashable for the
+    /// unbonding window, and [`Self::withdraw_bond`] hands it back afterwards.
+    /// The exit runs through the same door as attestations: a domain that does
+    /// not serve (faulted, quantum-isolated, retired, not yet admitted) refuses
+    /// it, and so does an open or disputed quorum round, which the intake that
+    /// owns the rounds reports as `rounds_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Unknown domain or prover, an exit already under way, a domain that
+    /// does not serve, or a blocking round.
+    pub fn request_unbond(
+        &mut self,
+        domain: &DomainKey,
+        prover: Address,
+        epoch: u64,
+        rounds_blocking: bool,
+    ) -> Result<u64, RegistryError> {
+        let Some(reg) = self.domains.get_mut(domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let state = reg.record.state;
+        let Some(bond) = reg.provers.get_mut(&prover) else {
+            return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
+        };
+        if bond.unbonding_epoch.is_some() {
+            return Err(RegistryError::UnbondAlreadyAnnounced(
+                hex(prover.as_bytes()),
+            ));
+        }
+        if !state.serves() {
+            return Err(RegistryError::StateBlocksExit {
+                state: state.as_str().to_string(),
+            });
+        }
+        if rounds_blocking {
+            return Err(RegistryError::OpenRoundBlocksExit);
+        }
+        bond.unbonding_epoch = Some(epoch);
+        Ok(epoch)
+    }
+
+    /// Releases the bond of `prover` once its exit has served
+    /// `window_epochs`, and removes it from the domain's prover table.
+    ///
+    /// Returns the live atoms (posted minus slashed) the caller must hand
+    /// back from escrow. A domain that serves releases a bond whose exit was
+    /// announced; a retired domain releases every bond, its exit having begun
+    /// at retirement. A faulted or quantum-isolated domain releases nothing:
+    /// a withdrawal during a live dispute is the escape the dispute is about.
+    ///
+    /// # Errors
+    ///
+    /// Unknown domain or prover, no exit under way, a window still open, a
+    /// blocking domain state, or a blocking round.
+    pub fn withdraw_bond(
+        &mut self,
+        domain: &DomainKey,
+        prover: Address,
+        epoch: u64,
+        window_epochs: u64,
+        rounds_blocking: bool,
+    ) -> Result<u128, RegistryError> {
+        let Some(reg) = self.domains.get_mut(domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let state = reg.record.state;
+        let Some(bond) = reg.provers.get(&prover) else {
+            return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
+        };
+        let Some(began) = bond.unbonding_epoch else {
+            return Err(RegistryError::NoUnbondPending(hex(prover.as_bytes())));
+        };
+        if !(state.serves() || state == DomainState::Retired) {
+            return Err(RegistryError::StateBlocksExit {
+                state: state.as_str().to_string(),
+            });
+        }
+        if !bond.unbonding_matured(epoch, window_epochs) {
+            return Err(RegistryError::UnbondingWindowOpen {
+                began,
+                matures: began.saturating_add(window_epochs),
+            });
+        }
+        if rounds_blocking {
+            return Err(RegistryError::OpenRoundBlocksExit);
+        }
+        let freed = reg
+            .provers
+            .remove(&prover)
+            .map_or(0, |bond| bond.live_atoms());
+        reg.sync_record_bond_facts();
+        Ok(freed)
+    }
+
+    /// Retires a serving domain at its registrant's request, at `epoch`.
+    ///
+    /// Terminal: the domain never serves again, and the transition is kept in
+    /// its history. Every bond that was not already leaving begins its exit
+    /// at `epoch`, so the registrant's bond (and every prover's) comes back
+    /// only once the unbonding window after retirement has passed. Moves no
+    /// atoms. The caller checks that the sender is the registrant.
+    ///
+    /// # Errors
+    ///
+    /// The two reason checks, an unknown domain, or a domain that does not
+    /// serve: a faulted domain cannot retire its way out of a dispute.
+    pub fn retire(
+        &mut self,
+        domain: &DomainKey,
+        reason: &str,
+        epoch: u64,
+    ) -> Result<u64, RegistryError> {
+        if reason.trim().is_empty() {
+            return Err(RegistryError::RetireReasonEmpty);
+        }
+        if reason.len() > Self::MAX_RETIRE_REASON_BYTES {
+            return Err(RegistryError::RetireReasonTooLong {
+                len: reason.len(),
+                max: Self::MAX_RETIRE_REASON_BYTES,
+            });
+        }
+        let height = self.height;
+        let Some(reg) = self.domains.get_mut(domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let from = reg.record.state;
+        if !from.serves() {
+            return Err(RegistryError::NotServing {
+                state: from.as_str().to_string(),
+            });
+        }
+        reg.record.state = DomainState::Retired;
+        reg.record.history.push(StateEvent {
+            at_height: height,
+            from,
+            to: DomainState::Retired,
+            reason: reason.to_string(),
+        });
+        for bond in reg.provers.values_mut() {
+            bond.unbonding_epoch.get_or_insert(epoch);
+        }
+        Ok(height)
     }
 
     /// Marks a domain faulted with a stated reason, if it currently serves.
@@ -1233,6 +1400,139 @@ mod tests {
             .commit_attestation(&att, Address::from([7u8; 32]))
             .expect("the accepted attestation commits");
         (registry, key, att)
+    }
+
+    #[test]
+    fn a_leaving_bond_stays_slashable_and_returns_only_its_live_part_after_the_window() {
+        let (mut registry, key, att) = registered();
+        let prover = Address::from([7u8; 32]);
+        let posted = registry.domain(&key).expect("domain").record.bond_atoms;
+        assert_eq!(
+            registry.withdraw_bond(&key, prover, 0, 100, false),
+            Err(RegistryError::NoUnbondPending(hex(prover.as_bytes())))
+        );
+        assert_eq!(registry.request_unbond(&key, prover, 5, false), Ok(5));
+        assert_eq!(
+            registry.domain(&key).expect("domain").record.bond_atoms,
+            posted,
+            "starting an exit releases nothing"
+        );
+        assert_eq!(
+            registry.request_unbond(&key, prover, 6, false),
+            Err(RegistryError::UnbondAlreadyAnnounced(
+                hex(prover.as_bytes())
+            ))
+        );
+        // A fault proof landing inside the window still cuts the bond.
+        let (taken, _) = registry
+            .slash(
+                &key,
+                prover,
+                att.evidence_digest,
+                50,
+                Address::from([9u8; 32]),
+            )
+            .expect("a leaving bond is still slashable");
+        assert!(taken > 0);
+        assert_eq!(
+            registry.withdraw_bond(&key, prover, 104, 100, false),
+            Err(RegistryError::UnbondingWindowOpen {
+                began: 5,
+                matures: 105
+            })
+        );
+        let freed = registry
+            .withdraw_bond(&key, prover, 105, 100, false)
+            .expect("a matured exit releases the bond");
+        assert_eq!(freed, posted - taken, "never the slashed part");
+        let reg = registry.domain(&key).expect("domain");
+        assert!(!reg.provers.contains_key(&prover));
+        assert_eq!(reg.record.bond_atoms, 0);
+    }
+
+    #[test]
+    fn a_faulted_domain_or_an_open_round_refuses_the_bond_exit() {
+        let (mut registry, key, _) = registered();
+        let prover = Address::from([7u8; 32]);
+        assert_eq!(
+            registry.request_unbond(&key, prover, 0, true),
+            Err(RegistryError::OpenRoundBlocksExit)
+        );
+        assert!(matches!(
+            registry.request_unbond(&key, Address::from([3u8; 32]), 0, false),
+            Err(RegistryError::UnknownProver(_))
+        ));
+        registry
+            .request_unbond(&key, prover, 0, false)
+            .expect("exit");
+        assert_eq!(
+            registry.withdraw_bond(&key, prover, 500, 100, true),
+            Err(RegistryError::OpenRoundBlocksExit)
+        );
+        registry.mark_faulted(&key, "dispute").expect("fault");
+        assert_eq!(
+            registry.withdraw_bond(&key, prover, 500, 100, false),
+            Err(RegistryError::StateBlocksExit {
+                state: "faulted".to_string()
+            }),
+            "a matured exit still waits out a live dispute"
+        );
+        let (mut registry, key, _) = registered();
+        registry.mark_faulted(&key, "dispute").expect("fault");
+        assert_eq!(
+            registry.request_unbond(&key, prover, 0, false),
+            Err(RegistryError::StateBlocksExit {
+                state: "faulted".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn retirement_starts_every_exit_and_releases_bonds_after_the_window() {
+        let (mut registry, key, _) = registered();
+        let prover = Address::from([7u8; 32]);
+        assert_eq!(
+            registry.retire(&key, "   ", 10),
+            Err(RegistryError::RetireReasonEmpty)
+        );
+        let long = "x".repeat(ExternalDomainRegistry::MAX_RETIRE_REASON_BYTES + 1);
+        assert!(matches!(
+            registry.retire(&key, &long, 10),
+            Err(RegistryError::RetireReasonTooLong { .. })
+        ));
+        registry
+            .retire(&key, "the adapter is no longer maintained", 10)
+            .expect("a serving domain retires");
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.record.state, DomainState::Retired);
+        let last = reg.record.history.last().expect("history");
+        assert_eq!(last.to, DomainState::Retired);
+        assert_eq!(reg.provers[&prover].unbonding_epoch, Some(10));
+        assert!(matches!(
+            registry.retire(&key, "again", 11),
+            Err(RegistryError::NotServing { .. })
+        ));
+        assert!(matches!(
+            registry.request_unbond(&key, prover, 11, false),
+            Err(RegistryError::UnbondAlreadyAnnounced(_))
+        ));
+        assert!(matches!(
+            registry.withdraw_bond(&key, prover, 109, 100, false),
+            Err(RegistryError::UnbondingWindowOpen { .. })
+        ));
+        assert!(registry
+            .withdraw_bond(&key, prover, 110, 100, false)
+            .is_ok());
+
+        let (mut registry, key, _) = registered();
+        registry.mark_faulted(&key, "dispute").expect("fault");
+        assert!(
+            matches!(
+                registry.retire(&key, "leaving", 0),
+                Err(RegistryError::NotServing { .. })
+            ),
+            "a faulted domain cannot retire its way out of a dispute"
+        );
     }
 
     #[test]

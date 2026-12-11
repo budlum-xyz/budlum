@@ -955,6 +955,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         assert!(economics.admits(&bond));
 
@@ -975,6 +976,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let taken = bond.slash(1, [1; 32], 1_000, addr(2), 0);
         assert_eq!(taken, 10, "the taken amount is what was actually there");
@@ -1034,6 +1036,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let challenger = Address([2; 32]);
         let taken = bond.slash(5, [0; 32], 10, challenger, 1_000);

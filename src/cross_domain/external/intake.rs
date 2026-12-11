@@ -2914,6 +2914,18 @@ impl IntakeState {
         Box::new(PairingBls)
     }
 
+    /// Whether a quorum round of `domain` is open or disputed, which blocks
+    /// a bond exit for that domain: a prover leaving mid-round removes the
+    /// collateral behind its answer. Disputed rounds survive the sweep until
+    /// the challenge resolves them, so waiting does not open the exit.
+    #[must_use]
+    pub fn rounds_block_bond_exit(&self, domain: &DomainKey) -> bool {
+        self.quorum
+            .rounds_of(domain)
+            .iter()
+            .any(|round| matches!(round.state, RoundState::Open | RoundState::Disputed))
+    }
+
     /// Default economics for a newly proposed domain: a conservative ceiling
     /// with fee and challenge terms under which honesty is provably cheaper.
     /// Callers may pass their own; this exists so a registrant has one

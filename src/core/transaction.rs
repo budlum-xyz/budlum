@@ -4541,6 +4541,20 @@ fn encode_external_domain_tx(
             put_fixed(out, &domain.0);
             encode_committee_rotation_proof(proof, out);
         }
+        // Tags 10 to 12: the bond exit and retirement doors, appended last.
+        ExternalDomainTx::Unbond { domain } => {
+            put_u8(out, 10);
+            put_fixed(out, &domain.0);
+        }
+        ExternalDomainTx::Withdraw { domain } => {
+            put_u8(out, 11);
+            put_fixed(out, &domain.0);
+        }
+        ExternalDomainTx::Retire { domain, reason } => {
+            put_u8(out, 12);
+            put_fixed(out, &domain.0);
+            put_string(out, reason);
+        }
     }
 }
 
@@ -5536,6 +5550,41 @@ mod v29_signing_tests {
         tx.sign(&keypair);
         assert!(tx.verify());
         tx
+    }
+
+    #[test]
+    fn bond_exit_transactions_keep_their_wire_and_signing_tags() {
+        use crate::cross_domain::external::{DomainKey, ExternalDomainTx};
+
+        let domain = DomainKey([4u8; 32]);
+        let cases = [
+            (ExternalDomainTx::Unbond { domain }, 10u8),
+            (ExternalDomainTx::Withdraw { domain }, 11u8),
+            (
+                ExternalDomainTx::Retire {
+                    domain,
+                    reason: "done".to_string(),
+                },
+                12u8,
+            ),
+        ];
+        for (tx, tag) in &cases {
+            let wire = bincode::serialize(tx).expect("serializes");
+            assert_eq!(wire[..4], u32::from(*tag).to_le_bytes(), "bincode index");
+            let mut bytes = Vec::new();
+            encode_external_domain_tx(tx, &mut bytes);
+            assert_eq!(bytes[0], *tag, "signing preimage tag");
+            assert_eq!(&bytes[1..33], &domain.0);
+        }
+        let a = signed_variant(TransactionType::ExternalDomain(ExternalDomainTx::Retire {
+            domain,
+            reason: "a".to_string(),
+        }));
+        let b = signed_variant(TransactionType::ExternalDomain(ExternalDomainTx::Retire {
+            domain,
+            reason: "b".to_string(),
+        }));
+        assert_ne!(a.signing_hash(), b.signing_hash(), "the reason is signed");
     }
 
     #[test]

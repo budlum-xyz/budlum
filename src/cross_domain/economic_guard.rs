@@ -2554,6 +2554,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         }
     }
 
