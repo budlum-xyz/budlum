@@ -62,10 +62,13 @@ pub enum ConsentMode {
     PublicPublish { yk6_verified: bool },
 }
 
+/// This type is exposed for wallet front ends, which render it before a
+/// consent signature; no binding in this repository renders it yet.
+///
 /// Human-readable consent prompt rendered locally on the user's wallet screen
 /// prior to signing ( Step 9). Never serialized onto the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConsentScreenPrompt {
+pub struct ConsentScreenPrompt {
     pub issuer_address: [u8; 32],
     pub grantee_address: [u8; 32],
     pub content_id: [u8; 32],
@@ -74,10 +77,13 @@ struct ConsentScreenPrompt {
     pub mode: ConsentMode,
 }
 
+/// This type is exposed for callers of `ConsentScreenPrompt::seal_for_chain`,
+/// which returns it.
+///
 /// Blinded on-chain consent record carrying zero plaintext `issuer`, `grantee`,
 /// or `content_id` fields (`KP-9` / `TSO9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlindedConsentRecord {
+pub struct BlindedConsentRecord {
     pub hash_suite: u8,
     pub grant_commitment: [u8; 32],
     pub revocation_handle: [u8; 32],

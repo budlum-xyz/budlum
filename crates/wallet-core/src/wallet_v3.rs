@@ -58,7 +58,11 @@ impl WalletV3 {
     ///
     /// [`WalletError::InvalidEntropy`] unless the entropy is 32 bytes, or
     /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound.
-    fn from_entropy(entropy: &[u8], password: &str) -> Result<Self, WalletError> {
+    ///
+    /// This constructor is exposed for wallet callers as the crate's
+    /// documented entry point: the crate-level example builds a wallet with
+    /// it.
+    pub fn from_entropy(entropy: &[u8], password: &str) -> Result<Self, WalletError> {
         if entropy.len() != ENTROPY_LEN {
             return Err(WalletError::InvalidEntropy(entropy.len()));
         }

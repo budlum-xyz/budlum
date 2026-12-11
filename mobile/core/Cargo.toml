@@ -32,7 +32,7 @@ budlum-bpqs = { path = "../../crates/bpqs" }
 [dev-dependencies]
 # The NIST ACVP and Wycheproof vectors the mounted pq tests parse.
 hex = "=0.4.3"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [package.metadata.cargo-machete]
 # src/crypto.rs mounts the node's crypto sources by path, outside this crate

@@ -34,7 +34,7 @@ unicode-normalization = { version = "=0.1.26", default-features = false }
 # it from one place rather than each carrying a copy.
 budlum-note-packing = { path = "../note-packing" }
 # The `bud_bnsProof` answer is JSON; `verify_bns_proof` reads it.
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # The dual-lane finality checkpoint verifier (`ldf`), shared with the mobile
 # core; the node cross-checks its own certificates against it.
 budlum-types = { path = "../budlum-types" }

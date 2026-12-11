@@ -521,8 +521,11 @@ fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
 }
 
 /// The derivation payload naming `len` bytes of the base from `offset`.
+///
+/// This function is exposed for the tests in `lib.rs`, which build
+/// derivation frames with it.
 #[must_use]
-fn derivation_payload(offset: u64, len: u64) -> Vec<u8> {
+pub(crate) fn derivation_payload(offset: u64, len: u64) -> Vec<u8> {
     let mut out = vec![tag_byte(DERIVATION), 1];
     put_varint(&mut out, offset);
     put_varint(&mut out, len);

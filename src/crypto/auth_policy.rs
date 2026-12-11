@@ -853,30 +853,33 @@ mod tests {
         assert_ne!(address_v4(&[0; 32]), address_v4(&[1; 32]));
     }
 
+    /// The ML-DSA-87 half of an account policy signs only the account
+    /// policy's contexts: the authority pair role of a proof-of-authority
+    /// domain and a block are refused before any key is used, and a signature
+    /// under one account context is not a signature under another.
     #[test]
     fn mldsa87_policy_component_cannot_authorize_another_application_role() {
         let mut signer = signer(9);
         let keys = signer.keys().clone();
         let tx_signature = signer.sign(CTX, b"tx", 0, &[0; 32]).unwrap();
         assert_eq!(verify(&keys, CTX, b"tx", &tx_signature), Ok(()));
-        assert_eq!(
-            signer.sign(
-                super::super::ctx::OFFLINE_VOUCHER_V1,
-                b"voucher",
-                1,
-                &[0; 32]
-            ),
-            Err(PolicyError::RoleNotPermitted)
-        );
-        assert_eq!(
-            verify(
-                &keys,
-                super::super::ctx::IDENTITY_ADDR_LINK_V1,
-                b"link",
-                &tx_signature
-            ),
-            Err(PolicyError::RoleNotPermitted)
-        );
+        for outside in [super::super::ctx::POA_V2, super::super::ctx::BLOCK_V6] {
+            assert_eq!(
+                signer.sign(outside, b"payload", 1, &[0; 32]),
+                Err(PolicyError::RoleNotPermitted)
+            );
+            assert_eq!(
+                verify(&keys, outside, b"tx", &tx_signature),
+                Err(PolicyError::RoleNotPermitted)
+            );
+        }
+        assert!(verify(
+            &keys,
+            super::super::ctx::IDENTITY_ADDR_LINK_V1,
+            b"tx",
+            &tx_signature
+        )
+        .is_err());
     }
 
     #[test]

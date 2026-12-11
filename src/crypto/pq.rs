@@ -966,6 +966,33 @@ mod tests {
         assert!(verifier_disagreements() >= before + 2);
     }
 
+    /// The raw ML-DSA-87 fixture the virtual machine program tests sign with
+    /// is the ML-DSA-87 the AND role signs and verifies: same key, same bytes
+    /// for the same randomness, and a fixture signature passes the account
+    /// policy verifier. A fixture that drifted would test a different scheme.
+    #[test]
+    fn the_reference_fixture_is_the_and_role_ml_dsa_87() {
+        let rnd = [1u8; 32];
+        let pk = reference_ml_dsa_87::public_key(&seed(4));
+        assert_eq!(pk, and_role_ml_dsa_public_key(&seed(4)).unwrap());
+        let sig = reference_ml_dsa_87::sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap();
+        assert_eq!(
+            sig,
+            and_role_ml_dsa_sign(&seed(4), MSG, ctx::TX_V9, &rnd).unwrap()
+        );
+        assert!(reference_ml_dsa_87::verify(&pk, MSG, ctx::TX_V9, &sig));
+        assert!(!reference_ml_dsa_87::verify(
+            &pk,
+            b"another message",
+            ctx::TX_V9,
+            &sig
+        ));
+        assert_eq!(
+            verify_and_role_in(&SchemeStatusRegistry::genesis(), &pk, MSG, ctx::TX_V9, &sig),
+            Ok(())
+        );
+    }
+
     /// SLH-DSA-SHAKE-256s, the policy root scheme, round trips through the
     /// chain facade, and its signature holds for its own context and message
     /// only.

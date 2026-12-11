@@ -415,8 +415,11 @@ pub mod wasm_bindings {
         ///
         /// A recipient or randomness that is not 32 bytes of hex, or a
         /// signing refusal.
+        ///
+        /// This method is exposed for JavaScript: `#[wasm_bindgen]` exports
+        /// only public methods.
         #[allow(clippy::too_many_arguments)]
-        fn sign_transfer(
+        pub fn sign_transfer(
             &mut self,
             to_hex: &str,
             amount: u64,
