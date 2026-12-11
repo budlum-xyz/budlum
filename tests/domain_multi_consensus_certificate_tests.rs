@@ -19,16 +19,15 @@ use budlum_core::consensus::ldf::sig::LaneSigner;
 use budlum_core::consensus::universal_finality::{
     compose, compose_cross_domain_route, DomainFinalityEntry, EconomicSecurityBound,
     FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
-    FINALITY_BINDS_ALL,
 };
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
 use budlum_core::crypto::authority::{AuthorityError, AuthorityKeypair};
-use budlum_core::crypto::facts::{ObservedScheme, QuantumClass};
+use budlum_core::crypto::facts::QuantumClass;
 use budlum_core::crypto::pq::ML_DSA_SEED_LEN;
 use budlum_core::crypto::primitives::BlsKeypair;
-use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::domain::finality_adapter::{poa_pq_authority_set_hash, PoAAuthorityKey};
 use budlum_core::domain::producer::{
     build_bft_commitment, build_dag_commitment, build_poh_commitment, build_pospace_commitment,
@@ -151,7 +150,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     })
     .unwrap();
 
-    // 2. Domain 102: Hybrid BLS12-381 + disabled signature profile BFT quorum (`bft-quorum-commit`)
+    // 2. Domain 102: BLS12-381 quorum with BPQS lane A keys (`bft-quorum-commit`)
     let bft_chain_id = 9_102u64;
     let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
@@ -377,14 +376,20 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     assert_eq!(state.settlement.domains.observed(101).quantum_class(), None);
     for id in 102u32..=105 {
         let facts = state.settlement.domains.observed(id);
+        // The BFT quorum names BPQS L5 beside its BLS aggregate when every
+        // signer binds a lane A key; the other families name ML-DSA-87 or the
+        // burned hybrid row. Whichever it is, a post-quantum scheme was seen.
         assert!(
-            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)) > 0
-                || facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_87)) > 0,
-            "domain {id} must record verified ML-DSA post-quantum signatures"
+            facts
+                .observed()
+                .iter()
+                .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical),
+            "domain {id} must record a verified post-quantum signature: {}",
+            facts.summary()
         );
         // Flat multiset `CryptoFacts::quantum_class()` takes `min()` across observed
-        // schemes, so hybrid `BLS12-381 + disabled signature profile` and `Ed25519 + ML-DSA-87` report
-        // `Classical` alongside positive ML-DSA counts while classical schemes remain active.
+        // schemes, so a classical scheme beside the post-quantum one (BLS12-381
+        // beside BPQS L5, Ed25519 beside ML-DSA-87) reports `Classical`.
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
     }
 
@@ -416,7 +421,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     }
 
     // Proof-level composition (`FinalityGuarantee::for_proof`): structural DagPq,
-    // PohPq, PospacePq, and PoW header-chain all satisfy FINALITY_BINDS_ALL -> Established,
+    // PohPq, PospacePq, and PoW header-chain all bind every commitment field -> Established,
     // while block-hash-only BftPq remains honestly classified as AttestationUnbound.
     let proof_pairs = [
         (101u32, &pow_registered, &pow_built),
@@ -429,7 +434,11 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     for (id, dom, verified) in proof_pairs {
         let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof, true);
         let verdict =
-            if guarantee.attestation == FINALITY_BINDS_ALL && guarantee.fault_tolerance_bps > 0 {
+            // The rule the registry applies: every commitment field bound and
+            // a non-zero fault tolerance. The hub echo bit is an addition a
+            // work or authority header may carry, not a missing binding.
+            if guarantee.attestation.binds_every_commitment() && guarantee.fault_tolerance_bps > 0
+            {
                 FinalityVerdict::Established
             } else {
                 FinalityVerdict::Pending {

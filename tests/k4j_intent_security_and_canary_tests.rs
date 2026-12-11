@@ -5,7 +5,10 @@ use budlum_core::core::transaction::ExternalChain;
 use budlum_core::cross_domain::external::IntakeState;
 use budlum_core::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme, QuantumClass};
 use budlum_core::crypto::scheme::SchemeId;
-use budlum_core::domain::types::{ConsensusDomain, ConsensusKind, DomainStatus, RootScheme};
+use budlum_core::domain::types::{
+    ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, PoWDomainParameters,
+    RootScheme, POW_HEADER_CHAIN_ADAPTER,
+};
 use budlum_core::relayer::{
     check_quantum_leg_posture, PolicyEnvelope, RelayerActionKind, RelayerIntentTx, SolverBid,
     UserIntent,
@@ -14,6 +17,10 @@ use budlum_core::security::quantum_canary::{AlarmLevel, CanaryBook, CanaryId};
 use budlum_core::settlement::domains::{
     apply_domain_unfreezes, execute_settlement_tx, SettlementTx, SettlementTxContext,
 };
+
+/// The confirmation depth at which a work domain's route admits
+/// cross-domain value (`FinalityGuarantee::admits_cross_domain_value`).
+const MIN_VALUE_SAFE_POW_CONFIRMATIONS: u64 = 6;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -25,26 +32,68 @@ fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
 fn make_domain(id: u32, status: DomainStatus) -> ConsensusDomain {
     ConsensusDomain {
         id,
-        kind: ConsensusKind::Bft,
+        // A work domain past the value-safe confirmation depth: its header
+        // chain binds every commitment field, so a committed tip is
+        // `Established`, and six confirmations admit cross-domain value. A
+        // BFT certificate binds the block hash alone (its legs stay pending)
+        // and an authority quorum is not slashable (its route admits no
+        // value): the relayer door would refuse either before the rule under
+        // test is reached. The quantum posture of a leg comes from the
+        // schemes the domain was observed to use, not from its kind.
+        kind: ConsensusKind::PoW,
         status,
         domain_chain_id: 70_000 + u64::from(id),
         operator: Some(Address::from([0x10; 32])),
         operator_bond: budlum_core::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
         config_hash: [0xA1; 32],
         validator_set_hash: [0xB1; 32],
-        finality_adapter: "tendermint-v1".into(),
-        min_confirmations: 1,
+        finality_adapter: POW_HEADER_CHAIN_ADAPTER.into(),
+        min_confirmations: MIN_VALUE_SAFE_POW_CONFIRMATIONS,
         bridge_enabled: true,
         block_hash_scheme: RootScheme::Sha256,
         state_root_scheme: RootScheme::Sha256,
         tx_root_scheme: RootScheme::Sha256,
         last_committed_height: 10,
         last_committed_hash: [0x10; 32],
-        pow_parameters: None,
+        pow_parameters: Some(PoWDomainParameters {
+            min_difficulty_bits: 1,
+            max_difficulty_bits: 16,
+            min_cumulative_work: 4,
+            max_headers: 8,
+        }),
         zk_program_allowlist: Vec::new(),
         plugin_code_hash: None,
         genesis_state_root: [0x01; 32],
     }
+}
+
+/// Records the verified commitment behind the tip `make_domain` declares
+/// (height 10, hash `0x10..`), as the settlement door would after checking
+/// its proof. Without it the certificate holds the domain as pending for
+/// missing evidence and no leg on it may be taken.
+fn commit_tip(state: &mut AccountState, id: u32) {
+    must(
+        state.settlement.commitments.insert(DomainCommitment {
+            domain_id: id,
+            domain_height: 10,
+            domain_block_hash: [0x10; 32],
+            parent_domain_block_hash: [0x0F; 32],
+            state_root: [0x5A; 32],
+            tx_root: [0x5B; 32],
+            event_root: [0x5C; 32],
+            finality_proof_hash: [0x5D; 32],
+            consensus_kind: ConsensusKind::PoW,
+            validator_set_hash: [0xB1; 32],
+            timestamp_ms: 1_000,
+            sequence: 0,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        }),
+        "record the domain's verified tip",
+    );
 }
 
 fn make_policy(owner: Address, allowed_domains: Vec<u32>, max_fee: u64) -> PolicyEnvelope {
@@ -173,6 +222,7 @@ fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without
             .restore_persisted(make_domain(source_domain, DomainStatus::Active)),
         "register source domain",
     );
+    commit_tip(&mut state, source_domain);
 
     let intent = UserIntent::new(
         owner,
@@ -331,6 +381,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
             .restore_persisted(make_domain(classical_domain, DomainStatus::Active)),
         "register classical domain",
     );
+    commit_tip(&mut state, classical_domain);
     let mut classical_facts = CryptoFacts::new();
     classical_facts.record(ObservedScheme::Scheme(SchemeId::ED25519));
     state
@@ -345,8 +396,11 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
             .restore_persisted(make_domain(pq_domain, DomainStatus::Active)),
         "register pq domain",
     );
+    commit_tip(&mut state, pq_domain);
     let mut pq_facts = CryptoFacts::new();
-    pq_facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
+    // ML-DSA-87: a lattice scheme of the table. The burned 0x0102 row is a
+    // tombstone with no assumption and earns no post-quantum credit.
+    pq_facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_87));
     pq_facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
     state
         .settlement
