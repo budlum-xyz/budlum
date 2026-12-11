@@ -429,14 +429,17 @@ impl MarketplaceRegistry {
                  listing to another"
             ));
         }
-        // The counter saturates at u64::MAX rather than refusing the last id.
-        // The live-id guard above already refuses to mint over an id that
-        // resolves, so a saturated counter cannot hand one seller's listing to
-        // another: the second attempt at `u64::MAX` is refused by that guard.
-        // `checked_add` refused the id `u64::MAX` itself, which loses the last
-        // value of the space and breaks the recorded contract this module's
-        // test pins.
-        let next_offer_id = self.next_offer_id.saturating_add(1);
+        // `u64::MAX` is the exhaustion mark, never an id. A counter that
+        // saturated onto it and issued it would issue it again once the row
+        // left `offers` - closed, then reclaimed by the next listing's sweep
+        // in the executor - and the live-id guard above cannot see a row that
+        // is gone. A purchase signs only the offer id, so a reissued id moves
+        // a signed purchase onto another seller's price and content. One value
+        // of the space is the price of an id that is issued once.
+        let next_offer_id = self
+            .next_offer_id
+            .checked_add(1)
+            .ok_or("offer id space is exhausted")?;
         let offer = DataOffer {
             id,
             seller,
@@ -2193,11 +2196,13 @@ mod tests {
         let mut reg = MarketplaceRegistry::new();
         let seller = addr(1);
         let cid = ContentId::from_public_digest([0xEE; 32], 0);
-        reg.next_offer_id = u64::MAX;
+        reg.next_offer_id = u64::MAX - 1;
         let id = reg.create_offer(seller, cid, 50, 7).unwrap();
-        assert_eq!(id, u64::MAX);
+        assert_eq!(id, u64::MAX - 1);
+        // The counter rests on the exhaustion mark and issues nothing more.
         assert_eq!(reg.next_offer_id, u64::MAX);
         assert!(reg.create_offer(seller, cid, 50, 7).is_err());
+        assert_eq!(reg.next_offer_id, u64::MAX);
 
         for v in 1..=(MAX_ENCRYPTION_POLICIES as u32) {
             reg.set_encryption_policy(EncryptionPolicy::post_quantum(v, 100, None))
@@ -2212,14 +2217,23 @@ mod tests {
     fn the_last_offer_id_is_issued_once_and_never_reused() {
         let mut reg = MarketplaceRegistry::new();
         let seller = addr(1);
+        let other = addr(2);
         let cid = ContentId::from_public_digest([0x7A; 32], 0);
-        reg.next_offer_id = u64::MAX;
-        assert_eq!(reg.create_offer(seller, cid, 10, 1), Ok(u64::MAX));
-        // The counter is saturated, so a second mint at the same id is refused
-        // by the live-id guard rather than by an arithmetic overflow: the id
-        // `u64::MAX` resolves to the first seller and to nobody else.
+        reg.next_offer_id = u64::MAX - 1;
+        let last = u64::MAX - 1;
+        assert_eq!(reg.create_offer(seller, cid, 10, 1), Ok(last));
         assert!(reg.create_offer(seller, cid, 99, 1).is_err());
-        assert_eq!(reg.offers.get(&u64::MAX).map(|o| o.seller), Some(seller));
+        assert_eq!(reg.offers.get(&last).map(|o| o.seller), Some(seller));
+        // The row leaves the map the way the executor's listing sweep takes
+        // a closed offer. The id it held must not come back to anyone: a
+        // purchase signed for it names the id alone.
+        reg.close_offer(last, &seller).unwrap();
+        reg.offers.remove(&last);
+        let elsewhere = ContentId::from_public_digest([0x7B; 32], 0);
+        assert!(reg.create_offer(other, elsewhere, 9_000, 2).is_err());
+        assert!(reg.create_offer(seller, cid, 10, 2).is_err());
+        assert!(!reg.offers.contains_key(&last));
+        assert!(!reg.offers.contains_key(&u64::MAX));
         assert_eq!(reg.next_offer_id, u64::MAX);
     }
 
