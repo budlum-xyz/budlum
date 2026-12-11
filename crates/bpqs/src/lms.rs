@@ -5,7 +5,7 @@
 //! SHAKE-256 ([`crate::CanonicalHash`]) and lane B signs with this LMS
 //! construction over SHA-256. The byte layout follows RFC 8554 (Leighton-Micali
 //! hash-based signatures) with the parameter sets
-//! `LMOTS_SHA256_N32_W4` and `LMS_SHA256_M32_H{5,10,15}`; the private key is
+//! `LMOTS_SHA256_N32_W4` and `LMS_SHA256_M32_H{5,10,15,20}`; the private key is
 //! derived from a 32-byte seed by the pseudorandom key generation of RFC 8554
 //! appendix A.
 //!
@@ -15,8 +15,9 @@
 //! signature whose leaf is not above the last one it accepted, so a leaf
 //! reused by a buggy or malicious signer is caught on the chain too.
 //!
-//! Sizes for `W4`, `H10`: public key 56 bytes, signature
-//! `4 + (4 + 32 + 67 * 32) + 4 + 10 * 32 = 2,508` bytes.
+//! Sizes for `W4`, `H20`, the height of a production key: public key 56
+//! bytes, signature `4 + (4 + 32 + 67 * 32) + 4 + 20 * 32 = 2,828` bytes; the
+//! signer keeps the whole tree, `2^21` nodes of 32 bytes (64 MiB).
 
 use alloc::vec::Vec;
 
@@ -49,6 +50,8 @@ pub enum LmsHeight {
     H10,
     /// `LMS_SHA256_M32_H15`: 32,768 signatures.
     H15,
+    /// `LMS_SHA256_M32_H20`: 1,048,576 signatures. The production height.
+    H20,
 }
 
 impl LmsHeight {
@@ -59,6 +62,7 @@ impl LmsHeight {
             Self::H5 => 5,
             Self::H10 => 10,
             Self::H15 => 15,
+            Self::H20 => 20,
         }
     }
 
@@ -69,6 +73,7 @@ impl LmsHeight {
             Self::H5 => 5,
             Self::H10 => 6,
             Self::H15 => 7,
+            Self::H20 => 8,
         }
     }
 
@@ -79,6 +84,7 @@ impl LmsHeight {
             5 => Some(Self::H5),
             6 => Some(Self::H10),
             7 => Some(Self::H15),
+            8 => Some(Self::H20),
             _ => None,
         }
     }
@@ -487,8 +493,24 @@ mod tests {
     }
 
     #[test]
-    fn the_h10_signature_has_the_documented_size() {
+    fn the_signatures_have_the_documented_sizes() {
         assert_eq!(LmsHeight::H10.signature_len(), 2_508);
+        assert_eq!(LmsHeight::H20.signature_len(), 2_828);
+        assert_eq!(LmsHeight::H20.leaves(), 1 << 20);
         assert_eq!(PUBLIC_KEY_LEN, 56);
+    }
+
+    #[test]
+    fn every_height_has_its_rfc_8554_type_code() {
+        for (height, code) in [
+            (LmsHeight::H5, 5),
+            (LmsHeight::H10, 6),
+            (LmsHeight::H15, 7),
+            (LmsHeight::H20, 8),
+        ] {
+            assert_eq!(height.type_code(), code);
+            assert_eq!(LmsHeight::from_type_code(code), Some(height));
+        }
+        assert_eq!(LmsHeight::from_type_code(9), None);
     }
 }

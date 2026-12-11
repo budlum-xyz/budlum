@@ -60,6 +60,10 @@ pub const ECONOMIC_ONLY: &str = "INTAKE: economic-guard-only";
 /// The declaration the already-recorded unwired adapters carry.
 pub const UNWIRED: &str = "WIRING: unwired";
 
+/// A family the feature matrix keeps closed: its module header says so and
+/// intake refuses it. Accepted exactly like an unwired declaration.
+pub const CLOSED: &str = "WIRING: closed";
+
 /// Files that define adapters but are infrastructure, not a domain family.
 const NOT_A_FAMILY: &[&str] = &["spec.rs", "registry.rs", "intake.rs", "mod.rs"];
 
@@ -155,7 +159,7 @@ pub fn classify(sources: &[(String, String)]) -> Vec<Adapter> {
         for name in adapter_structs(src) {
             let class = if names(&intake, &name) {
                 Class::Intake
-            } else if header.contains(UNWIRED) {
+            } else if header.contains(UNWIRED) || header.contains(CLOSED) {
                 Class::Unwired
             } else if header.contains(ECONOMIC_ONLY) {
                 Class::EconomicGuardOnly
@@ -192,7 +196,7 @@ pub fn findings(sources: &[(String, String)]) -> Vec<Finding> {
                 at: format!("{} `{}`", a.file, a.name),
                 why: format!(
                     "`{INTAKE_FILE}` does not name it and its module header declares neither \
-                     `{UNWIRED}` nor `{ECONOMIC_ONLY} - <reason>`. Say which: a family whose \
+                     `{CLOSED} - <reason>` nor `{ECONOMIC_ONLY} - <reason>`. Say which: a family whose \
                      finality cannot reach a global header is a fact about the settlement \
                      layer, not a detail of one file."
                 ),
@@ -297,7 +301,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     let count = |c: Class| adapters.iter().filter(|a| a.class == c).count();
     Ok(format!(
         "every-adapter-has-an-intake-class OK: {} adapter(s) - {} named by {INTAKE_FILE}, {} \
-         declaring `{UNWIRED}`, {} declaring `{ECONOMIC_ONLY}`, 0 silent",
+         declaring `{CLOSED}`, {} declaring `{ECONOMIC_ONLY}`, 0 silent",
         adapters.len(),
         count(Class::Intake),
         count(Class::Unwired),
@@ -352,6 +356,18 @@ pub fn self_test() -> Result<String, String> {
     if !findings(&[intake.clone(), wired.clone(), unwired]).is_empty() {
         return Err(String::from(
             "canary: a declared unwired adapter must produce no finding",
+        ));
+    }
+    let closed = (
+        "closed_sample.rs".to_string(),
+        String::from(
+            "//! WIRING: closed - no domain record names it.\npub struct ClosedAdapter {\n    n: \
+             u8,\n}\n",
+        ),
+    );
+    if !findings(&[intake.clone(), wired.clone(), closed]).is_empty() {
+        return Err(String::from(
+            "canary: a declared closed adapter must produce no finding",
         ));
     }
 

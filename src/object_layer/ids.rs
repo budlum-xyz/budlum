@@ -16,7 +16,7 @@
 //! `len(..)` fields are kept anyway so the preimage is the formula above,
 //! field for field, and a second implementation can follow the text.
 //!
-//! WIRING: unwired - SettlementTx::ObjectLayer and bud_getCharter /
+//! WIRING: closed - SettlementTx::ObjectLayer and bud_getCharter /
 //! bud_getAssetClass / bud_getAsset RPC doors land in a subsequent step; until
 //! then the state is held by `SettlementRegistries::object_layer` and closed on
 //! the testnet by `ACTIVATION`.

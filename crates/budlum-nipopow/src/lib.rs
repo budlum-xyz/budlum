@@ -46,7 +46,7 @@
 //! honest-chain and majority-hash-power assumption. That assumption is an open
 //! research boundary for NIPoPoW-class proofs; it is stated, not claimed solved.
 //!
-//! WIRING: unwired - the crate is the verification half of the NIPoPoW family.
+//! WIRING: library - the crate is the verification half of the NIPoPoW family.
 //! It reaches the network through `src/cross_domain/external/nipopow.rs`, which
 //! is to call these types from an `ExternalFinalityAdapter` implementation.
 //! Until that adapter depends on the crate, every public item here is named

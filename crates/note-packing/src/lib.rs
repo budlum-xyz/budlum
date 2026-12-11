@@ -50,7 +50,7 @@
 pub mod digest4;
 pub mod poseidon;
 
-pub use digest4::{Digest4, HashSuiteId, SuiteTaggedCommitment};
+pub use digest4::{CommitmentHash, Digest4, HashTaggedCommitment};
 
 /// A packed note hash: commitment or nullifier, as stored on chain.
 pub type NoteHash = [u8; 32];

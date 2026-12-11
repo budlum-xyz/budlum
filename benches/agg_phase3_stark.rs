@@ -1,54 +1,54 @@
-//! Phase 3 STARK recursion, `MasterProof` size/speed, and 10,000-block Shadow
-//! parity measurement harness.
+//! Phase 3 STARK recursion and `MasterProof` size/speed measurement harness.
 //!
 //! Run with: `cargo bench --bench agg_phase3_stark`
 
 use std::time::Instant;
+
+use bud_proof::chips::fib::prove_fibonacci;
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
+use budlum_core::aggregation::envelope::{Envelope, ObjectKind};
 use budlum_core::aggregation::frame::{merge_pi, ClaimFrame, FrameLimits};
 use budlum_core::aggregation::object::derive_claim;
-use budlum_core::aggregation::params::{AggMode, AggParams};
+use budlum_core::aggregation::params::AggParams;
 use budlum_core::aggregation::pool::PoolItem;
 use budlum_core::aggregation::programs::agg_merge::{
     agg_merge, prove_agg_merge, verify_agg_merge, AggMergeWitness,
 };
-use budlum_core::aggregation::shadow::ShadowAuditor;
+use budlum_core::aggregation::programs::pcs_claim::PcsOpeningObject;
 use budlum_core::aggregation::stark::{agg_tick_program_hash, StarkBackend, STARK_PARAMETER_SET};
-use budlum_core::core::address::Address;
-use budlum_core::core::block::Block;
-use budlum_core::core::transaction::Transaction;
-use budlum_core::crypto::primitives::WalletKeyPair;
-use budlum_core::crypto::scheme::SchemeStatusRegistry;
+use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::types::DomainId;
 
 const DOMAIN: DomainId = 43;
 
+/// `count` objects, each the opening of a small Fibonacci proof with its
+/// own starting values, and the polynomial claim each proves.
 fn build_pool_items(
     count: usize,
     registry: &SchemeStatusRegistry,
 ) -> Result<Vec<PoolItem>, String> {
-    let wallet = WalletKeyPair::from_seed(&[0x42; 32]);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let mut tx = Transaction::new_with_fee(
-            wallet.address(),
-            Address::from([0x11; 32]),
-            10,
-            100_000,
-            i as u64,
-            Vec::new(),
-        );
-        tx.chain_id = u64::from(DOMAIN);
-        tx.sign_v5(&wallet);
-        let (_, env) = budlum_core::aggregation::chain::claim_signature(&tx)
-            .ok_or_else(|| "claim_signature failed".to_string())?;
-        let claim = derive_claim(registry, &env).map_err(|e| format!("derive claim: {e:?}"))?;
-        out.push(PoolItem {
-            envelope: env,
-            claim,
-        });
+        let start = u64::try_from(i).map_err(|e| e.to_string())? + 1;
+        let (proof, public_values, shape) =
+            prove_fibonacci(4, start, 7).map_err(|e| format!("prove fib: {e:?}"))?;
+        let opening = PcsOpeningObject::from_chip_proof(&proof, shape, &public_values, None)
+            .map_err(|e| format!("opening: {e:?}"))?;
+        let mut tx_hash = [0x3C; 32];
+        tx_hash[..8].copy_from_slice(&start.to_be_bytes());
+        let envelope = Envelope {
+            kind: ObjectKind::PcsOpening,
+            scheme: SchemeId(0),
+            payload: opening.encode().map_err(|e| format!("encode: {e:?}"))?,
+            tx_hash,
+            domain: DOMAIN,
+        };
+        let claim =
+            derive_claim(registry, &envelope).map_err(|e| format!("derive claim: {e:?}"))?;
+        out.push(PoolItem { envelope, claim });
     }
     Ok(out)
 }
@@ -115,8 +115,8 @@ fn main() -> Result<(), String> {
         let mut frames = Vec::with_capacity(ticks);
         for t in 0..ticks {
             let slice = &pool_1024[t * per_tick..(t + 1) * per_tick];
-            let ctx = TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA0 + t as u8; 32]))
-                .map_err(|e| format!("ctx: {e:?}"))?;
+            let seed = 0xA0 + u8::try_from(t).map_err(|e| e.to_string())?;
+            let ctx = TickCtx::from_seed(DOMAIN, &Zeroizing::new([seed; 32]), LmsHeight::H5);
             let frame = backend
                 .prove_tick(&ctx, slice)
                 .map_err(|e| format!("prove_tick: {e:?}"))?;
@@ -160,48 +160,5 @@ fn main() -> Result<(), String> {
         );
     }
 
-    // 3. Measure 10,000-block ShadowAuditor parity.
-    println!();
-    println!("### 3. Shadow Mode 10,000-Block Parity Audit");
-    println!("| Blocks | Txs checked | Matches | Mismatches | Total ms |");
-    println!("|---:|---:|---:|---:|---:|");
-    let wallet = WalletKeyPair::from_seed(&[0x77; 32]);
-    let mut tx = Transaction::new_with_fee(
-        wallet.address(),
-        Address::from([0x22; 32]),
-        10,
-        100_000,
-        0,
-        Vec::new(),
-    );
-    tx.chain_id = u64::from(DOMAIN);
-    tx.sign_v5(&wallet);
-    let prev_hash = "00".repeat(32);
-    let mut auditor = ShadowAuditor::new(
-        registry,
-        AggParams {
-            mode: AggMode::Shadow,
-            ..AggParams::default()
-        },
-    );
-    let t_shadow = Instant::now();
-    for height in 1u64..=10_000 {
-        let block = Block::new_with_chain_id(
-            height,
-            prev_hash.clone(),
-            vec![tx.clone()],
-            u64::from(DOMAIN),
-        );
-        let matched = auditor.audit_block(&block)?;
-        if !matched {
-            return Err(format!("shadow mismatch at height {height}"));
-        }
-    }
-    let shadow_ms = t_shadow.elapsed().as_secs_f64() * 1e3;
-    let r = auditor.report();
-    println!(
-        "| {} | {} | {} | {} | {:.1} |",
-        r.blocks_audited, r.txs_checked, r.matches, r.mismatches, shadow_ms
-    );
     Ok(())
 }

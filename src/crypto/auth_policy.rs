@@ -440,6 +440,16 @@ impl PolicySignature {
     }
 }
 
+fn check_context(ctx: &[u8]) -> Result<(), PolicyError> {
+    if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
+        return Err(PolicyError::BadContext);
+    }
+    if !super::ctx::ACCOUNT_POLICY.contains(&ctx) {
+        return Err(PolicyError::RoleNotPermitted);
+    }
+    Ok(())
+}
+
 /// Verify a policy signature under the scheme statuses of a chain: every
 /// domain must verify, and each is checked even when another already failed.
 ///
@@ -453,19 +463,14 @@ pub fn verify_in(
     payload: &[u8],
     signature: &PolicySignature,
 ) -> Result<(), PolicyError> {
-    if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
-        return Err(PolicyError::BadContext);
-    }
-    if ctx != super::ctx::TX_V9 {
-        return Err(PolicyError::RoleNotPermitted);
-    }
+    check_context(ctx)?;
     let message = representative(ctx, payload);
     let ed = if registry.scheme_verifies(SchemeId::ED25519) {
         verify_ed25519(&keys.ed25519, &message, &signature.ed25519)
     } else {
         Err(PolicyError::Ed25519NotVerifiable)
     };
-    let ml = pq::verify_auth_policy_in(
+    let ml = pq::verify_and_role_in(
         registry,
         &keys.ml_dsa_87,
         &message,
@@ -491,6 +496,7 @@ pub fn verify_in(
 /// # Errors
 ///
 /// See [`verify_in`].
+#[cfg(test)]
 pub fn verify(
     keys: &PolicyKeys,
     ctx: &[u8],
@@ -620,7 +626,7 @@ impl PolicySigner {
                 (DeviceSigner::TestFast(Box::new(s)), root)
             }
         };
-        let ml_dsa_87 = pq::auth_policy_ml_dsa_public_key(ml_dsa_seed)
+        let ml_dsa_87 = pq::and_role_ml_dsa_public_key(ml_dsa_seed)
             .map_err(|e| PolicyError::Signing(e.to_string()))?;
         let ed25519 = SigningKey::from_bytes(ed_seed).verifying_key().to_bytes();
         Ok(Self {
@@ -658,12 +664,7 @@ impl PolicySigner {
         leaf: u32,
         rnd: &[u8; 32],
     ) -> Result<PolicySignature, PolicyError> {
-        if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
-            return Err(PolicyError::BadContext);
-        }
-        if ctx != super::ctx::TX_V9 {
-            return Err(PolicyError::RoleNotPermitted);
-        }
+        check_context(ctx)?;
         if leaf >= self.keys.device.row.leaves() {
             return Err(PolicyError::LeafOutOfRange);
         }
@@ -676,7 +677,7 @@ impl PolicySigner {
             }
         }
         .map_err(|e| PolicyError::Signing(format!("{e:?}")))?;
-        let ml_dsa_87 = pq::auth_policy_ml_dsa_sign(&self.ml_dsa_seed, &message, ctx, rnd)
+        let ml_dsa_87 = pq::and_role_ml_dsa_sign(&self.ml_dsa_seed, &message, ctx, rnd)
             .map_err(PolicyError::MlDsa)?;
         let ed25519 = SigningKey::from_bytes(&self.ed_seed)
             .sign(&message)

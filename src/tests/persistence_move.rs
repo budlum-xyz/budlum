@@ -31,27 +31,3 @@ fn persistence_move_is_behaviour_neutral() {
         "replaying the stored blocks over genesis must give the same state root"
     );
 }
-
-#[test]
-fn persistence_state_trie_root_and_proof_are_stable() {
-    use crate::persistence::state_trie::{prove_account, MerkleTrie};
-
-    let mut trie = MerkleTrie::new();
-    let mut accounts = Vec::new();
-    for i in 0..16u8 {
-        let mut address = [0u8; 32];
-        address[31] = i;
-        accounts.push((address, u64::from(i) * 1_000, u64::from(i)));
-    }
-    for (address, balance, nonce) in &accounts {
-        trie.insert(address, *balance, *nonce);
-    }
-    let root = trie.root();
-    for (address, balance, nonce) in &accounts {
-        let bundle = prove_account(accounts.iter().copied(), address);
-        assert_eq!(bundle.root, root);
-        assert_eq!(bundle.balance, *balance);
-        assert_eq!(bundle.nonce, *nonce);
-        assert!(bundle.proof.verify(&root));
-    }
-}

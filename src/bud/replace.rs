@@ -11,8 +11,8 @@ use super::registry::{Address, ObjectKey};
 use super::repair::bad_repair_slash_amount;
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{ml_dsa_sign, verify, PqError};
-use crate::crypto::scheme::SchemeId;
+use crate::crypto::pq::PqError;
+use crate::crypto::service_key::ServiceKey;
 
 /// Domain tag binding Full-validator replacement attestations to
 /// `(old_key, new_record)`. The new object is placed by rule, like any
@@ -84,7 +84,9 @@ pub fn replace_attestation_digest(
     hash_fields_bytes(&fields)
 }
 
-/// Sign a [`ReplaceAttestation`] on `chain_id` with `validator`'s disabled signature profile seed under `ctx::STORAGE_V2`.
+/// Sign a [`ReplaceAttestation`] on `chain_id` with `validator`'s operator
+/// service key (derived from `operator_secret` under
+/// [`crate::validators::OPERATOR_KEY_LABEL`]) under `ctx::STORAGE_V2`.
 ///
 /// # Errors
 ///
@@ -92,18 +94,13 @@ pub fn replace_attestation_digest(
 pub fn sign_replace_attestation_with_chain_id(
     chain_id: u64,
     validator: Address,
-    ml_dsa_seed: &[u8; 32],
+    operator_secret: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
 ) -> Result<ReplaceAttestation, PqError> {
     let digest = replace_attestation_digest(chain_id, old_key, new_record);
-    let signature = ml_dsa_sign(
-        SchemeId::BURNED_0102,
-        ml_dsa_seed,
-        &digest,
-        STORAGE_V2,
-        &[0u8; 32],
-    )?;
+    let key = ServiceKey::derive(operator_secret, crate::validators::OPERATOR_KEY_LABEL)?;
+    let signature = key.sign(STORAGE_V2, &digest)?;
     Ok(ReplaceAttestation {
         validator,
         verified_content_id: new_record.content_id,
@@ -121,14 +118,14 @@ pub fn sign_replace_attestation_with_chain_id(
 /// Returns an error if the operation fails.
 pub fn sign_replace_attestation(
     validator: Address,
-    ml_dsa_seed: &[u8; 32],
+    operator_secret: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
 ) -> Result<ReplaceAttestation, PqError> {
     sign_replace_attestation_with_chain_id(
         crate::core::transaction::DEFAULT_CHAIN_ID,
         validator,
-        ml_dsa_seed,
+        operator_secret,
         old_key,
         new_record,
     )
@@ -257,6 +254,7 @@ pub fn admit_object_replacement(
     (old_record, new_record): (&ObjectRecord, &ObjectRecord),
     (placement_group_full, validator_keys): (&BTreeSet<Address>, &BTreeMap<Address, Vec<u8>>),
     attestations: &[ReplaceAttestation],
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<(), ReplaceError> {
     if old_record.commitment == new_record.commitment {
         return Err(ReplaceError::CommitmentUnchanged);
@@ -349,14 +347,8 @@ pub fn admit_object_replacement(
         let Some(pk) = validator_keys.get(&att.validator) else {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
         };
-        if verify(
-            SchemeId::BURNED_0102,
-            pk,
-            &digest,
-            STORAGE_V2,
-            &att.signature,
-        )
-        .is_err()
+        if crate::crypto::service_key::verify_in(schemes, pk, STORAGE_V2, &digest, &att.signature)
+            .is_err()
         {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
         }
@@ -388,7 +380,6 @@ impl PendingReplacementBarrier {
 mod tests {
     use super::super::limits::Profile;
     use super::*;
-    use crate::crypto::pq::ml_dsa_public_key;
 
     fn sample_record(commitment: [u8; 32], content_id: ContentId, codec: CodecId) -> ObjectRecord {
         ObjectRecord {
@@ -413,7 +404,10 @@ mod tests {
         ids.iter()
             .map(|&b| {
                 let seed = [b; 32];
-                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &seed).unwrap();
+                let pk = ServiceKey::derive(&seed, crate::validators::OPERATOR_KEY_LABEL)
+                    .unwrap()
+                    .public_key()
+                    .to_vec();
                 ([b; 32], pk)
             })
             .collect()
@@ -441,7 +435,8 @@ mod tests {
                     (&[1u8; 32], &[1u8; 32], 50_000),
                     (&old_rec, &bad),
                     (&pg, &keys),
-                    &atts
+                    &atts,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis()
                 ),
                 Err(ReplaceError::CodecNotOpen(closed))
             );
@@ -497,6 +492,7 @@ mod tests {
             (&old_rec, &new_rec),
             (&pg, &keys),
             &quorum,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .expect("a quorum signed for this chain is admitted on it");
 
@@ -509,6 +505,7 @@ mod tests {
                 (&old_rec, &new_rec),
                 (&pg, &keys),
                 &quorum,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(ReplaceError::InvalidAttestationSignature([1u8; 32]))
         );
@@ -532,7 +529,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
                 (&pg, &keys),
-                &two_att
+                &two_att,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::InsufficientAttestations { got: 2, need: 3 })
         ));
@@ -547,6 +545,7 @@ mod tests {
             (&old_rec, &new_rec),
             (&pg, &keys),
             &att_three,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .unwrap();
 
@@ -559,7 +558,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
                 (&pg, &keys),
-                &forged
+                &forged,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::InvalidAttestationSignature([1u8; 32]))
         );
@@ -572,7 +572,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &bad_rec),
                 (&pg, &keys),
-                &att_three
+                &att_three,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::ContentIdMismatch {
                 proposer_slash_atoms: 1_000
@@ -614,6 +615,7 @@ mod tests {
                     (&old_rec, &mutated),
                     (&pg, &keys),
                     &atts,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
                 Err(ReplaceError::InvalidAttestationSignature([1u8; 32])),
             );
@@ -631,6 +633,7 @@ mod tests {
                 (&old_rec, &new_rec),
                 (&pg, &keys),
                 &dup,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(ReplaceError::DuplicateAttester([1u8; 32])),
         );
@@ -710,6 +713,7 @@ mod tests {
                 (&old_rec, &bad_rec),
                 (&pg, &keys),
                 &atts,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             );
             assert!(
                 res.is_err(),

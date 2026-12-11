@@ -796,25 +796,6 @@ impl UniversalPaymentRouter {
             .unwrap_or(0)
     }
 
-    /// Deterministic Merkle commitment over settled intent IDs and quote fills.
-    #[must_use]
-    pub(crate) fn state_commitment(&self) -> Hash32 {
-        let intent_leaves: Vec<Hash32> = self.settled_intents.iter().copied().collect();
-        let quote_leaves: Vec<Hash32> = self
-            .consumed_quote_liquidity
-            .iter()
-            .map(|(qid, used)| {
-                hash_domain_fields(b"BDLM_ROUTER_QUOTE_FILL_V1", &[qid, &used.to_le_bytes()])
-            })
-            .collect();
-        let intents_root = unification_merkle_root(b"BDLM_ROUTER_INTENTS_V1", &intent_leaves);
-        let quotes_root = unification_merkle_root(b"BDLM_ROUTER_QUOTES_V1", &quote_leaves);
-        hash_domain_fields(
-            b"BDLM_PAYMENT_ROUTER_ROOT_V1",
-            &[&intents_root, &quotes_root],
-        )
-    }
-
     /// Returns whether `intent_id` has already been settled.
     #[must_use]
     pub fn is_settled(&self, intent_id: &Hash32) -> bool {
@@ -1698,7 +1679,9 @@ impl SignedOfflineVoucher {
     }
 
     /// Verify this voucher completely offline against `account` at `now_unix_secs`
-    /// without mutating state.
+    /// without mutating state, under `registry`: the scheme statuses of the
+    /// chain the merchant last synced, so a family the chain disabled stops
+    /// authorizing offline spends as well.
     ///
     /// Convenience: enables sub-second offline POS verification using Budlum's
     /// account policy signature verification.
@@ -1711,6 +1694,7 @@ impl SignedOfflineVoucher {
     pub fn verify_offline(
         &self,
         account: &PreauthorizedSpendAccount,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         now_unix_secs: u64,
     ) -> Result<(), PaymentError> {
         if self.account_id != account.account_id {
@@ -1758,13 +1742,12 @@ impl SignedOfflineVoucher {
             |err| PaymentError::InvalidIntent(format!("invalid voucher policy signature: {err}")),
         )?;
         let digest = self.signing_payload();
-        crate::crypto::auth_policy::verify(&keys, OFFLINE_VOUCHER_CTX, &digest, &sig).map_err(
-            |err| {
+        crate::crypto::auth_policy::verify_in(registry, &keys, OFFLINE_VOUCHER_CTX, &digest, &sig)
+            .map_err(|err| {
                 PaymentError::InvalidIntent(format!(
                     "offline voucher signature verification failed: {err}"
                 ))
-            },
-        )?;
+            })?;
         Ok(())
     }
 }
@@ -1784,6 +1767,7 @@ impl PreauthorizedSpendAccount {
     pub fn settle_voucher_batch(
         &mut self,
         vouchers: &[SignedOfflineVoucher],
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         now_unix_secs: u64,
     ) -> Result<u128, PaymentError> {
         if vouchers.is_empty() {
@@ -1798,7 +1782,7 @@ impl PreauthorizedSpendAccount {
         let mut batch_nonces = BTreeSet::new();
         let mut batch_total = 0u128;
         for v in vouchers {
-            v.verify_offline(self, now_unix_secs)?;
+            v.verify_offline(self, registry, now_unix_secs)?;
             if !batch_nonces.insert(v.voucher_nonce) {
                 return Err(PaymentError::ReplayDetected);
             }

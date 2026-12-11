@@ -146,6 +146,7 @@ mod gates {
     pub mod no_float_in_consensus_paths;
     pub mod no_idle_code;
     pub mod no_internal_ids;
+    pub mod no_legacy_signature_names;
     pub mod no_legacy_storage;
     pub mod no_new_shell_gates;
     pub mod no_numbered_bud;
@@ -183,6 +184,7 @@ mod gates {
     pub mod rust_literals;
     pub mod rust_syntax_is_parseable;
     pub mod scheme_is_never_inferred;
+    pub mod scheme_registry_is_the_chains;
     pub mod seals_move_with_their_tree;
     pub mod security_parameters;
     pub mod security_quality_wired;
@@ -197,7 +199,6 @@ mod gates {
     pub mod sources_are_whole;
     pub mod state_recovery_door;
     pub mod suppressions_are_justified;
-    pub mod tee_trust_boundary_is_structural;
     pub mod test_modules_can_see_what_they_test;
     pub mod testnet_runtime_hardening;
     pub mod the_image_builds_what_the_manifest_declares;
@@ -632,6 +633,22 @@ const GATES: &[Gate] = &[
         run: gates::no_idle_code::run,
         run_args: None,
         self_test: gates::no_idle_code::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-legacy-signature-names",
+        replaces: None,
+        run: gates::no_legacy_signature_names::run,
+        run_args: None,
+        self_test: gates::no_legacy_signature_names::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scheme-registry-is-the-chains",
+        replaces: None,
+        run: gates::scheme_registry_is_the_chains::run,
+        run_args: None,
+        self_test: gates::scheme_registry_is_the_chains::self_test,
         run_log: None,
     },
     Gate {
@@ -1411,14 +1428,6 @@ const GATES: &[Gate] = &[
         run_log: None,
         run_args: None,
         self_test: gates::zero_address_sender_is_verified::self_test,
-    },
-    Gate {
-        name: "tee-trust-boundary-structural",
-        replaces: None,
-        run: gates::tee_trust_boundary_is_structural::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::tee_trust_boundary_is_structural::self_test,
     },
     Gate {
         name: "test-module-imports",

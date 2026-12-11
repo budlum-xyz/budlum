@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use budlum_core::aggregation::chain::{claim_domain, claim_signature};
+use bud_proof::chips::fib::prove_fibonacci;
+use budlum_core::aggregation::chain::claim_domain;
+use budlum_core::aggregation::envelope::{Envelope, ObjectKind};
 use budlum_core::aggregation::object::derive_claim;
 use budlum_core::aggregation::params::AggParams;
 use budlum_core::aggregation::pool::{
     Admission, ObjectPool, Rejection, TxFacts, TxLookup, ANTI_CENSORSHIP_WAIT_TICKS,
 };
+use budlum_core::aggregation::programs::pcs_claim::PcsOpeningObject;
 use budlum_core::consensus::universal_finality::{
     compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityReversibility,
     FinalityVerdict, FINALITY_BINDS_ALL,
@@ -18,8 +21,7 @@ use budlum_core::cross_domain::external::phase_a_dual::{
 };
 use budlum_core::cross_domain::external::sentry::ConsensusSentry;
 use budlum_core::crypto::facts::QuantumClass;
-use budlum_core::crypto::primitives::WalletKeyPair;
-use budlum_core::crypto::scheme::SchemeStatusRegistry;
+use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::types::Hash32;
 use budlum_core::light_client::LightClient;
 use budlum_core::settlement::finality_gate::{
@@ -197,16 +199,36 @@ fn k2h_th5_aged_valid_object_wins_priority_after_ten_ticks_and_resists_fee_spam(
         txs: BTreeMap::new(),
     };
 
+    // A transaction of its own sender that refers to the claim of a
+    // polynomial opening, distinct for every nonce, and the object of it.
     let make_obj = |nonce: u64, fee: u64, lookup: &mut MapLookup| {
-        let sender = WalletKeyPair::generate();
-        let mut raw = Transaction::new(sender.address(), Address::from([0x44; 32]), 5, Vec::new());
+        let (fib, pvs, shape) = must(prove_fibonacci(4, nonce + 1, 3), "prove fib");
+        let opening = must(
+            PcsOpeningObject::from_chip_proof(&fib, shape, &pvs, None),
+            "the opening of the proof",
+        );
+        let mut sender = [0x5Au8; 32];
+        sender[..8].copy_from_slice(&nonce.to_be_bytes());
+        let mut raw = Transaction::new(
+            Address::from(sender),
+            Address::from([0x44; 32]),
+            5,
+            Vec::new(),
+        );
         raw.chain_id = devnet_id;
         raw.nonce = nonce;
         raw.fee = fee;
-        raw.sign_v5(&sender);
-        let (_claimed, env) = some(claim_signature(&raw), "claim signature");
+        let mut env = Envelope {
+            kind: ObjectKind::PcsOpening,
+            scheme: SchemeId(0),
+            payload: must(opening.encode(), "encode the opening"),
+            tx_hash: [0; 32],
+            domain,
+        };
         let claim = must(derive_claim(&registry, &env), "derive claim");
         let digest = claim.digest(domain);
+        raw.claim_refs.push(digest);
+        env.tx_hash = raw.signing_hash();
         lookup.txs.insert(
             env.tx_hash,
             (
@@ -270,13 +292,15 @@ fn k2h_th5_aged_valid_object_wins_priority_after_ten_ticks_and_resists_fee_spam(
 
     // Also verify eviction protection: an aged ready object cannot be evicted
     // by a higher-fee newcomer when pool_max_bytes is full.
+    let (aged_env, aged_digest) = make_obj(1001, 25_000, &mut lookup);
+    let aged_bytes = aged_env.encode().len();
+    assert!(aged_bytes.abs_diff(low_bytes) < 1024);
     let tight_params = AggParams {
         tick_max_objects: 1,
-        pool_max_bytes: low_bytes.saturating_add(16),
+        pool_max_bytes: aged_bytes.saturating_add(16),
         ..AggParams::default()
     };
     let mut tight_pool = ObjectPool::new(tight_params, domain);
-    let (aged_env, aged_digest) = make_obj(1001, 25_000, &mut lookup);
     assert!(matches!(
         must(
             tight_pool.admit(aged_env, &lookup, &registry),

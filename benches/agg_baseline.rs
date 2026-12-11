@@ -7,9 +7,9 @@
 //!
 //! 1. Per scheme: the canonical name, the public key bytes, the signature
 //!    bytes and the time one verification takes. The schemes are the ones a
-//!    transaction witness can carry: ML-DSA-87 (V5 and the lattice third of
-//!    the account policy, V9) and SLH-DSA-SHAKE-256s (the policy root key).
-//! 2. Per block of 100 and of 1000 transfers, for the V5 and the V9 form: the
+//!    transaction witness can carry: ML-DSA-87 (the lattice third of the
+//!    account policy, V9) and SLH-DSA-SHAKE-256s (the policy root key).
+//! 2. Per block of 100 and of 1000 transfers in the V9 form: the
 //!    protobuf size of the block with and without witnesses, the share of the
 //!    witness section, and the time to verify every transaction.
 //!
@@ -36,7 +36,6 @@ use budlum_core::crypto::auth_policy::DeviceRow;
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::key_derivation::{PolicyAccount, RootSecret};
 use budlum_core::crypto::pq;
-use budlum_core::crypto::primitives::WalletKeyPair;
 use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::network::proto_conversions::pb::ProtoBlock;
 use prost::Message;
@@ -123,13 +122,14 @@ fn measure_scheme(
         fail("a generated public key length differs from the scheme table");
     }
     let mut samples = Vec::with_capacity(signed.len() * VERIFY_ROUNDS);
+    let genesis = SchemeStatusRegistry::genesis();
     for (message, signature) in signed {
         if signature.len() != expected_sig {
             fail("a produced signature length differs from the scheme table");
         }
         for _ in 0..VERIFY_ROUNDS {
             let start = Instant::now();
-            let verdict = pq::verify(scheme, public_key, message, context, signature);
+            let verdict = pq::verify_in(&genesis, scheme, public_key, message, context, signature);
             let spent = start.elapsed();
             if verdict.is_err() {
                 fail("a signature produced by this harness did not verify");
@@ -138,7 +138,7 @@ fn measure_scheme(
         }
         let mut wrong = message.clone();
         wrong.push(0x01);
-        if pq::verify(scheme, public_key, &wrong, context, signature).is_ok() {
+        if pq::verify_in(&genesis, scheme, public_key, &wrong, context, signature).is_ok() {
             fail("a signature verified over a message it does not cover");
         }
     }
@@ -190,8 +190,6 @@ fn hash_row(scheme: SchemeId) -> SchemeRow {
 
 #[derive(Clone, Copy)]
 enum TxForm {
-    /// ML-DSA-87 alone; `from` is the hash of the key.
-    V5,
     /// The account policy: Ed25519, ML-DSA-87 and a device BPQS key.
     V9,
 }
@@ -199,21 +197,18 @@ enum TxForm {
 impl TxForm {
     const fn label(self) -> &'static str {
         match self {
-            Self::V5 => "v5 ml-dsa-87",
             Self::V9 => "v9 policy ed+mldsa+bpqs",
         }
     }
 
     const fn key(self) -> &'static str {
         match self {
-            Self::V5 => "v5",
             Self::V9 => "v9",
         }
     }
 }
 
 struct Signers {
-    wallets: Vec<WalletKeyPair>,
     accounts: Vec<PolicyAccount>,
     registry: SchemeStatusRegistry,
 }
@@ -222,43 +217,24 @@ impl Signers {
     fn new() -> Self {
         let root = RootSecret::derive(&[0x42_u8; 32], "")
             .unwrap_or_else(|_| fail("the root secret could not be derived"));
-        let mut wallets = Vec::new();
         let mut accounts = Vec::new();
         for index in 0..SIGNERS {
-            let low = u8::try_from(index).unwrap_or(u8::MAX);
-            wallets.push(WalletKeyPair::from_seed(&[low.wrapping_add(1); 32]));
             accounts.push(
                 root.policy_account(0, index, 0, DeviceRow::L5, 0)
                     .unwrap_or_else(|_| fail("a policy account could not be derived")),
             );
         }
         Self {
-            wallets,
             accounts,
             registry: SchemeStatusRegistry::genesis(),
         }
     }
 
     fn transfer(&mut self, form: TxForm, position: usize) -> Transaction {
-        let slot = position % self.wallets.len();
-        let nonce = u64::try_from(position / self.wallets.len()).unwrap_or(u64::MAX);
+        let slot = position % self.accounts.len();
+        let nonce = u64::try_from(position / self.accounts.len()).unwrap_or(u64::MAX);
         let to = Address::from([0x09_u8; 32]);
         match form {
-            TxForm::V5 => {
-                let wallet = &self.wallets[slot];
-                let mut tx = Transaction::new_with_chain_id(
-                    wallet.address(),
-                    to,
-                    5,
-                    1,
-                    nonce,
-                    Vec::new(),
-                    DEFAULT_CHAIN_ID,
-                    TransactionType::Transfer,
-                );
-                tx.sign_v5(wallet);
-                tx
-            }
             TxForm::V9 => {
                 let leaf = u32::try_from(nonce).unwrap_or(u32::MAX);
                 let Some(account) = self.accounts.get_mut(slot) else {
@@ -406,12 +382,10 @@ fn main() {
     print_schemes(&schemes);
 
     let mut blocks = Vec::new();
-    for form in [TxForm::V5, TxForm::V9] {
-        for count in BLOCK_SIZES {
-            // Fresh signers per block: a device leaf signs once.
-            let mut signers = Signers::new();
-            blocks.push(measure_block(&mut signers, form, count));
-        }
+    for count in BLOCK_SIZES {
+        // Fresh signers per block: a device leaf signs once.
+        let mut signers = Signers::new();
+        blocks.push(measure_block(&mut signers, TxForm::V9, count));
     }
     print_blocks(&blocks);
     println!("agg_baseline: done");

@@ -1,7 +1,7 @@
 //! Bonded aggregator admission and segment fraud-proof slashing.
 //!
 //! `StarkBackend` (`AggFoldAir`) proves the postfix merge tree over
-//! `(tick_pi, merge_pi, master_pi)` and requires an ML-DSA-87 ownership
+//! `(tick_pi, merge_pi, master_pi)` and requires an LMS ownership
 //! attestation (`SegmentAttestation`) from each `segment.aggregator`, while leaf
 //! witness verification (`ObjectKind::{Signature, StarkProof, PcsOpening}`) runs
 //! outside the fold AIR until recursive leaf verification lands. To eliminate
@@ -12,7 +12,7 @@
 //! 2. Every segment verified by an attestation-backed backend (`StarkBackend`)
 //!    must be signed by an active, unslashed, unjailed validator holding at
 //!    least its class bond floor (`verify_bonded_segment_aggregators`).
-//! 3. Stateless slashing (`slash_unbacked_segment`) requires an ML-DSA-87
+//! 3. Stateless slashing (`slash_unbacked_segment`) requires an LMS
 //!    `response_signature` produced by `segment.aggregator` over the exact
 //!    submitted `backing_envelopes`, so an attacker cannot slash an honest
 //!    aggregator by submitting an empty or tampered witness list.
@@ -44,8 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zeroize::Zeroizing;
-
+use super::agg_key::AggregatorKey;
 use super::backend::AggError;
 use super::chain::WIRE_FRAME_LIMITS;
 use super::claim::Claim;
@@ -57,9 +56,6 @@ use super::object::derive_claim;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::FIXED_POINT_SCALE;
-use crate::crypto::ctx;
-use crate::crypto::pq;
-use crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
 
@@ -246,66 +242,50 @@ pub fn backing_response_message(
     ])
 }
 
-/// Signs `backing_envelopes` as `aggregator`'s official backing response for
-/// `(domain, segment)` under [`ctx::AGG_SEGMENT_V1`].
+/// Signs `backing_envelopes` as the aggregator's official backing response
+/// for `(domain, segment)`, spending one leaf of its LMS key.
 ///
 /// # Errors
 ///
-/// Returns [`FrameError::InvalidAttestation`] if ML-DSA-87 signing fails.
+/// Returns [`FrameError::InvalidAttestation`] if the key is spent or its leaf
+/// journal refuses.
 pub fn sign_backing_response(
-    signer_seed: &[u8; 32],
+    key: &mut AggregatorKey,
     domain: DomainId,
     segment: &Segment,
     backing_envelopes: &[Envelope],
-) -> Result<Box<[u8; ML_DSA_87_SIGNATURE_LEN]>, FrameError> {
+) -> Result<Vec<u8>, FrameError> {
     let msg = backing_response_message(domain, segment, backing_envelopes);
-    let mut rnd = Zeroizing::new([0u8; 32]);
-    if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, rnd.as_mut_slice()).is_err() {
-        rnd.copy_from_slice(&[0u8; 32]);
-    }
-    let sig_vec = pq::ml_dsa_sign(
-        SchemeId::ML_DSA_87,
-        signer_seed,
-        &msg,
-        ctx::AGG_SEGMENT_V1,
-        &rnd,
-    )
-    .map_err(|_| FrameError::InvalidAttestation)?;
-    let sig_arr: [u8; ML_DSA_87_SIGNATURE_LEN] = sig_vec
-        .try_into()
-        .map_err(|_| FrameError::InvalidAttestation)?;
-    Ok(Box::new(sig_arr))
+    key.sign(&msg).map_err(|_| FrameError::InvalidAttestation)
 }
 
 /// Verifies that `response_signature` was produced by `segment.attestation.public_key`
-/// over `(domain, segment, backing_envelopes)` under [`ctx::AGG_SEGMENT_V1`].
+/// over `(domain, segment, backing_envelopes)`.
 fn verify_backing_response_signature(
     registry: &SchemeStatusRegistry,
     domain: DomainId,
     segment: &Segment,
     backing_envelopes: &[Envelope],
-    response_signature: &[u8; ML_DSA_87_SIGNATURE_LEN],
+    response_signature: &[u8],
 ) -> Result<(), String> {
+    let refused = || "aggregator fraud: invalid aggregator backing-response signature".to_string();
+    if !registry.scheme_verifies(SchemeId::LMS_SHA256) {
+        return Err(refused());
+    }
     let msg = backing_response_message(domain, segment, backing_envelopes);
-    pq::verify_in(
-        registry,
-        SchemeId::ML_DSA_87,
-        segment.attestation.public_key.as_slice(),
-        &msg,
-        ctx::AGG_SEGMENT_V1,
-        response_signature.as_slice(),
-    )
-    .map_err(|_| "aggregator fraud: invalid aggregator backing-response signature".to_string())
+    super::agg_key::verify(&segment.attestation.public_key, &msg, response_signature)
+        .map(|_| ())
+        .map_err(|_| refused())
 }
 
 /// Checks whether `backing_envelopes` prove every claim in `frame.segments[segment_index]`.
 ///
-/// Authenticates frame structure and ML-DSA-87 segment attestations before
+/// Authenticates frame structure and LMS segment attestations before
 /// evaluating witness envelopes against the committed claim slice.
 ///
 /// # Errors
 ///
-/// Returns `Err` if `frame` fails structural checks, any ML-DSA-87 segment
+/// Returns `Err` if `frame` fails structural checks, any LMS segment
 /// attestation is invalid, or `segment_index` is out of range.
 pub fn verify_segment_backing(
     registry: &SchemeStatusRegistry,
@@ -474,15 +454,15 @@ pub struct UnbackedSegmentChallenge<'a> {
     pub segment_index: usize,
     /// Backing witness envelopes committed in `aggregator_response_sig`.
     pub backing_envelopes: &'a [Envelope],
-    /// ML-DSA-87 signature by `segment.aggregator` over `backing_envelopes`.
-    pub aggregator_response_sig: &'a [u8; ML_DSA_87_SIGNATURE_LEN],
+    /// LMS signature by `segment.aggregator` over `backing_envelopes`.
+    pub aggregator_response_sig: &'a [u8],
     /// Recipient of the 10% whistleblower reward (must differ from `aggregator`).
     pub whistleblower: Address,
 }
 
 /// Slashes an aggregator that signed an invalid backing response for a segment.
 ///
-/// Because the aggregator's own ML-DSA-87 signature binds `backing_envelopes`,
+/// Because the aggregator's own LMS signature binds `backing_envelopes`,
 /// no third party can frame an honest aggregator by omitting or mutating items.
 ///
 /// # Errors
@@ -562,13 +542,13 @@ fn claims_contradict(first: &Claim, second: &Claim) -> bool {
 /// Cryptographic proof that one aggregator signed two segments committing
 /// contradictory deterministic claims.
 pub struct ContradictingSegmentEvidence<'a> {
-    /// First ML-DSA-87 attested segment.
+    /// First LMS attested segment.
     pub first_segment: &'a Segment,
     /// Claim committed inside `first_segment.claims_root`.
     pub first_claim: &'a Claim,
     /// `O(log C)` Merkle opening of `first_claim` under `first_segment.claims_root`.
     pub first_proof: &'a ClaimMerkleProof,
-    /// Second ML-DSA-87 attested segment signed by the same `aggregator`.
+    /// Second LMS attested segment signed by the same `aggregator`.
     pub second_segment: &'a Segment,
     /// Contradicting claim committed inside `second_segment.claims_root`.
     pub second_claim: &'a Claim,
@@ -578,7 +558,7 @@ pub struct ContradictingSegmentEvidence<'a> {
 
 /// Slashes an aggregator that attested two segments with contradictory claims.
 ///
-/// Verifies both ML-DSA-87 segment attestations and both `O(log C)` Merkle
+/// Verifies both LMS segment attestations and both `O(log C)` Merkle
 /// openings for contradicting deterministic `Claim::Prog` or `Claim::Poly` leaves.
 ///
 /// Ordinary back-to-back ticks covering disjoint valid transactions (even when
@@ -587,7 +567,7 @@ pub struct ContradictingSegmentEvidence<'a> {
 /// # Errors
 ///
 /// Returns `Err` if the segments belong to different aggregators, either
-/// ML-DSA-87 attestation or Merkle opening is invalid, the opened claims do not
+/// LMS attestation or Merkle opening is invalid, the opened claims do not
 /// contradict, or validator slashing preconditions fail.
 pub fn slash_conflicting_segment_attestation(
     state: &mut AccountState,
@@ -661,8 +641,8 @@ pub struct RespondChallengeRequest<'a> {
     pub current_height: u64,
     /// Backing witness envelopes proving every claim in the challenged segment.
     pub backing_envelopes: &'a [Envelope],
-    /// ML-DSA-87 response signature produced by [`sign_backing_response`].
-    pub response_signature: &'a [u8; ML_DSA_87_SIGNATURE_LEN],
+    /// LMS response signature produced by [`sign_backing_response`].
+    pub response_signature: &'a [u8],
 }
 
 /// Outcome of resolving a challenge inside [`SegmentChallengeBook`].
@@ -801,7 +781,7 @@ impl SegmentChallengeBook {
         Ok(id)
     }
 
-    /// Processes an aggregator's ML-DSA-87 signed backing response before
+    /// Processes an aggregator's LMS signed backing response before
     /// `deadline_height`.
     ///
     /// Convenience: kept for the CLI and aggregator challenge settlement handler.
@@ -810,7 +790,7 @@ impl SegmentChallengeBook {
     ///
     /// Returns `Err` if `challenge_id` is unknown, the window already expired,
     /// or `response_signature` does not verify under the challenged segment's
-    /// ML-DSA-87 public key (leaving the challenge open so forged third-party
+    /// LMS public key (leaving the challenge open so forged third-party
     /// responses cannot close or prematurely slash it).
     pub fn respond_challenge(
         &mut self,

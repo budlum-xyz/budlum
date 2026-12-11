@@ -16,9 +16,8 @@ path = "src/lib.rs"
 # node binds too (K-4), so the phone signs the bytes the node verifies.
 budlum-types = { path = "../../crates/budlum-types" }
 sha2 = "=0.11.1"
-# Shared crypto sources mounted by src/crypto.rs (K-4). ML-DSA support is
-# retained for the approved account-policy verifier; mobile operator signing
-# has been removed.
+# Shared crypto sources mounted by src/crypto.rs: the account policy and the
+# post-quantum signature code it uses.
 ml-dsa = { version = "=0.1.1", features = ["alloc", "zeroize", "rand_core"] }
 libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa87"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
@@ -26,6 +25,9 @@ slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # implementation independent of budlum-types' sha3 0.12.
 sha3 = "0.10"
 zeroize = { version = "=1.9.1", features = ["derive"] }
+# The account policy's classical domain and per-device hash keys.
+ed25519-dalek = "=3.0.0"
+budlum-bpqs = { path = "../../crates/bpqs" }
 
 [dev-dependencies]
 # The NIST ACVP and Wycheproof vectors the mounted pq tests parse.
@@ -36,7 +38,15 @@ serde_json = "=1.0.154"
 # src/crypto.rs mounts the node's crypto sources by path, outside this crate
 # directory; cargo-machete scans the crate directory only and cannot see the
 # `use` statements that read these.
-ignored = ["hex", "ml-dsa", "libcrux-ml-dsa", "serde_json", "slh-dsa"]
+ignored = [
+    "budlum-bpqs",
+    "ed25519-dalek",
+    "hex",
+    "ml-dsa",
+    "libcrux-ml-dsa",
+    "serde_json",
+    "slh-dsa",
+]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -16,7 +16,8 @@
 //! multiplications of its own: it stitches each node's padded input directly
 //! from its children's proven chip outputs and checks the bound STARK proofs.
 //!
-//! WIRING: unwired - Phase 3 `StarkBackend` entry point, not yet wired in the node.
+//! WIRING: library - the chip-offload prover and verifier, driven by the
+//! aggregation benches and tests; the node's backend does not call it.
 //! Once Phase 3 lands it invokes `prove_tick_chips` and `verify_tick_chips`;
 //! until then `benches/agg_tick_steps` and `src/aggregation/tests/programs.rs` drive them.
 

@@ -813,7 +813,13 @@ fn collect_rs(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Does the module declare itself unwired?
+/// The classes a module unreached by production may declare: `unwired`
+/// (a caller is still to come), `closed` (it refuses by design until a named
+/// precondition holds) and `library` (a building block kept for a named
+/// consumer).
+const DECLARED_CLASSES: &[&str] = &["WIRING: unwired", "WIRING: closed", "WIRING: library"];
+
+/// Does the module declare itself unreached (unwired, closed or library)?
 fn declares_unwired(src: &str, fns: &std::collections::BTreeSet<String>) -> bool {
     src.lines().any(|l| {
         let t = l.trim_start();
@@ -821,8 +827,7 @@ fn declares_unwired(src: &str, fns: &std::collections::BTreeSet<String>) -> bool
         // function-scoped claim ("X is unwired"), not a claim that the whole
         // module is unreached; a module-wide claim must stand on its own.
         t.starts_with("//!")
-            && t.contains("WIRING:")
-            && t.contains("unwired")
+            && DECLARED_CLASSES.iter().any(|class| t.contains(class))
             && !fns.iter().any(|f| t.contains(f.as_str()))
     })
 }
@@ -984,14 +989,15 @@ fn measure(root: &Path) -> Result<Outcome, String> {
         if !wired && !declared {
             problems.push(format!(
                 "{rel} exports {} public functions and no production module calls any of \
-                 them. Either wire it up, or add `//! WIRING: unwired - <reason>` to the \
-                 module doc saying why it is here unreached.",
+                 them. Either wire it up, delete it, or declare its class in the module doc: \
+                 `//! WIRING: closed - <reason>` (off in the feature matrix, refusal tested) or \
+                 `//! WIRING: library - <reason>` (a tool, a benchmark or another crate calls it).",
                 fns.len()
             ));
         }
         if wired && declared {
             problems.push(format!(
-                "{rel} declares `WIRING: unwired` and something calls it. The marker is \
+                "{rel} declares a WIRING class and something calls it. The marker is \
                  stale, and a stale marker is worse than none: it tells the next reader \
                  not to look."
             ));

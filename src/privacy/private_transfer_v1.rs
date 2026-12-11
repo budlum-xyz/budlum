@@ -39,7 +39,7 @@ use bud_isa::{Instruction, Opcode};
 use bud_proof::hiding::{prove_hiding, verify_with_class, HidingProofPackage, ProofClass};
 use bud_proof::ExecutionPublicInputs;
 use bud_vm::{poseidon4_hash, Vm, GOLDILOCKS_P};
-use budlum_note_packing::{Digest4, HashSuiteId, SuiteTaggedCommitment};
+use budlum_note_packing::{CommitmentHash, Digest4, HashTaggedCommitment};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -153,7 +153,7 @@ pub enum PrivateTransferV1Error {
     InvalidMerklePath { input_index: usize },
     /// Output note's `rho` does not equal `derive_output_rho(nullifiers[0], output_index)`.
     NonDeterministicOutputRho { output_index: usize },
-    /// Commitment uses a non-Poseidon suite or 64-bit truncated digest.
+    /// Commitment uses a non-Poseidon hash or a 64-bit truncated digest.
     InvalidCommitmentEncoding,
     /// Duplicate nullifier or duplicate output commitment inside one transfer,
     /// or collision between nullifiers and outputs.
@@ -219,7 +219,7 @@ pub fn derive_owner_pk(spend_key: &Digest4) -> Digest4 {
 /// Returns [`PrivateTransferV1Error::ValueOutOfRange`] when `note.value > MAX_NOTE_VALUE_V1`.
 pub fn compute_note_commitment(
     note: &ShieldedNoteV1,
-) -> Result<SuiteTaggedCommitment, PrivateTransferV1Error> {
+) -> Result<HashTaggedCommitment, PrivateTransferV1Error> {
     if note.value > MAX_NOTE_VALUE_V1 {
         return Err(PrivateTransferV1Error::ValueOutOfRange(note.value));
     }
@@ -227,16 +227,14 @@ pub fn compute_note_commitment(
     let phase_a = wide_compress4(DOMAIN_NOTE_COMMIT_A, left_a, note.owner_pk.limbs());
     let phase_b = wide_compress4(DOMAIN_NOTE_COMMIT_B, note.rho.limbs(), note.rcm.limbs());
     let digest = wide_compress4(DOMAIN_NOTE_COMMIT_FINAL, phase_a.limbs(), phase_b.limbs());
-    SuiteTaggedCommitment::from_poseidon_digest4(digest)
+    HashTaggedCommitment::from_poseidon_digest4(digest)
         .ok_or(PrivateTransferV1Error::InvalidCommitmentEncoding)
 }
 
 /// Extract and validate the canonical non-truncated `Digest4` from a
-/// [`SuiteTaggedCommitment`] tagged with `HashSuiteId::PoseidonG12V1`.
-fn unpack_poseidon_commitment(
-    c: &SuiteTaggedCommitment,
-) -> Result<Digest4, PrivateTransferV1Error> {
-    if c.suite != HashSuiteId::PoseidonG12V1 {
+/// [`HashTaggedCommitment`] tagged with `CommitmentHash::PoseidonG12V1`.
+fn unpack_poseidon_commitment(c: &HashTaggedCommitment) -> Result<Digest4, PrivateTransferV1Error> {
+    if c.hash != CommitmentHash::PoseidonG12V1 {
         return Err(PrivateTransferV1Error::InvalidCommitmentEncoding);
     }
     let d = Digest4::from_bytes_checked(&c.digest)
@@ -446,10 +444,10 @@ impl NoteCommitmentTreeV1 {
     ///
     /// # Errors
     ///
-    /// Refuses full trees or non-canonical/wrong-suite commitments without mutating state.
+    /// Refuses full trees or non-canonical/wrong-hash commitments without mutating state.
     pub fn append(
         &mut self,
-        commitment: &SuiteTaggedCommitment,
+        commitment: &HashTaggedCommitment,
     ) -> Result<u64, PrivateTransferV1Error> {
         if self.next_index >= MAX_TREE_LEAVES {
             return Err(PrivateTransferV1Error::TreeCapacityExceeded);
@@ -544,8 +542,9 @@ mod serde_cm33_vec {
         raw.into_iter()
             .map(|v| {
                 let len = v.len();
-                <[u8; 33]>::try_from(v)
-                    .map_err(|_| serde::de::Error::invalid_length(len, &"33-byte suite commitment"))
+                <[u8; 33]>::try_from(v).map_err(|_| {
+                    serde::de::Error::invalid_length(len, &"33-byte hash-tagged commitment")
+                })
             })
             .collect()
     }
@@ -565,7 +564,7 @@ pub struct PrivateTransferV1PublicInputs {
     pub anchor_root: [u8; 32],
     /// Nullifiers of the spent input notes (`1..=16`, each 256-bit canonical `Digest4`).
     pub nullifiers: Vec<[u8; 32]>,
-    /// Suite-tagged 33-byte Poseidon commitments of created output notes (`1..=16`).
+    /// Hash-tagged 33-byte Poseidon commitments of created output notes (`1..=16`).
     #[serde(with = "serde_cm33_vec")]
     pub output_commitments: Vec<[u8; 33]>,
     /// Public fee paid directly out of the spent notes (`< 2^59`).
@@ -593,7 +592,7 @@ struct ParsedPublicInputs {
     chain_id: u64,
     anchor: Digest4,
     nullifiers: Vec<Digest4>,
-    outputs: Vec<(SuiteTaggedCommitment, Digest4)>,
+    outputs: Vec<(HashTaggedCommitment, Digest4)>,
     fee: u64,
     context_digest: [u8; 32],
 }
@@ -634,7 +633,7 @@ impl PrivateTransferV1PublicInputs {
         let mut seen_out = BTreeSet::new();
         let mut outputs = Vec::with_capacity(n_out);
         for raw_cm in &self.output_commitments {
-            let tagged = SuiteTaggedCommitment::decode(raw_cm)
+            let tagged = HashTaggedCommitment::decode(raw_cm)
                 .ok_or(PrivateTransferV1Error::InvalidCommitmentEncoding)?;
             let d = unpack_poseidon_commitment(&tagged)?;
             if !seen_out.insert(tagged.digest) {
@@ -1532,7 +1531,7 @@ impl ShieldedPoolV1 {
     pub fn shield_commitment(
         &mut self,
         chain_id: u64,
-        commitment: &SuiteTaggedCommitment,
+        commitment: &HashTaggedCommitment,
     ) -> Result<u64, PrivateTransferV1Error> {
         if !crate::core::chain_config::privacy_transfers_enabled(chain_id) {
             return Err(PrivateTransferV1Error::ChainClosed(chain_id));

@@ -282,12 +282,48 @@ impl AuthPolicyRegistry {
         leaf: u32,
         chain_id: u64,
     ) -> Result<(), AuthPolicyError> {
+        match self.device_of(from, keys, chain_id)? {
+            Some(device) if leaf < device.next_leaf => Err(AuthPolicyError::LeafSpent {
+                next_leaf: device.next_leaf,
+                leaf,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check that `keys` are keys of `from`'s policy, for a statement the
+    /// owner signs off the transaction path. A statement does not move the
+    /// device counter, so its leaf is not ordered against the account's
+    /// transactions; the wallet's own counter is what keeps a leaf from being
+    /// signed twice.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthPolicyError`] when the keys do not belong to `from` or the device
+    /// is not listed.
+    pub fn check_keys(
+        &self,
+        from: &Address,
+        keys: &PolicyKeys,
+        chain_id: u64,
+    ) -> Result<(), AuthPolicyError> {
+        self.device_of(from, keys, chain_id).map(|_| ())
+    }
+
+    /// The listed device that `keys` name, `None` for an account whose policy
+    /// these keys open.
+    fn device_of(
+        &self,
+        from: &Address,
+        keys: &PolicyKeys,
+        chain_id: u64,
+    ) -> Result<Option<&DeviceState>, AuthPolicyError> {
         check_row(keys.device.row, is_public_network(chain_id))?;
         let Some(policy) = self.policies.get(from) else {
             if Address::from(keys.opening_address()) != *from {
                 return Err(AuthPolicyError::OpeningMismatch);
             }
-            return Ok(());
+            return Ok(None);
         };
         if keys.ed25519 != policy.ed25519 || keys.ml_dsa_87_digest() != policy.ml_dsa_87_digest {
             return Err(AuthPolicyError::KeysMismatch);
@@ -295,17 +331,11 @@ impl AuthPolicyRegistry {
         if keys.root_digest != policy.root_digest {
             return Err(AuthPolicyError::RootMismatch);
         }
-        let device = policy
+        policy
             .devices
             .get(&keys.device.digest())
-            .ok_or(AuthPolicyError::UnknownDevice)?;
-        if leaf < device.next_leaf {
-            return Err(AuthPolicyError::LeafSpent {
-                next_leaf: device.next_leaf,
-                leaf,
-            });
-        }
-        Ok(())
+            .map(Some)
+            .ok_or(AuthPolicyError::UnknownDevice)
     }
 
     /// Check a policy signature and spend its leaf: open the policy on the

@@ -74,7 +74,7 @@ fn second_grant_system(dir: &Path) -> Result<Option<String>, String> {
         if RETIRED_GRANT_FILES.contains(&name) {
             return Ok(Some(path.display().to_string()));
         }
-        if name.ends_with(".rs") {
+        if path.extension().is_some_and(|ext| ext == "rs") {
             let body =
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if body.contains(RETIRED_GRANT_TYPE) {

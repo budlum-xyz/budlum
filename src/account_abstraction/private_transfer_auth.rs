@@ -1,4 +1,4 @@
-//! Private transfer authorization: nullifier, commitment, and signature.
+//! Private transfer authorization: nullifier and commitment checks behind a closed door.
 //!
 //! # What this module used to be
 //!
@@ -18,57 +18,28 @@
 //! The directory was never reached from `lib.rs`, so these three gaps did not
 //! even compile.
 //!
-//! # What it does now
+//! # What it is now: closed
 //!
-//! The authorization is a real ML-DSA-87 signature over a commitment that
-//! includes the amount and the nullifier. The nullifier is checked against the
-//! spent set.
+//! An unmasked private transfer never opens. The authorization this module
+//! once checked was a standalone ML-DSA-87 signature, a role ML-DSA-87 no
+//! longer has (it signs only as one part of an account policy), and a
+//! transfer whose amount and nullifier sit in the clear is not private
+//! whatever signs it. [`PrivateTransferGates::kq_private`] therefore refuses
+//! every transfer with [`PrivateTransferError::Closed`] until real
+//! zero-knowledge masking exists. What stays are the two library checks a
+//! masked design will reuse: the blinded commitment and the spent-nullifier
+//! set.
 //!
-//! # What it does not say
-//!
-//! This is not a zero-knowledge circuit. The module does not *prove* that the
-//! nullifier belongs to the output actually being spent, because what proves
-//! that is the proof system. What the module says is: "this nullifier has not
-//! been seen before, and this exact authorization was signed by this key". No
-//! privacy claim is made here; what is made is the separation between double
-//! spending and unauthorized spending.
-//!
-//! WIRING: unwired - measured, and the old justification for the mark was
-//! wrong. A private transfer path **does** exist in production:
-//! `TransactionType::PrivateTransferSubmit` -> `Executor`
-//! (`src/execution/executor.rs`). That path does not call this module; it
-//! writes the same work a second time. This module is currently reachable only
-//! from tests.
-//!
-//! # The two implementations are not the same thing
-//!
-//! The difference was measured, not guessed. The preimage production signs
-//! (`compute_public_digest`) covers nullifiers and output commitments; it does
-//! **not** cover the amount, because in a private transfer the amount is not
-//! carried in the clear. This module's preimage (`authorization_payload`) binds
-//! the amount too, because here the amount is assumed known.
-//!
-//! The two produce two different answers to the same question, so neither can
-//! be substituted for the other: a signature produced by one does not verify
-//! under the other. Merging them requires deciding which model is right, that
-//! is, whether the amount is in the clear on chain. Because that is a consensus
-//! surface decision it belongs in its own commit; merging two implementations
-//! because they "look alike" would quietly create a third signature scheme.
-//!
-//! For the record, this is the same class as the Debt K pattern in `PLAN.md`:
-//! the same work written twice in two places is **measured** first, then
-//! reduced to one source.
+//! WIRING: closed - an unmasked private transfer never opens; the gate
+//! refuses every transfer, and the production private-transfer path
+//! (`TransactionType::PrivateTransferSubmit` in the executor) does not call
+//! this module.
 
-use crate::crypto::primitives::{
-    verify_ml_dsa_87_signature_in, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN,
-};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeSet;
 
 /// Domain separator for the commitment.
 pub const PRIVATE_TRANSFER_COMMITMENT_DOMAIN: &[u8] = b"BUDLUM_PRIVATE_TRANSFER_COMMITMENT_V1";
-/// Domain separator for the authorization signature.
-pub const PRIVATE_TRANSFER_AUTH_DOMAIN: &[u8] = b"BUDLUM_PRIVATE_TRANSFER_AUTH_V1";
 
 /// Why a private transfer was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +50,8 @@ pub enum PrivateTransferError {
     CommitmentMismatch,
     /// The amount is zero.
     ZeroAmount,
-    /// The ML-DSA-87 authorization signature did not verify.
-    InvalidAuthorization,
+    /// Unmasked private transfers are closed.
+    Closed,
 }
 
 impl core::fmt::Display for PrivateTransferError {
@@ -94,9 +65,11 @@ impl core::fmt::Display for PrivateTransferError {
                 "wallet private: commitment does not match the declared transfer"
             ),
             Self::ZeroAmount => write!(f, "wallet private: amount is zero"),
-            Self::InvalidAuthorization => {
-                write!(f, "wallet private: authorization signature does not verify")
-            }
+            Self::Closed => write!(
+                f,
+                "wallet private: unmasked private transfers are closed until zero-knowledge \
+                 masking exists"
+            ),
         }
     }
 }
@@ -118,22 +91,9 @@ pub fn transfer_commitment(nullifier: &[u8; 32], amount: u64, blinding: &[u8; 32
     h.finalize().into()
 }
 
-/// The bytes the authorization signature is taken over.
-#[must_use]
-pub fn authorization_payload(commitment: &[u8; 32], nullifier: &[u8; 32], amount: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PRIVATE_TRANSFER_AUTH_DOMAIN.len() + 72);
-    out.extend_from_slice(PRIVATE_TRANSFER_AUTH_DOMAIN);
-    out.extend_from_slice(commitment);
-    out.extend_from_slice(nullifier);
-    out.extend_from_slice(&amount.to_be_bytes());
-    out
-}
-
-/// The authorization for one private transfer.
+/// One private transfer as the closed door sees it.
 #[derive(Debug, Clone)]
 pub struct PrivateTransferAuth {
-    pub authorization_sig: [u8; ML_DSA_87_SIGNATURE_LEN],
-    pub spender_key: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
     pub nullifier: [u8; 32],
     pub commitment: [u8; 32],
     pub amount: u64,
@@ -170,96 +130,59 @@ impl PrivateTransferAuth {
         }
         Ok(())
     }
-
-    /// Is the authorization signature valid?
-    ///
-    /// # Errors
-    ///
-    /// [`PrivateTransferError::InvalidAuthorization`].
-    pub fn verify_auth_sig(&self) -> Result<(), PrivateTransferError> {
-        self.verify_auth_sig_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
-    }
-
-    /// [`Self::verify_auth_sig`] under the scheme statuses of a chain.
-    ///
-    /// # Errors
-    ///
-    /// [`PrivateTransferError::InvalidAuthorization`].
-    pub fn verify_auth_sig_in(
-        &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-    ) -> Result<(), PrivateTransferError> {
-        let payload = authorization_payload(&self.commitment, &self.nullifier, self.amount);
-        verify_ml_dsa_87_signature_in(
-            registry,
-            crate::crypto::ctx::PRIVATE_TRANSFER_V1,
-            &payload,
-            &self.authorization_sig,
-            &self.spender_key,
-        )
-        .map_err(|_| PrivateTransferError::InvalidAuthorization)
-    }
 }
 
 /// The gate surface: the single entry point a production path should call.
 pub struct PrivateTransferGates;
 
 impl PrivateTransferGates {
-    /// Runs the three checks in order: signature, commitment, double spend.
+    /// Refuse the transfer: unmasked private transfers are closed. The
+    /// commitment and the nullifier are still checked first, so a malformed
+    /// or double-spending transfer reports what is wrong with it.
     ///
     /// # Errors
     ///
-    /// Every error the three verifiers of [`PrivateTransferAuth`] return.
+    /// The commitment and nullifier refusals of [`PrivateTransferAuth`],
+    /// else [`PrivateTransferError::Closed`], always.
     pub fn kq_private(
         auth: &PrivateTransferAuth,
         spent: &BTreeSet<[u8; 32]>,
         blinding: &[u8; 32],
     ) -> Result<(), PrivateTransferError> {
-        auth.verify_auth_sig()?;
         auth.verify_commitment(blinding)?;
         auth.verify_nullifier(spent)?;
-        Ok(())
+        Err(PrivateTransferError::Closed)
     }
 }
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::primitives::WalletKeyPair;
 
-    fn authorized(
-        kp: &WalletKeyPair,
-        nullifier: [u8; 32],
-        amount: u64,
-        blinding: &[u8; 32],
-    ) -> PrivateTransferAuth {
-        let commitment = transfer_commitment(&nullifier, amount, blinding);
-        let payload = authorization_payload(&commitment, &nullifier, amount);
+    fn transfer(nullifier: [u8; 32], amount: u64, blinding: &[u8; 32]) -> PrivateTransferAuth {
         PrivateTransferAuth {
-            authorization_sig: kp.sign(crate::crypto::ctx::PRIVATE_TRANSFER_V1, &payload),
-            spender_key: kp.public_key_bytes(),
             nullifier,
-            commitment,
+            commitment: transfer_commitment(&nullifier, amount, blinding),
             amount,
         }
     }
 
+    /// A well-formed, unspent transfer still does not pass: the door is
+    /// closed until masking exists.
     #[test]
-    fn a_correctly_authorized_transfer_is_accepted() {
-        let kp = WalletKeyPair::generate();
+    fn a_well_formed_unmasked_transfer_is_refused_as_closed() {
         let blinding = [9u8; 32];
-        let auth = authorized(&kp, [1u8; 32], 100, &blinding);
+        let auth = transfer([1u8; 32], 100, &blinding);
         assert_eq!(
             PrivateTransferGates::kq_private(&auth, &BTreeSet::new(), &blinding),
-            Ok(())
+            Err(PrivateTransferError::Closed)
         );
     }
 
     #[test]
     fn a_spent_nullifier_is_refused() {
-        let kp = WalletKeyPair::generate();
         let blinding = [9u8; 32];
-        let auth = authorized(&kp, [1u8; 32], 100, &blinding);
+        let auth = transfer([1u8; 32], 100, &blinding);
         let mut spent = BTreeSet::new();
         spent.insert([1u8; 32]);
         assert_eq!(
@@ -268,71 +191,37 @@ mod tests {
         );
     }
 
-    /// What the scaffold missed: the signature was bound to no key, so random
-    /// bytes were accepted just as readily.
+    /// The commitment covers the amount: raising it after the fact breaks
+    /// the commitment.
     #[test]
-    fn arbitrary_bytes_in_place_of_a_signature_are_refused() {
-        let kp = WalletKeyPair::generate();
+    fn raising_the_amount_after_committing_is_refused() {
         let blinding = [9u8; 32];
-        let mut auth = authorized(&kp, [1u8; 32], 100, &blinding);
-        auth.authorization_sig = [1u8; ML_DSA_87_SIGNATURE_LEN];
-        assert_eq!(
-            auth.verify_auth_sig(),
-            Err(PrivateTransferError::InvalidAuthorization)
-        );
-    }
-
-    /// The authorization covers the amount, so changing the amount breaks the
-    /// signature. Had the commitment left the amount out, an authorization
-    /// taken for 1 would have spent 1000.
-    #[test]
-    fn raising_the_amount_after_signing_is_refused() {
-        let kp = WalletKeyPair::generate();
-        let blinding = [9u8; 32];
-        let mut auth = authorized(&kp, [1u8; 32], 1, &blinding);
+        let mut auth = transfer([1u8; 32], 1, &blinding);
         auth.amount = 1000;
-        assert_eq!(
-            auth.verify_auth_sig(),
-            Err(PrivateTransferError::InvalidAuthorization)
-        );
         assert_eq!(
             auth.verify_commitment(&blinding),
             Err(PrivateTransferError::CommitmentMismatch)
         );
     }
 
-    /// An authorization taken for one nullifier cannot be moved to another.
     #[test]
-    fn an_authorization_cannot_be_replayed_on_another_nullifier() {
-        let kp = WalletKeyPair::generate();
-        let blinding = [9u8; 32];
-        let mut auth = authorized(&kp, [1u8; 32], 100, &blinding);
-        auth.nullifier = [2u8; 32];
+    fn private_transfer_refuses_zero_nullifier_and_zero_blinding() {
+        let auth = transfer([0u8; 32], 100, &[9u8; 32]);
         assert_eq!(
-            auth.verify_auth_sig(),
-            Err(PrivateTransferError::InvalidAuthorization)
+            auth.verify_commitment(&[9u8; 32]),
+            Err(PrivateTransferError::CommitmentMismatch)
         );
-    }
-
-    /// No other party can authorize the same transfer with their own key.
-    #[test]
-    fn an_authorization_from_another_key_is_refused() {
-        let owner = WalletKeyPair::generate();
-        let attacker = WalletKeyPair::generate();
-        let blinding = [9u8; 32];
-        let mut auth = authorized(&owner, [1u8; 32], 100, &blinding);
-        auth.spender_key = attacker.public_key_bytes();
+        let auth = transfer([1u8; 32], 100, &[0u8; 32]);
         assert_eq!(
-            auth.verify_auth_sig(),
-            Err(PrivateTransferError::InvalidAuthorization)
+            auth.verify_commitment(&[0u8; 32]),
+            Err(PrivateTransferError::CommitmentMismatch)
         );
     }
 
     #[test]
     fn a_zero_amount_is_refused() {
-        let kp = WalletKeyPair::generate();
         let blinding = [9u8; 32];
-        let auth = authorized(&kp, [1u8; 32], 0, &blinding);
+        let auth = transfer([1u8; 32], 0, &blinding);
         assert_eq!(
             auth.verify_commitment(&blinding),
             Err(PrivateTransferError::ZeroAmount)

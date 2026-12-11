@@ -10,7 +10,7 @@ when all six packages are closed.
 |---|---|
 | A1 Signatures, account policy, key derivation | OPEN (not yet sent) |
 | A2 HCLE chain | OPEN (not yet sent) |
-| A3 Frost Alarm (canaries) | OPEN (not yet sent) |
+| A3 Quantum canary alarm | OPEN (not yet sent) |
 | A4 PUL-Lite, Seal Layer, regeneration | OPEN (not yet sent) |
 | A5 BudZero parameters, VerifyMerkle, Poseidon set | OPEN (not yet sent) |
 | A6 Network PQ layer and HPKE | OPEN (not yet sent) |
@@ -55,7 +55,7 @@ chain exhaustion.
 Evidence: unit tests in `src/consensus/hash_chain_election.rs` (valid reveal, wrong
 preimage, uniqueness, activation delay, exhaustion, threshold distribution).
 
-## A3 Frost Alarm (canaries)
+## A3 Quantum canary alarm
 
 Scope: `src/security/quantum_canary.rs`, `src/security/alarm_effects.rs`, the
 `CanaryCommit` and `CanaryReveal` executor arms.

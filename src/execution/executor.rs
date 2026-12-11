@@ -820,6 +820,7 @@ impl Executor {
                         .map_or(1, |network| network.min_stake())
                 };
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
+                let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
                         "validator_not_bonded",
@@ -832,7 +833,21 @@ impl Executor {
                         "Active validator keys cannot change mid-epoch; unbond before replacement",
                     ));
                 }
-                validator.vrf_public_key = registration.vrf_public_key.clone();
+                // The lane A HCLE anchor is scheduled like a `RegisterHcle`:
+                // it activates three epoch boundaries later. It is checked
+                // before any key moves, so a refusal leaves the validator as
+                // it was.
+                let mut hcle = validator.hcle.clone().unwrap_or_default();
+                hcle.register(
+                    tx.from.0,
+                    registration.hcle_commitment,
+                    registration.hcle_length,
+                    epoch,
+                )
+                .map_err(|e| {
+                    BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
+                })?;
+                validator.hcle = Some(hcle);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.lane_key = registration.lane_key.clone();
@@ -2223,41 +2238,12 @@ impl Executor {
                     BudlumError::validation("balance_overflow", "NFT boost creator share overflow")
                 })?;
 
-                // The 84% protocol share goes to burn_reserve (treasury) if set,
-                // Otherwise implicit burn (honest fallback). This makes Treasury/Burn explicit per Constitution
-                // Analysis: "Implicit burn" is CORRECT - the booster's
-                // Balance was already reduced by `amount`, and only `creator_share`
-                // is credited elsewhere. The remaining `protocol_share`
-                // (84%) is effectively burned because it leaves no account balance.
-                // This is equivalent to deducting from booster and not crediting
-                // Anyone - circulating_supply strictly decreases. No fix needed.
-                if protocol_share > 0 {
-                    if let Some(treasury_addr) = state.burn_reserve_address {
-                        let treasury = state.get_or_create(&treasury_addr);
-                        // Checked add for treasury credit
-                        treasury.balance = treasury
-                            .balance
-                            .checked_add(protocol_share)
-                            .ok_or_else(|| {
-                                BudlumError::validation(
-                                    "balance_overflow",
-                                    "Protocol treasury share overflow",
-                                )
-                            })?;
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_treasury = %treasury_addr,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol treasury credited (84%)"
-                        );
-                    } else {
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol fee burned (no treasury set, Constitution Treasury/Burn)"
-                        );
-                    }
-                }
+                // The protocol share is destroyed: it leaves the booster and
+                // enters no account, and the destroyed-supply counter records
+                // it so the cap never reopens that much issuance. Crediting it
+                // to a reserve account would pile slashed and protocol value
+                // into a holding that someone can later spend.
+                state.record_destroyed(u128::from(protocol_share));
 
                 tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");
             }
@@ -4133,7 +4119,10 @@ impl Executor {
                 // declaring "this is PoA" would be manufacturing write
                 // authority for the master registry.
                 if let Err(e) = crate::registry::identity::execute_identity_tx_in(
-                    &state.scheme_registry,
+                    crate::registry::identity::StatementCheck {
+                        schemes: &state.scheme_registry,
+                        policies: &state.auth_policies,
+                    },
                     &mut state.identity,
                     &tx.from,
                     identity_tx.clone(),
@@ -4558,27 +4547,25 @@ impl Executor {
                             let v_addr = Address::from(att.validator);
                             // Never fall back to `validator_directory` when a validator is
                             // present in consensus state but slashed, jailed, or inactive.
+                            // A storage attestation is signed by the operator
+                            // service key of the directory record; a lane key
+                            // signs consensus seals only.
+                            let directory_key = || {
+                                state
+                                    .validator_directory
+                                    .get(&v_addr)
+                                    .filter(|r| !r.operator_key.is_empty())
+                                    .map(|r| r.operator_key.clone())
+                            };
                             let key_opt = match state.get_validator(&v_addr) {
                                 Some(v) => {
                                     if v.active && !v.slashed && !v.jailed && v.stake > 0 {
-                                        if v.lane_key.is_empty() {
-                                            state
-                                                .validator_directory
-                                                .get(&v_addr)
-                                                .filter(|r| !r.operator_key.is_empty())
-                                                .map(|r| r.operator_key.clone())
-                                        } else {
-                                            Some(v.lane_key.clone())
-                                        }
+                                        directory_key()
                                     } else {
                                         None
                                     }
                                 }
-                                None => state
-                                    .validator_directory
-                                    .get(&v_addr)
-                                    .filter(|r| !r.operator_key.is_empty())
-                                    .map(|r| r.operator_key.clone()),
+                                None => directory_key(),
                             };
                             if let Some(pk) = key_opt {
                                 validator_keys.insert(att.validator, pk);
@@ -4717,6 +4704,7 @@ impl Executor {
                     (tx.chain_id, epoch),
                     &validator_keys,
                     verified_nft_owner,
+                    &state.scheme_registry,
                 )
                 .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
                 if let Some(plan) = nft_move {
@@ -7337,7 +7325,6 @@ mod tests {
         state.add_balance(&validator, min_stake.saturating_add(500_000));
         state.add_validator(validator, min_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
             v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7392,7 +7379,6 @@ mod tests {
         );
         state.add_validator(validator, base_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
             v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7403,7 +7389,7 @@ mod tests {
         let mut proposal = Proposal::new(
             1,
             validator,
-            ProposalType::ParameterUpdate("unbonding_epochs".into(), "7".into()),
+            ProposalType::ParameterUpdate("unbonding_epochs".into(), "240".into()),
             0,
             100,
         );
@@ -7954,7 +7940,6 @@ mod tests {
                     bls_key: vec![0x22; 96],
                     bls_pop: vec![0x33; 48],
                     seat: Some(SeatFields {
-                        vrf_key: vec![0x44; 32],
                         lane_key: vec![0x55; 32],
                         leader_commitment: LeaderCommitment {
                             commitment: [0x66; 32],

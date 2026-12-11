@@ -31,11 +31,6 @@ use std::collections::BTreeMap;
 /// Can join.
 pub const MIN_REGISTRATION_STAKE: u64 = 1_000;
 
-/// Default number of epochs that unbonded stake stays locked. Also overridable
-/// Via [`RegistryParams::unbonding_epochs`]; kept as a constant for the default
-/// And for existing callers/tests.
-pub const UNBONDING_EPOCHS: u64 = 7;
-
 /// How many slashing records the live registry keeps.
 ///
 /// The history was unbounded and is hashed into [`PermissionlessRegistry::root`],
@@ -2493,7 +2488,7 @@ mod tests {
         let mut reg = PermissionlessRegistry::new();
         reg.register_validator(addr(4), 5_000, 10).unwrap();
         let release = reg.begin_unbonding(addr(4), roles::VALIDATOR, 10).unwrap();
-        assert_eq!(release, 10 + UNBONDING_EPOCHS);
+        assert_eq!(release, 10 + reg.params().unbonding_epochs);
         assert!(reg
             .withdraw(addr(4), roles::VALIDATOR, release - 1)
             .is_err());

@@ -1,4 +1,5 @@
-//! WIRING: unwired - the domain-block intake door.
+//! WIRING: closed - the domain-block intake door: relayers submit commitments,
+//! never domain blocks, so nothing opens it yet.
 //!
 //! The plugin registry was built so a node that accepts domain blocks for a
 //! local domain validates them through that domain's own registered consensus

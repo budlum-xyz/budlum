@@ -24,7 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use budlum_mobile_core::{
-    crypto::{ctx, pq, scheme::SchemeId},
+    crypto::{auth_policy, ctx},
     CheckpointSummary, CheckpointVerifyError, Connection, CoreError, CoreStatus, DutyTx, LastAudit,
     LdfCheckpointProof, LdfTrust, LdfVerifyError, MobileCore, NetworkPolicy, Policy, PowerPolicy,
     RelayOffer, TrustedCheckpoint, ValidatorClass, ValidatorEntry, ValidatorSetSnapshot,
@@ -109,24 +109,35 @@ pub fn class_parameters(class: PhoneClass) -> ClassParameters {
     }
 }
 
-/// Verify possession of the ML-DSA-87 wallet that derives `owner`.
+/// The message a wallet signs to prove it controls `owner`: the testnet
+/// chain id and the host's challenge under their own domain tag.
+fn owner_proof_message(challenge: &[u8; 32]) -> [u8; 32] {
+    let mut proof = Sha3_256::new();
+    proof.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
+    proof.update(TESTNET_CHAIN_ID.to_le_bytes());
+    proof.update(challenge);
+    proof.finalize().into()
+}
+
+/// Verify that the account policy behind `owner` signed the host's challenge.
 ///
-/// The wallet signs `SHA3-256("BDLM_MOBILE_OWNER_PROOF_V1" || 45261 LE u64 ||
-/// challenge)` in the shared key-binding context. The host must choose a
-/// fresh unpredictable 32-byte challenge; this function cannot establish
-/// freshness by itself. It is a cryptographic key check, NOT evidence of a
-/// confirmed 10 BUD registration, finality, or an authorized duty transport.
-/// It never enables [`MobileNode::start`]. No mnemonic or private key crosses
-/// this interface.
+/// The wallet signs the owner-proof message under its account policy in the
+/// key-binding context (`BDLM/KEY_BINDING/V1`): Ed25519, ML-DSA-87 and a
+/// device hash key, all three. `policy_keys` are the policy's encoded public
+/// keys; they must open `owner` (Address V4). The host must choose a fresh
+/// unpredictable 32-byte challenge; this function cannot establish freshness
+/// by itself. It is a key check, NOT evidence of a confirmed registration,
+/// finality, or an authorized duty transport. It never enables
+/// [`MobileNode::start`]. No mnemonic or private key crosses this interface.
 ///
 /// # Errors
 ///
-/// [`MobileError::Refused`] when any input length is invalid or the owner or
+/// [`MobileError::Refused`] when an input does not decode or the owner or
 /// challenge is all zero. A well-formed but mismatched proof returns `false`.
 #[uniffi::export]
 pub fn verify_owner_wallet_proof(
     owner: Vec<u8>,
-    public_key: Vec<u8>,
+    policy_keys: Vec<u8>,
     challenge: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<bool, MobileError> {
@@ -139,12 +150,9 @@ pub fn verify_owner_wallet_proof(
             "the owner address is zero",
         ));
     }
-    if public_key.len() != 2592 {
-        return Err(MobileError::refused(
-            "mobile_owner_public_key_length",
-            "an ML-DSA-87 public key is 2592 bytes",
-        ));
-    }
+    let keys = auth_policy::PolicyKeys::decode(&policy_keys).map_err(|_| {
+        MobileError::refused("mobile_owner_policy_keys", "the policy keys do not decode")
+    })?;
     let challenge: [u8; 32] = challenge
         .try_into()
         .map_err(|_| MobileError::refused("mobile_owner_challenge", "the challenge is 32 bytes"))?;
@@ -154,30 +162,19 @@ pub fn verify_owner_wallet_proof(
             "the challenge is zero",
         ));
     }
-    if signature.len() != 4627 {
-        return Err(MobileError::refused(
-            "mobile_owner_signature_length",
-            "an ML-DSA-87 signature is 4627 bytes",
-        ));
-    }
-
-    // Exactly the V2 address derivation in crates/wallet-core and the node.
-    let mut hash = Sha3_256::new();
-    hash.update(b"BUDLUM_ADDRESS_V2");
-    hash.update(&public_key);
-    if hash.finalize().as_slice() != owner.as_slice() {
+    let signature = auth_policy::PolicySignature::decode(&signature).map_err(|_| {
+        MobileError::refused(
+            "mobile_owner_signature",
+            "the policy signature does not decode",
+        )
+    })?;
+    if keys.opening_address() != owner {
         return Ok(false);
     }
-    let mut proof = Sha3_256::new();
-    proof.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
-    proof.update(TESTNET_CHAIN_ID.to_le_bytes());
-    proof.update(challenge);
-    let message = proof.finalize();
-    Ok(pq::verify(
-        SchemeId::ML_DSA_87,
-        &public_key,
-        &message,
+    Ok(auth_policy::verify(
+        &keys,
         ctx::KEY_BINDING_V1,
+        &owner_proof_message(&challenge),
         &signature,
     )
     .is_ok())
@@ -948,38 +945,35 @@ mod tests {
 
     #[test]
     fn mobile_ffi_verifies_owner_wallet_proof_without_unlocking_duties() {
-        let seed = [7u8; 32];
-        let public_key = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &seed).expect("key");
-        let mut address = Sha3_256::new();
-        address.update(b"BUDLUM_ADDRESS_V2");
-        address.update(&public_key);
-        let owner = address.finalize().to_vec();
-        let challenge = vec![9u8; 32];
-        let mut digest = Sha3_256::new();
-        digest.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
-        digest.update(TESTNET_CHAIN_ID.to_le_bytes());
-        digest.update(&challenge);
-        let message = digest.finalize();
-        let signature = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &seed,
-            &message,
-            ctx::KEY_BINDING_V1,
-            &[0u8; 32],
+        let mut signer = auth_policy::PolicySigner::fresh(
+            &[1u8; 32],
+            &[2u8; 32],
+            [3u8; 32],
+            auth_policy::DeviceRow::TestFast,
+            [4u8; 32],
         )
-        .expect("sign");
+        .expect("signer");
+        let keys = signer.keys().clone();
+        let owner = keys.opening_address().to_vec();
+        let encoded_keys = keys.encode();
+        let challenge = [9u8; 32];
+        let message = owner_proof_message(&challenge);
+        let signature = signer
+            .sign(ctx::KEY_BINDING_V1, &message, 0, &[0u8; 32])
+            .expect("sign")
+            .encode();
         assert!(verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             signature.clone(),
         )
         .expect("valid proof"));
-        let mut different_challenge = challenge.clone();
+        let mut different_challenge = challenge.to_vec();
         different_challenge[0] ^= 1;
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
+            encoded_keys.clone(),
             different_challenge,
             signature.clone(),
         )
@@ -988,34 +982,35 @@ mod tests {
         different_owner[0] ^= 1;
         assert!(!verify_owner_wallet_proof(
             different_owner,
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             signature.clone(),
         )
         .expect("address mismatch"));
-        let transaction_signature =
-            pq::ml_dsa_sign(SchemeId::ML_DSA_87, &seed, &message, ctx::TX_V5, &[0u8; 32])
-                .expect("sign in transaction context");
+        let transaction_signature = signer
+            .sign(ctx::TX_V9, &message, 1, &[0u8; 32])
+            .expect("sign in transaction context")
+            .encode();
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             transaction_signature,
         )
         .expect("transaction signature is not a key-binding proof"));
         let mut different_signature = signature.clone();
-        different_signature[0] ^= 1;
+        different_signature[1] ^= 1;
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             different_signature,
         )
         .expect("signature mismatch"));
         assert_eq!(
             refusal_code(verify_owner_wallet_proof(
                 owner.clone(),
-                public_key.clone(),
+                encoded_keys.clone(),
                 vec![0; 32],
                 signature.clone(),
             )),
@@ -1024,11 +1019,11 @@ mod tests {
         assert_eq!(
             refusal_code(verify_owner_wallet_proof(
                 owner,
-                public_key,
-                challenge,
+                encoded_keys,
+                challenge.to_vec(),
                 signature[..10].to_vec(),
             )),
-            "mobile_owner_signature_length"
+            "mobile_owner_signature"
         );
         let node = node(PhoneClass::Mobile);
         assert_eq!(refusal_code(node.start()), "mobile_validator_unconnected");

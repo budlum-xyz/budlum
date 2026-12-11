@@ -42,6 +42,16 @@ owner = "consensus"
 reason = "Levels are named by their effect."
 
 [[concept]]
+old = ["Frost Alarm"]
+patterns = ['(?i)frost[ _-]?alarm']
+new_code = "TransitionSource::CanaryAlarm"
+term_en = "quantum canary alarm"
+term_tr = "Kuantum kanarya alarmı"
+area = "security"
+owner = "consensus"
+reason = "The alarm is named by its source, the quantum canary."
+
+[[concept]]
 old = ["Mikoriza", "Mycorrhiza"]
 patterns = ['(?i)mikoriza', '(?i)mycorrhiza']
 new_code = "shared_security"

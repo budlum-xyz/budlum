@@ -7,7 +7,6 @@
 //! drafts.
 
 mod cli;
-mod logparse;
 
 use ai_core::dataset::DatasetError;
 use ai_core::model::{FineTuneSource, ModelId, ModelLicense, ModelSpec};

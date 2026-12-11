@@ -277,7 +277,6 @@ pub struct Blockchain {
     /// `enable_aggregator` is called on a chain with the layer on. Node
     /// local, never part of the state.
     agg_node: Option<crate::aggregation::node::AggNode>,
-    shadow_auditor: crate::aggregation::shadow::ShadowAuditor,
     /// Votes that reached this node before it had a round - or a prevote
     /// quorum - to put them in. A peer votes the moment it holds the
     /// checkpoint, which can be earlier than this node's own aggregator
@@ -293,7 +292,7 @@ pub struct Blockchain {
     pub pq_source: crate::domain::PqCanonicalSource,
     /// The scheme and suite statuses of this chain. A fresh
     /// chain holds the genesis statuses of the scheme table; the only sources
-    /// that move a status are the Frost Alarm, a forward-dated protocol
+    /// that move a status are the quantum canary alarm, a forward-dated protocol
     /// decision at its cutoff height and, for `Reserved -> Active`,
     /// governance (`crypto::scheme`).
     /// Signature checks that run on behalf of the chain read it through
@@ -1341,11 +1340,6 @@ impl Blockchain {
         // disagree about a gate that decides writes inside blocks.
         state.execution_domain = consensus.domain_kind();
 
-        let shadow_auditor = crate::aggregation::shadow::ShadowAuditor::new(
-            crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            aggregation,
-        );
-
         let mut bc = Self {
             chain: chain_vec,
             consensus,
@@ -1394,7 +1388,6 @@ impl Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
-            shadow_auditor,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
             pq_source: crate::domain::PqCanonicalSource::new(chain_id),
@@ -1430,7 +1423,7 @@ impl Blockchain {
         if let Some(last) = bc.chain.last() {
             bc.state.current_block_unix_secs = Self::block_timestamp_secs(last.timestamp);
             bc.state.current_block_entropy =
-                Self::block_context_entropy(&last.previous_hash, &last.vrf_output);
+                Self::block_context_entropy(&last.previous_hash, &last.hcle_reveal);
             bc.seed_round_price_window();
         }
 
@@ -1513,13 +1506,14 @@ impl Blockchain {
         u64::try_from(timestamp_ms / 1_000).unwrap_or(u64::MAX)
     }
 
-    /// Entropy a signer cannot know at signing time. The VRF output is empty
-    /// for `PoA` and BFT blocks, and while a block is still being assembled.
-    fn block_context_entropy(previous_hash: &str, vrf_output: &[u8]) -> [u8; 32] {
+    /// Entropy a signer cannot know at signing time: the parent hash and the
+    /// producer's HCLE reveal. The reveal is zero for `PoA` and BFT blocks,
+    /// and while a block is still being assembled.
+    fn block_context_entropy(previous_hash: &str, hcle_reveal: &[u8; 32]) -> [u8; 32] {
         crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
+            b"BDLM_BLOCK_CONTEXT_ENTROPY_V2",
             previous_hash.as_bytes(),
-            vrf_output,
+            hcle_reveal.as_slice(),
         ])
     }
 
@@ -5750,28 +5744,33 @@ impl Blockchain {
         })
     }
 
-    /// Run the aggregation side of this node using `signer_seed` (a 32-byte
-    /// FIPS 204 ML-DSA-87 seed): from here on a signed quantum-safe transaction
-    /// handed to `add_transaction` goes to the object pool instead of being
-    /// refused, and the block producer carries the frames the pool yields.
+    /// Run the aggregation side of this node, attesting its ticks with the
+    /// LMS aggregator `key`: from here on a transaction that arrives with a
+    /// proof object (`receive_object`) goes to the object pool with it, and
+    /// the block producer carries the frames the pool yields.
     ///
     /// Returns the tick interval in milliseconds when the node runs it, and
     /// `None` otherwise: only a chain whose genesis turned the layer on has
     /// an aggregation side.
-    pub fn enable_aggregator(&mut self, signer_seed: zeroize::Zeroizing<[u8; 32]>) -> Option<u64> {
+    pub fn enable_aggregator(
+        &mut self,
+        key: crate::aggregation::agg_key::AggregatorKey,
+    ) -> Option<u64> {
         let params = self.aggregation_params();
         self.agg_node = crate::aggregation::node::AggNode::new(
             &params,
             self.chain_id,
-            signer_seed,
+            key,
             &self.state.scheme_registry,
         );
         self.agg_node.as_ref().map(|_| params.tick_ms)
     }
 
-    /// An object arrived with the transaction it authorizes: from a peer on
-    /// `agg/object`, or from `add_transaction` for a transaction signed
-    /// here. Returns whether the pair is new to this node.
+    /// An object arrived with the transaction that uses its claim, from a
+    /// peer on `agg/object` or from a wallet of this node: the claimed
+    /// transaction of a program account with the proof of its program, or an
+    /// inline-signed transaction with the object of one of the claims it
+    /// refers to. Returns whether the object is new to this node.
     ///
     /// The transaction is checked against the state as the next one of its
     /// sender, behind the claimed transactions that already wait; the pool
@@ -5786,10 +5785,30 @@ impl Blockchain {
         tx: Transaction,
     ) -> Result<bool, crate::aggregation::node::ObjectRefusal> {
         use crate::aggregation::node::ObjectRefusal;
+        use crate::core::account::TxAuthority;
         let Some(node) = self.agg_node.as_ref() else {
             return Err(ObjectRefusal::NoAggregator);
         };
-        node.check_form(&envelope, &tx)?;
+        // Only a program account has a claim that stands for its witness.
+        // Every other sender signs inline under its account policy; such a
+        // transaction comes here only when it refers to claims, with the
+        // object of one of them.
+        let auth_program_hash = self.state.auth_program_hash(&tx.from);
+        let authority = if tx.is_claimed() {
+            if auth_program_hash.is_none() {
+                return Err(ObjectRefusal::NotTheClaimedForm);
+            }
+            node.check_form_for(&envelope, &tx, auth_program_hash)?;
+            TxAuthority::ClaimChecked
+        } else {
+            node.check_ref_form(&envelope, &tx)?;
+            // The witness is the sender's own to get right: a forged one
+            // blames the peer that relayed it.
+            if !tx.verify_in(&self.state.scheme_registry) {
+                return Err(ObjectRefusal::BadWitness);
+            }
+            TxAuthority::Inline
+        };
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -5799,7 +5818,12 @@ impl Blockchain {
         crate::execution::executor::check_transaction_features(self.chain_id, &tx.tx_type)
             .map_err(|error| ObjectRefusal::Transaction(error.message().to_string()))?;
         if node.holds(&tx.signing_hash()) {
-            return Ok(false);
+            // The transaction is held: this is the object of another of its
+            // claims.
+            return match self.agg_node.as_mut() {
+                Some(node) => node.attach_claim_ref(envelope, &self.state.scheme_registry),
+                None => Err(ObjectRefusal::NoAggregator),
+            };
         }
         let (expected_nonce, reserved) = node.projected(&tx.from, self.state.get_nonce(&tx.from));
         let spendable = self
@@ -5809,30 +5833,17 @@ impl Blockchain {
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_context(
-                &tx,
-                expected_nonce,
-                spendable,
-                crate::core::account::TxAuthority::ClaimChecked,
-            )
+            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
-        if let Some(program_hash) = self.state.auth_program_hash(&tx.from) {
-            let Some(domain) = crate::aggregation::chain::claim_domain(self.chain_id) else {
-                return Err(ObjectRefusal::NoAggregator);
-            };
-            let expected = crate::aggregation::chain::account_claim_for(&tx, Some(program_hash))
-                .map(|c| c.digest(domain));
-            if tx.auth_claim != expected {
-                return Err(ObjectRefusal::Transaction(
-                    "program account auth_claim does not match registered auth_program_hash".into(),
-                ));
+        let registry = &self.state.scheme_registry;
+        match (self.agg_node.as_mut(), authority) {
+            (Some(node), TxAuthority::ClaimChecked) => {
+                node.admit_with_auth(envelope, tx, auth_program_hash, registry)
             }
-        }
-        match self.agg_node.as_mut() {
-            Some(node) => node.admit(envelope, tx, &self.state.scheme_registry),
-            None => Err(ObjectRefusal::NoAggregator),
+            (Some(node), TxAuthority::Inline) => node.admit_inline(envelope, tx, registry),
+            (None, _) => Err(ObjectRefusal::NoAggregator),
         }
     }
 
@@ -5923,11 +5934,6 @@ impl Blockchain {
     /// they were committed: their frames are done and the claimed
     /// transactions they spent leave the store.
     fn aggregation_after_commit(&mut self, from: usize) {
-        if self.aggregation_params().mode == crate::aggregation::params::AggMode::Shadow {
-            for block in self.chain.iter().skip(from) {
-                let _ = self.shadow_auditor.audit_block(block);
-            }
-        }
         let Some(node) = self.agg_node.as_mut() else {
             return;
         };
@@ -6083,7 +6089,7 @@ impl Blockchain {
         let set_block_context = |s: &mut crate::core::account::AccountState| {
             s.current_block_height = self.chain.len() as u64;
             s.current_block_unix_secs = Self::block_timestamp_secs(block_timestamp_ms);
-            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[]);
+            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[0u8; 32]);
         };
         set_block_context(&mut temp_state);
         let mut included = std::collections::HashSet::new();
@@ -6475,12 +6481,12 @@ impl Blockchain {
     /// open it never passed consensus validation, so a mismatch here refuses
     /// the block rather than leaving the commitment behind the chain.
     fn apply_hcle_reveal(state: &mut AccountState, block: &Block) -> Result<(), String> {
-        // A block with no election proof comes from an engine without leader
+        // A block with no reveal comes from an engine without leader
         // election (PoA, BFT); PoS validation requires the reveal.
         let Some(producer) = block
             .producer
             .as_ref()
-            .filter(|_| !block.vrf_proof.is_empty())
+            .filter(|_| block.hcle_reveal != [0u8; 32])
         else {
             return Ok(());
         };
@@ -6493,8 +6499,7 @@ impl Blockchain {
         if registration.at_epoch(block.epoch).is_none() {
             return Ok(());
         }
-        let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice())
-            .map_err(|_| "HCLE producer block carries no 32-byte reveal".to_string())?;
+        let reveal = block.hcle_reveal;
         match registration.apply(block.epoch, &reveal) {
             Ok(true) => {
                 // The reveal feeds the epoch seed two epochs on.
@@ -6662,7 +6667,7 @@ impl Blockchain {
         next_state.current_block_height = block.index;
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         next_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         // The lock rule reads the parent's post-state, the state the lock
         // leader signed against, so it runs before the block's transactions.
         Self::apply_block_lock(&mut next_state, block, preceding_chain)?;
@@ -7101,9 +7106,10 @@ impl Blockchain {
             parent_lock.as_ref(),
             next_sets.as_ref(),
         );
-        if fields
-            .lane_flags
-            .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
+        if self.state.settlement.ldf.locks_active()
+            && fields
+                .lane_flags
+                .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
         {
             let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
             let parent_slot = self.chain.last().map_or(0, |p| p.slot);
@@ -7311,19 +7317,6 @@ impl Blockchain {
     }
 
     pub fn add_transaction(&mut self, transaction: Transaction) -> Result<(), String> {
-        // With the aggregation side running, a signed quantum-safe
-        // transaction is an object: its signature goes to the pool and the
-        // transaction waits there, without it, for a frame.
-        if self.agg_node.is_some() {
-            if let Some((claimed, envelope)) =
-                crate::aggregation::chain::claim_signature(&transaction)
-            {
-                return self
-                    .submit_object(envelope, claimed)
-                    .map(|_| ())
-                    .map_err(|e| format!("Invalid transaction: {e}"));
-            }
-        }
         self.validate_pool_transaction(&transaction)
             .map_err(|e| format!("Invalid transaction: {e}"))?;
 
@@ -7781,7 +7774,7 @@ impl Blockchain {
         temp_state.current_block_height = block.index;
         temp_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         temp_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         for (i, tx) in block.transactions.iter().enumerate() {
             if tx.chain_id != block.chain_id {
                 return Err(format!(
@@ -8148,7 +8141,7 @@ impl Blockchain {
             projected.current_block_height = block.index;
             projected.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
             projected.current_block_entropy =
-                Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+                Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
             for (tx_index, transaction) in block.transactions.iter().enumerate() {
                 if transaction.chain_id != self.chain_id {
                     return Err(format!(
@@ -9054,7 +9047,7 @@ impl Blockchain {
         snapshot_state.mark_all_accounts_dirty();
         snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         snapshot_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         self.state = snapshot_state;
         self.finalized_height = snapshot.finalized_height;
         self.finalized_hash = snapshot.finalized_hash;
@@ -9148,7 +9141,7 @@ impl Blockchain {
         v2_state.mark_all_accounts_dirty();
         v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         v2_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         self.state = v2_state;
         self.finalized_height = v2.finalized_height;
         self.finalized_hash = v2.finalized_hash.clone();
@@ -11296,7 +11289,6 @@ impl Clone for Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
-            shadow_auditor: self.shadow_auditor.clone(),
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: self.metrics.clone(),
             pq_source: self.pq_source.clone(),
@@ -11872,9 +11864,9 @@ mod tests {
     fn block_entropy_follows_previous_hash_and_vrf() {
         let base = AccountState::new();
         let mut block_a = Block::new_with_chain_id(1, "ab".repeat(32), Vec::new(), 1337);
-        block_a.vrf_output = vec![1u8; 32];
+        block_a.domain_digest = vec![1u8; 32];
         let mut block_b = block_a.clone();
-        block_b.vrf_output = vec![2u8; 32];
+        block_b.domain_digest = vec![2u8; 32];
 
         let mut state_a =
             Blockchain::apply_block_effects(&base, &block_a, &[], &Default::default())
@@ -11886,7 +11878,7 @@ mod tests {
         let expected = crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
             block_a.previous_hash.as_bytes(),
-            &block_a.vrf_output,
+            &block_a.domain_digest,
         ]);
         assert_eq!(state_a.current_block_entropy, expected);
         assert_ne!(state_a.current_block_entropy, state_b.current_block_entropy);
@@ -12453,7 +12445,6 @@ mod tests {
 
         let alice_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let alice_key = alice_keys.sig_key.clone();
-        let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
         let alice_bls = alice_keys.bls_key.as_ref().unwrap();
         let alice_bls_pub = alice_bls.public_key.clone();
         let alice_pub = Address::from(alice_key.public_key_bytes());
@@ -12472,7 +12463,6 @@ mod tests {
         blockchain.state.validators.clear();
         blockchain.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub.clone();
             v.pop_signature = alice_bls_pop.clone();
             v.lane_key = alice_pq_pub.clone();
@@ -12516,7 +12506,6 @@ mod tests {
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain2.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub;
             v.pop_signature = alice_bls_pop;
             v.lane_key = alice_pq_pub;
@@ -13933,12 +13922,8 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     // Configured DoubleSign ratio).
     let alice_keys = ValidatorKeys::generate().unwrap();
     let alice_key = alice_keys.sig_key.clone();
-    let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
     let alice_pub = Address::from(alice_key.public_key_bytes());
     blockchain.state.add_validator(alice_pub, 10_000);
-    if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-        v.vrf_public_key = alice_vrf_pub;
-    }
 
     let mut b1 = Block::new(10, "prev".into(), vec![]);
     b1.producer = Some(alice_pub);
@@ -15086,7 +15071,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x66; 32], 5)
@@ -15147,7 +15131,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         // A validator without a lane key is not consensus ready and never

@@ -56,13 +56,8 @@ pub const SIGNATURE_VERSION_V9: u32 = 9;
 /// an active or migratable profile.
 pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 
-/// Wire-level owner/signature cap for V6 threshold authorizations, kept
-/// available even when the `wallet-ml-dsa` verifier backend is disabled.
+/// Wire-level owner/signature cap for V6 threshold authorizations.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
-
-#[cfg(feature = "wallet-ml-dsa")]
-const _: [(); MAX_V6_THRESHOLD_OWNERS] =
-    [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
 
 /// The address of a multisig account: the ML-DSA profile, owner set and threshold.
 ///
@@ -456,12 +451,19 @@ impl RelayerExternalResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusKeyRegistration {
     pub scheme_id: String,
-    pub vrf_public_key: Vec<u8>,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     /// The validator's lane A key ([`crate::consensus::ldf::sig::LaneKey`],
     /// a BPQS SHAKE-256 epoch-tree root), in its canonical encoding.
     pub lane_key: Vec<u8>,
+    /// The head of the validator's lane A HCLE chain: the commitment its
+    /// first reveal must open. It elects the validator for slots and feeds
+    /// the epoch seed.
+    #[serde(default)]
+    pub hcle_commitment: [u8; 32],
+    /// The number of links of that chain.
+    #[serde(default)]
+    pub hcle_length: u64,
 }
 
 impl ConsensusKeyRegistration {
@@ -473,11 +475,17 @@ impl ConsensusKeyRegistration {
                 self.scheme_id
             ));
         }
-        if self.vrf_public_key.iter().all(|&b| b == 0) {
-            return Err("VRF public key must not be the identity element".into());
+        if self.hcle_commitment == [0u8; 32] {
+            return Err("the HCLE anchor must not be all zero".into());
         }
-        schnorrkel::PublicKey::from_bytes(&self.vrf_public_key)
-            .map_err(|_| "VRF public key must be a valid 32-byte Ristretto key".to_string())?;
+        if self.hcle_length == 0
+            || self.hcle_length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
+        {
+            return Err(format!(
+                "the HCLE chain length {} is out of range",
+                self.hcle_length
+            ));
+        }
         let entry = crate::chain::finality::ValidatorEntry {
             address: validator,
             stake: 0,
@@ -1097,92 +1105,6 @@ impl Transaction {
         )
     }
 
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_delegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Delegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_undelegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Undelegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_withdraw_delegation(
-        from: Address,
-        validator: Address,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::WithdrawDelegation { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_validator_commission(
-        from: Address,
-        commission_ppm: u32,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::SetValidatorCommission { commission_ppm },
-        )
-    }
-
     #[must_use]
     pub fn new_consensus_key_registration(
         from: Address,
@@ -1499,8 +1421,8 @@ impl Transaction {
     }
     /// Sign with a legacy Ed25519 keypair. Produces a V4 transaction whose
     /// `from` is the 32-byte Ed25519 public key. Retained so existing
-    /// validator/test helpers continue to work; new user-facing wallets use
-    /// [`Transaction::sign_v5`].
+    /// validator/test helpers continue to work; wallets sign with
+    /// [`Transaction::sign_v9`].
     pub fn sign(&mut self, keypair: &KeyPair) {
         let expected_from = Address::from(keypair.public_key_bytes());
         if self.from != expected_from {
@@ -1516,69 +1438,6 @@ impl Transaction {
         let signing_hash = self.signing_hash();
         let signature = keypair.sign(&signing_hash);
         self.signature = Some(signature.to_vec());
-        self.hash = self.calculate_hash();
-    }
-
-    /// Legacy V5 compatibility wrapper. The raw-wallet keypair is inert and
-    /// V5 transactions are rejected by admission; this writes only the invalid
-    /// all-zero signature sentinel. Use [`Self::sign_v9`] for AuthPolicy.
-    pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
-        let pubkey = keypair.public_key_bytes();
-        let expected_from = keypair.address();
-        if self.from != expected_from {
-            debug!(
-                "Warning: TX.from ({}) doesn't match ML-DSA-87 keypair address ({})",
-                self.from, expected_from
-            );
-        }
-        // Version and key go in before the signing hash is taken: both the
-        // preimage and the domain tag carry the version, so a transaction that
-        // arrives here with a V4 or V6 marker would otherwise be signed under
-        // the wrong domain and then relabelled V5, which `verify` rejects.
-        self.signature_version = SIGNATURE_VERSION_V5;
-        self.signer_public_key = pubkey.to_vec();
-        // A V5 transaction carries no multisig authorization: `verify`
-        // refuses one. A stale V6 authorization left here would enter the
-        // preimage and produce a transaction that can never verify.
-        self.authorization = None;
-        let signing_hash = self.signing_hash();
-        let signature = keypair.sign(crate::crypto::ctx::TX_V5, &signing_hash);
-        self.signature = Some(signature.to_vec());
-        self.hash = self.calculate_hash();
-    }
-    /// Legacy V6 compatibility wrapper. Standalone ML-DSA-87 multisig is
-    /// outside AuthPolicy; the inert signer writes invalid zero sentinels and
-    /// admission rejects every non-genesis V6 transaction.
-    pub fn sign_v6(
-        &mut self,
-        owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
-        threshold: usize,
-        signers: &[&crate::crypto::primitives::WalletKeyPair],
-    ) {
-        self.from = multisig_address(owners, threshold);
-        self.signature = None;
-        self.signer_public_key = Vec::new();
-        self.signature_version = SIGNATURE_VERSION_V6;
-        self.authorization = Some(MultisigAuthorizationV6 {
-            scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-            owners: owners.iter().map(|o| o.to_vec()).collect(),
-            threshold: u32::try_from(threshold).unwrap_or(u32::MAX),
-            signatures: Vec::new(),
-        });
-        self.hash = self.calculate_hash();
-        let signing_hash = self.signing_hash();
-        let signatures = signers
-            .iter()
-            .map(|kp| {
-                (
-                    kp.public_key_bytes().to_vec(),
-                    kp.sign(crate::crypto::ctx::TX_V6, &signing_hash).to_vec(),
-                )
-            })
-            .collect();
-        if let Some(auth) = &mut self.authorization {
-            auth.signatures = signatures;
-        }
         self.hash = self.calculate_hash();
     }
 
@@ -1735,8 +1594,9 @@ impl Transaction {
     }
 
     /// Put a witness back on a body.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn attach_witness(&mut self, witness: TxWitness) {
+    /// Test fixture: blocks keep their witnesses; pruned bodies are not re-signed.
+    #[cfg(test)]
+    pub(crate) fn attach_witness(&mut self, witness: TxWitness) {
         self.signer_public_key = witness.signer_public_key;
         self.signature = if witness.signature.is_empty() {
             None
@@ -1751,6 +1611,7 @@ impl Transaction {
     /// Verify under the scheme statuses of a fresh genesis. Every path that
     /// decides on behalf of a chain calls [`Self::verify_in`] with the
     /// chain-state registry.
+    #[cfg(test)]
     #[must_use]
     pub fn verify(&self) -> bool {
         self.verify_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
@@ -1836,6 +1697,7 @@ impl Transaction {
         }
     }
 
+    #[cfg(test)]
     pub fn is_valid(&self) -> bool {
         if !self.verify() {
             return false;
@@ -1905,7 +1767,6 @@ impl Transaction {
                     return false;
                 }
                 if registration.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1
-                    || registration.vrf_public_key.len() != 32
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
                     || registration.lane_key.is_empty()
@@ -2579,20 +2440,16 @@ mod tests {
     }
 
     /// A V4 (Ed25519) signature verifies only against `from` read as an
-    /// Ed25519 public key; a V5 account's `from` is a key hash, so no V4
-    /// signature spends it.
-    // `WalletKeyPair` only exists with the (default-on) `wallet-ml-dsa`
-    // feature; without it this test does not compile.
-    #[cfg(feature = "wallet-ml-dsa")]
+    /// Ed25519 public key; a policy account's `from` is the Address V4 hash
+    /// of its first policy, so no V4 signature spends it.
     #[test]
-    fn a_v4_signature_cannot_spend_a_v5_account() {
-        let wallet = crate::crypto::primitives::WalletKeyPair::generate();
+    fn a_v4_signature_cannot_spend_a_policy_account() {
+        let account = Address::from(crate::crypto::auth_policy::address_v4(&[0x5A; 32]));
         let ed = KeyPair::generate().unwrap();
-        let mut tx =
-            Transaction::new_with_fee(wallet.address(), test_addr_from_byte(7u8), 5, 1, 0, vec![]);
+        let mut tx = Transaction::new_with_fee(account, test_addr_from_byte(7u8), 5, 1, 0, vec![]);
         tx.sign(&ed);
         assert_eq!(tx.signature_version, SIGNATURE_VERSION_V4);
-        assert_eq!(tx.from, wallet.address(), "the account under attack");
+        assert_eq!(tx.from, account, "the account under attack");
         assert!(
             !tx.verify(),
             "an Ed25519 key cannot sign for a key-hash address"
@@ -3000,7 +2857,6 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
     match seat {
         Some(seat) => {
             put_u8(out, 1);
-            put_bytes(out, &seat.vrf_key);
             put_bytes(out, &seat.lane_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
@@ -3031,6 +2887,7 @@ fn encode_identity_tx(tx: &crate::registry::IdentityTx, out: &mut Vec<u8>) {
             match consent {
                 Some(consent) => {
                     put_u8(out, 1);
+                    put_fixed(out, consent.account.as_bytes());
                     put_bytes(out, &consent.public_key);
                     put_bytes(out, &consent.signature);
                 }
@@ -3051,6 +2908,7 @@ fn encode_identity_tx(tx: &crate::registry::IdentityTx, out: &mut Vec<u8>) {
             put_fixed(out, new_key);
             put_u64(out, approvals.len() as u64);
             for approval in approvals {
+                put_fixed(out, approval.account.as_bytes());
                 put_bytes(out, &approval.public_key);
                 put_bytes(out, &approval.signature);
             }
@@ -3097,7 +2955,7 @@ fn encode_identity_record(record: &crate::registry::IdentityRecord, out: &mut Ve
         put_u8(
             out,
             match method.kind {
-                crate::registry::MethodKind::MlDsa87 => 0,
+                crate::registry::MethodKind::AccountPolicy => 0,
             },
         );
         match method.revoked_at {
@@ -3317,10 +3175,11 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         }
         TransactionType::RegisterConsensusKeys(registration) => {
             put_string(out, &registration.scheme_id);
-            put_bytes(out, &registration.vrf_public_key);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
             put_bytes(out, &registration.lane_key);
+            put_fixed(out, &registration.hcle_commitment);
+            put_u64(out, registration.hcle_length);
         }
         TransactionType::NftBoost { nft_id, amount } => {
             put_u64(out, *nft_id);
@@ -6699,7 +6558,7 @@ mod v29_signing_tests {
             subject: test_addr_from_byte(1u8),
             methods: vec![VerificationMethod {
                 key_id: [7u8; 32],
-                kind: MethodKind::MlDsa87,
+                kind: MethodKind::AccountPolicy,
                 revoked_at: None,
             }],
             credential_root: None,
@@ -6721,6 +6580,7 @@ mod v29_signing_tests {
             expires_at: Some(20),
         };
         let base_approval = GuardianApproval {
+            account: test_addr_from_byte(6u8),
             public_key: vec![4u8; 8],
             signature: vec![5u8; 9],
         };
@@ -6758,7 +6618,7 @@ mod v29_signing_tests {
         let mut r = base_record.clone();
         r.methods.push(VerificationMethod {
             key_id: [9u8; 32],
-            kind: MethodKind::MlDsa87,
+            kind: MethodKind::AccountPolicy,
             revoked_at: None,
         });
         assert_ne!(base_register, hash_of(register(r)), "methods count");
@@ -6907,6 +6767,17 @@ mod v29_signing_tests {
             )),
             "new_key"
         );
+        let mut other_account = base_approval.clone();
+        other_account.account = test_addr_from_byte(7u8);
+        assert_ne!(
+            base_recover,
+            hash_of(recover(
+                test_addr_from_byte(1u8),
+                [9u8; 32],
+                vec![other_account]
+            )),
+            "approval account"
+        );
         let mut other_key = base_approval.clone();
         other_key.public_key = vec![4u8; 9];
         assert_ne!(
@@ -7006,16 +6877,17 @@ mod v29_signing_tests {
     fn consensus_key_payload_is_canonically_signed() {
         let registration = ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: vec![1; 32],
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
             lane_key: vec![4; 64],
+            hcle_commitment: [5; 32],
+            hcle_length: 4096,
         };
         let mut tx = signed_variant(TransactionType::RegisterConsensusKeys(registration));
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {
             unreachable!();
         };
-        keys.vrf_public_key[0] ^= 1;
+        keys.hcle_commitment[0] ^= 1;
         assert!(!tx.verify());
     }
 

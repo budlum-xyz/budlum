@@ -159,14 +159,6 @@ crates/ai-inference/crates/ai-knowledge/src/redact.rs	fn	looks_secretish
 crates/ai-inference/crates/ai-knowledge/src/redact.rs	struct	RedactionReport
 crates/ai-inference/crates/ai-knowledge/src/redact.rs	struct	RedactionResult
 crates/ai-inference/crates/ai-ops/src/cli.rs	const	HELP
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	infer_facility
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	infer_severity
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	parse_nginx_line
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	parse_syslog_line
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	pri_facility_severity
-crates/ai-inference/crates/ai-ops/src/logparse.rs	fn	severity_name
-crates/ai-inference/crates/ai-ops/src/logparse.rs	struct	NginxAccessLine
-crates/ai-inference/crates/ai-ops/src/logparse.rs	struct	SyslogEvent
 crates/ai-inference/crates/ai-serve/src/chain.rs	struct	NotConnected
 crates/ai-inference/crates/ai-serve/src/config.rs	enum	ServeEngine
 crates/ai-inference/crates/ai-serve/src/config.rs	fn	assert_consensus_ready
@@ -823,8 +815,6 @@ src/sharding/mod.rs	struct	ShardId
 src/persistence/db.rs	fn	apply_migrations
 src/persistence/db.rs	fn	put_content
 src/persistence/db.rs	fn	recover_interrupted_commit
-src/persistence/state_trie.rs	fn	bulk_insert
-src/persistence/state_trie.rs	fn	root_ref
 src/persistence/pruning.rs	fn	archive_node_default
 src/persistence/pruning.rs	fn	full_node_default
 src/tokenomics/mod.rs	const	BUD_DECIMALS

@@ -59,7 +59,6 @@ use super::stark::{StarkBackend, STARK_PARAMETER_SET};
 use crate::core::chain_config::epoch_len_for_chain_id;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
-use zeroize::Zeroizing;
 
 /// Maximum number of external domains aggregated inside a single `ULP-1` circuit.
 pub const MAX_ULP_DOMAINS: usize = 6;
@@ -157,10 +156,10 @@ impl UlpDomainKind {
     }
 
     /// Returns whether a domain of this consensus family remains sound under an
-    /// active CRQC Frost Alarm emergency given whether it carried a verified
+    /// active quantum canary alarm given whether it carried a verified
     /// verified, approved post-quantum or hash-STARK attestation.
     ///
-    /// Every family fails closed under Frost Alarm unless `pq_attested` is
+    /// Every family fails closed under the canary alarm unless `pq_attested` is
     /// `true`: hash-work, recursive hash-STARK, validity-rollup, and hybrid
     /// committee domains (`TendermintBft`, `EthereumSync`,
     /// `DagBft`, `BasedPreconf`, `TonCatchain`, `StellarScp`, `RestakingAvs`,
@@ -1034,9 +1033,9 @@ pub struct UniversalLightProofBundle {
     pub all_pq_attested: bool,
     /// Maximum per-domain outflow in basis points (`<= MAX_ULP_OUTFLOW_BPS`).
     pub max_outflow_bps: u16,
-    /// In-circuit Poseidon256 `input_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `input_hash` (four-limb digest) of `Claim::Prog`.
     pub input_hash: Hash32,
-    /// In-circuit Poseidon256 `output_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `output_hash` (four-limb digest) of `Claim::Prog`.
     pub output_hash: Hash32,
     /// Merkle root of `master_frame.claims` for `O(log C)` claim-inclusion checks.
     pub claims_merkle_root: Hash32,
@@ -1138,7 +1137,7 @@ pub fn prove_universal_light_proof(
     settlement_epoch: u64,
     hub_checkpoint_root: Hash32,
     snapshots: &[UlpDomainSnapshot],
-    aggregator_seed: &Hash32,
+    aggregator: &TickCtx,
     tick_number: u64,
     registry: &SchemeStatusRegistry,
 ) -> Result<
@@ -1315,10 +1314,13 @@ pub fn prove_universal_light_proof(
         FrameLimits::from(&default_params),
         STARK_PARAMETER_SET,
     );
-    let ctx = TickCtx::from_seed(compiled.hub_chain_id, Zeroizing::new(*aggregator_seed))
-        .map_err(|e| UlpError::MasterProof(format!("TickCtx::from_seed: {e}")))?;
+    if aggregator.domain != compiled.hub_chain_id {
+        return Err(UlpError::MasterProof(String::from(
+            "the aggregator context names another domain than the hub",
+        )));
+    }
     let master_frame = backend
-        .prove_tick(&ctx, &items)
+        .prove_tick(aggregator, &items)
         .map_err(|e: AggError| UlpError::MasterProof(e.to_string()))?;
     let master_frame_bytes = master_frame.encode().len();
 
@@ -1738,7 +1740,11 @@ mod modern_domain_kind_tests {
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
 
         // Hub checkpoint height 25 on devnet (epoch length 10) -> canonical epoch 2.
@@ -1752,7 +1758,7 @@ mod modern_domain_kind_tests {
             expected_epoch,
             hub_root,
             &snapshots,
-            &seed,
+            &ctx,
             12,
             &registry,
         )
@@ -1865,10 +1871,14 @@ mod modern_domain_kind_tests {
 
         let compiled = compile_ulp_program(45_261, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
         let (bundle, sorted, _metrics) =
-            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots, &seed, 12, &registry)
+            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots, &ctx, 12, &registry)
                 .expect("prove real BudAir STARK over 6 modern consensus families");
         let verified = open_universal_light_proof(
             &bundle,
@@ -2164,12 +2174,16 @@ mod input_hash_binding_tests {
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
         const CHECKPOINT_HEIGHT: u64 = 25;
         let epoch = ulp_expected_settlement_epoch(45_262, CHECKPOINT_HEIGHT);
         let (bundle, _sorted, _metrics) = prove_universal_light_proof(
-            &compiled, epoch, hub_root, &snapshots, &seed, 12, &registry,
+            &compiled, epoch, hub_root, &snapshots, &ctx, 12, &registry,
         )
         .expect("prove ULP-1");
         (bundle, compiled.program_hash, hub_root, epoch, registry)

@@ -3,7 +3,7 @@
 //! `PoH` orders events via a sequential domain-separated SHA-256 hash chain.
 //! Each tick hashes `BDLM_POH_TICK_V1 || prev_hash || step_index`. Proposals
 //! bind their `(start_count, steps, end_hash)` witness into the block's
-//! hash-covered `vrf_proof` and `vrf_output` fields without mutating canonical
+//! hash-covered `domain_witness` and `domain_digest` fields without mutating canonical
 //! state; `validate_block` fails closed unless the witness verifies against a
 //! canonical checkpoint, and `record_block` commits the verified transition
 //! once (idempotently).
@@ -74,29 +74,29 @@ fn encode_poh_witness(start_count: u64, steps: u64) -> Vec<u8> {
 }
 
 fn decode_poh_witness(block: &Block) -> Result<(u64, u64, [u8; 32]), ConsensusError> {
-    if block.vrf_proof.len() != POH_WITNESS_LEN || block.vrf_output.len() != 32 {
+    if block.domain_witness.len() != POH_WITNESS_LEN || block.domain_digest.len() != 32 {
         return Err(ConsensusError(
             "PoH block missing commitment-bound PoH witness".into(),
         ));
     }
-    let Some(magic) = block.vrf_proof.get(0..8) else {
+    let Some(magic) = block.domain_witness.get(0..8) else {
         return Err(ConsensusError("PoH witness header truncated".into()));
     };
     if magic != POH_WITNESS_MAGIC {
         return Err(ConsensusError("PoH witness magic mismatch".into()));
     }
     let start_bytes: [u8; 8] = block
-        .vrf_proof
+        .domain_witness
         .get(8..16)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoH witness start_count truncated".into()))?;
     let step_bytes: [u8; 8] = block
-        .vrf_proof
+        .domain_witness
         .get(16..24)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoH witness steps truncated".into()))?;
     let end_hash: [u8; 32] = block
-        .vrf_output
+        .domain_digest
         .as_slice()
         .try_into()
         .map_err(|_| ConsensusError("PoH witness end_hash must be 32 bytes".into()))?;
@@ -284,8 +284,8 @@ impl ConsensusEngine for PohEngine {
         for offset in 0..steps {
             end_hash = poh_step(&end_hash, start_count + offset);
         }
-        block.vrf_output = end_hash.to_vec();
-        block.vrf_proof = encode_poh_witness(start_count, steps);
+        block.domain_digest = end_hash.to_vec();
+        block.domain_witness = encode_poh_witness(start_count, steps);
         block.hash = block.calculate_hash();
         Ok(())
     }
@@ -296,6 +296,13 @@ impl ConsensusEngine for PohEngine {
         chain: &[Block],
         _state: &AccountState,
     ) -> Result<(), ConsensusError> {
+        // A domain block has no HCLE election; a reveal here would be
+        // unvalidated input to the hash preimage.
+        if block.hcle_reveal != [0u8; 32] {
+            return Err(ConsensusError(
+                "A domain block carries no HCLE reveal".into(),
+            ));
+        }
         let calculated_hash = block.calculate_hash();
         if block.hash != calculated_hash {
             return Err(ConsensusError(format!(
@@ -598,7 +605,7 @@ mod tests {
         engine
             .prepare_block(&mut forged, &AccountState::new())
             .expect("prepare");
-        forged.vrf_output = vec![0xAA; 32];
+        forged.domain_digest = vec![0xAA; 32];
         forged.hash = forged.calculate_hash();
         assert!(engine
             .validate_block(&forged, &[], &AccountState::new())
@@ -650,8 +657,8 @@ mod tests {
         // Replay b1's step-0 witness into b2 with valid timestamp and parent link: must be refused.
         let mut replayed = make_block(2, &b1.hash);
         replayed.timestamp = b1.timestamp.saturating_add(1);
-        replayed.vrf_proof = b1.vrf_proof.clone();
-        replayed.vrf_output = b1.vrf_output.clone();
+        replayed.domain_witness = b1.domain_witness.clone();
+        replayed.domain_digest = b1.domain_digest.clone();
         replayed.hash = replayed.calculate_hash();
         assert!(engine
             .validate_block(&replayed, std::slice::from_ref(&b1), &AccountState::new())
@@ -740,8 +747,8 @@ mod tests {
         }
         let mut overlap = make_block(2, &b1.hash);
         overlap.timestamp = b1.timestamp + 1;
-        overlap.vrf_output = h.to_vec();
-        overlap.vrf_proof = encode_poh_witness(4, 12);
+        overlap.domain_digest = h.to_vec();
+        overlap.domain_witness = encode_poh_witness(4, 12);
         overlap.hash = overlap.calculate_hash();
         let err = engine.record_block(&overlap, None).unwrap_err();
         assert!(err.0.contains("does not continue canonical head"));

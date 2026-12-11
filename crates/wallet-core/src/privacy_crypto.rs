@@ -1,5 +1,8 @@
 //! Field-native Poseidon helpers matching in-repo `budzero/bud-vm`.
 //!
+//! WIRING: library - wallet-side note helpers; private transfers are closed
+//! on the chain, so no node path calls them.
+//!
 //! The permutation is not written here. It is the Poseidon parameter set
 //! (Goldilocks, width 12, 8 full and 22 partial rounds, capacity 4), defined once in
 //! `budlum-note-packing` and read by `budzero/bud-vm`, by the `budzero/bud-proof` AIR
@@ -50,7 +53,7 @@ pub fn privacy_commit(amount: u64, blinding: u64, recipient_tag: u64) -> u64 {
     poseidon4_hash3(amount, blinding, recipient_tag)
 }
 
-/// Nullifier = Poseidon2(secret, DOMAIN_NULLIFIER)
+/// Nullifier = Poseidon(secret, DOMAIN_NULLIFIER), the two-input compression.
 #[must_use]
 pub fn privacy_nullifier(secret: u64) -> u64 {
     poseidon4_hash(secret, DOMAIN_NULLIFIER)

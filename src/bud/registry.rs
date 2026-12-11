@@ -3551,7 +3551,12 @@ impl BudRegistry {
         old_key: &ObjectKey,
         new_record: ObjectRecord,
         attestations: &[super::replace::ReplaceAttestation],
-        (chain_id, epoch, validator_keys): (u64, u64, &BTreeMap<Address, Vec<u8>>),
+        (chain_id, epoch, validator_keys, schemes): (
+            u64,
+            u64,
+            &BTreeMap<Address, Vec<u8>>,
+            &crate::crypto::scheme::SchemeStatusRegistry,
+        ),
     ) -> Result<ObjectKey, RegistryError> {
         let (sender, proposer_stake) = proposer;
         if self.tombstones.contains_key(old_key) {
@@ -3594,6 +3599,7 @@ impl BudRegistry {
             (&old_entry.record, &new_record),
             (&pg_full, validator_keys),
             attestations,
+            schemes,
         )
         .map_err(RegistryError::BadReplacement)?;
 
@@ -7101,8 +7107,6 @@ mod tests {
     #[test]
     fn bind_nft_refuses_pending_replacement_and_release_replaced_preserves_refs() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let old_up = upload(b"replace reference migration");
@@ -7122,7 +7126,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7140,6 +7144,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7219,8 +7224,6 @@ mod tests {
     #[test]
     fn dropping_expired_or_burned_dependent_clears_base_deps_and_unblocks_base_burn() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
@@ -7270,7 +7273,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7292,6 +7295,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     11,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7316,6 +7320,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     12,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7330,8 +7335,6 @@ mod tests {
     #[test]
     fn pending_replacement_enforces_base_dependencies_across_burn_transfer_and_detach() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
@@ -7353,7 +7356,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7376,6 +7379,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7426,8 +7430,6 @@ mod tests {
     #[test]
     fn pending_replacement_dependent_blocks_cross_owner_transfer() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(2);
@@ -7450,7 +7452,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7473,6 +7475,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7488,8 +7491,6 @@ mod tests {
         use super::super::keys::derive_object_content_key;
         use super::super::pipeline::prepare_sealed_upload;
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(3);
@@ -7512,7 +7513,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7534,6 +7535,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7557,8 +7559,6 @@ mod tests {
     #[test]
     fn a_takedown_cleans_unfinalized_replacement_and_blocks_ack_resurrection() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
@@ -7576,7 +7576,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7598,6 +7598,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7623,8 +7624,6 @@ mod tests {
     #[test]
     fn delete_object_retires_a_pending_replacement_with_base_dependents() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(4);
@@ -7643,7 +7642,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7665,6 +7664,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7691,8 +7691,6 @@ mod tests {
         use super::super::keys::derive_object_content_key;
         use super::super::pipeline::prepare_sealed_upload;
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(2);
@@ -7732,7 +7730,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7753,6 +7751,7 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 1,
                 &validator_keys,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
         )
         .unwrap();
@@ -7768,8 +7767,6 @@ mod tests {
     #[test]
     fn replace_object_rejects_already_replaced_commitment_preventing_cycles() {
         use super::super::replace::{sign_replace_attestation, ReplaceError};
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(3);
@@ -7784,7 +7781,7 @@ mod tests {
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -7806,6 +7803,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7825,6 +7823,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     2,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             ),
             Err(RegistryError::BadReplacement(
@@ -7837,8 +7836,6 @@ mod tests {
     #[test]
     fn renew_follows_finalized_and_pending_replacement_to_live_leaf() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let owner = addr(1);
@@ -7851,7 +7848,7 @@ mod tests {
             .map(|id| {
                 (
                     addr(id),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &addr(id)).unwrap(),
+                    crate::validators::operator_public_key(&addr(id)).unwrap(),
                 )
             })
             .collect();
@@ -7875,6 +7872,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7896,8 +7894,6 @@ mod tests {
     #[test]
     fn transfer_nft_reference_syncs_pending_predecessor_owner_and_blocks_old_delete() {
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut r = BudRegistry::with_full_custodians(4);
         let seller = addr(1);
@@ -7914,7 +7910,7 @@ mod tests {
             .map(|id| {
                 (
                     addr(id),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &addr(id)).unwrap(),
+                    crate::validators::operator_public_key(&addr(id)).unwrap(),
                 )
             })
             .collect();
@@ -7936,6 +7932,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -8533,14 +8530,12 @@ mod tests {
     }
 
     fn replace_keys() -> BTreeMap<Address, Vec<u8>> {
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         [10u8, 11, 12, 13]
             .into_iter()
             .map(|v| {
                 (
                     addr(v),
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect()
@@ -8568,6 +8563,7 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 epoch,
                 &replace_keys(),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
         )
     }

@@ -48,7 +48,6 @@ fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
     blockchain.state.validators.clear();
     let mut validator = Validator::new(pubkey, 1000);
     validator.active = true;
-    validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
     blockchain.state.validators.insert(pubkey, validator);
 
     let settlement = &mut blockchain.state.settlement;

@@ -76,8 +76,6 @@ pub const TX_V5: &[u8] = b"BDLM/TX/V5";
 pub const TX_V6: &[u8] = b"BDLM/TX/V6";
 /// Guardian vote on a wallet recovery proposal.
 pub const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
-/// TEE attestation binding.
-pub const TEE_V1: &[u8] = b"BDLM/TEE/V1";
 /// Private transfer authorization.
 pub const PRIVATE_TRANSFER_V1: &[u8] = b"BDLM/PRIVATE_TRANSFER/V1";
 /// Key file pairing probe and HSM key binding message.
@@ -104,8 +102,12 @@ pub const ADOPT_FOREIGN_V1: &[u8] = b"BDLM/ADOPT_FOREIGN/V1";
 /// AI answer proof bundle verification-level attestation signature.
 pub const APB_LEVEL_V1: &[u8] = b"BDLM/APB_LEVEL/V1";
 
-/// Universal Execution Layer transaction envelope (`UelTx`).
+/// Universal Execution Layer transaction envelope (`UelTx`), signed by the
+/// sender's account policy.
 pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
+/// A buyer's account-policy signature over a Data Market purchase
+/// (`data_market::PurchaseAuthorization`).
+pub const DATA_PURCHASE_V1: &[u8] = b"BDLM/DATA_PURCHASE/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
 pub const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
@@ -120,6 +122,41 @@ pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
 pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 /// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
 pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
+
+/// The only contexts ML-DSA-87 signs under. It is never a signature on its
+/// own: it is one part of an AND signature, either of an account policy
+/// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
+/// with Ed25519 ([`POA_V2`]).
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+    POA_V2,
+];
+
+/// The contexts an account policy signs under: transactions (native and
+/// UEL), the proof that a device controls the account (a phone binding
+/// itself to its owner), and the statements an account owner makes off the
+/// transaction path (adopting a foreign account, linking an address to an
+/// identity, a subject's consent to a credential or a guardian's approval of
+/// a DID recovery, an offline spend voucher, a Data Market purchase). The
+/// context is bound into every domain's signature, so a signature under one
+/// is never a signature under another.
+pub const ACCOUNT_POLICY: [&[u8]; 8] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+];
 
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
@@ -152,7 +189,6 @@ pub const EXTRAS: &[&[u8]] = &[
     TX_V5,
     TX_V6,
     GUARDIAN_V1,
-    TEE_V1,
     PRIVATE_TRANSFER_V1,
     KEY_BINDING_V1,
     BRIDGE_V1,
@@ -161,6 +197,7 @@ pub const EXTRAS: &[&[u8]] = &[
     ADOPT_FOREIGN_V1,
     APB_LEVEL_V1,
     UEL_TX_V1,
+    DATA_PURCHASE_V1,
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,
@@ -192,6 +229,17 @@ mod tests {
             seen.push(ctx);
         }
         assert_eq!(TABLE.len(), 20, "section 6.5 lists twenty contexts");
+    }
+
+    #[test]
+    fn every_account_policy_context_carries_the_ml_dsa_part() {
+        for ctx in ACCOUNT_POLICY {
+            assert!(is_registered(ctx));
+            assert!(ML_DSA_87_AND_ROLES.contains(&ctx));
+        }
+        for ctx in ML_DSA_87_AND_ROLES {
+            assert!(ACCOUNT_POLICY.contains(&ctx) || ctx == POA_V2);
+        }
     }
 
     #[test]

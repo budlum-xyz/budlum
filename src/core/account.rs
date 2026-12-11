@@ -27,7 +27,6 @@ pub const MAX_BASE_FEE: u64 = 1_000_000;
 pub const MIN_BLOCK_REWARD: u64 = 0;
 pub const MAX_BLOCK_REWARD: u64 = 10_000 * crate::tokenomics::BUD_UNIT;
 pub const GENESIS_BALANCE: u64 = 1_000_000_000;
-pub const UNBONDING_EPOCHS: u64 = 7;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnbondingEntry {
     pub address: Address,
@@ -515,8 +514,6 @@ pub struct Validator {
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     pub votes_against: u64,
     #[serde(default)]
-    pub vrf_public_key: Vec<u8>,
-    #[serde(default)]
     pub bls_public_key: Vec<u8>,
     #[serde(default)]
     pub pop_signature: Vec<u8>,
@@ -561,7 +558,6 @@ impl Validator {
             last_proposed_block: None,
             votes_for: 0,
             votes_against: 0,
-            vrf_public_key: Vec::new(),
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             lane_key: Vec::new(),
@@ -607,7 +603,7 @@ impl Validator {
         self.has_role(&roles::AI_OPERATOR)
     }
 
-    /// WIRING: unwired - kept as the `AccountState` view of a rule the chain
+    /// WIRING: library - kept as the `AccountState` view of a rule the chain
     /// enforces one layer down. Nothing on any production path calls this.
     ///
     /// The live cross-role sweep is
@@ -639,20 +635,20 @@ impl Validator {
         );
     }
 
-    /// Check if this validator has the minimum
-    /// Consensus keys required for mainnet block production and hybrid finality.
-    /// VRF, BLS, and PQ keys must all belong to the same validator stake set.
+    /// Whether this validator holds the consensus keys block production and
+    /// finality need: the BLS vote key and the lane A key, both bound to the
+    /// same validator stake set. Leader election needs the HCLE Chain
+    /// besides, registered on its own.
     #[must_use]
     pub fn has_consensus_keys(&self) -> bool {
-        !self.vrf_public_key.is_empty()
-            && !self.bls_public_key.is_empty()
-            && !self.lane_key.is_empty()
+        !self.bls_public_key.is_empty() && !self.lane_key.is_empty()
     }
 
     /// Full readiness gate for entering the active consensus set.
     ///
     /// This is stricter than `has_consensus_keys`: a validator must have
-    /// VRF + BLS + Proof-of-Possession before it can count toward quorum.
+    /// BLS + Proof-of-Possession and a lane key before it can count toward
+    /// quorum.
     #[must_use]
     pub fn is_consensus_ready(&self) -> bool {
         self.has_consensus_keys() && !self.pop_signature.is_empty()
@@ -678,15 +674,12 @@ impl Validator {
         .is_ok()
     }
 
-    /// Full readiness check - VRF + BLS + `PoP` signature.
+    /// Full readiness check - BLS + `PoP` signature + lane key.
     /// Mainnet validators MUST pass this check before participating in
     /// Consensus. Returns list of missing key types.
     #[must_use]
     pub fn missing_consensus_keys(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.vrf_public_key.is_empty() {
-            missing.push("vrf_public_key");
-        }
         if self.bls_public_key.is_empty() {
             missing.push("bls_public_key");
         }
@@ -755,8 +748,8 @@ pub struct AccountState {
     /// The scheme and suite statuses of this chain.
     ///
     /// Consensus state: every signature check that decides a block or a
-    /// transaction reads it (`crypto::pq::verify_in`), so a family the Frost
-    /// Alarm deprecated or disabled stops verifying in the same block on every
+    /// transaction reads it (`crypto::pq::verify_in`), so a family the quantum
+    /// canary alarm deprecated or disabled stops verifying in the same block on every
     /// node. Persisted through the snapshot's schema-11 field; the state root
     /// folds its commitment only when it differs from genesis, on the
     /// identity pattern, so every chain that never moved a status keeps the
@@ -962,8 +955,6 @@ pub struct AccountState {
     /// only once non-empty, so a chain that has never opened a proof task
     /// sees no root change from this field existing.
     pub proof_market: crate::settlement::ProofMarketState,
-    /// Unified cross-domain settlement, payment router, and output-bundle ledger.
-    pub unification: crate::unification::UnificationLedger,
 }
 /// Shared quantum-alarm intake gate for cross-domain message registration doors
 /// (`AccountState::register_relayed_cross_domain_message` and
@@ -1085,7 +1076,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
     /// # Errors
@@ -1159,7 +1149,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         };
         state.load_from_storage()?;
         Ok(state)
@@ -1243,7 +1232,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -1404,7 +1392,6 @@ impl AccountState {
             // restored rather than started fresh; a snapshot from before the
             // field existed restores as empty, which is what it was.
             proof_market: snapshot.proof_market.clone().unwrap_or_default(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -2158,12 +2145,7 @@ impl AccountState {
                 "AI inference layer operator has open inference or dispute obligations".into(),
             );
         }
-        // Same governance parameter as validator unbonding. Passing the
-        // Compile-time `UNBONDING_EPOCHS` pinned the RoleId(8) bond to 7 epochs
-        // No matter what governance voted, while `begin_unbonding` (used by every
-        // Other role) honoured `RegistryParams::unbonding_epochs`. Two roles
-        // Unbonding on two different schedules from one parameter is a bug, not
-        // A policy: call the parameter-reading entry point.
+        // One unbonding window for every role: the registry parameter.
         self.registry
             .begin_unbonding(*address, roles::AI_OPERATOR, self.epoch_index)
             .map_err(|error| error.to_string())
@@ -2369,13 +2351,12 @@ impl AccountState {
     pub fn consensus_validator_set_hash(&self, chain_id: u64) -> Result<String, String> {
         let validators = self.get_active_validators();
         let mut hasher = Sha3_256::new();
-        hasher.update(b"BDLM_CONSENSUS_VALIDATOR_SET_V1");
+        hasher.update(b"BDLM_CONSENSUS_VALIDATOR_SET_V2");
         hasher.update(chain_id.to_le_bytes());
         hasher.update((validators.len() as u64).to_le_bytes());
         for validator in validators {
             if !validator.is_consensus_ready()
                 || !validator.verify_pop_is_valid(chain_id)
-                || schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_err()
                 || !crate::consensus::ldf::sig::LaneKey::is_lane_a(&validator.lane_key)
             {
                 return Err(format!(
@@ -2391,7 +2372,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                Some(&validator.vrf_public_key),
                 &validator.bls_public_key,
                 &validator.pop_signature,
                 &validator.lane_key,
@@ -3947,12 +3927,11 @@ impl AccountState {
                     *new_quota_bytes,
                     *seq,
                 );
-                crate::crypto::pq::verify_in(
+                crate::crypto::service_key::verify_in(
                     &self.scheme_registry,
-                    crate::crypto::scheme::SchemeId::ML_DSA_87,
                     &record.operator_key,
-                    &message,
                     crate::crypto::ctx::VALIDATOR_V1,
+                    &message,
                     operator_signature,
                 )
                 .map_err(|_| {
@@ -3975,10 +3954,11 @@ impl AccountState {
     ) -> Result<(), crate::validators::ValidatorError> {
         crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: seat.vrf_key.clone(),
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
             lane_key: seat.lane_key.clone(),
+            hcle_commitment: seat.leader_commitment.commitment,
+            hcle_length: seat.leader_commitment.length,
         }
         .validate(*owner, chain_id)
         .map_err(|message| crate::validators::ValidatorError {
@@ -4011,7 +3991,8 @@ impl AccountState {
         let epoch = self.epoch_index;
         if epoch.checked_add(1).is_none()
             || seat.leader_commitment.length == 0
-            || seat.leader_commitment.length > 100_000
+            || seat.leader_commitment.length
+                > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
         {
             return Err("leader commitment epoch or chain length out of range".into());
         }
@@ -4031,7 +4012,6 @@ impl AccountState {
             .validators
             .get_mut(&owner)
             .ok_or_else(|| "the validator was not created".to_string())?;
-        validator.vrf_public_key = seat.vrf_key.clone();
         validator.bls_public_key = bls_key.to_vec();
         validator.pop_signature = bls_pop.to_vec();
         validator.lane_key = seat.lane_key.clone();
@@ -4244,6 +4224,7 @@ impl AccountState {
         }
 
         self.epoch_index = self.epoch_index.saturating_add(1);
+        self.apply_due_scheme_cutoffs();
         self.last_epoch_time = current_timestamp as u64;
         tracing::info!("Epoch advanced to {}", self.epoch_index);
 
@@ -4782,6 +4763,75 @@ impl AccountState {
                     }
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
+            }
+            ProposalType::SchemeStep {
+                scheme,
+                to,
+                cutoff_epoch,
+            } => self.execute_scheme_step(proposal.id, *scheme, *to, *cutoff_epoch),
+        }
+    }
+
+    /// Carry out a passed scheme decision: an immediate step moves the
+    /// scheme now, a forward-dated one is written down for its epoch.
+    fn execute_scheme_step(&mut self, proposal_id: u64, scheme: u16, to: u8, cutoff: Option<u64>) {
+        let id = crate::crypto::scheme::SchemeId(scheme);
+        let Some(status) = crate::crypto::scheme::SchemeStatus::from_byte(to) else {
+            tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: status byte {to} names no status");
+            return;
+        };
+        match cutoff {
+            None => match self.scheme_step_by_decision(id, status) {
+                Ok(()) => tracing::info!(
+                    "Executing Governance: scheme 0x{scheme:04x} moved to {status:?}"
+                ),
+                Err(e) => tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: {e}"),
+            },
+            Some(cutoff_epoch) => {
+                self.governance.scheduled_scheme_cutoffs.insert(
+                    crate::core::governance::ScheduledSchemeCutoff {
+                        cutoff_epoch,
+                        scheme,
+                        to,
+                        proposal_id,
+                    },
+                );
+                tracing::info!(
+                    "Executing Governance: scheme 0x{scheme:04x} retires to {status:?} at epoch {cutoff_epoch}"
+                );
+            }
+        }
+    }
+
+    /// Apply every forward-dated scheme retirement whose epoch has come, in
+    /// cutoff order. A step the registry refuses (the scheme moved on in the
+    /// meantime) is dropped, never retried.
+    fn apply_due_scheme_cutoffs(&mut self) {
+        let epoch = self.epoch_index;
+        let due: Vec<crate::core::governance::ScheduledSchemeCutoff> = self
+            .governance
+            .scheduled_scheme_cutoffs
+            .iter()
+            .take_while(|c| c.cutoff_epoch <= epoch)
+            .copied()
+            .collect();
+        for cutoff in due {
+            self.governance.scheduled_scheme_cutoffs.remove(&cutoff);
+            let id = crate::crypto::scheme::SchemeId(cutoff.scheme);
+            let Some(status) = crate::crypto::scheme::SchemeStatus::from_byte(cutoff.to) else {
+                continue;
+            };
+            match self.scheme_retire_at_cutoff(id, status, cutoff.cutoff_epoch, epoch) {
+                Ok(()) => tracing::info!(
+                    "Scheme 0x{:04x} retired to {status:?} at its cutoff epoch {}",
+                    cutoff.scheme,
+                    cutoff.cutoff_epoch
+                ),
+                Err(e) => tracing::warn!(
+                    "Scheme cutoff for 0x{:04x} at epoch {} dropped: {e}",
+                    cutoff.scheme,
+                    cutoff.cutoff_epoch
+                ),
             }
         }
     }
@@ -5364,20 +5414,17 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()));
-        match total {
-            Some(total) => total,
-            None => panic!("committed supply arithmetic overflowed u128"),
-        }
+        // The cap bounds every term far below `u128::MAX`; a sum past it
+        // means corrupt state. Reading it as the largest figure leaves no
+        // issuance headroom, which halts minting instead of every node.
+        total.unwrap_or(u128::MAX)
     }
 
+    /// Total BUD currently committed on-chain. Saturates upward: a larger
+    /// figure only ever shrinks the issuance headroom.
     pub fn total_bud_committed(&self) -> u128 {
-        match self
-            .circulating_supply()
-            .checked_add(self.non_liquid_committed_atoms())
-        {
-            Some(total) => total,
-            None => panic!("total committed supply overflowed u128"),
-        }
+        self.circulating_supply()
+            .saturating_add(self.non_liquid_committed_atoms())
     }
 
     /// Total $BUD escrowed as external-domain prover bonds. A
@@ -5622,14 +5669,12 @@ impl AccountState {
         Ok(burned)
     }
 
-    /// The exact next destroyed-supply counter, or a deterministic refusal
-    /// before any value movement. Saturating would record less destruction
-    /// than occurred and reopen issuance headroom.
+    /// The next destroyed-supply counter. The cap keeps it far below
+    /// `u64::MAX`; past it the counter saturates upward, which records at
+    /// least the destruction that occurred and so never reopens issuance
+    /// headroom. A wrapping or clamped-down counter would.
     fn checked_burned_total(&self, amount: u64) -> u64 {
-        match self.burned_total.checked_add(amount) {
-            Some(total) => total,
-            None => panic!("burned-supply counter overflowed u64"),
-        }
+        self.burned_total.saturating_add(amount)
     }
 
     /// Records destroyed BUD in `burned_total`. BUD was issued once;
@@ -5638,10 +5683,9 @@ impl AccountState {
     /// counter is checked: corrupt arithmetic halts loudly rather than
     /// wrapping or silently clamping the supply ledger.
     pub fn record_destroyed(&mut self, amount: u128) {
-        let amount = match u64::try_from(amount) {
-            Ok(amount) => amount,
-            Err(_) => panic!("burned-supply debit overflowed u64"),
-        };
+        // An amount past `u64::MAX` is past the cap: recording the largest
+        // counter keeps the headroom at zero rather than halting the chain.
+        let amount = u64::try_from(amount).unwrap_or(u64::MAX);
         self.burned_total = self.checked_burned_total(amount);
     }
 
@@ -5759,14 +5803,10 @@ impl AccountState {
             // `burn_from` independently checks the global destroyed-supply
             // counter against the same clipped amount.
             let expected_burn = per_year.min(self.get_balance(reserve_addr));
-            let next_total = match total.checked_add(expected_burn) {
-                Some(next) => next,
-                None => panic!("timed-burn total overflowed u64"),
-            };
-            let next_timed_total = match self.timed_burn.total_burned.checked_add(expected_burn) {
-                Some(next) => next,
-                None => panic!("timed-burn counter overflowed u64"),
-            };
+            // Both counters are bounded by the reserve, itself under the
+            // cap; they saturate rather than halt the chain.
+            let next_total = total.saturating_add(expected_burn);
+            let next_timed_total = self.timed_burn.total_burned.saturating_add(expected_burn);
             let burned = self.burn_from(reserve_addr, per_year);
             if burned == 0 {
                 // Reserve exhausted; stop but still advance the year counter so
@@ -5926,14 +5966,13 @@ impl AccountState {
     /// The body digest of the state root: every committed field, with the
     /// global header summary written as zeros. See
     /// [`Self::root_from_opening`].
-    /// Move a scheme one rung along its lifecycle because the Frost Alarm
-    /// accepted a proof in this block.
+    /// Retire a scheme one rung because the quantum canary alarm accepted a
+    /// proof in this block. The alarm never activates.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    /// forward or would activate.
     pub fn scheme_transition_from_alarm(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
@@ -5947,26 +5986,25 @@ impl AccountState {
     }
 
     /// Retire a scheme one rung under a forward-dated protocol decision. The
-    /// decision names its cutoff height when it is adopted; the step is
-    /// refused at any height below it, so a retirement never takes effect
+    /// decision names its cutoff epoch when it is adopted; the step is
+    /// refused at any epoch below it, so a retirement never takes effect
     /// early and no key or committee can bring it forward.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the cutoff has not been
     /// reached, the step is not one rung forward, or it would activate.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
     pub fn scheme_retire_at_cutoff(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
-        cutoff_height: u64,
-        height: u64,
+        cutoff_epoch: u64,
+        epoch: u64,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
-        if height < cutoff_height {
+        if epoch < cutoff_epoch {
             return Err(crate::crypto::scheme::SchemeError::BeforeCutoff {
-                cutoff_height,
-                height,
+                cutoff_epoch,
+                epoch,
             });
         }
         self.scheme_registry.transition_scheme(
@@ -5976,21 +6014,21 @@ impl AccountState {
         )
     }
 
-    /// Open a `Reserved` scheme by an ordinary governance decision. The only
-    /// step governance may take is `Reserved -> Active`.
+    /// Move a scheme one rung by a decision both lanes adopted.
     ///
     /// # Errors
     ///
-    /// [`crate::crypto::scheme::SchemeError`] when the scheme is not `Reserved`.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_activate_by_governance(
+    /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
+    /// forward or would disable the finality domain.
+    pub fn scheme_step_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
+        to: crate::crypto::scheme::SchemeStatus,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
         self.scheme_registry.transition_scheme(
             id,
-            crate::crypto::scheme::SchemeStatus::Active,
-            crate::crypto::scheme::TransitionSource::Governance,
+            to,
+            crate::crypto::scheme::TransitionSource::ProtocolDecision,
         )
     }
 
@@ -6339,7 +6377,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha2(
                 &mut h,
-                Some(&val.vrf_public_key),
                 &val.bls_public_key,
                 &val.pop_signature,
                 &val.lane_key,
@@ -6406,7 +6443,6 @@ impl AccountState {
         tree.insert("ai_v1", self.ai_registry.state_root());
         tree.insert("note_v1", self.note_registry.state_root());
         tree.insert("proof_market_v1", self.proof_market.root());
-        tree.insert("unification_v1", self.unification.state_root());
         tree.insert("bns_v1", self.bns_registry.root());
         tree.insert("socialfi_v1", self.nft_registry.root());
         tree.insert("identity_v1", self.identity.root());
@@ -8743,17 +8779,15 @@ mod c3_validator_readiness_tests {
         let v = Validator::new(test_addr(1), 1000);
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
-        assert_eq!(missing.len(), 4);
-        assert!(missing.contains(&"vrf_public_key"));
+        assert_eq!(missing.len(), 3);
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
         assert!(missing.contains(&"lane_key"));
     }
 
     #[test]
-    fn c3_validator_with_vrf_and_bls_still_needs_pq() {
+    fn c3_validator_with_bls_still_needs_the_lane_key() {
         let mut v = Validator::new(test_addr(2), 2000);
-        v.vrf_public_key = vec![1, 2, 3, 4];
         v.bls_public_key = vec![5, 6, 7, 8];
         assert!(!v.has_consensus_keys());
         assert!(v.missing_consensus_keys().contains(&"lane_key"));
@@ -8762,19 +8796,15 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_validator_missing_only_bls() {
         let mut v = Validator::new(test_addr(3), 3000);
-        v.vrf_public_key = vec![1, 2, 3];
+        v.pop_signature = vec![3; 64];
+        v.lane_key = vec![4; 32];
         assert!(!v.has_consensus_keys());
-        let missing = v.missing_consensus_keys();
-        assert_eq!(missing.len(), 3);
-        assert!(missing.contains(&"bls_public_key"));
-        assert!(missing.contains(&"pop_signature"));
-        assert!(missing.contains(&"lane_key"));
+        assert_eq!(v.missing_consensus_keys(), vec!["bls_public_key"]);
     }
 
     #[test]
     fn c3_fully_ready_validator() {
         let mut v = Validator::new(test_addr(4), 4000);
-        v.vrf_public_key = vec![1; 32];
         v.bls_public_key = vec![2; 48];
         v.pop_signature = vec![3; 64];
         v.lane_key = vec![4; 32];
@@ -8788,7 +8818,6 @@ mod c3_validator_readiness_tests {
         let bls = crate::crypto::primitives::BlsKeypair::generate().unwrap();
         let addr = test_addr(5);
         let mut v = Validator::new(addr, 5000);
-        v.vrf_public_key = vec![1; 32];
         v.bls_public_key = bls.public_key.clone();
         v.pop_signature = bls.generate_pop(DEFAULT_CHAIN_ID, &addr);
         // Has_consensus_keys also requires the PQ key (see c3_fully_ready_validator);

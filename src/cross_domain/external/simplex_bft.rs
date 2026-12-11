@@ -536,17 +536,13 @@ fn verify_simplex_sig(
             what: format!("{label} missing mandatory disabled signature profile co-signature"),
         });
     }
-    pq::verify(
-        SchemeId::BURNED_0102,
-        pq_pk,
-        msg,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &sig.pq_sig,
-    )
-    .map_err(|e| AdapterError::Crypto {
-        what: format!("{label} disabled signature profile verification failed: {e}"),
-    })?;
-    Ok(true)
+    // The co-signature profile is burned: no signature in it verifies, so
+    // a signature that carries one is refused rather than checked.
+    Err(AdapterError::Crypto {
+        what: format!(
+            "{label} carries a co-signature in the disabled signature profile, which never verifies"
+        ),
+    })
 }
 
 fn verify_simplex_quorum(

@@ -104,7 +104,6 @@ const BASELINE: &[&str] = &[
     "src/settlement/proof_market.rs",
     "src/sharding/mod.rs",
     "src/socialfi/mod.rs",
-    "src/persistence/state_trie.rs",
     "src/tokenomics/mod.rs",
     // The 2026-10-27 change: fourteen more files, each measured against the
     // bound that makes its index unreachable at runtime, cited beside it.

@@ -71,7 +71,10 @@ pub enum ChainCommand {
     /// Run the aggregation side of the node with this ML-DSA-87 seed; the
     /// answer is the tick interval in milliseconds when the chain has the
     /// layer on.
-    EnableAggregator(zeroize::Zeroizing<[u8; 32]>, oneshot::Sender<Option<u64>>),
+    EnableAggregator(
+        Box<crate::aggregation::agg_key::AggregatorKey>,
+        oneshot::Sender<Option<u64>>,
+    ),
     /// An object from `agg/object` with the transaction it authorizes.
     AggObject(
         Vec<u8>,
@@ -551,6 +554,10 @@ pub enum ChainCommand {
         name: String,
         response: oneshot::Sender<BnsAnchoredProof>,
     },
+    /// The scheme statuses of the chain's current state.
+    SchemeRegistry {
+        response: oneshot::Sender<crate::crypto::scheme::SchemeStatusRegistry>,
+    },
     IdentityResolve {
         subject: Address,
         response: oneshot::Sender<Option<(crate::registry::IdentityRecord, u64)>>,
@@ -673,18 +680,6 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Read `count` contiguous local blocks starting at `from`, in one
-    /// round trip. Returns fewer than `count` when the chain is shorter.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub async fn get_blocks_range(&self, from: u64, count: usize) -> Vec<Block> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetBlocksRange(from, count, tx))
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
     pub async fn get_block_by_hash(&self, hash: String) -> Option<Block> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBlockByHash(hash, tx)).await;
@@ -714,17 +709,17 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Run the aggregation side of the node, proving with `signer_seed`.
-    /// Returns the tick interval in milliseconds when the chain has the
-    /// layer on, `None` otherwise.
+    /// Run the aggregation side of the node, attesting with `key`. Returns
+    /// the tick interval in milliseconds when the chain has the layer on,
+    /// `None` otherwise.
     pub async fn enable_aggregator(
         &self,
-        signer_seed: zeroize::Zeroizing<[u8; 32]>,
+        key: crate::aggregation::agg_key::AggregatorKey,
     ) -> Option<u64> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::EnableAggregator(signer_seed, tx))
+            .send(ChainCommand::EnableAggregator(Box::new(key), tx))
             .await;
         rx.await.unwrap_or(None)
     }
@@ -2593,6 +2588,18 @@ impl ChainHandle {
         rx.await.ok()
     }
 
+    /// The scheme statuses of the chain's current state: what a front door
+    /// (RPC, gossip) checks a signature against before the chain's own
+    /// admission checks it again. `None` when the chain did not answer.
+    pub async fn scheme_registry(&self) -> Option<crate::crypto::scheme::SchemeStatusRegistry> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::SchemeRegistry { response: tx })
+            .await;
+        rx.await.ok()
+    }
+
     pub async fn identity_resolve(
         &self,
         subject: Address,
@@ -2988,8 +2995,8 @@ impl ChainActor {
                             .map_err(|e| e.clone()),
                     );
                 }
-                ChainCommand::EnableAggregator(signer_seed, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.enable_aggregator(signer_seed));
+                ChainCommand::EnableAggregator(key, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.enable_aggregator(*key));
                 }
                 ChainCommand::AggObject(envelope, transaction, res_tx) => {
                     let _ = res_tx.send(self.blockchain.receive_object(&envelope, transaction));
@@ -4068,6 +4075,9 @@ impl ChainActor {
                             .bns_registry
                             .prove_name(&name, self.blockchain.state.epoch_index),
                     );
+                }
+                ChainCommand::SchemeRegistry { response } => {
+                    let _ = response.send(self.blockchain.state.scheme_registry.clone());
                 }
                 ChainCommand::IdentityResolve { subject, response } => {
                     // The epoch travels with the record so liveness is

@@ -221,8 +221,9 @@ impl HcleChain {
 
     /// Whether the validator should register a new chain.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn needs_rotation(&self) -> bool {
+    /// Test fixture: rotation is decided by the chain registration path.
+    #[cfg(test)]
+    pub(crate) fn needs_rotation(&self) -> bool {
         self.remaining() < HCLE_EXHAUSTION_FLOOR.min(self.length)
     }
 
@@ -400,6 +401,24 @@ struct PendingHcleCommitment {
 }
 
 impl HcleRegistration {
+    /// The registration a genesis validator starts with: its chain is active
+    /// from the first block, because there is no earlier block to wait on.
+    ///
+    /// # Errors
+    ///
+    /// [`HcleError::BadLength`] for a zero length or one above
+    /// [`HCLE_CHAIN_LENGTH`].
+    pub fn genesis(
+        validator: ValidatorId,
+        commitment: Link,
+        length: u64,
+    ) -> Result<Self, HcleError> {
+        Ok(Self {
+            active: Some(HcleCommitment::register(validator, commitment, length)?),
+            pending: None,
+        })
+    }
+
     /// Schedule a new chain, including a replacement for an exhausted chain.
     /// A previous active chain remains usable until the new chain activates.
     /// An unactivated replacement cannot itself be overwritten.
@@ -504,6 +523,16 @@ pub fn read_seed_file(path: &std::path::Path) -> Result<Link, String> {
             path.display()
         )
     })
+}
+
+/// The number of links of the chain a validator registers on `chain_id`.
+#[must_use]
+pub fn chain_length_for_network(chain_id: u64) -> u64 {
+    use crate::core::chain_config::Network;
+    match Network::from_chain_id(chain_id) {
+        Some(Network::Mainnet | Network::Testnet) => HCLE_CHAIN_LENGTH,
+        _ => HCLE_DEV_CHAIN_LENGTH,
+    }
 }
 
 /// The chain a validator registers on `chain_id`: a full chain on mainnet

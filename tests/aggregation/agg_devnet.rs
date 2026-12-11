@@ -2,10 +2,13 @@
 //!
 //! A `budlum-core` process built with the native backend runs a devnet
 //! whose genesis turns the layer on. It produces blocks and runs the
-//! aggregator. Signed ML-DSA-87 transactions go in through its JSON-RPC,
-//! and what the chain ends up with is read back the same way: blocks that
-//! carry a claim frame, transactions without a signature byte, and the
-//! balances the transactions and the claim fees leave behind.
+//! aggregator with its hash-based (LMS) key. Account-policy transfers go in
+//! through its JSON-RPC and are carried inline with their signatures; a
+//! transaction that names a claim instead of a signature is refused at the
+//! door, because only a block's claim frame can stand for a signature. What
+//! the chain ends up with is read back the same way: every transfer in a
+//! block, every frame consistent with its hash, and the balances the
+//! transfers leave behind.
 //!
 //! One node, not two: the public RPC of a node also opens two
 //! compatibility listeners on fixed ports and the process exits when they
@@ -22,20 +25,18 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use budlum_core::aggregation::frame::aggregator_address_from_seed;
+use budlum_core::aggregation::agg_key::AggregatorKey;
 use budlum_core::aggregation::params::{AggMode, AggParams};
 use budlum_core::chain::genesis::GenesisConfig;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::Transaction;
-use budlum_core::crypto::primitives::WalletKeyPair;
+use budlum_core::crypto::auth_policy::DeviceRow;
+use budlum_core::crypto::key_derivation::{KdfError, PolicyAccount, RootSecret};
 use serde_json::{json, Value};
 
 const CHAIN: u64 = 45262;
 const FEE: u64 = 100_000;
 const AMOUNT: u64 = 10;
-/// Fee of one signature claim under the default parameters: 64 per byte
-/// over 67 bytes.
-const SIG_CLAIM_FEE: u64 = 4288;
 const SENDERS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -231,18 +232,29 @@ fn is_empty(value: Option<&Value>) -> bool {
     }
 }
 
+/// A devnet account: device 0 of a policy account on the test device row,
+/// which a development network admits.
+fn account(seed: u8) -> Result<PolicyAccount, KdfError> {
+    RootSecret::derive(&[seed; 32], "")
+        .and_then(|root| root.policy_account(0, 0, 0, DeviceRow::TestFast, 0))
+}
+
 #[test]
-fn a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes() {
-    let wallets: Vec<WalletKeyPair> = (0..SENDERS)
-        .map(|n| WalletKeyPair::from_seed(&[u8::try_from(n + 1).expect("small"); 32]))
+fn a_devnet_with_the_aggregation_layer_on_carries_policy_transfers() {
+    let mut senders: Vec<PolicyAccount> = (0..SENDERS)
+        .map(|n| account(u8::try_from(n + 1).expect("small")).expect("a policy account derives"))
         .collect();
     let producer = Address::from([0xB7; 32]);
     let aggregator_seed = [0xA6; 32];
-    let aggregator = aggregator_address_from_seed(&aggregator_seed).expect("valid seed");
+    let aggregator = AggregatorKey::new(
+        &zeroize::Zeroizing::new(aggregator_seed),
+        budlum_bpqs::lms::LmsHeight::H10,
+    )
+    .address();
     let recipient = Address::from([0x44; 32]);
     let mut genesis = GenesisConfig::new(CHAIN);
-    for wallet in &wallets {
-        genesis = genesis.with_allocation(wallet.address(), 10_000_000);
+    for sender in &senders {
+        genesis = genesis.with_allocation(Address::from(sender.address), 10_000_000);
     }
     genesis.aggregation = Some(AggParams {
         mode: AggMode::On,
@@ -251,18 +263,50 @@ fn a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes() {
     let genesis = serde_json::to_string(&genesis).expect("genesis json");
 
     let node = Node::start(&genesis, producer, &aggregator_seed).expect("the node starts");
+    let log = node.log();
     assert!(
-        node.log().contains("Aggregator active"),
-        "the node runs its aggregation side:\n{}",
+        log.contains("Aggregator active") && log.contains(&aggregator.to_string()),
+        "the node runs its aggregation side with the key's address {aggregator}:\n{}",
         node.log_tail(40)
     );
 
+    // A transaction that names a claim and carries no signature speaks for
+    // nobody outside a block's frame: the door refuses it.
+    let mut claimed = Transaction::new_with_fee(
+        Address::from(senders[0].address),
+        recipient,
+        AMOUNT,
+        FEE,
+        0,
+        vec![],
+    );
+    claimed.chain_id = CHAIN;
+    claimed.auth_claim = Some([0x5C; 32]);
+    claimed.hash = claimed.calculate_hash();
+    let payload = serde_json::to_value(&claimed).expect("transaction json");
+    assert!(
+        node.rpc("bud_sendRawTransaction", &json!([payload]))
+            .is_err(),
+        "a claimed transaction is never admitted on its own"
+    );
+
     // The signed transactions go in the way a wallet sends them.
-    for wallet in &wallets {
-        let mut tx = Transaction::new_with_fee(wallet.address(), recipient, AMOUNT, FEE, 0, vec![]);
+    for sender in &mut senders {
+        let mut tx = Transaction::new_with_fee(
+            Address::from(sender.address),
+            recipient,
+            AMOUNT,
+            FEE,
+            0,
+            vec![],
+        );
         tx.chain_id = CHAIN;
-        tx.sign_v5(wallet);
-        assert!(tx.verify(), "the wallet signs a valid V5 transaction");
+        tx.sign_v9(&mut sender.signer, 0, &[0u8; 32])
+            .expect("the account signs");
+        assert!(
+            tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),
+            "the account signs a valid policy transaction"
+        );
         let payload = serde_json::to_value(&tx).expect("transaction json");
         node.rpc("bud_sendRawTransaction", &json!([payload]))
             .unwrap_or_else(|e| {
@@ -270,89 +314,49 @@ fn a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes() {
             });
     }
 
-    // The tick timer proves the objects and the producer carries them.
     let sent = u64::try_from(SENDERS).expect("small") * AMOUNT;
     wait_for("the transfers", || {
         Ok((node.balance(&recipient)? == sent).then_some(()))
     });
 
-    // Read the chain back: every transfer sits in a block that carries a
-    // frame, and none of them carries a signature byte.
+    // Read the chain back: every transfer sits in a block with its
+    // signature, and a block's frame always comes with its hash.
     let height = node.height().expect("height");
-    let mut claimed = 0usize;
-    let mut frames = 0usize;
+    let mut carried = 0usize;
     for index in 1..=height {
-        if claimed == SENDERS {
-            break;
-        }
         let block = node
             .rpc("bud_getBlockByNumber", &json!([index]))
             .expect("block");
-        let transactions = block
-            .get("transactions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
         let frame = block.get("claimFrame").filter(|frame| !frame.is_null());
         assert_eq!(
             frame.is_some(),
             block.get("frameHash").is_some_and(|hash| !hash.is_null()),
             "a frame and its hash go together: block {index}"
         );
-        let Some(frame) = frame else {
-            assert!(
-                transactions.is_empty(),
-                "block {index} holds transactions and no frame"
-            );
-            continue;
-        };
-        frames += 1;
-        assert_eq!(
-            frame.get("claims").and_then(Value::as_u64),
-            u64::try_from(transactions.len()).ok(),
-            "one claim per transaction in block {index}"
-        );
-        assert!(frame.get("proofBytes").and_then(Value::as_u64) > Some(0));
-        for segment in frame
-            .get("segments")
+        for tx in block
+            .get("transactions")
             .and_then(Value::as_array)
-            .expect("segments")
+            .cloned()
+            .unwrap_or_default()
         {
-            assert_eq!(
-                segment.get("aggregator").and_then(Value::as_str),
-                Some(aggregator.to_string().as_str()),
-                "the node proved for its attested aggregator address"
-            );
-        }
-        for tx in &transactions {
             assert!(
-                is_empty(tx.get("signature")),
-                "signature bytes in block {index}: {tx}"
+                !is_empty(tx.get("signature")),
+                "a transfer without its signature in block {index}: {tx}"
             );
             assert!(
-                tx.get("authClaim").is_some_and(|claim| !claim.is_null()),
-                "no claim on a transaction of block {index}: {tx}"
+                is_empty(tx.get("authClaim")),
+                "a claim on an inline transfer in block {index}: {tx}"
             );
-            claimed += 1;
+            carried += 1;
         }
     }
-    assert_eq!(claimed, SENDERS, "every transfer was carried as a claim");
-    assert!(frames >= 1);
-
-    // What the claims cost and who was paid: every sender paid its amount
-    // and its fee, half the claim fees went to the aggregator, and the other
-    // half (plus unburned tx fees) went to the producer.
-    let fees = u64::try_from(SENDERS).expect("small") * SIG_CLAIM_FEE;
-    for wallet in &wallets {
+    assert_eq!(carried, SENDERS, "every transfer was carried inline");
+    for sender in &senders {
         assert_eq!(
-            node.balance(&wallet.address()).expect("balance"),
+            node.balance(&Address::from(sender.address))
+                .expect("balance"),
             10_000_000 - AMOUNT - FEE
         );
     }
-    assert_eq!(node.balance(&aggregator).expect("balance"), fees / 2);
-    assert!(node.balance(&producer).expect("balance") >= fees / 2);
-    println!(
-        "agg_devnet: {claimed} claimed transactions in {frames} block(s) with a frame, \
-         chain height {height}"
-    );
+    println!("agg_devnet: {carried} policy transfers carried inline, chain height {height}");
 }

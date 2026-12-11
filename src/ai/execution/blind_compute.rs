@@ -1,4 +1,6 @@
-//! WIRING: unwired - this confidential-compute proof path waits for private-transfer activation.
+//! WIRING: closed - confidential compute stays shut until masking lands: the
+//! verifier refuses while the AI proof opening gates are closed, and its
+//! refusal test pins that.
 //!
 //! Confidential Data Market computation (`ComputeWithoutSeeing`).
 //!
@@ -7,9 +9,9 @@
 //! `DeletionSet` tombstone check, and full Plonky3 STARK verification of the
 //! AI execution proof without ever exposing the sealed dataset plaintext.
 //!
-//! WIRING: unwired - no production transaction admits a
-//! `ComputeWithoutSeeingBundle`. The verifier remains a helper, not an active
-//! authorization check, until the confidential inference transaction exists.
+//! No production transaction admits a `ComputeWithoutSeeingBundle`. The
+//! verifier remains a helper, not an active authorization check, until the
+//! confidential inference transaction exists.
 
 use crate::ai::execution::verify::{verify_execution_proof_full, ExecutionVerifyReport};
 use crate::ai::types::{
@@ -85,6 +87,7 @@ pub fn verify_compute_without_seeing(
     model: &AiModelSpec,
     program_and_pi: Option<(&[u64], &ExecutionPublicInputs)>,
     current_epoch: u64,
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<ExecutionVerifyReport, String> {
     if !crate::ai::FULL_AI_STARK_VERIFICATION_LIVE {
         return Err("ComputeWithoutSeeing is closed until the AI proof opening gates pass".into());
@@ -120,7 +123,7 @@ pub fn verify_compute_without_seeing(
     bundle
         .permit
         .consent_proof
-        .verify(deletion_set, &bundle.manifest, current_epoch)
+        .verify(deletion_set, &bundle.manifest, current_epoch, schemes)
         .map_err(|err| format!("ComputeWithoutSeeing consent denied: {err:?}"))?;
 
     let report = verify_execution_proof_full(
@@ -292,15 +295,24 @@ mod tests {
         // authorization. A real owner signature over another scope cannot
         // open this door.
         assert_eq!(
-            bundle
-                .permit
-                .consent_proof
-                .verify(&deletions, &manifest, 1_000),
+            bundle.permit.consent_proof.verify(
+                &deletions,
+                &manifest,
+                1_000,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
             Err(SealBudError::ConsentDenied)
         );
         for inputs in [Some((program.as_slice(), &pi)), None] {
-            let err = verify_compute_without_seeing(&bundle, &deletions, &model, inputs, 1_000)
-                .expect_err("gated blind compute must not authorize access");
+            let err = verify_compute_without_seeing(
+                &bundle,
+                &deletions,
+                &model,
+                inputs,
+                1_000,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            )
+            .expect_err("gated blind compute must not authorize access");
             assert!(err.contains("closed"), "{err}");
         }
 
@@ -323,6 +335,7 @@ mod tests {
             &model,
             Some((&program, &pi)),
             1_000,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .is_err());
     }

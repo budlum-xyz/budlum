@@ -8,8 +8,8 @@
 //!   signs chain epoch `era_start + i` (the leaf map, [`epoch::LeafMap`]), the
 //!   epoch seeds are links of a forward-secure hash chain ([`seed_chain`]),
 //!   and a spent tree hands over to the next era's tree. The canonical
-//!   backend is SHAKE-256 ([`CanonicalHash`]); the SHA3-256 and Poseidon2
-//!   backends are cross-check and research backends only.
+//!   backend is SHAKE-256 ([`CanonicalHash`]); the SHA3-256 backend is a
+//!   cross-check only.
 //! - **Lane B (work lane): LMS over SHA-256** ([`lms`]), the RFC 8554 layout
 //!   with `LMOTS_SHA256_N32_W4`.
 //!
@@ -71,7 +71,6 @@ pub mod hash;
 pub mod lms;
 pub mod merkle;
 pub mod params;
-pub mod poseidon2;
 pub mod seed_chain;
 pub mod shake256;
 pub mod sign;
@@ -80,14 +79,12 @@ pub mod wots;
 pub use epoch::{epoch_of, EpochWindow, LeafMap};
 pub use hash::{BpqsHash, Sha3_256Hash};
 pub use params::{BpqsParams, ParamsL3, ParamsL5, ParamsL5Device};
-pub use poseidon2::Poseidon2GoldilocksHash;
 pub use seed_chain::SeedChain;
 pub use shake256::Shake256Hash;
 
-/// The canonical hash backend for any long-lived use of this construction
-/// SHAKE-256, a FIPS 202 member whose security rests on the
-/// Keccak permutation alone. The Poseidon2 backend is research-only and is
-/// never the hash of a long-lived signature or commitment.
+/// The canonical hash backend for any long-lived use of this construction:
+/// SHAKE-256, a FIPS 202 member whose security rests on the Keccak
+/// permutation alone. No algebraic hash backs a signature or a commitment.
 pub type CanonicalHash = Shake256Hash;
 pub use sign::{keygen_root, verify_at_height, BpqsSignature, BpqsVerifierLog};
 

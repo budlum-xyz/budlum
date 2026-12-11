@@ -36,7 +36,7 @@ fn addr(byte: u8) -> Address {
 }
 
 fn method(key: u8) -> VerificationMethod {
-    VerificationMethod::new([key; 32], MethodKind::MlDsa87)
+    VerificationMethod::new([key; 32], MethodKind::AccountPolicy)
 }
 
 /// Subject `0x01..`, one live key, two guardians, quorum two.

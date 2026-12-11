@@ -80,7 +80,7 @@ fn pq_vectors_acvp_mldsa_keygen() {
             let pk = bytes(t, "pk");
             let sk = bytes(t, "sk");
             assert_eq!(
-                auth_policy_ml_dsa_public_key(&seed).unwrap(),
+                and_role_ml_dsa_public_key(&seed).unwrap(),
                 pk,
                 "ml-dsa public key, tcId {}",
                 t.get("id").map(ToString::to_string).unwrap_or_default()
@@ -222,24 +222,19 @@ fn pq_vectors_acvp_slhdsa_keygen() {
             n += 1;
         }
     }
-    assert!(n >= 20, "keyGen vectors ran: {n}");
+    assert!(n == 10, "keyGen vectors ran: {n}");
 }
 
 fn slh_scheme(name: &str) -> SchemeId {
     match name {
-        "SLH-DSA-SHAKE-128s" => SchemeId::SLH_DSA_SHAKE_128S,
         "SLH-DSA-SHAKE-256s" => SchemeId::SLH_DSA_SHAKE_256S,
         other => panic!("unexpected SLH-DSA parameter set {other}"),
     }
 }
 
 /// The raw SLH-DSA verdict, without the facade context policy.
-fn slh_raw(scheme: SchemeId, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
-    if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-        slh_shake_128s::verify(pk, msg, ctx, sig).unwrap_or(false)
-    } else {
-        slh_shake_256s::verify(pk, msg, ctx, sig).unwrap_or(false)
-    }
+fn slh_raw(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    slh_shake_256s::verify(pk, msg, ctx, sig).unwrap_or(false)
 }
 
 #[test]
@@ -247,11 +242,13 @@ fn pq_vectors_acvp_slhdsa_sigver() {
     let file = parse(ACVP_SLHDSA_SIGVER);
     let (mut valid, mut invalid) = (0, 0);
     for group in groups(&file) {
-        let scheme = slh_scheme(field(group, "parameterSet"));
+        assert_eq!(
+            slh_scheme(field(group, "parameterSet")),
+            SchemeId::SLH_DSA_SHAKE_256S
+        );
         for t in tests_of(group) {
             let expected = t.get("valid").and_then(Value::as_bool).expect("valid flag");
             let got = slh_raw(
-                scheme,
                 &bytes(t, "pk"),
                 &bytes(t, "msg"),
                 &bytes(t, "ctx"),
@@ -265,14 +262,14 @@ fn pq_vectors_acvp_slhdsa_sigver() {
             }
         }
     }
-    // The committed corpus is the ACVP internalProjection set for the two
-    // SHAKE parameter sets: 3 verifications and 11 refusals. Both halves are
+    // The committed corpus is the ACVP internalProjection set for
+    // SLH-DSA-SHAKE-256s: 2 verifications and 5 refusals. Both halves are
     // pinned, so a corpus edit that silently drops the positive half - the
     // only vectors that can catch an over-strict verifier - fails here rather
     // than passing on a file of refusals alone.
     assert!(
-        valid == 3 && invalid == 11,
-        "sigVer mix: {valid} valid, {invalid} invalid (the ACVP file carries 3 and 11)"
+        valid == 2 && invalid == 5,
+        "sigVer mix: {valid} valid, {invalid} invalid (the ACVP file carries 2 and 5)"
     );
 }
 
@@ -281,12 +278,11 @@ fn pq_vectors_acvp_slhdsa_siggen() {
     let file = parse(ACVP_SLHDSA_SIGGEN);
     let mut n = 0;
     for group in groups(&file) {
-        let scheme = slh_scheme(field(group, "parameterSet"));
-        let n_len = if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-            16
-        } else {
-            32
-        };
+        assert_eq!(
+            slh_scheme(field(group, "parameterSet")),
+            SchemeId::SLH_DSA_SHAKE_256S
+        );
+        let n_len = 32;
         for t in tests_of(group) {
             let sk = bytes(t, "sk");
             let msg = bytes(t, "msg");
@@ -295,23 +291,19 @@ fn pq_vectors_acvp_slhdsa_siggen() {
             // sk = sk_seed || sk_prf || pk_seed || pk_root; the public key is the tail.
             let (seed, pk) = (sk.get(..3 * n_len).unwrap(), sk.get(2 * n_len..).unwrap());
             assert!(
-                slh_raw(scheme, pk, &msg, &ctx, &expected),
+                slh_raw(pk, &msg, &ctx, &expected),
                 "NIST signature verifies"
             );
             // Signing the 256s set costs seconds in a debug build; the release
-            // run of this suite (the determinism job) signs both sets.
-            if scheme == SchemeId::SLH_DSA_SHAKE_128S || !cfg!(debug_assertions) {
-                let got = if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-                    slh_shake_128s::sign(seed, &msg, &ctx, None)
-                } else {
-                    slh_shake_256s::sign(seed, &msg, &ctx, None)
-                };
+            // run of this suite (the determinism job) signs it.
+            if !cfg!(debug_assertions) {
+                let got = slh_shake_256s::sign(seed, &msg, &ctx, None);
                 assert_eq!(got.unwrap(), expected, "SLH-DSA deterministic signature");
             }
             n += 1;
         }
     }
-    assert!(n >= 3, "sigGen vectors ran: {n}");
+    assert!(n == 2, "sigGen vectors ran: {n}");
 }
 
 // ---------------------------------------------------------------------------
@@ -354,8 +346,8 @@ fn fixture(scheme: SchemeId) -> Fixture {
     let msg = b"explicit bug vector message".to_vec();
     Fixture {
         scheme,
-        pk: auth_policy_ml_dsa_public_key(&seed).unwrap(),
-        sig: auth_policy_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
+        pk: and_role_ml_dsa_public_key(&seed).unwrap(),
+        sig: and_role_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
         msg,
     }
 }
@@ -376,7 +368,7 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
         );
     }
     assert_eq!(
-        verify_auth_policy_in(
+        verify_and_role_in(
             &SchemeStatusRegistry::genesis(),
             &f.pk,
             &f.msg,
@@ -410,7 +402,7 @@ fn pq_vectors_bug_control_signature_verifies() {
         let f = fixture(scheme);
         assert_eq!(f.sig.len(), signature_len(scheme).unwrap());
         assert_eq!(
-            verify_auth_policy_in(
+            verify_and_role_in(
                 &SchemeStatusRegistry::genesis(),
                 &f.pk,
                 &f.msg,
@@ -501,7 +493,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short = f.sig.get(..f.sig.len() - 1).unwrap().to_vec();
         for sig in [long, short, Vec::new()] {
             assert!(matches!(
-                verify_auth_policy_in(
+                verify_and_role_in(
                     &SchemeStatusRegistry::genesis(),
                     &f.pk,
                     &f.msg,
@@ -521,7 +513,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short_pk = f.pk.get(..f.pk.len() - 1).unwrap().to_vec();
         for pk in [long_pk, short_pk, Vec::new()] {
             assert!(matches!(
-                verify_auth_policy_in(
+                verify_and_role_in(
                     &SchemeStatusRegistry::genesis(),
                     &pk,
                     &f.msg,
@@ -540,7 +532,7 @@ fn pq_vectors_bug_context_longer_than_255_bytes() {
         let f = fixture(scheme);
         let long = [b'c'; 256];
         assert_eq!(
-            verify_auth_policy_in(
+            verify_and_role_in(
                 &SchemeStatusRegistry::genesis(),
                 &f.pk,
                 &f.msg,
@@ -569,7 +561,7 @@ fn pq_vectors_bug_an_empty_context_is_refused_by_the_facade() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(
-            verify_auth_policy_in(&SchemeStatusRegistry::genesis(), &f.pk, &f.msg, b"", &f.sig),
+            verify_and_role_in(&SchemeStatusRegistry::genesis(), &f.pk, &f.msg, b"", &f.sig),
             Err(PqError::EmptyContext)
         );
     }
@@ -620,10 +612,10 @@ fn pq_vectors_differential_random_inputs() {
                 .collect();
             let ctx = ctx::TX_V9.to_vec();
             let rnd = [i; 32];
-            let sig = auth_policy_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
+            let sig = and_role_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
             pool.push((
                 scheme,
-                auth_policy_ml_dsa_public_key(&seed).unwrap(),
+                and_role_ml_dsa_public_key(&seed).unwrap(),
                 msg,
                 ctx,
                 sig,
@@ -740,10 +732,12 @@ fn pq_vectors_verdict_digest() {
     }
     let slh = parse(ACVP_SLHDSA_SIGVER);
     for group in groups(&slh) {
-        let scheme = slh_scheme(field(group, "parameterSet"));
+        assert_eq!(
+            slh_scheme(field(group, "parameterSet")),
+            SchemeId::SLH_DSA_SHAKE_256S
+        );
         for t in tests_of(group) {
             let v = slh_raw(
-                scheme,
                 &bytes(t, "pk"),
                 &bytes(t, "msg"),
                 &bytes(t, "ctx"),
@@ -754,7 +748,7 @@ fn pq_vectors_verdict_digest() {
     }
     assert_eq!(
         verdicts.len(),
-        142,
+        135,
         "the committed ML-DSA-87 and SLH-DSA vectors have a fixed verdict count"
     );
     let digest: [u8; 32] = Sha3_256::digest(&verdicts).into();

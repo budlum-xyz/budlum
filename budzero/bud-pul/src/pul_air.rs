@@ -19,7 +19,7 @@
 //! of accepting one it cannot bind - a verifier that says yes to whatever it is
 //! handed is worse than one that says nothing. Both gaps are the remaining
 //! work, and the refusal is lifted with the binding.
-//! WIRING: unwired - the AIR-shape helpers here are the proof-side surface a later caller wires up; no production module calls them yet (the prover paths consume the concrete columns directly until that wiring lands).
+//! WIRING: library - the AIR-shape helpers here are the proof-side surface the chip benches and tests drive; no node path calls them.
 
 use crate::keccak_chip::{prove_keccak_f, verify_keccak_f, KeccakChipError};
 use bud_proof::plonky3_prover::ChipProof;

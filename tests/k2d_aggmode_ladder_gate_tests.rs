@@ -1,21 +1,23 @@
+use bud_proof::chips::fib::prove_fibonacci;
+use budlum_bpqs::lms::LmsHeight;
 use budlum_core::aggregation::air_registry::AirRegistry;
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
 use budlum_core::aggregation::chain::{
-    check_block_with_backend_and_airs, claim_domain, claim_signature, genesis_commitment,
-    validate_params,
+    check_block_with_backend_and_airs, claim_domain, genesis_commitment, validate_params,
 };
+use budlum_core::aggregation::envelope::{Envelope, ObjectKind};
 use budlum_core::aggregation::frame::FrameLimits;
 use budlum_core::aggregation::object::derive_claim;
 use budlum_core::aggregation::params::{AggMode, AggParams};
 use budlum_core::aggregation::pool::PoolItem;
+use budlum_core::aggregation::programs::pcs_claim::{verify_pcs_opening, PcsOpeningObject};
 use budlum_core::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::core::block::Block;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::Transaction;
-use budlum_core::crypto::primitives::WalletKeyPair;
-use budlum_core::crypto::scheme::SchemeStatusRegistry;
+use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use zeroize::Zeroizing;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
@@ -133,26 +135,37 @@ fn k2d_td1_testnet_accepts_agg_mode_on_at_activation_height_when_rung4_condition
         FrameLimits::from(&rung4_h100),
         STARK_PARAMETER_SET,
     );
-    let sender = WalletKeyPair::generate();
-    let mut raw = Transaction::new(sender.address(), Address::from([0x33; 32]), 10, Vec::new());
-    raw.chain_id = testnet_id;
-    raw.nonce = 0;
-    raw.fee = 20_000;
-    raw.sign_v5(&sender);
-    let (claimed, sig_env) = some(claim_signature(&raw), "claim signature");
-    let sig_claim = must(derive_claim(&registry, &sig_env), "derive claim");
-    let ctx = must(
-        TickCtx::from_seed(domain, Zeroizing::new([0x91u8; 32])),
-        "tick ctx",
+    // A transfer that refers to the claim of a polynomial opening, and the
+    // object of that opening. The block rules of the layer read the
+    // reference; the signature is block validation's to check.
+    let (fib, pvs, shape) = must(prove_fibonacci(4, 1, 1), "prove fib");
+    let opening = must(
+        PcsOpeningObject::from_chip_proof(&fib, shape, &pvs, None),
+        "the opening of the proof",
     );
+    let claim = must(verify_pcs_opening(&opening), "the opening verifies");
+    let mut claimed = Transaction::new(
+        Address::from([0x31; 32]),
+        Address::from([0x33; 32]),
+        10,
+        Vec::new(),
+    );
+    claimed.chain_id = testnet_id;
+    claimed.nonce = 0;
+    claimed.fee = 20_000;
+    claimed.claim_refs.push(claim.digest(domain));
+    let envelope = Envelope {
+        kind: ObjectKind::PcsOpening,
+        scheme: SchemeId(0),
+        payload: must(opening.encode(), "encode the opening"),
+        tx_hash: claimed.signing_hash(),
+        domain,
+    };
+    let derived = must(derive_claim(&registry, &envelope), "derive claim");
+    assert_eq!(derived, claim);
+    let ctx = TickCtx::from_seed(domain, &Zeroizing::new([0x91u8; 32]), LmsHeight::H5);
     let frame = must(
-        backend.prove_tick(
-            &ctx,
-            &[PoolItem {
-                envelope: sig_env,
-                claim: sig_claim,
-            }],
-        ),
+        backend.prove_tick(&ctx, &[PoolItem { envelope, claim }]),
         "prove tick",
     );
     let frame_hash = must(frame.hash(domain), "frame hash");

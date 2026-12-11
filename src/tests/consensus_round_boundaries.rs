@@ -20,9 +20,9 @@ mod consensus_round_boundary_tests {
     use crate::core::block::Block;
     use crate::crypto::primitives::ValidatorKeys;
 
-    /// A state holding exactly one fully consensus-ready validator (real VRF,
-    /// BLS + `PoP` and PQ keys), so validation reaches the round logic instead of
-    /// failing at the key checks.
+    /// A state holding exactly one fully consensus-ready validator (an active
+    /// HCLE chain, BLS + `PoP` and the lane key), so validation reaches the
+    /// round logic instead of failing at the key checks.
     fn ready_validator_state(keys: &ValidatorKeys) -> (AccountState, Address) {
         let address = Address::from(keys.sig_key.public_key_bytes());
         let mut state = AccountState::new();
@@ -30,12 +30,20 @@ mod consensus_round_boundary_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.lane_key = keys
                 .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
                 .expect("the fixture has a lane key");
+            let hcle = keys
+                .hcle_chain(crate::core::transaction::DEFAULT_CHAIN_ID)
+                .expect("the fixture has a lane seed");
+            validator.hcle = crate::consensus::hash_chain_election::HcleRegistration::genesis(
+                address.0,
+                hcle.commitment(),
+                hcle.remaining(),
+            )
+            .ok();
             validator.active = true;
         }
         (state, address)
@@ -371,21 +379,14 @@ mod consensus_round_boundary_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        // A real VRF so validation reaches the evidence checks behind it.
-        let seed = engine
-            .calculate_seed_with_chain(
-                block.chain_id,
-                block.epoch,
-                block.slot,
-                0,
-                std::slice::from_ref(&parent),
-            )
-            .expect("seed derivation succeeds");
-        let (vrf_io, vrf_proof, _) = keys
-            .vrf_key
-            .vrf_sign(schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed));
-        block.vrf_output = vrf_io.to_preout().to_bytes().to_vec();
-        block.vrf_proof = vrf_proof.to_bytes().to_vec();
+        // A real HCLE reveal so validation reaches the evidence checks
+        // behind it. The lone validator holds the whole stake, so any reveal
+        // that opens its commitment clears the threshold.
+        block.hcle_reveal = keys
+            .hcle_chain(block.chain_id)
+            .expect("the fixture has a lane seed")
+            .next_reveal()
+            .expect("the fixture chain has links left");
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -595,7 +596,6 @@ mod poa_round_pricing_tests {
         let bls = keys.bls_key.as_ref().expect("fixture has BLS keys");
         let pop = bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &address);
         if let Some(validator) = state.get_validator_mut(&address) {
-            validator.vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = pop;
             validator.lane_key = keys
@@ -622,8 +622,8 @@ mod poa_round_pricing_tests {
         block.validator_set_hash = state
             .consensus_validator_set_hash(block.chain_id)
             .expect("fixture keys are consensus-ready");
-        block.vrf_output = vec![0u8; 32];
-        block.vrf_proof = vec![0u8; 64];
+        block.domain_digest = vec![0u8; 32];
+        block.domain_witness = vec![0u8; 64];
         block.sign(&keys.sig_key);
 
         let mut verdicts = Vec::new();

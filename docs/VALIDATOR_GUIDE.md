@@ -20,7 +20,7 @@ the next epoch boundary.
 | | Lane A (proof of stake) | Lane B (work lane) |
 |---|---|---|
 | Job | Propose blocks, vote on checkpoints, hold B.U.D. custody shares | Run the delay ladder, lock blocks, attest checkpoints, produce proof work |
-| Keys | Ed25519 signing key, BLS with proof of possession, BPQS-2 hash signature key, VRF key | LMS hash signature key, HCLE chain (its leader election proof) |
+| Keys | Ed25519 signing key, BLS with proof of possession, BPQS-2 hash signature key, HCLE chain (derived from the lane seed) | LMS hash signature key, HCLE chain (its leader election proof) |
 | Join | `bud validator init --lane a`, then `bud validator join --lane a` | `bud validator init --lane b --member <wallet>`, then `bud validator join --lane b --wallet-key-file <wallet file>` |
 | Minimum stake | 1,000 BUD | 1,000 BUD |
 
@@ -96,8 +96,10 @@ another block for a checkpoint the hub recorded freezes the domain.
 
 ## 1. What a lane A validator does
 
-- Proposes blocks when its VRF output wins the slot (leader rounds widen
-  when a slot stalls, so a missing leader does not stop the chain).
+- Proposes blocks when its HCLE reveal wins the slot (leader rounds widen
+  when a slot stalls, so a missing leader does not stop the chain). The
+  reveal is the next link of a hash chain the validator registered; nobody
+  else knows it before the block.
 - Signs finality votes (BLS and its BPQS-2 hash signature) at every finality
   checkpoint. A checkpoint is final only when two thirds of each lane have
   signed it: lane A by stake, lane B by committee seat.
@@ -113,7 +115,7 @@ another block for a checkpoint the hub recorded freezes the domain.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, VRF key, BLS key with proof of possession, lane A key (BPQS-2) | `bud validator init --lane a` |
+| Keys | signing key, BLS key with proof of possession, lane A key (BPQS-2), HCLE chain (derived from the lane seed) | `bud validator init --lane a` |
 
 Hardware figures are not published yet: they have not been measured (see
 section 11). Nothing in this guide is an estimate presented as a measurement.
@@ -133,9 +135,9 @@ bud validator init --lane a \
   0600. Keep it on the validator host and back it up offline with the
   password kept apart. Mainnet refuses any key file; mainnet validators use
   an HSM.
-- The record holds public keys only: the validator address, the VRF key, the
-  BLS key, the BLS proof of possession bound to chain 45261 and to the
-  address, and the lane A key. It is safe to publish.
+- The record holds public keys only: the validator address, the BLS key, the
+  BLS proof of possession bound to chain 45261 and to the address, the lane A
+  key, and the head of the HCLE chain. It is safe to publish.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
 
@@ -281,11 +283,10 @@ measurement has been taken yet, so no figure is given. The method:
 3. Record the data directory size every 1,000 blocks.
 4. Repeat on the personal-validator hardware with the same profile.
 
-## 12. Mainnet gap: VRF in an HSM
+## 12. Leader election needs no HSM key
 
-Mainnet validators sign from an HSM, and no PKCS#11 backend computes the
-chain's VRF (schnorrkel over Ristretto). A mainnet PoS validator therefore
-exits at startup today. Options, for the maintainers to choose: an HSM with a
-native VRF over the chain's curve; the VRF in a separate signing process
-with its own key isolation; or a VRF construction an HSM supports, which
-changes consensus.
+A slot leader proves its election with the next link of its HCLE chain, a
+hash chain whose head it registered with its consensus keys. The chain is
+derived from the lane seed, so an HSM-held signing key does not stop a
+validator from producing: the node opens the chain from the key file or the
+seed file the environment names.

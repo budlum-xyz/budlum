@@ -836,9 +836,21 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
 
     // A valid account-policy signature cannot be replayed as an offline-voucher
     // signature under a different application role/context.
-    assert!(voucher.verify_offline(&account, 1_500).is_err());
+    assert!(voucher
+        .verify_offline(
+            &account,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            1_500
+        )
+        .is_err());
     let before = account.clone();
-    assert!(account.settle_voucher_batch(&[voucher], 1_500).is_err());
+    assert!(account
+        .settle_voucher_batch(
+            &[voucher],
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            1_500
+        )
+        .is_err());
     assert_eq!(
         account, before,
         "a refused profile must not mutate escrow state"
@@ -1261,8 +1273,11 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     };
 
     // 1. Unproven text record is NEVER Verified.
-    let raw_card =
-        evaluate_linked_account_evidence(&claim, &AccountOwnershipProof::UnprovenTextRecord);
+    let raw_card = evaluate_linked_account_evidence(
+        &claim,
+        &AccountOwnershipProof::UnprovenTextRecord,
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+    );
     assert_eq!(raw_card.status, EvidenceStatus::Unverified);
     raw_card.validate().expect("unverified card validates");
 
@@ -1279,6 +1294,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             policy_keys: keys.clone(),
             signature: sig.encode(),
         },
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
     assert_eq!(refused_card.status, EvidenceStatus::Unverified);
     refused_card
@@ -1294,6 +1310,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             policy_keys: keys,
             signature: sig.encode(),
         },
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
     assert_eq!(rejected_card.status, EvidenceStatus::Unverified);
 
@@ -1320,6 +1337,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             leaf_count: leaves.len(),
             proof: proof.clone(),
         },
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
     assert_eq!(ext_card.status, EvidenceStatus::Verified);
     ext_card
@@ -1338,6 +1356,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             leaf_count: leaves.len(),
             proof,
         },
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
     assert_eq!(bad_ext.status, EvidenceStatus::Unverified);
 }

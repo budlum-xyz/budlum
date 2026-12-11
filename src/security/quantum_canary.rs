@@ -93,7 +93,7 @@ pub enum CanaryId {
 pub enum AlarmLevel {
     /// No classical curve has fallen.
     Clear,
-    /// Kiragi: a 192-bit curve fell. Profiles warn; TEE shortcuts close.
+    /// Kiragi: a 192-bit curve fell. Profiles warn; classical messages wait.
     Watch,
     /// Don: a 224-bit curve fell. Classical-backed domains take no new messages.
     Restrict,
@@ -300,7 +300,7 @@ fn signature_check(id: CanaryId, scheme: crate::crypto::scheme::SchemeId, proof:
     let (message, signature) = rest.split_at(message_len);
     // The canary check ignores the chain's scheme registry on purpose: a
     // proof must keep working after the family it breaks is deprecated.
-    crate::crypto::pq::verify(
+    crate::crypto::pq::verify_mathematics(
         scheme,
         &id.puzzle(),
         message,
@@ -629,8 +629,9 @@ impl QuantumAlarmState {
 
     /// Whether any canary is solved.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn is_alarmed(&self) -> bool {
+    /// Test fixture: the node reads the alarm through `alarm()`.
+    #[cfg(test)]
+    pub(crate) fn is_alarmed(&self) -> bool {
         !self.solved.is_empty()
     }
 
@@ -673,8 +674,9 @@ impl CanaryBook {
 
     /// Commits pending now.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn pending_len(&self) -> usize {
+    /// Test fixture: the pending queue is internal to the canary.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
@@ -844,8 +846,6 @@ pub struct QuantumAlarmView {
     pub pending_commits: usize,
     /// The pinned digest of the canary set.
     pub canary_set_digest: String,
-    /// Whether TEE shortcuts are open.
-    pub tee_shortcuts_open: bool,
     /// The intake rule for classical-class messages: open, wait or stopped.
     pub classical_intake: &'static str,
     /// Whether finality still needs the BLS certificate.
@@ -856,9 +856,7 @@ impl CanaryBook {
     /// The alarm as the RPC shows it.
     #[must_use]
     pub fn view(&self) -> QuantumAlarmView {
-        use super::alarm_effects::{
-            bls_required_for_finality, classical_intake, tee_shortcuts_open, ClassicalIntake,
-        };
+        use super::alarm_effects::{bls_required_for_finality, classical_intake, ClassicalIntake};
         QuantumAlarmView {
             level: self.alarm.level().name(),
             kinds: self.alarm.kinds().iter().map(|k| k.name()).collect(),
@@ -875,7 +873,6 @@ impl CanaryBook {
                 .collect(),
             pending_commits: self.pending.len(),
             canary_set_digest: hex::encode(genesis_digest()),
-            tee_shortcuts_open: tee_shortcuts_open(&self.alarm),
             classical_intake: match classical_intake(&self.alarm) {
                 ClassicalIntake::Open => "open",
                 ClassicalIntake::Wait(_) => "wait",
@@ -1381,7 +1378,7 @@ mod tests {
     /// and has to be a deliberate, reviewed change.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 9] = [
+        let pins: [(CanaryId, &str); 8] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",

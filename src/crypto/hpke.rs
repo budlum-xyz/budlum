@@ -246,9 +246,9 @@ impl HpkeEnvelope {
     }
 
     /// The encapsulated key.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    #[cfg(test)]
     #[must_use]
-    pub fn encapsulated_key(&self) -> &[u8] {
+    pub(crate) fn encapsulated_key(&self) -> &[u8] {
         &self.enc
     }
 

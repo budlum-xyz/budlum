@@ -267,7 +267,8 @@ mod tests {
                 if matches!(market.as_ref(), ProofMarketTx::SubmitReceipt { .. })
         ));
         assert!(
-            transactions[0].verify(),
+            transactions[0]
+                .verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),
             "the submitted transaction is signed"
         );
         server.stop().unwrap();

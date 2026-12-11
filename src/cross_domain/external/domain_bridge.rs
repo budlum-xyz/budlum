@@ -131,17 +131,19 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
         EXTERNAL_DOMAIN_FINALITY_ADAPTER
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_observed(domain, commitment, proof, &mut NullObserver)
+        self.verify_finality_observed_in(registry, domain, commitment, proof, &mut NullObserver)
     }
 
-    fn verify_finality_observed(
+    fn verify_finality_observed_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,

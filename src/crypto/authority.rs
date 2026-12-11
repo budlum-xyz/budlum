@@ -41,7 +41,7 @@ pub const SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_87_SIGNATURE_LEN
 pub enum AuthorityError {
     /// A key or signature of the wrong length.
     Malformed(&'static str),
-    /// An empty or too long context.
+    /// A context other than the `PoA` one.
     BadContext,
     /// The Ed25519 key is invalid or weak.
     BadEd25519Key,
@@ -55,7 +55,7 @@ impl std::fmt::Display for AuthorityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Malformed(what) => write!(f, "malformed authority {what}"),
-            Self::BadContext => write!(f, "authority signature context must be 1..=255 bytes"),
+            Self::BadContext => write!(f, "an authority signs under the PoA context only"),
             Self::BadEd25519Key => write!(f, "invalid Ed25519 authority key"),
             Self::Ed25519 => write!(f, "the Ed25519 half of the authority signature failed"),
             Self::MlDsa(e) => write!(f, "the ML-DSA-87 half of the authority signature: {e}"),
@@ -80,8 +80,9 @@ pub fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// An authority signs `PoA` proposals and nothing else.
 fn check_context(ctx: &[u8]) -> Result<(), AuthorityError> {
-    if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
+    if ctx != super::ctx::POA_V2 {
         return Err(AuthorityError::BadContext);
     }
     Ok(())
@@ -186,8 +187,7 @@ impl AuthorityKeypair {
         pq_seed: &[u8; pq::ML_DSA_SEED_LEN],
         ed_seed: &[u8; 32],
     ) -> Result<Self, AuthorityError> {
-        let pq_public =
-            pq::ml_dsa_public_key(SchemeId::ML_DSA_87, pq_seed).map_err(AuthorityError::MlDsa)?;
+        let pq_public = pq::and_role_ml_dsa_public_key(pq_seed).map_err(AuthorityError::MlDsa)?;
         let ed = SigningKey::from_bytes(ed_seed).verifying_key().to_bytes();
         Ok(Self {
             pq_seed: Zeroizing::new(*pq_seed),
@@ -216,7 +216,7 @@ impl AuthorityKeypair {
     ) -> Result<AuthoritySignature, AuthorityError> {
         check_context(ctx)?;
         let message = representative(ctx, payload);
-        let pq = pq::ml_dsa_sign(SchemeId::ML_DSA_87, &self.pq_seed, &message, ctx, rnd)
+        let pq = pq::and_role_ml_dsa_sign(&self.pq_seed, &message, ctx, rnd)
             .map_err(AuthorityError::MlDsa)?;
         let ed = SigningKey::from_bytes(&self.ed_seed)
             .sign(&message)
@@ -253,15 +253,8 @@ pub fn verify_in(
     } else {
         Err(AuthorityError::Ed25519)
     };
-    let ml = pq::verify_in(
-        registry,
-        SchemeId::ML_DSA_87,
-        &public.pq,
-        &message,
-        ctx,
-        &signature.pq,
-    )
-    .map_err(AuthorityError::MlDsa);
+    let ml = pq::verify_and_role_in(registry, &public.pq, &message, ctx, &signature.pq)
+        .map_err(AuthorityError::MlDsa);
     ed?;
     ml
 }

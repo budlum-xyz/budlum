@@ -319,11 +319,15 @@ message ProtoValidatorCommission {
 
 message ProtoConsensusKeyRegistration {
     string scheme_id = 1;
-    bytes vrf_public_key = 2;
+    // Field 2 carried the removed slot VRF key.
+    reserved 2;
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
     // The validator's lane A key (BPQS epoch-tree root), canonical encoding.
     bytes lane_key = 5;
+    // The head of the validator's lane A HCLE chain (32 bytes) and its length.
+    bytes hcle_commitment = 6;
+    uint64 hcle_length = 7;
 }
 
 message ProtoNftBoost {
@@ -532,8 +536,8 @@ message ProtoBlockHeader {
     uint64 nonce = 10;
     uint64 epoch = 11;
     uint64 slot = 12;
-    bytes vrf_output = 13;
-    bytes vrf_proof = 14;
+    bytes domain_digest = 13;
+    bytes domain_witness = 14;
     string validator_set_hash = 15;
     // Field 16 carried the removed storage-tree root.
     reserved 16;
@@ -557,6 +561,9 @@ message ProtoBlockHeader {
     // Digest of the LDF certificate the block carries. Empty when it carries
     // none.
     bytes ldf_certificate_digest = 24;
+    // The producer's next HCLE link: 32 bytes on a hub block, empty on a
+    // domain block.
+    bytes hcle_reveal = 25;
 }
 
 // The block lock fields of a header: lane A's proposal commitment, the
@@ -598,8 +605,8 @@ message ProtoBlock {
     string tx_root = 13;
     uint64 epoch = 14;
     uint64 slot = 15;
-    bytes vrf_output = 16;
-    bytes vrf_proof = 17;
+    bytes domain_digest = 16;
+    bytes domain_witness = 17;
     string validator_set_hash = 18;
     // Field 19 carried the removed storage-tree root.
     reserved 19;
@@ -632,6 +639,9 @@ message ProtoBlock {
     // The LDF certificate in its wire encoding. Empty when the block carries
     // none.
     bytes ldf_certificate = 30;
+    // The producer's next HCLE link: 32 bytes on a hub block, empty on a
+    // domain block.
+    bytes hcle_reveal = 31;
 }
 
 

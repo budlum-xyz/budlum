@@ -30,17 +30,7 @@ pub fn is_canonical_hash(text: &str) -> bool {
 
 /// Hash a validator's consensus keys with explicit little-endian `u64` length
 /// prefixes, matching `crypto::key_set_preimage::update_consensus_keys_sha3`.
-pub fn update_consensus_keys_sha3(
-    hasher: &mut impl Digest,
-    vrf: Option<&[u8]>,
-    bls: &[u8],
-    pop: &[u8],
-    lane: &[u8],
-) {
-    if let Some(vrf) = vrf {
-        hasher.update((vrf.len() as u64).to_le_bytes());
-        hasher.update(vrf);
-    }
+pub fn update_consensus_keys_sha3(hasher: &mut impl Digest, bls: &[u8], pop: &[u8], lane: &[u8]) {
     for field in [bls, pop, lane] {
         hasher.update((field.len() as u64).to_le_bytes());
         hasher.update(field);
@@ -96,7 +86,6 @@ impl ValidatorSetSnapshot {
             hasher.update(v.stake.to_le_bytes());
             update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.lane_key,

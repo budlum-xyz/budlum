@@ -10,7 +10,7 @@
 //!    pricing, and epoch-batched submission counters so public state never
 //!    reveals whether two owners hold the same sealed bytes.
 //!
-//! WIRING: unwired - no production transaction consumes this experimental
+//! WIRING: closed - no production transaction consumes this experimental
 //! transcript model. Its hash-derived shares are not a threshold OPRF and the
 //! caller-supplied plaintext transcript is not a zero-knowledge ownership
 //! proof. The public request/upload methods stay closed on testnet until both

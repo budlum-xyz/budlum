@@ -99,6 +99,18 @@ impl LaneFlags {
         Self(flags)
     }
 
+    /// The flags of a block that carries no lock over its parent: the
+    /// positional bits and, past the first block, [`Self::PROVISIONAL`]. An
+    /// unlocked block is provisional whether or not a lock could have come.
+    #[must_use]
+    pub fn unlocked(height: u64, chain_id: u64) -> Self {
+        let mut flags = Self::positional(height, chain_id);
+        if height > 1 {
+            flags.0 |= Self::PROVISIONAL;
+        }
+        flags
+    }
+
     /// The positional bits of these flags.
     #[must_use]
     pub const fn positional_bits(self) -> u8 {

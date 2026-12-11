@@ -480,12 +480,7 @@ fn review_2_foreign_cross_scheme_signature_and_chain_id_confusion() {
         .is_err());
 
     // 2. Adopt cross-scheme proof confusion: Ethereum scheme paired with Solana Ed25519 proof.
-    let pq_seed = [0x62u8; 32];
-    let pq_pk =
-        crate::crypto::pq::ml_dsa_public_key(crate::crypto::scheme::SchemeId::ML_DSA_87, &pq_seed)
-            .expect("ml-dsa-87 pk");
-    let pq_target = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&pq_pk)
-        .expect("pq addr");
+    let (pq_seed, pq_target) = super::test_uel_signer(0x62);
     let eth_local = [0xAAu8; 20];
     let digest = adopt_signing_digest(
         ForeignScheme::EthereumSecp256k1,
@@ -493,21 +488,15 @@ fn review_2_foreign_cross_scheme_signature_and_chain_id_confusion() {
         &pq_target,
         BUDLUM_EVM_CHAIN_ID,
     );
-    let pq_sig = crate::crypto::pq::ml_dsa_sign(
-        crate::crypto::scheme::SchemeId::ML_DSA_87,
-        &pq_seed,
-        &digest,
-        crate::crypto::ctx::ADOPT_FOREIGN_V1,
-        &[0u8; 32],
-    )
-    .expect("ml-dsa-87 sig");
+    let (pq_pk, pq_sig) =
+        super::test_policy_statement(&pq_seed, crate::crypto::ctx::ADOPT_FOREIGN_V1, &digest);
 
     let confused_adopt = ForeignTx::Adopt(AdoptForeignAccountTx {
         scheme: ForeignScheme::EthereumSecp256k1,
         local_id: eth_local.to_vec(),
         native_pq_target: pq_target,
-        pq_public_key: pq_pk.clone(),
-        pq_signature: pq_sig.clone(),
+        policy_keys: pq_pk.clone(),
+        policy_signature: pq_sig.clone(),
         classical_proof: ClassicalAdoptProof::SolanaEd25519 {
             signature64: vec![0u8; 64],
         },
@@ -523,8 +512,8 @@ fn review_2_foreign_cross_scheme_signature_and_chain_id_confusion() {
         scheme: ForeignScheme::EthereumSecp256k1,
         local_id: eth_local.to_vec(),
         native_pq_target: pq_target,
-        pq_public_key: pq_pk,
-        pq_signature: pq_sig,
+        policy_keys: pq_pk,
+        policy_signature: pq_sig,
         classical_proof: ClassicalAdoptProof::EthereumSecp256k1 {
             signature65: vec![0u8; 65],
         },

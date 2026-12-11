@@ -409,8 +409,8 @@ fn compare(current: &Path, baseline: &Path, exc: &Path) -> Verdict {
     // check-release -p budlum-core --baseline-root "$baseline"
     // --default-features` inside the current root, merging stdout and
     // stderr. The feature set is now fixed by the rustdoc build above (the
-    // crate default: the all-features heuristic hits the pq-dilithium +
-    // pq-ml-dsa compile_error! lock), and the two files are handed over.
+    // crate default, so a devnet-only feature never widens the measured
+    // public API), and the two files are handed over.
     let output = match Command::new("cargo")
         .arg("semver-checks")
         .arg("check-release")

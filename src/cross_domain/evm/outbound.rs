@@ -14,6 +14,9 @@
 //! root it anchored for the domain. The emitter becomes the message sender,
 //! right-aligned in a 32-byte word (`settlement::app_binding::origin_emitter`), so
 //! a contract can only ever speak as itself.
+//!
+//! WIRING: library - the reporter-side translation of the contracts' outbound
+//! log; the node itself never reads EVM logs, it reads the anchored event tree.
 
 use crate::core::address::Address;
 use crate::cross_domain::evm::receipt::EthLog;
@@ -87,7 +90,6 @@ fn word_as_usize(w: &[u8; 32]) -> Result<usize, OutboundError> {
 /// # Errors
 ///
 /// [`OutboundError`] when the log is not exactly the outbound event.
-/// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
 pub fn message_from_log(
     log: &EthLog,
     position: OutboundPosition,

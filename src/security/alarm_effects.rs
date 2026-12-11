@@ -5,15 +5,13 @@
 //! accepts the proof; `Blockchain::handle_finality_cert`
 //! (`src/chain/blockchain.rs`) reads [`bls_required_for_finality`];
 //! `AccountState::register_relayed_cross_domain_message` reads
-//! [`classical_intake`]; `TeeGates::kq_wallet_tee_shortcut`
-//! (`src/account_abstraction/tee_attestation.rs`) reads
-//! [`tee_shortcuts_open`]. Rules are pinned by this file's tests.
+//! [`classical_intake`]. Rules are pinned by this file's tests.
 //!
 //! The levels, from the alarm of `quantum_canary`:
 //!
 //! | Level | Effect |
 //! |---|---|
-//! | Watch (Kiragi) | TEE shortcuts close; a classical-class message waits seven days |
+//! | Watch (Kiragi) | a classical-class message waits seven days |
 //! | Restrict (Don) | a classical-class message is no longer taken at all |
 //! | Isolate (Zemheri) | classical native domains freeze, classical external domains isolate, the BLS half leaves finality |
 //!
@@ -24,7 +22,7 @@
 
 use super::quantum_canary::{AlarmKind, AlarmLevel, QuantumAlarmState};
 use crate::core::account::AccountState;
-use crate::crypto::scheme::{SchemeId, SchemeStatus, TransitionSource};
+use crate::crypto::scheme::{SchemeId, SchemeStatus};
 
 /// Blocks a classical-class message waits at Watch: seven days at the one
 /// second block time.
@@ -51,12 +49,6 @@ pub fn classical_intake(alarm: &QuantumAlarmState) -> ClassicalIntake {
     }
 }
 
-/// Whether TEE shortcuts stay open. They close at Watch.
-#[must_use]
-pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
-    alarm.level() < AlarmLevel::Watch
-}
-
 /// Whether finality still needs the BLS aggregate next to the two lanes'
 /// hash signatures. At Isolate the BLS half drops out and the hash
 /// signatures of both lanes alone carry the LDF certificate.
@@ -70,14 +62,10 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
 pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
     if alarm.has(AlarmKind::LatticeBreak) {
-        schemes.extend([
-            SchemeId::ML_DSA_44,
-            SchemeId::BURNED_0102,
-            SchemeId::ML_DSA_87,
-        ]);
+        schemes.push(SchemeId::ML_DSA_87);
     }
     if alarm.has(AlarmKind::HashSigBreak) {
-        schemes.extend([SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]);
+        schemes.push(SchemeId::SLH_DSA_SHAKE_256S);
     }
     schemes
 }
@@ -113,11 +101,7 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             let Some(next) = status.next() else {
                 break;
             };
-            if state
-                .scheme_registry
-                .transition_scheme(scheme, next, TransitionSource::CanaryAlarm)
-                .is_err()
-            {
+            if state.scheme_transition_from_alarm(scheme, next).is_err() {
                 break;
             }
             moved = true;
@@ -158,10 +142,9 @@ mod tests {
     }
 
     #[test]
-    fn the_levels_set_the_intake_tee_and_bls_rules() {
+    fn the_levels_set_the_intake_and_bls_rules() {
         let clear = alarm_with(&[]);
         assert_eq!(classical_intake(&clear), ClassicalIntake::Open);
-        assert!(tee_shortcuts_open(&clear));
         assert!(bls_required_for_finality(&clear));
 
         let watch = alarm_with(&[CanaryId::Ecc192]);
@@ -169,12 +152,10 @@ mod tests {
             classical_intake(&watch),
             ClassicalIntake::Wait(CLASSICAL_MESSAGE_WAIT_BLOCKS)
         );
-        assert!(!tee_shortcuts_open(&watch));
         assert!(bls_required_for_finality(&watch));
 
         let restrict = alarm_with(&[CanaryId::Ecc224]);
         assert_eq!(classical_intake(&restrict), ClassicalIntake::Stopped);
-        assert!(!tee_shortcuts_open(&restrict));
         assert!(bls_required_for_finality(&restrict));
 
         let isolate = alarm_with(&[CanaryId::EccK1]);
@@ -187,15 +168,11 @@ mod tests {
         assert!(dropped_schemes(&alarm_with(&[CanaryId::EccK1])).is_empty());
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
-            vec![
-                SchemeId::ML_DSA_44,
-                SchemeId::BURNED_0102,
-                SchemeId::ML_DSA_87
-            ]
+            vec![SchemeId::ML_DSA_87]
         );
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Slh256s])),
-            vec![SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]
+            vec![SchemeId::SLH_DSA_SHAKE_256S]
         );
         assert!(dropped_schemes(&alarm_with(&[CanaryId::HashSha3])).is_empty());
     }

@@ -417,8 +417,9 @@ enum ValidatorAction {
         /// bonds and signs the lane transactions.
         #[arg(long)]
         member: Option<String>,
-        /// Lane B only: the LMS tree height, 10 or 15.
-        #[arg(long, default_value_t = 15)]
+        /// Lane B only: the LMS tree height. A network key is 20
+        /// (1 048 576 signatures); 5 is for test chains.
+        #[arg(long, default_value_t = 20)]
         lms_height: u8,
         /// A display name for the record.
         #[arg(long, default_value = "")]
@@ -575,8 +576,9 @@ enum WorkAction {
         /// Where to write the public member record (JSON).
         #[arg(long, required = true)]
         record_out: std::path::PathBuf,
-        /// The LMS tree height: 10 (1 024 signatures) or 15 (32 768).
-        #[arg(long, default_value_t = 15)]
+        /// The LMS tree height. A network key is 20 (1 048 576 signatures);
+        /// 5 is for test chains.
+        #[arg(long, default_value_t = 20)]
         height: u8,
         /// A display name for the record.
         #[arg(long, default_value = "")]
@@ -2957,11 +2959,11 @@ fn run_work_init(
     };
     use rand::Rng;
     let lms_height = match height {
-        10 => budlum_bpqs::lms::LmsHeight::H10,
-        15 => budlum_bpqs::lms::LmsHeight::H15,
+        20 => budlum_bpqs::lms::LmsHeight::H20,
+        5 => budlum_bpqs::lms::LmsHeight::H5,
         other => {
             return Err(format!(
-                "LMS height {other} is not a network height (10 or 15)"
+                "LMS height {other} is neither the network height 20 nor the test height 5"
             ))
         }
     };

@@ -85,9 +85,10 @@ impl EncryptionPolicy {
     }
 
     /// The post-quantum default: KEM 0x647a with the full public key size.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    /// Test fixture: production policies arrive through governance.
+    #[cfg(test)]
     #[must_use]
-    pub fn post_quantum(
+    pub(crate) fn post_quantum(
         version: u32,
         max_grant_duration_blocks: u64,
         deprecated_after_block: Option<u64>,

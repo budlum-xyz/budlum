@@ -657,6 +657,57 @@ fn boost_pays_the_creator_sixteen_percent_and_holds_nothing_back() {
 
     // Booster should have lost amount + fee.
     assert_eq!(state.get_balance(&booster), 10_000_000 - boost_amount - 100);
+
+    // The protocol share went to no account and was recorded destroyed.
+    assert_eq!(state.burned_total, boost_amount - expected_creator_share);
+}
+
+/// With a reserve account configured, the protocol share of a boost still
+/// enters no balance: it is destroyed, not banked.
+#[test]
+fn a_boost_never_credits_the_reserve_account() {
+    let mut state = AccountState::new();
+    let booster = test_addr_from_byte(1u8);
+    let creator = test_addr_from_byte(2u8);
+    let reserve = test_addr_from_byte(0xC5);
+    state.burn_reserve_address = Some(reserve);
+    state.add_balance(&booster, 10_000_000);
+    let cid = ContentId::from_public_digest([0xACu8; 32], 0);
+    let nft_id = state
+        .nft_registry
+        .mint(
+            creator,
+            crate::socialfi::NftMint::public(cid.digest, cid, None),
+            1,
+        )
+        .expect("a fresh registry has no id to collide with");
+    let tx = Transaction {
+        from: booster,
+        to: Address::zero(),
+        amount: 0,
+        fee: 100,
+        max_fee: 100,
+        priority_fee: 0,
+        nonce: 1,
+        data: Vec::new(),
+        timestamp: 1000,
+        hash: String::new(),
+        signature: None,
+        signer_public_key: Vec::new(),
+        authorization: None,
+        chain_id: DEFAULT_CHAIN_ID,
+        signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
+        tx_type: TransactionType::NftBoost {
+            nft_id,
+            amount: 1_000,
+        },
+        auth_claim: None,
+        claim_refs: Vec::new(),
+        proofs: Vec::new(),
+    };
+    Executor::apply_transaction_checked(&mut state, &tx).unwrap();
+    assert_eq!(state.get_balance(&reserve), 0);
+    assert_eq!(state.burned_total, 840);
 }
 
 /// The mainnet template seeds no $BUD distribution until the ceremony

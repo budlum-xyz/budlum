@@ -411,12 +411,6 @@ const BUDGETS: &[Budget] = &[
         reason: "the mainnet known-answer fixture holds two 512-entry committee arrays on the stack exactly as the state they pin does; the size is fixed by Ethereum's SYNC_COMMITTEE_SIZE, the function is test-only, and a heap copy would obscure the byte-for-byte comparison the fixture exists for",
     },
     Budget {
-        file: "src/crypto/primitives.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "`WalletKeyPair::address` derives from a generated ML-DSA-87 public key, and derivation only rejects malformed keys, so the panic path is unreachable; the expect beats the previous silent zero-address fallback, which would have let a malformed key spend as `[0u8; 32]`",
-    },
-    Budget {
         file: "crates/ai-inference/crates/ai-ops/src/logparse.rs",
         lint: "dead_code",
         count: 1,

@@ -4,8 +4,8 @@
 //! Carries an opaque, condition-specific proof payload plus a verified
 //! Provenance flag.
 //!
-//! WIRING: unwired - landed with the K-series evidence claims; the verifier
-//! report path that consumes this shape is the next commit in that series.
+//! WIRING: library - the evidence shape of the standalone verifier registry;
+//! no node path reads it.
 
 use crate::address::Address;
 use crate::registry::SlashingCondition;

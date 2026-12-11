@@ -164,9 +164,13 @@ pub struct PinnedTendermintAnchor {
 
 /// CometBFT's `ValidatorSet.Hash()`, recomputed from the set.
 ///
-/// The rule, from `types/validator.go` and `crypto/merkle`: each validator is a
-/// `SimpleValidator{pub_key, voting_power}` protobuf, leaves are ordered by
-/// address, and the tree is RFC-6962. Using the chain's own rule rather than a
+/// The rule, from `types/validator_set.go`, `types/validator.go` and
+/// `crypto/merkle`: each validator is a `SimpleValidator{pub_key,
+/// voting_power}` protobuf, leaves are ordered as the set keeps its validators
+/// (`ValidatorsByVotingPower`: voting power descending, then address
+/// ascending), and the tree is RFC-6962. Ordering by address alone gives a
+/// different root for any set whose powers differ, so no real header would
+/// ever match it. Using the chain's own rule rather than a
 /// Budlum-specific digest matters twice over: the value is the one the header
 /// commits to in `validators_hash`, so an operator can pin it straight off any
 /// explorer, and the adapter can check the set against the header instead of
@@ -174,7 +178,11 @@ pub struct PinnedTendermintAnchor {
 #[must_use]
 pub fn validator_set_hash(validators: &[TendermintValidator]) -> [u8; 32] {
     let mut ordered: Vec<TendermintValidator> = validators.to_vec();
-    ordered.sort_by_key(|v| v.address);
+    ordered.sort_by(|a, b| {
+        b.voting_power
+            .cmp(&a.voting_power)
+            .then_with(|| a.address.cmp(&b.address))
+    });
     let leaves: Vec<Vec<u8>> = ordered.iter().map(simple_validator_bytes).collect();
     merkle_root(&leaves)
 }
@@ -2502,6 +2510,27 @@ pub const BACKING_SLASHABLE: bool = true;
 mod tests {
     use super::*;
     use crate::core::address::Address;
+
+    /// A set whose powers differ hashes in the order the chain keeps it:
+    /// highest power first, ties by address. The same leaves in address
+    /// order give another root, which no header would commit to.
+    #[test]
+    fn the_set_hash_orders_by_power_then_address() {
+        let v = |address: u8, voting_power: u64| TendermintValidator {
+            address: [address; ADDRESS_LEN],
+            public_key: [address.wrapping_add(100); PUBLIC_KEY_LEN],
+            voting_power,
+        };
+        let shuffled = [v(1, 10), v(4, 20), v(2, 30), v(3, 20)];
+        let chain_order = [v(2, 30), v(3, 20), v(4, 20), v(1, 10)];
+        let address_order = [v(1, 10), v(2, 30), v(3, 20), v(4, 20)];
+        let root_of = |set: &[TendermintValidator]| {
+            let leaves: Vec<Vec<u8>> = set.iter().map(simple_validator_bytes).collect();
+            merkle_root(&leaves)
+        };
+        assert_eq!(validator_set_hash(&shuffled), root_of(&chain_order));
+        assert_ne!(validator_set_hash(&shuffled), root_of(&address_order));
+    }
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::primitives::KeyPair;
 

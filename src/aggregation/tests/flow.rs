@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::support::Signer;
+use super::support::Account;
 use crate::aggregation::aggregator::Aggregator;
 use crate::aggregation::backend::{AggBackend, AggError, TickCtx};
 use crate::aggregation::block::{check_block_claims, BlockClaimError, TxClaims};
-use crate::aggregation::claim::Claim;
+use crate::aggregation::claim::{Claim, Ext, GOLDILOCKS_MODULUS};
 use crate::aggregation::envelope::{Envelope, ObjectKind};
 use crate::aggregation::fees::{claim_fee, settle, split_segment_fees};
 use crate::aggregation::frame::{
@@ -17,7 +17,6 @@ use crate::aggregation::native::NativeBackend;
 use crate::aggregation::object::{derive_claim, ObjectError};
 use crate::aggregation::params::{AggMode, AggParams};
 use crate::aggregation::pool::{Admission, ObjectPool, PoolItem, Rejection, TxFacts, TxLookup};
-use crate::aggregation::schemes::{agg_scheme, AGG_SCHEMES};
 use crate::core::address::Address;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::Hash32;
@@ -47,7 +46,8 @@ impl Txs {
 fn params() -> AggParams {
     AggParams {
         mode: AggMode::On,
-        max_proof_bytes: 16 * 1024 * 1024,
+        max_proof_bytes: 64 * 1024 * 1024,
+        max_pcs_object_bytes: 1024 * 1024,
         ..AggParams::default()
     }
 }
@@ -61,7 +61,11 @@ fn backend() -> NativeBackend {
 }
 
 fn ctx(aggregator: u8) -> TickCtx {
-    TickCtx::from_seed(DOMAIN, zeroize::Zeroizing::new([aggregator; 32])).expect("valid seed")
+    TickCtx::from_seed(
+        DOMAIN,
+        &zeroize::Zeroizing::new([aggregator; 32]),
+        budlum_bpqs::lms::LmsHeight::H5,
+    )
 }
 
 fn tx_hash(n: u16) -> Hash32 {
@@ -74,88 +78,64 @@ fn tx_hash(n: u16) -> Hash32 {
 
 const FEE: u64 = 1_000_000;
 
-/// A signer, its `n`-th transaction registered in the mempool, and the
-/// envelope of the signature over it.
-fn signed(txs: &mut Txs, signer: &Signer, n: u16) -> Envelope {
+/// An account, its `n`-th transaction registered in the mempool, and the
+/// object it submits with it.
+fn signed(txs: &mut Txs, account: &Account, n: u16) -> Envelope {
     let hash = tx_hash(n);
-    txs.add(hash, signer.address(), FEE);
-    signer.envelope(DOMAIN, hash)
+    txs.add(hash, account.address(), FEE);
+    account.envelope(DOMAIN, hash)
 }
 
-fn claim_of(signer: &Signer, n: u16) -> Claim {
-    Claim::Sig {
-        scheme: SchemeId::ML_DSA_87,
-        signer: signer.address(),
-        msg_hash: tx_hash(n),
+fn claim_of(account: &Account, n: u16) -> Claim {
+    account.claim(&tx_hash(n))
+}
+
+// ---- objects ----------------------------------------------------------------
+
+/// No signature stands for an account any more: an account signs inline
+/// under its policy, every part at once. A signature object of any scheme
+/// is refused before anything else is read, and no claim comes from it.
+#[test]
+fn no_signature_object_is_claimed() {
+    assert!(crate::aggregation::schemes::AGG_SCHEMES.is_empty());
+    let mut txs = Txs::default();
+    txs.add(tx_hash(1), Account::new(1).address(), FEE);
+    for scheme in [SchemeId::ML_DSA_87, SchemeId::ED25519, SchemeId::LMS_SHA256] {
+        let envelope = Envelope {
+            kind: ObjectKind::Signature,
+            scheme,
+            payload: vec![0x5A; 64],
+            tx_hash: tx_hash(1),
+            domain: DOMAIN,
+        };
+        assert_eq!(
+            derive_claim(&registry(), &envelope),
+            Err(ObjectError::UnknownScheme(scheme.0))
+        );
+        let mut pool = ObjectPool::new(params(), DOMAIN);
+        let refused = pool
+            .admit(envelope, &txs, &registry())
+            .expect_err("refused");
+        assert_eq!(
+            refused,
+            Rejection::Object(ObjectError::UnknownScheme(scheme.0))
+        );
+        assert!(refused.blames_peer());
+        assert_eq!((pool.ready_len(), pool.bytes()), (0, 0));
     }
-}
-
-// ---- scheme registry --------------------------------------------------------
-
-#[test]
-fn the_scheme_registry_names_ml_dsa_87_with_its_object_size() {
-    let scheme = agg_scheme(SchemeId::ML_DSA_87).expect("registered");
-    assert_eq!(scheme.name, "ml-dsa-87-fips204-v1");
-    assert_eq!(
-        (scheme.public_key_bytes, scheme.signature_bytes),
-        (2592, 4627)
-    );
-    assert_eq!(scheme.max_object_bytes(), 7219);
-    assert!(agg_scheme(SchemeId::ED25519).is_none());
-    assert_eq!(AGG_SCHEMES.len(), 1);
-}
-
-/// The object of a claimed transaction is the witness an inline V5
-/// transaction carries: the same key and the same signature, over the hash
-/// that is also the transaction id. A wallet signs once for both paths.
-#[test]
-fn the_witness_of_a_signed_v5_transaction_is_the_object_of_its_claim() {
-    use crate::core::transaction::Transaction;
-    let keypair = crate::crypto::primitives::WalletKeyPair::from_seed(&[7; 32]);
-    let mut tx = Transaction::new_with_fee(
-        keypair.address(),
-        Address::from([2; 32]),
-        10,
-        FEE,
-        0,
-        Vec::new(),
-    );
-    tx.sign_v5(&keypair);
-    assert!(tx.verify_in(&registry()));
-    let signing_hash = tx.signing_hash();
-    assert_eq!(tx.hash, hex::encode(signing_hash));
-
-    let mut payload = tx.signer_public_key.clone();
-    payload.extend_from_slice(tx.signature.as_deref().expect("signed"));
-    let envelope = Envelope {
-        kind: ObjectKind::Signature,
-        scheme: SchemeId::ML_DSA_87,
-        payload,
-        tx_hash: signing_hash,
-        domain: DOMAIN,
-    };
-    assert_eq!(
-        derive_claim(&registry(), &envelope),
-        Ok(Claim::Sig {
-            scheme: SchemeId::ML_DSA_87,
-            signer: tx.from,
-            msg_hash: signing_hash,
-        })
-    );
-    // The claim is 67 bytes; the witness it replaces is 7219.
-    assert_eq!(envelope.payload.len(), 7219);
 }
 
 // ---- admission --------------------------------------------------------------
 
 #[test]
-fn a_valid_signature_object_is_admitted_with_the_account_rule_claim() {
-    let (mut txs, signer) = (Txs::default(), Signer::new(1));
-    let envelope = signed(&mut txs, &signer, 1);
+fn a_valid_opening_is_admitted_with_its_claim() {
+    let (mut txs, account) = (Txs::default(), Account::new(1));
+    let envelope = signed(&mut txs, &account, 1);
     assert_eq!(
         derive_claim(&registry(), &envelope),
-        Ok(claim_of(&signer, 1))
+        Ok(claim_of(&account, 1))
     );
+    assert!(matches!(claim_of(&account, 1), Claim::Poly { .. }));
     let mut pool = ObjectPool::new(params(), DOMAIN);
     let id = envelope.object_id();
     assert_eq!(
@@ -168,58 +148,34 @@ fn a_valid_signature_object_is_admitted_with_the_account_rule_claim() {
         pool.next_items(),
         vec![PoolItem {
             envelope,
-            claim: claim_of(&signer, 1)
+            claim: claim_of(&account, 1)
         }]
     );
 }
 
-/// Section 11: wrong signature, wrong message, wrong scheme, wrong address.
+/// Section 11: a forged object and an object under the wrong scheme are
+/// refused, blame the peer, and poison nothing.
 #[test]
-fn a_wrong_signature_message_scheme_or_address_is_refused_and_blames_the_peer() {
-    let (mut txs, signer, other) = (Txs::default(), Signer::new(1), Signer::new(2));
-    let good = signed(&mut txs, &signer, 1);
+fn a_forged_opening_or_a_wrong_scheme_is_refused_and_blames_the_peer() {
+    let (mut txs, account) = (Txs::default(), Account::new(1));
+    let good = signed(&mut txs, &account, 1);
     let mut pool = ObjectPool::new(params(), DOMAIN);
 
-    // Wrong signature: one bit of the signature half is flipped.
-    let mut wrong_signature = good.clone();
-    let at = 2592 + 5;
-    wrong_signature.payload[at] ^= 1;
-    // Wrong message: a valid signature, but over another transaction.
-    let mut wrong_message = good.clone();
-    wrong_message.tx_hash = tx_hash(2);
-    txs.add(tx_hash(2), signer.address(), FEE);
-    for bad in [wrong_signature, wrong_message] {
+    let mut cases = Vec::new();
+    for at in [0usize, 1, good.payload.len() / 2, good.payload.len() - 1] {
+        let mut forged = good.clone();
+        forged.payload[at] ^= 0x40;
+        cases.push(forged);
+    }
+    let mut wrong_scheme = good.clone();
+    wrong_scheme.scheme = SchemeId::ML_DSA_87;
+    cases.push(wrong_scheme);
+    for bad in cases {
         assert_eq!(derive_claim(&registry(), &bad), Err(ObjectError::Invalid));
         let refused = pool.admit(bad, &txs, &registry()).expect_err("refused");
         assert_eq!(refused, Rejection::Object(ObjectError::Invalid));
         assert!(refused.blames_peer());
     }
-
-    // Wrong scheme: the same bytes under a scheme that cannot be claimed.
-    let mut wrong_scheme = good.clone();
-    wrong_scheme.scheme = SchemeId::ED25519;
-    let refused = pool
-        .admit(wrong_scheme, &txs, &registry())
-        .expect_err("refused");
-    assert_eq!(refused, Rejection::Object(ObjectError::UnknownScheme(1)));
-    assert!(refused.blames_peer());
-
-    // Wrong address: a valid signature of another account over this transaction.
-    let wrong_address = other.envelope(DOMAIN, tx_hash(1));
-    let refused = pool
-        .admit(wrong_address, &txs, &registry())
-        .expect_err("refused");
-    assert_eq!(refused, Rejection::NotTheSender);
-    assert!(refused.blames_peer());
-
-    // A wrong public key is a wrong address too: the claim names the account
-    // the key controls, and that is not the sender.
-    let mut wrong_key = good.clone();
-    wrong_key.payload[0] ^= 1;
-    assert_eq!(
-        derive_claim(&registry(), &wrong_key),
-        Err(ObjectError::Invalid)
-    );
 
     assert_eq!((pool.ready_len(), pool.bytes()), (0, 0));
     // The good object still enters: nothing above poisoned its claim.
@@ -228,15 +184,21 @@ fn a_wrong_signature_message_scheme_or_address_is_refused_and_blames_the_peer() 
 
 #[test]
 fn size_domain_kind_and_duplicates_are_refused() {
-    let (mut txs, signer) = (Txs::default(), Signer::new(1));
-    let good = signed(&mut txs, &signer, 1);
-    let mut pool = ObjectPool::new(params(), DOMAIN);
+    let (mut txs, account) = (Txs::default(), Account::new(1));
+    let good = signed(&mut txs, &account, 1);
+    let exact = AggParams {
+        max_pcs_object_bytes: good.payload.len(),
+        ..params()
+    };
+    let mut pool = ObjectPool::new(exact, DOMAIN);
 
     let mut long = good.clone();
     long.payload.push(0);
     assert_eq!(
         pool.admit(long, &txs, &registry()),
-        Err(Rejection::Object(ObjectError::PayloadTooLarge(7220)))
+        Err(Rejection::Object(ObjectError::PayloadTooLarge(
+            good.payload.len() + 1
+        )))
     );
     let mut short = good.clone();
     short.payload.pop();
@@ -252,17 +214,18 @@ fn size_domain_kind_and_duplicates_are_refused() {
     );
     let mut stark = good.clone();
     stark.kind = ObjectKind::StarkProof;
-    stark.scheme = SchemeId(0);
     assert_eq!(
         pool.admit(stark, &txs, &registry()),
         Err(Rejection::Object(ObjectError::Invalid))
     );
-    let mut pcs = good.clone();
-    pcs.kind = ObjectKind::PcsOpening;
-    pcs.scheme = SchemeId(0);
+    let mut signature = good.clone();
+    signature.kind = ObjectKind::Signature;
+    signature.scheme = SchemeId::ML_DSA_87;
     assert_eq!(
-        pool.admit(pcs, &txs, &registry()),
-        Err(Rejection::Object(ObjectError::Invalid))
+        pool.admit(signature, &txs, &registry()),
+        Err(Rejection::Object(ObjectError::UnknownScheme(
+            SchemeId::ML_DSA_87.0
+        )))
     );
 
     assert!(pool.admit(good.clone(), &txs, &registry()).is_ok());
@@ -270,9 +233,11 @@ fn size_domain_kind_and_duplicates_are_refused() {
         pool.admit(good.clone(), &txs, &registry()),
         Err(Rejection::Duplicate)
     );
-    // A second, different object for the same claim (another valid signature
-    // of the same message) is not a second claim.
-    let again = signer.envelope_again(DOMAIN, tx_hash(1));
+    // The same opening sent with another transaction is another object for
+    // the same claim, not a second claim.
+    txs.add(tx_hash(2), account.address(), FEE);
+    let mut again = good.clone();
+    again.tx_hash = tx_hash(2);
     assert_ne!(again.object_id(), good.object_id());
     assert_eq!(
         derive_claim(&registry(), &again),
@@ -287,10 +252,14 @@ fn size_domain_kind_and_duplicates_are_refused() {
 
 #[test]
 fn the_fee_must_cover_the_claim_and_the_sender_limit_resets_each_tick() {
-    let (mut txs, signer) = (Txs::default(), Signer::new(1));
+    let (mut txs, signer) = (Txs::default(), Account::new(1));
     let mut pool = ObjectPool::new(params(), DOMAIN);
-    let fee = claim_fee(&params(), &claim_of(&signer, 0));
-    assert_eq!(fee, 64 * 67);
+    let claim = claim_of(&signer, 100);
+    let fee = claim_fee(&params(), &claim);
+    assert_eq!(
+        fee,
+        64 * u64::try_from(claim.encoded_len()).expect("a claim length")
+    );
 
     txs.add(tx_hash(100), signer.address(), fee - 1);
     let underpaid = signer.envelope(DOMAIN, tx_hash(100));
@@ -315,7 +284,7 @@ fn the_fee_must_cover_the_claim_and_the_sender_limit_resets_each_tick() {
     );
     assert!(!Rejection::SenderLimit.blames_peer());
     // Another sender is not affected.
-    let other = Signer::new(2);
+    let other = Account::new(2);
     let envelope = signed(&mut txs, &other, 50);
     assert!(pool.admit(envelope, &txs, &registry()).is_ok());
     // The next tick gives the limit back.
@@ -327,7 +296,7 @@ fn the_fee_must_cover_the_claim_and_the_sender_limit_resets_each_tick() {
 #[test]
 fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
     let mut txs = Txs::default();
-    let signers: Vec<Signer> = (1..=4).map(Signer::new).collect();
+    let signers: Vec<Account> = (1..=4).map(Account::new).collect();
     let envelopes: Vec<Envelope> = signers
         .iter()
         .zip([300_000u64, 100_000, 200_000, 50_000])
@@ -372,7 +341,7 @@ fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
 
 #[test]
 fn an_object_waits_two_ticks_for_its_transaction() {
-    let (mut txs, signer) = (Txs::default(), Signer::new(1));
+    let (mut txs, signer) = (Txs::default(), Account::new(1));
     let mut pool = ObjectPool::new(params(), DOMAIN);
 
     // The transaction arrives during the wait: the object is admitted.
@@ -406,7 +375,8 @@ fn an_object_waits_two_ticks_for_its_transaction() {
     // A waiting object is not verified until its transaction is known, and
     // an invalid one is dropped at that point.
     let mut forged = signer.envelope(DOMAIN, tx_hash(3));
-    forged.payload[2592 + 1] ^= 1;
+    let middle = forged.payload.len() / 2;
+    forged.payload[middle] ^= 1;
     assert!(matches!(
         pool.admit(forged, &txs, &registry()),
         Ok(Admission::Waiting(_))
@@ -424,14 +394,15 @@ fn a_tick_proves_the_pool_deletes_the_payloads_and_does_not_prove_twice() {
     let prover_ctx = ctx(0xA1);
     let expected_aggregator = prover_ctx.aggregator;
     let mut aggregator = Aggregator::new(backend(), prover_ctx, params());
-    let signers: Vec<Signer> = (1..=5).map(Signer::new).collect();
+    let signers: Vec<Account> = (1..=5).map(Account::new).collect();
     let mut envelopes = Vec::new();
     for (signer, n) in signers.iter().zip(0u16..) {
         let envelope = signed(&mut txs, signer, n);
         envelopes.push(envelope.clone());
         assert!(aggregator.on_object(envelope, &txs, &registry()).is_ok());
     }
-    assert!(aggregator.pool().bytes() > 5 * 7219);
+    let object_bytes: usize = envelopes.iter().map(|e| e.payload.len()).sum();
+    assert!(aggregator.pool().bytes() > object_bytes);
 
     let outcome = aggregator.on_tick(&txs, &registry());
     assert_eq!(outcome.error, None);
@@ -458,7 +429,9 @@ fn a_tick_proves_the_pool_deletes_the_payloads_and_does_not_prove_twice() {
         aggregator.on_object(envelopes[0].clone(), &txs, &registry()),
         Err(Rejection::Duplicate)
     );
-    let again = signers[0].envelope_again(DOMAIN, tx_hash(0));
+    txs.add(tx_hash(900), signers[0].address(), FEE);
+    let mut again = envelopes[0].clone();
+    again.tx_hash = tx_hash(900);
     assert_eq!(
         aggregator.on_object(again, &txs, &registry()),
         Err(Rejection::ClaimKnown)
@@ -482,7 +455,7 @@ impl AggBackend for Broken {
 
 #[test]
 fn a_failed_tick_is_skipped_and_an_object_that_fails_twice_is_dropped() {
-    let (mut txs, signer) = (Txs::default(), Signer::new(1));
+    let (mut txs, signer) = (Txs::default(), Account::new(1));
     let mut aggregator = Aggregator::new(Broken, ctx(0xA1), params());
     let envelope = signed(&mut txs, &signer, 1);
     assert!(aggregator.on_object(envelope, &txs, &registry()).is_ok());
@@ -506,16 +479,22 @@ fn a_failed_tick_is_skipped_and_an_object_that_fails_twice_is_dropped() {
 #[test]
 fn a_tick_that_would_not_fit_the_proof_limit_proves_fewer_objects() {
     let mut txs = Txs::default();
-    // Room for the proof of two signature objects, not three.
+    let mut envelopes = Vec::new();
+    for n in 0..5u16 {
+        let signer = Account::new(u8::try_from(n).expect("small"));
+        envelopes.push(signed(&mut txs, &signer, n));
+    }
+    // Room for the proof of the two largest objects, not three: the proof
+    // header, and per object its length and its encoding.
+    let mut sizes: Vec<usize> = envelopes.iter().map(|e| 4 + e.encode().len()).collect();
+    sizes.sort_unstable();
     let tight = AggParams {
-        max_proof_bytes: 2 * 7262 + 64,
+        max_proof_bytes: 12 + sizes[4] + sizes[3],
         ..params()
     };
     let backend = NativeBackend::new(registry(), FrameLimits::from(&tight), SET);
     let mut aggregator = Aggregator::new(backend, ctx(0xA1), tight);
-    for n in 0..5u16 {
-        let signer = Signer::new(u8::try_from(n).expect("small"));
-        let envelope = signed(&mut txs, &signer, n);
+    for envelope in envelopes {
         assert!(aggregator.on_object(envelope, &txs, &registry()).is_ok());
     }
 
@@ -546,7 +525,7 @@ fn ticked(
 ) -> (Aggregator<NativeBackend>, ClaimFrame) {
     let mut agg = Aggregator::new(backend(), ctx(aggregator), params());
     for n in first_tx..first_tx + count {
-        let signer = Signer::new(u8::try_from(n % 251).expect("small"));
+        let signer = Account::new(u8::try_from(n % 251).expect("small"));
         let envelope = signed(txs, &signer, n);
         assert!(agg.on_object(envelope, txs, &registry()).is_ok());
     }
@@ -643,7 +622,7 @@ fn duplicate_claim_sets_collapse_and_peer_frames_cannot_evict_local_ticks() {
 
     // Same signer cannot re-submit an already-known claim, so build an identical-claim
     // tick frame from another aggregator over the same claim (e.g. a peer racing on the same tx).
-    let signer0 = Signer::new(0);
+    let signer0 = Account::new(0);
     let env0 = signer0.envelope(DOMAIN, tx_hash(0));
     let item0 = PoolItem {
         claim: claim_of(&signer0, 0),
@@ -669,7 +648,7 @@ fn duplicate_claim_sets_collapse_and_peer_frames_cannot_evict_local_ticks() {
     // larger peer frame over distinct claims (2 claims) CANNOT evict the local 1-claim tick.
     let mut bounded =
         Aggregator::new(backend(), ctx(0xB1), params()).with_frame_limits(1, local_bytes * 2);
-    let e_local = signed(&mut txs, &Signer::new(9), 90);
+    let e_local = signed(&mut txs, &Account::new(9), 90);
     assert!(bounded.on_object(e_local, &txs, &registry()).is_ok());
     let local_out = bounded.on_tick(&txs, &registry());
     assert_eq!(local_out.publish.len(), 1);
@@ -716,7 +695,7 @@ impl Block {
             .map(|digest| TxClaims {
                 claimed: Some(*digest),
                 account_claim: Some(*digest),
-                quantum_safe: true,
+                must_claim: true,
                 claim_refs: &[],
             })
             .collect()
@@ -759,7 +738,7 @@ fn a_block_whose_transactions_and_frame_agree_is_valid() {
     let plain = [TxClaims {
         claimed: None,
         account_claim: None,
-        quantum_safe: false,
+        must_claim: false,
         claim_refs: &[],
     }];
     assert!(check_block_claims(
@@ -777,66 +756,65 @@ fn a_block_whose_transactions_and_frame_agree_is_valid() {
 #[test]
 fn a_block_may_not_use_the_layer_unless_the_mode_is_on() {
     let block = Block::new();
-    for mode in [AggMode::Off, AggMode::Shadow] {
-        let off = AggParams { mode, ..params() };
-        assert_eq!(
-            block.check_with(&off, &block.txs()),
-            Err(BlockClaimError::AggregationOff)
-        );
-        // A claimed transaction alone, with no frame, is refused too: nobody
-        // verified it.
-        assert_eq!(
-            check_block_claims(
-                &off,
-                DOMAIN,
-                None,
-                None,
-                &block.txs(),
-                &registry(),
-                &backend()
-            ),
-            Err(BlockClaimError::AggregationOff)
-        );
-        let refs = [[9u8; 32]];
-        let with_refs = [TxClaims {
-            claimed: None,
-            account_claim: None,
-            quantum_safe: false,
-            claim_refs: &refs,
-        }];
-        assert_eq!(
-            check_block_claims(
-                &off,
-                DOMAIN,
-                None,
-                None,
-                &with_refs,
-                &registry(),
-                &backend()
-            ),
-            Err(BlockClaimError::AggregationOff)
-        );
-        // An inline quantum-safe transaction is the normal case here.
-        let inline = [TxClaims {
-            claimed: None,
-            account_claim: None,
-            quantum_safe: true,
-            claim_refs: &[],
-        }];
-        assert!(
-            check_block_claims(&off, DOMAIN, None, None, &inline, &registry(), &backend()).is_ok()
-        );
-    }
+    let off = AggParams {
+        mode: AggMode::Off,
+        ..params()
+    };
+    assert_eq!(
+        block.check_with(&off, &block.txs()),
+        Err(BlockClaimError::AggregationOff)
+    );
+    // A claimed transaction alone, with no frame, is refused too: nobody
+    // verified it.
+    assert_eq!(
+        check_block_claims(
+            &off,
+            DOMAIN,
+            None,
+            None,
+            &block.txs(),
+            &registry(),
+            &backend()
+        ),
+        Err(BlockClaimError::AggregationOff)
+    );
+    let refs = [[9u8; 32]];
+    let with_refs = [TxClaims {
+        claimed: None,
+        account_claim: None,
+        must_claim: false,
+        claim_refs: &refs,
+    }];
+    assert_eq!(
+        check_block_claims(
+            &off,
+            DOMAIN,
+            None,
+            None,
+            &with_refs,
+            &registry(),
+            &backend()
+        ),
+        Err(BlockClaimError::AggregationOff)
+    );
+    // An inline program-account transaction is the normal case here.
+    let inline = [TxClaims {
+        claimed: None,
+        account_claim: None,
+        must_claim: true,
+        claim_refs: &[],
+    }];
+    assert!(check_block_claims(&off, DOMAIN, None, None, &inline, &registry(), &backend()).is_ok());
 }
 
 #[test]
-fn a_quantum_safe_transaction_must_be_claimed_when_the_mode_is_on() {
+fn a_program_account_transaction_must_be_claimed_when_the_mode_is_on() {
     let block = Block::new();
     let mut txs = block.txs();
     txs[2].claimed = None;
     assert_eq!(
         block.check_with(&params(), &txs),
-        Err(BlockClaimError::InlineQuantumSafe(2))
+        Err(BlockClaimError::Unclaimed(2))
     );
 }
 
@@ -867,7 +845,7 @@ fn transactions_and_claims_must_refer_to_each_other() {
     txs.push(TxClaims {
         claimed: Some(stray),
         account_claim: Some(stray),
-        quantum_safe: true,
+        must_claim: true,
         claim_refs: &[],
     });
     assert_eq!(
@@ -1013,7 +991,7 @@ fn every_mutation_of_the_frame_makes_the_block_invalid() {
 }
 
 /// Segment ownership attestations bind every `tick_pi` to its aggregator's
-/// ML-DSA-87 keypair: mutating `segment.aggregator` or corrupting the
+/// LMS key: mutating `segment.aggregator` or corrupting the
 /// signature is refused by `NativeBackend::verify`, `Aggregator::on_frame`,
 /// and `check_block_claims`, even if the attacker recomputes `frame_hash`.
 #[test]
@@ -1122,34 +1100,53 @@ fn a_wrong_proof_makes_the_block_invalid() {
 }
 
 /// Section 11: a claim cannot be made for an object that stands for another
-/// claim. The frame is built by hand: valid objects, and claims that name
-/// another signer, message or scheme than the objects prove.
+/// claim. The frame is built by hand: a valid object, and claims that name
+/// another polynomial, point or value than the object proves.
 #[test]
 fn a_frame_whose_claims_are_not_what_its_objects_prove_is_refused() {
     let mut txs = Txs::default();
-    let signer = Signer::new(1);
+    let signer = Account::new(1);
     let envelope = signed(&mut txs, &signer, 1);
     let item = |claim: Claim| PoolItem {
         envelope: envelope.clone(),
         claim,
     };
     let honest = claim_of(&signer, 1);
+    let Claim::Poly {
+        poly_hash,
+        point,
+        value,
+    } = honest.clone()
+    else {
+        panic!("an opening proves a polynomial claim");
+    };
+    let mut other_poly = poly_hash;
+    other_poly[0] ^= 1;
+    let bump = |ext: Ext, at: usize| {
+        let mut limbs = ext.limbs();
+        limbs[at] = (limbs[at] + 1) % GOLDILOCKS_MODULUS;
+        Ext::new(limbs).expect("a canonical limb")
+    };
+    let other_point = bump(point, 0);
+    let other_value = bump(value, 1);
     let lies = [
-        Claim::Sig {
-            scheme: SchemeId::ML_DSA_87,
-            signer: Signer::new(2).address(),
-            msg_hash: tx_hash(1),
+        Claim::Poly {
+            poly_hash: other_poly,
+            point,
+            value,
         },
-        Claim::Sig {
-            scheme: SchemeId::ML_DSA_87,
-            signer: signer.address(),
-            msg_hash: tx_hash(2),
+        Claim::Poly {
+            poly_hash,
+            point: other_point,
+            value,
         },
-        Claim::Sig {
-            scheme: SchemeId::ED25519,
-            signer: signer.address(),
-            msg_hash: tx_hash(1),
+        Claim::Poly {
+            poly_hash,
+            point,
+            value: other_value,
         },
+        // The claim of another object.
+        Account::new(2).claim(&tx_hash(1)),
     ];
     let frame = backend()
         .prove_tick(&ctx(0xA1), &[item(honest)])
@@ -1202,7 +1199,7 @@ fn a_native_proof_with_extra_objects_or_another_domain_is_refused() {
 
     // The prover refuses an item of another domain and an item whose payload
     // is gone.
-    let signer = Signer::new(9);
+    let signer = Account::new(9);
     let item = PoolItem {
         envelope: signer.envelope(DOMAIN + 1, tx_hash(900)),
         claim: claim_of(&signer, 900),
@@ -1227,26 +1224,19 @@ fn a_native_proof_with_extra_objects_or_another_domain_is_refused() {
 #[test]
 fn native_verification_and_proof_verification_agree() {
     let mut txs = Txs::default();
-    let signer = Signer::new(1);
+    let signer = Account::new(1);
     let good = signed(&mut txs, &signer, 1);
+    let wanted = claim_of(&signer, 1);
     let mut cases = vec![good.clone()];
-    for at in [0usize, 100, 2591, 2592, 4000, 7218] {
+    let len = good.payload.len();
+    for at in [0usize, 1, 100, len / 3, len / 2, len - 2, len - 1] {
         let mut bad = good.clone();
         bad.payload[at] ^= 0x40;
         cases.push(bad);
     }
-    let mut other_message = good;
-    other_message.tx_hash = tx_hash(2);
-    cases.push(other_message);
     let mut accepted = 0;
     for envelope in cases {
         let native = derive_claim(&registry(), &envelope);
-        // The claim the sender wants: its own account over this transaction.
-        let wanted = Claim::Sig {
-            scheme: SchemeId::ML_DSA_87,
-            signer: signer.address(),
-            msg_hash: envelope.tx_hash,
-        };
         let frame = backend()
             .prove_tick(
                 &ctx(0xA1),
@@ -1257,7 +1247,7 @@ fn native_verification_and_proof_verification_agree() {
             )
             .expect("tick");
         let proven = backend().verify(&frame, DOMAIN).is_ok();
-        assert_eq!(native == Ok(wanted), proven);
+        assert_eq!(native.as_ref() == Ok(&wanted), proven);
         accepted += usize::from(proven);
     }
     assert_eq!(accepted, 1);
@@ -1269,7 +1259,12 @@ fn native_verification_and_proof_verification_agree() {
 fn the_claim_fee_is_split_between_the_aggregators_and_the_producer() {
     let block = Block::new();
     let payers = block.check().expect("valid");
-    let fee = 64 * 67;
+    let fee = claim_fee(&params(), &block.frame.claims[0]);
+    assert!(block
+        .frame
+        .claims
+        .iter()
+        .all(|claim| claim_fee(&params(), claim) == fee));
     let tx_fees = vec![FEE; 5];
     let settled = settle(&params(), &block.frame, &payers, &tx_fees);
     assert_eq!(settled.charged, vec![fee; 5]);
@@ -1296,7 +1291,7 @@ fn the_claim_fee_is_split_between_the_aggregators_and_the_producer() {
 fn a_transaction_that_cannot_pay_the_claim_fee_fails_and_its_claim_stays() {
     let block = Block::new();
     let payers = block.check().expect("valid");
-    let fee = 64 * 67;
+    let fee = claim_fee(&params(), &block.frame.claims[0]);
     let mut tx_fees = vec![FEE; 5];
     tx_fees[4] = fee - 1;
     let settled = settle(&params(), &block.frame, &payers, &tx_fees);
@@ -1332,15 +1327,17 @@ fn the_split_never_creates_or_loses_a_unit() {
 // ---- load -------------------------------------------------------------------
 
 /// Section 11, load test, in one process: four aggregators each prove a tick
-/// of 256 objects, a fifth node collects the four frames, merges them and
-/// produces a block of 1024 claims that passes every block rule.
+/// of 16 objects, a fifth node collects the four frames, merges them and
+/// produces a block of 64 claims that passes every block rule. A native
+/// proof carries its objects, so this is the size the native backend is run
+/// at; the STARK backend carries 1024 claims in the phase 5 load test.
 #[test]
-fn four_aggregators_and_a_producer_carry_1024_claims_in_one_block() {
+fn four_aggregators_and_a_producer_carry_64_claims_in_one_block() {
     let mut txs = Txs::default();
     let mut frames = Vec::new();
     for (aggregator, first_tx) in [(0xA1u8, 0u16), (0xA2, 1000), (0xA3, 2000), (0xA4, 3000)] {
-        let (_, frame) = ticked(&mut txs, aggregator, first_tx, 256);
-        assert_eq!(frame.claims.len(), 256);
+        let (_, frame) = ticked(&mut txs, aggregator, first_tx, 16);
+        assert_eq!(frame.claims.len(), 16);
         frames.push(frame);
     }
     let mut producer = Aggregator::new(backend(), ctx(0xB0), params());
@@ -1355,17 +1352,14 @@ fn four_aggregators_and_a_producer_carry_1024_claims_in_one_block() {
         .0
         .iter()
         .map(|(hash, facts)| {
-            Claim::Sig {
-                scheme: SchemeId::ML_DSA_87,
-                signer: facts.from,
-                msg_hash: *hash,
-            }
-            .digest(DOMAIN)
+            Account::new(facts.from.as_bytes()[0])
+                .claim(hash)
+                .digest(DOMAIN)
         })
         .collect();
     let usable: BTreeSet<Hash32> = wanted.iter().copied().collect();
     let frame = producer.block_frame(&usable).expect("a frame");
-    assert_eq!(frame.claims.len(), 1024);
+    assert_eq!(frame.claims.len(), 64);
     assert_eq!(frame.segments.len(), 4);
     let header = frame_hash(
         &frame
@@ -1380,7 +1374,7 @@ fn four_aggregators_and_a_producer_carry_1024_claims_in_one_block() {
         .map(|digest| TxClaims {
             claimed: Some(*digest),
             account_claim: Some(*digest),
-            quantum_safe: true,
+            must_claim: true,
             claim_refs: &[],
         })
         .collect();
@@ -1394,10 +1388,10 @@ fn four_aggregators_and_a_producer_carry_1024_claims_in_one_block() {
         &backend(),
     )
     .expect("a valid block");
-    assert_eq!(claims.payers.len(), 1024);
-    // What the block carries per transaction instead of 7219 signature bytes.
+    assert_eq!(claims.payers.len(), 64);
+    // What the block carries per transaction instead of its proof object.
     let per_claim = frame.claims[0].encoded_len();
-    assert_eq!(per_claim, 67);
+    assert!(per_claim < 128);
 
     // A frame is not usable when a transaction of its claims is missing;
     // the frames that do not need that transaction still are.
@@ -1406,7 +1400,7 @@ fn four_aggregators_and_a_producer_carry_1024_claims_in_one_block() {
     let partial = producer
         .block_frame(&fewer)
         .expect("the parts are still there");
-    assert!(partial.claims.len() < 1024);
+    assert!(partial.claims.len() < 64);
     assert!(partial
         .claims
         .iter()

@@ -68,7 +68,6 @@ const CRYPTO_WORDS: &[&str] = &[
     "quantum",
     "ml_dsa",
     "mldsa",
-    "dilithium",
     "lattice",
     "hybrid",
     "classical",

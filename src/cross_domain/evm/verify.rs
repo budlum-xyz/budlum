@@ -1,4 +1,5 @@
-//! WIRING: unwired - `verify_evm_receipt`'s production caller is adapter.rs, which declares itself unwired in this tree; the observed relayer path that wires it is not in this tree yet.
+//! WIRING: library - `verify_evm_receipt` is called by the relayer binary; the
+//! in-node EVM adapter leg is closed.
 //! EVM receipt verification core: `verify_evm_receipt`, the deterministic orchestrator.
 //!
 //! Combines the steps of RFC section 4.1 (the ETH -> Budlum mint flow) into a

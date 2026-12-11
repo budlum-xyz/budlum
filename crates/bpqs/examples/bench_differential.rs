@@ -1,5 +1,5 @@
 //! Differential bench (research bar item 2, pre-registration SS7.6): BPQS
-//! under all three hash backends against a stateless-hash baseline:
+//! under both hash backends against a stateless-hash baseline:
 //!
 //! - `slh-dsa` 0.1.0 (SLH-DSA-Sha2-128s) - the conservative stateless-hash
 //!   family baseline the research doc's size model cites.
@@ -24,8 +24,7 @@ use std::time::Instant;
 
 use budlum_bpqs::sign::BpqsSigner;
 use budlum_bpqs::{
-    keygen_root, verify_at_height, BpqsParams, EpochWindow, Poseidon2GoldilocksHash, Sha3_256Hash,
-    Shake256Hash,
+    keygen_root, verify_at_height, BpqsParams, EpochWindow, Sha3_256Hash, Shake256Hash,
 };
 use sha3::{Digest, Sha3_256};
 use slh_dsa::signature::Verifier as SlhVerifier;
@@ -195,9 +194,8 @@ fn main() {
         "|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<8}|",
         "", "", "", "", ""
     );
-    bench_bpqs_row::<Poseidon2GoldilocksHash>("bpqs-l5 canonical backend: Poseidon2-GL16");
-    bench_bpqs_row::<Sha3_256Hash>("bpqs-l5 cross-check 1: SHA3-256");
-    bench_bpqs_row::<Shake256Hash>("bpqs-l5 cross-check 2: SHAKE-256");
+    bench_bpqs_row::<Shake256Hash>("bpqs-l5 canonical backend: SHAKE-256");
+    bench_bpqs_row::<Sha3_256Hash>("bpqs-l5 cross-check: SHA3-256");
     bench_slh_dsa();
     println!();
     println!("BPQS keygen cell is the T_LOG2=6 fast lane; the canonical 2^16 ceremony");
@@ -205,10 +203,9 @@ fn main() {
     println!("BPQS verify work is chain-hash dominated and depth-independent to a");
     println!("small additive term; see the module header honesty notes.");
 
-    // Frankly guard: canonical-row root derivability under Poseidon is the
-    // differential anchor of the whole research line; fail loudly if the
-    // three backends were ever aliased.
-    let a = keygen_root::<Poseidon2GoldilocksHash, BenchFast>([1u8; 32], EpochWindow(3));
+    // Guard: the two backends must derive different roots; fail loudly if
+    // they were ever aliased.
+    let a = keygen_root::<Shake256Hash, BenchFast>([1u8; 32], EpochWindow(3));
     let b = keygen_root::<Sha3_256Hash, BenchFast>([1u8; 32], EpochWindow(3));
     match (a, b) {
         (Ok(pa), Ok(pb)) => assert_ne!(pa.root, pb.root, "backends must not alias"),

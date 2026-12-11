@@ -447,7 +447,7 @@ impl ConsensusDomainRegistry {
     ///
     /// Returns an error if the operation fails.
     ///
-    /// WIRING: unwired for production as of the Garden application-layer
+    /// WIRING: library for production as of the Garden application-layer
     /// removal. Its one non-test production caller was
     /// `Blockchain::apply_verified_garden_commitment`'s equivocation freeze,
     /// which went with the rest of the now-unreachable Garden commitment

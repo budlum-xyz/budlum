@@ -327,6 +327,7 @@ impl From<&HostError> for pb::HostError {
             HostError::Invalid(m) => (pb::HostErrorCode::Invalid, m.clone()),
             HostError::Insufficient(m) => (pb::HostErrorCode::Insufficient, m.clone()),
             HostError::DepthExceeded => (pb::HostErrorCode::DepthExceeded, String::new()),
+            HostError::Unsupported(m) => (pb::HostErrorCode::Unsupported, m.clone()),
         };
         Self {
             code: code as i32,
@@ -345,6 +346,7 @@ impl TryFrom<pb::HostError> for HostError {
             Ok(pb::HostErrorCode::Invalid) => Self::Invalid(value.message),
             Ok(pb::HostErrorCode::Insufficient) => Self::Insufficient(value.message),
             Ok(pb::HostErrorCode::DepthExceeded) => Self::DepthExceeded,
+            Ok(pb::HostErrorCode::Unsupported) => Self::Unsupported(value.message),
             _ => {
                 return Err(WireError::BadEnum {
                     field: "host_error.code",

@@ -554,7 +554,11 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let program = compile_ulp_program(HUB_DOMAIN_ID, snapshots.len()).unwrap();
     let settlement_epoch = ulp_expected_settlement_epoch(HUB_CHAIN_ID, CHECKPOINT_HEIGHT);
     let hub_checkpoint_root = state_cert.certificate_digest;
-    let aggregator_seed = [0x77; 32];
+    let aggregator = budlum_core::aggregation::backend::TickCtx::from_seed(
+        HUB_DOMAIN_ID,
+        &zeroize::Zeroizing::new([0x77; 32]),
+        budlum_bpqs::lms::LmsHeight::H5,
+    );
     let registry = SchemeStatusRegistry::genesis();
 
     let (bundle, sorted_snapshots, metrics) = prove_universal_light_proof(
@@ -562,7 +566,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         settlement_epoch,
         hub_checkpoint_root,
         &snapshots,
-        &aggregator_seed,
+        &aggregator,
         1,
         &registry,
     )

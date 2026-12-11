@@ -1067,8 +1067,9 @@ impl GenesisConfig {
             tx_root: "0".repeat(64),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            domain_digest: Vec::new(),
+            domain_witness: Vec::new(),
+            hcle_reveal: [0u8; 32],
             validator_set_hash,
             shards_root: None,
             witness_root: None,
@@ -1099,15 +1100,11 @@ impl GenesisConfig {
     #[must_use]
     pub fn build_state(&self) -> AccountState {
         let mut state = AccountState::new();
-        // TESTNET-DEFAULT: fee rates belong to genesis state, not
-        // a node-local config overlay, so every testnet replay commits the same
-        // economic profile. Mainnet and development chains keep their explicit
-        // zero-rate defaults until their own genesis decisions land.
-        if self.chain_id == Network::Testnet.chain_id().value() {
-            state
-                .registry
-                .set_params(crate::registry::RegistryParams::testnet_defaults());
-        }
+        // Fee rates and the unbonding window belong to genesis state, not a
+        // node-local overlay, so every replay commits the same profile.
+        state
+            .registry
+            .set_params(crate::registry::RegistryParams::for_chain(self.chain_id));
         state.bud.set_params(self.bud_params());
         if let Some(params) = self.ldf {
             // A set that does not stand is refused by
@@ -1150,10 +1147,19 @@ impl GenesisConfig {
                         .validate(*validator, self.chain_id)
                         .is_ok()
                     {
-                        entry.vrf_public_key = keys.registration.vrf_public_key.clone();
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
                         entry.lane_key = keys.registration.lane_key.clone();
+                        // A genesis validator's HCLE chain is active from
+                        // the first block: there is no earlier block for a
+                        // registration to wait on.
+                        entry.hcle =
+                            crate::consensus::hash_chain_election::HcleRegistration::genesis(
+                                validator.0,
+                                keys.registration.hcle_commitment,
+                                keys.registration.hcle_length,
+                            )
+                            .ok();
                         entry.active = entry.stake >= validator_stake
                             && entry.is_consensus_ready()
                             && entry.verify_pop_is_valid(self.chain_id);

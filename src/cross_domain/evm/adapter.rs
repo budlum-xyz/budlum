@@ -1,4 +1,5 @@
-//! WIRING: unwired - `verify_deposit_observed` is reached only from the adapter fixture tests in this tree.
+//! WIRING: closed - `verify_deposit_observed` is reached only from the adapter
+//! fixture tests: the node registers no EVM adapter.
 //!
 //! The live relayer observation runs the adapter's `verify_observation` instead.
 //! `EvmChainAdapter` implements `ChainAdapter` for the EVM leg. It is NOT a

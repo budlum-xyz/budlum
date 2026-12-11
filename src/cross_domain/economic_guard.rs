@@ -2706,7 +2706,7 @@ mod tests {
 
         let mut guard = BridgeEconomicGuard::new();
         let oversized = DomainCeilingPolicy {
-            backing: backing.clone(),
+            backing,
             finder_reward_bps: MAX_FINDER_REWARD_BPS + 1,
             prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
             ..DomainCeilingPolicy::default()

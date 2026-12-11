@@ -11,6 +11,7 @@ Developer OS|0|0
 Filiz (faucet)|0|0
 Filiz (leader election)|0|0
 Fotosentez|6|14
+Frost Alarm|0|0
 GT-1|0|0
 Gonca|0|0
 Graft|2|5
@@ -21,7 +22,7 @@ Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
 PUL|12|98
-Pollen|48|539
+Pollen|48|536
 Regeneration|22|98
 Sera|0|0
 Tarif|5|12

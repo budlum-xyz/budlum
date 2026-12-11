@@ -7,9 +7,11 @@
 //!
 //! The lifecycle of a scheme is a one-way ladder:
 //! `Reserved -> Active -> Deprecated -> Disabled`. A step is taken by exactly
-//! one of three sources ([`TransitionSource`]): the Frost Alarm (automatic),
-//! a forward-dated protocol decision that retires a scheme at its cutoff
-//! height, or ordinary governance, which may only move `Reserved -> Active`.
+//! one of three sources ([`TransitionSource`]): the quantum canary alarm,
+//! which only retires and acts in the block that accepted the proof; a
+//! protocol decision adopted by both lanes; or a forward-dated cutoff that
+//! such a decision wrote and that takes effect at its height, never before.
+//! There is no way back: a scheme that has to return takes a new identifier.
 //! No key and no committee outside the two lanes can move a scheme.
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
@@ -23,24 +25,17 @@ pub struct SchemeId(pub u16);
 
 /// Wire numbers burned by protocol decision. A burned number has no `SchemeInfo`
 /// row, alias, parameters or implementation and can never be assigned again.
-pub const BURNED_SCHEME_IDS: &[u16] = &[0x0102];
+pub const BURNED_SCHEME_IDS: &[u16] = &[0x0003, 0x0101, 0x0102, 0x0201, 0x0301, 0x0302, 0x0401];
 
 impl SchemeId {
     /// Ed25519, RFC 8032 (peer component only).
     pub const ED25519: Self = Self(0x0001);
     /// BLS12-381 min-signature, RFC 9380 with proof of possession.
     pub const BLS12381_MINSIG: Self = Self(0x0002);
-    /// sr25519 VRF.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const SR25519_VRF: Self = Self(0x0003);
-    /// ML-DSA-44, FIPS 204.
-    pub const ML_DSA_44: Self = Self(0x0101);
     /// Burned wire identifier `0x0102`; it has no assigned scheme.
     pub const BURNED_0102: Self = Self(0x0102);
     /// ML-DSA-87, FIPS 204.
     pub const ML_DSA_87: Self = Self(0x0103);
-    /// SLH-DSA-SHAKE-128s, FIPS 205.
-    pub const SLH_DSA_SHAKE_128S: Self = Self(0x0201);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
     /// SLH-DSA-SHAKE-256f, FIPS 205. Held in reserve; no SHA-2 variant of
@@ -50,16 +45,6 @@ impl SchemeId {
     /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
     /// signature of LDF, and the only SHA-2 family hash signature.
     pub const LMS_SHA256: Self = Self(0x0210);
-    /// FN-DSA-512.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const FN_DSA_512: Self = Self(0x0301);
-    /// FN-DSA-1024.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const FN_DSA_1024: Self = Self(0x0302);
-    /// The first BPQS lane signature (one root seed, no seed chain, no
-    /// eras). Burned: nothing verifies under it and the identifier is never
-    /// given to another scheme.
-    pub const BPQS1_BURNED: Self = Self(0x0401);
     /// BPQS-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
     /// signature of LDF. Leaf `i` signs chain epoch `era_start + i`, the
     /// epoch seeds are links of a forward-secure chain, and a spent tree
@@ -75,6 +60,10 @@ impl SchemeId {
     /// BPQS-2 on the 16-leaf test tree. No network genesis carries a key of
     /// it; devnet and the test battery do.
     pub const BPQS2_TEST: Self = Self(0x0414);
+    /// The LDF pair seal: the finality domain of the chain, one A-lane
+    /// signer and one B-lane locker per block. It has no key of its own; it
+    /// names the rule. It can never be disabled.
+    pub const LDF_PAIR_SEAL: Self = Self(0x0601);
     /// X25519MLKEM768, RFC 10024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const X25519_MLKEM768: Self = Self(0x1001);
@@ -147,6 +136,8 @@ pub enum SchemeFamily {
     LatticeKem,
     /// Hash-based proof system.
     Stark,
+    /// A consensus rule that combines the signatures of both lanes.
+    PairConsensus,
 }
 
 /// The lifecycle state of a scheme.
@@ -266,26 +257,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(48),
     },
     SchemeInfo {
-        id: SchemeId::SR25519_VRF,
-        canonical: "sr25519-vrf-v1",
-        short: "sr25519-vrf",
-        family: SchemeFamily::Classical,
-        nist_category: None,
-        genesis_status: SchemeStatus::Disabled,
-        public_key_len: Some(32),
-        signature_len: None,
-    },
-    SchemeInfo {
-        id: SchemeId::ML_DSA_44,
-        canonical: "ml-dsa-44-fips204-v1",
-        short: "ml-dsa-44",
-        family: SchemeFamily::Lattice,
-        nist_category: Some(2),
-        genesis_status: SchemeStatus::Reserved,
-        public_key_len: Some(1312),
-        signature_len: Some(2420),
-    },
-    SchemeInfo {
         id: SchemeId::ML_DSA_87,
         canonical: "ml-dsa-87-fips204-v1",
         short: "ml-dsa-87",
@@ -294,16 +265,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         genesis_status: SchemeStatus::Active,
         public_key_len: Some(2592),
         signature_len: Some(4627),
-    },
-    SchemeInfo {
-        id: SchemeId::SLH_DSA_SHAKE_128S,
-        canonical: "slh-dsa-shake-128s-fips205-v1",
-        short: "slh-dsa-shake-128s",
-        family: SchemeFamily::Hash,
-        nist_category: Some(1),
-        genesis_status: SchemeStatus::Reserved,
-        public_key_len: Some(32),
-        signature_len: Some(7856),
     },
     SchemeInfo {
         id: SchemeId::SLH_DSA_SHAKE_256S,
@@ -333,36 +294,6 @@ pub const SCHEMES: &[SchemeInfo] = &[
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
         public_key_len: Some(56),
-        signature_len: None,
-    },
-    SchemeInfo {
-        id: SchemeId::FN_DSA_512,
-        canonical: "fn-dsa-512-fips206-v1",
-        short: "fn-dsa-512",
-        family: SchemeFamily::Lattice,
-        nist_category: Some(1),
-        genesis_status: SchemeStatus::Reserved,
-        public_key_len: None,
-        signature_len: None,
-    },
-    SchemeInfo {
-        id: SchemeId::FN_DSA_1024,
-        canonical: "fn-dsa-1024-fips206-v1",
-        short: "fn-dsa-1024",
-        family: SchemeFamily::Lattice,
-        nist_category: Some(5),
-        genesis_status: SchemeStatus::Reserved,
-        public_key_len: None,
-        signature_len: None,
-    },
-    SchemeInfo {
-        id: SchemeId::BPQS1_BURNED,
-        canonical: "budlum-bpqs-l5-v1",
-        short: "bpqs-l5",
-        family: SchemeFamily::Hash,
-        nist_category: Some(5),
-        genesis_status: SchemeStatus::Burned,
-        public_key_len: None,
         signature_len: None,
     },
     SchemeInfo {
@@ -404,6 +335,16 @@ pub const SCHEMES: &[SchemeInfo] = &[
         genesis_status: SchemeStatus::Active,
         public_key_len: None,
         signature_len: Some(2292),
+    },
+    SchemeInfo {
+        id: SchemeId::LDF_PAIR_SEAL,
+        canonical: "ldf-v2-pair-seal",
+        short: "ldf-v2",
+        family: SchemeFamily::PairConsensus,
+        nist_category: None,
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: None,
     },
     SchemeInfo {
         id: SchemeId::X25519_MLKEM768,
@@ -450,14 +391,14 @@ pub const SCHEMES: &[SchemeInfo] = &[
 /// Who is moving a scheme along the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionSource {
-    /// The Frost Alarm. Automatic, in the block that accepted the proof.
+    /// The quantum canary alarm, in the block that accepted the proof. It
+    /// only retires (`Active -> Deprecated -> Disabled`) and never activates.
     CanaryAlarm,
-    /// A forward-dated protocol decision: a retirement adopted by both lanes
-    /// that takes effect at its cutoff height, never before. It retires
-    /// (`Active -> Deprecated -> Disabled`) and never activates.
+    /// A decision adopted by both lanes. It may take any one-rung step.
+    ProtocolDecision,
+    /// A forward-dated retirement that a decision wrote: it takes effect at
+    /// its cutoff height, never before, and never activates.
     ProtocolCutoff,
-    /// Ordinary governance. Only `Reserved -> Active`.
-    Governance,
 }
 
 /// A refused registry operation.
@@ -479,12 +420,15 @@ pub enum SchemeError {
         /// The requested status.
         to: SchemeStatus,
     },
-    /// A forward-dated retirement asked for before its cutoff height.
+    /// The finality domain cannot leave the ladder's working rungs: no
+    /// source may disable it.
+    FinalityDomainStaysEnabled,
+    /// A forward-dated retirement asked for before its cutoff epoch.
     BeforeCutoff {
-        /// The height the decision takes effect at.
-        cutoff_height: u64,
-        /// The height of the request.
-        height: u64,
+        /// The epoch the decision takes effect at.
+        cutoff_epoch: u64,
+        /// The epoch of the request.
+        epoch: u64,
     },
 }
 
@@ -498,12 +442,15 @@ impl std::fmt::Display for SchemeError {
             Self::SourceNotAllowed { source, to } => {
                 write!(f, "{source:?} may not move a scheme to {to:?}")
             }
+            Self::FinalityDomainStaysEnabled => {
+                write!(f, "the finality domain 0x0601 can never be disabled")
+            }
             Self::BeforeCutoff {
-                cutoff_height,
-                height,
+                cutoff_epoch,
+                epoch,
             } => write!(
                 f,
-                "the retirement takes effect at height {cutoff_height}, not at {height}"
+                "the retirement takes effect at epoch {cutoff_epoch}, not at {epoch}"
             ),
         }
     }
@@ -536,6 +483,16 @@ impl SchemeStatusRegistry {
             schemes.insert(*id, SchemeStatus::Burned);
         }
         Self { schemes }
+    }
+
+    /// A registry that lists no scheme, so nothing verifies under it. The
+    /// fail-closed stand-in for a caller that holds no chain registry and
+    /// must not accept a signature.
+    #[must_use]
+    pub fn refusing_all() -> Self {
+        Self {
+            schemes: BTreeMap::new(),
+        }
     }
 
     /// Whether every status is the one a fresh genesis gives it.
@@ -644,13 +601,14 @@ impl SchemeStatusRegistry {
         let from = self
             .scheme_status(id)
             .ok_or(SchemeError::UnknownScheme(id))?;
-        check_step(from, to, source)?;
+        check_step(id, from, to, source)?;
         self.schemes.insert(id.0, to);
         Ok(())
     }
 }
 
 fn check_step(
+    id: SchemeId,
     from: SchemeStatus,
     to: SchemeStatus,
     source: TransitionSource,
@@ -658,10 +616,14 @@ fn check_step(
     if from.next() != Some(to) {
         return Err(SchemeError::IllegalTransition { from, to });
     }
+    if id == SchemeId::LDF_PAIR_SEAL && to == SchemeStatus::Disabled {
+        return Err(SchemeError::FinalityDomainStaysEnabled);
+    }
     let allowed = match source {
-        TransitionSource::CanaryAlarm => true,
-        TransitionSource::ProtocolCutoff => to != SchemeStatus::Active,
-        TransitionSource::Governance => to == SchemeStatus::Active,
+        TransitionSource::CanaryAlarm | TransitionSource::ProtocolCutoff => {
+            to != SchemeStatus::Active
+        }
+        TransitionSource::ProtocolDecision => true,
     };
     if !allowed {
         return Err(SchemeError::SourceNotAllowed { source, to });
@@ -697,10 +659,6 @@ mod tests {
             sizes(SchemeId::SLH_DSA_SHAKE_256S),
             Some((Some(64), Some(29792), Some(5)))
         );
-        assert_eq!(
-            sizes(SchemeId::SLH_DSA_SHAKE_128S),
-            Some((Some(32), Some(7856), Some(1)))
-        );
         assert_eq!(sizes(SchemeId::ED25519), Some((Some(32), Some(64), None)));
     }
 
@@ -712,13 +670,13 @@ mod tests {
             Some(SchemeStatus::Active)
         );
         assert_eq!(
-            reg.scheme_status(SchemeId::ML_DSA_44),
+            reg.scheme_status(SchemeId::SLH_DSA_SHAKE_256F),
             Some(SchemeStatus::Reserved)
         );
-        assert_eq!(
-            reg.scheme_status(SchemeId::SR25519_VRF),
-            Some(SchemeStatus::Disabled)
-        );
+        for id in BURNED_SCHEME_IDS {
+            assert_eq!(reg.scheme_status(SchemeId(*id)), Some(SchemeStatus::Burned));
+            assert!(SchemeId(*id).info().is_none(), "0x{id:04x} has no row");
+        }
         assert_eq!(
             reg.scheme_status(SchemeId(0x0512)),
             Some(SchemeStatus::Reserved)
@@ -730,7 +688,7 @@ mod tests {
     fn unknown_and_disabled_schemes_do_not_verify() {
         let mut reg = SchemeStatusRegistry::genesis();
         assert!(!reg.scheme_verifies(SchemeId(0x7777)));
-        assert!(!reg.scheme_verifies(SchemeId::SR25519_VRF));
+        assert!(!reg.scheme_verifies(SchemeId(0x0003)));
         assert!(reg.scheme_verifies(SchemeId::ML_DSA_87));
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
             assert!(reg
@@ -738,6 +696,33 @@ mod tests {
                 .is_ok());
         }
         assert!(!reg.scheme_verifies(SchemeId::ML_DSA_87));
+    }
+
+    #[test]
+    fn no_source_can_disable_the_finality_domain() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            reg.scheme_status(SchemeId::LDF_PAIR_SEAL),
+            Some(SchemeStatus::Active)
+        );
+        assert!(reg
+            .transition_scheme(
+                SchemeId::LDF_PAIR_SEAL,
+                SchemeStatus::Deprecated,
+                TransitionSource::CanaryAlarm
+            )
+            .is_ok());
+        for source in [
+            TransitionSource::CanaryAlarm,
+            TransitionSource::ProtocolCutoff,
+            TransitionSource::ProtocolDecision,
+        ] {
+            assert_eq!(
+                reg.transition_scheme(SchemeId::LDF_PAIR_SEAL, SchemeStatus::Disabled, source),
+                Err(SchemeError::FinalityDomainStaysEnabled)
+            );
+        }
+        assert!(reg.scheme_verifies(SchemeId::LDF_PAIR_SEAL));
     }
 
     #[test]
@@ -768,7 +753,7 @@ mod tests {
         let mut reg = SchemeStatusRegistry::genesis();
         assert_eq!(
             reg.transition_scheme(
-                SchemeId::ML_DSA_44,
+                SchemeId::SLH_DSA_SHAKE_256F,
                 SchemeStatus::Active,
                 TransitionSource::ProtocolCutoff
             ),
@@ -809,27 +794,33 @@ mod tests {
     }
 
     #[test]
-    fn governance_may_only_activate() {
+    fn only_a_protocol_decision_activates() {
         let mut reg = SchemeStatusRegistry::genesis();
-        assert!(reg
-            .transition_scheme(
-                SchemeId::ML_DSA_44,
-                SchemeStatus::Active,
-                TransitionSource::Governance
-            )
-            .is_ok());
-        let refused = reg.transition_scheme(
-            SchemeId::ML_DSA_44,
-            SchemeStatus::Deprecated,
-            TransitionSource::Governance,
-        );
         assert_eq!(
-            refused,
+            reg.transition_scheme(
+                SchemeId::SLH_DSA_SHAKE_256F,
+                SchemeStatus::Active,
+                TransitionSource::CanaryAlarm
+            ),
             Err(SchemeError::SourceNotAllowed {
-                source: TransitionSource::Governance,
-                to: SchemeStatus::Deprecated
+                source: TransitionSource::CanaryAlarm,
+                to: SchemeStatus::Active
             })
         );
+        for to in [
+            SchemeStatus::Active,
+            SchemeStatus::Deprecated,
+            SchemeStatus::Disabled,
+        ] {
+            assert!(reg
+                .transition_scheme(
+                    SchemeId::SLH_DSA_SHAKE_256F,
+                    to,
+                    TransitionSource::ProtocolDecision
+                )
+                .is_ok());
+        }
+        assert!(!reg.scheme_verifies(SchemeId::SLH_DSA_SHAKE_256F));
         assert_eq!(
             reg.transition_scheme(
                 SchemeId(0x7777),
@@ -843,7 +834,7 @@ mod tests {
     #[test]
     fn a_burned_identifier_never_comes_back() {
         let mut reg = SchemeStatusRegistry::genesis();
-        let burned = SchemeId::BPQS1_BURNED;
+        let burned = SchemeId(0x0401);
         assert_eq!(reg.scheme_status(burned), Some(SchemeStatus::Burned));
         assert!(!reg.scheme_verifies(burned));
         assert!(!reg.scheme_signs(burned));
@@ -854,7 +845,7 @@ mod tests {
             SchemeStatus::Disabled,
         ] {
             for source in [
-                TransitionSource::Governance,
+                TransitionSource::ProtocolDecision,
                 TransitionSource::CanaryAlarm,
                 TransitionSource::ProtocolCutoff,
             ] {

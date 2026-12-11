@@ -190,10 +190,17 @@ impl LdfParams {
         if self.max_lock_ranks == 0 || self.provisional_min_round == 0 {
             return Err("a block has at least one lock rank and one locked round".into());
         }
-        if self.deep_lock_interval == 0
-            || !self
-                .deep_lock_interval
-                .is_multiple_of(self.checkpoint_blocks.max(1))
+        // No validity proof of history exists yet, so the evidence mode is
+        // `Open` and the deep lock records are the only history check: they
+        // cannot be switched off.
+        crate::core::constitution::guard::check_deep_lock_and_evidence(
+            self.deep_lock_interval > 0,
+            crate::core::constitution::guard::EvidenceMode::Open,
+        )
+        .map_err(|violation| violation.to_string())?;
+        if !self
+            .deep_lock_interval
+            .is_multiple_of(self.checkpoint_blocks.max(1))
         {
             return Err(format!(
                 "the deep lock interval ({}) is a positive multiple of the checkpoint ({})",

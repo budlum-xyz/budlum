@@ -1,8 +1,9 @@
-//! WIRING: unwired - these AI helpers are deliberately outside the consensus path until verification layer activation completes.
+//! WIRING: closed - these AI helpers stay outside the consensus path while
+//! the AI verification layer is closed in the feature matrix.
 //!
 //! STARK verification and proof-production helpers (bud-proof `DefaultAdapter`).
 //!
-//! WIRING: unwired - these bincode-based helper verifiers are deliberately
+//! These bincode-based helper verifiers are deliberately
 //! not called by consensus; the transaction verifier uses postcard and checks
 //! the registered model through `ai::execution::verify_execution_proof_full`.
 //!
