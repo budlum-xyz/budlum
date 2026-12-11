@@ -3,52 +3,37 @@
 //! 2. End-to-end `Plonky3Adapter` (`BudAir`) + `BoundKeccakAir` proof for `AggMerge`.
 //! 3. `StarkBackend` recursive `MasterProof` (including 1,024 claims <= 262,144 B)
 //!    and negative forgery/replay/wrong-domain/wrong-program/bit-flip checks.
-//! 4. `ShadowAuditor` 10,000-block parity against native ML-DSA-87 verification.
 
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
+use super::support::{numbered, Account};
 use crate::aggregation::backend::{AggBackend, AggError, TickCtx};
 use crate::aggregation::frame::{merge_pi, ClaimFrame, FrameError, FrameLimits};
-use crate::aggregation::object::derive_claim;
-use crate::aggregation::params::{AggMode, AggParams};
+use crate::aggregation::params::AggParams;
 use crate::aggregation::pool::PoolItem;
 use crate::aggregation::programs::agg_merge::{
     agg_merge, prove_agg_merge, published_writes_digest_many, run_agg_merge, verify_agg_merge,
     AggMergeError, AggMergeWitness,
 };
-use crate::aggregation::shadow::ShadowAuditor;
 use crate::aggregation::stark::{
     agg_merge_program_hash, agg_tick_program_hash, is_allowed_agg_program, StarkBackend,
     STARK_PARAMETER_SET,
 };
 use crate::core::address::Address;
-use crate::core::block::Block;
-use crate::core::transaction::Transaction;
-use crate::crypto::primitives::WalletKeyPair;
 use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::DomainId;
 
 const DOMAIN: DomainId = 43;
 
-fn make_signed_tx(seed_byte: u8, nonce: u64) -> Transaction {
-    let wallet = WalletKeyPair::from_seed(&[seed_byte; 32]);
-    let mut tx = Transaction::new_with_fee(
-        wallet.address(),
-        Address::from([0x22; 32]),
-        10,
-        100_000,
-        nonce,
-        Vec::new(),
-    );
-    tx.chain_id = u64::from(DOMAIN);
-    tx.sign_v5(&wallet);
-    tx
+/// The object of account `seed` for its `n`-th transaction under `domain`.
+fn item(seed: u8, n: u32, domain: DomainId) -> PoolItem {
+    Account::new(seed).item(domain, numbered(n))
 }
 
-fn pool_item_from_tx(tx: &Transaction, registry: &SchemeStatusRegistry) -> PoolItem {
-    let (_, envelope) = crate::aggregation::chain::claim_signature(tx).expect("signature object");
-    let claim = derive_claim(registry, &envelope).expect("derive claim");
-    PoolItem { envelope, claim }
+/// The tick context of the aggregator whose key grows from `seed`.
+fn ctx(domain: DomainId, seed: u8) -> TickCtx {
+    TickCtx::from_seed(domain, &Zeroizing::new([seed; 32]), LmsHeight::H5)
 }
 
 #[test]
@@ -200,18 +185,10 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
     let limits = FrameLimits::from(&default_params);
     let backend = StarkBackend::new(registry.clone(), limits, STARK_PARAMETER_SET);
 
-    let tx1 = make_signed_tx(1, 0);
-    let tx2 = make_signed_tx(2, 0);
-    let tx3 = make_signed_tx(3, 0);
-    let tx4 = make_signed_tx(4, 0);
-
     let tick_left = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xAA; 32])).expect("tick_left ctx"),
-            &[
-                pool_item_from_tx(&tx1, &registry),
-                pool_item_from_tx(&tx2, &registry),
-            ],
+            &ctx(DOMAIN, 0xAA),
+            &[item(1, 0, DOMAIN), item(2, 0, DOMAIN)],
         )
         .expect("tick_left proves");
     backend
@@ -220,11 +197,8 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
 
     let tick_right = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xBB; 32])).expect("tick_right ctx"),
-            &[
-                pool_item_from_tx(&tx3, &registry),
-                pool_item_from_tx(&tx4, &registry),
-            ],
+            &ctx(DOMAIN, 0xBB),
+            &[item(3, 0, DOMAIN), item(4, 0, DOMAIN)],
         )
         .expect("tick_right proves");
     backend
@@ -250,26 +224,8 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
     );
 
     // Cross-domain merge must be refused.
-    let mut tx_other = Transaction::new_with_fee(
-        WalletKeyPair::from_seed(&[5; 32]).address(),
-        Address::from([0x22; 32]),
-        10,
-        100_000,
-        0,
-        Vec::new(),
-    );
-    tx_other.chain_id = u64::from(DOMAIN + 1);
-    tx_other.sign_v5(&WalletKeyPair::from_seed(&[5; 32]));
-    let (_, env_other) = crate::aggregation::chain::claim_signature(&tx_other).expect("other env");
-    let claim_other = derive_claim(&registry, &env_other).expect("other claim");
     let other_domain_tick = backend
-        .prove_tick(
-            &TickCtx::from_seed(DOMAIN + 1, Zeroizing::new([0xCC; 32])).expect("other ctx"),
-            &[PoolItem {
-                envelope: env_other,
-                claim: claim_other,
-            }],
-        )
+        .prove_tick(&ctx(DOMAIN + 1, 0xCC), &[item(5, 0, DOMAIN + 1)])
         .expect("other domain tick");
     assert_eq!(
         backend.prove_merge(&tick_left, &other_domain_tick),
@@ -277,7 +233,7 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
     );
 
     // Wrong parameter set must be refused.
-    let other_backend = StarkBackend::new(registry.clone(), limits, STARK_PARAMETER_SET + 1);
+    let other_backend = StarkBackend::new(registry, limits, STARK_PARAMETER_SET + 1);
     assert_eq!(
         other_backend.verify(&master, DOMAIN),
         Err(AggError::WrongParameterSet)
@@ -317,28 +273,13 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
 
     // 1024-claim block proof from 4 aggregators must fit strictly inside
     // `AggParams::default().max_proof_bytes` (262,144 bytes).
-    let wallet = WalletKeyPair::from_seed(&[0x55; 32]);
     let mut agg_frames = Vec::with_capacity(4);
     for agg_idx in 0u8..4 {
-        let mut items = Vec::with_capacity(256);
-        for j in 0u64..256 {
-            let mut tx = Transaction::new_with_fee(
-                wallet.address(),
-                Address::from([0x44; 32]),
-                10,
-                100_000,
-                u64::from(agg_idx) * 256 + j,
-                Vec::new(),
-            );
-            tx.chain_id = u64::from(DOMAIN);
-            tx.sign_v5(&wallet);
-            items.push(pool_item_from_tx(&tx, &registry));
-        }
+        let items: Vec<PoolItem> = (0u32..256)
+            .map(|j| item(0x55, u32::from(agg_idx) * 256 + j, DOMAIN))
+            .collect();
         let frame = backend
-            .prove_tick(
-                &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA0 + agg_idx; 32])).expect("agg ctx"),
-                &items,
-            )
+            .prove_tick(&ctx(DOMAIN, 0xA0 + agg_idx), &items)
             .expect("256-claim tick proves");
         agg_frames.push(frame);
     }
@@ -362,41 +303,4 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
     backend
         .verify(&master_1024, DOMAIN)
         .expect("1024-claim MasterProof verifies");
-}
-
-#[test]
-fn shadow_auditor_matches_native_across_10000_blocks() {
-    let registry = SchemeStatusRegistry::genesis();
-    let params = AggParams {
-        mode: AggMode::Shadow,
-        ..AggParams::default()
-    };
-
-    let valid_tx = make_signed_tx(7, 0);
-    let mut bad_sig_tx = make_signed_tx(8, 0);
-    if let Some(sig) = bad_sig_tx.signature.as_mut() {
-        if let Some(last) = sig.last_mut() {
-            *last ^= 0xFF;
-        }
-    }
-
-    let mut auditor = ShadowAuditor::new(registry, params);
-    let prev_hash = "00".repeat(32);
-    for height in 1u64..=10_000 {
-        let tx = if height.is_multiple_of(500) {
-            bad_sig_tx.clone()
-        } else {
-            valid_tx.clone()
-        };
-        let block =
-            Block::new_with_chain_id(height, prev_hash.clone(), vec![tx], u64::from(DOMAIN));
-        let ok = auditor.audit_block(&block).expect("audit_block succeeds");
-        assert!(ok, "shadow divergence at block {height}");
-    }
-
-    let report = auditor.report();
-    assert_eq!(report.blocks_audited, 10_000);
-    assert_eq!(report.txs_checked, 10_000);
-    assert_eq!(report.matches, 10_000);
-    assert_eq!(report.mismatches, 0);
 }

@@ -107,6 +107,47 @@ fn read_aggregator_seed(path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, Stri
     Ok(seed)
 }
 
+/// The aggregator's LMS key: the seed of `path`, at the height of the network
+/// (`H20` on the test network, `H10` on a development network), resumed at
+/// the leaf counter kept in `<path>.next_leaf`. Every signature first writes
+/// the new counter there, so a restart never signs a leaf twice.
+fn load_aggregator_key(
+    path: &str,
+    network: budlum_core::core::chain_config::Network,
+) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
+    use budlum_bpqs::lms::LmsHeight;
+    use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    let seed = read_aggregator_seed(path)?;
+    let height = if network == budlum_core::core::chain_config::Network::Devnet {
+        LmsHeight::H10
+    } else {
+        NETWORK_HEIGHT
+    };
+    let journal_path = format!("{path}.next_leaf");
+    let next_leaf = match std::fs::read_to_string(&journal_path) {
+        Ok(text) => text
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("aggregator leaf journal {journal_path} is malformed: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            return Err(format!(
+                "cannot read aggregator leaf journal {journal_path}: {e}"
+            ))
+        }
+    };
+    let journal = move |next: u32| -> Result<(), String> {
+        use std::io::Write;
+        let tmp = format!("{journal_path}.tmp");
+        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(next.to_string().as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &journal_path).map_err(|e| e.to_string())
+    };
+    Ok(AggregatorKey::resume(&seed, height, next_leaf).with_journal(Box::new(journal)))
+}
+
 /// Claims `path` for a new secret key file. It fails when the path already exists, so key
 /// generation never overwrites an operator key. The file is created with mode 0600.
 fn claim_new_key_file(path: &str) -> std::io::Result<()> {
@@ -2139,16 +2180,12 @@ async fn async_main() {
     // for the derived aggregator address. No zeroed or fallback seed is ever
     // synthesized here.
     if let Some(ref agg_key_path) = config.aggregator_key_file {
-        let seed = read_aggregator_seed(agg_key_path).unwrap_or_else(|e| {
+        let key = load_aggregator_key(agg_key_path, config.network).unwrap_or_else(|e| {
             eprintln!("CRITICAL: {e}");
             std::process::exit(1);
         });
-        let aggregator = budlum_core::aggregation::frame::aggregator_address_from_seed(&seed)
-            .unwrap_or_else(|e| {
-                eprintln!("CRITICAL: invalid aggregator seed: {e}");
-                std::process::exit(1);
-            });
-        if let Some(tick_ms) = chain.enable_aggregator(seed).await {
+        let aggregator = key.address();
+        if let Some(tick_ms) = chain.enable_aggregator(key).await {
             client.enable_aggregation().await;
             let chain_a = chain.clone();
             let client_a = client.clone();

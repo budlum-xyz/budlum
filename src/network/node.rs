@@ -4921,25 +4921,8 @@ impl Node {
                                 }
                             }
                             NodeCommand::BroadcastTx(tx) => {
-                                // With the aggregation side running, a signed
-                                // quantum-safe transaction travels as an object:
-                                // the envelope with its signature, and the
-                                // transaction without it.
-                                let object = self
-                                    .aggregation
-                                    .then(|| crate::aggregation::chain::claim_signature(&tx))
-                                    .flatten();
-                                let (topic, msg) = match object {
-                                    Some((transaction, envelope)) => (
-                                        crate::network::protocol::TOPIC_AGG_OBJECT,
-                                        NetworkMessage::AggObject {
-                                            envelope: envelope.encode(),
-                                            transaction,
-                                        },
-                                    ),
-                                    None => ("transactions", NetworkMessage::Transaction(tx)),
-                                };
-                                let topic = gossipsub::IdentTopic::new(topic);
+                                let topic = gossipsub::IdentTopic::new("transactions");
+                                let msg = NetworkMessage::Transaction(tx);
                                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
                                     warn!("Failed to gossip transaction: {e}");
                                 }

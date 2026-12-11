@@ -160,9 +160,10 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
     assert_eq!(claim, expected_claim);
     let claim_digest = claim.digest(claim_domain);
 
-    let tick_ctx = must(
-        TickCtx::from_seed(claim_domain, Zeroizing::new([0xB1; 32])),
-        "tick ctx",
+    let tick_ctx = TickCtx::from_seed(
+        claim_domain,
+        &Zeroizing::new([0xB1; 32]),
+        budlum_bpqs::lms::LmsHeight::H5,
     );
     let frame = must(
         backend.prove_tick(

@@ -18,9 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use sha3::{Digest, Sha3_256};
-use zeroize::Zeroizing;
-
+use super::agg_key::{self, AggregatorKey, AGGREGATOR_PUBLIC_KEY_LEN};
 use super::backend::AggError;
 use super::claim::{Claim, ClaimError};
 use super::hash::{
@@ -29,11 +27,6 @@ use super::hash::{
 use super::merkle::claims_root;
 use super::params::AggParams;
 use crate::core::address::Address;
-use crate::crypto::ctx;
-use crate::crypto::pq;
-use crate::crypto::primitives::{
-    ADDRESS_DOMAIN_V2, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN,
-};
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
 
@@ -42,8 +35,10 @@ pub const SHAPE_TICK: u8 = 0;
 /// Shape op: pop two public inputs and push their merge.
 pub const SHAPE_MERGE: u8 = 1;
 
-/// Encoded bytes of a segment: root, count, aggregator, and fixed ML-DSA-87 attestation.
-const SEGMENT_BYTES: usize = 32 + 4 + 32 + ML_DSA_87_PUBLIC_KEY_LEN + ML_DSA_87_SIGNATURE_LEN;
+/// Encoded bytes of the shortest segment: root, count, aggregator, the LMS
+/// public key and a signature of the test height.
+const MIN_SEGMENT_BYTES: usize =
+    32 + 4 + 32 + AGGREGATOR_PUBLIC_KEY_LEN + agg_key::MIN_AGGREGATOR_SIGNATURE_LEN;
 /// No encoded claim is shorter than this.
 const MIN_CLAIM_BYTES: usize = 64;
 
@@ -61,7 +56,8 @@ pub enum FrameError {
     /// The root of the segment at this index is not the root of its claims
     /// (rule 3).
     ClaimsRootMismatch(usize),
-    /// Signing the segment's aggregator ownership attestation failed.
+    /// The segment's aggregator ownership attestation could not be signed,
+    /// or its key is not an LMS key.
     InvalidAttestation,
     /// More claims than the limit (rule 9).
     TooManyClaims(usize),
@@ -83,7 +79,7 @@ impl std::fmt::Display for FrameError {
             Self::CountMismatch => write!(f, "segment counts do not add up to the claim count"),
             Self::EmptySegment => write!(f, "a segment covers no claim"),
             Self::ClaimsRootMismatch(at) => write!(f, "claims root of segment {at} does not match"),
-            Self::InvalidAttestation => write!(f, "failed to sign segment aggregator attestation"),
+            Self::InvalidAttestation => write!(f, "invalid segment aggregator attestation"),
             Self::TooManyClaims(n) => write!(f, "{n} claims are over the limit"),
             Self::ProofTooLarge(n) => write!(f, "{n} proof bytes are over the limit"),
             Self::Truncated => write!(f, "frame bytes are truncated"),
@@ -101,48 +97,25 @@ impl From<ClaimError> for FrameError {
     }
 }
 
-/// ML-DSA-87 signature proving the aggregator that owns `segment.aggregator`
+/// The LMS signature proving the aggregator that owns `segment.aggregator`
 /// produced that segment's `tick_pi`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SegmentAttestation {
-    /// Aggregator ML-DSA-87 public key (`SHA3-256("BUDLUM_ADDRESS_V2" || pk) == segment.aggregator`).
-    pub public_key: Box<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
-    /// ML-DSA-87 signature under [`ctx::AGG_SEGMENT_V1`] over [`segment_auth_message`] over `tick_pi`.
-    pub signature: Box<[u8; ML_DSA_87_SIGNATURE_LEN]>,
+    /// The aggregator's LMS public key
+    /// ([`agg_key::aggregator_address`]`(public_key) == segment.aggregator`).
+    pub public_key: [u8; AGGREGATOR_PUBLIC_KEY_LEN],
+    /// LMS signature over [`segment_auth_message`] of `tick_pi`; its length
+    /// is the one the key's height fixes.
+    pub signature: Vec<u8>,
 }
 
 impl std::fmt::Debug for SegmentAttestation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SegmentAttestation")
-            .field("pk_prefix", &self.public_key.get(..4).unwrap_or(&[]))
+            .field("pk_prefix", &self.public_key.get(..8).unwrap_or(&[]))
             .field("sig_prefix", &self.signature.get(..4).unwrap_or(&[]))
             .finish()
     }
-}
-
-/// Derive a user/aggregator [`Address`] from a 2592-byte ML-DSA-87 public key:
-/// `SHA3-256("BUDLUM_ADDRESS_V2" || public_key)`.
-#[must_use]
-pub fn address_from_ml_dsa_87_pk(public_key: &[u8]) -> Option<Address> {
-    if public_key.len() != ML_DSA_87_PUBLIC_KEY_LEN {
-        return None;
-    }
-    let mut hasher = Sha3_256::new();
-    hasher.update(ADDRESS_DOMAIN_V2);
-    hasher.update(public_key);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Some(Address::from(digest))
-}
-
-/// Derive the aggregator [`Address`] for a 32-byte FIPS 204 ML-DSA-87 seed.
-///
-/// # Errors
-///
-/// [`FrameError::InvalidAttestation`] if key derivation yields malformed bytes.
-pub fn aggregator_address_from_seed(seed: &[u8; 32]) -> Result<Address, FrameError> {
-    let pk = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, seed)
-        .map_err(|_| FrameError::InvalidAttestation)?;
-    address_from_ml_dsa_87_pk(&pk).ok_or(FrameError::InvalidAttestation)
 }
 
 /// The claims one tick proof covers.
@@ -195,11 +168,12 @@ pub fn merge_pi(left: &Hash32, right: &Hash32) -> Hash32 {
 /// `attestations_hash = H("BDLM_AGG_SEGMENT_AUTH_V1" || count_be || (pk_i || sig_i)*)`.
 #[must_use]
 pub fn attestations_hash(segments: &[Segment]) -> Hash32 {
-    attestations_digest(
-        segments
-            .iter()
-            .map(|seg| (&*seg.attestation.public_key, &*seg.attestation.signature)),
-    )
+    attestations_digest(segments.iter().map(|seg| {
+        (
+            seg.attestation.public_key.as_slice(),
+            seg.attestation.signature.as_slice(),
+        )
+    }))
 }
 
 /// `frame_hash = H("BDLM_FRAME_V1" || master_pi || attestations_hash || H(proof))`.
@@ -209,8 +183,10 @@ pub fn frame_hash(master_pi: &Hash32, segments: &[Segment], proof: &[u8]) -> Has
     h(&[TAG_FRAME, master_pi, &att_hash, &h(&[proof])])
 }
 
-/// Verify that every segment carries a valid ML-DSA-87 attestation over
-/// `segment_auth_message(&tick_pi)` whose public key derives `segment.aggregator`.
+/// Verify that every segment carries a valid LMS attestation over
+/// `segment_auth_message(&tick_pi)` whose public key opens
+/// `segment.aggregator`. Nothing verifies while the chain's scheme table has
+/// withdrawn LMS.
 ///
 /// # Errors
 ///
@@ -220,23 +196,19 @@ pub fn verify_segment_attestations(
     domain: DomainId,
     segments: &[Segment],
 ) -> Result<(), AggError> {
+    let lms_verifies = registry.scheme_verifies(SchemeId::LMS_SHA256);
     for (at, segment) in segments.iter().enumerate() {
-        let Some(derived) = address_from_ml_dsa_87_pk(segment.attestation.public_key.as_slice())
-        else {
-            return Err(AggError::InvalidSegmentAttestation(at));
-        };
-        if derived != segment.aggregator {
+        if !lms_verifies
+            || agg_key::aggregator_address(&segment.attestation.public_key)
+                != Some(segment.aggregator)
+        {
             return Err(AggError::InvalidSegmentAttestation(at));
         }
-        let pi = tick_pi(domain, segment);
-        let msg = segment_auth_message(&pi);
-        if pq::verify_in(
-            registry,
-            SchemeId::ML_DSA_87,
-            segment.attestation.public_key.as_slice(),
+        let msg = segment_auth_message(&tick_pi(domain, segment));
+        if agg_key::verify(
+            &segment.attestation.public_key,
             &msg,
-            ctx::AGG_SEGMENT_V1,
-            segment.attestation.signature.as_slice(),
+            &segment.attestation.signature,
         )
         .is_err()
         {
@@ -352,8 +324,8 @@ fn write_len(out: &mut Vec<u8>, len: usize) {
 
 impl ClaimFrame {
     /// The frame of one tick: `claims` sorted by digest, one segment owned by
-    /// the address derived from `signer_seed`, an ML-DSA-87 ownership attestation
-    /// over `tick_pi`, and the tick proof.
+    /// the address of `key`, an LMS ownership attestation over `tick_pi`
+    /// that spends one leaf of `key`, and the tick proof.
     ///
     /// # Errors
     ///
@@ -363,7 +335,7 @@ impl ClaimFrame {
     /// or [`FrameError::InvalidAttestation`] when signing fails.
     pub fn tick(
         domain: DomainId,
-        signer_seed: &[u8; 32],
+        key: &mut AggregatorKey,
         claims: Vec<Claim>,
         proof: Vec<u8>,
     ) -> Result<Self, FrameError> {
@@ -382,29 +354,10 @@ impl ClaimFrame {
         let root = claims_root(&digests).map_err(|_| FrameError::EmptySegment)?;
         let count =
             u32::try_from(keyed.len()).map_err(|_| FrameError::TooManyClaims(keyed.len()))?;
-        let pk_vec = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, signer_seed)
-            .map_err(|_| FrameError::InvalidAttestation)?;
-        let pk_arr: [u8; ML_DSA_87_PUBLIC_KEY_LEN] = pk_vec
-            .try_into()
-            .map_err(|_| FrameError::InvalidAttestation)?;
-        let aggregator =
-            address_from_ml_dsa_87_pk(&pk_arr).ok_or(FrameError::InvalidAttestation)?;
+        let aggregator = key.address();
         let pi = tick_pi_of(domain, &root, count, &aggregator);
-        let msg = segment_auth_message(&pi);
-        let mut rnd = Zeroizing::new([0u8; 32]);
-        if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, rnd.as_mut_slice()).is_err() {
-            rnd.copy_from_slice(&[0u8; 32]);
-        }
-        let sig_vec = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            signer_seed,
-            &msg,
-            ctx::AGG_SEGMENT_V1,
-            &rnd,
-        )
-        .map_err(|_| FrameError::InvalidAttestation)?;
-        let sig_arr: [u8; ML_DSA_87_SIGNATURE_LEN] = sig_vec
-            .try_into()
+        let signature = key
+            .sign(&segment_auth_message(&pi))
             .map_err(|_| FrameError::InvalidAttestation)?;
         Ok(Self {
             segments: vec![Segment {
@@ -412,8 +365,8 @@ impl ClaimFrame {
                 count,
                 aggregator,
                 attestation: SegmentAttestation {
-                    public_key: Box::new(pk_arr),
-                    signature: Box::new(sig_arr),
+                    public_key: key.public_key(),
+                    signature,
                 },
             }],
             shape: vec![SHAPE_TICK],
@@ -601,13 +554,19 @@ impl ClaimFrame {
             return Err(FrameError::ProofTooLarge(proof_len));
         }
         // Capacity follows the bytes that are really there, not the header.
-        let mut segments = Vec::with_capacity(segment_count.min(rest.len() / SEGMENT_BYTES));
+        let mut segments = Vec::with_capacity(segment_count.min(rest.len() / MIN_SEGMENT_BYTES));
         for _ in 0..segment_count {
             let claims_root = read(&mut rest)?;
             let count = u32::from_be_bytes(read(&mut rest)?);
             let aggregator = Address::from(read::<32>(&mut rest)?);
-            let public_key = Box::new(read::<ML_DSA_87_PUBLIC_KEY_LEN>(&mut rest)?);
-            let signature = Box::new(read::<ML_DSA_87_SIGNATURE_LEN>(&mut rest)?);
+            let public_key = read::<AGGREGATOR_PUBLIC_KEY_LEN>(&mut rest)?;
+            let signature_len =
+                agg_key::signature_len(&public_key).ok_or(FrameError::InvalidAttestation)?;
+            let (signature, tail) = rest
+                .split_at_checked(signature_len)
+                .ok_or(FrameError::Truncated)?;
+            let signature = signature.to_vec();
+            rest = tail;
             segments.push(Segment {
                 claims_root,
                 count,

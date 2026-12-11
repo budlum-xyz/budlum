@@ -1,11 +1,14 @@
 //! The aggregation side of a node.
 //!
 //! An [`Aggregator`] knows objects, claims and frames. A node also has to
-//! know the transactions the claims stand for: a block that carries a frame
-//! must carry every transaction that uses one of its claims, and those
-//! transactions have no witness left, so the mempool cannot hold them. They
-//! live here, next to the pool, from the moment their object was verified
-//! until a block carries them or they can no longer run.
+//! know the transactions that use the claims: a block that carries a frame
+//! must carry every transaction that uses one of its claims, and a block
+//! without the frame may carry none of them, so the mempool cannot hold
+//! them. Two kinds live here, next to the pool, from the moment their object
+//! was verified until a block carries them or they can no longer run: the
+//! claimed transaction of a program account, whose witness is the proof of
+//! its program, and an inline-signed transaction that refers to claims (a
+//! `VerifyStark` transaction and the opening it relies on).
 //!
 //! The chain reaches this through `Blockchain`: `agg/object` lands in
 //! [`AggNode::admit`], `agg/frame` in [`AggNode::on_frame`], the tick timer
@@ -24,8 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zeroize::Zeroizing;
-
+use super::agg_key::AggregatorKey;
 use super::aggregator::{Aggregator, TickOutcome};
 use super::backend::{AggError, TickCtx};
 use super::chain::{account_claim_for, claim_domain, ChainBackend};
@@ -59,6 +61,9 @@ pub enum ObjectRefusal {
     /// The transaction cannot run on the state of this node: wrong chain,
     /// nonce, balance, fee or type.
     Transaction(String),
+    /// The witness of an inline-signed transaction does not verify: the
+    /// sender could have checked it.
+    BadWitness,
     /// Another pending transaction of the sender holds the nonce.
     NonceHeld,
     /// The transaction is not the claimed form its object stands for: a
@@ -77,7 +82,7 @@ impl ObjectRefusal {
     #[must_use]
     pub const fn blames_peer(&self) -> bool {
         match self {
-            Self::NotTheClaimedForm | Self::Malformed(_) => true,
+            Self::NotTheClaimedForm | Self::Malformed(_) | Self::BadWitness => true,
             // A transaction that cannot run here may be a race with a block
             // the sender has not seen; a full store and a held nonce are
             // this node's own state.
@@ -96,6 +101,7 @@ impl std::fmt::Display for ObjectRefusal {
             Self::NoAggregator => write!(f, "this node runs no aggregator"),
             Self::Malformed(reason) => write!(f, "the object is malformed: {reason}"),
             Self::Transaction(reason) => write!(f, "the transaction cannot run: {reason}"),
+            Self::BadWitness => write!(f, "the witness of the transaction does not verify"),
             Self::NonceHeld => {
                 write!(
                     f,
@@ -146,23 +152,23 @@ impl TxLookup for Lookup<'_> {
     }
 
     fn accepts_claim(&self, tx_hash: &Hash32, claim_digest: &Hash32) -> bool {
-        if let Some((hash, tx)) = self.incoming {
-            if hash == *tx_hash {
-                return tx.auth_claim == Some(*claim_digest);
-            }
-        }
-        self.held.get(tx_hash).is_some_and(|tx| {
+        let uses = |tx: &Transaction| {
             tx.auth_claim == Some(*claim_digest) || tx.claim_refs.contains(claim_digest)
-        })
+        };
+        match self.incoming {
+            Some((hash, tx)) if hash == *tx_hash => uses(tx),
+            _ => self.held.get(tx_hash).is_some_and(uses),
+        }
     }
 }
 
-/// The aggregator of a node and the claimed transactions it holds.
+/// The aggregator of a node and the transactions that use its claims.
 #[derive(Debug)]
 pub struct AggNode {
     domain: DomainId,
     aggregator: Aggregator<ChainBackend>,
-    /// Claimed transactions whose object was verified, by signing hash.
+    /// Transactions that use claims and whose first object was verified,
+    /// by signing hash.
     transactions: BTreeMap<Hash32, Transaction>,
     /// Total encoded protobuf bytes of `transactions`.
     pending_bytes: usize,
@@ -173,21 +179,21 @@ pub struct AggNode {
 }
 
 impl AggNode {
-    /// The aggregation side of a node on the chain `chain_id`, proving with
-    /// the keypair derived from `signer_seed`. `None` unless the layer is on,
-    /// the chain has a claim domain, and `signer_seed` derives a valid keypair.
+    /// The aggregation side of a node on the chain `chain_id`, attesting its
+    /// ticks with `key`. `None` unless the layer is on and the chain has a
+    /// claim domain.
     #[must_use]
     pub fn new(
         params: &AggParams,
         chain_id: u64,
-        signer_seed: Zeroizing<[u8; 32]>,
+        key: AggregatorKey,
         registry: &SchemeStatusRegistry,
     ) -> Option<Self> {
         if params.mode != AggMode::On {
             return None;
         }
         let domain = claim_domain(chain_id)?;
-        let ctx = TickCtx::from_seed(domain, signer_seed).ok()?;
+        let ctx = TickCtx::new(domain, key);
         Some(Self {
             domain,
             aggregator: Aggregator::new(ChainBackend::new(params, registry), ctx, *params),
@@ -234,20 +240,11 @@ impl AggNode {
     }
 
     /// Whether `tx` is the claimed form the object of `envelope` stands
-    /// for: no witness left on it, the id of the envelope, and the claim
-    /// the account rule asks for. It costs three hashes, so it runs before
-    /// anything is read from the state or verified.
-    ///
-    /// # Errors
-    ///
-    /// [`ObjectRefusal::NotTheClaimedForm`].
-    pub fn check_form(&self, envelope: &Envelope, tx: &Transaction) -> Result<(), ObjectRefusal> {
-        self.check_form_for(envelope, tx, None)
-    }
-
-    /// Form check supporting both standard V5 signature accounts (`None`) and
-    /// Phase 4 `BudZKVM` program-authorized accounts (`Some(program_hash)`),
-    /// plus duplicate-free `tx.claim_refs` validation.
+    /// for: no witness left on it, the id of the envelope, the claim the
+    /// account rule of the program account `auth_program_hash` asks for, and
+    /// distinct `claim_refs`. It costs a few hashes, so it runs before
+    /// anything is read from the state or verified. An account with no
+    /// program (`None`) has no claimed form: it signs inline.
     ///
     /// # Errors
     ///
@@ -272,7 +269,54 @@ impl AggNode {
         Ok(())
     }
 
-    /// An object arrived with the transaction it authorizes.
+    /// Whether `tx` is an inline-authorized transaction that the object of
+    /// `envelope` may be submitted with: no claim stands for its witness
+    /// (`auth_claim` is empty), it refers to at least one claim, its
+    /// references are distinct, and the envelope names its id. The witness
+    /// itself is the caller's to verify: the transaction is checked against
+    /// the state as any inline one.
+    ///
+    /// # Errors
+    ///
+    /// [`ObjectRefusal::NotTheClaimedForm`] when any of these fails.
+    pub fn check_ref_form(
+        &self,
+        envelope: &Envelope,
+        tx: &Transaction,
+    ) -> Result<(), ObjectRefusal> {
+        if envelope.tx_hash != tx.signing_hash()
+            || tx.auth_claim.is_some()
+            || tx.claim_refs.is_empty()
+            || !claim_refs_are_distinct(tx)
+        {
+            return Err(ObjectRefusal::NotTheClaimedForm);
+        }
+        Ok(())
+    }
+
+    /// An inline-authorized transaction that refers to claims arrived with
+    /// the object of one of them (a `VerifyStark` transaction and the
+    /// opening it relies on, for one). The caller verified the witness of
+    /// the transaction against the state; this checks the form and runs the
+    /// admission rules on the object. The transaction waits here until a
+    /// frame proves every claim it refers to; the objects of its other
+    /// references come through [`Self::attach_claim_ref`].
+    ///
+    /// # Errors
+    ///
+    /// The [`ObjectRefusal`] that turned the pair away. Nothing is kept.
+    pub fn admit_inline(
+        &mut self,
+        envelope: Envelope,
+        tx: Transaction,
+        registry: &SchemeStatusRegistry,
+    ) -> Result<bool, ObjectRefusal> {
+        self.check_ref_form(&envelope, &tx)?;
+        self.admit_checked(envelope, tx, registry)
+    }
+
+    /// A claimed transaction of the program account `auth_program_hash`
+    /// arrived with the proof object of its authorization.
     ///
     /// The caller checked the transaction against the state (nonce, balance,
     /// type) as a claimed one; this checks that it is the claimed form of
@@ -281,24 +325,8 @@ impl AggNode {
     ///
     /// # Errors
     ///
-    /// The [`ObjectRefusal`] that turned the pair away. Nothing is kept.
-    pub fn admit(
-        &mut self,
-        envelope: Envelope,
-        tx: Transaction,
-        registry: &SchemeStatusRegistry,
-    ) -> Result<bool, ObjectRefusal> {
-        self.admit_with_auth(envelope, tx, None, registry)
-    }
-
-    /// Admits a claimed transaction and its primary authorization envelope for
-    /// either a V5 signature account (`None`) or a Phase 4 `BudZKVM` program
-    /// account (`Some(program_hash)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ObjectRefusal`] if form checks, nonce uniqueness, pending store
-    /// bounds, claim-digest binding, or pool verification fail.
+    /// The [`ObjectRefusal`] that turned the pair away (form, nonce, store
+    /// bounds, claim binding or pool verification). Nothing is kept.
     pub fn admit_with_auth(
         &mut self,
         envelope: Envelope,
@@ -307,6 +335,17 @@ impl AggNode {
         registry: &SchemeStatusRegistry,
     ) -> Result<bool, ObjectRefusal> {
         self.check_form_for(&envelope, &tx, auth_program_hash)?;
+        self.admit_checked(envelope, tx, registry)
+    }
+
+    /// The admission of a transaction whose form was checked, with one of
+    /// its objects.
+    fn admit_checked(
+        &mut self,
+        envelope: Envelope,
+        tx: Transaction,
+        registry: &SchemeStatusRegistry,
+    ) -> Result<bool, ObjectRefusal> {
         let tx_hash = tx.signing_hash();
         if self.transactions.contains_key(&tx_hash) {
             return Ok(false);
@@ -399,7 +438,7 @@ impl AggNode {
 
     /// A frame arrived on `agg/frame`. Drops (ignores) frames whose claims
     /// do not match transactions currently held by this node before running
-    /// expensive ML-DSA-87 verification; returns whether the frame is new.
+    /// verification; returns whether the frame is new.
     ///
     /// # Errors
     ///
@@ -448,7 +487,7 @@ impl AggNode {
             .transactions
             .values()
             .filter(|tx| {
-                tx.is_claimed()
+                tx.uses_claims()
                     && tx_required_claims(tx).all(|digest| self.aggregator.tracks_claim(&digest))
             })
             .flat_map(tx_required_claims)
@@ -463,7 +502,7 @@ impl AggNode {
             .transactions
             .values()
             .filter(|tx| {
-                tx.is_claimed() && tx_required_claims(tx).all(|digest| wanted.contains(&digest))
+                tx.uses_claims() && tx_required_claims(tx).all(|digest| wanted.contains(&digest))
             })
             .cloned()
             .collect();
@@ -555,118 +594,104 @@ impl AggNode {
 mod tests {
     mod pending_store {
         use super::super::*;
-        use crate::aggregation::chain::claim_signature;
+        use crate::aggregation::tests::support::{reference_digest, reference_envelope};
+        use budlum_bpqs::lms::LmsHeight;
+        use zeroize::Zeroizing;
+
+        const CHAIN: u64 = 45_262;
+
+        fn on() -> AggParams {
+            AggParams {
+                mode: AggMode::On,
+                max_pcs_object_bytes: 1 << 20,
+                ..AggParams::default()
+            }
+        }
+
+        fn key() -> AggregatorKey {
+            AggregatorKey::new(&Zeroizing::new([0xA6; 32]), LmsHeight::H5)
+        }
 
         fn sample_node(params: AggParams) -> AggNode {
-            AggNode::new(
-                &params,
-                45_262,
-                Zeroizing::new([0xA6; 32]),
-                &SchemeStatusRegistry::genesis(),
-            )
-            .expect("aggregation enabled")
+            AggNode::new(&params, CHAIN, key(), &SchemeStatusRegistry::genesis())
+                .expect("aggregation enabled")
+        }
+
+        /// A transfer of `from` paying `fee` and carrying `data` that refers
+        /// to the claim of the opening numbered `n`, with the envelope of
+        /// that opening. The node checks the form of what it admits; the
+        /// signature is the chain's to check before.
+        fn referring(from: u8, fee: u64, data: Vec<u8>, n: u16) -> (Transaction, Envelope) {
+            let domain = claim_domain(CHAIN).expect("a claim domain");
+            let mut tx = Transaction::new_with_fee(
+                Address::from([from; 32]),
+                Address::from([0x44; 32]),
+                10,
+                fee,
+                0,
+                data,
+            );
+            tx.chain_id = CHAIN;
+            tx.claim_refs = vec![reference_digest(n, domain)];
+            tx.hash = tx.calculate_hash();
+            let envelope = reference_envelope(n, domain, tx.signing_hash());
+            (tx, envelope)
         }
 
         #[test]
         fn pending_byte_limit_enforces_store_full_and_orphan_pruning_reclaims_space() {
             let registry = SchemeStatusRegistry::genesis();
-            let params = AggParams {
-                mode: AggMode::On,
-                ..AggParams::default()
-            };
-            let mut node = sample_node(params);
-            let recipient = Address::from([0x44; 32]);
-            let sender_a = crate::crypto::primitives::WalletKeyPair::from_seed(&[1u8; 32]);
-            let sender_b = crate::crypto::primitives::WalletKeyPair::from_seed(&[2u8; 32]);
-
-            let mut tx_a = Transaction::new_with_fee(
-                sender_a.address(),
-                recipient,
-                10,
-                100_000,
-                0,
-                vec![0xAB; 2048],
-            );
-            tx_a.chain_id = 45_262;
-            tx_a.sign_v5(&sender_a);
-            let (claimed_a, env_a) = claim_signature(&tx_a).expect("v5 claim");
-            let bytes_a = charged_bytes(&claimed_a);
-
-            let mut tx_b = Transaction::new_with_fee(
-                sender_b.address(),
-                recipient,
-                10,
-                100_000,
-                0,
-                vec![0xCD; 2048],
-            );
-            tx_b.chain_id = 45_262;
-            tx_b.sign_v5(&sender_b);
-            let (claimed_b, env_b) = claim_signature(&tx_b).expect("v5 claim");
+            let mut node = sample_node(on());
+            let (tx_a, env_a) = referring(1, 100_000, vec![0xAB; 2048], 0);
+            let (tx_b, env_b) = referring(2, 100_000, vec![0xCD; 2048], 1);
+            let bytes_a = charged_bytes(&tx_a);
 
             node.max_pending_bytes = bytes_a + 10;
+            assert_eq!(node.aggregator_address(), key().address());
             assert_eq!(
-                node.aggregator_address(),
-                crate::aggregation::frame::aggregator_address_from_seed(&[0xA6; 32])
-                    .expect("valid seed")
-            );
-            assert_eq!(
-                node.admit(env_a.clone(), claimed_a.clone(), &registry),
+                node.admit_inline(env_a.clone(), tx_a.clone(), &registry),
                 Ok(true)
             );
             assert_eq!(node.pending_bytes, bytes_a);
             assert_eq!(
-                node.admit(env_b.clone(), claimed_b.clone(), &registry),
+                node.admit_inline(env_b.clone(), tx_b.clone(), &registry),
                 Err(ObjectRefusal::StoreFull)
             );
 
-            // Removing the object from the pool leaves `claimed_a` as an orphan;
-            // `prune_orphans` reclaims its bytes so `claimed_b` can enter.
-            if let Some(digest_a) = claimed_a.auth_claim {
-                node.aggregator.forget_claim(&digest_a);
-            }
-            assert_eq!(node.admit(env_b, claimed_b.clone(), &registry), Ok(true));
-            assert!(!node.holds(&claimed_a.signing_hash()));
-            assert!(node.holds(&claimed_b.signing_hash()));
-            assert_eq!(node.pending_bytes, charged_bytes(&claimed_b));
+            // Removing the object from the pool leaves `tx_a` as an orphan;
+            // `prune_orphans` reclaims its bytes so `tx_b` can enter.
+            node.aggregator.forget_claim(&tx_a.claim_refs[0]);
+            assert_eq!(node.admit_inline(env_b, tx_b.clone(), &registry), Ok(true));
+            assert!(!node.holds(&tx_a.signing_hash()));
+            assert!(node.holds(&tx_b.signing_hash()));
+            assert_eq!(node.pending_bytes, charged_bytes(&tx_b));
         }
 
         #[test]
         fn pool_eviction_during_admit_prunes_orphaned_transaction() {
             let registry = SchemeStatusRegistry::genesis();
-            let params = AggParams {
-                mode: AggMode::On,
-                pool_max_bytes: 8_000, // holds one 7.2 KB envelope at a time
-                ..AggParams::default()
-            };
-            let mut node = sample_node(params);
-            let recipient = Address::from([0x44; 32]);
-            let sender_low = crate::crypto::primitives::WalletKeyPair::from_seed(&[3u8; 32]);
-            let sender_high = crate::crypto::primitives::WalletKeyPair::from_seed(&[4u8; 32]);
-
-            let mut tx_low =
-                Transaction::new_with_fee(sender_low.address(), recipient, 10, 10_000, 0, vec![]);
-            tx_low.chain_id = 45_262;
-            tx_low.sign_v5(&sender_low);
-            let (claimed_low, env_low) = claim_signature(&tx_low).expect("v5 claim");
-
-            let mut tx_high =
-                Transaction::new_with_fee(sender_high.address(), recipient, 10, 50_000, 0, vec![]);
-            tx_high.chain_id = 45_262;
-            tx_high.sign_v5(&sender_high);
-            let (claimed_high, env_high) = claim_signature(&tx_high).expect("v5 claim");
+            let (tx_low, env_low) = referring(3, 10_000, Vec::new(), 2);
+            let (tx_high, env_high) = referring(4, 50_000, Vec::new(), 3);
+            let (low, high) = (env_low.encode().len(), env_high.encode().len());
+            // The pool holds one of the two envelopes at a time.
+            let pool_max_bytes = low.max(high) + 16;
+            assert!(pool_max_bytes < low + high);
+            let mut node = sample_node(AggParams {
+                pool_max_bytes,
+                ..on()
+            });
 
             assert_eq!(
-                node.admit(env_low, claimed_low.clone(), &registry),
+                node.admit_inline(env_low, tx_low.clone(), &registry),
                 Ok(true)
             );
             assert_eq!(
-                node.admit(env_high, claimed_high.clone(), &registry),
+                node.admit_inline(env_high, tx_high.clone(), &registry),
                 Ok(true)
             );
-            assert!(!node.holds(&claimed_low.signing_hash()));
-            assert!(node.holds(&claimed_high.signing_hash()));
-            assert_eq!(node.pending_bytes, charged_bytes(&claimed_high));
+            assert!(!node.holds(&tx_low.signing_hash()));
+            assert!(node.holds(&tx_high.signing_hash()));
+            assert_eq!(node.pending_bytes, charged_bytes(&tx_high));
         }
     }
 }

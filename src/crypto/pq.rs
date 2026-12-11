@@ -507,6 +507,38 @@ pub(super) fn ml_dsa_sign_libcrux(
     Err(PqError::Unsupported(scheme))
 }
 
+/// The raw ML-DSA-87 of FIPS 204 under any registered context: the fixture of
+/// the tests of the library programs that check a signature inside the
+/// virtual machine. It exists only in test builds; production signs and
+/// verifies ML-DSA-87 only as one half of an AND signature.
+#[cfg(test)]
+pub(crate) mod reference_ml_dsa_87 {
+    use super::{PqError, ML_DSA_SEED_LEN};
+
+    /// The encoded public key of `seed`.
+    pub(crate) fn public_key(seed: &[u8; ML_DSA_SEED_LEN]) -> Vec<u8> {
+        super::ml_dsa_87::public_key(seed)
+    }
+
+    /// The signature of `message` under `ctx` with the randomness `rnd`.
+    pub(crate) fn sign(
+        seed: &[u8; ML_DSA_SEED_LEN],
+        message: &[u8],
+        ctx: &[u8],
+        rnd: &[u8; 32],
+    ) -> Result<Vec<u8>, PqError> {
+        super::check_context(ctx)?;
+        super::ml_dsa_87::sign(seed, message, ctx, rnd)
+    }
+
+    /// Both libraries accept `signature`; a split verdict refuses.
+    pub(crate) fn verify(public_key: &[u8], message: &[u8], ctx: &[u8], signature: &[u8]) -> bool {
+        let first = super::ml_dsa_87::rustcrypto_verify(public_key, message, ctx, signature);
+        let second = super::ml_dsa_87::libcrux_verify(public_key, message, ctx, signature);
+        matches!((first, second), (Ok(true), Ok(true)))
+    }
+}
+
 /// The seed length of an SLH-DSA key: `sk_seed || sk_prf || pk_seed`, three
 /// blocks of the parameter set's `n`.
 ///

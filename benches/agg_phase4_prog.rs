@@ -1,31 +1,34 @@
-//! Phase 4 benchmark: domain state-transition `Claim::Prog`, a signature
-//! claim that invites it, and heterogeneous `MasterProof` finality.
+//! Phase 4 benchmark: domain state-transition `Claim::Prog`, a transaction
+//! that refers to it and to a polynomial claim, and heterogeneous
+//! `MasterProof` finality.
 //!
 //! Run with:
 //! `cargo bench --bench agg_phase4_prog`
 
 use std::time::Instant;
+
+use bud_proof::chips::fib::prove_fibonacci;
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
-use budlum_core::aggregation::chain::{
-    check_block_with_backend, claim_signature, settlement_of_with_accounts,
-};
+use budlum_core::aggregation::chain::{check_block_with_backend, settlement_of_with_accounts};
 use budlum_core::aggregation::domain_finality::{
     compile_domain_transition, prove_domain_transition, ClaimedDomainFinalityAdapter,
 };
+use budlum_core::aggregation::envelope::{Envelope, ObjectKind};
 use budlum_core::aggregation::frame::{ClaimFrame, FrameLimits};
 use budlum_core::aggregation::object::derive_claim;
 use budlum_core::aggregation::params::{AggMode, AggParams};
 use budlum_core::aggregation::pool::PoolItem;
+use budlum_core::aggregation::programs::pcs_claim::PcsOpeningObject;
 use budlum_core::aggregation::programs::prog_claim::verify_vm_proof;
 use budlum_core::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::core::block::Block;
 use budlum_core::core::transaction::Transaction;
-use budlum_core::crypto::primitives::WalletKeyPair;
-use budlum_core::crypto::scheme::SchemeStatusRegistry;
+use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::finality_adapter::{DomainFinalityAdapter, FinalityProof, FinalityStatus};
 use budlum_core::domain::types::{
     ConsensusDomain, ConsensusKind, DomainCommitment, DomainId, DomainStatus, RootScheme,
@@ -125,55 +128,65 @@ fn main() -> Result<(), String> {
         dom_verify_ms
     );
 
-    // 2. A signed transaction that references the domain transition claim in
-    //    its claim_refs, so the block carries both the signature claim and the
-    //    program claim it invited.
+    // 2. A transaction that refers to the domain transition claim and to the
+    //    claim of a polynomial opening, so the block carries both. The block
+    //    rules read the references; block validation checks the signature.
+    let (fib, fib_values, fib_shape) =
+        prove_fibonacci(4, 3, 5).map_err(|e| format!("prove fib: {e:?}"))?;
+    let opening = PcsOpeningObject::from_chip_proof(&fib, fib_shape, &fib_values, None)
+        .map_err(|e| format!("opening: {e:?}"))?;
+    let mut poly_env = Envelope {
+        kind: ObjectKind::PcsOpening,
+        scheme: SchemeId(0),
+        payload: opening
+            .encode()
+            .map_err(|e| format!("encode opening: {e:?}"))?,
+        tx_hash: [0; 32],
+        domain: DOMAIN,
+    };
+    let poly_claim = derive_claim(&registry, &poly_env).map_err(|e| format!("poly claim: {e}"))?;
     let recipient = Address::from([0x88; 32]);
-    let kp = WalletKeyPair::generate();
-    let mut sig_tx = Transaction::new(kp.address(), recipient, 1_000, Vec::new());
-    sig_tx.fee = 100_000;
-    sig_tx.nonce = 0;
-    sig_tx.chain_id = CHAIN_ID;
-    sig_tx.claim_refs.push(dom_claim_digest);
-    sig_tx.sign_v5(&kp);
-    let (claimed_sig_tx, sig_env) =
-        claim_signature(&sig_tx).ok_or_else(|| "claim_signature returned None".to_string())?;
-    let sig_claim = derive_claim(&registry, &sig_env).map_err(|e| format!("sig claim: {e}"))?;
+    let sender = Address::from([0x51; 32]);
+    let mut ref_tx = Transaction::new(sender, recipient, 1_000, Vec::new());
+    ref_tx.fee = 100_000;
+    ref_tx.nonce = 0;
+    ref_tx.chain_id = CHAIN_ID;
+    ref_tx.claim_refs.push(dom_claim_digest);
+    ref_tx.claim_refs.push(poly_claim.digest(DOMAIN));
+    poly_env.tx_hash = ref_tx.signing_hash();
     let dom_env = dom_obj
-        .to_envelope(DOMAIN, claimed_sig_tx.signing_hash())
+        .to_envelope(DOMAIN, ref_tx.signing_hash())
         .map_err(|e| format!("dom env: {e}"))?;
 
-    // 3. Combined heterogeneous MasterProof: Domain Transition Prog + Sig
+    // 3. Combined heterogeneous MasterProof: Domain Transition Prog + Poly
     let t4 = Instant::now();
     let tick_prog = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA1; 32]))
-                .map_err(|e| format!("ctx1: {e}"))?,
+            &TickCtx::from_seed(DOMAIN, &Zeroizing::new([0xA1; 32]), LmsHeight::H5),
             &[PoolItem {
                 envelope: dom_env,
                 claim: dom_claim,
             }],
         )
         .map_err(|e| format!("tick_prog: {e}"))?;
-    let tick_sig = backend
+    let tick_poly = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA2; 32]))
-                .map_err(|e| format!("ctx2: {e}"))?,
+            &TickCtx::from_seed(DOMAIN, &Zeroizing::new([0xA2; 32]), LmsHeight::H5),
             &[PoolItem {
-                envelope: sig_env,
-                claim: sig_claim,
+                envelope: poly_env,
+                claim: poly_claim,
             }],
         )
-        .map_err(|e| format!("tick_sig: {e}"))?;
+        .map_err(|e| format!("tick_poly: {e}"))?;
     let merged_proof = backend
-        .prove_merge(&tick_prog, &tick_sig)
+        .prove_merge(&tick_prog, &tick_poly)
         .map_err(|e| format!("merge: {e}"))?;
-    let master = ClaimFrame::combine(&tick_prog, &tick_sig, merged_proof)
+    let master = ClaimFrame::combine(&tick_prog, &tick_poly, merged_proof)
         .map_err(|e| format!("frame combine: {e}"))?;
     let master_prove_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     let mut state = AccountState::new();
-    state.add_balance(&kp.address(), 10_000_000);
+    state.add_balance(&sender, 10_000_000);
     let agg_floor = budlum_core::core::chain_config::Network::Devnet
         .min_stake()
         .max(state.registry.params().min_stake)
@@ -181,7 +194,7 @@ fn main() -> Result<(), String> {
     for seg in &master.segments {
         state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
     }
-    let mut block = Block::new_with_chain_id(1, "0".repeat(64), vec![claimed_sig_tx], CHAIN_ID);
+    let mut block = Block::new_with_chain_id(1, "0".repeat(64), vec![ref_tx], CHAIN_ID);
     block.frame_hash = Some(master.hash(DOMAIN).map_err(|e| format!("hash: {e}"))?);
     block.claim_frame = Some(master.clone());
 
@@ -214,7 +227,7 @@ fn main() -> Result<(), String> {
     }
 
     println!(
-        "Heterogeneous MasterProof (1 Prog + 1 Sig): proof={} B (budget={} B) agg_prove={:.1} ms block_verify={:.1} ms adapter_finality={:.1} us",
+        "Heterogeneous MasterProof (1 Prog + 1 Poly): proof={} B (budget={} B) agg_prove={:.1} ms block_verify={:.1} ms adapter_finality={:.1} us",
         master.proof.len(),
         params.max_proof_bytes,
         master_prove_ms,

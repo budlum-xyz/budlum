@@ -1,6 +1,10 @@
 //! Tests of the claim layer core. Known answers come from
 //! an independent Keccak-256 written in Python, not from this crate.
 
+use budlum_bpqs::lms::LmsHeight;
+use zeroize::Zeroizing;
+
+use crate::aggregation::agg_key::{AggregatorKey, AGGREGATOR_PUBLIC_KEY_LEN};
 use crate::aggregation::claim::{Claim, ClaimError, Ext, GOLDILOCKS_MODULUS};
 use crate::aggregation::envelope::{Envelope, EnvelopeError, ObjectKind};
 use crate::aggregation::frame::{
@@ -13,7 +17,6 @@ use crate::aggregation::hash::{
 use crate::aggregation::merkle::{claims_root, MerkleError};
 use crate::aggregation::params::{AggMode, AggParams};
 use crate::core::address::Address;
-use crate::crypto::primitives::{ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN};
 use crate::crypto::scheme::SchemeId;
 use crate::domain::types::Hash32;
 
@@ -59,15 +62,21 @@ fn poly_claim() -> Claim {
     }
 }
 
-/// `n` distinct signature claims.
+/// `n` distinct polynomial claims: the commitment `salt` opened at the
+/// points `1..=n`.
 fn claims(n: u8, salt: u8) -> Vec<Claim> {
     (0..n)
-        .map(|i| Claim::Sig {
-            scheme: SchemeId::ML_DSA_87,
-            signer: Address::from([salt; 32]),
-            msg_hash: [i; 32],
+        .map(|i| Claim::Poly {
+            poly_hash: [salt; 32],
+            point: Ext::new([u64::from(i) + 1, 0, 0]).expect("canonical"),
+            value: Ext::new([7, 0, 0]).expect("canonical"),
         })
         .collect()
+}
+
+/// A fresh aggregator key grown from `salt`.
+fn key(salt: u8) -> AggregatorKey {
+    AggregatorKey::new(&Zeroizing::new([salt; 32]), LmsHeight::H5)
 }
 
 fn limits() -> FrameLimits {
@@ -75,7 +84,7 @@ fn limits() -> FrameLimits {
 }
 
 fn tick_frame(n: u8, salt: u8) -> ClaimFrame {
-    ClaimFrame::tick(DOMAIN, &[salt; 32], claims(n, salt), vec![salt; 16]).expect("tick frame")
+    ClaimFrame::tick(DOMAIN, &mut key(salt), claims(n, salt), vec![salt; 16]).expect("tick frame")
 }
 
 // ---- tags -----------------------------------------------------------------
@@ -277,8 +286,8 @@ fn seg(root: Hash32, count: u32, aggregator: u8) -> Segment {
         count,
         aggregator: Address::from([aggregator; 32]),
         attestation: SegmentAttestation {
-            public_key: Box::new([0u8; ML_DSA_87_PUBLIC_KEY_LEN]),
-            signature: Box::new([0u8; ML_DSA_87_SIGNATURE_LEN]),
+            public_key: [0u8; AGGREGATOR_PUBLIC_KEY_LEN],
+            signature: Vec::new(),
         },
     }
 }
@@ -419,7 +428,7 @@ fn combine_follows_the_directive_and_folds_to_the_merge_input() {
 #[test]
 fn combine_refuses_frames_that_share_a_claim() {
     let a = tick_frame(3, 0x10);
-    let b = tick_frame(2, 0x10); // the same signer and messages 0 and 1
+    let b = tick_frame(2, 0x10); // the same commitment opened at points 1 and 2
     assert_eq!(
         ClaimFrame::combine(&a, &b, vec![]),
         Err(FrameError::DuplicateClaim)
@@ -429,13 +438,13 @@ fn combine_refuses_frames_that_share_a_claim() {
 #[test]
 fn a_tick_frame_needs_claims_and_refuses_a_repeat() {
     assert_eq!(
-        ClaimFrame::tick(DOMAIN, &[1; 32], vec![], vec![]),
+        ClaimFrame::tick(DOMAIN, &mut key(1), vec![], vec![]),
         Err(FrameError::EmptySegment)
     );
     let mut twice = claims(2, 1);
     twice.push(twice[0].clone());
     assert_eq!(
-        ClaimFrame::tick(DOMAIN, &[1; 32], twice, vec![]),
+        ClaimFrame::tick(DOMAIN, &mut key(1), twice, vec![]),
         Err(FrameError::DuplicateClaim)
     );
 }

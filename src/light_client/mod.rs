@@ -2156,7 +2156,11 @@ mod tests {
 
         let registry = SchemeStatusRegistry::genesis();
         let hub_chain_id: u32 = 45_262;
-        let agg_seed = [0x42u8; 32];
+        let agg_ctx = crate::aggregation::backend::TickCtx::from_seed(
+            hub_chain_id,
+            &zeroize::Zeroizing::new([0x42u8; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
 
         // Anchor checkpoint + finalized GlobalBlockHeader on a real LightClient.
         let mut state = AccountState::new();
@@ -2314,7 +2318,7 @@ mod tests {
                 expected_settlement_epoch,
                 hub_root,
                 subset,
-                &agg_seed,
+                &agg_ctx,
                 d as u64,
                 &registry,
             )
@@ -2669,7 +2673,7 @@ mod tests {
             expected_settlement_epoch,
             anchored_hub_root,
             &all_six,
-            &agg_seed,
+            &agg_ctx,
             99,
             &registry,
         )

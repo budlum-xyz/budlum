@@ -27,7 +27,7 @@ use budlum_core::aggregation::air_registry::{
     agg_fold_air_id, bud_air_id, external_fib_air_id, AirRegistry, ExternalFibAirEvaluator,
 };
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
-use budlum_core::aggregation::chain::{check_block_with_backend_and_airs, claim_signature};
+use budlum_core::aggregation::chain::check_block_with_backend_and_airs;
 use budlum_core::aggregation::claim::{Claim, GOLDILOCKS_MODULUS};
 use budlum_core::aggregation::domain_finality::{
     compile_domain_transition, prove_domain_transition,
@@ -46,7 +46,6 @@ use budlum_core::core::address::Address;
 use budlum_core::core::block::Block;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::{Transaction, TransactionType};
-use budlum_core::crypto::primitives::WalletKeyPair;
 use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::types::{
     ConsensusDomain, ConsensusKind, DomainCommitment, DomainId, DomainStatus, RootScheme,
@@ -468,6 +467,36 @@ fn run_10000_differential(
     Ok((accepts, rejects, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
+/// A transfer of `sender` with nonce `nonce` that refers to the claim of a
+/// Fibonacci opening of its own, and the object of that opening. The block
+/// rules read the references; block validation checks the signature.
+fn referring_transfer(
+    registry: &SchemeStatusRegistry,
+    chain_id: u64,
+    domain: u32,
+    sender: Address,
+    nonce: u64,
+) -> Result<(Transaction, PoolItem), String> {
+    let (proof, values, shape) = prove_fibonacci(4, nonce + 2, 9)?;
+    let opening = PcsOpeningObject::from_chip_proof(&proof, shape, &values, None)
+        .map_err(|e| e.to_string())?;
+    let mut envelope = Envelope {
+        kind: ObjectKind::PcsOpening,
+        scheme: SchemeId(0),
+        payload: opening.encode().map_err(|e| e.to_string())?,
+        tx_hash: [0; 32],
+        domain,
+    };
+    let claim = derive_claim(registry, &envelope).map_err(|e| e.to_string())?;
+    let mut tx = Transaction::new(sender, Address::from([0x77; 32]), 1, Vec::new());
+    tx.chain_id = chain_id;
+    tx.nonce = nonce;
+    tx.fee = 10_000;
+    tx.claim_refs.push(claim.digest(domain));
+    envelope.tx_hash = tx.signing_hash();
+    Ok((tx, PoolItem { envelope, claim }))
+}
+
 fn run_load_test(chain_id: u64, air_registry: &AirRegistry) -> Result<(usize, f64, f64), String> {
     let domain = u32::try_from(chain_id).map_err(|_| "domain overflow".to_string())?;
     let params = AggParams {
@@ -482,9 +511,10 @@ fn run_load_test(chain_id: u64, air_registry: &AirRegistry) -> Result<(usize, f6
         FrameLimits::from(&params),
         STARK_PARAMETER_SET,
     );
-    let sender = WalletKeyPair::generate();
+    let sender = Address::from([0x5D; 32]);
 
-    // Include an external FibonacciAir VerifyStark tx + 1,022 ML-DSA-87 transfers = 1,024 claims!
+    // An external FibonacciAir VerifyStark tx + 1,023 transfers, each with a
+    // polynomial claim of its own = 1,024 claims.
     let (fib_proof, fib_pvs, fib_shape) = prove_fibonacci(6, 1, 1)?;
     let fib_pcs = PcsOpeningObject::from_chip_proof(&fib_proof, fib_shape, &fib_pvs, None)
         .map_err(|e| e.to_string())?;
@@ -492,16 +522,13 @@ fn run_load_test(chain_id: u64, air_registry: &AirRegistry) -> Result<(usize, f6
     let fib_digest = fib_claim.digest(domain);
     let fib_stmt = fib_pcs.to_verify_stark_tx(external_fib_air_id(), Vec::new());
 
-    let mut verify_tx_raw = Transaction::new(sender.address(), Address::zero(), 0, Vec::new());
-    verify_tx_raw.chain_id = chain_id;
-    verify_tx_raw.nonce = 0;
-    verify_tx_raw.fee = 20_000;
-    verify_tx_raw.tx_type = TransactionType::VerifyStark(Box::new(fib_stmt));
-    verify_tx_raw.claim_refs.push(fib_digest);
-    verify_tx_raw.sign_v5(&sender);
-    let verify_hash = verify_tx_raw.signing_hash();
-    let (claimed_verify_tx, verify_sig_env) =
-        claim_signature(&verify_tx_raw).ok_or_else(|| "claim sig failed".to_string())?;
+    let mut verify_tx = Transaction::new(sender, Address::zero(), 0, Vec::new());
+    verify_tx.chain_id = chain_id;
+    verify_tx.nonce = 0;
+    verify_tx.fee = 20_000;
+    verify_tx.tx_type = TransactionType::VerifyStark(Box::new(fib_stmt));
+    verify_tx.claim_refs.push(fib_digest);
+    let verify_hash = verify_tx.signing_hash();
     let verify_pcs_env = Envelope {
         kind: ObjectKind::PcsOpening,
         scheme: SchemeId(0),
@@ -516,44 +543,27 @@ fn run_load_test(chain_id: u64, air_registry: &AirRegistry) -> Result<(usize, f6
     for agg_idx in 0u8..4 {
         let mut items = Vec::with_capacity(256);
         let start = if agg_idx == 0 {
-            let sig_claim = derive_claim(&registry, &verify_sig_env).map_err(|e| e.to_string())?;
             let poly_claim = derive_claim(&registry, &verify_pcs_env).map_err(|e| e.to_string())?;
-            all_txs.push(claimed_verify_tx.clone());
-            items.push(PoolItem {
-                envelope: verify_sig_env.clone(),
-                claim: sig_claim,
-            });
+            all_txs.push(verify_tx.clone());
             items.push(PoolItem {
                 envelope: verify_pcs_env.clone(),
                 claim: poly_claim,
             });
-            2u64
+            1u64
         } else {
             0u64
         };
         for local in start..256 {
             let nonce = u64::from(agg_idx) * 256 + local;
-            let mut raw = Transaction::new(
-                sender.address(),
-                Address::from([agg_idx.wrapping_add(1); 32]),
-                1,
-                Vec::new(),
-            );
-            raw.chain_id = chain_id;
-            raw.nonce = nonce;
-            raw.fee = 10_000;
-            raw.sign_v5(&sender);
-            let (claimed, env) =
-                claim_signature(&raw).ok_or_else(|| "claim sig failed".to_string())?;
-            let claim = derive_claim(&registry, &env).map_err(|e| e.to_string())?;
-            all_txs.push(claimed);
-            items.push(PoolItem {
-                envelope: env,
-                claim,
-            });
+            let (tx, item) = referring_transfer(&registry, chain_id, domain, sender, nonce)?;
+            all_txs.push(tx);
+            items.push(item);
         }
-        let ctx = TickCtx::from_seed(domain, Zeroizing::new([0x70 + agg_idx; 32]))
-            .map_err(|e| e.to_string())?;
+        let ctx = TickCtx::from_seed(
+            domain,
+            &Zeroizing::new([0x70 + agg_idx; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         frames.push(
             backend
                 .prove_tick(&ctx, &items)

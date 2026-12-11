@@ -8,4 +8,4 @@ mod phase3;
 mod phase4;
 mod phase5;
 mod programs;
-mod support;
+pub(crate) mod support;

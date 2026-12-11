@@ -277,7 +277,6 @@ pub struct Blockchain {
     /// `enable_aggregator` is called on a chain with the layer on. Node
     /// local, never part of the state.
     agg_node: Option<crate::aggregation::node::AggNode>,
-    shadow_auditor: crate::aggregation::shadow::ShadowAuditor,
     /// Votes that reached this node before it had a round - or a prevote
     /// quorum - to put them in. A peer votes the moment it holds the
     /// checkpoint, which can be earlier than this node's own aggregator
@@ -1341,11 +1340,6 @@ impl Blockchain {
         // disagree about a gate that decides writes inside blocks.
         state.execution_domain = consensus.domain_kind();
 
-        let shadow_auditor = crate::aggregation::shadow::ShadowAuditor::new(
-            crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            aggregation,
-        );
-
         let mut bc = Self {
             chain: chain_vec,
             consensus,
@@ -1394,7 +1388,6 @@ impl Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
-            shadow_auditor,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
             pq_source: crate::domain::PqCanonicalSource::new(chain_id),
@@ -5751,28 +5744,33 @@ impl Blockchain {
         })
     }
 
-    /// Run the aggregation side of this node using `signer_seed` (a 32-byte
-    /// FIPS 204 ML-DSA-87 seed): from here on a signed quantum-safe transaction
-    /// handed to `add_transaction` goes to the object pool instead of being
-    /// refused, and the block producer carries the frames the pool yields.
+    /// Run the aggregation side of this node, attesting its ticks with the
+    /// LMS aggregator `key`: from here on a transaction that arrives with a
+    /// proof object (`receive_object`) goes to the object pool with it, and
+    /// the block producer carries the frames the pool yields.
     ///
     /// Returns the tick interval in milliseconds when the node runs it, and
     /// `None` otherwise: only a chain whose genesis turned the layer on has
     /// an aggregation side.
-    pub fn enable_aggregator(&mut self, signer_seed: zeroize::Zeroizing<[u8; 32]>) -> Option<u64> {
+    pub fn enable_aggregator(
+        &mut self,
+        key: crate::aggregation::agg_key::AggregatorKey,
+    ) -> Option<u64> {
         let params = self.aggregation_params();
         self.agg_node = crate::aggregation::node::AggNode::new(
             &params,
             self.chain_id,
-            signer_seed,
+            key,
             &self.state.scheme_registry,
         );
         self.agg_node.as_ref().map(|_| params.tick_ms)
     }
 
-    /// An object arrived with the transaction it authorizes: from a peer on
-    /// `agg/object`, or from `add_transaction` for a transaction signed
-    /// here. Returns whether the pair is new to this node.
+    /// An object arrived with the transaction that uses its claim, from a
+    /// peer on `agg/object` or from a wallet of this node: the claimed
+    /// transaction of a program account with the proof of its program, or an
+    /// inline-signed transaction with the object of one of the claims it
+    /// refers to. Returns whether the object is new to this node.
     ///
     /// The transaction is checked against the state as the next one of its
     /// sender, behind the claimed transactions that already wait; the pool
@@ -5787,10 +5785,30 @@ impl Blockchain {
         tx: Transaction,
     ) -> Result<bool, crate::aggregation::node::ObjectRefusal> {
         use crate::aggregation::node::ObjectRefusal;
+        use crate::core::account::TxAuthority;
         let Some(node) = self.agg_node.as_ref() else {
             return Err(ObjectRefusal::NoAggregator);
         };
-        node.check_form(&envelope, &tx)?;
+        // Only a program account has a claim that stands for its witness.
+        // Every other sender signs inline under its account policy; such a
+        // transaction comes here only when it refers to claims, with the
+        // object of one of them.
+        let auth_program_hash = self.state.auth_program_hash(&tx.from);
+        let authority = if tx.is_claimed() {
+            if auth_program_hash.is_none() {
+                return Err(ObjectRefusal::NotTheClaimedForm);
+            }
+            node.check_form_for(&envelope, &tx, auth_program_hash)?;
+            TxAuthority::ClaimChecked
+        } else {
+            node.check_ref_form(&envelope, &tx)?;
+            // The witness is the sender's own to get right: a forged one
+            // blames the peer that relayed it.
+            if !tx.verify_in(&self.state.scheme_registry) {
+                return Err(ObjectRefusal::BadWitness);
+            }
+            TxAuthority::Inline
+        };
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -5800,7 +5818,12 @@ impl Blockchain {
         crate::execution::executor::check_transaction_features(self.chain_id, &tx.tx_type)
             .map_err(|error| ObjectRefusal::Transaction(error.message().to_string()))?;
         if node.holds(&tx.signing_hash()) {
-            return Ok(false);
+            // The transaction is held: this is the object of another of its
+            // claims.
+            return match self.agg_node.as_mut() {
+                Some(node) => node.attach_claim_ref(envelope, &self.state.scheme_registry),
+                None => Err(ObjectRefusal::NoAggregator),
+            };
         }
         let (expected_nonce, reserved) = node.projected(&tx.from, self.state.get_nonce(&tx.from));
         let spendable = self
@@ -5810,30 +5833,17 @@ impl Blockchain {
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_context(
-                &tx,
-                expected_nonce,
-                spendable,
-                crate::core::account::TxAuthority::ClaimChecked,
-            )
+            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
-        if let Some(program_hash) = self.state.auth_program_hash(&tx.from) {
-            let Some(domain) = crate::aggregation::chain::claim_domain(self.chain_id) else {
-                return Err(ObjectRefusal::NoAggregator);
-            };
-            let expected = crate::aggregation::chain::account_claim_for(&tx, Some(program_hash))
-                .map(|c| c.digest(domain));
-            if tx.auth_claim != expected {
-                return Err(ObjectRefusal::Transaction(
-                    "program account auth_claim does not match registered auth_program_hash".into(),
-                ));
+        let registry = &self.state.scheme_registry;
+        match (self.agg_node.as_mut(), authority) {
+            (Some(node), TxAuthority::ClaimChecked) => {
+                node.admit_with_auth(envelope, tx, auth_program_hash, registry)
             }
-        }
-        match self.agg_node.as_mut() {
-            Some(node) => node.admit(envelope, tx, &self.state.scheme_registry),
-            None => Err(ObjectRefusal::NoAggregator),
+            (Some(node), TxAuthority::Inline) => node.admit_inline(envelope, tx, registry),
+            (None, _) => Err(ObjectRefusal::NoAggregator),
         }
     }
 
@@ -5924,11 +5934,6 @@ impl Blockchain {
     /// they were committed: their frames are done and the claimed
     /// transactions they spent leave the store.
     fn aggregation_after_commit(&mut self, from: usize) {
-        if self.aggregation_params().mode == crate::aggregation::params::AggMode::Shadow {
-            for block in self.chain.iter().skip(from) {
-                let _ = self.shadow_auditor.audit_block(block);
-            }
-        }
         let Some(node) = self.agg_node.as_mut() else {
             return;
         };
@@ -7312,19 +7317,6 @@ impl Blockchain {
     }
 
     pub fn add_transaction(&mut self, transaction: Transaction) -> Result<(), String> {
-        // With the aggregation side running, a signed quantum-safe
-        // transaction is an object: its signature goes to the pool and the
-        // transaction waits there, without it, for a frame.
-        if self.agg_node.is_some() {
-            if let Some((claimed, envelope)) =
-                crate::aggregation::chain::claim_signature(&transaction)
-            {
-                return self
-                    .submit_object(envelope, claimed)
-                    .map(|_| ())
-                    .map_err(|e| format!("Invalid transaction: {e}"));
-            }
-        }
         self.validate_pool_transaction(&transaction)
             .map_err(|e| format!("Invalid transaction: {e}"))?;
 
@@ -11297,7 +11289,6 @@ impl Clone for Blockchain {
             last_seat_participation: None,
             pending_block_frame: None,
             agg_node: None,
-            shadow_auditor: self.shadow_auditor.clone(),
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: self.metrics.clone(),
             pq_source: self.pq_source.clone(),

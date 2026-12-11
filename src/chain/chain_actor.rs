@@ -71,7 +71,10 @@ pub enum ChainCommand {
     /// Run the aggregation side of the node with this ML-DSA-87 seed; the
     /// answer is the tick interval in milliseconds when the chain has the
     /// layer on.
-    EnableAggregator(zeroize::Zeroizing<[u8; 32]>, oneshot::Sender<Option<u64>>),
+    EnableAggregator(
+        Box<crate::aggregation::agg_key::AggregatorKey>,
+        oneshot::Sender<Option<u64>>,
+    ),
     /// An object from `agg/object` with the transaction it authorizes.
     AggObject(
         Vec<u8>,
@@ -714,17 +717,17 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Run the aggregation side of the node, proving with `signer_seed`.
-    /// Returns the tick interval in milliseconds when the chain has the
-    /// layer on, `None` otherwise.
+    /// Run the aggregation side of the node, attesting with `key`. Returns
+    /// the tick interval in milliseconds when the chain has the layer on,
+    /// `None` otherwise.
     pub async fn enable_aggregator(
         &self,
-        signer_seed: zeroize::Zeroizing<[u8; 32]>,
+        key: crate::aggregation::agg_key::AggregatorKey,
     ) -> Option<u64> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::EnableAggregator(signer_seed, tx))
+            .send(ChainCommand::EnableAggregator(Box::new(key), tx))
             .await;
         rx.await.unwrap_or(None)
     }
@@ -2988,8 +2991,8 @@ impl ChainActor {
                             .map_err(|e| e.clone()),
                     );
                 }
-                ChainCommand::EnableAggregator(signer_seed, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.enable_aggregator(signer_seed));
+                ChainCommand::EnableAggregator(key, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.enable_aggregator(*key));
                 }
                 ChainCommand::AggObject(envelope, transaction, res_tx) => {
                     let _ = res_tx.send(self.blockchain.receive_object(&envelope, transaction));

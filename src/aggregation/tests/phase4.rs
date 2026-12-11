@@ -2,6 +2,7 @@
 //! (`Account.auth_program_hash`), and domain state-transition finality
 //! through `ClaimedDomainFinalityAdapter`.
 
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use crate::aggregation::backend::{AggBackend, TickCtx};
@@ -21,8 +22,6 @@ use crate::aggregation::programs::prog_claim::{verify_vm_proof, ProgClaimError, 
 use crate::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::transaction::Transaction;
-use crate::crypto::primitives::WalletKeyPair;
 use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::{DomainFinalityAdapter, FinalityProof, FinalityStatus};
 use crate::domain::types::{
@@ -170,7 +169,7 @@ fn phase4_domain_transition_finalizes_through_master_proof() {
 
     let frame = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xB1; 32])).expect("ctx"),
+            &TickCtx::from_seed(DOMAIN, &Zeroizing::new([0xB1; 32]), LmsHeight::H5),
             &[PoolItem {
                 envelope: env,
                 claim,
@@ -300,8 +299,8 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     use crate::core::account::TxAuthority;
     use crate::execution::executor::Executor;
 
-    let kp = WalletKeyPair::generate();
-    let sender = kp.address();
+    let mut wallet = super::chain::wallet(0x31);
+    let sender = wallet.address();
     let recipient = Address::from([0x44; 32]);
     let prog_hash = [0xA5; 32];
 
@@ -324,13 +323,10 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     assert!(!absent.present);
     assert!(absent.verify_self_consistent());
 
-    // Inline signature for the underlying wallet key MUST be refused once
+    // A valid inline policy signature of the account MUST be refused once
     // `auth_program_hash` is set, on both validate_transaction and Executor.
-    let mut inline_tx = Transaction::new(sender, recipient, 1_000, Vec::new());
-    inline_tx.fee = 10;
-    inline_tx.nonce = 0;
-    inline_tx.chain_id = CHAIN_ID;
-    inline_tx.sign_v5(&kp);
+    assert_eq!(super::chain::CHAIN, CHAIN_ID);
+    let inline_tx = super::chain::signed(&mut wallet, 0, 10, Vec::new());
     assert!(inline_tx.verify_in(&state.scheme_registry));
     let err = state
         .validate_transaction_with_context(&inline_tx, 0, 1_000_000, TxAuthority::Inline)

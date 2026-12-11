@@ -202,7 +202,7 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
         }
         None => text,
     };
-    let (mut member, mut seed, mut height) = (None, None, LmsHeight::H15);
+    let (mut member, mut seed, mut height) = (None, None, LmsHeight::H20);
     for line in secret.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (k, v) = line
             .split_once('=')
@@ -213,8 +213,7 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
             "height" => {
                 height = match v.trim() {
                     "5" => LmsHeight::H5,
-                    "10" => LmsHeight::H10,
-                    "15" => LmsHeight::H15,
+                    "20" => LmsHeight::H20,
                     other => return Err(format!("unknown LMS height {other}")),
                 }
             }

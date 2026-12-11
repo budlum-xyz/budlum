@@ -6,9 +6,9 @@
 //! a fixed length per scheme, so the object has exactly one length and its
 //! two halves need no length prefix.
 //!
-//! WIRING: [`AGG_SCHEMES`] is read through [`agg_scheme`]; the parameter
-//! commitment of the STARK backend lists it when the `verify_sig` programs
-//! of Phase 2 exist.
+//! WIRING: [`AGG_SCHEMES`] is read through [`agg_scheme`]; with the table
+//! empty, every signature object is refused at admission as an unknown
+//! scheme.
 
 use crate::core::address::Address;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
@@ -32,38 +32,13 @@ pub struct AggScheme {
     verifies: fn(&SchemeStatusRegistry, &[u8], &Hash32, &[u8]) -> bool,
 }
 
-fn ml_dsa_87_signer(public_key: &[u8]) -> Option<Address> {
-    crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(public_key).ok()
-}
-
-/// The signature a claimed transaction needs is the one an inline V5
-/// transaction carries: ML-DSA-87 over the signing hash under the V5 context.
-/// A wallet signs once and the same signature serves both paths.
-fn ml_dsa_87_verifies(
-    registry: &SchemeStatusRegistry,
-    public_key: &[u8],
-    msg_hash: &Hash32,
-    signature: &[u8],
-) -> bool {
-    crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-        registry,
-        crate::crypto::ctx::TX_V5,
-        msg_hash,
-        signature,
-        public_key,
-    )
-    .is_ok()
-}
-
-/// Every scheme whose signatures may be claimed.
-pub const AGG_SCHEMES: &[AggScheme] = &[AggScheme {
-    id: SchemeId::ML_DSA_87,
-    name: "ml-dsa-87-fips204-v1",
-    public_key_bytes: 2592,
-    signature_bytes: 4627,
-    signer_of: ml_dsa_87_signer,
-    verifies: ml_dsa_87_verifies,
-}];
+/// Every scheme whose signatures may be claimed: none.
+///
+/// An account signs with its account policy, three domains that must all
+/// verify; a claim for one of them alone would let that one domain stand for
+/// the account. The table stays so a future scheme that is a whole account
+/// signature on its own can be listed with its object size and verifier.
+pub const AGG_SCHEMES: &[AggScheme] = &[];
 
 /// The registry entry of `id`, if its signatures may be claimed.
 #[must_use]
