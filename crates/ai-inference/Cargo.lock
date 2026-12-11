@@ -45,7 +45,6 @@ dependencies = [
  "ai-integrations",
  "ai-serve",
  "ai-tune",
- "serde",
 ]
 
 [[package]]

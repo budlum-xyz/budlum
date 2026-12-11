@@ -63,6 +63,7 @@ ignored = [
     "budlum-bpqs",
     "ed25519-dalek",
     "libcrux-ml-dsa",
+    "ml-dsa",
     "shake",
     "slh-dsa",
 ]

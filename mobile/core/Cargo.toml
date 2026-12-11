@@ -46,6 +46,7 @@ ignored = [
     "libcrux-ml-dsa",
     "serde_json",
     "slh-dsa",
+    "zeroize",
 ]
 
 [lints.rust]

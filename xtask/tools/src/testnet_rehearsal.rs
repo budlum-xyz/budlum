@@ -847,13 +847,13 @@ impl LocalStack {
                 self.ceremony_dir.join("faucet.key").display()
             ))
             .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
-            .arg("--allow-direct");
-        if self.eight_seat {
-            faucet_cmd.arg(format!(
+            // The faucet refuses to start without its allowance ledger: a
+            // restart must not forget who was already paid.
+            .arg(format!(
                 "--state-file={}",
                 self.work_dir.join("faucet-state.json").display()
-            ));
-        }
+            ))
+            .arg("--allow-direct");
         let faucet_child = faucet_cmd
             .current_dir(root)
             .stdout(Stdio::from(faucet_log))
@@ -1986,6 +1986,10 @@ const UPSTREAM_MARKERS: &[&str] = &[
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
+    // The Docker client gave up waiting for the registry or its token
+    // service to answer: a network timeout, never a statement about the
+    // image a compose file names.
+    "client.timeout exceeded while awaiting headers",
     // Deliberately absent: generic HEAD/status failures, a bare 404 or
     // `manifest unknown`, and generic pull-access denial. A registry outage,
     // a private image and a misspelled or nonexistent image can produce the
@@ -2666,6 +2670,24 @@ Error response from daemon: pull access denied for budlum/validatr, \
 repository does not exist or may require 'docker login': denied: requested \
 access to the resource is denied
 ";
+
+    #[test]
+    fn a_registry_token_timeout_is_upstream() {
+        // Measured on a hosted runner: the pull of a pinned digest timed out
+        // at the registry's token service.
+        let output = " grafana Error Get \"https://registry-1.docker.io/v2/grafana/grafana/\
+manifests/sha256:408afb97\": Get \"https://auth.docker.io/token?scope=repository\
+%3Agrafana%2Fgrafana%3Apull&service=registry.docker.io\": context deadline exceeded \
+(Client.Timeout exceeded while awaiting headers)
+";
+        assert!(matches!(
+            classify_image_phase(output),
+            ImagePhase::Upstream { .. }
+        ));
+        // The same timeout next to a broken pin in this tree is still drift.
+        let both = format!("{output}ERROR: manifest unknown\n");
+        assert_eq!(classify_image_phase(&both), ImagePhase::Repository);
+    }
 
     #[test]
     fn generic_unexpected_status_code_is_ambiguous_and_drift() {

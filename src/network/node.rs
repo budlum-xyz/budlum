@@ -4242,21 +4242,17 @@ impl Node {
                     // what disconnects a connection that never handshaked.
                     {
                         const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
-                        let expired = {
-                            let pm = self.peer_manager.lock().unwrap_or_else(|poisoned| {
-                                tracing::error!(
-                                    "PeerManager lock was poisoned by an earlier panic; \
-                                     continuing with the recovered state"
-                                );
-                                poisoned.into_inner()
-                            });
-                            drain_expired_unhandshaked_peers(
-                                &mut self.peer_connected_at,
-                                &pm,
-                                std::time::Instant::now(),
-                                HANDSHAKE_DEADLINE,
-                            )
-                        };
+                        // The map is taken out for the call so the peer
+                        // manager is read through its recovering helper,
+                        // which borrows the whole node.
+                        let mut connected_at = std::mem::take(&mut self.peer_connected_at);
+                        let expired = drain_expired_unhandshaked_peers(
+                            &mut connected_at,
+                            &self.peer_manager_lock(),
+                            std::time::Instant::now(),
+                            HANDSHAKE_DEADLINE,
+                        );
+                        self.peer_connected_at = connected_at;
                         for peer in expired {
                             warn!(
                                 "Peer {peer} held a connection past its handshake or idle \
