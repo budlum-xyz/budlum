@@ -19,7 +19,6 @@ pub mod committee;
 pub mod handover;
 
 use crate::core::address::Address;
-use crate::crypto::scheme::SchemeId;
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
@@ -101,7 +100,8 @@ pub struct ValidatorRegistration {
     /// The stake owner. It must be the transaction sender.
     pub owner: Address,
     pub class: ValidatorClass,
-    /// ML-DSA-87 operator key.
+    /// SLH-DSA-SHAKE-256s operator service key
+    /// ([`crate::crypto::service_key`]).
     pub operator_key: Vec<u8>,
     pub bls_key: Vec<u8>,
     pub bls_pop: Vec<u8>,
@@ -144,10 +144,10 @@ pub enum ValidatorTx {
 }
 
 fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
-    crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_87, key).map_err(|e| {
+    crate::crypto::service_key::validate_public_key(key).map_err(|e| {
         ValidatorError::new(
             "validator_operator_key_invalid",
-            format!("the operator key must be an ML-DSA-87 public key: {e}"),
+            format!("the operator key must be an SLH-DSA-SHAKE-256s service key: {e}"),
         )
     })
 }
@@ -299,10 +299,9 @@ impl ValidatorTx {
                         "the custody quota must be positive",
                     ));
                 }
-                let expected =
-                    crate::crypto::pq::signature_len(SchemeId::ML_DSA_87).map_err(|e| {
-                        ValidatorError::new("validator_operator_key_invalid", e.to_string())
-                    })?;
+                let expected = crate::crypto::service_key::signature_len().map_err(|e| {
+                    ValidatorError::new("validator_operator_key_invalid", e.to_string())
+                })?;
                 if operator_signature.len() != expected {
                     return Err(ValidatorError::new(
                         "validator_operator_signature_length",
@@ -316,7 +315,33 @@ impl ValidatorTx {
     }
 }
 
-/// The bytes the operator key signs to raise a quota. The FIPS 204 context
+/// The label an operator derives its service key under
+/// ([`crate::crypto::service_key::ServiceKey::derive`]).
+pub const OPERATOR_KEY_LABEL: &[u8] = b"validator-operator";
+
+/// The operator service key of `operator_secret`.
+///
+/// # Errors
+///
+/// [`crate::crypto::pq::PqError`] when the key cannot be derived.
+pub fn operator_key(
+    operator_secret: &[u8; 32],
+) -> Result<crate::crypto::service_key::ServiceKey, crate::crypto::pq::PqError> {
+    crate::crypto::service_key::ServiceKey::derive(operator_secret, OPERATOR_KEY_LABEL)
+}
+
+/// The encoded operator public key of `operator_secret`.
+///
+/// # Errors
+///
+/// [`crate::crypto::pq::PqError`] when the key cannot be derived.
+pub fn operator_public_key(
+    operator_secret: &[u8; 32],
+) -> Result<Vec<u8>, crate::crypto::pq::PqError> {
+    operator_key(operator_secret).map(|k| k.public_key().to_vec())
+}
+
+/// The bytes the operator key signs to raise a quota. The FIPS 205 context
 /// (`ctx::VALIDATOR_V1`) separates it from every other signing surface; the
 /// chain id and the record sequence stop a replay.
 #[must_use]

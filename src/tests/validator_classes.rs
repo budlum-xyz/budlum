@@ -12,7 +12,6 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::crypto::primitives::{KeyPair, ValidatorKeys};
-use crate::crypto::scheme::SchemeId;
 use crate::execution::executor::Executor;
 use crate::mempool::duty_lane::{block_bytes, block_share_bytes, is_duty, window_at, DutyRefusal};
 use crate::mempool::pool::{Mempool, MempoolConfig, MempoolError, DEFAULT_DUTY_BLOCK_BYTES};
@@ -28,18 +27,17 @@ fn operator_seed(n: u8) -> [u8; 32] {
 }
 
 fn operator_key(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &operator_seed(n)).unwrap()
+    crate::validators::operator_public_key(&operator_seed(n)).unwrap()
 }
 
 fn operator_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_87,
-        &operator_seed(n),
-        &quota_update_message(chain_id, owner, quota, seq),
-        crate::crypto::ctx::VALIDATOR_V1,
-        &[0u8; 32],
-    )
-    .unwrap()
+    crate::validators::operator_key(&operator_seed(n))
+        .unwrap()
+        .sign(
+            crate::crypto::ctx::VALIDATOR_V1,
+            &quota_update_message(chain_id, owner, quota, seq),
+        )
+        .unwrap()
 }
 
 struct Fixture {

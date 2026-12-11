@@ -4544,27 +4544,25 @@ impl Executor {
                             let v_addr = Address::from(att.validator);
                             // Never fall back to `validator_directory` when a validator is
                             // present in consensus state but slashed, jailed, or inactive.
+                            // A storage attestation is signed by the operator
+                            // service key of the directory record; a lane key
+                            // signs consensus seals only.
+                            let directory_key = || {
+                                state
+                                    .validator_directory
+                                    .get(&v_addr)
+                                    .filter(|r| !r.operator_key.is_empty())
+                                    .map(|r| r.operator_key.clone())
+                            };
                             let key_opt = match state.get_validator(&v_addr) {
                                 Some(v) => {
                                     if v.active && !v.slashed && !v.jailed && v.stake > 0 {
-                                        if v.lane_key.is_empty() {
-                                            state
-                                                .validator_directory
-                                                .get(&v_addr)
-                                                .filter(|r| !r.operator_key.is_empty())
-                                                .map(|r| r.operator_key.clone())
-                                        } else {
-                                            Some(v.lane_key.clone())
-                                        }
+                                        directory_key()
                                     } else {
                                         None
                                     }
                                 }
-                                None => state
-                                    .validator_directory
-                                    .get(&v_addr)
-                                    .filter(|r| !r.operator_key.is_empty())
-                                    .map(|r| r.operator_key.clone()),
+                                None => directory_key(),
                             };
                             if let Some(pk) = key_opt {
                                 validator_keys.insert(att.validator, pk);

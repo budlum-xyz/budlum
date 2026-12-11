@@ -37,8 +37,6 @@ use super::meter::{Meter, MeterError};
 use super::varint;
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign, verify as ml_dsa_verify};
-use crate::crypto::scheme::SchemeId;
 use bud_vm::{field_add_goldilocks, field_sub_goldilocks, poseidon4_hash4, GOLDILOCKS_P};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -723,21 +721,23 @@ pub fn sealed_key_commitment(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN
     hash_fields_bytes(&[FIELD_KEY_COMMIT_TAG, salt, &content_key.0])
 }
 
-/// The owner's disabled signature profile consent signing seed, derived from the owner secret.
-fn owner_consent_seed(owner_secret: &[u8; 32]) -> [u8; 32] {
-    hash_fields_bytes(&[OWNER_CONSENT_KEY_TAG, owner_secret])
+/// The owner's consent service key, derived from the owner secret. It is a
+/// stateless hash signature key (SLH-DSA-SHAKE-256s), so one owner can sign
+/// any number of grants without a counter.
+fn owner_consent_key(
+    owner_secret: &[u8; 32],
+) -> Result<crate::crypto::service_key::ServiceKey, SealBudError> {
+    crate::crypto::service_key::ServiceKey::derive(owner_secret, OWNER_CONSENT_KEY_TAG)
+        .map_err(|_| SealBudError::ConsentDenied)
 }
 
-/// The owner's disabled signature profile consent verification key.
+/// The owner's consent verification key.
 ///
 /// # Errors
 ///
 /// [`SealBudError::ConsentDenied`] if the key cannot be derived.
 pub fn owner_consent_public_key(owner_secret: &[u8; 32]) -> Result<Vec<u8>, SealBudError> {
-    let mut seed = owner_consent_seed(owner_secret);
-    let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &seed);
-    seed.zeroize();
-    pk.map_err(|_| SealBudError::ConsentDenied)
+    owner_consent_key(owner_secret).map(|k| k.public_key().to_vec())
 }
 
 /// The salted commitment over the owner's consent verification key.
@@ -1207,16 +1207,9 @@ impl ConsentProof {
             &scope_tag,
             expires_at_epoch,
         );
-        let mut seed = owner_consent_seed(owner_secret);
-        let signed = ml_dsa_sign(
-            SchemeId::BURNED_0102,
-            &seed,
-            &binding,
-            STORAGE_V2,
-            &[0u8; 32],
-        );
-        seed.zeroize();
-        let owner_signature = signed.map_err(|_| SealBudError::ConsentDenied)?;
+        let owner_signature = owner_consent_key(owner_secret)?
+            .sign(STORAGE_V2, &binding)
+            .map_err(|_| SealBudError::ConsentDenied)?;
         Ok(Self {
             grant_tag,
             object_commitment: manifest.object_commitment,
@@ -1269,11 +1262,11 @@ impl ConsentProof {
         if !ct_eq_32(&self.binding, &expected) {
             return Err(SealBudError::ConsentDenied);
         }
-        ml_dsa_verify(
-            SchemeId::BURNED_0102,
+        crate::crypto::service_key::verify_in(
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             &self.owner_public_key,
-            &self.binding,
             STORAGE_V2,
+            &self.binding,
             &self.owner_signature,
         )
         .map_err(|_| SealBudError::ConsentDenied)

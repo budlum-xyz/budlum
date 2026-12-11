@@ -3927,12 +3927,11 @@ impl AccountState {
                     *new_quota_bytes,
                     *seq,
                 );
-                crate::crypto::pq::verify_in(
+                crate::crypto::service_key::verify_in(
                     &self.scheme_registry,
-                    crate::crypto::scheme::SchemeId::ML_DSA_87,
                     &record.operator_key,
-                    &message,
                     crate::crypto::ctx::VALIDATOR_V1,
+                    &message,
                     operator_signature,
                 )
                 .map_err(|_| {

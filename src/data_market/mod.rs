@@ -45,9 +45,7 @@ use crate::bud::registry::{BudRegistry, NftId, ObjectKey, RegistryError};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{validate_public_key, verify};
-use crate::crypto::scheme::SchemeId;
+use crate::crypto::ctx::DATA_PURCHASE_V1;
 
 /// Domain tag binding a Data Market purchase authorization.
 pub const DOMAIN_DATA_MARKET_PURCHASE: &[u8] = b"BDLM_BUD_DATA_MARKET_PURCHASE_V1";
@@ -104,20 +102,25 @@ pub struct DataMarketListing {
     pub active: bool,
 }
 
-/// Post-quantum V5 (ML-DSA-87) buyer purchase authorization.
+/// A buyer's purchase authorization, signed by the buyer's account policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PurchaseAuthorizationV5 {
+pub struct PurchaseAuthorization {
     pub chain_id: u64,
     pub listing_id: [u8; 32],
     pub content_id: ContentId,
     pub price_atoms: u64,
     pub buyer: Address,
-    pub buyer_ml_dsa_87_pk: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of the
+    /// buyer's policy.
+    pub buyer_policy_keys: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// [`PurchaseAuthorization::signing_digest`] under
+    /// `BDLM/DATA_PURCHASE/V1`.
     pub buyer_signature: Vec<u8>,
     pub buyer_hpke_pk: Vec<u8>,
 }
 
-impl PurchaseAuthorizationV5 {
+impl PurchaseAuthorization {
     /// Domain-separated digest binding `chain_id`, `listing_id`, `content_id`, and `price_atoms`.
     ///
     /// exposed for: wallet/CLI `bud_dataMarketPreparePurchase` signing.
@@ -136,32 +139,35 @@ impl PurchaseAuthorizationV5 {
         ])
     }
 
-    /// Verify the ML-DSA-87 signature and chain/price bindings.
+    /// Verify the buyer's policy signature and the chain binding.
     ///
     /// exposed for: `DataMarketRegistry::settle_purchase_with_grant`.
-    pub fn verify_pq(&self, expected_chain_id: u64) -> Result<(), DataMarketError> {
+    pub fn verify_buyer(
+        &self,
+        accounts: &AccountState,
+        expected_chain_id: u64,
+    ) -> Result<(), DataMarketError> {
+        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
         if self.chain_id != expected_chain_id {
             return Err(DataMarketError::ChainIdMismatch {
                 signed: self.chain_id,
                 expected: expected_chain_id,
             });
         }
-        validate_public_key(SchemeId::ML_DSA_87, &self.buyer_ml_dsa_87_pk)
+        let keys = PolicyKeys::decode(&self.buyer_policy_keys)
             .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        let derived = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-            &self.buyer_ml_dsa_87_pk,
-        )
-        .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        if derived != self.buyer {
-            return Err(DataMarketError::InvalidBuyerSignature);
-        }
-        let digest = self.signing_digest();
-        verify(
-            SchemeId::ML_DSA_87,
-            &self.buyer_ml_dsa_87_pk,
-            &digest,
-            STORAGE_V2,
-            &self.buyer_signature,
+        let signature = PolicySignature::decode(&self.buyer_signature)
+            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
+        accounts
+            .auth_policies
+            .check_keys(&self.buyer, &keys, expected_chain_id)
+            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
+        verify_in(
+            &accounts.scheme_registry,
+            &keys,
+            DATA_PURCHASE_V1,
+            &self.signing_digest(),
+            &signature,
         )
         .map_err(|_| DataMarketError::InvalidBuyerSignature)
     }
@@ -294,12 +300,12 @@ impl DataMarketRegistry {
         accounts: &mut AccountState,
         bud: &mut BudRegistry,
         expected_chain_id: u64,
-        auth: &PurchaseAuthorizationV5,
+        auth: &PurchaseAuthorization,
         seller_grant: &SellerGrantBundle,
         current_epoch: u64,
     ) -> Result<(DataMarketPurchaseReceipt, GrantRow, Vec<u8>), DataMarketError> {
         let _ = DATA_MARKET_RPC_METHODS;
-        auth.verify_pq(expected_chain_id)?;
+        auth.verify_buyer(accounts, expected_chain_id)?;
         let listing = self
             .listings
             .get(&auth.listing_id)
@@ -416,7 +422,6 @@ mod tests {
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
     use crate::crypto::hpke::HpkeKeyPair;
-    use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign};
 
     const P: Profile = Profile {
         id: 0,
@@ -429,11 +434,7 @@ mod tests {
     #[test]
     fn data_market_sale_uses_grant() {
         let seller = Address([0x41; 32]);
-        let buyer_pq_seed = [0x51u8; 32];
-        let buyer_pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &buyer_pq_seed).expect("pk87");
-        let buyer =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&buyer_pq_pk)
-                .expect("derived buyer address");
+        let (buyer_pq_seed, buyer) = crate::execution::coordinator::test_uel_signer(0x51);
         let mut accounts = AccountState::new();
         accounts.credit_account(&buyer, 500);
 
@@ -472,24 +473,22 @@ mod tests {
 
         let buyer_hpke = HpkeKeyPair::from_seed(&[0x52u8; 32]).expect("hpke");
 
-        let mut auth = PurchaseAuthorizationV5 {
+        let mut auth = PurchaseAuthorization {
             chain_id: 45_261,
             listing_id: listing.listing_id,
             content_id: cid,
             price_atoms: 25,
             buyer,
-            buyer_ml_dsa_87_pk: buyer_pq_pk,
+            buyer_policy_keys: Vec::new(),
             buyer_signature: Vec::new(),
             buyer_hpke_pk: buyer_hpke.public_key().to_vec(),
         };
-        auth.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer_pq_seed,
-            &auth.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .expect("sign87");
+        (auth.buyer_policy_keys, auth.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer_pq_seed,
+                DATA_PURCHASE_V1,
+                &auth.signing_digest(),
+            );
 
         // A listing cannot remain purchasable after its NFT reference is
         // burned, even while the object survives under a different NFT.
@@ -524,19 +523,17 @@ mod tests {
 
         // An attacker must not sign a valid digest naming somebody else's
         // funded buyer address: signature and payer must refer to the same
-        // ML-DSA-87 key before any debit or grant.
+        // account policy before any debit or grant.
         let victim = Address([0x43; 32]);
         accounts.credit_account(&victim, 500);
         let mut forged = auth.clone();
         forged.buyer = victim;
-        forged.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer_pq_seed,
-            &forged.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .expect("attacker signs forged payer");
+        (forged.buyer_policy_keys, forged.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer_pq_seed,
+                DATA_PURCHASE_V1,
+                &forged.signing_digest(),
+            );
         let before_accounts = accounts.calculate_state_root();
         let before_bud = bud.state_root();
         let before_receipts = market.receipts.len();
@@ -631,30 +628,24 @@ mod tests {
         assert_eq!(accounts.get_balance(&seller), seller_balance);
 
         // Regression: expiry overflow, self-purchase wash-trade, and deactivated listing fail closed.
-        let buyer2_seed = [0x58u8; 32];
-        let buyer2_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &buyer2_seed).unwrap();
-        let buyer2 =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&buyer2_pk)
-                .unwrap();
+        let (buyer2_seed, buyer2) = crate::execution::coordinator::test_uel_signer(0x58);
         accounts.credit_account(&buyer2, 500);
-        let mut auth2 = PurchaseAuthorizationV5 {
+        let mut auth2 = PurchaseAuthorization {
             chain_id: 45_261,
             listing_id: listing.listing_id,
             content_id: listing.content_ref.content_id,
             price_atoms: listing.price_atoms,
             buyer: buyer2,
-            buyer_ml_dsa_87_pk: buyer2_pk,
+            buyer_policy_keys: Vec::new(),
             buyer_signature: Vec::new(),
             buyer_hpke_pk: buyer_hpke.public_key().to_vec(),
         };
-        auth2.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer2_seed,
-            &auth2.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .unwrap();
+        (auth2.buyer_policy_keys, auth2.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer2_seed,
+                DATA_PURCHASE_V1,
+                &auth2.signing_digest(),
+            );
         let lock2 = [0x69u8; 32];
         assert_eq!(
             market.settle_purchase_with_grant(

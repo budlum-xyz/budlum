@@ -248,8 +248,6 @@ mod tests {
         use super::super::registry::Address;
         use super::super::replace::sign_replace_attestation;
         use super::super::segment::commit_object;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         use std::collections::BTreeMap;
 
         let payload = b"gateway redirect payload for nft ".repeat(6);
@@ -291,7 +289,7 @@ mod tests {
             .map(|v| {
                 (
                     [v; 32],
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();

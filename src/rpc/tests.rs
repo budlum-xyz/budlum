@@ -4164,8 +4164,6 @@ mod rpc_tests {
             build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4211,7 +4209,7 @@ mod rpc_tests {
                 .enumerate()
             {
                 let v_addr = Address::from(v);
-                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap();
+                let pk = crate::validators::operator_public_key(&v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
                 bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
@@ -4222,7 +4220,7 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
+                    operator_key: pk.clone(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {
@@ -4272,7 +4270,7 @@ mod rpc_tests {
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()
-            .map(|v| (v, ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap()))
+            .map(|v| (v, crate::validators::operator_public_key(&v).unwrap()))
             .collect();
         let atts: Vec<_> = [holder_a, holder_b, holder_c]
             .into_iter()
@@ -4399,8 +4397,6 @@ mod rpc_tests {
         use crate::bud::symbol_protocol::{
             build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
         };
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         use crate::validators::{
             LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
         };
@@ -4442,7 +4438,7 @@ mod rpc_tests {
                 .enumerate()
             {
                 let v_addr = Address::from(v);
-                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &v).unwrap();
+                let pk = crate::validators::operator_public_key(&v).unwrap();
                 bc.state.add_validator(v_addr, 100_000);
                 bc.state.get_validator_mut(&v_addr).unwrap().lane_key = pk.clone();
                 let peer_bytes = if v == holder_a {
@@ -4453,7 +4449,7 @@ mod rpc_tests {
                 let reg = ValidatorRegistration {
                     owner: v_addr,
                     class: ValidatorClass::Full,
-                    operator_key: ml_dsa_public_key(SchemeId::ML_DSA_87, &v).unwrap(),
+                    operator_key: pk.clone(),
                     bls_key: vec![v[0]; crate::validators::BLS_KEY_LEN],
                     bls_pop: vec![v[0]; crate::validators::BLS_POP_LEN],
                     seat: Some(SeatFields {

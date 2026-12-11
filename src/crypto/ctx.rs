@@ -102,8 +102,12 @@ pub const ADOPT_FOREIGN_V1: &[u8] = b"BDLM/ADOPT_FOREIGN/V1";
 /// AI answer proof bundle verification-level attestation signature.
 pub const APB_LEVEL_V1: &[u8] = b"BDLM/APB_LEVEL/V1";
 
-/// Universal Execution Layer transaction envelope (`UelTx`).
+/// Universal Execution Layer transaction envelope (`UelTx`), signed by the
+/// sender's account policy.
 pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
+/// A buyer's account-policy signature over a Data Market purchase
+/// (`data_market::PurchaseAuthorization`).
+pub const DATA_PURCHASE_V1: &[u8] = b"BDLM/DATA_PURCHASE/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
 pub const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
@@ -120,16 +124,36 @@ pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
 
 /// The only contexts ML-DSA-87 signs under. It is never a signature on its
-/// own: it is one half of an AND signature, either of an account policy
+/// own: it is one part of an AND signature, either of an account policy
 /// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
 /// with Ed25519 ([`POA_V2`]).
-pub const ML_DSA_87_AND_ROLES: [&[u8]; 3] = [TX_V9, KEY_BINDING_V1, POA_V2];
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 8] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+    POA_V2,
+];
 
-/// The contexts an account policy signs under: transactions, and the proof
-/// that a device controls the account (a phone binding itself to its
-/// owner). The context is bound into every domain's signature, so a
-/// signature under one is never a signature under the other.
-pub const ACCOUNT_POLICY: [&[u8]; 2] = [TX_V9, KEY_BINDING_V1];
+/// The contexts an account policy signs under: transactions (native and
+/// UEL), the proof that a device controls the account (a phone binding
+/// itself to its owner), and the statements an account owner makes off the
+/// transaction path (adopting a foreign account, linking an address to an
+/// identity, an offline spend voucher, a Data Market purchase). The context
+/// is bound into every domain's signature, so a signature under one is
+/// never a signature under another.
+pub const ACCOUNT_POLICY: [&[u8]; 7] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+];
 
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
@@ -170,6 +194,7 @@ pub const EXTRAS: &[&[u8]] = &[
     ADOPT_FOREIGN_V1,
     APB_LEVEL_V1,
     UEL_TX_V1,
+    DATA_PURCHASE_V1,
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,
@@ -201,6 +226,17 @@ mod tests {
             seen.push(ctx);
         }
         assert_eq!(TABLE.len(), 20, "section 6.5 lists twenty contexts");
+    }
+
+    #[test]
+    fn every_account_policy_context_carries_the_ml_dsa_part() {
+        for ctx in ACCOUNT_POLICY {
+            assert!(is_registered(ctx));
+            assert!(ML_DSA_87_AND_ROLES.contains(&ctx));
+        }
+        for ctx in ML_DSA_87_AND_ROLES {
+            assert!(ACCOUNT_POLICY.contains(&ctx) || ctx == POA_V2);
+        }
     }
 
     #[test]

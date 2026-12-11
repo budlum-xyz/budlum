@@ -22,8 +22,6 @@ use crate::bud::tx::{apply_with_validators_and_nft_owner, Applied, BudTx};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
-use crate::crypto::pq::ml_dsa_public_key;
-use crate::crypto::scheme::SchemeId;
 use crate::execution::executor::Executor;
 use std::collections::BTreeMap;
 
@@ -75,7 +73,7 @@ fn validator_keys() -> BTreeMap<[u8; 32], Vec<u8>> {
     [FULL_A, FULL_B, FULL_C, FULL_D]
         .into_iter()
         .map(|v| {
-            let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap();
+            let pk = crate::validators::operator_public_key(&[v; 32]).unwrap();
             ([v; 32], pk)
         })
         .collect()
@@ -614,7 +612,7 @@ fn bud_object_replacement_is_the_signed_door_path() {
         let v_addr = Address::from([v; 32]);
         state.add_validator(v_addr, 100_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
-            ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap();
+            crate::validators::operator_public_key(&[v; 32]).unwrap();
     }
     state.install_bud_directory();
     let record = upload(b"the door carries the replacement");
@@ -695,7 +693,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
 
     for v in [FULL_A, FULL_B, FULL_C, FULL_D] {
         let v_addr = Address::from([v; 32]);
-        let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap();
+        let pk = crate::validators::operator_public_key(&[v; 32]).unwrap();
         state.add_validator(v_addr, 100_000);
         let info = state.get_validator_mut(&v_addr).unwrap();
         info.lane_key = pk.clone();

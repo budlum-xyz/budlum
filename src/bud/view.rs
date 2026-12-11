@@ -577,13 +577,11 @@ mod tests {
     /// Validator keys of the Full holders `[10..10 + n]` of
     /// [`BudRegistry::with_full_custodians`].
     fn holder_keys(n: u8) -> BTreeMap<Address, Vec<u8>> {
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         (10..10 + n)
             .map(|v| {
                 (
                     [v; 32],
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect()

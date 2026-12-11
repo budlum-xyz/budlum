@@ -1438,8 +1438,6 @@ fn bud_e2e_upload_register_view() {
 fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
     use crate::bud::pipeline::prepare_public_upload;
     use crate::bud::replace::sign_replace_attestation;
-    use crate::crypto::pq::ml_dsa_public_key;
-    use crate::crypto::scheme::SchemeId;
 
     let alice = Address::from([131u8; 32]);
     let proposer = Address::from([201u8; 32]);
@@ -1450,7 +1448,7 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
-            ml_dsa_public_key(SchemeId::BURNED_0102, &[id; 32]).unwrap();
+            crate::validators::operator_public_key(&[id; 32]).unwrap();
     }
     state.install_bud_directory();
 
@@ -1799,8 +1797,6 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
     use crate::bud::fees::renewal_fee_epochs;
     use crate::bud::replace::sign_replace_attestation;
     use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
-    use crate::crypto::pq::ml_dsa_public_key;
-    use crate::crypto::scheme::SchemeId;
 
     let uploader = Address::from([0xE1; 32]);
     let proposer = Address::from([205u8; 32]);
@@ -1819,7 +1815,7 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
         state.get_validator_mut(&v_addr).unwrap().lane_key =
-            ml_dsa_public_key(SchemeId::BURNED_0102, &[id; 32]).unwrap();
+            crate::validators::operator_public_key(&[id; 32]).unwrap();
     }
     state.install_bud_directory();
 

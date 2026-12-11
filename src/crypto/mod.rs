@@ -14,6 +14,7 @@ pub mod pq;
 pub mod primitives;
 pub mod scheme;
 pub mod secp256k1_recover;
+pub mod service_key;
 pub mod signer;
 pub mod tls;
 

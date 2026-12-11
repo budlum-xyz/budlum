@@ -11,8 +11,8 @@ use super::registry::{Address, ObjectKey};
 use super::repair::bad_repair_slash_amount;
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{ml_dsa_sign, verify, PqError};
-use crate::crypto::scheme::SchemeId;
+use crate::crypto::pq::PqError;
+use crate::crypto::service_key::ServiceKey;
 
 /// Domain tag binding Full-validator replacement attestations to
 /// `(old_key, new_record)`. The new object is placed by rule, like any
@@ -84,7 +84,9 @@ pub fn replace_attestation_digest(
     hash_fields_bytes(&fields)
 }
 
-/// Sign a [`ReplaceAttestation`] on `chain_id` with `validator`'s disabled signature profile seed under `ctx::STORAGE_V2`.
+/// Sign a [`ReplaceAttestation`] on `chain_id` with `validator`'s operator
+/// service key (derived from `operator_secret` under
+/// [`crate::validators::OPERATOR_KEY_LABEL`]) under `ctx::STORAGE_V2`.
 ///
 /// # Errors
 ///
@@ -92,18 +94,13 @@ pub fn replace_attestation_digest(
 pub fn sign_replace_attestation_with_chain_id(
     chain_id: u64,
     validator: Address,
-    ml_dsa_seed: &[u8; 32],
+    operator_secret: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
 ) -> Result<ReplaceAttestation, PqError> {
     let digest = replace_attestation_digest(chain_id, old_key, new_record);
-    let signature = ml_dsa_sign(
-        SchemeId::BURNED_0102,
-        ml_dsa_seed,
-        &digest,
-        STORAGE_V2,
-        &[0u8; 32],
-    )?;
+    let key = ServiceKey::derive(operator_secret, crate::validators::OPERATOR_KEY_LABEL)?;
+    let signature = key.sign(STORAGE_V2, &digest)?;
     Ok(ReplaceAttestation {
         validator,
         verified_content_id: new_record.content_id,
@@ -121,14 +118,14 @@ pub fn sign_replace_attestation_with_chain_id(
 /// Returns an error if the operation fails.
 pub fn sign_replace_attestation(
     validator: Address,
-    ml_dsa_seed: &[u8; 32],
+    operator_secret: &[u8; 32],
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
 ) -> Result<ReplaceAttestation, PqError> {
     sign_replace_attestation_with_chain_id(
         crate::core::transaction::DEFAULT_CHAIN_ID,
         validator,
-        ml_dsa_seed,
+        operator_secret,
         old_key,
         new_record,
     )
@@ -349,11 +346,11 @@ pub fn admit_object_replacement(
         let Some(pk) = validator_keys.get(&att.validator) else {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
         };
-        if verify(
-            SchemeId::BURNED_0102,
+        if crate::crypto::service_key::verify_in(
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             pk,
-            &digest,
             STORAGE_V2,
+            &digest,
             &att.signature,
         )
         .is_err()
@@ -388,7 +385,6 @@ impl PendingReplacementBarrier {
 mod tests {
     use super::super::limits::Profile;
     use super::*;
-    use crate::crypto::pq::ml_dsa_public_key;
 
     fn sample_record(commitment: [u8; 32], content_id: ContentId, codec: CodecId) -> ObjectRecord {
         ObjectRecord {
@@ -413,7 +409,10 @@ mod tests {
         ids.iter()
             .map(|&b| {
                 let seed = [b; 32];
-                let pk = ml_dsa_public_key(SchemeId::BURNED_0102, &seed).unwrap();
+                let pk = ServiceKey::derive(&seed, crate::validators::OPERATOR_KEY_LABEL)
+                    .unwrap()
+                    .public_key()
+                    .to_vec();
                 ([b; 32], pk)
             })
             .collect()

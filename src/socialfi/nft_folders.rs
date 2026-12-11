@@ -567,8 +567,6 @@ mod tests {
     #[test]
     fn mint_bud_nft_follows_finalized_replacement() {
         use crate::bud::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
         use std::collections::BTreeMap;
 
         let alice = Address([6u8; 32]);
@@ -598,7 +596,7 @@ mod tests {
             .map(|v| {
                 (
                     [v; 32],
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
@@ -641,8 +639,6 @@ mod tests {
         use crate::bud::limits::{BudLimits, Profile};
         use crate::bud::pipeline::prepare_public_upload;
         use crate::bud::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let mut folders = NftFolderRegistry::default();
         let mut nft_reg = NftRegistry::new();
@@ -677,7 +673,7 @@ mod tests {
             .map(|v| {
                 (
                     [v; 32],
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();

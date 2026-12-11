@@ -792,8 +792,6 @@ mod tests {
         use super::super::custody::symbol_leaf;
         use super::super::pipeline::{prepare_public_upload, ObjectRecord};
         use super::super::replace::sign_replace_attestation;
-        use crate::crypto::pq::ml_dsa_public_key;
-        use crate::crypto::scheme::SchemeId;
 
         let profile = Profile {
             id: 0,
@@ -841,7 +839,7 @@ mod tests {
             .map(|v| {
                 (
                     [v; 32],
-                    ml_dsa_public_key(SchemeId::BURNED_0102, &[v; 32]).unwrap(),
+                    crate::validators::operator_public_key(&[v; 32]).unwrap(),
                 )
             })
             .collect();
