@@ -3,7 +3,7 @@
 //! Verifies:
 //! 1. `src/registry/handover.rs` implements all Section 7.6 Instant Task Handover
 //!    deadlines (`SEAT_ABSENCE_HANDOVER_CHECKPOINTS = 2`, `CUSTODY_READ_TIMEOUT_MS = 2_000`,
-//!    3-epoch share ack handover, 20-block repair duty handover, next-block presence
+//!    share ack handover at the ack deadline, 20-block repair duty handover, next-block presence
 //!    aggregate fallback) and Section 7.7 40-block disaster recovery mode
 //!    (`FINALITY_STALL_RECOVERY_BLOCKS = 40`, `budlum_finality_stalled`, R-03 doc).
 //! 2. `src/core/metrics.rs` registers `"budlum_finality_stalled"`.
@@ -51,7 +51,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     for test_fn in [
         "fn proposer_round_handover",
         "fn repair_task_handover_after_20_blocks",
-        "fn custody_assignment_handover_after_3_epochs",
+        "fn custody_assignment_handover_after_the_ack_deadline",
         "fn presence_aggregate_fallback_next_block",
         "fn ten_percent_full_departure_keeps_finality",
         "fn all_mobile_departure_does_not_touch_finality",
@@ -92,7 +92,7 @@ pub fn sync_finality_stalled() {}
     let valid_churn = r"
 fn proposer_round_handover() {}
 fn repair_task_handover_after_20_blocks() {}
-fn custody_assignment_handover_after_3_epochs() {}
+fn custody_assignment_handover_after_the_ack_deadline() {}
 fn presence_aggregate_fallback_next_block() {}
 fn ten_percent_full_departure_keeps_finality() {}
 fn all_mobile_departure_does_not_touch_finality() {}

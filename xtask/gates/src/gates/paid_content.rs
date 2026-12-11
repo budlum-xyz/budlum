@@ -191,16 +191,43 @@ fn unguarded_endpoints(src: &str) -> Vec<String> {
     out
 }
 
+/// The calls that hand out stored object bytes or the records that locate
+/// them: the chain's object record and name resolution, the RPC paid path,
+/// the network symbol fetch, every `view_*` decoder and every opener of a
+/// sealed object.
+///
+/// The names are whole calls, not the `bud` prefix: `bud_vm` and `bud_isa`
+/// are the proof VM, a gas `budget` is arithmetic, and a type imported from
+/// `crate::bud` (a manifest, an object key) carries no bytes.
+const STORAGE_READS: &[&str] = &[
+    "bud_object_record",
+    "bns_resolve_content",
+    "paid_public_content",
+    "fetch_symbol_bundle",
+    "view_from_network",
+    "view_public",
+    "view_sealed",
+    "view_derived",
+    "view_volume_bytes",
+    "view_volume_member",
+    "view_stream",
+    "open_view_stream",
+    "open_view_derived",
+    "open_sealed_object",
+    "open_sealed_chunk",
+    "open_released",
+    "decode_bud_paid_content",
+];
+
 fn line_reaches_storage(line: &str) -> bool {
-    [
-        "bud",
-        "bud_object_record",
-        "bns_resolve_content",
-        "view_public(",
-        "decode_bud_paid_content",
-    ]
-    .iter()
-    .any(|n| line.contains(n))
+    STORAGE_READS.iter().any(|name| {
+        line.match_indices(name).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + name.len()..].chars().next();
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            !before.is_some_and(ident) && !after.is_some_and(ident)
+        })
+    })
 }
 
 fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -237,7 +264,9 @@ fn ai_storage_reach(dir: &Path) -> Vec<String> {
         }
         // A mention in a comment does not make the file go through Pollen.
         let lower = strip_line_comments(&text).to_lowercase();
-        let mentions_pollen = lower.contains("pollen") || lower.contains("authorize_content_read");
+        let mentions_pollen = lower.contains("pollen")
+            || lower.contains("data_market")
+            || lower.contains("authorize_content_read");
         if mentions_pollen {
             continue;
         }
@@ -470,6 +499,9 @@ const C15: &str = "    async fn unknown_helper(&self, id: String) -> Result<Valu
 const AI_REACH: &str = "    let record = chain.bud_object_record(key).await;\n";
 const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let record = chain.bud_object_record(key).await;\n";
 const AI_CLEAN: &str = "    let out = model.infer(&request.input_ref);\n";
+const AI_VM_AND_TYPES: &str = "use bud_isa::{Instruction, Opcode};\nuse crate::bud::seal::SealedObjectManifest;\n    let mut vm = bud_vm::Vm::with_gas_limit(64, 10_000);\n    validate_gas_budget(&spec, 1024)?;\n";
+const AI_VIEW: &str =
+    "    let bytes = crate::bud::pipeline::view_sealed(&record, symbols, &key)?;\n";
 const UNCALLED: &str = "fn register_object(state: &mut AccountState, record: &ObjectRecord) -> Result<(), E> {\n    check_placement(record)?;\n    state.bud.register(record)\n}\n";
 const GW_UNGUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    // self.refuse_if_pollen_protected(&r).await?;\n    let data = self.chain.bns_resolve_content(name).await;\n";
 const GW_GUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    self.refuse_if_pollen_protected(&r).await?;\n";
@@ -627,6 +659,27 @@ fn canaries_files(canaries: &mut usize) -> Result<(), String> {
     expect_bool(
         reach.is_empty(),
         "an AI module with no storage reach was flagged",
+        canaries,
+    )?;
+
+    // 14b. The proof VM, a gas budget and a type imported from B.U.D. read no
+    // stored bytes.
+    let dir = temp_file("ai14b", "m.rs", AI_VM_AND_TYPES)?;
+    let reach = ai_storage_reach(&dir.join("ai14b"));
+    let _ = std::fs::remove_dir_all(&dir);
+    expect_bool(
+        reach.is_empty(),
+        "the proof VM, a gas budget or a B.U.D. type was taken for a storage read",
+        canaries,
+    )?;
+
+    // 14c. A sealed view decoded in the AI runtime without the Data Market is caught.
+    let dir = temp_file("ai14c", "m.rs", AI_VIEW)?;
+    let reach = ai_storage_reach(&dir.join("ai14c"));
+    let _ = std::fs::remove_dir_all(&dir);
+    expect_bool(
+        !reach.is_empty(),
+        "a sealed view decoded without the Data Market was not detected",
         canaries,
     )?;
 
