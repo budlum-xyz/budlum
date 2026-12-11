@@ -67,7 +67,6 @@ impl ValidatorSetSnapshot {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
                 &v.lane_key,

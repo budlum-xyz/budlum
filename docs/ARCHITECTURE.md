@@ -524,8 +524,7 @@ flowchart TD
     PosVerify[verify: cert.verify BLS aggregate signature]
     PosVerify --> SignerCheck["signers subset of validator_set"]
     SignerCheck --> Threshold["2/3+ stake threshold"]
-    PosVRF[VRF: calculate_seed -> validator selection]
-    PosVRF --> SeedRisk[C2: poison fallback -> predictable seed]
+    PosHcle[HCLE: reveal + calculate_seed -> validator selection]
   end
 
   subgraph sg22[BFT domain adapter]
@@ -1184,7 +1183,7 @@ flowchart TD
   Stake[Stake tx] --> Active[Active validator]
 
   subgraph sg1["Role 1: Consensus Validation"]
-    Active --> Propose[Block proposal via VRF]
+    Active --> Propose[Block proposal via HCLE reveal]
     Active --> Finality[BLS finality signing]
     Active --> Witness[Epoch witness + vote]
     Propose --> ConsensusReward[Block reward + fee tip]

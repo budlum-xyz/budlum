@@ -49,7 +49,6 @@ fn make_fixture(owner_byte: u8, chain_id: u64) -> ValFixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
             lane_key: keys
                 .lane_key_bytes(chain_id)
                 .expect("the fixture has a lane key"),
@@ -323,10 +322,11 @@ fn change_class_validates_seat_keys_and_failed_install_rolls_back() {
     .unwrap();
     let root_before = state.calculate_state_root();
 
-    // Seat with all-zero VRF key passes length==32 shape check, must be refused
-    // by `check_validator_tx` on `ChangeClass` without mutating state or charging fee.
+    // Seat with an all-zero HCLE anchor passes the shape check, must be
+    // refused by `check_validator_tx` on `ChangeClass` without mutating state
+    // or charging fee.
     let mut bad_seat = f.seat.clone();
-    bad_seat.vrf_key = vec![0u8; 32];
+    bad_seat.leader_commitment.commitment = [0u8; 32];
     let bad_upgrade = vtx(
         f.owner,
         0,

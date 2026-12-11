@@ -1430,7 +1430,7 @@ impl Blockchain {
         if let Some(last) = bc.chain.last() {
             bc.state.current_block_unix_secs = Self::block_timestamp_secs(last.timestamp);
             bc.state.current_block_entropy =
-                Self::block_context_entropy(&last.previous_hash, &last.vrf_output);
+                Self::block_context_entropy(&last.previous_hash, &last.hcle_reveal);
             bc.seed_round_price_window();
         }
 
@@ -1513,13 +1513,14 @@ impl Blockchain {
         u64::try_from(timestamp_ms / 1_000).unwrap_or(u64::MAX)
     }
 
-    /// Entropy a signer cannot know at signing time. The VRF output is empty
-    /// for `PoA` and BFT blocks, and while a block is still being assembled.
-    fn block_context_entropy(previous_hash: &str, vrf_output: &[u8]) -> [u8; 32] {
+    /// Entropy a signer cannot know at signing time: the parent hash and the
+    /// producer's HCLE reveal. The reveal is zero for `PoA` and BFT blocks,
+    /// and while a block is still being assembled.
+    fn block_context_entropy(previous_hash: &str, hcle_reveal: &[u8; 32]) -> [u8; 32] {
         crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
+            b"BDLM_BLOCK_CONTEXT_ENTROPY_V2",
             previous_hash.as_bytes(),
-            vrf_output,
+            hcle_reveal.as_slice(),
         ])
     }
 
@@ -6083,7 +6084,7 @@ impl Blockchain {
         let set_block_context = |s: &mut crate::core::account::AccountState| {
             s.current_block_height = self.chain.len() as u64;
             s.current_block_unix_secs = Self::block_timestamp_secs(block_timestamp_ms);
-            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[]);
+            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[0u8; 32]);
         };
         set_block_context(&mut temp_state);
         let mut included = std::collections::HashSet::new();
@@ -6475,12 +6476,12 @@ impl Blockchain {
     /// open it never passed consensus validation, so a mismatch here refuses
     /// the block rather than leaving the commitment behind the chain.
     fn apply_hcle_reveal(state: &mut AccountState, block: &Block) -> Result<(), String> {
-        // A block with no election proof comes from an engine without leader
+        // A block with no reveal comes from an engine without leader
         // election (PoA, BFT); PoS validation requires the reveal.
         let Some(producer) = block
             .producer
             .as_ref()
-            .filter(|_| !block.vrf_proof.is_empty())
+            .filter(|_| block.hcle_reveal != [0u8; 32])
         else {
             return Ok(());
         };
@@ -6493,8 +6494,7 @@ impl Blockchain {
         if registration.at_epoch(block.epoch).is_none() {
             return Ok(());
         }
-        let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice())
-            .map_err(|_| "HCLE producer block carries no 32-byte reveal".to_string())?;
+        let reveal = block.hcle_reveal;
         match registration.apply(block.epoch, &reveal) {
             Ok(true) => {
                 // The reveal feeds the epoch seed two epochs on.
@@ -6662,7 +6662,7 @@ impl Blockchain {
         next_state.current_block_height = block.index;
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         next_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         // The lock rule reads the parent's post-state, the state the lock
         // leader signed against, so it runs before the block's transactions.
         Self::apply_block_lock(&mut next_state, block, preceding_chain)?;
@@ -7782,7 +7782,7 @@ impl Blockchain {
         temp_state.current_block_height = block.index;
         temp_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         temp_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         for (i, tx) in block.transactions.iter().enumerate() {
             if tx.chain_id != block.chain_id {
                 return Err(format!(
@@ -8149,7 +8149,7 @@ impl Blockchain {
             projected.current_block_height = block.index;
             projected.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
             projected.current_block_entropy =
-                Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+                Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
             for (tx_index, transaction) in block.transactions.iter().enumerate() {
                 if transaction.chain_id != self.chain_id {
                     return Err(format!(
@@ -9055,7 +9055,7 @@ impl Blockchain {
         snapshot_state.mark_all_accounts_dirty();
         snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         snapshot_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         self.state = snapshot_state;
         self.finalized_height = snapshot.finalized_height;
         self.finalized_hash = snapshot.finalized_hash;
@@ -9149,7 +9149,7 @@ impl Blockchain {
         v2_state.mark_all_accounts_dirty();
         v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         v2_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.vrf_output);
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         self.state = v2_state;
         self.finalized_height = v2.finalized_height;
         self.finalized_hash = v2.finalized_hash.clone();
@@ -11873,9 +11873,9 @@ mod tests {
     fn block_entropy_follows_previous_hash_and_vrf() {
         let base = AccountState::new();
         let mut block_a = Block::new_with_chain_id(1, "ab".repeat(32), Vec::new(), 1337);
-        block_a.vrf_output = vec![1u8; 32];
+        block_a.domain_digest = vec![1u8; 32];
         let mut block_b = block_a.clone();
-        block_b.vrf_output = vec![2u8; 32];
+        block_b.domain_digest = vec![2u8; 32];
 
         let mut state_a =
             Blockchain::apply_block_effects(&base, &block_a, &[], &Default::default())
@@ -11887,7 +11887,7 @@ mod tests {
         let expected = crate::core::hash::hash_fields_bytes(&[
             b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
             block_a.previous_hash.as_bytes(),
-            &block_a.vrf_output,
+            &block_a.domain_digest,
         ]);
         assert_eq!(state_a.current_block_entropy, expected);
         assert_ne!(state_a.current_block_entropy, state_b.current_block_entropy);
@@ -12454,7 +12454,6 @@ mod tests {
 
         let alice_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let alice_key = alice_keys.sig_key.clone();
-        let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
         let alice_bls = alice_keys.bls_key.as_ref().unwrap();
         let alice_bls_pub = alice_bls.public_key.clone();
         let alice_pub = Address::from(alice_key.public_key_bytes());
@@ -12473,7 +12472,6 @@ mod tests {
         blockchain.state.validators.clear();
         blockchain.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub.clone();
             v.pop_signature = alice_bls_pop.clone();
             v.lane_key = alice_pq_pub.clone();
@@ -12517,7 +12515,6 @@ mod tests {
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
         if let Some(v) = blockchain2.state.get_validator_mut(&alice_pub) {
-            v.vrf_public_key = alice_vrf_pub.clone();
             v.bls_public_key = alice_bls_pub;
             v.pop_signature = alice_bls_pop;
             v.lane_key = alice_pq_pub;
@@ -13934,12 +13931,8 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     // Configured DoubleSign ratio).
     let alice_keys = ValidatorKeys::generate().unwrap();
     let alice_key = alice_keys.sig_key.clone();
-    let alice_vrf_pub = alice_keys.vrf_key.public.to_bytes().to_vec();
     let alice_pub = Address::from(alice_key.public_key_bytes());
     blockchain.state.add_validator(alice_pub, 10_000);
-    if let Some(v) = blockchain.state.get_validator_mut(&alice_pub) {
-        v.vrf_public_key = alice_vrf_pub;
-    }
 
     let mut b1 = Block::new(10, "prev".into(), vec![]);
     b1.producer = Some(alice_pub);
@@ -15087,7 +15080,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x66; 32], 5)
@@ -15148,7 +15140,6 @@ mod bond_and_reorg_tests {
         let pop = crate::chain::finality::sign_bls_pop(&bls_kp.secret_key, &pop_msg);
         bc.state.add_validator(voter, 50_000);
         let v = bc.state.validators.get_mut(&voter).unwrap();
-        v.vrf_public_key = vec![0x11; 32];
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
         // A validator without a lane key is not consensus ready and never

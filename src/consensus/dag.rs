@@ -196,6 +196,13 @@ impl ConsensusEngine for DagEngine {
         chain: &[Block],
         _state: &AccountState,
     ) -> Result<(), ConsensusError> {
+        // A domain block has no HCLE election; a reveal here would be
+        // unvalidated input to the hash preimage.
+        if block.hcle_reveal != [0u8; 32] {
+            return Err(ConsensusError(
+                "A domain block carries no HCLE reveal".into(),
+            ));
+        }
         let calculated_hash = block.calculate_hash();
         if block.hash != calculated_hash {
             return Err(ConsensusError(format!(

@@ -12,7 +12,7 @@ separately.
 ## 1. What delegation is
 
 A delegator moves BUD from its liquid balance into a position with one
-validator. The position adds to the validator's voting weight for VRF
+validator. The position adds to the validator's voting weight for HCLE
 leadership and BLS finality, earns a share of the rewards the validator
 actually receives, and carries the validator's slashing risk.
 

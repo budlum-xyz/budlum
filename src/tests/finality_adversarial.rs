@@ -70,7 +70,6 @@ fn install_consensus_keys(
         &bls_public,
     );
     let validator = blockchain.state.validators.get_mut(&address).unwrap();
-    validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
     validator.bls_public_key = bls_public;
     validator.pop_signature = sign_bls_pop(bls_secret, &pop_message);
     validator.lane_key = support_keys
@@ -1618,7 +1617,6 @@ impl PqPrecommitHarness {
             node.state.add_balance(&address, 50_000);
             node.state.add_validator(address, 10_000);
             let validator = node.state.validators.get_mut(&address).ok_or("validator")?;
-            validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
             let bls = validator_keys.bls_key.as_ref().ok_or("BLS key")?;
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = sign_bls_pop(

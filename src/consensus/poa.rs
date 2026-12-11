@@ -550,12 +550,15 @@ impl ConsensusEngine for PoAEngine {
             // The round is capped, and claiming a later one is time-priced,
             // so the nonce is a bounded retry term and not a free grinding
             // field for steering the next slot's leader.
-            // PoA has no VRF to verify, so these bytes are unvalidated input
-            // to the block hash preimage: a producer could vary them until
-            // its own hash named the next leader it wanted.
-            if !block.vrf_output.is_empty() || !block.vrf_proof.is_empty() {
+            // PoA has no election to verify, so these bytes would be
+            // unvalidated input to the block hash preimage: a producer could
+            // vary them until its own hash named the next leader it wanted.
+            if !block.domain_digest.is_empty()
+                || !block.domain_witness.is_empty()
+                || block.hcle_reveal != [0u8; 32]
+            {
                 return Err(ConsensusError(
-                    "PoA blocks must not carry unverified VRF fields".into(),
+                    "PoA blocks carry no election or domain witness fields".into(),
                 ));
             }
             let round = block.nonce;

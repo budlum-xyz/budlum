@@ -34,14 +34,12 @@ mod integration_tests {
         bls_public: Vec<u8>,
         lane_public: Vec<u8>,
     ) {
-        let support_keys = ValidatorKeys::generate().unwrap();
         let pop_message = crate::chain::finality::pop_signing_message(
             crate::core::transaction::DEFAULT_CHAIN_ID,
             &address,
             &bls_public,
         );
         let validator = state.validators.get_mut(&address).unwrap();
-        validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
         validator.bls_public_key = bls_public;
         validator.pop_signature = crate::chain::finality::sign_bls_pop(bls_secret, &pop_message);
         validator.lane_key = lane_public;
@@ -539,7 +537,6 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let mut lane_signer = keys.lane_signer(45262).unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -557,7 +554,6 @@ mod integration_tests {
         let bls_pk_point = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk);
         let bls_pk = bls_pk_point.to_compressed().to_vec();
 
-        validator.vrf_public_key = vrf_public_key;
         validator.bls_public_key = bls_pk.clone();
         // Produce a real BLS PoP. A fake zero vector used to be used here, which
         // was open to the rogue-key attack closed under item 3 of the security
@@ -647,7 +643,6 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let mut lane_signer = keys.lane_signer(45262).unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -665,7 +660,6 @@ mod integration_tests {
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -706,7 +700,6 @@ mod integration_tests {
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
         let lane_key = keys.lane_key_bytes(45262).unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
 
         let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -724,7 +717,6 @@ mod integration_tests {
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);

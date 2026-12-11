@@ -451,12 +451,19 @@ impl RelayerExternalResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusKeyRegistration {
     pub scheme_id: String,
-    pub vrf_public_key: Vec<u8>,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     /// The validator's lane A key ([`crate::consensus::ldf::sig::LaneKey`],
     /// a BPQS SHAKE-256 epoch-tree root), in its canonical encoding.
     pub lane_key: Vec<u8>,
+    /// The head of the validator's lane A HCLE chain: the commitment its
+    /// first reveal must open. It elects the validator for slots and feeds
+    /// the epoch seed.
+    #[serde(default)]
+    pub hcle_commitment: [u8; 32],
+    /// The number of links of that chain.
+    #[serde(default)]
+    pub hcle_length: u64,
 }
 
 impl ConsensusKeyRegistration {
@@ -468,11 +475,17 @@ impl ConsensusKeyRegistration {
                 self.scheme_id
             ));
         }
-        if self.vrf_public_key.iter().all(|&b| b == 0) {
-            return Err("VRF public key must not be the identity element".into());
+        if self.hcle_commitment == [0u8; 32] {
+            return Err("the HCLE anchor must not be all zero".into());
         }
-        schnorrkel::PublicKey::from_bytes(&self.vrf_public_key)
-            .map_err(|_| "VRF public key must be a valid 32-byte Ristretto key".to_string())?;
+        if self.hcle_length == 0
+            || self.hcle_length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
+        {
+            return Err(format!(
+                "the HCLE chain length {} is out of range",
+                self.hcle_length
+            ));
+        }
         let entry = crate::chain::finality::ValidatorEntry {
             address: validator,
             stake: 0,
@@ -1900,7 +1913,6 @@ impl Transaction {
                     return false;
                 }
                 if registration.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1
-                    || registration.vrf_public_key.len() != 32
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
                     || registration.lane_key.is_empty()
@@ -2992,7 +3004,6 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
     match seat {
         Some(seat) => {
             put_u8(out, 1);
-            put_bytes(out, &seat.vrf_key);
             put_bytes(out, &seat.lane_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
@@ -3309,10 +3320,11 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         }
         TransactionType::RegisterConsensusKeys(registration) => {
             put_string(out, &registration.scheme_id);
-            put_bytes(out, &registration.vrf_public_key);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
             put_bytes(out, &registration.lane_key);
+            put_fixed(out, &registration.hcle_commitment);
+            put_u64(out, registration.hcle_length);
         }
         TransactionType::NftBoost { nft_id, amount } => {
             put_u64(out, *nft_id);
@@ -6998,16 +7010,17 @@ mod v29_signing_tests {
     fn consensus_key_payload_is_canonically_signed() {
         let registration = ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: vec![1; 32],
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
             lane_key: vec![4; 64],
+            hcle_commitment: [5; 32],
+            hcle_length: 4096,
         };
         let mut tx = signed_variant(TransactionType::RegisterConsensusKeys(registration));
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {
             unreachable!();
         };
-        keys.vrf_public_key[0] ^= 1;
+        keys.hcle_commitment[0] ^= 1;
         assert!(!tx.verify());
     }
 

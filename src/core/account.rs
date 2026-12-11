@@ -514,8 +514,6 @@ pub struct Validator {
     /// SIGNING: excluded - consensus state field on `account::Validator`; never carried on the wire.
     pub votes_against: u64,
     #[serde(default)]
-    pub vrf_public_key: Vec<u8>,
-    #[serde(default)]
     pub bls_public_key: Vec<u8>,
     #[serde(default)]
     pub pop_signature: Vec<u8>,
@@ -560,7 +558,6 @@ impl Validator {
             last_proposed_block: None,
             votes_for: 0,
             votes_against: 0,
-            vrf_public_key: Vec::new(),
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
             lane_key: Vec::new(),
@@ -638,20 +635,20 @@ impl Validator {
         );
     }
 
-    /// Check if this validator has the minimum
-    /// Consensus keys required for mainnet block production and hybrid finality.
-    /// VRF, BLS, and PQ keys must all belong to the same validator stake set.
+    /// Whether this validator holds the consensus keys block production and
+    /// finality need: the BLS vote key and the lane A key, both bound to the
+    /// same validator stake set. Leader election needs the HCLE Chain
+    /// besides, registered on its own.
     #[must_use]
     pub fn has_consensus_keys(&self) -> bool {
-        !self.vrf_public_key.is_empty()
-            && !self.bls_public_key.is_empty()
-            && !self.lane_key.is_empty()
+        !self.bls_public_key.is_empty() && !self.lane_key.is_empty()
     }
 
     /// Full readiness gate for entering the active consensus set.
     ///
     /// This is stricter than `has_consensus_keys`: a validator must have
-    /// VRF + BLS + Proof-of-Possession before it can count toward quorum.
+    /// BLS + Proof-of-Possession and a lane key before it can count toward
+    /// quorum.
     #[must_use]
     pub fn is_consensus_ready(&self) -> bool {
         self.has_consensus_keys() && !self.pop_signature.is_empty()
@@ -677,15 +674,12 @@ impl Validator {
         .is_ok()
     }
 
-    /// Full readiness check - VRF + BLS + `PoP` signature.
+    /// Full readiness check - BLS + `PoP` signature + lane key.
     /// Mainnet validators MUST pass this check before participating in
     /// Consensus. Returns list of missing key types.
     #[must_use]
     pub fn missing_consensus_keys(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.vrf_public_key.is_empty() {
-            missing.push("vrf_public_key");
-        }
         if self.bls_public_key.is_empty() {
             missing.push("bls_public_key");
         }
@@ -2357,13 +2351,12 @@ impl AccountState {
     pub fn consensus_validator_set_hash(&self, chain_id: u64) -> Result<String, String> {
         let validators = self.get_active_validators();
         let mut hasher = Sha3_256::new();
-        hasher.update(b"BDLM_CONSENSUS_VALIDATOR_SET_V1");
+        hasher.update(b"BDLM_CONSENSUS_VALIDATOR_SET_V2");
         hasher.update(chain_id.to_le_bytes());
         hasher.update((validators.len() as u64).to_le_bytes());
         for validator in validators {
             if !validator.is_consensus_ready()
                 || !validator.verify_pop_is_valid(chain_id)
-                || schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_err()
                 || !crate::consensus::ldf::sig::LaneKey::is_lane_a(&validator.lane_key)
             {
                 return Err(format!(
@@ -2379,7 +2372,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                Some(&validator.vrf_public_key),
                 &validator.bls_public_key,
                 &validator.pop_signature,
                 &validator.lane_key,
@@ -3963,10 +3955,11 @@ impl AccountState {
     ) -> Result<(), crate::validators::ValidatorError> {
         crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: seat.vrf_key.clone(),
             bls_public_key: bls_key.to_vec(),
             pop_signature: bls_pop.to_vec(),
             lane_key: seat.lane_key.clone(),
+            hcle_commitment: seat.leader_commitment.commitment,
+            hcle_length: seat.leader_commitment.length,
         }
         .validate(*owner, chain_id)
         .map_err(|message| crate::validators::ValidatorError {
@@ -3999,7 +3992,8 @@ impl AccountState {
         let epoch = self.epoch_index;
         if epoch.checked_add(1).is_none()
             || seat.leader_commitment.length == 0
-            || seat.leader_commitment.length > 100_000
+            || seat.leader_commitment.length
+                > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
         {
             return Err("leader commitment epoch or chain length out of range".into());
         }
@@ -4019,7 +4013,6 @@ impl AccountState {
             .validators
             .get_mut(&owner)
             .ok_or_else(|| "the validator was not created".to_string())?;
-        validator.vrf_public_key = seat.vrf_key.clone();
         validator.bls_public_key = bls_key.to_vec();
         validator.pop_signature = bls_pop.to_vec();
         validator.lane_key = seat.lane_key.clone();
@@ -6385,7 +6378,6 @@ impl AccountState {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha2(
                 &mut h,
-                Some(&val.vrf_public_key),
                 &val.bls_public_key,
                 &val.pop_signature,
                 &val.lane_key,
@@ -8788,17 +8780,15 @@ mod c3_validator_readiness_tests {
         let v = Validator::new(test_addr(1), 1000);
         assert!(!v.has_consensus_keys());
         let missing = v.missing_consensus_keys();
-        assert_eq!(missing.len(), 4);
-        assert!(missing.contains(&"vrf_public_key"));
+        assert_eq!(missing.len(), 3);
         assert!(missing.contains(&"bls_public_key"));
         assert!(missing.contains(&"pop_signature"));
         assert!(missing.contains(&"lane_key"));
     }
 
     #[test]
-    fn c3_validator_with_vrf_and_bls_still_needs_pq() {
+    fn c3_validator_with_bls_still_needs_the_lane_key() {
         let mut v = Validator::new(test_addr(2), 2000);
-        v.vrf_public_key = vec![1, 2, 3, 4];
         v.bls_public_key = vec![5, 6, 7, 8];
         assert!(!v.has_consensus_keys());
         assert!(v.missing_consensus_keys().contains(&"lane_key"));
@@ -8807,19 +8797,15 @@ mod c3_validator_readiness_tests {
     #[test]
     fn c3_validator_missing_only_bls() {
         let mut v = Validator::new(test_addr(3), 3000);
-        v.vrf_public_key = vec![1, 2, 3];
+        v.pop_signature = vec![3; 64];
+        v.lane_key = vec![4; 32];
         assert!(!v.has_consensus_keys());
-        let missing = v.missing_consensus_keys();
-        assert_eq!(missing.len(), 3);
-        assert!(missing.contains(&"bls_public_key"));
-        assert!(missing.contains(&"pop_signature"));
-        assert!(missing.contains(&"lane_key"));
+        assert_eq!(v.missing_consensus_keys(), vec!["bls_public_key"]);
     }
 
     #[test]
     fn c3_fully_ready_validator() {
         let mut v = Validator::new(test_addr(4), 4000);
-        v.vrf_public_key = vec![1; 32];
         v.bls_public_key = vec![2; 48];
         v.pop_signature = vec![3; 64];
         v.lane_key = vec![4; 32];
@@ -8833,7 +8819,6 @@ mod c3_validator_readiness_tests {
         let bls = crate::crypto::primitives::BlsKeypair::generate().unwrap();
         let addr = test_addr(5);
         let mut v = Validator::new(addr, 5000);
-        v.vrf_public_key = vec![1; 32];
         v.bls_public_key = bls.public_key.clone();
         v.pop_signature = bls.generate_pop(DEFAULT_CHAIN_ID, &addr);
         // Has_consensus_keys also requires the PQ key (see c3_fully_ready_validator);

@@ -42,8 +42,16 @@ pub struct BlockHeader {
     pub nonce: u64,
     pub epoch: u64,
     pub slot: u64,
-    pub vrf_output: Vec<u8>,
-    pub vrf_proof: Vec<u8>,
+    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// space-time response). Empty on a hub block.
+    pub domain_digest: Vec<u8>,
+    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// Empty on a hub block.
+    pub domain_witness: Vec<u8>,
+    /// The producer's next HCLE link, which elects it for the slot and feeds
+    /// the epoch seed. All zero on genesis and on a domain block.
+    #[serde(default)]
+    pub hcle_reveal: [u8; 32],
     pub validator_set_hash: String,
     /// Lane A's commitment to the block (T0 block lock): the
     /// [`Block::proposal_commitment`] of the block's content. The lane B lock
@@ -133,8 +141,9 @@ struct BlockPreimage<'a> {
     state_root: &'a str,
     epoch: u64,
     slot: u64,
-    vrf_output: &'a [u8],
-    vrf_proof: &'a [u8],
+    domain_digest: &'a [u8],
+    domain_witness: &'a [u8],
+    hcle_reveal: &'a [u8; 32],
     validator_set_hash: &'a str,
     lock: LockPreimage,
     shards_root: Option<&'a [u8; 32]>,
@@ -257,8 +266,9 @@ fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
         p.state_root.as_bytes(),
         &epoch_bytes,
         &slot_bytes,
-        &p.vrf_output,
-        &p.vrf_proof,
+        &p.domain_digest,
+        &p.domain_witness,
+        p.hcle_reveal.as_slice(),
         p.validator_set_hash.as_bytes(),
         b"BDLM_BLOCK_LOCK_FIELDS_V1",
         &lock_bytes,
@@ -313,8 +323,9 @@ impl BlockHeader {
             nonce: block.nonce,
             epoch: block.epoch,
             slot: block.slot,
-            vrf_output: block.vrf_output.clone(),
-            vrf_proof: block.vrf_proof.clone(),
+            domain_digest: block.domain_digest.clone(),
+            domain_witness: block.domain_witness.clone(),
+            hcle_reveal: block.hcle_reveal,
             validator_set_hash: block.validator_set_hash.clone(),
             proposal_commit: block.proposal_commit,
             parent_lock_hash: block.parent_lock_hash,
@@ -352,8 +363,9 @@ impl BlockHeader {
             state_root: &self.state_root,
             epoch: self.epoch,
             slot: self.slot,
-            vrf_output: &self.vrf_output,
-            vrf_proof: &self.vrf_proof,
+            domain_digest: &self.domain_digest,
+            domain_witness: &self.domain_witness,
+            hcle_reveal: &self.hcle_reveal,
             validator_set_hash: &self.validator_set_hash,
             lock: LockPreimage {
                 proposal_commit: self.proposal_commit,
@@ -415,8 +427,16 @@ pub struct Block {
     pub tx_root: String,
     pub epoch: u64,
     pub slot: u64,
-    pub vrf_output: Vec<u8>,
-    pub vrf_proof: Vec<u8>,
+    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// space-time response). Empty on a hub block.
+    pub domain_digest: Vec<u8>,
+    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// Empty on a hub block.
+    pub domain_witness: Vec<u8>,
+    /// The producer's next HCLE link, which elects it for the slot and feeds
+    /// the epoch seed. All zero on genesis and on a domain block.
+    #[serde(default)]
+    pub hcle_reveal: [u8; 32],
     pub validator_set_hash: String,
     /// Lane A's commitment to the block (T0 block lock): the
     /// [`Block::proposal_commitment`] of the block's content. The lane B lock
@@ -531,8 +551,9 @@ impl Block {
             tx_root: String::new(),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            domain_digest: Vec::new(),
+            domain_witness: Vec::new(),
+            hcle_reveal: [0u8; 32],
             validator_set_hash: String::new(),
             proposal_commit: [0u8; 32],
             parent_lock_hash: [0u8; 32],
@@ -787,8 +808,9 @@ impl Block {
             state_root: &self.state_root,
             epoch: self.epoch,
             slot: self.slot,
-            vrf_output: &self.vrf_output,
-            vrf_proof: &self.vrf_proof,
+            domain_digest: &self.domain_digest,
+            domain_witness: &self.domain_witness,
+            hcle_reveal: &self.hcle_reveal,
             validator_set_hash: &self.validator_set_hash,
             lock: LockPreimage {
                 proposal_commit: self.proposal_commit,

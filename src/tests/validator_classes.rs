@@ -61,7 +61,6 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
             lane_key: keys
                 .lane_key_bytes(chain_id)
                 .expect("the fixture has a lane key"),

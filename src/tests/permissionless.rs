@@ -849,12 +849,16 @@ fn consensus_key_registration(
     let bls = keys.bls_key.as_ref().expect("BLS key");
     crate::core::transaction::ConsensusKeyRegistration {
         scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-        vrf_public_key: keys.vrf_key.public.to_bytes().to_vec(),
         bls_public_key: bls.public_key.clone(),
         pop_signature: bls.generate_pop(chain_id, address),
         lane_key: keys
             .lane_key_bytes(chain_id)
             .expect("the fixture has a lane key"),
+        hcle_commitment: keys
+            .hcle_chain(chain_id)
+            .expect("the fixture has a lane seed")
+            .commitment(),
+        hcle_length: crate::consensus::hash_chain_election::chain_length_for_network(chain_id),
     }
 }
 
@@ -891,15 +895,18 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     let registered = state.get_validator(&validator).unwrap();
     assert!(registered.active);
     assert!(registered.verify_pop_is_valid(Network::Devnet.chain_id().value()));
-    assert_eq!(
-        registered.vrf_public_key.as_slice(),
-        keys.vrf_key.public.to_bytes().as_slice(),
+    assert!(
+        registered.hcle.is_some(),
+        "the registration schedules the lane A HCLE chain"
     );
     assert_eq!(state.get_nonce(&validator), 1);
 
     let hash_before = state.consensus_validator_set_hash(45262).unwrap();
-    let alternate_vrf = ValidatorKeys::generate().unwrap().vrf_key.public.to_bytes();
-    state.get_validator_mut(&validator).unwrap().vrf_public_key = alternate_vrf.to_vec();
+    let alternate_lane = ValidatorKeys::generate()
+        .unwrap()
+        .lane_key_bytes(45262)
+        .expect("generated keys carry a lane seed");
+    state.get_validator_mut(&validator).unwrap().lane_key = alternate_lane;
     let hash_after = state.consensus_validator_set_hash(45262).unwrap();
     assert_ne!(hash_before, hash_after);
 }

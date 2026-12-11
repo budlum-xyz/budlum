@@ -270,10 +270,11 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 Some(pb::proto_transaction::TypePayload::RegisterConsensusKeys(
                     pb::ProtoConsensusKeyRegistration {
                         scheme_id: registration.scheme_id.clone(),
-                        vrf_public_key: registration.vrf_public_key.clone(),
                         bls_public_key: registration.bls_public_key.clone(),
                         pop_signature: registration.pop_signature.clone(),
                         lane_key: registration.lane_key.clone(),
+                        hcle_commitment: registration.hcle_commitment.to_vec(),
+                        hcle_length: registration.hcle_length,
                     },
                 )),
             ),
@@ -1379,10 +1380,14 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 TransactionType::RegisterConsensusKeys(
                     crate::core::transaction::ConsensusKeyRegistration {
                         scheme_id: payload.scheme_id,
-                        vrf_public_key: payload.vrf_public_key,
                         bls_public_key: payload.bls_public_key,
                         pop_signature: payload.pop_signature,
                         lane_key: payload.lane_key,
+                        hcle_commitment: <[u8; 32]>::try_from(payload.hcle_commitment.as_slice())
+                            .map_err(|_| {
+                            "the HCLE anchor must hold 32 bytes".to_string()
+                        })?,
+                        hcle_length: payload.hcle_length,
                     },
                 )
             }
@@ -2292,8 +2297,9 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             nonce: header.nonce,
             epoch: header.epoch,
             slot: header.slot,
-            vrf_output: header.vrf_output.clone(),
-            vrf_proof: header.vrf_proof.clone(),
+            domain_digest: header.domain_digest.clone(),
+            domain_witness: header.domain_witness.clone(),
+            hcle_reveal: header.hcle_reveal.to_vec(),
             validator_set_hash: header.validator_set_hash.clone(),
             shards_root: header.shards_root.map(Vec::from).unwrap_or_default(),
             lock_fields: encode_lock_fields(LockFieldsRef {
@@ -2387,8 +2393,9 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             nonce: proto.nonce,
             epoch: proto.epoch,
             slot: proto.slot,
-            vrf_output: proto.vrf_output,
-            vrf_proof: proto.vrf_proof,
+            domain_digest: proto.domain_digest,
+            domain_witness: proto.domain_witness,
+            hcle_reveal: decode_hash32_or_zero(proto.hcle_reveal, "hcle_reveal")?,
             validator_set_hash: proto.validator_set_hash,
             shards_root: decode_optional_hash32(proto.shards_root, "block header shards_root")?,
             proposal_commit: lock.proposal_commit,
@@ -2440,8 +2447,9 @@ impl From<&Block> for pb::ProtoBlock {
             tx_root: block.tx_root.clone(),
             epoch: block.epoch,
             slot: block.slot,
-            vrf_output: block.vrf_output.clone(),
-            vrf_proof: block.vrf_proof.clone(),
+            domain_digest: block.domain_digest.clone(),
+            domain_witness: block.domain_witness.clone(),
+            hcle_reveal: block.hcle_reveal.to_vec(),
             validator_set_hash: block.validator_set_hash.clone(),
             shards_root: block.shards_root.map(Vec::from).unwrap_or_default(),
             lock_fields: encode_lock_fields(LockFieldsRef {
@@ -2589,8 +2597,9 @@ impl TryFrom<pb::ProtoBlock> for Block {
             tx_root: proto.tx_root,
             epoch: proto.epoch,
             slot: proto.slot,
-            vrf_output: proto.vrf_output,
-            vrf_proof: proto.vrf_proof,
+            domain_digest: proto.domain_digest,
+            domain_witness: proto.domain_witness,
+            hcle_reveal: decode_hash32_or_zero(proto.hcle_reveal, "hcle_reveal")?,
             validator_set_hash: proto.validator_set_hash,
             shards_root: decode_optional_hash32(proto.shards_root, "block shards_root")?,
             proposal_commit: lock.proposal_commit,
@@ -3470,10 +3479,11 @@ mod tests {
             TransactionType::RegisterConsensusKeys(
                 crate::core::transaction::ConsensusKeyRegistration {
                     scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-                    vrf_public_key: vec![1; 32],
                     bls_public_key: vec![2; 96],
                     pop_signature: vec![3; 48],
                     lane_key: vec![4; 64],
+                    hcle_commitment: [5; 32],
+                    hcle_length: 4096,
                 },
             ),
             TransactionType::AiOperatorBond,
@@ -3853,8 +3863,8 @@ mod tests {
         block.next_lane_set_root = Some([0x66; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
-        block.vrf_output = vec![0x44; 32];
-        block.vrf_proof = vec![0x55; 96];
+        block.domain_digest = vec![0x44; 32];
+        block.domain_witness = vec![0x55; 96];
         block.validator_set_hash = "abc123".to_string();
         block.producer = Some(from);
         block.producer_public_key = keypair.public_key_bytes().to_vec();

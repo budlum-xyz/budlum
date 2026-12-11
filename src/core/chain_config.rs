@@ -442,7 +442,7 @@ const _: () = assert!(crate::core::constitution::guard::quorum_holds(
     FINALITY_QUORUM_DENOMINATOR
 ));
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-pub const VRF_BASE_PROB: u64 = FIXED_POINT_SCALE;
+pub const LEADER_BASE_PROB: u64 = FIXED_POINT_SCALE;
 
 /// The penalty a slash of `slash_ratio_fixed` takes from `stake`, capped at
 /// the bond.

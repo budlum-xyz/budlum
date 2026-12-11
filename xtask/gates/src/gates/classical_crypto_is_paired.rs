@@ -3,8 +3,7 @@
 //! no object is accepted on a classical signature alone. The
 //! only classical components allowed are (a) the Ed25519 component of a
 //! paired signature (the account policy, the `PoA` authority pair), (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
-//! (d) proofs of external networks, marked in the profile, (e) TEE
-//! attestation, which is not on a security path, and (f) the UEL foreign
+//! (d) proofs of external networks, marked in the profile, and (f) the UEL foreign
 //! Compatibility Lane (`src/execution/coordinator/foreign/`), where a
 //! classical foreign account is tagged `Classical`, may only move its own
 //! classical holdings (K-3), and closes under Quantum Alert Levels 2 and 3.
@@ -51,8 +50,10 @@ const CLASSICAL_TOKENS: &[&str] = &[
     "noise::Config",
 ];
 
-/// The six permitted items (`f` is restricted to `src/execution/coordinator/foreign/`).
-const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "e", "f"];
+/// The five permitted items (`f` is restricted to
+/// `src/execution/coordinator/foreign/`). The letter `e` named enclosure
+/// attestation, which the tree no longer has; it is not reused.
+const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "f"];
 
 /// Path prefix within which category `f` (UEL Compatibility Lane, K-3) is allowed.
 const FOREIGN_LANE_PREFIX: &str = "src/execution/coordinator/foreign/";

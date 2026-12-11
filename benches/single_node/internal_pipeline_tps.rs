@@ -66,7 +66,6 @@ async fn main() {
             .as_ref()
             .expect("validator keys carry BLS");
         let mut validator = budlum_core::core::account::Validator::new(producer_addr, 2_000);
-        validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
         validator.bls_public_key = bls.public_key.clone();
         validator.pop_signature = bls.generate_pop(chain_id, &producer_addr);
         validator.lane_key = validator_keys

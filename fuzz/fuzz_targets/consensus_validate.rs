@@ -3,7 +3,7 @@
 // NOTE: when a new field is added to the BlockHeader struct this target fails
 // to compile with E0063. The fields must be filled in COMPLETELY here, and the
 // "Fuzz Quick" gate in CI catches it. (The target had rotted on 2026-07-16 when
-// chain_id/nonce/epoch/slot/vrf_* were added.)
+// chain_id/nonce/epoch/slot and the election fields were added.)
 
 use budlum_core::chain::blockchain::Blockchain;
 use budlum_core::consensus::pow::PoWEngine;
@@ -81,8 +81,9 @@ fuzz_target!(|data: &[u8]| {
         nonce: take_u64(data, 201),
         epoch: take_u64(data, 209),
         slot: take_u64(data, 217),
-        vrf_output: data.get(225..241).unwrap_or_default().to_vec(),
-        vrf_proof: data.get(241..273).unwrap_or_default().to_vec(),
+        domain_digest: data.get(225..241).unwrap_or_default().to_vec(),
+        domain_witness: data.get(241..273).unwrap_or_default().to_vec(),
+        hcle_reveal: take_32(data, 273),
         validator_set_hash: hex32(take_32(data, 305)),
         slashing_evidence: None,
         slashing_reports: None,
@@ -128,8 +129,9 @@ fuzz_target!(|data: &[u8]| {
     block.nonce = header.nonce;
     block.epoch = header.epoch;
     block.slot = header.slot;
-    block.vrf_output = header.vrf_output.clone();
-    block.vrf_proof = header.vrf_proof.clone();
+    block.domain_digest = header.domain_digest.clone();
+    block.domain_witness = header.domain_witness.clone();
+    block.hcle_reveal = header.hcle_reveal;
     block.validator_set_hash = header.validator_set_hash.clone();
     block.storage_root = header.storage_root;
     block.witness_root = header.witness_root;

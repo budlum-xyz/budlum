@@ -121,16 +121,12 @@ mod tests {
         }
     }
 
-    /// RUSTSEC-2026-0620 is carried as an exception on the curve25519 AVX-512
-    /// backend, and the exception is only honest while the backend stays off.
-    ///
-    /// The advisory is not fixed by a version this tree can reach: it affects
-    /// `curve25519-dalek` 4.1.3 and 5.0.0 - both are in the graph, 4.1.3 through
-    /// libp2p's identity tree and 5.0.0 pinned directly - and the crate's own
-    /// workaround table says the backend must not be selected. So the gate is
-    /// that nothing selects it: no `--cfg curve25519_dalek_backend="avx512"`,
-    /// no `unstable_avx512`, and no `-C target-cpu=native` (which is how a
-    /// build turns `+avx512ifma,+avx512vl` on without anybody asking).
+    /// RUSTSEC-2026-0620 (the curve25519 AVX-512 backend) is fixed by
+    /// `curve25519-dalek` 5.1.0, the only version any lockfile holds. The
+    /// backend stays off besides, as the crate's own workaround table asks:
+    /// no `--cfg curve25519_dalek_backend="avx512"`, no `unstable_avx512`,
+    /// and no `-C target-cpu=native` (which is how a build turns
+    /// `+avx512ifma,+avx512vl` on without anybody asking).
     ///
     /// `cargo-deny` cannot see this: it reads the lockfile, and the lockfile
     /// names no backend. This reads the build configuration instead.
@@ -173,11 +169,9 @@ mod tests {
         for (name, lock) in LOCKFILES {
             for v in locked_versions_in(lock, "curve25519-dalek") {
                 assert!(
-                    v.starts_with("4.1.3") || v.starts_with("5.1"),
+                    v.starts_with("5.1"),
                     "{name}: curve25519-dalek {v} appeared; RUSTSEC-2026-0620 lists \
-                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched, so a new version \
-                     means re-reading the advisory before trusting the backend-only \
-                     argument for the schnorrkel line"
+                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched"
                 );
             }
         }
@@ -369,11 +363,12 @@ mod tests {
                     "GHSA-q2qq-hmj6-3wpp",
                     "RUSTSEC-2026-0118",
                     "RUSTSEC-2026-0119",
+                    "RUSTSEC-2026-0620",
                 ] {
                     assert!(
                         !code.contains(advisory),
                         "{name} suppresses {advisory}, but it is patched \
-                         (yamux 0.14 / hickory 0.26.1). Remove the entry - an \
+                         (yamux 0.14 / hickory 0.26.1 / curve25519-dalek 5.1). Remove the entry - an \
                          ignore rule over a fixed finding hides the regression \
                          if the graph slides back.\nline: {code}"
                     );
@@ -655,14 +650,13 @@ mod tests {
     fn waiver_must_name_a_crate_that_is_still_locked() {
         // advisory id -> the crate the entry exists for. Update both the toml
         // and this table when a waiver is added or retired.
-        const WAIVERS: [(&str, &str); 7] = [
+        const WAIVERS: [(&str, &str); 6] = [
             ("RUSTSEC-2025-0141", "bincode"),
             ("RUSTSEC-2025-0057", "fxhash"),
             ("RUSTSEC-2024-0384", "instant"),
             ("RUSTSEC-2024-0436", "paste"),
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
-            ("RUSTSEC-2026-0620", "curve25519-dalek"),
         ];
         let locks: [(&str, &str); 18] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
@@ -766,14 +760,13 @@ mod tests {
                 include_str!("../../fuzz/osv-scanner.toml"),
             ),
         ];
-        const KNOWN: [&str; 7] = [
+        const KNOWN: [&str; 6] = [
             "RUSTSEC-2025-0141",
             "RUSTSEC-2025-0057",
             "RUSTSEC-2024-0384",
             "RUSTSEC-2024-0436",
             "RUSTSEC-2026-0173",
             "RUSTSEC-2026-0374",
-            "RUSTSEC-2026-0620",
         ];
         let mut ignored: Vec<String> = Vec::new();
         for (_, toml) in TOMLS {

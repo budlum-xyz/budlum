@@ -1067,8 +1067,9 @@ impl GenesisConfig {
             tx_root: "0".repeat(64),
             epoch: 0,
             slot: 0,
-            vrf_output: Vec::new(),
-            vrf_proof: Vec::new(),
+            domain_digest: Vec::new(),
+            domain_witness: Vec::new(),
+            hcle_reveal: [0u8; 32],
             validator_set_hash,
             shards_root: None,
             witness_root: None,
@@ -1146,10 +1147,19 @@ impl GenesisConfig {
                         .validate(*validator, self.chain_id)
                         .is_ok()
                     {
-                        entry.vrf_public_key = keys.registration.vrf_public_key.clone();
                         entry.bls_public_key = keys.registration.bls_public_key.clone();
                         entry.pop_signature = keys.registration.pop_signature.clone();
                         entry.lane_key = keys.registration.lane_key.clone();
+                        // A genesis validator's HCLE chain is active from
+                        // the first block: there is no earlier block for a
+                        // registration to wait on.
+                        entry.hcle =
+                            crate::consensus::hash_chain_election::HcleRegistration::genesis(
+                                validator.0,
+                                keys.registration.hcle_commitment,
+                                keys.registration.hcle_length,
+                            )
+                            .ok();
                         entry.active = entry.stake >= validator_stake
                             && entry.is_consensus_ready()
                             && entry.verify_pop_is_valid(self.chain_id);

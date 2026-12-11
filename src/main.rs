@@ -1088,8 +1088,8 @@ async fn async_main() {
             } else {
                 None
             };
-            // HCLE Chain: the seed comes from the file the
-            // environment names, never from the config or a log.
+            // HCLE Chain: the seed comes from the file the environment
+            // names, else from the key file; never from the config or a log.
             let hcle_chain =
                 std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                     .ok()
@@ -1118,6 +1118,12 @@ async fn async_main() {
                                 None
                             }
                         }
+                    })
+                    // Without a seed file the chain comes from the key file's
+                    // lane seed: the one the consensus-key registration names.
+                    .or_else(|| {
+                        keys.as_ref()
+                            .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
                     });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)

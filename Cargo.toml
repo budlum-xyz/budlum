@@ -116,7 +116,6 @@ prost = "0.14.3"
 # coordinated activation height, not a dependency bump; Dependabot is told to
 # skip the major so the decision cannot be made by merging a PR.
 bincode = "1.3"
-schnorrkel = "0.11.5"
 bls12_381 = { version = "0.9.0", features = ["experimental"] }
 # bls12_381 0.9's RFC 9380 API uses digest 0.10. Keep this explicit alias
 # separate from the application's sha2 0.11 dependency.

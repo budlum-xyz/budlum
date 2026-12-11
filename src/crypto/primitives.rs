@@ -84,8 +84,6 @@ pub struct KeyPair {
     signing_key: SigningKey,
 }
 
-use schnorrkel::Keypair as SchnorrkelKeypair;
-
 #[derive(Clone)]
 pub struct BlsKeypair {
     pub secret_key: Scalar,
@@ -272,7 +270,6 @@ impl BlsKeypair {
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    pub vrf_key: SchnorrkelKeypair,
     /// The root seed of the lane A key (a BPQS SHAKE-256 epoch tree). The
     /// tree is derived from it on start; the seed is wiped on drop.
     pub lane_seed: Option<Zeroizing<[u8; 32]>>,
@@ -360,14 +357,11 @@ impl ValidatorKeys {
     /// Returns an error if the operation fails.
     pub fn generate() -> Result<Self, CryptoError> {
         let sig_key = KeyPair::generate()?;
-        let mut csprng = rand_core::OsRng;
-        let vrf_key = SchnorrkelKeypair::generate_with(&mut csprng);
         let mut seed = Zeroizing::new([0u8; LANE_SEED_LEN]);
         rand::rng().fill_bytes(seed.as_mut_slice());
         let bls_key = Some(BlsKeypair::generate()?);
         Ok(Self {
             sig_key,
-            vrf_key,
             lane_seed: Some(seed),
             bls_key,
         })
@@ -479,11 +473,41 @@ impl ValidatorKeys {
         self.lane_signer(chain_id).ok().map(|s| s.key().to_bytes())
     }
 
+    /// The seed of this validator's lane A HCLE chain, derived from the lane
+    /// seed under its own domain tag so the key file stays the one secret a
+    /// validator keeps. `None` for a key set without a lane seed.
+    #[must_use]
+    pub fn hcle_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
+        use sha3::Digest as _;
+        let seed = self.lane_seed.as_ref()?;
+        // Lane A hashes with the SHAKE/SHA-3 family, so its HCLE seed does too.
+        let mut hasher = sha3::Sha3_256::new();
+        hasher.update(b"BDLM_HCLE_SEED_FROM_LANE_SEED_V1");
+        hasher.update(seed.as_slice());
+        Some(Zeroizing::new(hasher.finalize().into()))
+    }
+
+    /// The lane A HCLE chain of these keys on `chain_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set has no lane seed.
+    pub fn hcle_chain(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::consensus::hash_chain_election::HcleChain, CryptoError> {
+        let seed = self
+            .hcle_seed()
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        crate::consensus::hash_chain_election::chain_for_network(self.address().0, *seed, chain_id)
+            .map_err(|e| CryptoError::InvalidKey(format!("{e:?}")))
+    }
+
     /// The public consensus-key registration of these keys on `chain_id`:
-    /// the VRF key, the BLS key with its proof of possession bound to the
-    /// chain and the validator's address, and the lane A key. It is what an
-    /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
-    /// carries; it holds no secret.
+    /// the BLS key with its proof of possession bound to the chain and the
+    /// validator's address, the lane A key, and the head of the lane A HCLE
+    /// chain. It is what an operator hands the genesis ceremony and what
+    /// `RegisterConsensusKeys` carries; it holds no secret.
     ///
     /// # Errors
     ///
@@ -499,20 +523,21 @@ impl ValidatorKeys {
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no BLS key".into()))?;
         let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
         let address = self.address();
+        let hcle = self.hcle_chain(chain_id)?;
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: self.vrf_key.public.to_bytes().to_vec(),
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             lane_key,
+            hcle_commitment: hcle.commitment(),
+            hcle_length: hcle.remaining(),
         })
     }
 
-    /// The key set as the bytes a key file holds: signing key, VRF key,
-    /// then the optional lane seed and BLS keypair.
+    /// The key set as the bytes a key file holds: signing key, then the
+    /// optional lane seed and BLS keypair.
     fn key_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(self.sig_key.signing_key.as_bytes().to_vec());
-        bytes.extend_from_slice(&self.vrf_key.to_bytes());
         if let Some(seed) = &self.lane_seed {
             bytes.extend_from_slice(seed.as_slice());
         }
@@ -525,7 +550,7 @@ impl ValidatorKeys {
     /// Persist validator key material to disk in the clear.
     ///
     /// # Security
-    /// Contents are **plaintext** (sig + VRF + optional lane seed + BLS).
+    /// Contents are **plaintext** (sig + optional lane seed + BLS).
     /// File mode is `0o600` on Unix, but there is no password/KDF/AEAD.
     /// Devnet only: a testnet node refuses an unsealed key file (use
     /// [`ValidatorKeys::save_sealed`]) and mainnet refuses any key file.
@@ -603,17 +628,14 @@ impl ValidatorKeys {
     }
 
     fn from_key_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() < 128 {
+        let (Some(sig_bytes), Some(tail)) = (bytes.get(..32), bytes.get(32..)) else {
             return Err(CryptoError::InvalidKey("Key file too short".into()));
-        }
-        let sig_key = KeyPair::from_bytes(&bytes[0..32])?;
-        let vrf_key = SchnorrkelKeypair::from_bytes(&bytes[32..128])
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        };
+        let sig_key = KeyPair::from_bytes(sig_bytes)?;
 
-        // The tail after the VRF key is empty, a lane seed (32), a BLS
+        // The tail after the signing key is empty, a lane seed (32), a BLS
         // keypair (128), or both (160). Any other length is refused: a
         // partial tail used to lose a key silently.
-        let tail = &bytes[128..];
         let (lane_seed, bls_key) = match tail.len() {
             0 => (None, None),
             LANE_SEED_LEN => {
@@ -639,7 +661,6 @@ impl ValidatorKeys {
 
         Ok(Self {
             sig_key,
-            vrf_key,
             lane_seed,
             bls_key,
         })

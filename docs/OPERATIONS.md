@@ -9,7 +9,7 @@ parameters are in `docs/TESTNET.md`; validator duties in
 
 | Key | Created by | Lives in | Secret |
 |---|---|---|---|
-| Lane A validator key set (signing, VRF, BLS, BPQS-2 lane seed) | `bud validator init --lane a` | `./secrets/testnet-validator.key` (0600, sealed) | yes |
+| Lane A validator key set (signing, BLS, BPQS-2 lane seed, which also derives the HCLE chain) | `bud validator init --lane a` | `./secrets/testnet-validator.key` (0600, sealed) | yes |
 | Lane B work key (LMS seed and its leaf counter) | `bud validator init --lane b` | `./secrets/work-lane.key` (0600, sealed; the counter is a clear line), named by `BUDLUM_WORK_LANE_KEY_FILE` | yes |
 | Node key password | the operator | the owner-only file `BUDLUM_KEY_PASSWORD_FILE` names | yes, apart from the key files |
 | Event hook secret (optional) | the operator and the backend | the owner-only file `BUDLUM_EVENT_HOOK_SECRET_FILE` names; the node posts signed notifications to `BUDLUM_EVENT_HOOK_URL` (feed `BUDLUM_EVENT_HOOK_FEED`, `finalizedHeads` by default) | yes |

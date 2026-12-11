@@ -820,6 +820,7 @@ impl Executor {
                         .map_or(1, |network| network.min_stake())
                 };
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
+                let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
                     BudlumError::validation(
                         "validator_not_bonded",
@@ -832,7 +833,21 @@ impl Executor {
                         "Active validator keys cannot change mid-epoch; unbond before replacement",
                     ));
                 }
-                validator.vrf_public_key = registration.vrf_public_key.clone();
+                // The lane A HCLE anchor is scheduled like a `RegisterHcle`:
+                // it activates three epoch boundaries later. It is checked
+                // before any key moves, so a refusal leaves the validator as
+                // it was.
+                let mut hcle = validator.hcle.clone().unwrap_or_default();
+                hcle.register(
+                    tx.from.0,
+                    registration.hcle_commitment,
+                    registration.hcle_length,
+                    epoch,
+                )
+                .map_err(|e| {
+                    BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
+                })?;
+                validator.hcle = Some(hcle);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.lane_key = registration.lane_key.clone();
@@ -7308,7 +7323,6 @@ mod tests {
         state.add_balance(&validator, min_stake.saturating_add(500_000));
         state.add_validator(validator, min_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
             v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7363,7 +7377,6 @@ mod tests {
         );
         state.add_validator(validator, base_stake);
         if let Some(v) = state.get_validator_mut(&validator) {
-            v.vrf_public_key = vec![0xAA; 32];
             v.bls_public_key = vec![0xBB; 48];
             v.lane_key = vec![0xCC; 64];
             v.pop_signature = vec![0xDD; 96];
@@ -7925,7 +7938,6 @@ mod tests {
                     bls_key: vec![0x22; 96],
                     bls_pop: vec![0x33; 48],
                     seat: Some(SeatFields {
-                        vrf_key: vec![0x44; 32],
                         lane_key: vec![0x55; 32],
                         leader_commitment: LeaderCommitment {
                             commitment: [0x66; 32],
