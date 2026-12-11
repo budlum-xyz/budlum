@@ -376,18 +376,10 @@ impl EthereumCompatGateway {
                 let bf = state.execution_state.base_fee_per_bgu_attos;
                 JsonRpcResponse::ok(id, serde_json::json!(format!("0x{bf:x}")))
             }
-            "eth_maxPriorityFeePerGas" => JsonRpcResponse::ok(id, serde_json::json!("0x3b9aca00")),
-            "eth_feeHistory" => {
-                let bf = state.execution_state.base_fee_per_bgu_attos;
-                JsonRpcResponse::ok(
-                    id,
-                    serde_json::json!({
-                        "oldestBlock": format!("0x{:x}", self.block_height),
-                        "baseFeePerGas": [format!("0x{bf:x}"), format!("0x{bf:x}")],
-                        "gasUsedRatio": [0.5],
-                    }),
-                )
-            }
+            // The chain has no priority-fee market: the tip is zero, as the
+            // main server answers.
+            "eth_maxPriorityFeePerGas" => JsonRpcResponse::ok(id, serde_json::json!("0x0")),
+            "eth_feeHistory" => ee_refusal(id, "eth_feeHistory", "bud_gasPrice"),
             "eth_getBalance" => {
                 let Some(addr20) = parse_param_addr20(&req.params, 0) else {
                     return JsonRpcResponse::err(id, JSONRPC_INVALID_PARAMS, "bad 20-byte address");
@@ -454,12 +446,12 @@ impl EthereumCompatGateway {
                     .unwrap_or_else(|| vec![0u8; 32]);
                 JsonRpcResponse::ok(id, serde_json::json!(format!("0x{}", hex::encode(val))))
             }
-            "eth_call" => JsonRpcResponse::ok(id, serde_json::json!("0x")),
-            "eth_estimateGas" => JsonRpcResponse::ok(id, serde_json::json!("0x5208")),
-            "eth_createAccessList" => JsonRpcResponse::ok(
-                id,
-                serde_json::json!({ "accessList": [], "gasUsed": "0x5208" }),
-            ),
+            // No EVM execution here: an empty return value, a transfer's
+            // gas or an empty access list would each be an invented answer
+            // a tool acts on.
+            "eth_call" => ee_refusal(id, "eth_call", "bud_txPrecheck"),
+            "eth_estimateGas" => ee_refusal(id, "eth_estimateGas", "bud_estimateGas"),
+            "eth_createAccessList" => ee_refusal(id, "eth_createAccessList", "bud_txPrecheck"),
             "eth_sendRawTransaction" => {
                 let Some(raw_hex) = req.params.get(0).and_then(serde_json::Value::as_str) else {
                     return JsonRpcResponse::err(id, JSONRPC_INVALID_PARAMS, "missing raw tx hex");
@@ -484,36 +476,32 @@ impl EthereumCompatGateway {
                     Err(e) => JsonRpcResponse::err(id, JSONRPC_TX_REJECTED, e.to_string()),
                 }
             }
+            // A block shape with no transactions and the current height for
+            // any requested block is not a block of this chain.
             "eth_getBlockByNumber" | "eth_getBlockByHash" => {
-                let exec_root = state.execution_state.execution_root();
-                let base_fee = state.execution_state.base_fee_per_bgu_attos;
-                JsonRpcResponse::ok(
-                    id,
-                    serde_json::json!({
-                        "number": format!("0x{:x}", self.block_height),
-                        "stateRoot": format!("0x{}", hex::encode(exec_root)),
-                        "baseFeePerGas": format!("0x{base_fee:x}"),
-                        "transactions": [],
-                    }),
-                )
+                ee_refusal(id, "eth_getBlockByNumber", "bud_getBlockByNumber")
             }
             "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash" => {
-                JsonRpcResponse::ok(id, serde_json::json!("0x0"))
+                ee_refusal(id, "eth_getBlockTransactionCountByNumber", "bud_getBlockByNumber")
             }
             "eth_getTransactionByHash" => JsonRpcResponse::err(
                 id,
                 EE_UNAVAILABLE,
                 "eth_getTransactionByHash: EVM execution environment is not available on this RPC surface; use bud_getTransactionByHash",
             ),
-            "eth_getTransactionByBlockNumberAndIndex" => {
-                JsonRpcResponse::ok(id, serde_json::Value::Null)
-            }
+            "eth_getTransactionByBlockNumberAndIndex" => ee_refusal(
+                id,
+                "eth_getTransactionByBlockNumberAndIndex",
+                "bud_getBlockByNumber",
+            ),
             "eth_getTransactionReceipt" => JsonRpcResponse::err(
                 id,
                 EE_UNAVAILABLE,
                 "eth_getTransactionReceipt: EVM execution environment is not available on this RPC surface; use bud_getTransactionReceipt",
             ),
-            "eth_getBlockReceipts" => JsonRpcResponse::ok(id, serde_json::json!([])),
+            "eth_getBlockReceipts" => {
+                ee_refusal(id, "eth_getBlockReceipts", "bud_getBlockByNumber")
+            }
             "eth_getLogs" => {
                 let (from_b, to_b) = parse_filter_range(&req.params, self.block_height);
                 if to_b.saturating_sub(from_b) > self.config.max_log_block_range {
@@ -728,6 +716,18 @@ pub const EE_UNAVAILABLE: i32 = -32004;
 
 /// Maximum raw JSON-RPC request body accepted by compatibility gateways (`R-08`).
 pub const MAX_COMPAT_REQUEST_BYTES: usize = 256 * 1024;
+
+/// The refusal of a method that needs the EVM execution environment, naming
+/// the Budlum door for the same fact.
+fn ee_refusal(id: serde_json::Value, method: &str, door: &str) -> JsonRpcResponse {
+    JsonRpcResponse::err(
+        id,
+        EE_UNAVAILABLE,
+        format!(
+            "{method}: EVM execution environment is not available on this RPC surface; use {door}"
+        ),
+    )
+}
 
 /// Evaluates a raw JSON-RPC 2.0 request string against read-only `state` on the public
 /// Ethereum compatibility surface (`127.0.0.1:18547`), enforcing a persistent per-peer quota.
