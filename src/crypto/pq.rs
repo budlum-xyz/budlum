@@ -965,6 +965,71 @@ mod tests {
         );
         assert!(verifier_disagreements() >= before + 2);
     }
+
+    /// SLH-DSA-SHAKE-256s, the policy root scheme, round trips through the
+    /// chain facade, and its signature holds for its own context and message
+    /// only.
+    #[test]
+    fn slh_dsa_256s_round_trips_and_binds_the_context() {
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let seed = vec![9u8; slh_dsa_seed_len(scheme).unwrap()];
+        let pk = slh_dsa_public_key(scheme, &seed).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        assert_eq!(pk.len(), public_key_len(scheme).unwrap());
+        assert_eq!(sig.len(), signature_len(scheme).unwrap());
+        assert_eq!(verify(scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig), Ok(()));
+        assert_eq!(
+            verify(scheme, &pk, MSG, ctx::TX_V9, &sig),
+            Err(PqError::Rejected)
+        );
+        assert_eq!(
+            verify(scheme, &pk, b"another message", ctx::AUTH_POLICY_V1, &sig),
+            Err(PqError::Rejected)
+        );
+    }
+
+    #[test]
+    fn slh_dsa_refuses_a_wrong_seed_length() {
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let len = slh_dsa_seed_len(scheme).unwrap();
+        assert_eq!(len, 96);
+        for wrong in [0, len - 1, len + 1] {
+            let seed = vec![1u8; wrong];
+            assert!(matches!(
+                slh_dsa_public_key(scheme, &seed),
+                Err(PqError::SeedLength { .. })
+            ));
+            assert!(matches!(
+                slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None),
+                Err(PqError::SeedLength { .. })
+            ));
+        }
+    }
+
+    /// A chain that retires a scheme stops accepting its signatures before
+    /// any key is decoded, even a signature that verified the block before.
+    #[test]
+    fn a_disabled_scheme_is_refused_by_the_chain_registry() {
+        use crate::crypto::scheme::{SchemeStatus, TransitionSource};
+        let scheme = SchemeId::SLH_DSA_SHAKE_256S;
+        let seed = vec![5u8; slh_dsa_seed_len(scheme).unwrap()];
+        let pk = slh_dsa_public_key(scheme, &seed).unwrap();
+        let sig = slh_dsa_sign(scheme, &seed, MSG, ctx::AUTH_POLICY_V1, None).unwrap();
+        let mut registry = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            Ok(())
+        );
+        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+            registry
+                .transition_scheme(scheme, to, TransitionSource::CanaryAlarm)
+                .unwrap();
+        }
+        assert_eq!(
+            verify_in(&registry, scheme, &pk, MSG, ctx::AUTH_POLICY_V1, &sig),
+            Err(PqError::SchemeNotVerifiable(scheme))
+        );
+    }
 }
 
 #[cfg(test)]

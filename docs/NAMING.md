@@ -18,7 +18,7 @@ Budlum's architecture names say what a thing does. Metaphor names are retired. T
 | Filiz (leader election) | `hash_chain_election` | hash chain leader election (HCLE) | consensus | `the implementation track` |
 | Filiz (faucet) | `faucet` | testnet faucet | operations | `the implementation track` |
 | Kiragi, Don, Zemheri | alert level enum with the variants `Advisory`, `Restricted`, `Isolated` (exact code name in the map) | alert level 1, 2, 3 | security | `the implementation track` |
-| Frost Alarm | `TransitionSource::CanaryAlarm` | quantum canary alarm | security | `the implementation track` |
+| Frost Alarm | `TransitionSource::CanaryAlarm` | quantum canary alarm <!-- claim:S-I0 --> | security | `the implementation track` |
 | Mikoriza, Mycorrhiza | `shared_security` | shared security | settlement | `the implementation track` |
 | Graft and a [Turkish alias](../config/naming/concept_map.toml) | `app_binding` | remote app binding | settlement | `the implementation track` |
 | Pollen | `data_market` | Data Market | application | `the implementation track` |
