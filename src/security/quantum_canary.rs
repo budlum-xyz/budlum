@@ -629,8 +629,9 @@ impl QuantumAlarmState {
 
     /// Whether any canary is solved.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn is_alarmed(&self) -> bool {
+    /// Test fixture: the node reads the alarm through `alarm()`.
+    #[cfg(test)]
+    pub(crate) fn is_alarmed(&self) -> bool {
         !self.solved.is_empty()
     }
 
@@ -673,8 +674,9 @@ impl CanaryBook {
 
     /// Commits pending now.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn pending_len(&self) -> usize {
+    /// Test fixture: the pending queue is internal to the canary.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 

@@ -1106,7 +1106,7 @@ impl IntakeState {
     /// `network`. Only consensus bootstrap or governance may call this;
     /// permissionless domain registration must match the pinned committee.
     ///
-    /// WIRING: unwired - the production door is a governance action that
+    /// WIRING: closed - the production door is a governance action that
     /// installs the ceremony's committee (the `BnsSetPrimarySellers` shape:
     /// an in-block `GovernanceAction` arm in `execution::executor`), and until
     /// it lands the only callers are the test fixtures of this module,

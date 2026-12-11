@@ -680,18 +680,6 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Read `count` contiguous local blocks starting at `from`, in one
-    /// round trip. Returns fewer than `count` when the chain is shorter.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub async fn get_blocks_range(&self, from: u64, count: usize) -> Vec<Block> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetBlocksRange(from, count, tx))
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
     pub async fn get_block_by_hash(&self, hash: String) -> Option<Block> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBlockByHash(hash, tx)).await;

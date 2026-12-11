@@ -1105,92 +1105,6 @@ impl Transaction {
         )
     }
 
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_delegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Delegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_undelegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Undelegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_withdraw_delegation(
-        from: Address,
-        validator: Address,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::WithdrawDelegation { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_validator_commission(
-        from: Address,
-        commission_ppm: u32,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::SetValidatorCommission { commission_ppm },
-        )
-    }
-
     #[must_use]
     pub fn new_consensus_key_registration(
         from: Address,
@@ -1680,8 +1594,9 @@ impl Transaction {
     }
 
     /// Put a witness back on a body.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn attach_witness(&mut self, witness: TxWitness) {
+    /// Test fixture: blocks keep their witnesses; pruned bodies are not re-signed.
+    #[cfg(test)]
+    pub(crate) fn attach_witness(&mut self, witness: TxWitness) {
         self.signer_public_key = witness.signer_public_key;
         self.signature = if witness.signature.is_empty() {
             None

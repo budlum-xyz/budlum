@@ -11,13 +11,11 @@
 //! |---|---|
 //! | [`db`] | The sled-backed store: chain state, accounts, blocks |
 //! | [`traits`] | The storage traits and the durable commit batch |
-//! | [`state_trie`] | The sparse proof-bearing trie over account state |
 //! | [`pruning`] | Node mode and the historical-state pruning policy |
 //! | [`witness_retention`] | How long block witnesses are kept per node kind |
 
 pub mod db;
 pub mod pruning;
-pub mod state_trie;
 pub mod traits;
 pub mod witness_retention;
 

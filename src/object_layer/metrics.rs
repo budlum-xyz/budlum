@@ -24,7 +24,8 @@
 //! the one implementation). Nothing on the consensus path reads a percentile,
 //! so nothing consensus-critical can depend on a rounding choice.
 //!
-//! WIRING: unwired - [`ObjectLayerMetrics::record`] is called from the block-end
+//! The object layer is closed on the testnet by its activation flag.
+//! [`ObjectLayerMetrics::record`] is called from the block-end
 //! maintenance beside the registry's own counters and from the RPC read that
 //! `bud_getObjectLayerMetrics` will serve; both land with the object-layer
 //! transaction door. Until then `src/tests/object_layer_metrics.rs` and this

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
+use rustls::{ServerConfig, SupportedProtocolVersion};
 
 /// TLS 1.3 only. TLS 1.2 has no hybrid key exchange.
 /// exposed for: the crypto registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -41,11 +41,14 @@ pub fn install_default_provider() {
 /// # Errors
 ///
 /// Fails when the provider rejects TLS 1.3, which does not happen with the
-/// bundled provider.
-/// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+/// bundled provider. Test fixture: the handshake tests prove the server
+/// refuses a classical-only client against it.
+#[cfg(test)]
+pub(crate) fn client_config(
+    roots: rustls::RootCertStore,
+) -> Result<rustls::ClientConfig, rustls::Error> {
     Ok(
-        ClientConfig::builder_with_provider(Arc::new(hybrid_only_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(hybrid_only_provider()))
             .with_protocol_versions(TLS_VERSIONS)?
             .with_root_certificates(roots)
             .with_no_client_auth(),
@@ -72,7 +75,7 @@ mod tests {
     use super::*;
     use rustls::crypto::SupportedKxGroup;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-    use rustls::{ClientConnection, NamedGroup, ServerConnection};
+    use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConnection};
 
     struct Identity {
         chain: Vec<rustls::pki_types::CertificateDer<'static>>,

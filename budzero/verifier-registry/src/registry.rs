@@ -11,7 +11,8 @@
 //! - Evidence-gated slashing: only consensus-verified reports are acted on.
 //! - Deterministic `state_root` for snapshot/consensus commitment.
 //!
-//! WIRING: unwired - measured, and the reason is narrower than it used to be.
+//! WIRING: library - a standalone crate built and tested in CI; no node path
+//! reads it.
 //!
 //! The previous reason said "a separate crate consumed by downstream
 //! verifiers". That has no counterpart: no crate in the `budzero` workspace

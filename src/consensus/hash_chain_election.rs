@@ -221,8 +221,9 @@ impl HcleChain {
 
     /// Whether the validator should register a new chain.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn needs_rotation(&self) -> bool {
+    /// Test fixture: rotation is decided by the chain registration path.
+    #[cfg(test)]
+    pub(crate) fn needs_rotation(&self) -> bool {
         self.remaining() < HCLE_EXHAUSTION_FLOOR.min(self.length)
     }
 

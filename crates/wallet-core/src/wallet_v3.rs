@@ -7,7 +7,7 @@
 //!
 //! A watch-only wallet holds no secret and derives no public key; it keeps the
 //! address list this wallet exports with [`WalletV3::address_list`].
-//! WIRING: unwired - the v3 wallet surface belongs to the custody path; in-tree readers land with it (the crate binary and SDK callers are not wired yet).
+//! The v3 wallet surface belongs to the custody path.
 
 use crate::crypto::auth_policy::DeviceRow;
 use crate::crypto::key_derivation::{PolicyAccount, RootSecret, ENTROPY_LEN};

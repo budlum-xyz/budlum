@@ -633,7 +633,7 @@ pub struct PoAAuthoritySignature {
 /// fields) does not verify here, so no pre-fix attestation can be replayed
 /// against the chain- and commitment-metadata-bound verifier.
 ///
-/// WIRING: unwired for production as of the Garden application-layer
+/// WIRING: library for production as of the Garden application-layer
 /// removal. Its one non-test production caller reached this function only
 /// through the Garden RPC surface's commitment-submission path, which is
 /// gone; every remaining call site is a test. This is core PoA

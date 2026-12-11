@@ -86,8 +86,9 @@ impl BlockBudget {
     /// # Errors
     ///
     /// [`BudgetError::TxTooLarge`] or [`BudgetError::OverBudget`]; nothing is charged on error.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn charge_tx(
+    /// Test fixture: the block door charges the witness section whole.
+    #[cfg(test)]
+    pub(crate) fn charge_tx(
         &mut self,
         body_bytes: usize,
         witness_bytes: usize,

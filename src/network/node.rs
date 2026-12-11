@@ -2442,25 +2442,6 @@ impl Node {
         }
     }
 
-    /// Ask `peer` for the witnesses of transactions of one block. The answer is
-    /// admitted only when it hashes to `witness_root` (the root the block
-    /// header commits); a peer that answers anything else is reported.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn request_witnesses(
-        &mut self,
-        peer: PeerId,
-        request: crate::network::witness_protocol::WitnessRequest,
-        witness_root: [u8; 32],
-    ) {
-        let id = self
-            .swarm
-            .behaviour_mut()
-            .witness
-            .send_request(&peer, request.encode());
-        self.witness_requests
-            .insert(id, (request, witness_root, peer));
-    }
-
     /// The most blocks one reversion stashes transactions of.
     const REGEN_STASH_MAX_BLOCKS: u64 = 2_000;
 

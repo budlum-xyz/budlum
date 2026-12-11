@@ -2106,127 +2106,30 @@ flowchart TD
 limiting, per-client quotas and the upstream reverse proxy's own limits are
 separate layers; the check here does not replace them.
 
-## 62. Two roots: the one consensus reads and the one that can prove
+## 62. One root over account state, and how it proves
 
-The chain now has **two** roots over account state. This is not an inconsistency
-but a deliberate separation: the two roots bind the same account set but **under
-different structures**, because they answer two different questions.
+The consensus accounts root (`core::account::calculate_state_root`) is a Merkle
+tree over the accounts sorted by address. Block production and validation read
+it; changing it forks the chain.
 
-**The consensus root** (`core::account::calculate_state_root`) asks: *what is the
-state?* Leaves are ordered by the account map's iteration order, the tree is
-cached and updated incrementally over dirty accounts. Block production and
-validation read this. This root does not change; changing it forks the chain.
+The same tree answers `bud_getAccountProof` through
+`AccountState::get_account_proof`:
 
-**The proving root** (`persistence::state_trie`) asks: *how do you prove it?* The
-consensus root cannot answer that question, and the reason is not an omission but
-its structure:
+- **Inclusion:** the account's leaf, which commits to the address and the
+  account fields, and its path to the root. The leaf names its address, so a
+  path cannot be relabelled to another account.
+- **Absence:** the two adjacent leaves of the sorted order (predecessor and
+  successor) and their paths. Adjacent sorted positions with the queried
+  address strictly between them prove the gap.
 
-- **There is no cryptographic link between leaf position and address.** Position
-  comes from the account map's traversal order. A path out of this tree says
-  "there is such a leaf somewhere"; it does **not** say whose leaf it is. A
-  verifier could relabel the path as the proof of another address.
-- **Absence proofs cannot be given in bounded size.** The only way to show an
-  address is *not* in the tree is to send all leaves and let the verifier search:
-  the witness grows with account count, O(n).
+The tree is cached and updated over dirty accounts, so a proof costs one path
+walk. A separate address-keyed proving trie existed beside this tree once; no
+production path ever read it, and it was removed with the rest of the uncalled
+code.
 
-In the trie, position **is the address bits**. This yields two consequences:
-inclusion and exclusion are the same fixed-depth (256) proof, and a proof cannot
-be relabelled to another address - `MerkleProof::verify` checks at every step that
-the direction bit matches the corresponding bit of the address, and if it does not
-the proof **fails**.
-
-```mermaid
-flowchart TD
-  A["Account state"] --> C["Consensus root: calculate_state_root"]
-  A --> T["Proving root: merkle_trie"]
-  C --> Q1["Question: what is the state?"]
-  T --> Q2["Question: how do you prove it?"]
-  C --> P1["Leaf position = map traversal order"]
-  P1 --> W1["No address binding: a path can be relabelled"]
-  P1 --> W2["Absence proof O(n)"]
-  T --> P2["Leaf position = address bits"]
-  P2 --> S1["Inclusion and exclusion: same 256-depth proof"]
-  P2 --> S2["Direction bit must match the address bit"]
-  T --> Cache["ProofTrieCache: keyed by height, lazy"]
-  Cache --> RPC["bud_getAccountProof -> field named proofRoot"]
-  RPC --> FC["Node verifies its own bundle first; failure = -32603"]
-```
-
-**Surface:** `prove_account` produces an `AccountProofBundle`; the chain actor
-serves it via the `GetAccountProof` command; RPC exposes it as
-`bud_getAccountProof`. The field is deliberately named **`proofRoot`**, not
-`stateRoot`: a client conflating the two roots would verify against the wrong
-value.
-
-**Fail-closed:** the node does not put a bundle on the wire without verifying it
-against its own root. A bundle that fails to verify is a node error, not a client
-error, and is refused with `-32603`; distinguishing a corrupt proof from a forged
-one is not the caller's job.
-
-**What it does not do:** the root a bundle carries is not trustworthy merely
-because it carries it. A verifier must either obtain that root from an independent
-source, or learn only that the bundle is internally consistent. A proof guarantees
-only what it states.
-
-### 62.1 The cost was measured, and the measurement changed the design
-
-Measurement (reference machine, release):
-
-| Accounts | Root build | 1 proof | 10 proofs | Verification | Proof size |
-|---|---|---|---|---|---|
-| 100 | 4.6 ms | 4.6 ms | - | 32 µs | 8288 B |
-| 1000 | 44.7 ms | 45.4 ms | 459 ms | 32 µs | 8288 B |
-| 5000 | 221 ms | 229 ms | **2.23 s** | 32 µs | 8288 B |
-
-Three things read out of this:
-
-1. **Verification is constant** (32 µs) and **proof size is constant** (8288 B),
-   whatever the account count. That is why we wanted the trie; the measurement
-   confirms it.
-2. **Producing a proof costs the same as building the root.** So the expensive part
-   is not the traversal, it is **building the tree itself**.
-3. And here is the real finding: **10 proofs cost 10× one proof.** The tenth call
-   was paying to rebuild the tree the first had already built.
-
-The third item is a design error, not a performance note. `bud_getAccountProof` is
-remotely triggered; every request rebuilding the tree from scratch gives the caller
-a **work multiplier**.
-
-**The first fix was wrong.** A ceiling was put in first (`MAX_PROOF_ACCOUNTS`):
-refuse the request if the account count is exceeded. But instead of solving the
-cost this **turned the feature off** - in a growing network the proof service would
-one day quietly stop, and the reason would not be a design choice but a forgotten
-constant. The ceiling looked like a limit; it was actually a surrender.
-
-**The right fix is to keep the tree.** `ProofTrieCache` builds the trie **at most
-once per height**:
-
-- **Lazy:** if no proof is requested the tree is never built. Running the node does
-  not pay for a feature nobody uses.
-- **Keyed by height:** state changes only with a block, so a tree carrying the
-  height it was built at is either current or discarded. Not a flag or a timestamp
-  but the **height** - because a flag can be forgotten, a height cannot.
-- Result: the first request at a height builds the tree, every later one is a tree
-  walk (32 µs on the verification side, 256 levels on the production side).
-
-**Why a stale tree is dangerous:** a proof belonging to the state at build time
-**verifies against its own root**. So a stale proof does not look broken - it looks
-correct and answers the wrong question. Two tests hold this: `prove_from_trie` and
-`prove_account` must produce the **same** bundle for every address (the cache may
-not give a different answer), and the root **must change** when state changes
-(otherwise staleness could not be detected).
-
-### 62.2 Why now, while the network is unused
-
-This work was deliberately done **before usage began**. As long as the two roots
-sit together there is no fork question; but adding a second root while the chain is
-live means adding a new field that has to be agreed upon. Adding it now costs only
-CPU; adding it later would cost a version migration.
-
-The measurement itself also changed the design: the cache requirement was born from
-a **number**, not from a document. That could only be measured once the code
-existed. The order is: **code first, then measurement, then design** - the reverse
-is optimising by guesswork.
+**What it does not do:** the root a proof carries is not trustworthy merely
+because it carries it. A verifier obtains the root from a header it trusts, or
+learns only that the proof is internally consistent.
 
 ## 63. A guarantee given by adjacency is not a guarantee
 
@@ -2477,7 +2380,7 @@ signature now states what was proved. Deleting the duplicated code left `verify_
 `mpt`, `decode_receipt` and the local `decode_header_or_err` unused, and they were
 removed - measurable evidence of the duplicated verification.
 
-The principle is the same as the stale tree in section 62: **a value that correctly
+The principle is the same as in section 62: **a value that correctly
 answers the wrong question is more dangerous than a wrong answer**, because it looks
 right.
 

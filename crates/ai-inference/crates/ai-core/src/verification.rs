@@ -6,7 +6,8 @@
 //! - Answer Proof Bundle (`APB`) sentence typing, consent-gated citations, and
 //!   single-Markdown `apb` block rendering (`TY1`..`TY6`).
 //!
-//! WIRING: unwired - staged for  AI verification layer activation.
+//! WIRING: closed - the AI verification layer is closed in the feature matrix;
+//! the node never calls these checks.
 
 use sha2::{Digest, Sha256};
 

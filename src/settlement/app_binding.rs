@@ -1,4 +1,4 @@
-//! WIRING: unwired - `verify_app_binding_payment` has no in-tree caller by design: `bud_getapp_bindingPayment` returns the proof to the caller, who verifies it against their own trust anchor (documented in rpc/api.rs).
+//! WIRING: library - `verify_app_binding_payment` is the client-side check of the `bud_appBindingPaymentProof` answer; the node only serves the proof.
 //! WIRING: wired - registration, ownership claims, payments, solver intents,
 //! bids, fulfilment and refunds run in block through `SettlementTx::app_binding`;
 //! the Ethereum-side `app_bindingExecutor` contract is ().
@@ -646,8 +646,9 @@ impl AppBindingRegistry {
     /// A payment still in the window, with its Merkle path to
     /// [`Self::payments_root`].
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn payment_proof(
+    /// Test fixture: the RPC proves payments from the checkpoint header windows.
+    #[cfg(test)]
+    pub(crate) fn payment_proof(
         &self,
         payment_id: &[u8; 32],
     ) -> Option<(

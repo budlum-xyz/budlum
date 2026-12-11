@@ -1,4 +1,6 @@
-//! WIRING: unwired - this confidential-compute proof path waits for private-transfer activation.
+//! WIRING: closed - confidential compute stays shut until masking lands: the
+//! verifier refuses while the AI proof opening gates are closed, and its
+//! refusal test pins that.
 //!
 //! Confidential Data Market computation (`ComputeWithoutSeeing`).
 //!
@@ -7,9 +9,9 @@
 //! `DeletionSet` tombstone check, and full Plonky3 STARK verification of the
 //! AI execution proof without ever exposing the sealed dataset plaintext.
 //!
-//! WIRING: unwired - no production transaction admits a
-//! `ComputeWithoutSeeingBundle`. The verifier remains a helper, not an active
-//! authorization check, until the confidential inference transaction exists.
+//! No production transaction admits a `ComputeWithoutSeeingBundle`. The
+//! verifier remains a helper, not an active authorization check, until the
+//! confidential inference transaction exists.
 
 use crate::ai::execution::verify::{verify_execution_proof_full, ExecutionVerifyReport};
 use crate::ai::types::{

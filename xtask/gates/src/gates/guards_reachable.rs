@@ -154,7 +154,9 @@ fn is_guard_fn(name: &str) -> bool {
     GUARD_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Leading module-doc `//! WIRING: unwired - <reason>` for the file itself.
+/// Leading module-doc `//! WIRING: <class> - <reason>` for the file itself,
+/// where the class is `unwired`, `closed` (off in the feature matrix, with a
+/// refusal test) or `library` (a tool, a benchmark or another crate calls it).
 fn has_file_level_unwired_marker(text: &str) -> bool {
     for line in text.lines() {
         let stripped = line.trim();
@@ -164,6 +166,8 @@ fn has_file_level_unwired_marker(text: &str) -> bool {
         if stripped.starts_with("//!") {
             if stripped.starts_with("//! WIRING: unwired - ")
                 || stripped.starts_with("//! WIRING: unwired-")
+                || stripped.starts_with("//! WIRING: closed - ")
+                || stripped.starts_with("//! WIRING: library - ")
             {
                 return true;
             }

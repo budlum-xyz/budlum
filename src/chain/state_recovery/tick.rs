@@ -293,10 +293,11 @@ impl StateRecoveryTick {
     }
 }
 
-/// Decodes a 32-byte hex hash. Anything else holds no commitment.
+/// Decodes a 32-byte hex hash. Anything else holds no commitment. Test
+/// fixture for the recovery scenarios.
+#[cfg(test)]
 #[must_use]
-/// WIRING: unwired - production has no caller in this tree; tests pin the behaviour and the caller lands with the code that ships the path.
-pub fn hash32(hex_str: &str) -> Option<[u8; 32]> {
+pub(crate) fn hash32(hex_str: &str) -> Option<[u8; 32]> {
     hex::decode(hex_str).ok()?.try_into().ok()
 }
 

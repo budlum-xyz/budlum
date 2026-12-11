@@ -257,8 +257,8 @@ pub fn vote_message_epoch(vote_msg: &[u8]) -> Option<u64> {
 /// another chain with the same epoch satisfied every other check there. The
 /// chain id sits directly before the epoch in the preimage, so the two readers
 /// walk the same prefix through `vote_preimage_after_chain_id` and cannot drift
-/// apart.
-/// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+/// apart. The `InvalidSignatureSpam` door refuses a sample whose chain id is
+/// not the block's.
 #[must_use]
 pub fn vote_message_chain_id(vote_msg: &[u8]) -> Option<u64> {
     let scheme = BLS_SCHEME_RFC9380_V1.as_bytes();

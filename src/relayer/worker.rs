@@ -41,23 +41,19 @@ use tracing::{error, info, warn};
 #[derive(Clone)]
 /// exposed for: public surface of this module - production readers land with the wiring change.
 pub enum RelayerKey {
-    /// The legacy Ed25519 key (V4).
+    /// The Ed25519 key (V4).
     Legacy(Arc<KeyPair>),
-    /// One device of a policy account (version 9). The policy key is a
-    /// wallet key, so a build without the wallet has only the legacy form.
-    Policy(Arc<crate::wallet::PolicyKey>),
 }
 
 impl RelayerKey {
-    /// Sign `tx` as its sender. The policy form rewrites `from` to its
-    /// Address V4.
+    /// Sign `tx` as its sender.
+    #[allow(clippy::unnecessary_wraps)] // reason: the signing seam keeps a fallible shape for the callers' refusal paths
     fn sign(&self, tx: &mut Transaction) -> Result<(), String> {
         match self {
             Self::Legacy(kp) => {
                 tx.sign(kp);
                 Ok(())
             }
-            Self::Policy(key) => key.sign(tx),
         }
     }
 }
@@ -265,17 +261,6 @@ impl RelayerWorker {
     #[must_use]
     pub fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
         self.relayer_keypair = Some(RelayerKey::Legacy(keypair));
-        self
-    }
-
-    /// Bind a policy account: result transactions are policy transactions
-    /// from its Address V4, which replaces the address the worker was built
-    /// with so the nonce and the sender agree.
-    #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn with_account(mut self, account: Arc<crate::wallet::PolicyKey>) -> Self {
-        self.relayer_address = account.address();
-        self.relayer_keypair = Some(RelayerKey::Policy(account));
         self
     }
 

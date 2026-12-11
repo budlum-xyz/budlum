@@ -1,4 +1,5 @@
-//! WIRING: unwired - `verify_chain` is reached only through unwired `adapter.rs` and `evm/verify.rs`.
+//! WIRING: library - `verify_chain` is reached through the receipt check the
+//! relayer binary runs.
 //!
 //! Minimal Ethereum block header decode + chain-link + N-confirmation finality.
 //!

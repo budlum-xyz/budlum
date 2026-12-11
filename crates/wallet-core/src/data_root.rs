@@ -1,5 +1,8 @@
 //! The B.U.D. data keys under a wallet's Data Root.
 //!
+//! WIRING: library - the wallet apps derive their data keys here; the node
+//! derives the same bytes in its own client.
+//!
 //! The same bytes the node's client derives (`src/bud/wallet_data.rs`): a
 //! phone holding the 24 words opens what a desktop sealed, finds the
 //! catalog the chain points to under [`DataRoot::catalog_tag`], and revokes a

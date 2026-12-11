@@ -1424,7 +1424,8 @@ impl Pkcs11PqToken {
     ///
     /// [`CryptoError::KeyGeneration`] when the token lacks the 3.2 mechanism,
     /// refuses the template, or returns a public key of the wrong length.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    /// WIRING: library - the operator provisioning call for a token key; the
+    /// node only opens keys that already exist on the token.
     pub fn generate_key(
         self: &Arc<Self>,
         label: &str,

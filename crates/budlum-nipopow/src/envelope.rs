@@ -29,7 +29,7 @@
 //! mandatory field, any tag mismatch is a typed rejection, never a panic,
 //! never a best-effort repair.
 //!
-//! WIRING: unwired - the codec is the shared container every family adapter will
+//! WIRING: library - the codec is the shared container every family adapter will
 //! emit. It is called from `src/cross_domain/external/` once an adapter depends
 //! on this crate; until then its items are named only by its own tests.
 

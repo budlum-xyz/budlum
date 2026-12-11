@@ -1,4 +1,4 @@
-//! WIRING: unwired - `HotStuff` pacemaker timeout-certificate verifier
+//! WIRING: closed - `HotStuff` pacemaker timeout-certificate verifier
 //! (`verify_hotstuff_timeout_certificate`) awaits its pacemaker view-change intake
 //! door; double-vote equivocation (`verify_hotstuff_equivocation`) is wired via
 //! `IntakeState::adjudicate_hotstuff_equivocation` and `ExternalDomainTx::SubmitFaultProof`.

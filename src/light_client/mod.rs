@@ -1,5 +1,3 @@
-//! WIRING: unwired - `RemoteStateView::verify_for_chain` and `ULP-1` routing await RPC hookup.
-//!
 //! `settlement::app_binding` verifies payment proofs via `LightClient::verify_global_header`,
 //! and the `budlum-light` binary drives header and checkpoint sync.
 //!

@@ -989,14 +989,15 @@ fn measure(root: &Path) -> Result<Outcome, String> {
         if !wired && !declared {
             problems.push(format!(
                 "{rel} exports {} public functions and no production module calls any of \
-                 them. Either wire it up, or add `//! WIRING: unwired - <reason>` to the \
-                 module doc saying why it is here unreached.",
+                 them. Either wire it up, delete it, or declare its class in the module doc: \
+                 `//! WIRING: closed - <reason>` (off in the feature matrix, refusal tested) or \
+                 `//! WIRING: library - <reason>` (a tool, a benchmark or another crate calls it).",
                 fns.len()
             ));
         }
         if wired && declared {
             problems.push(format!(
-                "{rel} declares `WIRING: unwired` and something calls it. The marker is \
+                "{rel} declares a WIRING class and something calls it. The marker is \
                  stale, and a stale marker is worse than none: it tells the next reader \
                  not to look."
             ));

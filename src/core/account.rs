@@ -603,7 +603,7 @@ impl Validator {
         self.has_role(&roles::AI_OPERATOR)
     }
 
-    /// WIRING: unwired - kept as the `AccountState` view of a rule the chain
+    /// WIRING: library - kept as the `AccountState` view of a rule the chain
     /// enforces one layer down. Nothing on any production path calls this.
     ///
     /// The live cross-role sweep is
