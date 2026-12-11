@@ -271,7 +271,6 @@ mod settlement_prod_tests {
     /// A domain authority signature is not authorization from a native account
     /// owner. Exercise the authenticated, bonded settlement transaction door,
     /// including out-of-order commitments that would otherwise be staged.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn poa_authorities_cannot_authorize_canonical_account_nonce_writes() -> Result<(), String> {
         use crate::cross_domain::external::IntakeState;

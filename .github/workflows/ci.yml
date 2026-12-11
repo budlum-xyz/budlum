@@ -91,8 +91,8 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo check --no-default-features --features "pq-ml-dsa wallet-ml-dsa"
-          cargo clippy --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets -- -D warnings
+          cargo check --no-default-features --features pq-ml-dsa
+          cargo clippy --no-default-features --features pq-ml-dsa --all-targets -- -D warnings
   budlum-pq-crypto:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -135,7 +135,7 @@ jobs:
           # signature. `pq-ml-dsa` carries the account policy's ML-DSA-87
           # third, so the crypto module's own tests are the minimum bar for
           # the build an operator selects.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
+          cargo test --no-default-features --features pq-ml-dsa --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
           # Guard against the filter silently matching nothing: a `cargo test`
           # that runs zero tests exits 0 and looks identical to a pass.
           if grep -qE 'running 0 tests' /tmp/mldsa-tests.log; then
@@ -188,13 +188,13 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          # `account_abstraction` is compiled only under `wallet-ml-dsa`.
+          # `account_abstraction` is part of every build.
           # The directory sat unreachable from lib.rs and never compiled at
           # all: invalid Rust was written into it and `cargo check --lib` still
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" \
+          cargo test --no-default-features --features pq-ml-dsa \
             --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
           if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"

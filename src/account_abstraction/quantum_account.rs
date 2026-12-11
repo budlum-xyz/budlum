@@ -793,7 +793,6 @@ mod tests {
     /// on this proposal, with a verifying ML-DSA-87 signature. Every case
     /// below passed the old length check; each is a different way of not
     /// being a guardian vote.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn only_signed_votes_from_distinct_guardians_finalise() {
         use crate::crypto::primitives::WalletKeyPair;

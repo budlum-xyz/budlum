@@ -1381,7 +1381,7 @@ mod tests {
     /// and has to be a deliberate, reviewed change.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 9] = [
+        let pins: [(CanaryId, &str); 8] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",

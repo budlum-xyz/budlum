@@ -30,7 +30,7 @@ struct Outcome {
 /// so `--all-features` cannot build. The helper used to pass it anyway, which
 /// made the documented local gate fail on every tree, including a clean one,
 /// and that is a gate nobody can run. `ci.yml` builds with
-/// `--no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets`,
+/// `--no-default-features --features pq-ml-dsa --all-targets`,
 /// and this list copies that.
 #[must_use]
 pub fn checks() -> [(&'static str, Vec<&'static str>); 2] {
@@ -40,13 +40,13 @@ pub fn checks() -> [(&'static str, Vec<&'static str>); 2] {
             vec!["fmt", "--all", "--", "--check"],
         ),
         (
-            "cargo clippy --no-default-features --features pq-ml-dsa,wallet-ml-dsa \
+            "cargo clippy --no-default-features --features pq-ml-dsa \
              --all-targets -- -D warnings",
             vec![
                 "clippy",
                 "--no-default-features",
                 "--features",
-                "pq-ml-dsa,wallet-ml-dsa",
+                "pq-ml-dsa",
                 "--all-targets",
                 "--",
                 "-D",

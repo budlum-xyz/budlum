@@ -9,7 +9,7 @@
 //! a block holds what 262144 proof bytes hold, 36 signatures. The block of
 //! a thousand claims of the directive needs the STARK backend (phase 3).
 
-#[cfg(all(test, feature = "wallet-ml-dsa"))]
+#[cfg(test)]
 mod aggregation_network_tests {
     use std::sync::Arc;
     use std::time::Duration;

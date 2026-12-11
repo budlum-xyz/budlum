@@ -10,7 +10,6 @@ use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
 use crate::network::proto_conversions::pb;
-use crate::tokenomics::reward_pool::reward_pool_account;
 
 const P: Profile = Profile {
     id: 0,

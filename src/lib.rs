@@ -53,7 +53,6 @@ pub mod unification;
 pub mod validators;
 pub mod web_gateway;
 // The V5 command-line wallet; its keys are ML-DSA-87.
-#[cfg(feature = "wallet-ml-dsa")]
 pub mod wallet;
 
 // The workspace denies `unwrap`/`expect` because a panic in production code

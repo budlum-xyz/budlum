@@ -9,14 +9,12 @@ license = "LicenseRef-PolyForm-Shield-1.0.0"
 
 [features]
 # NIST FIPS 204: ML-DSA-87 is available only as the AuthPolicy/account-policy
-# component. Generic wallet, validator/QC, and application-role paths refuse it.
+# component. Generic wallet, validator, and application-role paths refuse it.
 # The PQ crates are unconditional dependencies for the approved policy and
-# shared verification facade; the compatibility wallet feature is not default.
+# shared verification facade. The command-line wallet signs through the
+# account policy and is part of every build.
 default = ["pq-ml-dsa"]
 pq-ml-dsa = []
-# Compatibility gate for legacy V5/V6 API shapes. Enabling it exposes only
-# inert fail-closed placeholders; it cannot derive, sign, or verify ML-DSA-87.
-wallet-ml-dsa = []
 p2p-mdns = ["libp2p/mdns"]
 # F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
 # Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
@@ -218,26 +216,22 @@ loom = "0.7"
 [[bin]]
 name = "bud"
 path = "src/bin/bud.rs"
-required-features = ["wallet-ml-dsa"]
 
 # The faucet signs V5 (ML-DSA-87) transfers; without the wallet backend it
 # has nothing to sign with, so a `--no-default-features` build leaves it out.
 [[bin]]
 name = "budlum-faucet"
 path = "src/bin/budlum-faucet.rs"
-required-features = ["wallet-ml-dsa"]
 
 # Domain adapters produce verified commitment payloads; these two small
 # transaction clients sign and submit them through the block-only doors.
 [[bin]]
 name = "budlum-domain-producer"
 path = "src/bin/budlum-domain-producer.rs"
-required-features = ["wallet-ml-dsa"]
 
 [[bin]]
 name = "budlum-domain-reporter"
 path = "src/bin/budlum-domain-reporter.rs"
-required-features = ["wallet-ml-dsa"]
 
 # The public-service indexer reads the node over JSON-RPC and signs nothing, so it
 # needs no feature. It is registered by name so a build or a package listing
@@ -277,7 +271,7 @@ path = "benches/single_node/internal_pipeline_tps.rs"
 [[test]]
 name = "agg_devnet"
 path = "tests/aggregation/agg_devnet.rs"
-required-features = ["agg-native-backend", "wallet-ml-dsa"]
+required-features = ["agg-native-backend"]
 
 # A dudect style timing-safe regression test. With harness=false,
 # `cargo bench --bench timing_safe` runs on the stable toolchain; it is a CI gate.
@@ -312,7 +306,6 @@ harness = false
 name = "agg_baseline"
 path = "benches/agg_baseline.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Aggregation Phase 2 measurement: the steps the reference programs of the
 # aggregation layer take on the virtual machine, per stage and per tick size.
@@ -321,7 +314,6 @@ required-features = ["wallet-ml-dsa"]
 name = "agg_tick_steps"
 path = "benches/agg_tick_steps.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Aggregation Phase 3 measurement: AggMerge BudAir + BoundKeccakAir proof,
 # StarkBackend recursive MasterProofs (16 / 64 / 256 / 1024 claims), and
@@ -330,7 +322,6 @@ required-features = ["wallet-ml-dsa"]
 name = "agg_phase3_stark"
 path = "benches/agg_phase3_stark.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Phase 4 benchmark: hidden m-of-n multisig Claim::Prog, domain state-transition
 # Claim::Prog, and ClaimedDomainFinalityAdapter MasterProof finality.
@@ -338,13 +329,11 @@ required-features = ["wallet-ml-dsa"]
 name = "agg_phase4_prog"
 path = "benches/agg_phase4_prog.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 [[bench]]
 name = "agg_phase5_pcs"
 path = "benches/agg_phase5_pcs.rs"
 harness = false
-required-features = ["wallet-ml-dsa"]
 
 # Domain throughput/latency benchmarks (criterion.rs)
 [[bench]]

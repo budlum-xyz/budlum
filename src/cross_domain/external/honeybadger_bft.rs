@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::facts::CryptoObserver;
 use crate::domain::types::Hash32;
 
+use super::selftest::{BytePatch, ExpectedRefusal, FaultProbe, RefusalKind};
+
 use super::spec::{
     AdapterDescriptor, AdapterError, AdapterId, ExternalFinalityAdapter, FinalityAttestation,
     FinalityKind, RawConsensusEvidence, TimeUnit, TrustModel, VerificationPolicy,
@@ -195,6 +197,43 @@ impl ExternalFinalityAdapter for HoneyBadgerBftAdapter {
         _observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
         Err(disabled_error())
+    }
+
+    /// The profile is disabled, so every probe must meet the same refusal:
+    /// the consensus rule that says the profile does not verify anything.
+    /// A probe that expected a parse-level refusal would claim the adapter
+    /// still reads the payload, which it does not.
+    fn fault_probes(&self) -> Vec<FaultProbe> {
+        let refused = || ExpectedRefusal::Kind(RefusalKind::ConsensusRule);
+        vec![
+            FaultProbe {
+                name: "refuses any HoneyBadgerBFT evidence version".into(),
+                patch: BytePatch::EvidenceVersion { value: 9 },
+                expect: refused(),
+            },
+            FaultProbe {
+                name: "refuses a foreign HoneyBadgerBFT network".into(),
+                patch: BytePatch::Network {
+                    value: format!("{}-foreign", self.network),
+                },
+                expect: refused(),
+            },
+            FaultProbe {
+                name: "refuses a declared HoneyBadgerBFT height".into(),
+                patch: BytePatch::DeclaredHeight { value: u64::MAX },
+                expect: refused(),
+            },
+            FaultProbe {
+                name: "refuses a declared HoneyBadgerBFT root".into(),
+                patch: BytePatch::DeclaredRoot { value: [0xFE; 32] },
+                expect: refused(),
+            },
+            FaultProbe {
+                name: "refuses an empty HoneyBadgerBFT payload".into(),
+                patch: BytePatch::TruncatePayload { keep: 0 },
+                expect: refused(),
+            },
+        ]
     }
 }
 

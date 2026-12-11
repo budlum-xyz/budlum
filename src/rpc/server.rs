@@ -7482,16 +7482,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -7552,16 +7542,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)

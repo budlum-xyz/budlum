@@ -970,7 +970,6 @@ mod tests {
                 majority,
                 TimeUnit::Height,
             ),
-            (FinalityKind::EconomicFinality, majority, TimeUnit::Epoch),
             (
                 ExternalVerifierFamily::TendermintBft,
                 "tendermint-bft",

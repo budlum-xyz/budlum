@@ -494,7 +494,6 @@ pub(super) fn auth_policy_ml_dsa_sign(
 /// # Errors
 ///
 /// [`PqError`] for an empty or too long context, or an unsupported scheme.
-/// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
 #[cfg(test)]
 pub(super) fn ml_dsa_sign_libcrux(
     scheme: SchemeId,
@@ -641,6 +640,9 @@ macro_rules! ml_dsa_set {
                 Ok(bytes.to_vec())
             }
 
+            /// The second library's signer, for the differential test only:
+            /// production signs through [`sign`] and verifies through both.
+            #[cfg(test)]
             pub(super) fn libcrux_sign(
                 seed: &[u8; 32],
                 message: &[u8],
