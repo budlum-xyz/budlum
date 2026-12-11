@@ -961,8 +961,6 @@ pub struct AccountState {
     /// only once non-empty, so a chain that has never opened a proof task
     /// sees no root change from this field existing.
     pub proof_market: crate::settlement::ProofMarketState,
-    /// Unified cross-domain settlement, payment router, and output-bundle ledger.
-    pub unification: crate::unification::UnificationLedger,
 }
 /// Shared quantum-alarm intake gate for cross-domain message registration doors
 /// (`AccountState::register_relayed_cross_domain_message` and
@@ -1084,7 +1082,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
     /// # Errors
@@ -1158,7 +1155,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         };
         state.load_from_storage()?;
         Ok(state)
@@ -1242,7 +1238,6 @@ impl AccountState {
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -1403,7 +1398,6 @@ impl AccountState {
             // restored rather than started fresh; a snapshot from before the
             // field existed restores as empty, which is what it was.
             proof_market: snapshot.proof_market.clone().unwrap_or_default(),
-            unification: crate::unification::UnificationLedger::default(),
         }
     }
 
@@ -5358,20 +5352,17 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()));
-        match total {
-            Some(total) => total,
-            None => panic!("committed supply arithmetic overflowed u128"),
-        }
+        // The cap bounds every term far below `u128::MAX`; a sum past it
+        // means corrupt state. Reading it as the largest figure leaves no
+        // issuance headroom, which halts minting instead of every node.
+        total.unwrap_or(u128::MAX)
     }
 
+    /// Total BUD currently committed on-chain. Saturates upward: a larger
+    /// figure only ever shrinks the issuance headroom.
     pub fn total_bud_committed(&self) -> u128 {
-        match self
-            .circulating_supply()
-            .checked_add(self.non_liquid_committed_atoms())
-        {
-            Some(total) => total,
-            None => panic!("total committed supply overflowed u128"),
-        }
+        self.circulating_supply()
+            .saturating_add(self.non_liquid_committed_atoms())
     }
 
     /// Total $BUD escrowed as external-domain prover bonds. A
@@ -5616,14 +5607,12 @@ impl AccountState {
         Ok(burned)
     }
 
-    /// The exact next destroyed-supply counter, or a deterministic refusal
-    /// before any value movement. Saturating would record less destruction
-    /// than occurred and reopen issuance headroom.
+    /// The next destroyed-supply counter. The cap keeps it far below
+    /// `u64::MAX`; past it the counter saturates upward, which records at
+    /// least the destruction that occurred and so never reopens issuance
+    /// headroom. A wrapping or clamped-down counter would.
     fn checked_burned_total(&self, amount: u64) -> u64 {
-        match self.burned_total.checked_add(amount) {
-            Some(total) => total,
-            None => panic!("burned-supply counter overflowed u64"),
-        }
+        self.burned_total.saturating_add(amount)
     }
 
     /// Records destroyed BUD in `burned_total`. BUD was issued once;
@@ -5632,10 +5621,9 @@ impl AccountState {
     /// counter is checked: corrupt arithmetic halts loudly rather than
     /// wrapping or silently clamping the supply ledger.
     pub fn record_destroyed(&mut self, amount: u128) {
-        let amount = match u64::try_from(amount) {
-            Ok(amount) => amount,
-            Err(_) => panic!("burned-supply debit overflowed u64"),
-        };
+        // An amount past `u64::MAX` is past the cap: recording the largest
+        // counter keeps the headroom at zero rather than halting the chain.
+        let amount = u64::try_from(amount).unwrap_or(u64::MAX);
         self.burned_total = self.checked_burned_total(amount);
     }
 
@@ -5753,14 +5741,10 @@ impl AccountState {
             // `burn_from` independently checks the global destroyed-supply
             // counter against the same clipped amount.
             let expected_burn = per_year.min(self.get_balance(reserve_addr));
-            let next_total = match total.checked_add(expected_burn) {
-                Some(next) => next,
-                None => panic!("timed-burn total overflowed u64"),
-            };
-            let next_timed_total = match self.timed_burn.total_burned.checked_add(expected_burn) {
-                Some(next) => next,
-                None => panic!("timed-burn counter overflowed u64"),
-            };
+            // Both counters are bounded by the reserve, itself under the
+            // cap; they saturate rather than halt the chain.
+            let next_total = total.saturating_add(expected_burn);
+            let next_timed_total = self.timed_burn.total_burned.saturating_add(expected_burn);
             let burned = self.burn_from(reserve_addr, per_year);
             if burned == 0 {
                 // Reserve exhausted; stop but still advance the year counter so
@@ -6400,7 +6384,6 @@ impl AccountState {
         tree.insert("ai_v1", self.ai_registry.state_root());
         tree.insert("note_v1", self.note_registry.state_root());
         tree.insert("proof_market_v1", self.proof_market.root());
-        tree.insert("unification_v1", self.unification.state_root());
         tree.insert("bns_v1", self.bns_registry.root());
         tree.insert("socialfi_v1", self.nft_registry.root());
         tree.insert("identity_v1", self.identity.root());

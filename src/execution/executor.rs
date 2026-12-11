@@ -2223,41 +2223,12 @@ impl Executor {
                     BudlumError::validation("balance_overflow", "NFT boost creator share overflow")
                 })?;
 
-                // The 84% protocol share goes to burn_reserve (treasury) if set,
-                // Otherwise implicit burn (honest fallback). This makes Treasury/Burn explicit per Constitution
-                // Analysis: "Implicit burn" is CORRECT - the booster's
-                // Balance was already reduced by `amount`, and only `creator_share`
-                // is credited elsewhere. The remaining `protocol_share`
-                // (84%) is effectively burned because it leaves no account balance.
-                // This is equivalent to deducting from booster and not crediting
-                // Anyone - circulating_supply strictly decreases. No fix needed.
-                if protocol_share > 0 {
-                    if let Some(treasury_addr) = state.burn_reserve_address {
-                        let treasury = state.get_or_create(&treasury_addr);
-                        // Checked add for treasury credit
-                        treasury.balance = treasury
-                            .balance
-                            .checked_add(protocol_share)
-                            .ok_or_else(|| {
-                                BudlumError::validation(
-                                    "balance_overflow",
-                                    "Protocol treasury share overflow",
-                                )
-                            })?;
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_treasury = %treasury_addr,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol treasury credited (84%)"
-                        );
-                    } else {
-                        tracing::info!(
-                            nft_id = %nft_id,
-                            protocol_fee = %protocol_share,
-                            "SocialFi: Protocol fee burned (no treasury set, Constitution Treasury/Burn)"
-                        );
-                    }
-                }
+                // The protocol share is destroyed: it leaves the booster and
+                // enters no account, and the destroyed-supply counter records
+                // it so the cap never reopens that much issuance. Crediting it
+                // to a reserve account would pile slashed and protocol value
+                // into a holding that someone can later spend.
+                state.record_destroyed(u128::from(protocol_share));
 
                 tracing::info!(nft_id = %nft_id, creator_reward = %creator_share, protocol_fee = %protocol_share, "SocialFi: Content Boosted");
             }

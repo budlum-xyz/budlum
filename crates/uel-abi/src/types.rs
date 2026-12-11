@@ -361,6 +361,8 @@ pub enum HostError {
     Insufficient(String),
     /// The Universal Call stack is at its limit.
     DepthExceeded,
+    /// The host does not offer this operation.
+    Unsupported(String),
 }
 
 impl fmt::Display for HostError {
@@ -372,6 +374,7 @@ impl fmt::Display for HostError {
             Self::Invalid(m) => write!(f, "invalid: {m}"),
             Self::Insufficient(m) => write!(f, "insufficient: {m}"),
             Self::DepthExceeded => write!(f, "universal call depth exceeded"),
+            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }

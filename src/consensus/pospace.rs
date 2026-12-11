@@ -964,8 +964,8 @@ fn step_delay_chain(mut state: [u8; 32], start_step: u64, count: u64) -> [u8; 32
 
 /// Schedule parameters governing a segmented `PoSpace` delay proof.
 ///
-/// WIRING: Parameter bundle shared by [`evaluate_space_time_delay`],
-/// [`verify_space_time_delay`], and [`crate::unification::UnificationLedger`].
+/// WIRING: Parameter bundle shared by [`evaluate_space_time_delay`] and
+/// [`verify_space_time_delay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceTimeDelayParams {
     pub signage_index: u32,
