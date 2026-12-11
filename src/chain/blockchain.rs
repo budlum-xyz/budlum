@@ -10578,6 +10578,24 @@ impl Blockchain {
             .validators
             .iter()
             .any(|v| !v.bls_public_key.is_empty() || !v.lane_key.is_empty());
+        // The LDF certificate of a checkpoint as the canonical chain carries
+        // it: in the body of a block after the checkpoint and no later than
+        // `through` (the checkpoint whose table is being derived, so a block
+        // above it never counts). Every node reads the same blocks, so every
+        // node derives
+        // the same table. A certificate this node merely received over gossip
+        // is not an input: a node that held one and a node that did not used
+        // to derive different seat tables for the same checkpoint and refuse
+        // each other's finality certificates.
+        let carried_certificate = |checkpoint: u64, through: u64| {
+            (checkpoint.saturating_add(1)..=through).find_map(|at| {
+                block_at(at)?
+                    .ldf_certificate
+                    .as_deref()
+                    .filter(|certificate| certificate.subject.height == checkpoint)
+                    .cloned()
+            })
+        };
         let record_at = |height: u64,
                          active_table: &CommitteeTable|
          -> Option<crate::validators::committee::SeatParticipation> {
@@ -10587,14 +10605,14 @@ impl Blockchain {
             if record.checkpoint != expected_cp {
                 return None;
             }
-            if let Some(ldf) = self.get_ldf_certificate(expected_cp) {
+            if let Some(ldf) = carried_certificate(expected_cp, checkpoint_height) {
                 let cp_block = block_at(expected_cp)?;
                 if ldf.block_hash_hex() != cp_block.hash {
                     return None;
                 }
-                // Only certificates that verified at import are kept, so the
-                // lane A signers are authenticated; the ones outside this
-                // snapshot hold no seat here.
+                // A carried certificate verified when its block was
+                // imported, so the lane A signers are authenticated; the ones
+                // outside this snapshot hold no seat here.
                 let signers: Vec<usize> = ldf
                     .lane_a
                     .iter()
@@ -15339,6 +15357,131 @@ mod bond_and_reorg_tests {
         assert_eq!(
             table.version, 0,
             "producer bitmap without a verified LDF certificate must never hand over seats"
+        );
+    }
+
+    #[test]
+    fn seat_table_reads_only_certificates_the_chain_carries() {
+        let chain_id = 45262;
+        let interval =
+            crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
+        let validators = (1u8..=8)
+            .map(|byte| crate::chain::finality::ValidatorEntry {
+                address: Address::from([byte; 32]),
+                stake: 1_000,
+                bls_public_key: vec![byte; 96],
+                pop_signature: Vec::new(),
+                lane_key: vec![byte; 32],
+            })
+            .collect();
+        let snapshot = ValidatorSetSnapshot::new(0, validators);
+        let empty = crate::validators::committee::SeatBitmap::new(32);
+        let certificate_for = |checkpoint: &crate::core::block::Block| {
+            let block_hash: [u8; 32] = hex::decode(&checkpoint.hash)
+                .expect("hex block hash")
+                .try_into()
+                .expect("32-byte block hash");
+            LdfCertificate {
+                subject: crate::consensus::ldf::certificate::CheckpointSubject {
+                    chain_id,
+                    height: checkpoint.index,
+                    block_hash,
+                    lock_hash: [0; 32],
+                    state_root: [0; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+                    policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+                },
+                // Nobody in lane A signed: every seat of the round is lost.
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            }
+        };
+        let build = |carry: bool| {
+            let mut bc = Blockchain::new(
+                std::sync::Arc::new(crate::consensus::PoWEngine::new(0)),
+                None,
+                chain_id,
+                None,
+            );
+            let mut certificates = BTreeMap::new();
+            for height in 1..=interval * 4 + 1 {
+                let mut block = crate::core::block::Block::new_with_chain_id(
+                    height,
+                    "0".repeat(64),
+                    Vec::new(),
+                    chain_id,
+                );
+                block.epoch = 0;
+                if height == interval * 2 || height == interval * 3 {
+                    block.seat_participation =
+                        Some(crate::validators::committee::SeatParticipation {
+                            checkpoint: height - interval,
+                            seats: empty.clone(),
+                        });
+                }
+                if height == interval || height == interval * 2 {
+                    certificates.insert(height, certificate_for(&block));
+                }
+                if carry {
+                    if let Some(certificate) = height
+                        .checked_sub(1)
+                        .and_then(|checkpoint| certificates.get(&checkpoint))
+                    {
+                        block.ldf_certificate = Some(Box::new(certificate.clone()));
+                    }
+                }
+                bc.chain.push(block);
+            }
+            (bc, certificates)
+        };
+
+        // A node that received both certificates over gossip and a node that
+        // did not derive the same table when no block carries them.
+        let (mut gossiped, certificates) = build(false);
+        let (silent, _) = build(false);
+        let without = silent
+            .derive_seat_table_for_checkpoint(0, interval * 4, &snapshot, None)
+            .unwrap();
+        gossiped.verified_ldf_certificates = certificates.clone();
+        let with = gossiped
+            .derive_seat_table_for_checkpoint(0, interval * 4, &snapshot, None)
+            .unwrap();
+        assert_eq!(without.version, 0);
+        assert_eq!(
+            with, without,
+            "a certificate held only in the local gossip cache must not move a seat"
+        );
+
+        // Once blocks carry the certificates every node hands over the same
+        // seats, whatever its gossip cache holds.
+        let (carried, _) = build(true);
+        let (mut carried_and_gossiped, _) = build(true);
+        carried_and_gossiped.verified_ldf_certificates = certificates;
+        let handed_over = carried
+            .derive_seat_table_for_checkpoint(0, interval * 4, &snapshot, None)
+            .unwrap();
+        assert_eq!(handed_over.version, interval * 3);
+        assert_eq!(
+            carried_and_gossiped
+                .derive_seat_table_for_checkpoint(0, interval * 4, &snapshot, None)
+                .unwrap(),
+            handed_over
+        );
+
+        // A certificate carried above the derived checkpoint is not an input
+        // to that checkpoint's table.
+        let (mut late, _) = build(true);
+        let moved = late.chain[usize::try_from(interval * 2 + 1).unwrap()]
+            .ldf_certificate
+            .take();
+        assert!(moved.is_some());
+        late.chain[usize::try_from(interval * 4 + 1).unwrap()].ldf_certificate = moved;
+        assert_eq!(
+            late.derive_seat_table_for_checkpoint(0, interval * 4, &snapshot, None)
+                .unwrap()
+                .version,
+            0
         );
     }
 
