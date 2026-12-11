@@ -48,6 +48,10 @@ const IDENTIFIERS: &[&str] = &[
     "bud_storageOpenDeal",
     "bud_storageRegisterManifest",
     "bud_storageQrFeedPreview",
+    // The removed storage role (`RoleId(5)` is retired, never reissued).
+    "STORAGE_OPERATOR",
+    "bond_storage_operator",
+    "register_storage_operator",
 ];
 
 /// Forbidden paths, each anchored at the repository root (`root.join`), so the

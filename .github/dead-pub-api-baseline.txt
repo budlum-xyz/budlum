@@ -72,7 +72,6 @@ src/core/account.rs:effective_stake
 src/core/account.rs:init_genesis
 src/core/account.rs:is_ai_operator
 src/core/account.rs:is_consensus_validator
-src/core/account.rs:is_storage_operator
 src/core/account.rs:remove_role
 src/core/account.rs:save_to_storage
 src/core/account.rs:slash_all_roles

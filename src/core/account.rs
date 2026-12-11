@@ -535,7 +535,6 @@ pub struct Validator {
     /// Multi-role architecture: tracks which roles this validator has bonded for.
     /// A single validator can simultaneously serve as:
     /// - VALIDATOR (`RoleId` 1): consensus block production + finality
-    /// - `STORAGE_OPERATOR` (`RoleId` 5): B.U.D. storage verification
     /// - `AI_OPERATOR` (`RoleId` 8): AI inference layer AI compute provider
     ///
     /// Cross-role slashing: slashing any role jails ALL roles.
@@ -568,7 +567,7 @@ impl Validator {
         }
     }
 
-    /// Add a role to this validator (e.g. `STORAGE_OPERATOR`, `AI_OPERATOR`).
+    /// Add a role to this validator (e.g. `AI_OPERATOR`).
     /// Returns true if the role was newly added, false if already present.
     pub fn add_role(&mut self, role: RoleId) -> bool {
         self.roles.insert(role)
@@ -590,12 +589,6 @@ impl Validator {
     #[must_use]
     pub fn is_consensus_validator(&self) -> bool {
         self.has_role(&roles::VALIDATOR)
-    }
-
-    /// Check if this validator is a B.U.D. storage operator.
-    #[must_use]
-    pub fn is_storage_operator(&self) -> bool {
-        self.has_role(&roles::STORAGE_OPERATOR)
     }
 
     /// Check if this validator is an AI inference layer compute provider.
@@ -1881,24 +1874,10 @@ impl AccountState {
         self.bond_independent_role(address, crate::registry::role::roles::PROVER, amount)
     }
 
-    /// Bond `amount` into the `STORAGE_OPERATOR` role (permissionless).
-    /// Used for B.U.D. operator reward eligibility and the removed legacy active-operators query.
-    pub fn bond_storage_operator(
-        &mut self,
-        address: &Address,
-        amount: u64,
-    ) -> Result<u64, crate::registry::RegistryError> {
-        self.bond_independent_role(
-            address,
-            crate::registry::role::roles::STORAGE_OPERATOR,
-            amount,
-        )
-    }
-
     /// Begin unbonding an independently-debited role bond (`RELAYER`,
-    /// `PROVER`, `STORAGE_OPERATOR`).
+    /// `PROVER`, or a retired role a bond was recorded under).
     ///
-    /// `bond_relayer` / `bond_prover` / `bond_storage_operator` each debit the
+    /// `bond_relayer` / `bond_prover` each debit the
     /// Account balance and register the bond, and `bond_relayer` documents that
     /// The bond "remains locked but slashable until the relayer begins
     /// Unbonding". There was no path that begins unbonding: no `ChainCommand`,
@@ -2024,9 +2003,11 @@ impl AccountState {
     fn ensure_withdrawable_role(role: crate::registry::role::RoleId) -> Result<(), String> {
         use crate::registry::role::roles;
         match role {
+            // A bond recorded under a retired id before its role was removed
+            // stays withdrawable: retiring a role must not confiscate it.
+            r if roles::RETIRED.contains(&r) => Ok(()),
             roles::RELAYER
             | roles::PROVER
-            | roles::STORAGE_OPERATOR
             | roles::VERIFIER
             | roles::AI_VERIFIER
             | roles::ATTESTER
@@ -2093,9 +2074,10 @@ impl AccountState {
         role: crate::registry::role::RoleId,
         amount: u64,
     ) -> Result<u64, crate::registry::RegistryError> {
-        // STORAGE_OPERATOR (5) and CONTENT_VALIDATOR (9) are reserved ids: the
-        // validator who stores content is the validator .
-        if role == crate::registry::role::roles::STORAGE_OPERATOR
+        // A retired id (5, the removed storage role) and CONTENT_VALIDATOR (9)
+        // are refused: content is stored and checked by the validators
+        // themselves.
+        if crate::registry::role::roles::RETIRED.contains(&role)
             || role == crate::registry::role::roles::CONTENT_VALIDATOR
         {
             return Err(crate::registry::RegistryError::UnsupportedRole { role });

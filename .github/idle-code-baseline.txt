@@ -367,7 +367,6 @@ src/consensus/pow.rs	struct	PoWConfig
 src/core/account.rs	const	MAX_BLOCK_REWARD
 src/core/account.rs	const	MIN_BLOCK_REWARD
 src/core/account.rs	fn	add_role
-src/core/account.rs	fn	bond_storage_operator
 src/core/account.rs	fn	circulating_supply
 src/core/account.rs	fn	clear_dirty
 src/core/account.rs	fn	dirty_account_count
@@ -378,7 +377,6 @@ src/core/account.rs	fn	has_role
 src/core/account.rs	fn	init_genesis
 src/core/account.rs	fn	is_consensus_validator
 src/core/account.rs	fn	is_ai_operator
-src/core/account.rs	fn	is_storage_operator
 src/core/account.rs	fn	process_timed_burn
 src/core/account.rs	fn	process_timed_burn_at_time
 src/core/account.rs	fn	process_unbonding
@@ -653,7 +651,6 @@ src/registry/permissionless.rs	fn	add_stake
 src/registry/permissionless.rs	fn	begin_unbonding_with_delay
 src/registry/permissionless.rs	fn	is_active_ai_verifier
 src/registry/permissionless.rs	fn	is_active_prover
-src/registry/permissionless.rs	fn	register_storage_operator
 src/registry/permissionless.rs	fn	registrations_as_seq
 src/registry/poa_compliance.rs	enum	ComplianceAction
 src/registry/poa_compliance.rs	enum	PoaComplianceError
