@@ -93,7 +93,7 @@ pub enum CanaryId {
 pub enum AlarmLevel {
     /// No classical curve has fallen.
     Clear,
-    /// Kiragi: a 192-bit curve fell. Profiles warn; TEE shortcuts close.
+    /// Kiragi: a 192-bit curve fell. Profiles warn; classical messages wait.
     Watch,
     /// Don: a 224-bit curve fell. Classical-backed domains take no new messages.
     Restrict,
@@ -844,8 +844,6 @@ pub struct QuantumAlarmView {
     pub pending_commits: usize,
     /// The pinned digest of the canary set.
     pub canary_set_digest: String,
-    /// Whether TEE shortcuts are open.
-    pub tee_shortcuts_open: bool,
     /// The intake rule for classical-class messages: open, wait or stopped.
     pub classical_intake: &'static str,
     /// Whether finality still needs the BLS certificate.
@@ -856,9 +854,7 @@ impl CanaryBook {
     /// The alarm as the RPC shows it.
     #[must_use]
     pub fn view(&self) -> QuantumAlarmView {
-        use super::alarm_effects::{
-            bls_required_for_finality, classical_intake, tee_shortcuts_open, ClassicalIntake,
-        };
+        use super::alarm_effects::{bls_required_for_finality, classical_intake, ClassicalIntake};
         QuantumAlarmView {
             level: self.alarm.level().name(),
             kinds: self.alarm.kinds().iter().map(|k| k.name()).collect(),
@@ -875,7 +871,6 @@ impl CanaryBook {
                 .collect(),
             pending_commits: self.pending.len(),
             canary_set_digest: hex::encode(genesis_digest()),
-            tee_shortcuts_open: tee_shortcuts_open(&self.alarm),
             classical_intake: match classical_intake(&self.alarm) {
                 ClassicalIntake::Open => "open",
                 ClassicalIntake::Wait(_) => "wait",

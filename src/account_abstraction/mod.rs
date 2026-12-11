@@ -4,7 +4,7 @@
 //!
 //! This directory was never declared in `lib.rs`, so none of its five files
 //! compiled. That was measured, not guessed: invalid Rust was written into
-//! `threshold_mldsa.rs` and `cargo check --lib` still passed. Because it did
+//! one of them and `cargo check --lib` still passed. Because it did
 //! not compile, neither clippy nor the gates nor the tests were looking at this
 //! code; the three "verification" functions inside were in no position to
 //! refuse anything, and nobody had noticed.
@@ -24,15 +24,7 @@ pub mod auth_policy;
 pub mod private_transfer_auth;
 pub mod quantum_account;
 pub mod registry;
-pub mod tee_attestation;
-pub mod threshold_mldsa;
 
 pub use private_transfer_auth::{PrivateTransferAuth, PrivateTransferError, PrivateTransferGates};
 pub use quantum_account::{BftGuardianFinality, GuardianVote, QuantumAccount, RecoveryProposal};
 pub use registry::{QuantumAccountRegistry, QuantumAccountRegistryError};
-pub use tee_attestation::{
-    TeeAttestation, TeeBackendKind, TeeError, TeeGates, TeeRuntime, TeeRuntimeStatus,
-};
-pub use threshold_mldsa::{
-    MultisigAuthorization, MultisigPolicy, OwnerSignature, ThresholdError, ThresholdGates,
-};

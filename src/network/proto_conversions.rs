@@ -3432,7 +3432,7 @@ mod tests {
 
         // Wire decode must reject oversized owners and signatures before
         // allocating a domain transaction.
-        let max_owners = crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS;
+        let max_owners = crate::core::transaction::MAX_V6_THRESHOLD_OWNERS;
         let mut oversized_sigs = pb::ProtoTransaction::from(&tx);
         oversized_sigs
             .authorization

@@ -61,7 +61,12 @@ pub fn run(root: &Path) -> Result<String, String> {
     let two_path_prod = strip_line_comments(strip_cfg_test(&two_path_raw));
     let limits_prod = strip_line_comments(strip_cfg_test(&limits_raw));
 
-    for token in ["BUD-OBJECT 1", "end commitment=", "encode_text", "decode_text"] {
+    for token in [
+        "BUD-OBJECT 1",
+        "end commitment=",
+        "encode_text",
+        "decode_text",
+    ] {
         if !text_prod.contains(token) {
             problems.push(format!(
                 "`src/bud/text.rs` is missing required BOF-1 text symbol `{token}`."

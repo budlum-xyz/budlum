@@ -197,7 +197,6 @@ mod gates {
     pub mod sources_are_whole;
     pub mod state_recovery_door;
     pub mod suppressions_are_justified;
-    pub mod tee_trust_boundary_is_structural;
     pub mod test_modules_can_see_what_they_test;
     pub mod testnet_runtime_hardening;
     pub mod the_image_builds_what_the_manifest_declares;
@@ -1411,14 +1410,6 @@ const GATES: &[Gate] = &[
         run_log: None,
         run_args: None,
         self_test: gates::zero_address_sender_is_verified::self_test,
-    },
-    Gate {
-        name: "tee-trust-boundary-structural",
-        replaces: None,
-        run: gates::tee_trust_boundary_is_structural::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::tee_trust_boundary_is_structural::self_test,
     },
     Gate {
         name: "test-module-imports",

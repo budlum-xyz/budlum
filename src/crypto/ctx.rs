@@ -76,8 +76,6 @@ pub const TX_V5: &[u8] = b"BDLM/TX/V5";
 pub const TX_V6: &[u8] = b"BDLM/TX/V6";
 /// Guardian vote on a wallet recovery proposal.
 pub const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
-/// TEE attestation binding.
-pub const TEE_V1: &[u8] = b"BDLM/TEE/V1";
 /// Private transfer authorization.
 pub const PRIVATE_TRANSFER_V1: &[u8] = b"BDLM/PRIVATE_TRANSFER/V1";
 /// Key file pairing probe and HSM key binding message.
@@ -164,7 +162,6 @@ pub const EXTRAS: &[&[u8]] = &[
     TX_V5,
     TX_V6,
     GUARDIAN_V1,
-    TEE_V1,
     PRIVATE_TRANSFER_V1,
     KEY_BINDING_V1,
     BRIDGE_V1,

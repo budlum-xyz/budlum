@@ -200,13 +200,13 @@ jobs:
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
             exit 1
           fi
-          # Name the signature-verification locks explicitly. A threshold that
-          # counts the same owner twice, or an attestation that accepts a
-          # digest in place of a signature, must both stay rejected.
+          # Name the signature-verification locks explicitly. Guardian votes
+          # without a signature, a transfer whose amount moves after signing and
+          # bytes in place of a signature must all stay rejected.
           for t in \
-            threshold_mldsa::tests::the_same_owner_signing_twice_does_not_meet_a_threshold_of_two \
-            threshold_mldsa::tests::a_signature_over_another_message_is_refused \
-            tee_attestation::tests::a_digest_in_place_of_a_signature_is_refused \
+            quantum_account::tests::unsigned_vote_records_never_finalise \
+            quantum_account::tests::only_signed_votes_from_distinct_guardians_finalise \
+            private_transfer_auth::tests::arbitrary_bytes_in_place_of_a_signature_are_refused \
             private_transfer_auth::tests::raising_the_amount_after_signing_is_refused; do
             grep -qE "account_abstraction::$t \.\.\. ok" /tmp/aa-tests.log \
               || { echo "ERROR: $t did not run/pass"; exit 1; }

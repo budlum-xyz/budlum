@@ -59,9 +59,6 @@ pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 /// Wire-level owner/signature cap for V6 threshold authorizations.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
 
-const _: [(); MAX_V6_THRESHOLD_OWNERS] =
-    [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
-
 /// The address of a multisig account: the ML-DSA profile, owner set and threshold.
 ///
 /// The address is derived from the set itself. The threshold has to enter the

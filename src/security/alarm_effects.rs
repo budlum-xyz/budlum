@@ -5,15 +5,13 @@
 //! accepts the proof; `Blockchain::handle_finality_cert`
 //! (`src/chain/blockchain.rs`) reads [`bls_required_for_finality`];
 //! `AccountState::register_relayed_cross_domain_message` reads
-//! [`classical_intake`]; `TeeGates::kq_wallet_tee_shortcut`
-//! (`src/account_abstraction/tee_attestation.rs`) reads
-//! [`tee_shortcuts_open`]. Rules are pinned by this file's tests.
+//! [`classical_intake`]. Rules are pinned by this file's tests.
 //!
 //! The levels, from the alarm of `quantum_canary`:
 //!
 //! | Level | Effect |
 //! |---|---|
-//! | Watch (Kiragi) | TEE shortcuts close; a classical-class message waits seven days |
+//! | Watch (Kiragi) | a classical-class message waits seven days |
 //! | Restrict (Don) | a classical-class message is no longer taken at all |
 //! | Isolate (Zemheri) | classical native domains freeze, classical external domains isolate, the BLS half leaves finality |
 //!
@@ -49,12 +47,6 @@ pub fn classical_intake(alarm: &QuantumAlarmState) -> ClassicalIntake {
         AlarmLevel::Watch => ClassicalIntake::Wait(CLASSICAL_MESSAGE_WAIT_BLOCKS),
         AlarmLevel::Restrict | AlarmLevel::Isolate => ClassicalIntake::Stopped,
     }
-}
-
-/// Whether TEE shortcuts stay open. They close at Watch.
-#[must_use]
-pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
-    alarm.level() < AlarmLevel::Watch
 }
 
 /// Whether finality still needs the BLS aggregate next to the two lanes'
@@ -158,10 +150,9 @@ mod tests {
     }
 
     #[test]
-    fn the_levels_set_the_intake_tee_and_bls_rules() {
+    fn the_levels_set_the_intake_and_bls_rules() {
         let clear = alarm_with(&[]);
         assert_eq!(classical_intake(&clear), ClassicalIntake::Open);
-        assert!(tee_shortcuts_open(&clear));
         assert!(bls_required_for_finality(&clear));
 
         let watch = alarm_with(&[CanaryId::Ecc192]);
@@ -169,12 +160,10 @@ mod tests {
             classical_intake(&watch),
             ClassicalIntake::Wait(CLASSICAL_MESSAGE_WAIT_BLOCKS)
         );
-        assert!(!tee_shortcuts_open(&watch));
         assert!(bls_required_for_finality(&watch));
 
         let restrict = alarm_with(&[CanaryId::Ecc224]);
         assert_eq!(classical_intake(&restrict), ClassicalIntake::Stopped);
-        assert!(!tee_shortcuts_open(&restrict));
         assert!(bls_required_for_finality(&restrict));
 
         let isolate = alarm_with(&[CanaryId::EccK1]);
