@@ -8,7 +8,7 @@
 //! the signer key and any multisig authorization: the signing hash alone is not enough, since it
 //! does not cover the signature and a forged signature over the same body must miss) together
 //! with the commitment of the scheme status registry the verdict was made under. A status change (a family moved to `Disabled` by
-//! the Frost Alarm, for example) changes the commitment, so an entry made before it can never be
+//! the quantum canary alarm, for example) changes the commitment, so an entry made before it can never be
 //! hit after it. Only accepted authorizations are stored: a refusal is never cached, so a cache
 //! hit can only repeat a verification that really succeeded, and an eviction costs one
 //! re-verification and nothing else.

@@ -748,8 +748,8 @@ pub struct AccountState {
     /// The scheme and suite statuses of this chain.
     ///
     /// Consensus state: every signature check that decides a block or a
-    /// transaction reads it (`crypto::pq::verify_in`), so a family the Frost
-    /// Alarm deprecated or disabled stops verifying in the same block on every
+    /// transaction reads it (`crypto::pq::verify_in`), so a family the quantum
+    /// canary alarm deprecated or disabled stops verifying in the same block on every
     /// node. Persisted through the snapshot's schema-11 field; the state root
     /// folds its commitment only when it differs from genesis, on the
     /// identity pattern, so every chain that never moved a status keeps the

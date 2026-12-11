@@ -293,7 +293,7 @@ pub struct Blockchain {
     pub pq_source: crate::domain::PqCanonicalSource,
     /// The scheme and suite statuses of this chain. A fresh
     /// chain holds the genesis statuses of the scheme table; the only sources
-    /// that move a status are the Frost Alarm, a forward-dated protocol
+    /// that move a status are the quantum canary alarm, a forward-dated protocol
     /// decision at its cutoff height and, for `Reserved -> Active`,
     /// governance (`crypto::scheme`).
     /// Signature checks that run on behalf of the chain read it through

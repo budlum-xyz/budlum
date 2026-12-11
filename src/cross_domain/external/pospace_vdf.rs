@@ -30,7 +30,7 @@
 //! 5. **Post-quantum farmer / timelord signage (`disabled signature profile`)**: verified under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`] when present and strictly
 //!    mandatory whenever `pinned.require_pq_attestation` is true (including all
-//!    CRQC Frost Alarm deployments).
+//!    quantum canary alarm deployments).
 //! 6. **Double-signage equivocation verifier**:
 //!    [`verify_double_signage_equivocation`] cryptographically verifies a
 //!    farmer or timelord signing two distinct block hashes at the exact same

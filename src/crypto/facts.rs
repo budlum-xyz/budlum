@@ -8,7 +8,7 @@
 //! Neither is a score. `crypto_facts` says which schemes were seen and how
 //! often, `quantum_class` says which assumption family the weakest of them
 //! rests on. What a reader makes of a classical-backed domain is theirs to
-//! decide; the Frost Alarm is what changes the chain's own reaction.
+//! decide; the quantum canary alarm is what changes the chain's own reaction.
 
 use serde::{Deserialize, Serialize};
 

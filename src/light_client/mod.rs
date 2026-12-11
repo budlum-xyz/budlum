@@ -61,9 +61,9 @@ pub struct UniversalRoutePolicy {
     pub max_outflow_bps: u16,
     /// Minimum verified security weight required on every traversed domain.
     pub min_security_weight: u64,
-    /// Whether the settlement hub's CRQC Frost Alarm emergency gate is active.
+    /// Whether the settlement hub's quantum canary alarm gate is active.
     pub crqc_alarm_active: bool,
-    /// Require every traversed domain to hold post-quantum attestation under Frost Alarm.
+    /// Require every traversed domain to hold post-quantum attestation under the canary alarm.
     pub require_pq_on_crqc_alarm: bool,
     /// Optional caller-pinned `ULP-1` domain-set Merkle root.
     ///
@@ -882,7 +882,7 @@ impl LightClient {
     /// Verification complexity is `O(1)` STARK verification plus `O(log C)`
     /// claim-inclusion checks and `O(hops * log D)` domain-inclusion checks,
     /// independent of the total claim set `C` and external domain count `D`.
-    /// Under an active CRQC Frost Alarm emergency (`policy.crqc_alarm_active`),
+    /// Under an active quantum canary alarm (`policy.crqc_alarm_active`),
     /// any route traversing a domain without verified post-quantum security is
     /// rejected fail-closed before acceptance.
     ///
@@ -892,7 +892,7 @@ impl LightClient {
     ///
     /// Returns [`LightClientError`] if checkpoint trust binding, global-header
     /// opening, `ULP-1` proof verification, domain Merkle inclusion, hop
-    /// continuity, cycle prevention, outflow ceiling (`<= 25%`), or Frost Alarm
+    /// continuity, cycle prevention, outflow ceiling (`<= 25%`), or the canary alarm
     /// post-quantum policy fails.
     pub fn verify_multi_hop_light_route(
         &self,
@@ -1067,7 +1067,7 @@ impl LightClient {
                 post_quantum_clean &= endpoint_pq;
                 if policy.crqc_alarm_active && policy.require_pq_on_crqc_alarm && !endpoint_pq {
                     return Err(LightClientError::VerificationFailed(format!(
-                        "ULP-1 Frost Alarm refused non-PQ domain {} ({:?})",
+                        "canary alarm refused non-PQ domain {} ({:?})",
                         endpoint.domain_id, endpoint.kind
                     )));
                 }
@@ -2143,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn ulp_v1_multi_domain_scaling_and_multi_hop_frost_alarm_and_outflow_enforcement() {
+    fn ulp_v1_multi_domain_scaling_and_multi_hop_canary_alarm_and_outflow_enforcement() {
         use std::time::Instant;
 
         use crate::aggregation::universal_light_proof::{
@@ -2419,7 +2419,7 @@ mod tests {
         let proof = |id: u32| prove_ulp_domain_inclusion(&sorted6, id).unwrap();
 
         // 1. 2-hop post-quantum-clean route (BitcoinSpv -> SuccinctRecursive -> PoSpaceVdf)
-        //    succeeds even under active CRQC Frost Alarm (`strict_value(true)`).
+        //    succeeds even under an active canary alarm (`strict_value(true)`).
         let pq_route = UniversalLightPacket {
             ulp_bundle: bundle6.clone(),
             expected_program_hash: prog_hash,
@@ -2454,7 +2454,7 @@ mod tests {
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
                 &registry,
             )
-            .expect("PQ-clean multi-hop route passes under Frost Alarm");
+            .expect("PQ-clean multi-hop route passes under the canary alarm");
         println!(
             "ULP_METRIC multi_hop=3_domains_2_hops verify_us={} cumulative_bps={} pq_clean={}",
             t_hop.elapsed().as_micros(),
@@ -2469,7 +2469,7 @@ mod tests {
 
         // 2. Classical hop (EthereumSync domain 4, pq_attested = false) succeeds in
         //    peacetime (`strict_value(false)`) with `post_quantum_clean == false`,
-        //    and FAILS CLOSED under Frost Alarm (`strict_value(true)`).
+        //    and FAILS CLOSED under the canary alarm (`strict_value(true)`).
         let mixed_route = UniversalLightPacket {
             ulp_bundle: bundle6.clone(),
             expected_program_hash: prog_hash,
@@ -2503,7 +2503,7 @@ mod tests {
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
                 &registry,
             )
-            .expect("mixed route passes when Frost Alarm is inactive");
+            .expect("mixed route passes when the canary alarm is inactive");
         assert!(!peacetime.post_quantum_clean);
         let alarm_err = client
             .verify_multi_hop_light_route(
@@ -2514,8 +2514,8 @@ mod tests {
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
                 &registry,
             )
-            .expect_err("Frost Alarm must reject non-PQ hop fail-closed");
-        assert!(alarm_err.to_string().contains("Frost Alarm"));
+            .expect_err("the canary alarm must reject a non-PQ hop fail-closed");
+        assert!(alarm_err.to_string().contains("canary alarm"));
 
         // 3. Exceeding 25% outflow ceiling (2_501 bps) is rejected fail-closed.
         let mut over_cap = pq_route.clone();
@@ -2686,7 +2686,7 @@ mod tests {
                 &UniversalRoutePolicy::strict_value(true),
                 &registry,
             )
-            .expect("header-anchored strict_value route succeeds under Frost Alarm");
+            .expect("header-anchored strict_value route succeeds under the canary alarm");
         assert_eq!(verified_anchored.origin_domain, 1);
         assert_eq!(verified_anchored.terminal_domain, 3);
         assert_eq!(verified_anchored.cumulative_outflow_bps, 2_500);

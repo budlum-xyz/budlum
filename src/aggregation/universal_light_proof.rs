@@ -157,10 +157,10 @@ impl UlpDomainKind {
     }
 
     /// Returns whether a domain of this consensus family remains sound under an
-    /// active CRQC Frost Alarm emergency given whether it carried a verified
+    /// active quantum canary alarm given whether it carried a verified
     /// verified, approved post-quantum or hash-STARK attestation.
     ///
-    /// Every family fails closed under Frost Alarm unless `pq_attested` is
+    /// Every family fails closed under the canary alarm unless `pq_attested` is
     /// `true`: hash-work, recursive hash-STARK, validity-rollup, and hybrid
     /// committee domains (`TendermintBft`, `EthereumSync`,
     /// `DagBft`, `BasedPreconf`, `TonCatchain`, `StellarScp`, `RestakingAvs`,
