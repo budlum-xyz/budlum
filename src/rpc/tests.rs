@@ -4301,7 +4301,12 @@ mod rpc_tests {
                     &old_key,
                     new_rec.clone(),
                     &atts,
-                    (crate::core::transaction::DEFAULT_CHAIN_ID, 10, &vkeys),
+                    (
+                        crate::core::transaction::DEFAULT_CHAIN_ID,
+                        10,
+                        &vkeys,
+                        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+                    ),
                 )
                 .unwrap();
             bc.state.bud.ack_all(&new_key);

@@ -85,6 +85,7 @@ pub fn verify_compute_without_seeing(
     model: &AiModelSpec,
     program_and_pi: Option<(&[u64], &ExecutionPublicInputs)>,
     current_epoch: u64,
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<ExecutionVerifyReport, String> {
     if !crate::ai::FULL_AI_STARK_VERIFICATION_LIVE {
         return Err("ComputeWithoutSeeing is closed until the AI proof opening gates pass".into());
@@ -120,7 +121,7 @@ pub fn verify_compute_without_seeing(
     bundle
         .permit
         .consent_proof
-        .verify(deletion_set, &bundle.manifest, current_epoch)
+        .verify(deletion_set, &bundle.manifest, current_epoch, schemes)
         .map_err(|err| format!("ComputeWithoutSeeing consent denied: {err:?}"))?;
 
     let report = verify_execution_proof_full(
@@ -292,15 +293,24 @@ mod tests {
         // authorization. A real owner signature over another scope cannot
         // open this door.
         assert_eq!(
-            bundle
-                .permit
-                .consent_proof
-                .verify(&deletions, &manifest, 1_000),
+            bundle.permit.consent_proof.verify(
+                &deletions,
+                &manifest,
+                1_000,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
             Err(SealBudError::ConsentDenied)
         );
         for inputs in [Some((program.as_slice(), &pi)), None] {
-            let err = verify_compute_without_seeing(&bundle, &deletions, &model, inputs, 1_000)
-                .expect_err("gated blind compute must not authorize access");
+            let err = verify_compute_without_seeing(
+                &bundle,
+                &deletions,
+                &model,
+                inputs,
+                1_000,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            )
+            .expect_err("gated blind compute must not authorize access");
             assert!(err.contains("closed"), "{err}");
         }
 
@@ -323,6 +333,7 @@ mod tests {
             &model,
             Some((&program, &pi)),
             1_000,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .is_err());
     }

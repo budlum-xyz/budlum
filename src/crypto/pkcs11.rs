@@ -1572,7 +1572,7 @@ impl HsmPqKey for Pkcs11PqKey {
         };
         // A token that returns a signature its own public key does not accept
         // is faulty or lying; nothing downstream sees that signature.
-        crate::crypto::pq::verify(
+        crate::crypto::pq::verify_mathematics(
             self.algorithm.scheme(),
             &self.public_key,
             payload,

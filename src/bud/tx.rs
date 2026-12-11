@@ -361,6 +361,7 @@ pub fn apply(
         (crate::core::transaction::DEFAULT_CHAIN_ID, epoch),
         &std::collections::BTreeMap::new(),
         None,
+        &crate::crypto::scheme::SchemeStatusRegistry::refusing_all(),
     )
 }
 
@@ -384,6 +385,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
     (chain_id, epoch): (u64, u64),
     validator_keys: &std::collections::BTreeMap<Address, Vec<u8>>,
     verified_nft_owner: Option<Address>,
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<Applied, RegistryError> {
     match tx {
         BudTx::RegisterObject {
@@ -459,7 +461,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
                 &old_object,
                 new_record,
                 &attestations,
-                (chain_id, epoch, validator_keys),
+                (chain_id, epoch, validator_keys, schemes),
             )
             .map(Applied::Replaced),
         BudTx::PayFallbackView {
@@ -623,6 +625,7 @@ mod tests {
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
                 &empty_keys,
                 Some([2; 32]),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Ok(Applied::Bound)
         );
@@ -660,6 +663,7 @@ mod tests {
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 3),
                 &empty_keys,
                 Some([1; 32]),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Ok(Applied::Bound)
         );
@@ -794,6 +798,7 @@ mod tests {
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
                 &keys,
                 bob_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(RegistryError::NotAuthorized)
         );
@@ -811,6 +816,7 @@ mod tests {
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
                 &keys,
                 unminted_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(RegistryError::NotAuthorized)
         );
@@ -828,6 +834,7 @@ mod tests {
                 (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
                 &keys,
                 alice_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Ok(Applied::Bound)
         );

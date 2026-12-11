@@ -3551,7 +3551,12 @@ impl BudRegistry {
         old_key: &ObjectKey,
         new_record: ObjectRecord,
         attestations: &[super::replace::ReplaceAttestation],
-        (chain_id, epoch, validator_keys): (u64, u64, &BTreeMap<Address, Vec<u8>>),
+        (chain_id, epoch, validator_keys, schemes): (
+            u64,
+            u64,
+            &BTreeMap<Address, Vec<u8>>,
+            &crate::crypto::scheme::SchemeStatusRegistry,
+        ),
     ) -> Result<ObjectKey, RegistryError> {
         let (sender, proposer_stake) = proposer;
         if self.tombstones.contains_key(old_key) {
@@ -3594,6 +3599,7 @@ impl BudRegistry {
             (&old_entry.record, &new_record),
             (&pg_full, validator_keys),
             attestations,
+            schemes,
         )
         .map_err(RegistryError::BadReplacement)?;
 
@@ -7138,6 +7144,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7288,6 +7295,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     11,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7312,6 +7320,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     12,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7370,6 +7379,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7465,6 +7475,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7524,6 +7535,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7586,6 +7598,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7651,6 +7664,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7737,6 +7751,7 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 1,
                 &validator_keys,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
         )
         .unwrap();
@@ -7788,6 +7803,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7807,6 +7823,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     2,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             ),
             Err(RegistryError::BadReplacement(
@@ -7855,6 +7872,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -7914,6 +7932,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -8544,6 +8563,7 @@ mod tests {
                 crate::core::transaction::DEFAULT_CHAIN_ID,
                 epoch,
                 &replace_keys(),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
         )
     }

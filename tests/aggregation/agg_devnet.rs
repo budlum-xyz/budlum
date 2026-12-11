@@ -303,7 +303,10 @@ fn a_devnet_with_the_aggregation_layer_on_carries_policy_transfers() {
         tx.chain_id = CHAIN;
         tx.sign_v9(&mut sender.signer, 0, &[0u8; 32])
             .expect("the account signs");
-        assert!(tx.verify(), "the account signs a valid policy transaction");
+        assert!(
+            tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),
+            "the account signs a valid policy transaction"
+        );
         let payload = serde_json::to_value(&tx).expect("transaction json");
         node.rpc("bud_sendRawTransaction", &json!([payload]))
             .unwrap_or_else(|e| {

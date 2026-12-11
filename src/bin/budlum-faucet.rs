@@ -1532,7 +1532,7 @@ mod tests {
             budlum_core::core::transaction::SIGNATURE_VERSION_V9
         );
         assert_eq!(tx.from, key.address());
-        assert!(tx.verify());
+        assert!(tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()));
         let after = budlum_core::wallet::KeyFile::read(std::path::Path::new(&key_path)).unwrap();
         assert_eq!(after.next_leaf, 1, "the leaf is recorded spent");
         let reopened = super::open_key(&key_path, Some(&password)).unwrap();

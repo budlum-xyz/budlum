@@ -593,7 +593,7 @@ impl ClaimedDomainFinalityAdapter {
     }
 
     /// Pins or advances the known finalized `(height, state_root)` tip for
-    /// `domain_id`. Subsequent [`DomainFinalityAdapter::verify_finality`] calls
+    /// `domain_id`. Subsequent [`DomainFinalityAdapter::verify_finality_in`] calls
     /// require `(prev_height, prev_state_root)` to connect directly to this tip.
     pub fn record_finalized_tip(&mut self, domain_id: DomainId, height: u64, state_root: Hash32) {
         self.finalized_tips.insert(domain_id, (height, state_root));
@@ -609,6 +609,7 @@ impl ClaimedDomainFinalityAdapter {
     /// rejected; no tip or certification state changes on refusal.
     pub fn verify_and_certify_commitment(
         &mut self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -618,7 +619,7 @@ impl ClaimedDomainFinalityAdapter {
                 "Expected AggregatedProg finality proof".into(),
             ));
         };
-        match self.verify_finality(domain, commitment, proof)? {
+        match self.verify_finality_in(registry, domain, commitment, proof)? {
             FinalityStatus::Finalized => {
                 self.finalized_tips
                     .insert(domain.id, (commitment.domain_height, commitment.state_root));
@@ -734,8 +735,9 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
         "agg-claimed-program-finality"
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,

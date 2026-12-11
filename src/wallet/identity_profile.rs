@@ -968,6 +968,7 @@ pub fn build_external_attestation_proof(
 pub fn evaluate_linked_account_evidence(
     claim: &LinkedAccountClaim,
     proof: &AccountOwnershipProof,
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> EvidenceCard {
     let subject = format!("linked:{}", claim.account_label);
     if validate_passport_name(&claim.subject_name).is_err()
@@ -1016,8 +1017,14 @@ pub fn evaluate_linked_account_evidence(
                 return refuse("Malformed policy signature");
             };
             let digest = claim.binding_digest();
-            if crate::crypto::auth_policy::verify(&keys, IDENTITY_ADDR_LINK_CTX, &digest, &sig)
-                .is_err()
+            if crate::crypto::auth_policy::verify_in(
+                registry,
+                &keys,
+                IDENTITY_ADDR_LINK_CTX,
+                &digest,
+                &sig,
+            )
+            .is_err()
             {
                 return refuse("Ownership binding signature verification failed");
             }

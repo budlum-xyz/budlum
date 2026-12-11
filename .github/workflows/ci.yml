@@ -800,6 +800,7 @@ jobs:
             no-numbered-bud \
             bud-params-from-genesis \
             no-legacy-signature-names \
+            scheme-registry-is-the-chains \
             no-legacy-storage \
             no-private-blob-store \
             module-contract \
@@ -837,6 +838,7 @@ jobs:
             no-numbered-bud \
             bud-params-from-genesis \
             no-legacy-signature-names \
+            scheme-registry-is-the-chains \
             no-legacy-storage \
             no-private-blob-store \
             module-contract \

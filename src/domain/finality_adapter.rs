@@ -710,33 +710,42 @@ impl std::error::Error for FinalityError {}
 pub trait DomainFinalityAdapter: Send + Sync {
     fn adapter_name(&self) -> &'static str;
 
-    /// Performs the requested operation.
+    /// Judges `proof` for `commitment` under the scheme statuses of the chain
+    /// that reads it. An adapter that verifies no post-quantum signature
+    /// ignores the registry; one that does refuses a scheme the chain has
+    /// retired, so production passes the chain's own registry, never a fresh
+    /// genesis one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    fn verify_finality(
+    /// Returns an error when the proof is malformed for this adapter.
+    fn verify_finality_in(
         &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError>;
 
-    /// [`Self::verify_finality`] under the scheme statuses of a chain
-    ///. An adapter that verifies no post-quantum signature ignores
-    /// the registry.
+    /// [`Self::verify_finality_in`] under the genesis scheme statuses: test
+    /// shorthand only.
     ///
     /// # Errors
     ///
-    /// Whatever [`Self::verify_finality`] refuses with.
-    fn verify_finality_in(
+    /// Whatever [`Self::verify_finality_in`] refuses with.
+    #[cfg(test)]
+    fn verify_finality(
         &self,
-        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality(domain, commitment, proof)
+        self.verify_finality_in(
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            domain,
+            commitment,
+            proof,
+        )
     }
 
     /// The schemes a finalized `proof` of this adapter's kind was checked
@@ -760,25 +769,7 @@ pub trait DomainFinalityAdapter: Send + Sync {
         }
     }
 
-    /// [`Self::verify_finality`], reporting what the verification checked.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`Self::verify_finality`] refuses with.
-    fn verify_finality_observed(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-        observer: &mut dyn CryptoObserver,
-    ) -> Result<FinalityStatus, FinalityError> {
-        let status = self.verify_finality(domain, commitment, proof)?;
-        self.observe_finalized(&status, proof, observer);
-        Ok(status)
-    }
-
-    /// [`Self::verify_finality_observed`] under the scheme statuses of a
-    /// chain.
+    /// [`Self::verify_finality_in`], reporting what the verification checked.
     ///
     /// # Errors
     ///
@@ -850,8 +841,9 @@ impl DomainFinalityAdapter for PoWHeaderChainFinalityAdapter {
         crate::domain::types::POW_HEADER_CHAIN_ADAPTER
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1011,8 +1003,9 @@ impl DomainFinalityAdapter for BitcoinSpvFinalityAdapter {
         crate::domain::types::BITCOIN_SPV_ADAPTER
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1172,20 +1165,6 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
             } => certificate_schemes(cert, validator_snapshot),
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -1694,33 +1673,12 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        match proof {
-            FinalityProof::PoAPq {
-                authorities,
-                signatures,
-            } => self.verify_poa_pq(registry, domain, commitment, authorities, signatures),
-            _ => self.verify_finality(domain, commitment, proof),
-        }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
         if let FinalityProof::PoAPq {
             authorities,
             signatures,
         } = proof
         {
-            return self.verify_poa_pq(
-                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                domain,
-                commitment,
-                authorities,
-                signatures,
-            );
+            return self.verify_poa_pq(registry, domain, commitment, authorities, signatures);
         }
         // PoA finality now verifies REAL ed25519 signatures from the
         // Approved authority set (count-based quorum), instead of trusting a
@@ -1836,20 +1794,6 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
             } => certificate_schemes(cert, validator_snapshot),
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -2106,8 +2050,9 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
     /// [`ZkFinalityAdapter::verify_finality_with_claim`] with the registry
     /// Lookup. This fail-closed default prevents a second, registry-less
     /// Verification path from re-emerging.
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         _domain: &ConsensusDomain,
         _commitment: &DomainCommitment,
         _proof: &FinalityProof,
@@ -2143,20 +2088,6 @@ impl DomainFinalityAdapter for AttestationQuorumFinality {
             }
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -2450,20 +2381,6 @@ impl DomainFinalityAdapter for AiInferenceFinalityAdapter {
 
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
         AttestationQuorumFinality.observed_schemes(proof)
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -3355,20 +3272,6 @@ impl DomainFinalityAdapter for DagFinalityAdapter {
         }
     }
 
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
-    }
-
     fn verify_finality_in(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -3426,20 +3329,6 @@ impl DomainFinalityAdapter for PohFinalityAdapter {
             ],
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -3539,20 +3428,6 @@ impl DomainFinalityAdapter for PospaceFinalityAdapter {
             ],
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -4999,7 +4874,8 @@ mod tests {
         cert.checkpoint_height = 9;
         let mut facts = CryptoFacts::new();
         let status = PoSFinalityAdapter
-            .verify_finality_observed(
+            .verify_finality_observed_in(
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 &domain,
                 &commitment,
                 &FinalityProof::PoS {

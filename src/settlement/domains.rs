@@ -664,11 +664,11 @@ pub fn verify_commitment_finality_observed(
                 // third name.
                 let adapter = BitcoinSpvFinalityAdapter;
                 ensure_adapter_name(domain, adapter.adapter_name())?;
-                adapter.verify_finality(domain, commitment, proof)
+                adapter.verify_finality_in(&state.scheme_registry, domain, commitment, proof)
             } else {
                 let adapter = PoWHeaderChainFinalityAdapter;
                 ensure_adapter_name(domain, adapter.adapter_name())?;
-                adapter.verify_finality(domain, commitment, proof)
+                adapter.verify_finality_in(&state.scheme_registry, domain, commitment, proof)
             }
         }
         ConsensusKind::PoS => {
@@ -744,7 +744,8 @@ pub fn verify_commitment_finality_observed(
         ConsensusKind::Zk => {
             if domain.finality_adapter == state.settlement.claimed_domain_finality.adapter_name() {
                 let adapter = &state.settlement.claimed_domain_finality;
-                let verdict = adapter.verify_finality(domain, commitment, proof);
+                let verdict =
+                    adapter.verify_finality_in(&state.scheme_registry, domain, commitment, proof);
                 if let Ok(status) = &verdict {
                     adapter.observe_finalized(status, proof, observer);
                 }
@@ -879,7 +880,13 @@ pub fn verify_commitment_finality_observed(
                 ));
             }
             ensure_adapter_name(domain, bridge.adapter_name())?;
-            bridge.verify_finality_observed(domain, commitment, proof, observer)
+            bridge.verify_finality_observed_in(
+                &state.scheme_registry,
+                domain,
+                commitment,
+                proof,
+                observer,
+            )
         }
         ConsensusKind::AiInference => {
             let adapter = crate::domain::AiInferenceFinalityAdapter;
@@ -2129,6 +2136,7 @@ pub fn execute_settlement_tx(
                             .settlement
                             .claimed_domain_finality
                             .verify_and_certify_commitment(
+                                &state.scheme_registry,
                                 &domain,
                                 &payload.commitment,
                                 &payload.proof,

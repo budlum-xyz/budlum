@@ -833,6 +833,7 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
 }
 
 /// Refuse raw ML-DSA-87 verification outside the AuthPolicy capability.
+#[cfg(test)]
 pub fn verify_ml_dsa_87_signature(
     ctx: &[u8],
     message: &[u8],

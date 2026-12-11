@@ -217,6 +217,7 @@ pub fn signature_len(scheme: SchemeId) -> Result<usize, PqError> {
 /// [`PqError`] when the context is empty or too long, the scheme is unknown,
 /// reserved, deprecated past use or has no implementation here, a length is
 /// wrong, the signature is invalid, or the two ML-DSA libraries disagree.
+#[cfg(test)]
 pub fn verify(
     scheme: SchemeId,
     public_key: &[u8],
@@ -294,6 +295,45 @@ fn verify_in_role(
     if !registry.scheme_verifies(scheme) {
         return Err(PqError::SchemeNotVerifiable(scheme));
     }
+    verify_algorithm(scheme, pk_len, sig_len, public_key, message, ctx, signature)
+}
+
+/// Verify the mathematics of a signature alone, whatever any chain says of
+/// its scheme: for a check that must not depend on chain state, such as a
+/// signing token's self-check of its own fresh signature or a canary proof
+/// that has to keep working after its family is deprecated. Never for a
+/// signature that authorizes anything on a chain: those go through
+/// [`verify_in`] with the chain's registry. ML-DSA-87 is refused here as in
+/// every general facade.
+///
+/// # Errors
+///
+/// [`PqError`] for a bad context, an unknown or unimplemented scheme, a
+/// wrong length or an invalid signature.
+pub fn verify_mathematics(
+    scheme: SchemeId,
+    public_key: &[u8],
+    message: &[u8],
+    ctx: &[u8],
+    signature: &[u8],
+) -> Result<(), PqError> {
+    if scheme == SchemeId::ML_DSA_87 {
+        return Err(PqError::RoleNotPermitted(scheme));
+    }
+    check_context(ctx)?;
+    let (pk_len, sig_len) = lengths(scheme)?;
+    verify_algorithm(scheme, pk_len, sig_len, public_key, message, ctx, signature)
+}
+
+fn verify_algorithm(
+    scheme: SchemeId,
+    pk_len: usize,
+    sig_len: usize,
+    public_key: &[u8],
+    message: &[u8],
+    ctx: &[u8],
+    signature: &[u8],
+) -> Result<(), PqError> {
     if public_key.len() != pk_len {
         return Err(PqError::PublicKeyLength {
             scheme,

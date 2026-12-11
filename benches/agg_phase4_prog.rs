@@ -219,7 +219,12 @@ fn main() -> Result<(), String> {
     };
     let t6 = Instant::now();
     let status = adapter
-        .verify_finality(&ext_domain, &commitment, &fin_proof)
+        .verify_finality_in(
+            &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
+            &ext_domain,
+            &commitment,
+            &fin_proof,
+        )
         .map_err(|e| format!("finality: {e}"))?;
     let finality_us = t6.elapsed().as_secs_f64() * 1_000_000.0;
     if status != FinalityStatus::Finalized {

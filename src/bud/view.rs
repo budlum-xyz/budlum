@@ -838,6 +838,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     3,
                     &holder_keys(4),
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();
@@ -916,6 +917,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     3,
                     &holder_keys(4),
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();

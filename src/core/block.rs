@@ -901,6 +901,7 @@ impl Block {
 
     /// Verify under the scheme statuses of a fresh genesis. Consensus calls
     /// [`Self::verify_signature_in`] with the chain-state registry.
+    #[cfg(test)]
     #[must_use]
     pub fn verify_signature(&self) -> bool {
         self.verify_signature_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())

@@ -206,7 +206,7 @@ fn timings_table(out: &mut String) -> Result<(), String> {
         let _ = pq::ml_dsa_sign(scheme, &seed, message, ctx::TX_V5, &rnd);
     });
     timing_row(out, &format!("{name} dual-library verify"), 200, || {
-        let _ = pq::verify(scheme, &pk, message, ctx::TX_V5, &sig);
+        let _ = pq::verify_mathematics(scheme, &pk, message, ctx::TX_V5, &sig);
     });
     let slh = SchemeId::SLH_DSA_SHAKE_256S;
     let slh_seed = vec![9u8; pq::slh_dsa_seed_len(slh).map_err(|e| e.to_string())?];
@@ -217,7 +217,7 @@ fn timings_table(out: &mut String) -> Result<(), String> {
         let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None);
     });
     timing_row(out, "slh-dsa-shake-256s verify", 100, || {
-        let _ = pq::verify(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
+        let _ = pq::verify_mathematics(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
     });
     let ed = SigningKey::from_bytes(&[5u8; 32]);
     let ed_sig = ed.sign(message);
@@ -237,8 +237,9 @@ fn timings_table(out: &mut String) -> Result<(), String> {
         let _ = policy.sign(ctx::TX_V9, message, leaf, &rnd);
         leaf += 1;
     });
+    let genesis = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
     timing_row(out, "account policy verify (device row)", 200, || {
-        let _ = auth_policy::verify(&keys, ctx::TX_V9, message, &policy_sig);
+        let _ = auth_policy::verify_in(&genesis, &keys, ctx::TX_V9, message, &policy_sig);
     });
     let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
     let auth_sig = kp

@@ -1242,6 +1242,7 @@ mod upload_delivery_tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     1,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();

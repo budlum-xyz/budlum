@@ -307,6 +307,7 @@ mod tests {
                     crate::core::transaction::DEFAULT_CHAIN_ID,
                     3,
                     &validator_keys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
             )
             .unwrap();

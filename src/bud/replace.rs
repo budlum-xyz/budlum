@@ -254,6 +254,7 @@ pub fn admit_object_replacement(
     (old_record, new_record): (&ObjectRecord, &ObjectRecord),
     (placement_group_full, validator_keys): (&BTreeSet<Address>, &BTreeMap<Address, Vec<u8>>),
     attestations: &[ReplaceAttestation],
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<(), ReplaceError> {
     if old_record.commitment == new_record.commitment {
         return Err(ReplaceError::CommitmentUnchanged);
@@ -346,14 +347,8 @@ pub fn admit_object_replacement(
         let Some(pk) = validator_keys.get(&att.validator) else {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
         };
-        if crate::crypto::service_key::verify_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            pk,
-            STORAGE_V2,
-            &digest,
-            &att.signature,
-        )
-        .is_err()
+        if crate::crypto::service_key::verify_in(schemes, pk, STORAGE_V2, &digest, &att.signature)
+            .is_err()
         {
             return Err(ReplaceError::InvalidAttestationSignature(att.validator));
         }
@@ -440,7 +435,8 @@ mod tests {
                     (&[1u8; 32], &[1u8; 32], 50_000),
                     (&old_rec, &bad),
                     (&pg, &keys),
-                    &atts
+                    &atts,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis()
                 ),
                 Err(ReplaceError::CodecNotOpen(closed))
             );
@@ -496,6 +492,7 @@ mod tests {
             (&old_rec, &new_rec),
             (&pg, &keys),
             &quorum,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .expect("a quorum signed for this chain is admitted on it");
 
@@ -508,6 +505,7 @@ mod tests {
                 (&old_rec, &new_rec),
                 (&pg, &keys),
                 &quorum,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(ReplaceError::InvalidAttestationSignature([1u8; 32]))
         );
@@ -531,7 +529,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
                 (&pg, &keys),
-                &two_att
+                &two_att,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::InsufficientAttestations { got: 2, need: 3 })
         ));
@@ -546,6 +545,7 @@ mod tests {
             (&old_rec, &new_rec),
             (&pg, &keys),
             &att_three,
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         )
         .unwrap();
 
@@ -558,7 +558,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &new_rec),
                 (&pg, &keys),
-                &forged
+                &forged,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::InvalidAttestationSignature([1u8; 32]))
         );
@@ -571,7 +572,8 @@ mod tests {
                 (&[9u8; 32], &[1u8; 32], 100_000),
                 (&old_rec, &bad_rec),
                 (&pg, &keys),
-                &att_three
+                &att_three,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
             ),
             Err(ReplaceError::ContentIdMismatch {
                 proposer_slash_atoms: 1_000
@@ -613,6 +615,7 @@ mod tests {
                     (&old_rec, &mutated),
                     (&pg, &keys),
                     &atts,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 ),
                 Err(ReplaceError::InvalidAttestationSignature([1u8; 32])),
             );
@@ -630,6 +633,7 @@ mod tests {
                 (&old_rec, &new_rec),
                 (&pg, &keys),
                 &dup,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
             Err(ReplaceError::DuplicateAttester([1u8; 32])),
         );
@@ -709,6 +713,7 @@ mod tests {
                 (&old_rec, &bad_rec),
                 (&pg, &keys),
                 &atts,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             );
             assert!(
                 res.is_err(),

@@ -300,7 +300,7 @@ fn signature_check(id: CanaryId, scheme: crate::crypto::scheme::SchemeId, proof:
     let (message, signature) = rest.split_at(message_len);
     // The canary check ignores the chain's scheme registry on purpose: a
     // proof must keep working after the family it breaks is deprecated.
-    crate::crypto::pq::verify(
+    crate::crypto::pq::verify_mathematics(
         scheme,
         &id.puzzle(),
         message,

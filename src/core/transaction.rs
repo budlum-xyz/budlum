@@ -1696,6 +1696,7 @@ impl Transaction {
     /// Verify under the scheme statuses of a fresh genesis. Every path that
     /// decides on behalf of a chain calls [`Self::verify_in`] with the
     /// chain-state registry.
+    #[cfg(test)]
     #[must_use]
     pub fn verify(&self) -> bool {
         self.verify_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
@@ -1781,6 +1782,7 @@ impl Transaction {
         }
     }
 
+    #[cfg(test)]
     pub fn is_valid(&self) -> bool {
         if !self.verify() {
             return false;

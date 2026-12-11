@@ -797,17 +797,11 @@ fn verify_pop_sig(
             what: "auxpow PoP missing mandatory disabled signature profile co-signature".into(),
         });
     }
-    pq::verify(
-        SchemeId::BURNED_0102,
-        pq_pk,
-        msg,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &sig.pq_sig,
-    )
-    .map_err(|e| AdapterError::Crypto {
-        what: format!("auxpow PoP disabled signature profile verification failed: {e}"),
-    })?;
-    Ok(true)
+    // The co-signature profile is burned: no signature in it verifies, so
+    // a signature that carries one is refused rather than checked.
+    Err(AdapterError::Crypto {
+        what: "auxpow PoP carries a co-signature in the disabled signature profile, which never verifies".into(),
+    })
 }
 
 const fn min_pop_supermajority(total: u128) -> u128 {

@@ -929,6 +929,16 @@ impl SolanaListener {
 }
 
 impl RpcServer {
+    /// Whether `tx` carries a valid signature under the scheme statuses of
+    /// the chain's current state. A chain that does not answer verifies
+    /// nothing.
+    async fn signature_verifies(&self, tx: &Transaction) -> bool {
+        match self.chain.scheme_registry().await {
+            Some(registry) => tx.verify_in(&registry),
+            None => false,
+        }
+    }
+
     /// Refuse a name whose record names any content the data market sells.
     /// Every identity the record carries is checked, so a record with two
     /// different identities cannot pick the unprotected one.
@@ -2757,7 +2767,7 @@ impl BudlumApiServer for RpcServer {
             ));
         }
 
-        if !tx.verify() {
+        if !self.signature_verifies(&tx).await {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 "Invalid transaction signature",
@@ -2798,6 +2808,9 @@ impl BudlumApiServer for RpcServer {
                 members.len()
             )));
         }
+        let Some(registry) = self.chain.scheme_registry().await else {
+            return Err(refuse("Bundle refused: the chain did not answer".into()));
+        };
         let (sender, first_nonce) = (first.from, first.nonce);
         for (index, member) in members.iter().enumerate() {
             let expected = u64::try_from(index)
@@ -2811,7 +2824,7 @@ impl BudlumApiServer for RpcServer {
             if let Err(e) = crate::network::protocol::NetworkMessage::validate_tx_size(member) {
                 return Err(refuse(format!("Transaction too large: {e:?}")));
             }
-            if !member.verify() {
+            if !member.verify_in(&registry) {
                 return Err(refuse(format!(
                     "Bundle refused: member {index} has an invalid signature"
                 )));
@@ -4561,7 +4574,7 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         }
-        if !tx.verify() {
+        if !self.signature_verifies(&tx).await {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 "Invalid transaction signature",

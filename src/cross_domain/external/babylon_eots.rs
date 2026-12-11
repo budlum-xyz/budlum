@@ -888,18 +888,13 @@ impl BabylonEotsAdapter {
                         vote.epoch
                     )));
                 }
-                crate::crypto::pq::verify(
-                    crate::crypto::scheme::SchemeId::BURNED_0102,
-                    &pq.public_key,
-                    &message,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &pq.signature,
-                )
-                .map_err(|e| AdapterError::Crypto {
+                // The post-quantum half is in the burned profile: no
+                // signature in it verifies, so a vote carrying one is refused.
+                return Err(AdapterError::Crypto {
                     what: format!(
-                        "vote {index}: the disabled signature profile half does not sign the same epoch-vote message as the EOTS half: {e}"
+                        "vote {index}: the post-quantum half is in the disabled signature profile, which never verifies"
                     ),
-                })?;
+                });
             } else {
                 all_pq_pinned_and_verified = false;
             }

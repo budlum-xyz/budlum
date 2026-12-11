@@ -594,10 +594,11 @@ fn tx_refusal_is_pool_race(
     tx: &crate::core::transaction::Transaction,
     err: &str,
     expected_chain_id: u64,
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> bool {
     if tx.from == crate::core::address::Address::zero()
         || tx.chain_id != expected_chain_id
-        || !tx.verify()
+        || !tx.verify_in(registry)
     {
         return false;
     }
@@ -5735,11 +5736,18 @@ impl Node {
                                             Err(e) => {
                                                 let expected_chain_id =
                                                     self.chain.get_chain_id().await;
-                                                let pool_race = tx_refusal_is_pool_race(
-                                                    &tx,
-                                                    &e,
-                                                    expected_chain_id,
-                                                );
+                                                // A chain that does not answer
+                                                // leaves the refusal unexplained,
+                                                // so it is not excused.
+                                                let pool_race = match self.chain.scheme_registry().await {
+                                                    Some(registry) => tx_refusal_is_pool_race(
+                                                        &tx,
+                                                        &e,
+                                                        expected_chain_id,
+                                                        &registry,
+                                                    ),
+                                                    None => false,
+                                                };
                                                 warn!(
                                                     peer = %peer_id,
                                                     pool_race,
@@ -9910,6 +9918,7 @@ mod finality_publish_tests {
         assert_eq!(subnet_bucket(&lo6), None);
         assert!(subnet_bucket(&pub_addr).is_some());
 
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
         let signer = crate::crypto::primitives::KeyPair::generate().unwrap();
         let sender = crate::core::address::Address::from(signer.public_key_bytes());
         let recipient = crate::core::address::Address::from([0x22; 32]);
@@ -9922,26 +9931,31 @@ mod finality_publish_tests {
             &signed,
             "Invalid transaction: Invalid nonce: expected 8, got 7",
             45261,
+            &registry,
         ));
         assert!(tx_refusal_is_pool_race(
             &signed,
             "Mempool error: DuplicateTransaction",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "Invalid transaction: Invalid Chain ID: expected 45261, got 1",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "Mempool error: DuplicateTransaction",
             45262,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "custom wrapper mentioning DuplicateTransaction",
             45261,
+            &registry,
         ));
 
         let unsigned =
@@ -9950,11 +9964,13 @@ mod finality_publish_tests {
             &unsigned,
             "Invalid transaction: Invalid nonce: expected 1, got 0",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &unsigned,
             "Mempool error: DuplicateTransaction",
             45261,
+            &registry,
         ));
     }
 

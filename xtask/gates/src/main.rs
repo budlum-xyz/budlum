@@ -184,6 +184,7 @@ mod gates {
     pub mod rust_literals;
     pub mod rust_syntax_is_parseable;
     pub mod scheme_is_never_inferred;
+    pub mod scheme_registry_is_the_chains;
     pub mod seals_move_with_their_tree;
     pub mod security_parameters;
     pub mod security_quality_wired;
@@ -640,6 +641,14 @@ const GATES: &[Gate] = &[
         run: gates::no_legacy_signature_names::run,
         run_args: None,
         self_test: gates::no_legacy_signature_names::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scheme-registry-is-the-chains",
+        replaces: None,
+        run: gates::scheme_registry_is_the_chains::run,
+        run_args: None,
+        self_test: gates::scheme_registry_is_the_chains::self_test,
         run_log: None,
     },
     Gate {

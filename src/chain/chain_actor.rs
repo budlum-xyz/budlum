@@ -554,6 +554,10 @@ pub enum ChainCommand {
         name: String,
         response: oneshot::Sender<BnsAnchoredProof>,
     },
+    /// The scheme statuses of the chain's current state.
+    SchemeRegistry {
+        response: oneshot::Sender<crate::crypto::scheme::SchemeStatusRegistry>,
+    },
     IdentityResolve {
         subject: Address,
         response: oneshot::Sender<Option<(crate::registry::IdentityRecord, u64)>>,
@@ -2596,6 +2600,18 @@ impl ChainHandle {
         rx.await.ok()
     }
 
+    /// The scheme statuses of the chain's current state: what a front door
+    /// (RPC, gossip) checks a signature against before the chain's own
+    /// admission checks it again. `None` when the chain did not answer.
+    pub async fn scheme_registry(&self) -> Option<crate::crypto::scheme::SchemeStatusRegistry> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::SchemeRegistry { response: tx })
+            .await;
+        rx.await.ok()
+    }
+
     pub async fn identity_resolve(
         &self,
         subject: Address,
@@ -4071,6 +4087,9 @@ impl ChainActor {
                             .bns_registry
                             .prove_name(&name, self.blockchain.state.epoch_index),
                     );
+                }
+                ChainCommand::SchemeRegistry { response } => {
+                    let _ = response.send(self.blockchain.state.scheme_registry.clone());
                 }
                 ChainCommand::IdentityResolve { subject, response } => {
                     // The epoch travels with the record so liveness is

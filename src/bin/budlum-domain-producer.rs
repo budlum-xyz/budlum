@@ -697,7 +697,10 @@ mod tests {
             tx.tx_type,
             TransactionType::Settlement(SettlementTx::SubmitCommitment(_))
         ));
-        assert!(tx.verify(), "the submitted transaction is signed");
+        assert!(
+            tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),
+            "the submitted transaction is signed"
+        );
         server.stop().unwrap();
     }
 
@@ -886,7 +889,12 @@ mod tests {
         assert!(matches!(dag_written.proof, FinalityProof::DagPq { .. }));
         assert_eq!(
             DagFinalityAdapter
-                .verify_finality(&dag_domain, &dag_written.commitment, &dag_written.proof)
+                .verify_finality_in(
+                    &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
+                    &dag_domain,
+                    &dag_written.commitment,
+                    &dag_written.proof,
+                )
                 .unwrap(),
             FinalityStatus::Finalized
         );
@@ -922,7 +930,12 @@ mod tests {
         assert!(matches!(poh_written.proof, FinalityProof::PohPq { .. }));
         assert_eq!(
             PohFinalityAdapter
-                .verify_finality(&poh_domain, &poh_written.commitment, &poh_written.proof)
+                .verify_finality_in(
+                    &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
+                    &poh_domain,
+                    &poh_written.commitment,
+                    &poh_written.proof,
+                )
                 .unwrap(),
             FinalityStatus::Finalized
         );
@@ -958,7 +971,12 @@ mod tests {
         assert!(matches!(pos_written.proof, FinalityProof::PospacePq { .. }));
         assert_eq!(
             PospaceFinalityAdapter
-                .verify_finality(&pos_domain, &pos_written.commitment, &pos_written.proof)
+                .verify_finality_in(
+                    &budlum_core::crypto::scheme::SchemeStatusRegistry::genesis(),
+                    &pos_domain,
+                    &pos_written.commitment,
+                    &pos_written.proof,
+                )
                 .unwrap(),
             FinalityStatus::Finalized
         );

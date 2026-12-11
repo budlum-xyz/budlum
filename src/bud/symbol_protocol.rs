@@ -853,7 +853,12 @@ mod tests {
                 &old_key,
                 new_rec,
                 &atts,
-                (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
+                (
+                    crate::core::transaction::DEFAULT_CHAIN_ID,
+                    2,
+                    &vkeys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+                ),
             )
             .unwrap();
         reg.ack_all(&new_key);

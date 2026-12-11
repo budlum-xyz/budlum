@@ -610,7 +610,12 @@ mod tests {
                 &old_key,
                 new_rec,
                 &atts,
-                (crate::core::transaction::DEFAULT_CHAIN_ID, 2, &vkeys),
+                (
+                    crate::core::transaction::DEFAULT_CHAIN_ID,
+                    2,
+                    &vkeys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+                ),
             )
             .unwrap();
         bud_reg.ack_all(&new_key);
@@ -687,7 +692,12 @@ mod tests {
                 &old_key,
                 new_rec,
                 &atts,
-                (crate::core::transaction::DEFAULT_CHAIN_ID, 1, &vkeys),
+                (
+                    crate::core::transaction::DEFAULT_CHAIN_ID,
+                    1,
+                    &vkeys,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+                ),
             )
             .unwrap();
 

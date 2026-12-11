@@ -1238,6 +1238,7 @@ impl ConsentProof {
         deletion_set: &DeletionSet,
         manifest: &SealedObjectManifest,
         current_epoch: u64,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> Result<(), SealBudError> {
         if deletion_set.is_revoked(&self.grant_tag, &self.object_commitment)
             || current_epoch > self.expires_at_epoch
@@ -1263,7 +1264,7 @@ impl ConsentProof {
             return Err(SealBudError::ConsentDenied);
         }
         crate::crypto::service_key::verify_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            schemes,
             &self.owner_public_key,
             STORAGE_V2,
             &self.binding,
@@ -1681,9 +1682,22 @@ mod tests {
         )
         .unwrap();
         let mut deletions = DeletionSet::default();
-        assert_eq!(consent.verify(&deletions, &manifest, 500), Ok(()));
         assert_eq!(
-            consent.verify(&deletions, &manifest, 1_001),
+            consent.verify(
+                &deletions,
+                &manifest,
+                500,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            consent.verify(
+                &deletions,
+                &manifest,
+                1_001,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
+            ),
             Err(SealBudError::ConsentDenied)
         );
 
@@ -1706,7 +1720,12 @@ mod tests {
         tampered.push(c);
         for c in &tampered {
             assert_eq!(
-                c.verify(&deletions, &manifest, 500),
+                c.verify(
+                    &deletions,
+                    &manifest,
+                    500,
+                    &crate::crypto::scheme::SchemeStatusRegistry::genesis()
+                ),
                 Err(SealBudError::ConsentDenied)
             );
         }
@@ -1717,13 +1736,23 @@ mod tests {
         let other = owner_consent_public_key(&[0x82; 32]).unwrap();
         impostor.owner_public_key = other;
         assert_eq!(
-            impostor.verify(&deletions, &manifest, 500),
+            impostor.verify(
+                &deletions,
+                &manifest,
+                500,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
+            ),
             Err(SealBudError::ConsentDenied)
         );
 
         deletions.tombstone_grant(grant_tag);
         assert_eq!(
-            consent.verify(&deletions, &manifest, 500),
+            consent.verify(
+                &deletions,
+                &manifest,
+                500,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis()
+            ),
             Err(SealBudError::ConsentDenied)
         );
     }

@@ -92,6 +92,7 @@ fn apply(
         (crate::core::transaction::DEFAULT_CHAIN_ID, epoch),
         &validator_keys(),
         None,
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     )
 }
 
@@ -210,6 +211,7 @@ fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
             (crate::core::transaction::DEFAULT_CHAIN_ID, 0),
             &BTreeMap::new(),
             Some(addr(OWNER)),
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         ),
         Ok(Applied::Bound)
     ));

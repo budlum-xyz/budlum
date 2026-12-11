@@ -122,13 +122,14 @@ fn measure_scheme(
         fail("a generated public key length differs from the scheme table");
     }
     let mut samples = Vec::with_capacity(signed.len() * VERIFY_ROUNDS);
+    let genesis = SchemeStatusRegistry::genesis();
     for (message, signature) in signed {
         if signature.len() != expected_sig {
             fail("a produced signature length differs from the scheme table");
         }
         for _ in 0..VERIFY_ROUNDS {
             let start = Instant::now();
-            let verdict = pq::verify(scheme, public_key, message, context, signature);
+            let verdict = pq::verify_in(&genesis, scheme, public_key, message, context, signature);
             let spent = start.elapsed();
             if verdict.is_err() {
                 fail("a signature produced by this harness did not verify");
@@ -137,7 +138,7 @@ fn measure_scheme(
         }
         let mut wrong = message.clone();
         wrong.push(0x01);
-        if pq::verify(scheme, public_key, &wrong, context, signature).is_ok() {
+        if pq::verify_in(&genesis, scheme, public_key, &wrong, context, signature).is_ok() {
             fail("a signature verified over a message it does not cover");
         }
     }

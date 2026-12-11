@@ -4704,6 +4704,7 @@ impl Executor {
                     (tx.chain_id, epoch),
                     &validator_keys,
                     verified_nft_owner,
+                    &state.scheme_registry,
                 )
                 .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
                 if let Some(plan) = nft_move {

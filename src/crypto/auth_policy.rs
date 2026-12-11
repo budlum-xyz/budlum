@@ -496,6 +496,7 @@ pub fn verify_in(
 /// # Errors
 ///
 /// See [`verify_in`].
+#[cfg(test)]
 pub fn verify(
     keys: &PolicyKeys,
     ctx: &[u8],

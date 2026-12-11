@@ -485,6 +485,16 @@ impl SchemeStatusRegistry {
         Self { schemes }
     }
 
+    /// A registry that lists no scheme, so nothing verifies under it. The
+    /// fail-closed stand-in for a caller that holds no chain registry and
+    /// must not accept a signature.
+    #[must_use]
+    pub fn refusing_all() -> Self {
+        Self {
+            schemes: BTreeMap::new(),
+        }
+    }
+
     /// Whether every status is the one a fresh genesis gives it.
     #[must_use]
     pub fn is_genesis(&self) -> bool {
