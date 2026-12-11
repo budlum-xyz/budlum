@@ -470,7 +470,7 @@ pub fn verify_in(
     } else {
         Err(PolicyError::Ed25519NotVerifiable)
     };
-    let ml = pq::verify_auth_policy_in(
+    let ml = pq::verify_and_role_in(
         registry,
         &keys.ml_dsa_87,
         &message,
@@ -625,7 +625,7 @@ impl PolicySigner {
                 (DeviceSigner::TestFast(Box::new(s)), root)
             }
         };
-        let ml_dsa_87 = pq::auth_policy_ml_dsa_public_key(ml_dsa_seed)
+        let ml_dsa_87 = pq::and_role_ml_dsa_public_key(ml_dsa_seed)
             .map_err(|e| PolicyError::Signing(e.to_string()))?;
         let ed25519 = SigningKey::from_bytes(ed_seed).verifying_key().to_bytes();
         Ok(Self {
@@ -676,7 +676,7 @@ impl PolicySigner {
             }
         }
         .map_err(|e| PolicyError::Signing(format!("{e:?}")))?;
-        let ml_dsa_87 = pq::auth_policy_ml_dsa_sign(&self.ml_dsa_seed, &message, ctx, rnd)
+        let ml_dsa_87 = pq::and_role_ml_dsa_sign(&self.ml_dsa_seed, &message, ctx, rnd)
             .map_err(PolicyError::MlDsa)?;
         let ed25519 = SigningKey::from_bytes(&self.ed_seed)
             .sign(&message)

@@ -121,6 +121,12 @@ pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 /// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
 pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
 
+/// The only contexts ML-DSA-87 signs under. It is never a signature on its
+/// own: it is one half of an AND signature, either of an account policy
+/// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
+/// with Ed25519 ([`POA_V2`]).
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 3] = [TX_V9, KEY_BINDING_V1, POA_V2];
+
 /// The contexts an account policy signs under: transactions, and the proof
 /// that a device controls the account (a phone binding itself to its
 /// owner). The context is bound into every domain's signature, so a

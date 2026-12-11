@@ -80,7 +80,7 @@ fn pq_vectors_acvp_mldsa_keygen() {
             let pk = bytes(t, "pk");
             let sk = bytes(t, "sk");
             assert_eq!(
-                auth_policy_ml_dsa_public_key(&seed).unwrap(),
+                and_role_ml_dsa_public_key(&seed).unwrap(),
                 pk,
                 "ml-dsa public key, tcId {}",
                 t.get("id").map(ToString::to_string).unwrap_or_default()
@@ -354,8 +354,8 @@ fn fixture(scheme: SchemeId) -> Fixture {
     let msg = b"explicit bug vector message".to_vec();
     Fixture {
         scheme,
-        pk: auth_policy_ml_dsa_public_key(&seed).unwrap(),
-        sig: auth_policy_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
+        pk: and_role_ml_dsa_public_key(&seed).unwrap(),
+        sig: and_role_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
         msg,
     }
 }
@@ -376,7 +376,7 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
         );
     }
     assert_eq!(
-        verify_auth_policy_in(
+        verify_and_role_in(
             &SchemeStatusRegistry::genesis(),
             &f.pk,
             &f.msg,
@@ -410,7 +410,7 @@ fn pq_vectors_bug_control_signature_verifies() {
         let f = fixture(scheme);
         assert_eq!(f.sig.len(), signature_len(scheme).unwrap());
         assert_eq!(
-            verify_auth_policy_in(
+            verify_and_role_in(
                 &SchemeStatusRegistry::genesis(),
                 &f.pk,
                 &f.msg,
@@ -501,7 +501,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short = f.sig.get(..f.sig.len() - 1).unwrap().to_vec();
         for sig in [long, short, Vec::new()] {
             assert!(matches!(
-                verify_auth_policy_in(
+                verify_and_role_in(
                     &SchemeStatusRegistry::genesis(),
                     &f.pk,
                     &f.msg,
@@ -521,7 +521,7 @@ fn pq_vectors_bug_wrong_lengths() {
         let short_pk = f.pk.get(..f.pk.len() - 1).unwrap().to_vec();
         for pk in [long_pk, short_pk, Vec::new()] {
             assert!(matches!(
-                verify_auth_policy_in(
+                verify_and_role_in(
                     &SchemeStatusRegistry::genesis(),
                     &pk,
                     &f.msg,
@@ -540,7 +540,7 @@ fn pq_vectors_bug_context_longer_than_255_bytes() {
         let f = fixture(scheme);
         let long = [b'c'; 256];
         assert_eq!(
-            verify_auth_policy_in(
+            verify_and_role_in(
                 &SchemeStatusRegistry::genesis(),
                 &f.pk,
                 &f.msg,
@@ -569,7 +569,7 @@ fn pq_vectors_bug_an_empty_context_is_refused_by_the_facade() {
     for scheme in schemes() {
         let f = fixture(scheme);
         assert_eq!(
-            verify_auth_policy_in(&SchemeStatusRegistry::genesis(), &f.pk, &f.msg, b"", &f.sig),
+            verify_and_role_in(&SchemeStatusRegistry::genesis(), &f.pk, &f.msg, b"", &f.sig),
             Err(PqError::EmptyContext)
         );
     }
@@ -620,10 +620,10 @@ fn pq_vectors_differential_random_inputs() {
                 .collect();
             let ctx = ctx::TX_V9.to_vec();
             let rnd = [i; 32];
-            let sig = auth_policy_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
+            let sig = and_role_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
             pool.push((
                 scheme,
-                auth_policy_ml_dsa_public_key(&seed).unwrap(),
+                and_role_ml_dsa_public_key(&seed).unwrap(),
                 msg,
                 ctx,
                 sig,
