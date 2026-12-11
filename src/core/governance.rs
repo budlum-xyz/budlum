@@ -1063,6 +1063,13 @@ impl GovernanceState {
             .ok_or_else(|| "Proposal end_epoch overflow".to_string())?;
 
         let id = self.next_proposal_id;
+        // Checked before anything is written: a release build wraps `+= 1`
+        // back to 0, and a vote names a proposal by its id alone, so a
+        // wrapped counter would point old ballots at new proposals.
+        let next_proposal_id = self
+            .next_proposal_id
+            .checked_add(1)
+            .ok_or_else(|| "Proposal id space is exhausted".to_string())?;
         let mut proposal = Proposal::new(id, proposer, p_type, current_epoch, duration);
         // Every proposal type gets a delay.
         //
@@ -1081,7 +1088,7 @@ impl GovernanceState {
                 .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?,
         );
         self.proposals.push(proposal);
-        self.next_proposal_id += 1;
+        self.next_proposal_id = next_proposal_id;
         // Increment only after proposal creation succeeds; the next submission
         // Observes the escalated fee multiplier.
         let count = self
@@ -1501,6 +1508,28 @@ mod tests {
     /// here: they stay `Passed` so `advance_epoch` can find and execute them,
     /// and they yield no action, so the executor cannot apply them a second
     /// time.
+    /// The last proposal id is issued once; the counter never wraps back
+    /// onto ids that old ballots name.
+    #[test]
+    fn the_proposal_counter_refuses_to_wrap() {
+        let proposer = Address::from([1u8; 32]);
+        let mut gov = GovernanceState {
+            next_proposal_id: u64::MAX - 1,
+            ..GovernanceState::default()
+        };
+        let last = gov
+            .create_proposal(proposer, ProposalType::ChangeBaseFee(5), 0, 10)
+            .expect("the last id is issued");
+        assert_eq!(last, u64::MAX - 1);
+        assert_eq!(gov.next_proposal_id, u64::MAX);
+        let before = gov.proposals.len();
+        assert!(gov
+            .create_proposal(proposer, ProposalType::ChangeBaseFee(6), 0, 10)
+            .is_err());
+        assert_eq!(gov.proposals.len(), before);
+        assert_eq!(gov.next_proposal_id, u64::MAX);
+    }
+
     #[test]
     fn proposals_the_account_state_applies_stay_passed_here() {
         let proposer = Address::from([1u8; 32]);

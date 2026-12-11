@@ -205,7 +205,8 @@ pub enum NftError {
     InvalidTag,
     #[error("Too many tags")]
     TooManyTags,
-    #[error("Too many NFTs for one owner")]
+    /// The owner's limit, the registry's limit or the id space is reached.
+    #[error("Too many NFTs: the owner's limit, the registry's limit or the id space is reached")]
     TooManyNfts,
     #[error("Metadata does not fit the content: sealed metadata needs sealed content without a length, public metadata needs public content")]
     MetaMismatch,

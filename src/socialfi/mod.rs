@@ -131,6 +131,10 @@ impl NftRegistry {
     /// below its highest live id produces exactly this. Refusing here is
     /// cheap; reconciling the two after the fact is not.
     ///
+    /// [`NftError::TooManyNfts`] when the owner's or the registry's limit is
+    /// reached, or the id space is: `next_id` at `u64::MAX` is the exhaustion
+    /// mark and never minted, so a burned last id cannot be minted again.
+    ///
     /// A sealed NFT is minted over sealed content with only a metadata
     /// commitment: its record carries no name, tag or luminance, and its
     /// content id carries no length. A public NFT keeps its metadata open.
@@ -179,6 +183,11 @@ impl NftRegistry {
         if self.nfts.contains_key(&id) {
             return Err(NftError::DuplicateId);
         }
+        // `u64::MAX` is the exhaustion mark, never an id. A counter that
+        // saturated onto it and minted it would mint it again after a burn:
+        // `burn` removes the row, and the duplicate check above cannot see a
+        // row that is gone. The checked step runs before any mutation.
+        let next_id = self.next_id.checked_add(1).ok_or(NftError::TooManyNfts)?;
         let mint_link = crate::bud::lineage::Transition {
             kind: crate::bud::lineage::TransitionKind::Mint,
             old_object: [0u8; 32],
@@ -205,13 +214,7 @@ impl NftRegistry {
         self.nfts.insert(id, nft);
         self.lineages.insert(id, vec![mint_link]);
         self.ownership.entry(owner).or_default().push(id);
-        // The counter saturates at the terminal id instead of wrapping: at
-        // `u64::MAX` the increment stays put, the terminal id remains live
-        // in `nfts`, and the duplicate check above refuses every further
-        // mint. A wrapping counter would have re-offered burned ids. The
-        // exhaustion check sits on the duplicate guard, so no registry
-        // mutation can happen that the increment then fails to describe.
-        self.next_id = self.next_id.saturating_add(1);
+        self.next_id = next_id;
         Ok(id)
     }
 
@@ -634,27 +637,27 @@ mod tests {
         assert!(reg.ownership.is_empty());
     }
 
-    /// The mint counter saturates at the terminal id: the id itself mints,
-    /// the registry stays consistent, and the next mint is refused instead
-    /// of wrapping to a reused id.
+    /// The mint counter stops on the exhaustion mark: the last real id
+    /// mints once, the next mint is refused instead of wrapping, and a burn
+    /// of the last NFT does not hand its id to the next mint.
     #[test]
     fn the_terminal_id_mints_once_and_then_refuses() {
         let mut reg = NftRegistry::new();
         let owner = Address::from([1u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
-        reg.next_id = u64::MAX;
+        reg.next_id = u64::MAX - 1;
         let id = reg
             .mint(
                 owner,
                 crate::socialfi::NftMint::public(cid.digest, cid, None),
                 0,
             )
-            .expect("the terminal id mints");
-        assert_eq!(id, u64::MAX);
+            .expect("the last id mints");
+        assert_eq!(id, u64::MAX - 1);
         assert_eq!(
             reg.next_id,
             u64::MAX,
-            "the counter saturates, it does not wrap"
+            "the counter rests on the exhaustion mark, it does not wrap"
         );
         let err = reg
             .mint(
@@ -663,7 +666,20 @@ mod tests {
                 0,
             )
             .expect_err("a second mint is refused");
-        assert!(matches!(err, NftError::DuplicateId));
+        assert!(matches!(err, NftError::TooManyNfts));
+        // Burning the last NFT removes its row; its id stays spent.
+        reg.burn(id, &owner).expect("the owner burns");
+        let other = Address::from([2u8; 32]);
+        assert!(reg
+            .mint(
+                other,
+                crate::socialfi::NftMint::public(cid.digest, cid, None),
+                0,
+            )
+            .is_err());
+        assert!(reg.get_nft(id).is_none());
+        assert!(reg.get_nft(u64::MAX).is_none());
+        assert_eq!(reg.next_id, u64::MAX);
     }
 
     /// Regression: luminance overflow to `u64::MAX` must be clamped.
