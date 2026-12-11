@@ -184,7 +184,7 @@ fn mainnet_ai_bond_rejects_devnet_sized_principal() {
 }
 
 #[test]
-fn ai_unbond_waits_seven_epochs_and_withdraws_principal() {
+fn ai_unbond_waits_the_registry_unbonding_window_and_withdraws_principal() {
     let mut state = AccountState::new();
     let operator = Address::from([0x24; 32]);
     let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
@@ -205,7 +205,11 @@ fn ai_unbond_waits_seven_epochs_and_withdraws_principal() {
         crate::registry::MemberStatus::Unbonding { release_epoch } => release_epoch,
         other => panic!("expected unbonding, got {other:?}"),
     };
-    assert_eq!(release_epoch, 7);
+    // The operator bond leaves on the one registry unbonding window, which is
+    // also the evidence window: 1,152 epochs on the testnet defaults.
+    let window = state.registry.params().unbonding_epochs;
+    assert_eq!(window, 1_152);
+    assert_eq!(release_epoch, state.epoch_index + window);
     assert!(!state.registry.is_active(&operator, roles::AI_OPERATOR));
 
     let withdraw = Transaction::new_ai_operator_withdraw(operator, fee, 2, DEFAULT_CHAIN_ID);

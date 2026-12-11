@@ -164,6 +164,8 @@ mod integration_tests {
                 joined_epoch: 0,
             },
         );
+        // The worker pays its vote's fee like any sender.
+        state.add_balance(&worker, 1_000);
         let mut lane_b_vote = Transaction::new_vote(worker, prop_id, true, 0);
         lane_b_vote.sign(&worker_kp);
         Executor::apply_transaction(&mut state, &lane_b_vote).unwrap();
@@ -529,6 +531,25 @@ mod integration_tests {
         round.certificate(&ldf.lane_a, &ldf.committee).unwrap()
     }
 
+    /// The HCLE chain `keys` lead their `PoS` slots with on the development
+    /// chain, and its genesis registration: a validator without an active
+    /// registration leads no slot, and `produce_block` then yields nothing.
+    fn genesis_hcle(
+        keys: &ValidatorKeys,
+    ) -> (
+        crate::consensus::hash_chain_election::HcleChain,
+        crate::consensus::hash_chain_election::HcleRegistration,
+    ) {
+        let chain = keys.hcle_chain(45262).expect("the validator's HCLE chain");
+        let registration = crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            keys.address().0,
+            chain.commitment(),
+            chain.length(),
+        )
+        .expect("genesis HCLE registration");
+        (chain, registration)
+    }
+
     #[test]
     fn test_finality_checkpoint_enforcement() {
         use crate::chain::finality::FinalityCert;
@@ -538,7 +559,9 @@ mod integration_tests {
         let pubkey = Address::from(sig_key.public_key_bytes());
         let mut lane_signer = keys.lane_signer(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -547,6 +570,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 1000);
         validator.active = true;
+        validator.hcle = Some(hcle.clone());
 
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 42;
@@ -574,7 +598,9 @@ mod integration_tests {
         let mut committee = install_ldf_lanes(&mut blockchain, pubkey, lane_signer.key());
 
         for _ in 1..=10 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
         let checkpoint_block = blockchain.chain[10].clone();
@@ -644,7 +670,9 @@ mod integration_tests {
         let pubkey = Address::from(sig_key.public_key_bytes());
         let mut lane_signer = keys.lane_signer(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -653,6 +681,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
+        validator.hcle = Some(hcle.clone());
         validator.lane_key = lane_signer.key().to_bytes();
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -679,7 +708,9 @@ mod integration_tests {
         let mut committee = install_ldf_lanes(&mut blockchain, pubkey, lane_signer.key());
 
         for _ in 1..=10 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
         let mut ldf = ldf_certificate(&blockchain, 10, pubkey, &mut lane_signer, &mut committee);
@@ -701,7 +732,9 @@ mod integration_tests {
         let pubkey = Address::from(sig_key.public_key_bytes());
         let lane_key = keys.lane_key_bytes(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -710,6 +743,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
+        validator.hcle = Some(hcle.clone());
         validator.lane_key = lane_key;
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -735,7 +769,9 @@ mod integration_tests {
         blockchain.state.validators.insert(pubkey, validator);
 
         for _ in 1..=9 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
         let block = blockchain.chain[9].clone();

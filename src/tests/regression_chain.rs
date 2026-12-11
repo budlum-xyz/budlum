@@ -14,6 +14,33 @@ fn production_part(src: &str) -> &str {
     src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(src)
 }
 
+/// The whole body of the function whose signature starts at `anchor`, by
+/// brace matching from its first `{`. A fixed byte window measures a distance
+/// rather than a function: it silently stops short of a body that grew.
+fn fn_body<'a>(src: &'a str, anchor: &str) -> &'a str {
+    let start = src
+        .find(anchor)
+        .unwrap_or_else(|| panic!("anchor `{anchor}` not found"));
+    let open = start
+        + src[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("`{anchor}` has no body"));
+    let mut depth = 0usize;
+    for (offset, ch) in src[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{anchor}` body is not closed")
+}
+
 /// Return the text of the first `{ ... }`-free window of `len` bytes that
 /// starts at `anchor`, so a source lock can stay inside one function.
 fn window<'a>(src: &'a str, anchor: &str, len: usize) -> &'a str {
@@ -139,7 +166,7 @@ fn state_update_is_retired_for_every_sender() {
 #[test]
 fn producer_executes_on_a_disposable_candidate_state() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn collect_block_transactions(", 5600);
+    let body = fn_body(src, "fn collect_block_transactions(");
     let clone_at = body
         .find("let mut candidate_state = temp_state.clone();")
         .expect("candidate copy");
@@ -472,8 +499,10 @@ fn archive_profile_compose_and_dockerfile_are_consistent() {
 /// serve a proof for state that no longer exists.
 #[test]
 fn qc_import_is_weighted_and_proof_cache_is_content_keyed() {
-    let chain = production_part(include_str!("../chain/blockchain.rs"));
-    assert!(chain.contains("if covered < committee.quorum_seats()"));
+    // The seat-quorum check lives with the certificate verifier the chain
+    // imports through.
+    let finality = production_part(include_str!("../chain/finality.rs"));
+    assert!(finality.contains("if covered < committee.quorum_seats()"));
     let actor = production_part(include_str!("../chain/chain_actor.rs"));
     let proof = window(actor, "fn account_proof(&mut self", 1200);
     assert!(proof.contains("state.get_account_proof(addr)"));

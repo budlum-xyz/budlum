@@ -7759,44 +7759,45 @@ mod tests {
 
     #[test]
     fn destroyed_supply_never_clamps_to_a_smaller_counter() {
+        // The counter saturates upward: it records at least the destruction
+        // that happened, never a smaller value, and never halts the chain.
         let mut state = AccountState::new();
-        state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.record_destroyed(1);
-        }));
-        assert!(result.is_err());
+        state.burned_total = u64::MAX - 1;
+        state.record_destroyed(5);
+        assert_eq!(state.burned_total, u64::MAX);
+        state.record_destroyed(u128::MAX);
         assert_eq!(state.burned_total, u64::MAX);
     }
 
     #[test]
-    fn balance_burn_does_not_move_value_when_its_counter_overflows() {
+    fn balance_burn_saturates_its_counter_instead_of_halting() {
         let address = test_addr_from_byte(21u8);
         let mut state = AccountState::new();
         state.add_balance(&address, 10);
         state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.burn_from(&address, 1);
-        }));
-        assert!(result.is_err());
-        assert_eq!(state.get_balance(&address), 10);
+        let before = state.supply_capacity_remaining();
+        assert_eq!(state.burn_from(&address, 1), 1);
+        assert_eq!(state.get_balance(&address), 9);
         assert_eq!(state.burned_total, u64::MAX);
+        // A saturated counter reopens no mint headroom.
+        assert!(state.supply_capacity_remaining() <= before);
     }
 
     #[test]
-    fn external_slash_checks_its_burn_counter_before_moving_value() {
+    fn external_slash_saturates_its_burn_counter_and_settles() {
         let poster = test_addr_from_byte(21u8);
         let challenger = test_addr_from_byte(22u8);
         let mut state = AccountState::new();
         state.add_balance(&poster, 100);
         state.lock_external_bond(&poster, 80).expect("bond");
         state.burned_total = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.slash_external_bond(&poster, 50, 20, &challenger)
-        }));
-        assert!(result.is_err());
+        let burned = state
+            .slash_external_bond(&poster, 50, 20, &challenger)
+            .expect("a saturated counter does not halt the slash");
+        assert_eq!(burned, 30);
         assert_eq!(state.get_balance(&poster), 20);
-        assert_eq!(state.get_balance(&challenger), 0);
-        assert_eq!(state.external_bond_escrow.get(&poster), Some(&80));
+        assert_eq!(state.get_balance(&challenger), 20);
+        assert_eq!(state.external_bond_escrow.get(&poster), Some(&30));
         assert_eq!(state.burned_total, u64::MAX);
     }
 

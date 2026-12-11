@@ -510,9 +510,7 @@ impl Object {
         ) {
             return None;
         }
-        crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&self.public_key)
-            .ok()
-            .map(|address| *address.as_bytes())
+        Some(address_of(&self.public_key))
     }
 
     /// The node accepts the object as a claim of `self.signer`.
@@ -522,12 +520,20 @@ impl Object {
 
     /// Name the account the key controls, whatever the signature is.
     fn follow_the_key(&mut self) {
-        if let Ok(address) =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&self.public_key)
-        {
-            self.signer = *address.as_bytes();
-        }
+        self.signer = address_of(&self.public_key);
     }
+}
+
+/// The address rule the programs are built for, computed here without the
+/// programs: `SHA3-256(address_tag || public key)`. Accounts no longer open
+/// under a bare ML-DSA-87 key, so the node keeps no wallet helper for this
+/// rule; the rule itself is what the programs and this oracle must agree on.
+fn address_of(public_key: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(chain_rules().object.address_tag);
+    hasher.update(public_key);
+    hasher.finalize().into()
 }
 
 fn run_object(built: &VerifySig, object: &Object) -> Run {

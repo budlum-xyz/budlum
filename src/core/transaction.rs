@@ -2566,7 +2566,10 @@ fn encode_auth_policy_tx(
         bincode::serialize(&policy_tx.root_key),
         bincode::serialize(&policy_tx.root_signature),
     ] {
-        body.extend(part.unwrap_or_default());
+        // Bincode on these plain field types fails only on allocation failure,
+        // a bug rather than an input. An empty Vec here would let two different
+        // policies sign the same bytes, so the failure is loud instead.
+        body.extend(part.expect("auth policy fields serialize"));
     }
     put_bytes(out, &body);
 }

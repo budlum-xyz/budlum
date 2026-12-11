@@ -179,6 +179,9 @@ fn proofs() -> Proofs {
         &seats_root,
     );
     let mut block = crate::core::block::Block::new(50, String::new(), Vec::new());
+    // `Block::new` stamps the wall clock; the fixture pins the time so the
+    // header it commits is the same on every run.
+    block.timestamp = 1_700_000_000_000;
     block.next_lane_set_root = Some(committed);
     let rotation_checkpoint = signed_for(4, 50, 3, 3, block.calculate_hash_bytes());
     let rotation = ExportRotation {

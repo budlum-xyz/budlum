@@ -50,7 +50,7 @@ const LOCK_TAG: &[u8] = b"BDLM_BLOCK_LOCK_FIELDS_V1";
 /// This constant is exposed for the tests in `src/light_client/export_profile.rs`, which check it against the node's own in `src/core/block.rs`.
 ///
 /// The index of the lock bytes in a block hash preimage.
-pub const PREIMAGE_LOCK_FIELD: usize = 16;
+pub const PREIMAGE_LOCK_FIELD: usize = 17;
 /// This constant is exposed for the tests in `src/light_client/export_profile.rs`, which check it against the node's own in `src/core/block.rs`.
 ///
 /// Where the presence-tagged `next_lane_set_root` sits in the lock bytes.

@@ -14,7 +14,7 @@
 //! `state_writes_digest == published_writes_digest_many(&[&input_hash, &output_hash])`,
 //! and verifies the 128-bit `BudAir` proof with [`Plonky3Adapter::verify`].
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use bincode::Options;
 use bud_proof::adapter::{
@@ -23,7 +23,6 @@ use bud_proof::adapter::{
 };
 use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads, Plonky3Adapter};
 use bud_vm::{Vm, VmError};
-use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -32,7 +31,7 @@ use super::agg_merge::{program_hash_of, published_writes_digest_many};
 use super::asm::{Asm, AsmError, R};
 use crate::aggregation::claim::Claim;
 use crate::aggregation::envelope::{Envelope, ObjectKind};
-use crate::aggregation::object::ObjectError;
+use crate::aggregation::object::{inflate_exact, ObjectError};
 use crate::crypto::scheme::SchemeId;
 use crate::domain::types::{DomainId, Hash32};
 
@@ -168,22 +167,12 @@ impl StarkProofObject {
                 body.to_vec()
             }
             ENCODING_DEFLATE => {
-                let mut decoder = DeflateDecoder::new(body)
-                    .take((MAX_DECOMPRESSED_STARK_BYTES as u64).saturating_add(1));
-                let mut buf = Vec::new();
-                decoder
-                    .read_to_end(&mut buf)
-                    .map_err(|_| ObjectError::Invalid)?;
-                if buf.len() > MAX_DECOMPRESSED_STARK_BYTES {
-                    return Err(ObjectError::Invalid);
-                }
-                // Reject trailing bytes past the deflate EOF and non-shrinking
-                // deflate payloads so ObjectId = H(TAG_OBJECT || envelope) is
-                // non-malleable.
-                let inner = decoder.into_inner();
-                if usize::try_from(inner.total_in()).ok() != Some(body.len())
-                    || body.len() >= buf.len()
-                {
+                // Trailing bytes past the deflate EOF, set padding bits and
+                // non-shrinking deflate payloads are refused so
+                // ObjectId = H(TAG_OBJECT || envelope) cannot be altered in
+                // transit.
+                let buf = inflate_exact(body, MAX_DECOMPRESSED_STARK_BYTES)?;
+                if body.len() >= buf.len() {
                     return Err(ObjectError::Invalid);
                 }
                 buf

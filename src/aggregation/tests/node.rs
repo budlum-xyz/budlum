@@ -530,16 +530,22 @@ fn frames_stay_within_the_proof_limit_and_every_transaction_gets_its_block() {
 #[test]
 fn the_frame_counts_toward_the_block_size() {
     use crate::crypto::primitives::KeyPair;
-    // As many objects as a proof of the default limit holds.
-    let mut senders: Vec<Wallet> = (1..=4).map(wallet).collect();
+    // Eight objects: well inside one proof, so the tick builds one frame
+    // over all of them, and small enough that the frame and its eight
+    // transactions leave room for some of the mempool.
+    let mut senders: Vec<Wallet> = (1..=8).map(wallet).collect();
     let pairs: Vec<(Transaction, Envelope)> = senders
         .iter_mut()
         .zip(0u16..)
         .map(|(sender, n)| with_reference(sender, 0, FEE, n))
         .collect();
-    let per_object = 4 + pairs[0].1.encode().len();
-    let fit = (on().max_proof_bytes - 12) / (per_object + 64);
-    assert!(fit >= 1);
+    let largest = pairs
+        .iter()
+        .map(|(_, e)| 4 + e.encode().len())
+        .max()
+        .expect("objects");
+    let fit = (on().max_proof_bytes - 12) / (largest + 64);
+    assert!(fit >= pairs.len(), "one proof holds every object");
     let classical = KeyPair::generate().expect("key");
     let payer = Address::from(classical.public_key_bytes());
     let mut addresses: Vec<Address> = senders.iter().map(Wallet::address).collect();
@@ -547,7 +553,7 @@ fn the_frame_counts_toward_the_block_size() {
     let mut left = chain(genesis(Some(on()), &addresses));
     let mut right = chain(genesis(Some(on()), &addresses));
     assert!(left.enable_aggregator(aggregator_key()).is_some());
-    for pair in pairs.iter().take(fit) {
+    for pair in &pairs {
         assert_eq!(submit(&mut left, pair), Ok(true));
     }
     assert_eq!(left.aggregation_tick().len(), 1);
@@ -563,7 +569,8 @@ fn the_frame_counts_toward_the_block_size() {
 
     let block = left.produce_block(producer()).expect("block");
     let frame = block.claim_frame.as_ref().expect("the frame is carried");
-    assert_eq!(frame.claims.len(), fit);
+    assert_eq!(frame.claims.len(), pairs.len());
+    assert!(frame.proof.len() <= on().max_proof_bytes);
     let size = serde_json::to_vec(&block).expect("json").len();
     assert!(
         size <= crate::consensus::MAX_BLOCK_SIZE,
@@ -571,8 +578,10 @@ fn the_frame_counts_toward_the_block_size() {
     );
     // The frame took its share; some of the mempool waits for the next
     // block, and what went in is valid everywhere.
-    let inline = block.transactions.len() - fit;
-    assert!((1..8).contains(&inline), "{inline} mempool transactions");
+    // Seven of them fit a block that carries no frame; with the frame one
+    // or more wait for the next block.
+    let inline = block.transactions.len() - pairs.len();
+    assert!((1..7).contains(&inline), "{inline} mempool transactions");
     right.validate_and_add_block(block).expect("valid");
 }
 

@@ -103,7 +103,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     bytes internal constant LOCK_TAG = "BDLM_BLOCK_LOCK_FIELDS_V1";
     bytes internal constant HEX_DIGITS = "0123456789abcdef";
 
-    uint256 internal constant PREIMAGE_LOCK_FIELD = 16;
+    uint256 internal constant PREIMAGE_LOCK_FIELD = 17;
     uint256 internal constant LOCK_NEXT_LANE_SET_ROOT_AT = 171;
     uint256 internal constant PRESENT_ROOT_LEN = 33;
     uint256 internal constant G2_UNCOMPRESSED_LEN = 256;

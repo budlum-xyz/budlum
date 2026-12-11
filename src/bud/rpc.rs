@@ -542,7 +542,7 @@ impl BudRpcService {
                     .get("sketch")
                     .and_then(Value::as_str)
                     .and_then(super::reference::Sketch::from_hex)
-                    .ok_or_else(|| "sketch: 48 hex digits".to_string())?;
+                    .ok_or_else(|| "invalid sketch: expected 48 hex digits".to_string())?;
                 let candidates: Vec<Value> = registry
                     .find_base(&sketch)
                     .into_iter()

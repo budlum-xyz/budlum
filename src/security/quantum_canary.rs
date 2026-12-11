@@ -146,8 +146,10 @@ impl CanaryId {
         Self::HashKeccak,
     ];
 
-    /// The wire code of the puzzle: its position in [`Self::ALL`], used by the
-    /// transaction encoding and the state serialization.
+    /// The wire code of the puzzle, used by the transaction encoding and the
+    /// state serialization. Codes rise in the genesis order of [`Self::ALL`];
+    /// code 6 belonged to a retired puzzle and stays unassigned, so an old
+    /// encoding never aliases a live puzzle.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -1057,8 +1059,8 @@ mod tests {
         let keyed: BTreeSet<&Vec<u8>> = first.iter().filter(|p| !p.is_empty()).collect();
         assert_eq!(
             keyed.len(),
-            9,
-            "the nine keyed puzzles are pairwise distinct"
+            8,
+            "the eight keyed puzzles are pairwise distinct"
         );
         assert_eq!(genesis_digest(), genesis_digest());
     }
@@ -1427,9 +1429,10 @@ mod tests {
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
+        // Re-derived again when the code-6 puzzle was retired from the set.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "5f5cfb7d09594a88a89b924dd9a25827f0cba015e8a73d6708e144e40facb54b"
+            "ab1f35ddb1d414c3fd70be1e5c45b3340ccd1d15c9c8070bdee064ca3a8c1a73"
         );
     }
 }
@@ -1444,10 +1447,17 @@ mod state_tests {
 
     #[test]
     fn the_codes_roundtrip_and_follow_the_genesis_order() {
-        for (index, id) in CanaryId::ALL.iter().enumerate() {
-            assert_eq!(usize::from(id.code()), index);
-            assert_eq!(CanaryId::from_code(id.code()), Some(*id));
+        let mut previous = None;
+        for id in CanaryId::ALL {
+            assert!(previous.is_none_or(|p| p < id.code()), "codes follow ALL");
+            assert_eq!(CanaryId::from_code(id.code()), Some(id));
+            previous = Some(id.code());
         }
+        assert_eq!(
+            CanaryId::from_code(6),
+            None,
+            "the retired code stays unassigned"
+        );
         assert_eq!(CanaryId::from_code(12), None);
         assert_eq!(CanaryId::from_code(255), None);
     }

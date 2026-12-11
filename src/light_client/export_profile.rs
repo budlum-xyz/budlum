@@ -460,6 +460,29 @@ pub(crate) mod tests {
             budlum_types::export::LOCK_NEXT_LANE_SET_ROOT_AT,
             crate::core::block::LOCK_NEXT_LANE_SET_ROOT_AT
         );
+        // The constants are read against the preimage the node hashes, not
+        // only against each other: a header field inserted before the lock
+        // fields moves them, and every export target reads the rotation from
+        // the index named here.
+        let mut block = crate::core::block::Block::new(7, String::new(), Vec::new());
+        block.next_lane_set_root = Some([0x5A; 32]);
+        let fields = block.hash_preimage_fields();
+        let at = crate::core::block::PREIMAGE_LOCK_FIELD;
+        assert_eq!(fields[at - 1], b"BDLM_BLOCK_LOCK_FIELDS_V1".to_vec());
+        let root_at = crate::core::block::LOCK_NEXT_LANE_SET_ROOT_AT;
+        assert_eq!(fields[at][root_at], 1);
+        assert_eq!(fields[at][root_at + 1..root_at + 33], [0x5A; 32]);
+        let solidity = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("contracts/external-domain/BudlumFinalityVerifier.sol"),
+        )
+        .expect("the EVM verifier source");
+        assert!(solidity.contains(&format!(
+            "uint256 internal constant PREIMAGE_LOCK_FIELD = {at};"
+        )));
+        assert!(solidity.contains(&format!(
+            "uint256 internal constant LOCK_NEXT_LANE_SET_ROOT_AT = {root_at};"
+        )));
         assert_eq!(
             budlum_types::export::BLS_SCHEME,
             crate::chain::finality::BLS_SCHEME_RFC9380_V1

@@ -1447,8 +1447,10 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
     for id in [201u8, 202, 203, 204] {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
-        state.get_validator_mut(&v_addr).unwrap().lane_key =
-            crate::validators::operator_public_key(&[id; 32]).unwrap();
+        state.validator_directory.seat_operator_for_test(
+            v_addr,
+            crate::validators::operator_public_key(&[id; 32]).unwrap(),
+        );
     }
     state.install_bud_directory();
 
@@ -1814,8 +1816,10 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
     for id in [205u8, 206, 207, 208] {
         let v_addr = Address::from([id; 32]);
         state.add_validator(v_addr, 50_000);
-        state.get_validator_mut(&v_addr).unwrap().lane_key =
-            crate::validators::operator_public_key(&[id; 32]).unwrap();
+        state.validator_directory.seat_operator_for_test(
+            v_addr,
+            crate::validators::operator_public_key(&[id; 32]).unwrap(),
+        );
     }
     state.install_bud_directory();
 

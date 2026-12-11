@@ -111,8 +111,10 @@ fn a_policy_account_spends_with_every_device_and_never_reuses_a_leaf() {
         2
     );
 
-    // Device 1 starts at its own leaf 0; device 0 continues at 1.
-    admit_and_apply(&mut state, &transfer(&mut second, to, 1, 0)).unwrap();
+    // Device 1 starts at its own leaf 0: the very transaction refused while
+    // the device was unlisted is admitted now. Its signer already spent leaf 0
+    // on it and would refuse a second signature there. Device 0 continues at 1.
+    admit_and_apply(&mut state, &early).unwrap();
     admit_and_apply(&mut state, &transfer(&mut first, to, 2, 1)).unwrap();
     assert_eq!(state.get_balance(&to), 30);
 

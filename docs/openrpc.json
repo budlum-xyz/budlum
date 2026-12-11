@@ -119,7 +119,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Inclusion or absence proof for one account.\n\n`bud_getBalance` returns what this node says; this returns what it can\nprove. The bundle carries the consensus accounts root (folded into the\nblock state root body) and the height it was drawn at, so a light\nclient anchors the claim to a finalized block and verifies the proof\nagainst that root.",
+      "description": "Inclusion or absence proof for one account.\n\n`bud_getBalance` returns what this node says; this returns what it can\nprove. The bundle carries the consensus accounts root (folded into the\nblock state root body) and the height it was drawn at, so a\nlight client anchors the claim to a finalized block and verifies the\nproof against that root.",
       "name": "bud_getAccountProof",
       "paramStructure": "by-position",
       "params": [

@@ -89,6 +89,9 @@ async fn test_p2p_topology_latency_drift_simulation() {
         panic!("shadow block production failed");
     };
     future_block.timestamp = now + 5000;
+    // The timestamp is part of lane A's proposal commitment, so the shifted
+    // twin commits its own content again before it is hashed.
+    future_block.proposal_commit = future_block.proposal_commitment();
     future_block.hash = future_block.calculate_hash();
 
     // Usually accepted if within drift window (e.g. 15s in Bitcoin/Ethereum)
@@ -120,6 +123,7 @@ async fn test_p2p_topology_latency_drift_simulation() {
     // tip, or the previous-hash link refuses it before the timestamp guard
     // this test exists to reach ever runs.
     past_block.previous_hash = future_hash;
+    past_block.proposal_commit = past_block.proposal_commitment();
     past_block.hash = past_block.calculate_hash();
 
     // MUST be rejected
@@ -135,8 +139,8 @@ async fn test_p2p_topology_latency_drift_simulation() {
 /// `AccountState::external_roots` - a field folded into the state root that no
 /// block-execution path reproduces. Any peer able to supply an acceptable
 /// finality proof could therefore move a state-root component on this node
-/// alone. The arm refuses the frame now, the same way its raw-commitment
-/// sibling does, and the operator listener is the only writer.
+/// alone. The arm now only verifies the proof and gathers the commitment; it
+/// reaches state as a signed transaction in this node's own block.
 #[test]
 fn a_gossiped_verified_commitment_cannot_move_the_external_root_anchor() {
     // 1. The sink is consensus state: the write the arm used to make changes
@@ -170,9 +174,41 @@ fn a_gossiped_verified_commitment_cannot_move_the_external_root_anchor() {
         "the P2P arm must not apply a peer-supplied commitment: it writes \
          consensus state outside block execution"
     );
+    // The arm verifies the finality proof and gathers the commitment for
+    // this node's own next block, where it travels as a signed settlement
+    // transaction every node executes alike. A proof that does not verify
+    // is rejected and the peer is reported.
     assert!(
-        arm.contains("Ignoring gossiped VerifiedDomainCommitment")
-            && arm.contains("MessageAcceptance::Reject"),
-        "the frame must be refused, not silently queued"
+        arm.contains("self.chain.gather_carriage(payload)"),
+        "the frame is gathered for carriage, not applied"
     );
+    assert!(
+        arm.contains("MessageAcceptance::Reject") && arm.contains("report_bad_behavior"),
+        "a frame whose proof fails is refused and blamed"
+    );
+
+    // 3. Gathering writes no consensus state: it reads the settlement
+    //    registry, verifies, and queues the payload for carriage.
+    let chain = include_str!("../chain/blockchain.rs");
+    let from = chain
+        .find("pub fn gather_carriage(")
+        .expect("gather_carriage exists");
+    let to = chain[from..]
+        .find("fn submit_carriage(")
+        .map_or(chain.len(), |i| from + i);
+    let body = &chain[from..to];
+    for forbidden in [
+        "anchor_external_root",
+        "external_roots",
+        "submit_verified_domain_commitment",
+        "get_mut",
+        "&mut self.state",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "gather_carriage must not write consensus state ({forbidden})"
+        );
+    }
+    assert!(body.contains("verify_commitment_finality("));
+    assert!(body.contains("self.pending_carriage.push(payload)"));
 }

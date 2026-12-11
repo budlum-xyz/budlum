@@ -192,8 +192,10 @@ mod tests {
         assert_eq!(v.height, 15);
         assert_eq!(v.certificate_digest, c.digest());
 
-        let s = subject(&l, 15, 1);
-        let weak = certify(&mut l, s, 2, 1);
+        // A lane A key signs once per leaf, so the weak certificate is the
+        // same checkpoint with one lane B signature left out.
+        let mut weak = c.clone();
+        weak.lane_b.truncate(1);
         assert_eq!(
             verify_ldf_checkpoint(&trust, &checkpoint_proof(&weak, &l.a, &l.b, None)),
             Err(LdfVerifyError::NoQuorum)
@@ -218,8 +220,9 @@ mod tests {
             member: l.sb[2].0,
             signature: l.sb[2].1.sign(40, &msg).unwrap(),
         }];
+        let deep_certificate = certify(&mut l, s2, 2, 2);
         let thin = DeepLock {
-            certificate: certify(&mut l, s2.clone(), 2, 2),
+            certificate: deep_certificate.clone(),
             previous: Some(first.digest()),
             bridge,
         };
@@ -242,7 +245,7 @@ mod tests {
             },
         ];
         let second = DeepLock {
-            certificate: certify(&mut l, s2, 2, 2),
+            certificate: deep_certificate,
             previous: Some(first.digest()),
             bridge,
         };

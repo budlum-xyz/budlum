@@ -88,37 +88,39 @@ mod tests {
         );
     }
 
-    /// The remote-content fetch path must survive a poisoned `PeerManager`.
+    /// Every read of the `PeerManager` survives a poisoned lock.
     ///
-    /// It used to survive by giving up: the arm matched on the lock result and
-    /// answered "peer manager unavailable". That is better than panicking, but
-    /// it still let one panic elsewhere in peer bookkeeping stop every remote
-    /// fetch, and the peer list it could not read is stale rather than
-    /// dangerous. The arm now goes through `peer_manager_lock()`, which
-    /// recovers the state and logs, so the fetch proceeds with the peers the
-    /// node actually has.
-    ///
-    /// What this test still guarantees is the original property: this path
-    /// does not reach a bare `.lock()` that could panic the event loop.
+    /// The remote-content fetch arm this lock was first written for is gone
+    /// with the storage node it served, but the property it guarded applies to
+    /// every arm: one panic elsewhere in peer bookkeeping must not stop the
+    /// event loop from reading the peer list. `peer_manager_lock()` recovers
+    /// the state and logs, so the raw `peer_manager.lock()` may appear in the
+    /// code exactly once - inside that helper.
     #[test]
-    fn remote_content_fetch_survives_a_poisoned_peer_manager() {
-        // `NodeCommand::FetchRemoteContent {` appears twice: once where the
-        // command is sent, once as the match arm that handles it. Only the arm
-        // ends in `=> {`, so match on that.
-        let at = NODE_RS
-            .find("NodeCommand::FetchRemoteContent { cid, response } => {")
-            .expect("the FetchRemoteContent command arm must still exist");
-        let arm = &NODE_RS[at..(at + 3000).min(NODE_RS.len())];
+    fn peer_manager_reads_go_through_the_recovering_helper() {
+        let code: String = code_lines(NODE_RS)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let helper = code
+            .find("fn peer_manager_lock(&self)")
+            .expect("the recovering peer-manager helper must exist");
+        let helper_body = &code[helper..(helper + 400).min(code.len())];
         assert!(
-            arm.contains("peer_manager_lock()"),
-            "the FetchRemoteContent arm must read the peer list through the \
-             recovering helper; a bare lock here would either panic the event \
-             loop or silently drop every remote fetch after one unrelated panic"
+            helper_body.contains("self.peer_manager.lock().unwrap_or_else("),
+            "the helper must recover a poisoned lock instead of panicking"
+        );
+        assert_eq!(
+            code.matches("peer_manager.lock()").count(),
+            1,
+            "a raw `peer_manager.lock()` outside `peer_manager_lock()` either \
+             panics the event loop or silently drops the request after one \
+             unrelated panic"
         );
         assert!(
-            !arm.contains("peer_manager.lock()"),
-            "the FetchRemoteContent arm reads the raw lock again, so a poisoned \
-             PeerManager changes its answer"
+            code.matches("peer_manager_lock()").count() > 3,
+            "the peer list is read through the helper"
         );
     }
 

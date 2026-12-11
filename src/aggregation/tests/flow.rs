@@ -182,6 +182,28 @@ fn a_forged_opening_or_a_wrong_scheme_is_refused_and_blames_the_peer() {
     assert!(pool.admit(good, &txs, &registry()).is_ok());
 }
 
+/// The final byte of a deflate stream holds the end-of-block code and the
+/// padding above it. Flipping any of its bits is refused: a code bit changes
+/// what the stream inflates to, and a padding bit would give the same object a
+/// second id the pool has not seen.
+#[test]
+fn every_bit_of_the_final_deflate_byte_is_bound() {
+    let (mut txs, account) = (Txs::default(), Account::new(1));
+    let good = signed(&mut txs, &account, 1);
+    let last = good.payload.len() - 1;
+    for bit in 0..8 {
+        let mut forged = good.clone();
+        forged.payload[last] ^= 1 << bit;
+        assert_eq!(
+            derive_claim(&registry(), &forged),
+            Err(ObjectError::Invalid),
+            "bit {bit} of the final byte"
+        );
+        assert_ne!(forged.object_id(), good.object_id());
+    }
+    assert_eq!(derive_claim(&registry(), &good), Ok(claim_of(&account, 1)));
+}
+
 #[test]
 fn size_domain_kind_and_duplicates_are_refused() {
     let (mut txs, account) = (Txs::default(), Account::new(1));
@@ -320,7 +342,11 @@ fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
         pool.admit(envelopes[2].clone(), &txs, &registry()),
         Ok(Admission::Accepted(envelopes[2].object_id()))
     );
-    assert_eq!((pool.ready_len(), pool.bytes()), (2, 2 * one));
+    // Openings differ in length from account to account, so the pool holds
+    // the bytes of the two objects it kept.
+    let kept_bytes = one + envelopes[2].encode().len();
+    assert!(kept_bytes <= 2 * one);
+    assert_eq!((pool.ready_len(), pool.bytes()), (2, kept_bytes));
     let kept: BTreeSet<Hash32> = pool
         .next_items()
         .iter()
@@ -332,7 +358,7 @@ fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
         pool.admit(envelopes[3].clone(), &txs, &registry()),
         Err(Rejection::PoolFull)
     );
-    assert_eq!((pool.ready_len(), pool.bytes()), (2, 2 * one));
+    assert_eq!((pool.ready_len(), pool.bytes()), (2, kept_bytes));
     // The dropped object may come back when there is room: its claim is free.
     pool.mark_proven(&pool.next_items());
     assert_eq!(pool.bytes(), 0);

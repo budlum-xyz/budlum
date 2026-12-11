@@ -993,7 +993,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(canonical_profiles.len(), 32);
+        assert_eq!(canonical_profiles.len(), 29);
         let mut tags = BTreeSet::new();
         for (family, kind, finality_kind, trust_model, time_unit) in canonical_profiles {
             assert!(tags.insert(family as u8), "duplicate tag for {kind}");

@@ -2052,14 +2052,14 @@ mod tests {
     /// The `docker-smoke-mainnet` tool (`xtask/tools`) pins the devnet genesis hash and
     /// refuses to boot when the image disagrees with it. The pin has to move
     /// with `devnet_genesis()`: when this test fails, update
-    /// `DEVNET_GENESIS_HASH` in `xtask/tools/src/docker_smoke.rs` in the same change. The pinned
-    /// value is the hash the docker-smoke job itself printed at head
-    /// `25f0583` (run 34156887325).
+    /// `DEVNET_GENESIS_HASH` in `xtask/tools/src/docker_smoke.rs` in the same change. The pin
+    /// moved when the devnet registry took its own 120-epoch unbonding window,
+    /// which the genesis state commits to.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "ba194aa08eb23a094c04cc1f005266e43f961aa2d8fd127f91cfec1c9f262484",
+            block.hash, "544db96ffe16dc2d38a6405f583d7ee4629bfad5c48a806f34d22f43864c6dfc",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }
@@ -2115,10 +2115,18 @@ mod tests {
         assert_eq!(params.bridge_fee_ppm, 800);
         assert_eq!(params.app_fee_share_ppm, 400_000);
 
+        // Devnet keeps the default fee profile and takes only its own network's
+        // unbonding window, which is also the evidence window.
         let devnet = GenesisConfig::for_network(Network::Devnet).build_state();
+        let window = Network::Devnet.consensus_params().unbonding_epochs;
+        assert_eq!(window, 120);
         assert_eq!(
             devnet.registry.params(),
-            &crate::registry::RegistryParams::default()
+            &crate::registry::RegistryParams {
+                unbonding_epochs: window,
+                delegation_unbonding_epochs: window,
+                ..crate::registry::RegistryParams::default()
+            }
         );
     }
 

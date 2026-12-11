@@ -248,9 +248,18 @@ fn bud_health_gauges_read_the_rooted_registry() {
     let since = bc.state.bud.params().placement.seed_lag_epochs;
     assert!(bc.state.bud.mark_unseen(&silent, since) > 0);
     let lost_at = since + bc.state.bud.params().audit_epochs().full_loss;
+    // Every Full custodian holds a share of both objects, so the renewal
+    // goes to a custodian that joined after the placement.
+    let mut grown = directory.holders().to_vec();
+    grown.push(Holder {
+        address: [24; 32],
+        class: Class::Full,
+        quota_bytes: 1 << 40,
+        domain: 4,
+    });
     bc.state
         .bud
-        .begin_epoch(lost_at, [0x5B; 32], [0x5B; 32], directory);
+        .begin_epoch(lost_at, [0x5B; 32], [0x5B; 32], Directory::new(grown));
     bc.emit_chain_metrics();
     let registry = &bc.state.bud;
     assert!(

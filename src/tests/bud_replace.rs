@@ -613,8 +613,10 @@ fn bud_object_replacement_is_the_signed_door_path() {
     for v in [FULL_A, FULL_B, FULL_C, FULL_D] {
         let v_addr = Address::from([v; 32]);
         state.add_validator(v_addr, 100_000);
-        state.get_validator_mut(&v_addr).unwrap().lane_key =
-            crate::validators::operator_public_key(&[v; 32]).unwrap();
+        state.validator_directory.seat_operator_for_test(
+            v_addr,
+            crate::validators::operator_public_key(&[v; 32]).unwrap(),
+        );
     }
     state.install_bud_directory();
     let record = upload(b"the door carries the replacement");

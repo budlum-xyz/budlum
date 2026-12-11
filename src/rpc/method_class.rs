@@ -101,7 +101,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getRouteFinality", Public, Read),
     row("bud_getDomainHealth", Public, Read),
     row("bud_getDomainCommitments", Public, Read),
-    row("bud_getPendingDeliveries", Public, Read),
     row("bud_getFact", Public, Read),
     row("bud_getContentMirrors", Public, Read),
     row("bud_getBundle", Public, Read),
@@ -111,6 +110,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getLdfCheckpointProof", Public, Read),
     row("bud_getLdfTrust", Public, Read),
     row("bud_getLdfExportProof", Public, Read),
+    row("bud_getPendingDeliveries", Public, Read),
     row("bud_getConsensusDomains", Public, Read),
     row("bud_getAppBindingApplication", Public, Read),
     row("bud_getRestakedValidators", Public, Read),
@@ -273,21 +273,21 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageGetObject", Public, Read),
     row("bud_storageGetCustody", Public, Read),
     row("bud_storageGetContent", Public, LocalAdmin),
+    row("bud_storageGetText", Public, LocalAdmin),
     row("bud_storageGetSymbols", Public, Read),
     row("bud_storageGetPlacement", Public, Read),
-    row("bud_storageGetNftObject", Public, Read),
-    row("bud_storageGetCatalog", Public, Read),
-    row("bud_storageGetBoard", Public, Read),
-    row("bud_storageFindBase", Public, Read),
-    row("bud_storageGetRetirement", Public, Read),
-    row("bud_storageResolveLink", Public, Read),
-    row("bud_storageGetSale", Public, Read),
-    row("bud_storageGetGrant", Public, Read),
-    row("bud_storageGetText", Public, LocalAdmin),
     row("bud_storagePlan", Public, Read),
     row("bud_storageGetLineage", Public, Read),
     row("bud_storagePrepareBurn", Public, TxSubmit),
     row("bud_storagePrepareRenew", Public, TxSubmit),
+    row("bud_storageGetCatalog", Public, Read),
+    row("bud_storageGetBoard", Public, Read),
+    row("bud_storageFindBase", Public, Read),
+    row("bud_storageGetRetirement", Public, Read),
+    row("bud_storageGetSale", Public, Read),
+    row("bud_storageResolveLink", Public, Read),
+    row("bud_storageGetNftObject", Public, Read),
+    row("bud_storageGetGrant", Public, Read),
     row("bud_storagePutSymbols", Public, LocalAdmin),
     row("bud_listRelays", Public, Read),
     row("bud_listGateways", Public, Read),
@@ -1017,9 +1017,11 @@ mod tests {
         let missing_set: BTreeSet<&str> = missing.iter().map(String::as_str).collect();
         let baseline_set: BTreeSet<&str> = baseline.iter().map(String::as_str).collect();
         let path = ".github/rpc-test-coverage-baseline.txt";
+        // Every problem is reported at once, so one run names the whole gap.
+        let mut problems = Vec::new();
         for line in baseline {
             if !missing_set.contains(line.as_str()) {
-                return Err(format!(
+                problems.push(format!(
                     "{line} is recorded as a gap but is covered now: delete the line from {path} \
                      in the same change"
                 ));
@@ -1027,13 +1029,17 @@ mod tests {
         }
         for line in missing {
             if !baseline_set.contains(line.as_str()) {
-                return Err(format!(
+                problems.push(format!(
                     "{line} has neither a test nor a recorded gap: write the test, or record the \
                      gap in {path} with a reason"
                 ));
             }
         }
-        Ok(())
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
     }
 
     #[test]

@@ -48,6 +48,40 @@ fn cert(
     certify(l, s, a, b)
 }
 
+/// A certificate whose lane A half comes from restored copies of the lane A
+/// keys. A lane A key signs once per leaf and an honest device refuses a
+/// second signature, so a conflicting quorate certificate for a height the
+/// honest devices already signed needs keys an attacker restored elsewhere:
+/// a restored device has no memory of what the original spent.
+fn certify_with_restored_lane_a(
+    l: &mut Lanes,
+    subject: crate::consensus::ldf::certificate::CheckpointSubject,
+    a: usize,
+    b: usize,
+) -> crate::consensus::ldf::certificate::LdfCertificate {
+    use crate::consensus::ldf::certificate::LaneAttestation;
+    use crate::consensus::ldf::sig::LaneSigner;
+    let height = subject.height;
+    let message = subject.message(Lane::A);
+    let lane_a =
+        l.sa.iter()
+            .take(a)
+            .map(|(id, _)| LaneAttestation {
+                member: *id,
+                signature: LaneSigner::bpqs_test(*id, 5)
+                    .expect("restored lane A key")
+                    .sign(height, &message)
+                    .expect("a restored key signs its leaf"),
+            })
+            .collect();
+    let lane_b = certify(l, subject.clone(), 0, b).lane_b;
+    crate::consensus::ldf::certificate::LdfCertificate {
+        subject,
+        lane_a,
+        lane_b,
+    }
+}
+
 fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
     let mut s = LdfState::default();
     s.rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
@@ -84,8 +118,11 @@ fn a_turned_lane_a_cannot_finalize_a_conflicting_checkpoint() {
         }))
     ));
     assert_eq!(s.final_height, 0);
-    // Lane A cannot borrow lane B weight from a minority either.
-    let thin = cert(&mut l, 10, 0xBA, 3, 1);
+    // Lane A cannot borrow lane B weight from a minority either. A lane A key
+    // signs once per leaf, so the thin certificate is the forged one with a
+    // single lane B signature added.
+    let mut thin = forged.clone();
+    thin.lane_b = cert(&mut l, 10, 0xBA, 0, 1).lane_b;
     assert!(s.apply_certificate(&thin, &mut w, P).is_err());
     assert_eq!(s.final_height, 0);
 }
@@ -116,7 +153,8 @@ fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() 
     assert_eq!(s.final_height, 10);
     // A second, quorate certificate for the same height is a conflict, not
     // a replacement: the recorded one stays.
-    let other = cert(&mut l, 10, 2, 3, 3);
+    let conflicting = subject(&l, 10, 2);
+    let other = certify_with_restored_lane_a(&mut l, conflicting, 3, 3);
     assert!(s.apply_certificate(&other, &mut w, P).is_err());
     assert_eq!(s.certificates.get(&10), Some(&honest.digest()));
 }
@@ -176,15 +214,15 @@ fn lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
     for _ in 0..params.leak_start_checkpoints {
         s.note_missed_checkpoint();
     }
-    let still = cert(&mut l, 10, 1, 3, 1);
-    assert!(s.apply_certificate(&still, &mut w, P).is_err());
+    // The same certificate - a lane A key signs its leaf once - is refused
+    // again.
+    assert!(s.apply_certificate(&short, &mut w, P).is_err());
 
     // Once the absent weight has melted, the members that stayed certify.
     for _ in 0..LEAK_SPAN_CHECKPOINTS {
         s.note_missed_checkpoint();
     }
-    let back = cert(&mut l, 10, 1, 3, 1);
-    s.apply_certificate(&back, &mut w, P).unwrap();
+    s.apply_certificate(&short, &mut w, P).unwrap();
     assert_eq!(s.final_height, 10);
     assert_eq!(s.checkpoints_without_quorum, 0);
 }
@@ -226,7 +264,9 @@ const GOLDEN_LOCK_LEADERS: [(u64, u32, [u8; 3]); 4] = [
 ];
 
 /// The digest of the attestation [`golden_attestation`] gives for domain 3.
-const GOLDEN_ECHO_DIGEST: &str = "9492f17fa53283aa805808e5e683ec2ff1e6785bd57a09321be639f48a11a64b";
+/// Regenerated when the guarantee the attestation commits to gained its
+/// fault-tolerance field.
+const GOLDEN_ECHO_DIGEST: &str = "3fed8b552388653f4a92d8422338a993ad84f7e49b87cecf470e36704b138f85";
 
 /// Lane B of the vectors: twenty members `[i; 32]`, `i = 1..=20`, with bonds
 /// `1000 i + 7 i^2`. Members 1 to 3 draw no seat; 4 and 5 draw one.

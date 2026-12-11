@@ -11843,15 +11843,16 @@ mod tests {
         assert_ne!(stale.calculate_state_root(), live.calculate_state_root());
     }
 
-    /// output when a block is applied, different for different VRFs, and never
-    /// part of the state root.
+    /// The block entropy is set from the parent hash and the producer's HCLE
+    /// reveal when a block is applied, differs for different reveals, and is
+    /// never part of the state root.
     #[test]
-    fn block_entropy_follows_previous_hash_and_vrf() {
+    fn block_entropy_follows_previous_hash_and_hcle_reveal() {
         let base = AccountState::new();
         let mut block_a = Block::new_with_chain_id(1, "ab".repeat(32), Vec::new(), 1337);
-        block_a.domain_digest = vec![1u8; 32];
+        block_a.hcle_reveal = [1u8; 32];
         let mut block_b = block_a.clone();
-        block_b.domain_digest = vec![2u8; 32];
+        block_b.hcle_reveal = [2u8; 32];
 
         let mut state_a =
             Blockchain::apply_block_effects(&base, &block_a, &[], &Default::default())
@@ -11861,9 +11862,9 @@ mod tests {
                 .expect("block b applies");
 
         let expected = crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_BLOCK_CONTEXT_ENTROPY_V1",
+            b"BDLM_BLOCK_CONTEXT_ENTROPY_V2",
             block_a.previous_hash.as_bytes(),
-            &block_a.domain_digest,
+            &block_a.hcle_reveal,
         ]);
         assert_eq!(state_a.current_block_entropy, expected);
         assert_ne!(state_a.current_block_entropy, state_b.current_block_entropy);
@@ -12440,8 +12441,19 @@ mod tests {
             .unwrap();
 
         let config = PoSConfig::default();
+        // Alice leads her slots with the HCLE chain of her keys, registered
+        // at genesis so that it is active from the first block.
+        let hcle = || alice_keys.hcle_chain(45262).expect("hcle chain");
+        let registration = crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            alice_pub.0,
+            hcle().commitment(),
+            hcle().length(),
+        )
+        .expect("genesis registration");
 
-        let engine = Arc::new(PoSEngine::new(config.clone(), Some(alice_keys.clone())));
+        let engine = Arc::new(
+            PoSEngine::new(config.clone(), Some(alice_keys.clone())).with_hcle_chain(hcle()),
+        );
 
         let mut blockchain = Blockchain::new(engine.clone(), None, 45262, None);
 
@@ -12451,6 +12463,7 @@ mod tests {
             v.bls_public_key = alice_bls_pub.clone();
             v.pop_signature = alice_bls_pop.clone();
             v.lane_key = alice_pq_pub.clone();
+            v.hcle = Some(registration.clone());
             v.active = true;
         }
         blockchain.state.add_balance(&alice_pub, 100);
@@ -12477,16 +12490,19 @@ mod tests {
             guard.push(evidence);
         }
 
-        blockchain.produce_block(alice_pub);
-
+        let produced = blockchain
+            .produce_block(alice_pub)
+            .expect("alice leads the slot");
         let produced_block = blockchain.chain.last().unwrap();
+        assert_eq!(produced_block.hash, produced.hash);
         assert!(
             produced_block.slashing_evidence.is_some(),
             "Block should contain slashing evidence"
         );
         assert_eq!(produced_block.slashing_evidence.as_ref().unwrap().len(), 1);
 
-        let fresh_engine = Arc::new(PoSEngine::new(config, Some(alice_keys)));
+        let fresh_engine =
+            Arc::new(PoSEngine::new(config, Some(alice_keys.clone())).with_hcle_chain(hcle()));
         let mut blockchain2 = Blockchain::new(fresh_engine, None, 45262, None);
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
@@ -12494,6 +12510,7 @@ mod tests {
             v.bls_public_key = alice_bls_pub;
             v.pop_signature = alice_bls_pop;
             v.lane_key = alice_pq_pub;
+            v.hcle = Some(registration);
             v.active = true;
         }
         blockchain2.state.add_balance(&alice_pub, 100);

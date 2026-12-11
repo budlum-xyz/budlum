@@ -295,8 +295,13 @@ mod tests {
             ),
             (ObservedScheme::Secp256k1, QuantumClass::Classical),
             (
-                ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
                 QuantumClass::Lattice,
+            ),
+            // A burned identifier has no row in the table: it earns no credit.
+            (
+                ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                QuantumClass::Classical,
             ),
             (
                 ObservedScheme::Scheme(SchemeId::SLH_DSA_SHAKE_256S),
@@ -327,7 +332,7 @@ mod tests {
     fn counts_accumulate_and_the_class_is_the_weakest() {
         let mut facts = CryptoFacts::new();
         assert_eq!(facts.quantum_class(), None);
-        facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
+        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_87));
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));

@@ -604,11 +604,15 @@ mod tests {
             .register(account_with(2, 3))
             .expect("valid account");
 
-        // Re-pinned after the epoch joined the root fold: the old pin was
-        // written before `root()` committed the registry epoch.
+        // The pin was recomputed outside the node from the field layout
+        // alone: SHA-256 over length-prefixed fields, the account commitment
+        // `(domain, address, key, storage root, guardian root, guardians,
+        // thresholds, timelock, nonce, balance, storage bytes)` with every
+        // integer as eight little-endian bytes, folded under the registry
+        // domain with epoch 0 and a count of one.
         assert_eq!(
             hex::encode(registry.root()),
-            "5c2e357278711e6fd824b72ece2557ebf902f853617a923643a8ab64258ce988"
+            "24d8deee2b7ad118174e4aa1a95bc165d55c7bbf9c7beb857a6aa43931a55903"
         );
     }
 

@@ -77,9 +77,11 @@ impl EchoAttestation {
     /// The digest the echo window commits.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        let guarantee =
-            bincode::serialize(&self.guarantee).unwrap_or_else(|_| b"budlum/guarantee".to_vec());
-        let family = bincode::serialize(&self.family).unwrap_or_default();
+        // Bincode on these plain types fails only on allocation failure, a bug
+        // rather than an input; a fallback value would let two different
+        // attestations share a digest.
+        let guarantee = bincode::serialize(&self.guarantee).expect("guarantee serializes");
+        let family = bincode::serialize(&self.family).expect("finality family serializes");
         hash_fields_bytes(&[
             b"BDLM_ECHO_ATTEST_V2",
             &self.checkpoint.to_le_bytes(),

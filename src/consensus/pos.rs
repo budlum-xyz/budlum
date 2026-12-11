@@ -2092,6 +2092,7 @@ mod tests {
             block.producer = Some(Address::from([height as u8; 32]));
             block.domain_digest = vec![height as u8; 32];
             block.domain_witness = vec![height as u8; 64];
+            block.hcle_reveal = [height as u8; 32];
             block.hash = block.calculate_hash();
             chain.push(block);
         }
@@ -2140,6 +2141,10 @@ mod tests {
         header_variant[1].timestamp = header_variant[1].timestamp.saturating_add(999);
         header_variant[1].tx_root = "grindable transaction ordering".into();
         header_variant[1].hash = "grindable header hash".into();
+        // The election proof fields are the producer's to choose as well;
+        // only the HCLE reveal, fixed by its committed chain, is read.
+        header_variant[1].domain_digest = vec![0xAB; 32];
+        header_variant[1].domain_witness = vec![0xCD; 64];
         assert_eq!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &header_variant)
@@ -2147,11 +2152,11 @@ mod tests {
             baseline
         );
 
-        // The two transcripts below have the same byte-wise XOR (1^2 == 0^3),
-        // But their ordered VRF commitments must produce different randomness.
+        // The two transcripts below have the same byte-wise XOR (1^2 == 4^7),
+        // but their ordered HCLE reveals must produce different randomness.
         let mut same_xor_variant = chain.clone();
-        same_xor_variant[1].domain_digest = vec![0; 32];
-        same_xor_variant[2].domain_digest = vec![3; 32];
+        same_xor_variant[1].hcle_reveal = [4; 32];
+        same_xor_variant[2].hcle_reveal = [7; 32];
         assert_ne!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &same_xor_variant)
@@ -2178,7 +2183,7 @@ mod tests {
 
         let mut recent_epoch_variant = chain.clone();
         for block in &mut recent_epoch_variant[4..8] {
-            block.domain_digest.fill(0xEE);
+            block.hcle_reveal = [0xEE; 32];
             block.hash = format!("alternate-recent-epoch-{}", block.index);
         }
         assert_eq!(
