@@ -1067,7 +1067,7 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # wallet-core multisig/social recovery primitives.
+    # wallet-core: mnemonics, account-policy signing and the browser build.
     name: Wallet Core
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -1082,7 +1082,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: wallet-core
-          workspaces: wallet-core
+          workspaces: crates/wallet-core
       - name: Wallet Core gate self-test
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- wallet-core-gate --self-test
       - name: wallet-core tests
