@@ -15,7 +15,7 @@ parameters are in `docs/TESTNET.md`; validator duties in
 | Event hook secret (optional) | the operator and the backend | the owner-only file `BUDLUM_EVENT_HOOK_SECRET_FILE` names; the node posts signed notifications to `BUDLUM_EVENT_HOOK_URL` (feed `BUDLUM_EVENT_HOOK_FEED`, `finalizedHeads` by default) | yes |
 | Validator ceremony record | `bud validator init` | anywhere | no |
 | P2P identity | `bud node identity` or the first node start | `./secrets/testnet-node-id.key` | yes (it is the peer id) |
-| Faucet key (ML-DSA-87 seed) | `budlum-faucet keygen` | `./secrets/faucet.seed` (0600) | yes |
+| Faucet key (a policy wallet sealed with a password; it also holds the device's leaf counter, written before every grant) | `budlum-faucet keygen` | `./secrets/faucet.key` (0600, sealed; password from `--password-file` or `BUD_WALLET_PASSWORD`) | yes |
 
 Rules:
 

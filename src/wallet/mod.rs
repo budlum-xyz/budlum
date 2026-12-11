@@ -27,7 +27,6 @@
 
 use crate::core::address::Address;
 use crate::crypto::hmac::{hmac_sha256, pbkdf2_sha256, sha256};
-use crate::crypto::primitives::WalletKeyPair;
 use serde::{Deserialize, Serialize};
 
 pub mod identity_profile;
@@ -165,15 +164,6 @@ pub fn entropy_from_mnemonic(mnemonic: &str) -> Result<[u8; 32], WalletError> {
         return Err(WalletError::Checksum);
     }
     Ok(entropy)
-}
-
-/// Refuse deriving a raw ML-DSA-87 key from wallet entropy.
-///
-/// # Errors
-///
-/// Always [`WalletError::LegacyProfileDisabled`].
-pub fn keypair_from_entropy(_entropy: &[u8; 32]) -> Result<WalletKeyPair, WalletError> {
-    Err(WalletError::LegacyProfileDisabled)
 }
 
 /// Device `device` of the policy account `(0, 0)` of `entropy`, with an empty
@@ -411,28 +401,21 @@ fn passkey_prf_from_env() -> Result<[u8; 32], String> {
 
 /// The key a tool signs its transactions with.
 ///
-/// Version 3 files use the account-policy (V9) signer. The V5 variant is an
-/// inert compatibility shape: legacy raw ML-DSA-87 keys are never derived or
-/// opened, and any attempt to sign through this variant is refused.
+/// Every key file signs with the account-policy (V9) signer: a legacy raw
+/// ML-DSA-87 file is refused when it is opened.
 pub enum SigningKey {
     /// A device of a policy account.
     Policy(Box<PolicyKey>),
-    /// A legacy V5 key.
-    V5(WalletKeyPair),
 }
 
 impl SigningKey {
     /// The key of `entropy`: device 0 of the policy account `(0, 0)` from its
-    /// first leaf with no sign-once store, or the V5 key when the file is a
-    /// legacy one.
+    /// first leaf with no sign-once store.
     ///
     /// # Errors
     ///
     /// [`WalletError::Format`] when a key component cannot be derived.
-    pub fn from_entropy(entropy: &[u8; 32], legacy: bool) -> Result<Self, WalletError> {
-        if legacy {
-            return Err(WalletError::LegacyProfileDisabled);
-        }
+    pub fn from_entropy(entropy: &[u8; 32]) -> Result<Self, WalletError> {
         let account = policy_account_from_entropy(entropy, 0, 0)?;
         Ok(Self::Policy(Box::new(PolicyKey::new(account, 0, None))))
     }
@@ -466,12 +449,10 @@ impl SigningKey {
     pub fn address(&self) -> Address {
         match self {
             Self::Policy(key) => key.address(),
-            Self::V5(key) => key.address(),
         }
     }
 
     /// Sign `tx` as its sender with the account-policy (V9) key.
-    /// Legacy V5 keys return an explicit refusal.
     ///
     /// # Errors
     ///
@@ -480,9 +461,6 @@ impl SigningKey {
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         match self {
             Self::Policy(key) => key.sign(tx),
-            Self::V5(_key) => Err(String::from(
-                "raw ML-DSA-87 V5 transaction signing is outside AuthPolicy",
-            )),
         }
     }
 }
@@ -1008,16 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v5_key_derivation_and_open_are_refused() {
-        assert!(matches!(
-            keypair_from_entropy(&[7u8; 32]),
-            Err(WalletError::LegacyProfileDisabled)
-        ));
-        assert!(matches!(
-            SigningKey::from_entropy(&[7u8; 32], true),
-            Err(WalletError::LegacyProfileDisabled)
-        ));
-
+    fn a_legacy_v5_key_file_is_refused() {
         let entropy = [7u8; 32];
         let mut legacy = KeyFile::seal(&entropy, "password1234", 0).expect("seals policy file");
         legacy.version = LEGACY_KEY_FILE_VERSION;

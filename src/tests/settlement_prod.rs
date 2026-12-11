@@ -286,9 +286,8 @@ mod settlement_prod_tests {
                 for height in [1, 2] {
                     for writes_accounts in [false, true] {
                         let mut bc = test_chain();
-                        let owner_key =
-                            crate::crypto::primitives::WalletKeyPair::from_seed(&[0x31; 32]);
-                        let attacker = owner_key.address();
+                        let attacker =
+                            Address::from(crate::crypto::auth_policy::address_v4(&[0x31; 32]));
                         let victim = Address::from([0xD8; 32]);
                         let unknown = Address::from([0xD9; 32]);
                         let mut domain = poa_domain(9001, 1);

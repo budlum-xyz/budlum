@@ -5033,7 +5033,7 @@ impl BudlumApiServer for RpcServer {
         // encoder uses, because both would otherwise fold a new kind
         // into the old name.
                        let kind = match method.kind {
-                           crate::registry::MethodKind::MlDsa87 => "ml-dsa-87",
+                           crate::registry::MethodKind::AccountPolicy => "account-policy",
                        };
                        serde_json::json!({
                            "keyId": format!("0x{}", hex::encode(method.key_id)),

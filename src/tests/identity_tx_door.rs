@@ -29,7 +29,10 @@ fn addr(byte: u8) -> Address {
 fn subject_record(subject: Address) -> IdentityRecord {
     IdentityRecord::new(
         subject,
-        vec![VerificationMethod::new([7u8; 32], MethodKind::MlDsa87)],
+        vec![VerificationMethod::new(
+            [7u8; 32],
+            MethodKind::AccountPolicy,
+        )],
         vec![],
         0,
     )
@@ -206,7 +209,10 @@ fn a_refused_recovery_changes_nothing_through_the_arm() {
     let mut state = poa_state(&subject);
     let record = IdentityRecord::new(
         subject,
-        vec![VerificationMethod::new([7u8; 32], MethodKind::MlDsa87)],
+        vec![VerificationMethod::new(
+            [7u8; 32],
+            MethodKind::AccountPolicy,
+        )],
         vec![addr(2), addr(3)],
         2,
     )
@@ -221,6 +227,7 @@ fn a_refused_recovery_changes_nothing_through_the_arm() {
         subject,
         new_key: [9u8; 32],
         approvals: vec![GuardianApproval {
+            account: addr(2),
             public_key: vec![0u8; 4],
             signature: vec![],
         }],
@@ -248,17 +255,28 @@ fn a_refused_recovery_changes_nothing_through_the_arm() {
 
 #[test]
 fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
-    use crate::crypto::primitives::WalletKeyPair;
     use crate::registry::recovery_digest;
 
+    let guardian = |seed: u8| {
+        crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
+            .unwrap()
+            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .unwrap()
+    };
     let subject = addr(1);
-    let guardian_one = WalletKeyPair::from_seed(&[21; 32]);
-    let guardian_two = WalletKeyPair::from_seed(&[22; 32]);
+    let mut guardian_one = guardian(21);
+    let mut guardian_two = guardian(22);
     let mut state = poa_state(&subject);
     let record = IdentityRecord::new(
         subject,
-        vec![VerificationMethod::new([7u8; 32], MethodKind::MlDsa87)],
-        vec![guardian_one.address(), guardian_two.address()],
+        vec![VerificationMethod::new(
+            [7u8; 32],
+            MethodKind::AccountPolicy,
+        )],
+        vec![
+            Address::from(guardian_one.address),
+            Address::from(guardian_two.address),
+        ],
         2,
     )
     .expect("two guardians, threshold two");
@@ -281,20 +299,18 @@ fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
         DEFAULT_CHAIN_ID,
         state.identity.recovery_nonce_of(&subject),
     );
-    let approvals = vec![
+    let approve = |account: &mut crate::crypto::key_derivation::PolicyAccount| {
+        let signature = account
+            .signer
+            .sign(crate::crypto::ctx::IDENTITY_V2, &digest, 0, &[0u8; 32])
+            .unwrap();
         GuardianApproval {
-            public_key: guardian_one.public_key_bytes().to_vec(),
-            signature: guardian_one
-                .sign(crate::crypto::ctx::IDENTITY_V2, &digest)
-                .to_vec(),
-        },
-        GuardianApproval {
-            public_key: guardian_two.public_key_bytes().to_vec(),
-            signature: guardian_two
-                .sign(crate::crypto::ctx::IDENTITY_V2, &digest)
-                .to_vec(),
-        },
-    ];
+            account: Address::from(account.address),
+            public_key: account.signer.keys().encode(),
+            signature: signature.encode(),
+        }
+    };
+    let approvals = vec![approve(&mut guardian_one), approve(&mut guardian_two)];
 
     // The transaction arm reads the active domain from AccountState, exactly
     // as it does during block execution. Even a valid guardian quorum cannot

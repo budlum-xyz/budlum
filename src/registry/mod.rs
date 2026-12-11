@@ -38,12 +38,14 @@ pub mod rehearsal;
 pub mod role;
 pub mod validator_profile;
 
+#[cfg(test)]
+pub use identity::execute_identity_tx;
 pub use identity::{
-    address_of_did, authorize_recovery, credential_id, did_of, disclosure_proof,
-    execute_identity_tx, field_commitment, merkle_root, recovery_digest, verify_disclosure,
+    address_of_did, authorize_recovery_in, credential_id, did_of, disclosure_proof,
+    execute_identity_tx_in, field_commitment, merkle_root, recovery_digest, verify_disclosure,
     CredentialCommitment, DisclosureProof, FieldCommitment, GuardianApproval, IdentityError,
-    IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, VerificationMethod,
-    DID_METHOD_NAME,
+    IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, StatementCheck,
+    SubjectConsent, VerificationMethod, DID_METHOD_NAME,
 };
 // The signing-digest helpers and the wallet-side fill
 // API have no production caller in this tree - test-only until a wallet

@@ -127,12 +127,13 @@ pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
 /// own: it is one part of an AND signature, either of an account policy
 /// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
 /// with Ed25519 ([`POA_V2`]).
-pub const ML_DSA_87_AND_ROLES: [&[u8]; 8] = [
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
     TX_V9,
     KEY_BINDING_V1,
     UEL_TX_V1,
     ADOPT_FOREIGN_V1,
     IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
     DATA_PURCHASE_V1,
     POA_V2,
@@ -142,15 +143,17 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 8] = [
 /// UEL), the proof that a device controls the account (a phone binding
 /// itself to its owner), and the statements an account owner makes off the
 /// transaction path (adopting a foreign account, linking an address to an
-/// identity, an offline spend voucher, a Data Market purchase). The context
-/// is bound into every domain's signature, so a signature under one is
-/// never a signature under another.
-pub const ACCOUNT_POLICY: [&[u8]; 7] = [
+/// identity, a subject's consent to a credential or a guardian's approval of
+/// a DID recovery, an offline spend voucher, a Data Market purchase). The
+/// context is bound into every domain's signature, so a signature under one
+/// is never a signature under another.
+pub const ACCOUNT_POLICY: [&[u8]; 8] = [
     TX_V9,
     KEY_BINDING_V1,
     UEL_TX_V1,
     ADOPT_FOREIGN_V1,
     IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
     DATA_PURCHASE_V1,
 ];

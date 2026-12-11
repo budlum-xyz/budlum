@@ -106,7 +106,10 @@ mod rpc_tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         subject,
-                        vec![VerificationMethod::new([7u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [7u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![issuer],
                         1,
                     )
@@ -121,7 +124,10 @@ mod rpc_tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         issuer,
-                        vec![VerificationMethod::new([8u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [8u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -233,7 +239,7 @@ mod rpc_tests {
             .await
             .expect("a seeded subject resolves");
         assert_eq!(value["recoveryThreshold"], 1);
-        assert_eq!(value["methods"][0]["kind"], "ml-dsa-87");
+        assert_eq!(value["methods"][0]["kind"], "account-policy");
         assert_eq!(value["methods"][0]["liveNow"], true);
         assert!(
             !value["credentialRoot"].is_null(),

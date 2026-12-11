@@ -52,7 +52,7 @@ pub mod tokenomics;
 pub mod unification;
 pub mod validators;
 pub mod web_gateway;
-// The V5 command-line wallet; its keys are ML-DSA-87.
+// The command-line wallet; it signs under account policies (version 9).
 pub mod wallet;
 
 // The workspace denies `unwrap`/`expect` because a panic in production code

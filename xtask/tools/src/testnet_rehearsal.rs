@@ -574,11 +574,11 @@ impl LocalStack {
             self.init_validator_seat(root, &operators_dir, seat)?;
         }
 
-        let faucet_seed = self.ceremony_dir.join("faucet.seed");
+        let faucet_key = self.ceremony_dir.join("faucet.key");
         let faucet_out = self.run_bin(
             root,
             "budlum-faucet",
-            &["keygen", "--out", &faucet_seed.to_string_lossy()],
+            &["keygen", "--out", &faucet_key.to_string_lossy()],
         )?;
         let faucet_addr = line_value(&faucet_out, "faucet address: 0x")
             .ok_or("budlum-faucet keygen printed no address")?;
@@ -844,7 +844,7 @@ impl LocalStack {
             .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
             .arg(format!(
                 "--key-file={}",
-                self.ceremony_dir.join("faucet.seed").display()
+                self.ceremony_dir.join("faucet.key").display()
             ))
             .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
             .arg("--allow-direct");

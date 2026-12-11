@@ -4119,7 +4119,10 @@ impl Executor {
                 // declaring "this is PoA" would be manufacturing write
                 // authority for the master registry.
                 if let Err(e) = crate::registry::identity::execute_identity_tx_in(
-                    &state.scheme_registry,
+                    crate::registry::identity::StatementCheck {
+                        schemes: &state.scheme_registry,
+                        policies: &state.auth_policies,
+                    },
                     &mut state.identity,
                     &tx.from,
                     identity_tx.clone(),

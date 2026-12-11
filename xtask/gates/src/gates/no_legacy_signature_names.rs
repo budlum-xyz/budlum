@@ -155,7 +155,10 @@ pub fn self_test() -> Result<String, String> {
             }
             std::fs::write(&p, body).map_err(|e| e.to_string())
         };
-        put("src/clean.rs", b"// ML-DSA-87 is an account-policy component.\n")?;
+        put(
+            "src/clean.rs",
+            b"// ML-DSA-87 is an account-policy component.\n",
+        )?;
         put(
             "Cargo.toml",
             b"[profile.dev.package.p3-poseidon2]\nopt-level = 3\n",
@@ -164,7 +167,10 @@ pub fn self_test() -> Result<String, String> {
         run(&dir).map_err(|e| format!("canary: a clean tree failed: {e}"))?;
         for (i, name) in NAMES.iter().enumerate() {
             let rel = format!("docs/bad{i}.md");
-            put(&rel, format!("mentions {} again\n", name.to_ascii_uppercase()).as_bytes())?;
+            put(
+                &rel,
+                format!("mentions {} again\n", name.to_ascii_uppercase()).as_bytes(),
+            )?;
             if run(&dir).is_ok() {
                 return Err(format!("canary: an injected `{name}` passed"));
             }

@@ -1003,7 +1003,7 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         subject,
-                        vec![VerificationMethod::new(key, MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
                         vec![],
                         0,
                     )
@@ -1018,7 +1018,7 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         issuer,
-                        vec![VerificationMethod::new(key, MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
                         vec![],
                         0,
                     )
@@ -1159,7 +1159,7 @@ mod tests {
                     IdentityOp::Register {
                         record: IdentityRecord::new(
                             holder,
-                            vec![VerificationMethod::new(key, MethodKind::MlDsa87)],
+                            vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
                             vec![],
                             0,
                         )
@@ -1284,7 +1284,10 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         subject,
-                        vec![VerificationMethod::new([1u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [1u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -1299,7 +1302,10 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         issuer,
-                        vec![VerificationMethod::new([2u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [2u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -1395,7 +1401,7 @@ mod tests {
                     IdentityOp::Register {
                         record: IdentityRecord::new(
                             addr,
-                            vec![VerificationMethod::new(mk, MethodKind::MlDsa87)],
+                            vec![VerificationMethod::new(mk, MethodKind::AccountPolicy)],
                             vec![],
                             0,
                         )

@@ -20,7 +20,7 @@
 //! written before, but no production path called it, because there was no registry
 //! holding the account either.
 
-use crate::crypto::primitives::{ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN};
+use crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN;
 use sha3::{Digest, Sha3_256};
 
 pub const MAX_MULTISIG_OWNERS: usize = 16;
@@ -392,150 +392,11 @@ impl RecoveryProposal {
     }
 }
 
-/// One guardian's vote on a recovery proposal: the guardian's ML-DSA-87
-/// public key, the digest of the proposal it approves, and its signature
-/// over that digest under `GUARDIAN_VOTE_DOMAIN_V1`.
-#[derive(Debug, Clone)]
-pub struct GuardianVote {
-    pub guardian_id: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
-    pub proposal_digest: [u8; 32],
-    pub signature: [u8; ML_DSA_87_SIGNATURE_LEN],
-}
-
-/// The bytes a guardian signs: the domain tag, then the proposal digest.
-const GUARDIAN_VOTE_DOMAIN_V1: &[u8] = b"BUDLUM_GUARDIAN_VOTE_V1";
-
-impl GuardianVote {
-    /// The message a vote's signature covers. Private until a signer in
-    /// this tree produces votes; the finality check is the only reader.
-    fn signed_message(proposal_digest: &[u8; 32]) -> Vec<u8> {
-        let mut m = Vec::with_capacity(GUARDIAN_VOTE_DOMAIN_V1.len() + 32);
-        m.extend_from_slice(GUARDIAN_VOTE_DOMAIN_V1);
-        m.extend_from_slice(proposal_digest);
-        m
-    }
-}
-
-pub struct BftGuardianFinality;
-
-impl BftGuardianFinality {
-    /// Decide whether the votes finalise `proposal_digest` for an account
-    /// with `guardians` and `threshold`.
-    ///
-    /// A vote counts when its key is one of the account's guardians, no
-    /// other counted vote came from that key, it names this proposal, and
-    /// its ML-DSA-87 signature over the proposal verifies under that key.
-    /// The counted votes must reach both the account's threshold and two
-    /// thirds of the guardian set.
-    ///
-    /// This used to compare `votes.len()` with the two numbers and return
-    /// the votes. Duplicates, votes on some other proposal and votes with
-    /// any bytes in the signature field all reached the count, so a single
-    /// party holding no guardian key could finalise a recovery by sending
-    /// enough vote records.
-    ///
-    /// # Errors
-    ///
-    /// Errors when the guardian set is empty, a vote is from a stranger,
-    /// repeated, for another proposal or unsigned, or when the counted votes
-    /// fall short of the threshold or the quorum.
-    pub fn finalize(
-        votes: Vec<GuardianVote>,
-        guardians: &[[u8; ML_DSA_87_PUBLIC_KEY_LEN]],
-        threshold: usize,
-        proposal_digest: &[u8; 32],
-    ) -> Result<Vec<GuardianVote>, &'static str> {
-        Self::finalize_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            votes,
-            guardians,
-            threshold,
-            proposal_digest,
-        )
-    }
-
-    /// [`Self::finalize`] under the scheme statuses of a chain.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::finalize`].
-    /// exposed for: public surface of this module - production readers land with the wiring change.
-    pub fn finalize_in(
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        votes: Vec<GuardianVote>,
-        guardians: &[[u8; ML_DSA_87_PUBLIC_KEY_LEN]],
-        threshold: usize,
-        proposal_digest: &[u8; 32],
-    ) -> Result<Vec<GuardianVote>, &'static str> {
-        if guardians.is_empty() {
-            return Err("K-BUD-BFT-GUARDIAN: no guardians");
-        }
-        if guardians.len() > MAX_MULTISIG_OWNERS {
-            return Err("K-BUD-BFT-GUARDIAN: too many guardians");
-        }
-        // Vote deduplication does not validate the guardian SET.
-        // Reject a padded list before computing a quorum over its length.
-        for (i, guardian) in guardians.iter().enumerate() {
-            if guardians.iter().take(i).any(|g| g == guardian) {
-                return Err("K-BUD-BFT-GUARDIAN: duplicate guardian in policy");
-            }
-        }
-        if threshold == 0 || threshold > guardians.len() {
-            return Err("K-BUD-BFT-GUARDIAN: threshold outside 1..=guardians");
-        }
-        let message = GuardianVote::signed_message(proposal_digest);
-        let mut seen: Vec<&[u8; ML_DSA_87_PUBLIC_KEY_LEN]> = Vec::with_capacity(votes.len());
-        for vote in &votes {
-            if !guardians.contains(&vote.guardian_id) {
-                return Err("K-BUD-BFT-GUARDIAN: vote from a key outside the guardian set");
-            }
-            if seen.contains(&&vote.guardian_id) {
-                return Err("K-BUD-BFT-GUARDIAN: duplicate guardian");
-            }
-            if &vote.proposal_digest != proposal_digest {
-                return Err("K-BUD-BFT-GUARDIAN: vote names another proposal");
-            }
-            crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-                registry,
-                crate::crypto::ctx::GUARDIAN_V1,
-                &message,
-                &vote.signature,
-                &vote.guardian_id,
-            )
-            .map_err(|_| "K-BUD-BFT-GUARDIAN: signature did not verify")?;
-            seen.push(&vote.guardian_id);
-        }
-        if votes.len() < threshold {
-            return Err("K-BUD-BFT-GUARDIAN: quorum < threshold");
-        }
-        let quorum = Self::strict_bft_quorum(guardians.len());
-        if votes.len() < quorum {
-            return Err("K-BUD-BFT-GUARDIAN: quorum <= 2n/3");
-        }
-        Ok(votes)
-    }
-
-    /// Strict Byzantine quorum `floor(2n / 3) + 1 > 2n / 3`.
-    ///
-    /// Guarantees every pair of finalizing vote subsets over `total_guardians >= 1`
-    /// intersects in at least `floor(total_guardians / 3) + 1 >= f + 1` guardians,
-    /// closing the `ceil(2n / 3) == 2n / 3` split-brain when `3 | total_guardians`
-    /// (e.g. `n = 3, f = 1` or `n = 6, f = 2`).
-    const fn strict_bft_quorum(total_guardians: usize) -> usize {
-        if total_guardians == 0 {
-            0
-        } else {
-            total_guardians.saturating_mul(2) / 3 + 1
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PK: [u8; ML_DSA_87_PUBLIC_KEY_LEN] = [1u8; ML_DSA_87_PUBLIC_KEY_LEN];
-    const SIG: [u8; ML_DSA_87_SIGNATURE_LEN] = [1u8; ML_DSA_87_SIGNATURE_LEN];
 
     fn account(
         guardians: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>,
@@ -614,10 +475,6 @@ mod tests {
             corrupt_root.validate_all(),
             Err("wallet guardian set: root does not match guardians")
         );
-        let padded = [a, a, b];
-        let error = BftGuardianFinality::finalize(Vec::new(), &padded, 2, &[0; 32])
-            .expect_err("duplicate policy keys must fail before vote verification");
-        assert_eq!(error, "K-BUD-BFT-GUARDIAN: duplicate guardian in policy");
         assert_eq!(
             QuantumAccount::guardian_root(&[a, b]),
             QuantumAccount::guardian_root(&[b, a]),
@@ -653,11 +510,6 @@ mod tests {
             on_main.digest(),
             later_nonce.digest(),
             "account nonce is signed"
-        );
-        assert_ne!(
-            GuardianVote::signed_message(&on_main.digest()),
-            GuardianVote::signed_message(&later_nonce.digest()),
-            "votes cannot transfer between account nonces"
         );
     }
 
@@ -698,33 +550,6 @@ mod tests {
         assert!(p.is_timelock_satisfied(110));
         assert!(RecoveryProposal::new(current, current, 100, 10, 45_262, 0).is_err());
         assert!(RecoveryProposal::new(current, next, u64::MAX, 10, 45_262, 0).is_err());
-    }
-
-    /// Vote records filled with bytes reach neither the threshold nor the
-    /// quorum: a vote is counted only after its signature verifies, and
-    /// these never do. Before the check, four such records finalised any
-    /// recovery on a four-guardian account.
-    #[test]
-    fn unsigned_vote_records_never_finalise() {
-        let guardians: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]> =
-            (1u8..=4).map(|id| [id; ML_DSA_87_PUBLIC_KEY_LEN]).collect();
-        let vote = |id: u8| GuardianVote {
-            guardian_id: [id; ML_DSA_87_PUBLIC_KEY_LEN],
-            proposal_digest: [0u8; 32],
-            signature: SIG,
-        };
-        let proposal = [0u8; 32];
-        for count in 1..=4u8 {
-            let votes: Vec<GuardianVote> = (1..=count).map(vote).collect();
-            assert!(
-                BftGuardianFinality::finalize(votes, &guardians, 2, &proposal).is_err(),
-                "{count} unsigned records must not finalise"
-            );
-        }
-        // the guardian set and threshold are checked before any vote
-        assert!(BftGuardianFinality::finalize(vec![vote(1)], &[], 1, &proposal).is_err());
-        assert!(BftGuardianFinality::finalize(vec![vote(1)], &guardians, 0, &proposal).is_err());
-        assert!(BftGuardianFinality::finalize(vec![vote(1)], &guardians, 5, &proposal).is_err());
     }
 
     /// A seed cannot be derived from a short input.
@@ -787,106 +612,6 @@ mod tests {
             at, undomained,
             "the domain separator has to enter the derivation"
         );
-    }
-
-    /// Votes are counted only from the account's guardians, once per key,
-    /// on this proposal, with a verifying ML-DSA-87 signature. Every case
-    /// below passed the old length check; each is a different way of not
-    /// being a guardian vote.
-    #[test]
-    fn only_signed_votes_from_distinct_guardians_finalise() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let keys: Vec<WalletKeyPair> = (0..3).map(|_| WalletKeyPair::generate()).collect();
-        let guardians: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]> =
-            keys.iter().map(WalletKeyPair::public_key_bytes).collect();
-        let proposal = [7u8; 32];
-        let other = [8u8; 32];
-        let vote = |k: &WalletKeyPair, digest: [u8; 32]| GuardianVote {
-            guardian_id: k.public_key_bytes(),
-            proposal_digest: digest,
-            signature: k.sign(
-                crate::crypto::ctx::GUARDIAN_V1,
-                &GuardianVote::signed_message(&digest),
-            ),
-        };
-        let honest: Vec<GuardianVote> = keys.iter().map(|k| vote(k, proposal)).collect();
-        assert!(
-            BftGuardianFinality::finalize(honest.clone(), &guardians, 2, &proposal).is_ok(),
-            "three honest votes finalise"
-        );
-        assert_eq!(
-            BftGuardianFinality::finalize(honest[..2].to_vec(), &guardians, 2, &proposal)
-                .unwrap_err(),
-            "K-BUD-BFT-GUARDIAN: quorum <= 2n/3",
-            "two of three equals 2n/3 and permits f=1 split-brain; strict >2n/3 requires 3"
-        );
-        // Split-brain regression (n = 3, f = 1 and n = 6, f = 2): a Byzantine
-        // minority double-signing `proposal` and `other` cannot finalize both.
-        let byz_left = vec![honest[0].clone(), vote(&keys[2], proposal)];
-        let byz_right = vec![honest[1].clone(), vote(&keys[2], other)];
-        assert!(BftGuardianFinality::finalize(byz_left, &guardians, 2, &proposal).is_err());
-        assert!(BftGuardianFinality::finalize(byz_right, &guardians, 2, &other).is_err());
-
-        let keys6 = [
-            WalletKeyPair::generate(),
-            WalletKeyPair::generate(),
-            WalletKeyPair::generate(),
-            WalletKeyPair::generate(),
-            WalletKeyPair::generate(),
-            WalletKeyPair::generate(),
-        ];
-        let g6: Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]> =
-            keys6.iter().map(WalletKeyPair::public_key_bytes).collect();
-        let split_a = vec![
-            vote(&keys6[0], proposal),
-            vote(&keys6[1], proposal),
-            vote(&keys6[4], proposal),
-            vote(&keys6[5], proposal),
-        ];
-        let split_b = vec![
-            vote(&keys6[2], other),
-            vote(&keys6[3], other),
-            vote(&keys6[4], other),
-            vote(&keys6[5], other),
-        ];
-        assert_eq!(
-            BftGuardianFinality::finalize(split_a, &g6, 4, &proposal).unwrap_err(),
-            "K-BUD-BFT-GUARDIAN: quorum <= 2n/3"
-        );
-        assert_eq!(
-            BftGuardianFinality::finalize(split_b, &g6, 4, &other).unwrap_err(),
-            "K-BUD-BFT-GUARDIAN: quorum <= 2n/3"
-        );
-        let supermajority_5: Vec<GuardianVote> =
-            keys6.iter().take(5).map(|k| vote(k, proposal)).collect();
-        assert!(BftGuardianFinality::finalize(supermajority_5, &g6, 4, &proposal).is_ok());
-        // the same guardian twice, padded to the count
-        let dup = vec![honest[0].clone(), honest[0].clone()];
-        assert!(BftGuardianFinality::finalize(dup, &guardians, 2, &proposal).is_err());
-        // a stranger with a valid signature of its own
-        let stranger = WalletKeyPair::generate();
-        let mixed = vec![honest[0].clone(), vote(&stranger, proposal)];
-        assert!(BftGuardianFinality::finalize(mixed, &guardians, 2, &proposal).is_err());
-        // a vote on another proposal
-        let elsewhere = vec![honest[0].clone(), vote(&keys[1], other)];
-        assert!(BftGuardianFinality::finalize(elsewhere, &guardians, 2, &proposal).is_err());
-        // a vote record that names this proposal but carries someone else's signature
-        let mut forged = honest[1].clone();
-        forged.signature = honest[0].signature;
-        assert!(BftGuardianFinality::finalize(
-            vec![honest[0].clone(), forged],
-            &guardians,
-            2,
-            &proposal
-        )
-        .is_err());
-        // one honest vote is below the threshold of two
-        assert!(
-            BftGuardianFinality::finalize(honest[..1].to_vec(), &guardians, 2, &proposal).is_err()
-        );
-        // an empty guardian set or a threshold outside the set is refused
-        assert!(BftGuardianFinality::finalize(honest.clone(), &[], 1, &proposal).is_err());
-        assert!(BftGuardianFinality::finalize(honest, &guardians, 4, &proposal).is_err());
     }
 
     #[test]

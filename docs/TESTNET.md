@@ -176,7 +176,8 @@ The public Caddy host runs the services in **proxy mode**, not direct mode:
 
 ```
 budlum-faucet serve --rpc-url http://127.0.0.1:18545 \
-  --key-file ./secrets/faucet.seed --state-file ./data/testnet/faucet-state.json \
+  --key-file ./secrets/faucet.key --password-file ./secrets/faucet.password \
+  --state-file ./data/testnet/faucet-state.json \
   --listen 127.0.0.1:18600 --trusted-proxy 127.0.0.1
 budlum-indexer --rpc-url http://127.0.0.1:18545 \
   --db ./data/testnet/indexer --listen 127.0.0.1:18700 \

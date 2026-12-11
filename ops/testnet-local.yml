@@ -42,6 +42,9 @@ services:
     container_name: testnet-ceremony
     volumes:
       - ceremony:/home/budlum/ceremony
+      # The faucet key is created straight into the faucet's own volume: it
+      # holds the device's leaf counter, so exactly one copy may exist.
+      - faucet_data:/home/budlum/data
     environment:
       - RUST_LOG=info
       # The ceremony seals the rehearsal wallets, so it needs the password the
@@ -73,7 +76,11 @@ services:
           bud node identity --identity-file "$$dir/validator$$i.p2p" --host "$$host" --port "$$port" \
             | sed -n 's/^bootnode (config \[p2p\] bootnodes): "\(.*\)"$$/\1/p' > "$$dir/validator$$i.bootnode"
         done
-        faucet=$$(budlum-faucet keygen --out "$$dir/faucet.seed" | sed -n 's/^faucet address: 0x//p')
+        if [ -f /home/budlum/data/faucet.key ]; then
+          faucet=$$(sed -n 's/.*"address": *"\([0-9a-f]*\)".*/\1/p' /home/budlum/data/faucet.key)
+        else
+          faucet=$$(budlum-faucet keygen --out /home/budlum/data/faucet.key | sed -n 's/^faucet address: 0x//p')
+        fi
         # The scenarios sign with these. They are ceremony output because a
         # `.bud` name is created by a primary seller settling a Primary offer,
         # and the seller list is a hashed genesis field: an address created
@@ -241,13 +248,17 @@ services:
     ports:
       - "127.0.0.1:28600:18600"
     volumes:
-      - ceremony:/home/budlum/ceremony:ro
       - faucet_data:/home/budlum/data
+    environment:
+      - RUST_LOG=info
+      # The faucet key file is sealed with the rehearsal wallet password.
+      # Throwaway value; this stack is loopback-only.
+      - BUD_WALLET_PASSWORD=rehearsal-only-password
     entrypoint: ["budlum-faucet"]
     command:
       - "serve"
       - "--rpc-url=http://rpc:8545"
-      - "--key-file=/home/budlum/ceremony/faucet.seed"
+      - "--key-file=/home/budlum/data/faucet.key"
       - "--state-file=/home/budlum/data/faucet-state.json"
       - "--listen=0.0.0.0:18600"
       # Local rehearsal only; Docker's NAT can make clients share one IP.

@@ -3254,7 +3254,7 @@ mod tests {
             from,
             vec![crate::registry::VerificationMethod::new(
                 [1u8; 32],
-                crate::registry::MethodKind::MlDsa87,
+                crate::registry::MethodKind::AccountPolicy,
             )],
             vec![],
             0,
@@ -3312,7 +3312,7 @@ mod tests {
                 from,
                 vec![crate::registry::VerificationMethod::new(
                     [1u8; 32],
-                    crate::registry::MethodKind::MlDsa87,
+                    crate::registry::MethodKind::AccountPolicy,
                 )],
                 vec![],
                 0,
@@ -3403,11 +3403,17 @@ mod tests {
 
     #[test]
     fn v6_authorization_proto_roundtrip_preserves_scheme_id() {
-        use crate::core::transaction::{multisig_address, ML_DSA_87_SCHEME_ID};
-        use crate::crypto::primitives::WalletKeyPair;
+        use crate::core::transaction::{
+            multisig_address, MultisigAuthorizationV6, ML_DSA_87_SCHEME_ID, SIGNATURE_VERSION_V6,
+        };
 
-        let keys: Vec<_> = (0..2).map(|_| WalletKeyPair::generate()).collect();
-        let owners: Vec<_> = keys.iter().map(WalletKeyPair::public_key_bytes).collect();
+        // Standalone ML-DSA-87 multisig is retired: a V6 transaction still
+        // decodes byte for byte, so a peer can be blamed for it, and
+        // admission refuses it.
+        let owners = [
+            [0x11u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
+            [0x22u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
+        ];
         let mut tx = Transaction::new_with_fee(
             multisig_address(&owners, 2),
             Address::zero(),
@@ -3416,7 +3422,22 @@ mod tests {
             0,
             vec![],
         );
-        tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
+        tx.signature_version = SIGNATURE_VERSION_V6;
+        tx.authorization = Some(MultisigAuthorizationV6 {
+            scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
+            owners: owners.iter().map(|o| o.to_vec()).collect(),
+            threshold: 2,
+            signatures: owners
+                .iter()
+                .map(|o| {
+                    (
+                        o.to_vec(),
+                        vec![0x33u8; crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN],
+                    )
+                })
+                .collect(),
+        });
+        tx.hash = tx.calculate_hash();
         assert_eq!(
             tx.authorization.as_ref().map(|a| a.scheme_id.as_str()),
             Some(ML_DSA_87_SCHEME_ID)
@@ -3424,7 +3445,7 @@ mod tests {
 
         let decoded = Transaction::try_from(pb::ProtoTransaction::from(&tx)).unwrap();
         assert_eq!(decoded, tx);
-        assert!(decoded.verify());
+        assert!(!decoded.verify(), "a V6 transaction is never admitted");
 
         // A pre-profile peer that omits the field must not be upgraded by
         // inference: decoding may preserve the bytes for diagnostics, but
@@ -3602,7 +3623,7 @@ mod tests {
                     from,
                     vec![crate::registry::VerificationMethod::new(
                         [1u8; 32],
-                        crate::registry::MethodKind::MlDsa87,
+                        crate::registry::MethodKind::AccountPolicy,
                     )],
                     vec![],
                     0,

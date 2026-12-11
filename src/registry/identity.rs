@@ -11,9 +11,9 @@
 //!
 //! [`IdentityRecord`] is the DID side: `did:bud:<address>` maps to the
 //! address itself, and the record carries the verification methods (key
-//! handles, [`MethodKind::MlDsa87`] today, because `ml-dsa-87` is the node's
-//! own signature primitive), the current credential root, and the guardian
-//! set with its recovery threshold. [`CredentialCommitment`] is the
+//! handles, [`MethodKind::AccountPolicy`] today: an account whose policy
+//! signs, Ed25519, ML-DSA-87 and a device hash key together), the current
+//! credential root, and the guardian set with its recovery threshold. [`CredentialCommitment`] is the
 //! Verifiable-Credentials side: a closed field list where every field is a
 //! [`FieldCommitment`] (a hash over schema, name, salt and value digest -
 //! never the value), and the root is a plain Merkle fold over the fields, so
@@ -137,10 +137,11 @@ fn hex_val(c: u8) -> Option<u8> {
 /// that accepts "some key" is a registry that accepts nothing verifiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MethodKind {
-    /// The node's post-quantum default; verified by
-    /// `crate::crypto::primitives::verify_ml_dsa_87_signature` at the doors
-    /// that consume signatures (grant precedent).
-    MlDsa87,
+    /// An account (its Address V4 is the key handle) that speaks with its
+    /// account-policy signature, checked against the account state's policy
+    /// at the doors that consume signatures.
+    #[serde(alias = "MlDsa87")]
+    AccountPolicy,
 }
 
 /// One verification method of a DID: a 32-byte key handle, the scheme it
@@ -869,7 +870,7 @@ impl IdentityRegistry {
         }
         record
             .methods
-            .push(VerificationMethod::new(new_key, MethodKind::MlDsa87));
+            .push(VerificationMethod::new(new_key, MethodKind::AccountPolicy));
         // The applied quorum is spent: the next recovery digest signs over
         // the incremented nonce, so these approvals can never run again.
         record.recovery_nonce = next_recovery_nonce;
@@ -918,7 +919,7 @@ impl IdentityRegistry {
             ]);
             for method in &record.methods {
                 let kind_tag: u8 = match method.kind {
-                    MethodKind::MlDsa87 => 1,
+                    MethodKind::AccountPolicy => 1,
                 };
                 let present: u8 = u8::from(method.revoked_at.is_some());
                 let revoked = method.revoked_at.unwrap_or(u64::MAX).to_le_bytes();
@@ -1175,24 +1176,68 @@ pub enum IdentityTx {
     },
 }
 
-/// One guardian's word on a recovery, as bytes at the door: the public key
-/// (full ML-DSA-87 key - addresses cannot carry 2,592 bytes, so the
-/// transaction does) and the signature over [`recovery_digest`].
+/// One guardian's word on a recovery, as bytes at the door: the guardian's
+/// account, the policy keys its signature reveals (`PolicyKeys::encode`) and
+/// its account-policy signature (`PolicySignature::encode`) over
+/// [`recovery_digest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianApproval {
+    pub account: Address,
     pub public_key: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
-/// The subject's word on an issuance aimed at them, at the
-/// transaction door: the full method key and its signature over
-/// [`issue_consent_digest`]. The key's wallet address must be a live
-/// verification method of the subject record - a consent from a key the
-/// subject never registered speaks for nobody.
+/// The subject's word on an issuance aimed at them, at the transaction door:
+/// the consenting account, the policy keys its signature reveals and its
+/// account-policy signature over [`issue_consent_digest`]. The account must
+/// be a live verification method of the subject record - a consent from an
+/// account the subject never registered speaks for nobody.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubjectConsent {
+    pub account: Address,
     pub public_key: Vec<u8>,
     pub signature: Vec<u8>,
+}
+
+/// What the identity door reads from account state to check a signed
+/// statement: the scheme statuses and the account policies.
+#[derive(Clone, Copy)]
+pub struct StatementCheck<'a> {
+    /// The chain's scheme statuses.
+    pub schemes: &'a crate::crypto::scheme::SchemeStatusRegistry,
+    /// The chain's account policies.
+    pub policies: &'a crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+}
+
+impl StatementCheck<'_> {
+    /// Check that `account` said `digest`: `keys` are keys of the account's
+    /// policy (the keys that open it, for an account that has not signed
+    /// yet) and `signature` is its policy signature under the identity
+    /// context.
+    fn verify(
+        &self,
+        account: &Address,
+        keys: &[u8],
+        signature: &[u8],
+        digest: &[u8],
+        chain_id: u64,
+    ) -> Result<(), String> {
+        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
+        let keys = PolicyKeys::decode(keys).map_err(|e| format!("keys: {e}"))?;
+        self.policies
+            .check_keys(account, &keys, chain_id)
+            .map_err(|e| format!("keys: {e}"))?;
+        let signature =
+            PolicySignature::decode(signature).map_err(|e| format!("signature: {e}"))?;
+        crate::crypto::auth_policy::verify_in(
+            self.schemes,
+            &keys,
+            crate::crypto::ctx::IDENTITY_V2,
+            digest,
+            &signature,
+        )
+        .map_err(|e| format!("signature: {e}"))
+    }
 }
 
 /// The digest a subject's issuance consent is made over: the credential's
@@ -1244,44 +1289,19 @@ pub fn issue_consent_digest(credential: &CredentialCommitment, chain_id: u64) ->
 
 /// Verify every approval at the crypto door, then run the rotation. The
 /// two rules live here, not in the executor, because they ARE the recovery
-/// semantics: the approving address is DERIVED from the key (a guardian
-/// cannot sign its way into a different guardian's seat), and the signature
-/// speaks this exact digest - subject, new key, the epoch it takes effect
-/// at, this chain. A signature that does not verify is refused through the
-/// same door, which is the grant layer's behavior and stays the behavior
-/// here: recovery is unavailable, never guessable.
+/// semantics: the approving account is the one whose policy the keys belong
+/// to (a guardian cannot sign its way into a different guardian's seat), and
+/// the signature speaks this exact digest - subject, new key, the epoch it
+/// takes effect at, this chain. A signature that does not verify is refused
+/// through the same door: recovery is unavailable, never guessable.
 ///
 /// # Errors
 ///
 /// [`IdentityError::BadApproval`] at the first unsound approval, then
 /// whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
 /// no guardians, quorum short, live key collision).
-pub fn authorize_recovery(
-    registry: &mut IdentityRegistry,
-    subject: Address,
-    new_key: [u8; 32],
-    approvals: &[GuardianApproval],
-    epoch: u64,
-    chain_id: u64,
-) -> Result<(), IdentityError> {
-    authorize_recovery_in(
-        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-        registry,
-        subject,
-        new_key,
-        approvals,
-        epoch,
-        chain_id,
-    )
-}
-
-/// [`authorize_recovery`] under the scheme statuses of a chain.
-///
-/// # Errors
-///
-/// See [`authorize_recovery`].
 pub fn authorize_recovery_in(
-    scheme_registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    check: StatementCheck<'_>,
     registry: &mut IdentityRegistry,
     subject: Address,
     new_key: [u8; 32],
@@ -1298,53 +1318,33 @@ pub fn authorize_recovery_in(
     );
     let mut guardians = Vec::with_capacity(approvals.len());
     for approval in approvals {
-        let guardian = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-            &approval.public_key,
-        )
-        .map_err(|e| IdentityError::BadApproval(format!("key: {e}")))?;
-        crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-            scheme_registry,
-            crate::crypto::ctx::IDENTITY_V2,
-            &digest,
-            &approval.signature,
-            &approval.public_key,
-        )
-        .map_err(|e| IdentityError::BadApproval(format!("signature: {e}")))?;
-        guardians.push(guardian);
+        check
+            .verify(
+                &approval.account,
+                &approval.public_key,
+                &approval.signature,
+                &digest,
+                chain_id,
+            )
+            .map_err(|e| IdentityError::BadApproval(format!("approval {e}")))?;
+        guardians.push(approval.account);
     }
     registry.guardian_recovery(subject, new_key, &guardians, epoch)
 }
 
-/// Verify the subject's consent at the crypto door -
-/// the same rules as [`authorize_recovery`]: the consenting key's wallet
-/// address must be a LIVE verification method of the subject, and the
-/// signature must speak the issue-consent digest of THIS credential on
-/// THIS chain. A consent whose signature does not verify is refused through
-/// this door, which is the grant layer's behavior and stays.
-pub fn authorize_issue_consent(
-    registry: &IdentityRegistry,
-    credential: &CredentialCommitment,
-    consent: &SubjectConsent,
-    epoch: u64,
-    chain_id: u64,
-) -> Result<(), IdentityError> {
-    authorize_issue_consent_in(
-        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-        registry,
-        credential,
-        consent,
-        epoch,
-        chain_id,
-    )
-}
-
-/// [`authorize_issue_consent`] under the scheme statuses of a chain.
+/// Verify the subject's consent at the crypto door - the same rules as
+/// [`authorize_recovery_in`]: the consenting account must be a LIVE
+/// verification method of the subject, its policy must sign, and the
+/// signature must speak the issue-consent digest of THIS credential on THIS
+/// chain.
 ///
 /// # Errors
 ///
-/// See [`authorize_issue_consent`].
+/// [`IdentityError::BadApproval`] for a consent that does not verify or
+/// names an account that is not a live method of the subject;
+/// [`IdentityError::UnknownSubject`] for a subject with no record.
 pub fn authorize_issue_consent_in(
-    scheme_registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    check: StatementCheck<'_>,
     registry: &IdentityRegistry,
     credential: &CredentialCommitment,
     consent: &SubjectConsent,
@@ -1352,17 +1352,15 @@ pub fn authorize_issue_consent_in(
     chain_id: u64,
 ) -> Result<(), IdentityError> {
     let digest = issue_consent_digest(credential, chain_id);
-    let signer =
-        crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&consent.public_key)
-            .map_err(|e| IdentityError::BadApproval(format!("consent key: {e}")))?;
-    crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-        scheme_registry,
-        crate::crypto::ctx::IDENTITY_V2,
-        &digest,
-        &consent.signature,
-        &consent.public_key,
-    )
-    .map_err(|e| IdentityError::BadApproval(format!("consent signature: {e}")))?;
+    check
+        .verify(
+            &consent.account,
+            &consent.public_key,
+            &consent.signature,
+            &digest,
+            chain_id,
+        )
+        .map_err(|e| IdentityError::BadApproval(format!("consent {e}")))?;
     let record =
         registry
             .record(&credential.subject)
@@ -1372,23 +1370,50 @@ pub fn authorize_issue_consent_in(
     let key_live = record
         .methods
         .iter()
-        .any(|m| m.key_id == *signer.as_bytes() && m.is_live_at(epoch));
+        .any(|m| m.key_id == *consent.account.as_bytes() && m.is_live_at(epoch));
     if !key_live {
         return Err(IdentityError::BadApproval(format!(
             "consent: {} is not a live method of the subject",
-            did_of(&signer)
+            did_of(&consent.account)
         )));
     }
     Ok(())
 }
 
-/// WIRING: the executor's single `TransactionType::Identity` arm (proto
-/// slice) delegates here; it is exercised at full depth by the tests beside
-/// it, so the arm will add no untested semantics.
+/// The identity transaction over a fresh genesis and no opened accounts:
+/// the test shorthand for [`execute_identity_tx_in`].
 ///
+/// # Errors
+///
+/// See [`execute_identity_tx_in`].
+#[cfg(test)]
+pub fn execute_identity_tx(
+    registry: &mut IdentityRegistry,
+    from: &Address,
+    tx: IdentityTx,
+    domain: &ConsensusKind,
+    epoch: u64,
+    chain_id: u64,
+) -> Result<(), IdentityError> {
+    let schemes = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+    let policies = crate::account_abstraction::auth_policy::AuthPolicyRegistry::default();
+    execute_identity_tx_in(
+        StatementCheck {
+            schemes: &schemes,
+            policies: &policies,
+        },
+        registry,
+        from,
+        tx,
+        domain,
+        epoch,
+        chain_id,
+    )
+}
+
 /// The whole identity transaction, executed against the account state's
-/// registry - the body the executor's single future arm delegates to, and
-/// testable today without a wire format. The sender rules are here because
+/// registry: the executor's `TransactionType::Identity` arm delegates here
+/// with the chain's scheme statuses and account policies. The sender rules are here because
 /// they are identity semantics, not plumbing: `from` must BE the subject
 /// being registered, the issuer revoking, or the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
@@ -1403,33 +1428,8 @@ pub fn authorize_issue_consent_in(
 /// A non-PoA domain returns [`IdentityError::NotPoaDomain`] before
 /// operation-specific checks. Sender, consent, signature, and registry
 /// refusals are otherwise returned as [`IdentityError`].
-pub fn execute_identity_tx(
-    registry: &mut IdentityRegistry,
-    from: &Address,
-    tx: IdentityTx,
-    domain: &ConsensusKind,
-    epoch: u64,
-    chain_id: u64,
-) -> Result<(), IdentityError> {
-    execute_identity_tx_in(
-        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-        registry,
-        from,
-        tx,
-        domain,
-        epoch,
-        chain_id,
-    )
-}
-
-/// [`execute_identity_tx`] under the scheme statuses of a chain: the executor
-/// passes `AccountState::scheme_registry`.
-///
-/// # Errors
-///
-/// See [`execute_identity_tx`].
 pub fn execute_identity_tx_in(
-    scheme_registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    check: StatementCheck<'_>,
     registry: &mut IdentityRegistry,
     from: &Address,
     tx: IdentityTx,
@@ -1505,7 +1505,7 @@ pub fn execute_identity_tx_in(
                     )
                 })?;
                 authorize_issue_consent_in(
-                    scheme_registry,
+                    check,
                     registry,
                     &credential,
                     &consent,
@@ -1548,13 +1548,7 @@ pub fn execute_identity_tx_in(
                 }
             }
             authorize_recovery_in(
-                scheme_registry,
-                registry,
-                subject,
-                new_key,
-                &approvals,
-                epoch,
-                chain_id,
+                check, registry, subject, new_key, &approvals, epoch, chain_id,
             )
         }
         // Applied above, before the PoA gate; never reached.
@@ -1807,16 +1801,16 @@ mod tests {
     }
 
     fn one_method() -> Vec<VerificationMethod> {
-        vec![VerificationMethod::new([1; 32], MethodKind::MlDsa87)]
+        vec![VerificationMethod::new([1; 32], MethodKind::AccountPolicy)]
     }
 
     fn issuer_record() -> IdentityRecord {
-        let key = VerificationMethod::new(*addr(9).as_bytes(), MethodKind::MlDsa87);
+        let key = VerificationMethod::new(*addr(9).as_bytes(), MethodKind::AccountPolicy);
         IdentityRecord::new(addr(9), vec![key], vec![], 0).unwrap()
     }
 
     fn subject_record() -> IdentityRecord {
-        let key = VerificationMethod::new(*addr(9).as_bytes(), MethodKind::MlDsa87);
+        let key = VerificationMethod::new(*addr(9).as_bytes(), MethodKind::AccountPolicy);
         IdentityRecord::new(addr(1), vec![key], vec![], 0).unwrap()
     }
 
@@ -2073,7 +2067,7 @@ mod tests {
             addr(9),
             vec![VerificationMethod::new(
                 *addr(9).as_bytes(),
-                MethodKind::MlDsa87,
+                MethodKind::AccountPolicy,
             )],
             vec![],
             0,
@@ -2220,7 +2214,7 @@ mod tests {
         let mut registry = IdentityRegistry::new();
         let record = IdentityRecord::new(
             addr(1),
-            vec![VerificationMethod::new([1; 32], MethodKind::MlDsa87)],
+            vec![VerificationMethod::new([1; 32], MethodKind::AccountPolicy)],
             vec![addr(2), addr(3), addr(4)],
             2,
         )
@@ -2411,6 +2405,7 @@ mod tests {
             )
             .unwrap();
         let junk = GuardianApproval {
+            account: addr(2),
             public_key: vec![0u8; 8],
             signature: vec![],
         };
@@ -2425,6 +2420,31 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The recovery door over a fresh genesis and no opened accounts.
+    fn authorize_recovery(
+        registry: &mut IdentityRegistry,
+        subject: Address,
+        new_key: [u8; 32],
+        approvals: &[GuardianApproval],
+        epoch: u64,
+        chain_id: u64,
+    ) -> Result<(), IdentityError> {
+        let schemes = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let policies = crate::account_abstraction::auth_policy::AuthPolicyRegistry::default();
+        super::authorize_recovery_in(
+            StatementCheck {
+                schemes: &schemes,
+                policies: &policies,
+            },
+            registry,
+            subject,
+            new_key,
+            approvals,
+            epoch,
+            chain_id,
+        )
     }
 
     fn subject_record_with_guardians() -> IdentityRecord {
@@ -2558,6 +2578,7 @@ mod tests {
             subject: addr(1),
             new_key: [9; 32],
             approvals: vec![GuardianApproval {
+                account: addr(2),
                 public_key: vec![0u8; 4],
                 signature: vec![],
             }],
@@ -2683,6 +2704,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("consent"), "{err}");
         let junk = crate::registry::identity::SubjectConsent {
+            account: addr(1),
             public_key: vec![0u8; 4],
             signature: vec![],
         };
@@ -2860,6 +2882,7 @@ mod tests {
                 subject,
                 new_key: [9; 32],
                 approvals: vec![GuardianApproval {
+                    account: addr(2),
                     public_key: vec![0; 4],
                     signature: vec![],
                 }],
@@ -2880,11 +2903,46 @@ mod tests {
         );
     }
 
-    /// The happy paths that need a real wallet signature: a consented
+    /// A test account: device 0 of a policy account on the test device row,
+    /// which a non-public chain admits.
+    fn policy_account(seed: u8) -> crate::crypto::key_derivation::PolicyAccount {
+        crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
+            .unwrap()
+            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .unwrap()
+    }
+
+    /// `account`'s policy keys and its policy signature over `digest` under
+    /// the identity context, spending `leaf`.
+    fn policy_says(
+        account: &mut crate::crypto::key_derivation::PolicyAccount,
+        digest: &[u8],
+        leaf: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let signature = account
+            .signer
+            .sign(crate::crypto::ctx::IDENTITY_V2, digest, leaf, &[0u8; 32])
+            .unwrap();
+        (account.signer.keys().encode(), signature.encode())
+    }
+
+    fn approval(
+        account: &mut crate::crypto::key_derivation::PolicyAccount,
+        digest: &[u8],
+        leaf: u32,
+    ) -> GuardianApproval {
+        let (public_key, signature) = policy_says(account, digest, leaf);
+        GuardianApproval {
+            account: Address::from(account.address),
+            public_key,
+            signature,
+        }
+    }
+
+    /// The happy paths that need a real account signature: a consented
     /// third-party Issue and a guardian-quorum Recover.
     #[test]
     fn a_real_consent_and_a_real_quorum_pass_the_door() {
-        use crate::crypto::primitives::WalletKeyPair;
         let mut registry = IdentityRegistry::new();
         let issuer = issuer_record();
         registry
@@ -2894,17 +2952,18 @@ mod tests {
                 100,
             )
             .unwrap();
-        // The subject registers a wallet key as a live method (its wallet
-        // address is the method handle) and two guardians as the quorum.
-        let subject_key = WalletKeyPair::generate();
-        let g1 = WalletKeyPair::generate();
-        let g2 = WalletKeyPair::generate();
-        let mut key_id = [0u8; 32];
-        key_id.copy_from_slice(subject_key.address().as_bytes());
+        // The subject registers an account as a live method (its address is
+        // the method handle) and two guardian accounts as the quorum.
+        let mut subject_key = policy_account(0x41);
+        let mut g1 = policy_account(0x42);
+        let mut g2 = policy_account(0x43);
         let record = IdentityRecord::new(
             addr(1),
-            vec![VerificationMethod::new(key_id, MethodKind::MlDsa87)],
-            vec![g1.address(), g2.address()],
+            vec![VerificationMethod::new(
+                subject_key.address,
+                MethodKind::AccountPolicy,
+            )],
+            vec![Address::from(g1.address), Address::from(g2.address)],
             2,
         )
         .unwrap();
@@ -2914,12 +2973,32 @@ mod tests {
         // A real consent over the real digest passes the Issue door.
         let (credential, _) = credential();
         let msg = issue_consent_digest(&credential, 1);
+        let (public_key, signature) = policy_says(&mut subject_key, &msg, 0);
         let consent = SubjectConsent {
-            public_key: subject_key.public_key_bytes().to_vec(),
-            signature: subject_key
-                .sign(crate::crypto::ctx::IDENTITY_V2, &msg)
-                .to_vec(),
+            account: Address::from(subject_key.address),
+            public_key: public_key.clone(),
+            signature: signature.clone(),
         };
+        // The same signature named as another account's speaks for nobody.
+        let stolen = SubjectConsent {
+            account: Address::from(g1.address),
+            public_key,
+            signature,
+        };
+        assert!(matches!(
+            execute_identity_tx(
+                &mut registry,
+                &credential.issuer,
+                IdentityTx::Issue {
+                    credential: credential.clone(),
+                    consent: Some(stolen),
+                },
+                &ConsensusKind::PoA,
+                200,
+                1,
+            ),
+            Err(IdentityError::BadApproval(_))
+        ));
         execute_identity_tx(
             &mut registry,
             &credential.issuer,
@@ -2943,16 +3022,7 @@ mod tests {
             1,
             registry.recovery_nonce_of(&subject),
         );
-        let approvals = vec![
-            GuardianApproval {
-                public_key: g1.public_key_bytes().to_vec(),
-                signature: g1.sign(crate::crypto::ctx::IDENTITY_V2, &msg).to_vec(),
-            },
-            GuardianApproval {
-                public_key: g2.public_key_bytes().to_vec(),
-                signature: g2.sign(crate::crypto::ctx::IDENTITY_V2, &msg).to_vec(),
-            },
-        ];
+        let approvals = vec![approval(&mut g1, &msg, 0), approval(&mut g2, &msg, 0)];
         execute_identity_tx(
             &mut registry,
             &subject,
@@ -2978,18 +3048,8 @@ mod tests {
         // a guardian cannot roll the DID back inside the same epoch.
         let stale_msg = recovery_digest(&subject, &[11u8; 32], 200, 1, 0);
         let replay = vec![
-            GuardianApproval {
-                public_key: g1.public_key_bytes().to_vec(),
-                signature: g1
-                    .sign(crate::crypto::ctx::IDENTITY_V2, &stale_msg)
-                    .to_vec(),
-            },
-            GuardianApproval {
-                public_key: g2.public_key_bytes().to_vec(),
-                signature: g2
-                    .sign(crate::crypto::ctx::IDENTITY_V2, &stale_msg)
-                    .to_vec(),
-            },
+            approval(&mut g1, &stale_msg, 1),
+            approval(&mut g2, &stale_msg, 1),
         ];
         let rolled_back = execute_identity_tx(
             &mut registry,
@@ -3018,7 +3078,10 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         subject,
-                        vec![VerificationMethod::new([1u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [1u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -3033,7 +3096,10 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         issuer,
-                        vec![VerificationMethod::new([2u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [2u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -3111,7 +3177,7 @@ mod tests {
     fn oversized_method_guardian_and_field_vectors_are_refused() {
         // 33 methods: one over the ceiling.
         let methods: Vec<VerificationMethod> = (0u8..33)
-            .map(|i| VerificationMethod::new([i; 32], MethodKind::MlDsa87))
+            .map(|i| VerificationMethod::new([i; 32], MethodKind::AccountPolicy))
             .collect();
         let err = IdentityRecord::new(addr(1), methods, vec![], 0).unwrap_err();
         assert!(matches!(
@@ -3168,7 +3234,10 @@ mod tests {
                 IdentityOp::Register {
                     record: IdentityRecord::new(
                         subject,
-                        vec![VerificationMethod::new([3u8; 32], MethodKind::MlDsa87)],
+                        vec![VerificationMethod::new(
+                            [3u8; 32],
+                            MethodKind::AccountPolicy,
+                        )],
                         vec![],
                         0,
                     )
@@ -3224,7 +3293,7 @@ mod tests {
                     IdentityOp::Register {
                         record: IdentityRecord::new(
                             s,
-                            vec![VerificationMethod::new([k; 32], MethodKind::MlDsa87)],
+                            vec![VerificationMethod::new([k; 32], MethodKind::AccountPolicy)],
                             vec![],
                             0,
                         )

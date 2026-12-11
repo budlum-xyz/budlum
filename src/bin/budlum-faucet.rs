@@ -1,8 +1,9 @@
 //! `budlum-faucet`: testnet BUD for people who have none.
 //!
 //! The faucet holds one funded account (allocated in the testnet genesis)
-//! and answers a request by sending an ordinary V5 transfer from it,
-//! signed with ML-DSA-87 and submitted through the node's public RPC. It
+//! and answers a request by sending an ordinary transfer from it, signed
+//! under the account's policy (version 9: Ed25519, ML-DSA-87 and the
+//! device's hash key together) and submitted through the node's public RPC. It
 //! writes no state of its own into the chain: the transfer is a transaction
 //! like any other, so every node applies it inside a block. That is the
 //! difference from the development credit paths on `Blockchain`, which
@@ -29,21 +30,25 @@
 //! # Usage
 //!
 //! ```text
-//! budlum-faucet keygen --out ./secrets/faucet.seed
+//! budlum-faucet keygen --out ./secrets/faucet.key
 //! budlum-faucet serve --rpc-url http://127.0.0.1:18545 \
-//!     --key-file ./secrets/faucet.seed --state-file ./data/faucet-state.json \
+//!     --key-file ./secrets/faucet.key --state-file ./data/faucet-state.json \
 //!     --listen 127.0.0.1:18600 --allow-direct
 //! budlum-faucet request --url http://127.0.0.1:18600 --address 0x<64 hex digits>
 //! ```
 //!
-//! The key file holds the 32-byte ML-DSA-87 seed as hex. It is read from a
-//! path, never from the command line or the environment, and `keygen`
-//! creates it with owner-only permissions.
+//! The key file is a wallet key file sealed with a password, which comes
+//! from `--password-file` or `BUD_WALLET_PASSWORD`, never from the command
+//! line. `keygen` creates it owner-only. The file also holds the device's
+//! leaf counter: every grant records its leaf there before it is signed, so
+//! a restart never signs twice with one leaf. A device signs at most as many
+//! grants as its hash key has leaves; the faucet then refuses to sign and
+//! the operator adds a fresh device to the account.
 
 use budlum_core::core::address::Address;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::{Transaction, TransactionType};
-use budlum_core::crypto::primitives::WalletKeyPair;
+use budlum_core::wallet::SigningKey;
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -93,9 +98,12 @@ struct Cli {
 enum Command {
     /// Create a new faucet key file and print its address.
     Keygen {
-        /// Where to write the seed. An existing file is never overwritten.
+        /// Where to write the key file. An existing file is never overwritten.
         #[arg(long)]
         out: String,
+        /// A file holding the key file's password; else `BUD_WALLET_PASSWORD`.
+        #[arg(long)]
+        password_file: Option<PathBuf>,
     },
     /// Request testnet funds after solving the faucet's work challenge.
     Request {
@@ -114,6 +122,9 @@ enum Command {
         /// The faucet key file written by `keygen`.
         #[arg(long)]
         key_file: String,
+        /// A file holding the key file's password; else `BUD_WALLET_PASSWORD`.
+        #[arg(long)]
+        password_file: Option<PathBuf>,
         /// Persistent allowances; keep on durable storage, never delete on restart.
         #[arg(long)]
         state_file: PathBuf,
@@ -488,7 +499,7 @@ impl Node {
 
 struct Faucet {
     node: Node,
-    key: WalletKeyPair,
+    key: SigningKey,
     address: Address,
     chain_id: u64,
     policy: Policy,
@@ -649,7 +660,17 @@ impl Faucet {
             .map_err(|e| upstream_failure("bud_estimateGas", &e))?;
         tx.fee = fee;
         tx.max_fee = fee;
-        tx.sign_v5(&self.key);
+        // The key file records the leaf before the signature exists, so a
+        // refusal here (a spent device or an unwritable key file) sends
+        // nothing and charges nothing.
+        self.key.sign(&mut tx).map_err(|e| {
+            eprintln!("budlum-faucet: signing refused: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the faucet cannot sign: its device key is spent or its key file is not writable"
+                    .to_string(),
+            )
+        })?;
         // The node can accept a transfer and then lose the reply. Charge the
         // cooldown and daily allowance before sending, so an ambiguous RPC
         // timeout cannot yield unaccounted grants. Definite RPC refusals also
@@ -866,39 +887,59 @@ async fn handle(
     })
 }
 
-fn read_seed(path: &str) -> Result<[u8; 32], String> {
-    use std::io::Read as _;
-    // Check and read the SAME descriptor: replacing a pathname between a
-    // permission check and read must not swap in a different signing seed.
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {path}: {e}"))?;
-    if !metadata.is_file() || metadata.len() > 128 {
-        return Err("faucet seed must be a regular file of at most 128 bytes".into());
+/// Refuse a key file that others can read or that is not a regular file,
+/// before it is opened.
+fn check_key_file(path: &str) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("cannot stat {path}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{path} is not a regular file"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("faucet seed must be an owner-only file (mode 0600)".into());
+            return Err("the faucet key file must be owner-only (mode 0600)".into());
         }
     }
-    let mut text = zeroize::Zeroizing::new(String::new());
-    file.take(129)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {path}: {e}"))?;
-    let bytes = zeroize::Zeroizing::new(
-        hex::decode(text.trim()).map_err(|e| format!("{path} is not hex: {e}"))?,
-    );
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| format!("{path} must hold 32 bytes"))
+    Ok(())
 }
 
-fn keygen(out: &str) -> Result<(), String> {
+/// The password a new key file is sealed with: the first line of
+/// `password_file`, which must be owner-only, else `BUD_WALLET_PASSWORD`.
+fn keygen_password(password_file: Option<&Path>) -> Result<zeroize::Zeroizing<String>, String> {
+    let password = zeroize::Zeroizing::new(match password_file {
+        Some(path) => {
+            budlum_core::crypto::key_file::require_owner_only(path).map_err(|e| e.to_string())?;
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        }
+        None => std::env::var("BUD_WALLET_PASSWORD").map_err(|_| {
+            String::from(
+                "no key file password: pass --password-file <path> or set BUD_WALLET_PASSWORD",
+            )
+        })?,
+    });
+    if password.chars().count() < 8 {
+        return Err("the key file password must have at least 8 characters".into());
+    }
+    Ok(password)
+}
+
+fn keygen(out: &str, password_file: Option<&Path>) -> Result<(), String> {
     use std::io::Write as _;
-    // The seed is wiped when it goes out of scope.
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut_slice());
+    let password = keygen_password(password_file)?;
+    let entropy = zeroize::Zeroizing::new(budlum_core::wallet::generate_entropy());
+    let file = budlum_core::wallet::KeyFile::seal(
+        &entropy,
+        &password,
+        budlum_core::wallet::DEFAULT_KDF_ITERATIONS,
+    )
+    .map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -906,21 +947,28 @@ fn keygen(out: &str) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options
+    let mut handle = options
         .open(out)
         .map_err(|e| format!("cannot create {out} (it is never overwritten): {e}"))?;
-    file.write_all(hex::encode(*seed).as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
+    handle
+        .write_all(json.as_bytes())
+        .and_then(|()| handle.write_all(b"\n"))
+        .and_then(|()| handle.sync_all())
         .map_err(|e| format!("cannot write {out}: {e}"))?;
-    let address = WalletKeyPair::from_seed(&seed).address();
-    println!("faucet address: 0x{}", address.to_hex());
+    println!("faucet address: 0x{}", file.address);
     println!("allocate this address in the testnet genesis; keep {out} off every repository");
     Ok(())
 }
 
+/// Open the faucet's key file: owner-only, sealed with a password.
+fn open_key(key_file: &str, password_file: Option<&Path>) -> Result<SigningKey, String> {
+    check_key_file(key_file)?;
+    budlum_core::wallet::open_key_file(Path::new(key_file), password_file)
+}
+
 async fn serve(
     rpc_url: String,
-    key_file: &str,
+    key: SigningKey,
     state_file: PathBuf,
     listen: &str,
     policy: Policy,
@@ -929,9 +977,6 @@ async fn serve(
 ) -> Result<(), String> {
     budlum_core::crypto::tls::install_default_provider();
     let identity = http_support::ClientIdentity::new(allow_direct, trusted_proxies)?;
-    let seed = zeroize::Zeroizing::new(read_seed(key_file)?);
-    let key = WalletKeyPair::from_seed(&seed);
-    drop(seed);
     let address = key.address();
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -1055,13 +1100,14 @@ fn main() -> ExitCode {
     budlum_core::crypto::tls::install_default_provider();
     let cli = Cli::parse();
     let outcome = match cli.command {
-        Command::Keygen { out } => keygen(&out),
+        Command::Keygen { out, password_file } => keygen(&out, password_file.as_deref()),
         Command::Request { url, address } => tokio::runtime::Runtime::new()
             .map_err(|e| format!("tokio runtime: {e}"))
             .and_then(|runtime| runtime.block_on(request_funds(&url, &address))),
         Command::Serve {
             rpc_url,
             key_file,
+            password_file,
             state_file,
             listen,
             amount_bud,
@@ -1070,12 +1116,13 @@ fn main() -> ExitCode {
             trusted_proxies,
             allow_direct,
         } => Policy::from_bud(amount_bud, cooldown_secs, daily_cap_bud).and_then(|policy| {
+            let key = open_key(&key_file, password_file.as_deref())?;
             tokio::runtime::Runtime::new()
                 .map_err(|e| format!("tokio runtime: {e}"))
                 .and_then(|runtime| {
                     runtime.block_on(serve(
                         rpc_url,
-                        &key_file,
+                        key,
                         state_file,
                         &listen,
                         policy,
@@ -1123,7 +1170,7 @@ mod tests {
         budlum_core::crypto::tls::install_default_provider();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join("faucet-state.json");
-        let key = budlum_core::crypto::primitives::WalletKeyPair::from_seed(&[5u8; 32]);
+        let key = budlum_core::wallet::SigningKey::from_entropy(&[5u8; 32]).unwrap();
         let mut state = StoredState::new(Network::Testnet.chain_id().value(), key.address());
         state.ledger.day = 1;
         state.ledger.sent_today = policy().amount * 100;
@@ -1262,25 +1309,40 @@ mod tests {
         .is_err());
     }
 
+    /// A key file written by `keygen`, sealed with a fixed password, with
+    /// the password file that opens it.
+    #[cfg(unix)]
+    fn sealed_key(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let password = dir.join("faucet.password");
+        std::fs::write(&password, "faucet-test-password\n").unwrap();
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let key = dir.join("faucet.key");
+        super::keygen(key.to_str().unwrap(), Some(&password)).unwrap();
+        (key.to_str().unwrap().to_string(), password)
+    }
+
     #[cfg(unix)]
     #[test]
-    fn faucet_seed_must_be_owner_only_before_signing() {
+    fn faucet_key_file_must_be_owner_only_and_is_never_overwritten() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("faucet.seed");
-        std::fs::write(&path, format!("{}\n", "ab".repeat(32))).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(super::read_seed(path.to_str().unwrap()).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(
-            super::read_seed(path.to_str().unwrap()).unwrap(),
-            [0xAB; 32]
-        );
-        std::fs::write(&path, "aa".repeat(65)).unwrap();
+        let (key, password) = sealed_key(dir.path());
+        assert!(super::open_key(&key, Some(&password)).is_ok());
         assert!(
-            super::read_seed(path.to_str().unwrap()).is_err(),
-            "oversize seed is refused before allocation"
+            super::keygen(&key, Some(&password)).is_err(),
+            "keygen never replaces a key file"
         );
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            super::open_key(&key, Some(&password)).is_err(),
+            "a key file others can read is refused before it is opened"
+        );
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong = dir.path().join("wrong.password");
+        std::fs::write(&wrong, "another-password\n").unwrap();
+        std::fs::set_permissions(&wrong, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(super::open_key(&key, Some(&wrong)).is_err());
     }
 
     #[test]
@@ -1443,13 +1505,17 @@ mod tests {
         assert!(rpc_u64(&serde_json::json!(42), "x").is_err());
     }
 
-    /// The faucet signs a V5 transfer the node's own verifier accepts, from
-    /// the address its seed derives.
+    /// The faucet signs a policy (V9) transfer the node's own verifier
+    /// accepts, from the address its key file names, and records the spent
+    /// leaf in the key file before the signature exists.
+    #[cfg(unix)]
     #[test]
-    fn a_grant_is_a_v5_transfer_the_node_verifies() {
-        let key = budlum_core::crypto::primitives::WalletKeyPair::from_seed(&[5u8; 32]);
-        let again = budlum_core::crypto::primitives::WalletKeyPair::from_seed(&[5u8; 32]);
-        assert_eq!(key.address(), again.address(), "the seed fixes the address");
+    fn a_grant_is_a_policy_transfer_the_node_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, password) = sealed_key(dir.path());
+        let file = budlum_core::wallet::KeyFile::read(std::path::Path::new(&key_path)).unwrap();
+        let key = super::open_key(&key_path, Some(&password)).unwrap();
+        assert_eq!(key.address().to_hex(), file.address);
         let mut tx = budlum_core::core::transaction::Transaction::new_with_chain_id(
             key.address(),
             Address::from([8u8; 32]),
@@ -1460,11 +1526,21 @@ mod tests {
             Network::Testnet.chain_id().value(),
             budlum_core::core::transaction::TransactionType::Transfer,
         );
-        tx.sign_v5(&key);
+        key.sign(&mut tx).unwrap();
         assert_eq!(
             tx.signature_version,
-            budlum_core::core::transaction::SIGNATURE_VERSION_V5
+            budlum_core::core::transaction::SIGNATURE_VERSION_V9
         );
+        assert_eq!(tx.from, key.address());
         assert!(tx.verify());
+        let after = budlum_core::wallet::KeyFile::read(std::path::Path::new(&key_path)).unwrap();
+        assert_eq!(after.next_leaf, 1, "the leaf is recorded spent");
+        let reopened = super::open_key(&key_path, Some(&password)).unwrap();
+        let mut second = tx.clone();
+        second.nonce = 1;
+        reopened.sign(&mut second).unwrap();
+        let (_, first_leaf) = tx.policy_witness().unwrap();
+        let (_, second_leaf) = second.policy_witness().unwrap();
+        assert_ne!(first_leaf, second_leaf, "a restart never reuses a leaf");
     }
 }
