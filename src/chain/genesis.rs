@@ -1099,15 +1099,11 @@ impl GenesisConfig {
     #[must_use]
     pub fn build_state(&self) -> AccountState {
         let mut state = AccountState::new();
-        // TESTNET-DEFAULT: fee rates belong to genesis state, not
-        // a node-local config overlay, so every testnet replay commits the same
-        // economic profile. Mainnet and development chains keep their explicit
-        // zero-rate defaults until their own genesis decisions land.
-        if self.chain_id == Network::Testnet.chain_id().value() {
-            state
-                .registry
-                .set_params(crate::registry::RegistryParams::testnet_defaults());
-        }
+        // Fee rates and the unbonding window belong to genesis state, not a
+        // node-local overlay, so every replay commits the same profile.
+        state
+            .registry
+            .set_params(crate::registry::RegistryParams::for_chain(self.chain_id));
         state.bud.set_params(self.bud_params());
         if let Some(params) = self.ldf {
             // A set that does not stand is refused by

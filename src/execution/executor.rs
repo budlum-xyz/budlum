@@ -7403,7 +7403,7 @@ mod tests {
         let mut proposal = Proposal::new(
             1,
             validator,
-            ProposalType::ParameterUpdate("unbonding_epochs".into(), "7".into()),
+            ProposalType::ParameterUpdate("unbonding_epochs".into(), "240".into()),
             0,
             100,
         );

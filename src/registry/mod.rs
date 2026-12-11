@@ -76,7 +76,7 @@ pub use handover::{
 pub use params::{ApplicationFeeSplit, RegistryParams};
 pub use permissionless::{
     MemberStatus, PermissionlessRegistry, Registration, RegistryError, SlashOutcome,
-    SlashingCondition, MIN_REGISTRATION_STAKE, UNBONDING_EPOCHS,
+    SlashingCondition, MIN_REGISTRATION_STAKE,
 };
 pub use poa_compliance::{
     ComplianceAction, ComplianceAuditEvent, ComplianceDomainKind, FreezeRecord, PoaComplianceError,

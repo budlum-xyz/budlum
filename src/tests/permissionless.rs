@@ -371,12 +371,8 @@ fn unstake_tx(from: Address, amount: u64, nonce: u64) -> Transaction {
 /// Parameter, not a compile-time constant.
 ///
 /// `unbonding_epochs` is in `GOVERNANCE_PARAMETER_WHITELIST` and
-/// `RegistryParams::validate` bounds it to `1..=100_000`, so a vote to lengthen
-/// The window is a legitimate, accepted governance action. The executor read
-/// `core::account::UNBONDING_EPOCHS` (7) instead, so the vote changed the
-/// Registry's stored parameter and changed nothing about when stake actually
-/// Came back. Canary: pin the executor back to the constant and this fails
-/// With `release_epoch == 5 + 7` instead of `5 + 40`.
+/// `RegistryParams::validate` bounds it, so a vote to lengthen the window is a
+/// legitimate governance action; the release must follow the stored value.
 #[test]
 fn unstake_release_epoch_follows_the_governance_parameter() {
     use crate::registry::RegistryParams;
@@ -384,19 +380,18 @@ fn unstake_release_epoch_follows_the_governance_parameter() {
     let staker = addr(0x51);
     let mut state = funded_state(staker, 1_000_000);
 
-    // A window deliberately different from `UNBONDING_EPOCHS` (7) so the two
-    // Sources cannot be confused for each other.
-    let window = 40;
+    // A window different from the default so the two cannot be confused.
+    let window = 400;
     assert_ne!(
         window,
-        crate::core::account::UNBONDING_EPOCHS,
-        "the test window must differ from the constant or it proves nothing"
+        RegistryParams::default().unbonding_epochs,
+        "the test window must differ from the default or it proves nothing"
     );
     let params = RegistryParams {
         unbonding_epochs: window,
         ..RegistryParams::default()
     };
-    params.validate().expect("40 epochs is inside the bounds");
+    params.validate().expect("400 epochs is inside the bounds");
     state.registry.set_params(params);
 
     let amount = state.registry.params().min_stake + 500;
@@ -413,15 +408,12 @@ fn unstake_release_epoch_follows_the_governance_parameter() {
     assert_eq!(
         entry.release_epoch,
         5 + window,
-        "release epoch must use the governance window, not UNBONDING_EPOCHS"
+        "release epoch must use the governance window"
     );
 }
 
 /// The RoleId(8) bond must unbond on the same governance window as every other
-/// Role. `begin_ai_operator_unbonding` called `begin_unbonding_with_delay`
-/// With the hard-coded constant, so a governance vote moved every role's window
-/// Except this one. Canary: restore the `_with_delay(.., UNBONDING_EPOCHS)`
-/// Call and this fails with `7` instead of the configured window.
+/// role.
 #[test]
 fn ai_operator_unbonding_follows_the_governance_parameter() {
     use crate::registry::RegistryParams;
@@ -429,13 +421,13 @@ fn ai_operator_unbonding_follows_the_governance_parameter() {
     let operator = addr(0x52);
     let mut state = funded_state(operator, 1_000_000);
 
-    let window = 33;
-    assert_ne!(window, crate::core::account::UNBONDING_EPOCHS);
+    let window = 333;
+    assert_ne!(window, RegistryParams::default().unbonding_epochs);
     let params = RegistryParams {
         unbonding_epochs: window,
         ..RegistryParams::default()
     };
-    params.validate().expect("33 epochs is inside the bounds");
+    params.validate().expect("333 epochs is inside the bounds");
     state.registry.set_params(params);
 
     let bond = state.required_ai_bond(crate::core::transaction::DEFAULT_CHAIN_ID);

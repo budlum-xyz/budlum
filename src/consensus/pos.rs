@@ -38,7 +38,7 @@ impl Default for PoSConfig {
             min_stake: 1000,
             // The reward/penalty/unbonding knobs were never read by
             // any code path and are gone; slashing ratios come from
-            // `RegistryParams`, unbonding from `UNBONDING_EPOCHS`, rewards
+            // `RegistryParams`, unbonding from `RegistryParams::unbonding_epochs`, rewards
             // from tokenomics. A knob nobody reads is a lie to operators.
             epoch_length: crate::core::chain_config::Network::Devnet
                 .consensus_params()

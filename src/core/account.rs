@@ -27,7 +27,6 @@ pub const MAX_BASE_FEE: u64 = 1_000_000;
 pub const MIN_BLOCK_REWARD: u64 = 0;
 pub const MAX_BLOCK_REWARD: u64 = 10_000 * crate::tokenomics::BUD_UNIT;
 pub const GENESIS_BALANCE: u64 = 1_000_000_000;
-pub const UNBONDING_EPOCHS: u64 = 7;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnbondingEntry {
     pub address: Address,
@@ -2158,12 +2157,7 @@ impl AccountState {
                 "AI inference layer operator has open inference or dispute obligations".into(),
             );
         }
-        // Same governance parameter as validator unbonding. Passing the
-        // Compile-time `UNBONDING_EPOCHS` pinned the RoleId(8) bond to 7 epochs
-        // No matter what governance voted, while `begin_unbonding` (used by every
-        // Other role) honoured `RegistryParams::unbonding_epochs`. Two roles
-        // Unbonding on two different schedules from one parameter is a bug, not
-        // A policy: call the parameter-reading entry point.
+        // One unbonding window for every role: the registry parameter.
         self.registry
             .begin_unbonding(*address, roles::AI_OPERATOR, self.epoch_index)
             .map_err(|error| error.to_string())

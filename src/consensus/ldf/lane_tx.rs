@@ -33,10 +33,6 @@ use crate::core::hash::hash_fields_bytes;
 pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
     crate::consensus::universal_finality::SLASH_EXECUTION_DELAY_EPOCHS;
 
-/// Epochs a work-lane exit waits before its bond can be withdrawn. The bond
-/// stays slashable for the whole window.
-pub const WORK_UNBOND_EPOCHS: u64 = 4;
-
 /// A lane transaction. The sender is the member: its account address bytes
 /// are its lane member id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +47,8 @@ pub enum LaneTx {
     /// Replace the member's HCLE chain head with the head of a fresh chain.
     RefreshWorkHcle { hcle_commitment: [u8; 32] },
     /// Leave the work lane: the member stops locking and attesting at once,
-    /// and its bond returns after [`WORK_UNBOND_EPOCHS`].
+    /// and its bond returns after the registry's unbonding window, the same one
+    /// lane A stake waits.
     ExitWork,
     /// Withdraw a matured work-lane exit.
     WithdrawWork,
@@ -435,7 +432,9 @@ pub fn apply(
                 WorkExit {
                     bond: m.bond,
                     key: m.key,
-                    release_epoch: ctx.epoch.saturating_add(WORK_UNBOND_EPOCHS),
+                    release_epoch: ctx
+                        .epoch
+                        .saturating_add(state.registry.params().unbonding_epochs),
                 },
             );
             Ok(())
@@ -813,23 +812,15 @@ mod tests {
         );
         apply(&mut state, &ctx(who, 1), &LaneTx::ExitWork).unwrap();
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
+        let window = state.registry.params().unbonding_epochs;
         assert_eq!(
-            apply(&mut state, &ctx(who, 2), &LaneTx::WithdrawWork),
+            apply(&mut state, &ctx(who, window), &LaneTx::WithdrawWork),
             Err(LaneTxError::ExitNotMatured)
         );
-        apply(
-            &mut state,
-            &ctx(who, 1 + WORK_UNBOND_EPOCHS),
-            &LaneTx::WithdrawWork,
-        )
-        .unwrap();
+        apply(&mut state, &ctx(who, 1 + window), &LaneTx::WithdrawWork).unwrap();
         assert_eq!(state.get_balance(&who), 50_000);
         assert_eq!(
-            apply(
-                &mut state,
-                &ctx(who, 1 + WORK_UNBOND_EPOCHS),
-                &LaneTx::WithdrawWork
-            ),
+            apply(&mut state, &ctx(who, 1 + window), &LaneTx::WithdrawWork),
             Err(LaneTxError::ExitNotMatured)
         );
     }
