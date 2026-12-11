@@ -680,8 +680,11 @@ fn measure(root: &Path) -> Result<Outcome, String> {
     };
     let carried = carried_types(&without_comments(&enum_body));
     if carried.is_empty() {
+        // Unit variants carry nothing: an enum of only those leaves the gate
+        // nothing to measure, which is a measured-nothing verdict, not a pass.
         return Err(String::from(
-            "TransactionType carries no named types - wrong parse?",
+            "no struct carried by `TransactionType`: every variant is a unit \
+             variant, or the parse found none - wrong parse?",
         ));
     }
     walk_carried(&carried, &structs, &enums, &committed, &mut out);

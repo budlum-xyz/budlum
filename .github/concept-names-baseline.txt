@@ -22,7 +22,7 @@ Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
 PUL|12|98
-Pollen|48|536
+Pollen|48|534
 Regeneration|22|98
 Sera|0|0
 Tarif|5|12

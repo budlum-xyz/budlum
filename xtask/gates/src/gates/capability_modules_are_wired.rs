@@ -959,35 +959,9 @@ fn stem_counts_of(production: &[PathBuf]) -> BTreeMap<String, usize> {
     counts
 }
 
-fn measure(root: &Path) -> Result<Outcome, String> {
-    let (files, bodies) = read_bodies(root)?;
-
-    let production: Vec<PathBuf> = files.iter().filter(|p| !is_test_path(p)).cloned().collect();
-
-    // Evidence of a call: the body with imports, strings and comments gone.
-    let evidence: BTreeMap<PathBuf, String> = bodies
-        .iter()
-        .map(|(p, b)| {
-            (
-                p.clone(),
-                strip_enum_bodies(&strip_use_statements(&strip_noise(b))),
-            )
-        })
-        .collect();
-
-    // The same evidence as `char` slices, built once. The pair loop asks the
-    // same question of every identifier in each body, and re-collecting here
-    // per call was the gate's whole cost.
-    let evidence_chars: BTreeMap<PathBuf, Vec<char>> = evidence
-        .iter()
-        .map(|(p, b)| (p.clone(), b.chars().collect()))
-        .collect();
-
-    let ambiguous = ambiguous_names(&production, &bodies);
-    let stem_counts = stem_counts_of(&production);
-    let crate_of: BTreeMap<&PathBuf, Option<PathBuf>> =
-        production.iter().map(|p| (p, crate_dir(root, p))).collect();
-    let manifests: BTreeMap<PathBuf, String> = crate_of
+/// The `Cargo.toml` text of every crate a production file belongs to.
+fn crate_manifests(crate_of: &BTreeMap<&PathBuf, Option<PathBuf>>) -> BTreeMap<PathBuf, String> {
+    crate_of
         .values()
         .flatten()
         .map(|d| {
@@ -996,7 +970,80 @@ fn measure(root: &Path) -> Result<Outcome, String> {
                 std::fs::read_to_string(d.join("Cargo.toml")).unwrap_or_default(),
             )
         })
-        .collect();
+        .collect()
+}
+
+/// The crate-visible functions of `body` that no other production file
+/// defines under the same name: only those can stand as evidence of a call.
+fn crate_visible_fns(
+    body: &str,
+    path: &PathBuf,
+    production: &[PathBuf],
+    bodies: &BTreeMap<PathBuf, String>,
+) -> Vec<String> {
+    names_after(body, "pub(crate) fn", true)
+        .into_iter()
+        .filter(|n| {
+            let definition = format!("fn {n}(");
+            !production
+                .iter()
+                .any(|other| other != path && bodies[other].contains(&definition))
+        })
+        .collect()
+}
+
+/// The finding for one module: unwired and undeclared, or declared and
+/// wired after all.
+fn report_wiring(
+    rel: &str,
+    exported: usize,
+    wired: bool,
+    declared: bool,
+    problems: &mut Vec<String>,
+) {
+    if !wired && !declared {
+        problems.push(format!(
+            "{rel} exports {exported} public functions and no production module calls any of \
+             them. Either wire it up, delete it, or declare its class in the module doc: \
+             `//! WIRING: closed - <reason>` (off in the feature matrix, refusal tested) or \
+             `//! WIRING: library - <reason>` (a tool, a benchmark or another crate calls it)."
+        ));
+    }
+    if wired && declared {
+        problems.push(format!(
+            "{rel} declares a WIRING class and something calls it. The marker is \
+             stale, and a stale marker is worse than none: it tells the next reader \
+             not to look."
+        ));
+    }
+}
+
+/// Evidence of a call: each body with imports, strings, comments and enum
+/// bodies gone, as `char` slices built once. The pair loop asks the same
+/// question of every identifier in each body, and re-collecting per call was
+/// the gate's whole cost.
+fn call_evidence(bodies: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, Vec<char>> {
+    bodies
+        .iter()
+        .map(|(p, b)| {
+            let evidence = strip_enum_bodies(&strip_use_statements(&strip_noise(b)));
+            (p.clone(), evidence.chars().collect())
+        })
+        .collect()
+}
+
+fn measure(root: &Path) -> Result<Outcome, String> {
+    let (files, bodies) = read_bodies(root)?;
+
+    let production: Vec<PathBuf> = files.iter().filter(|p| !is_test_path(p)).cloned().collect();
+
+    let evidence_chars = call_evidence(&bodies);
+
+    let ambiguous = ambiguous_names(&production, &bodies);
+    let stem_counts = stem_counts_of(&production);
+    let crate_of: BTreeMap<&PathBuf, Option<PathBuf>> =
+        production.iter().map(|p| (p, crate_dir(root, p))).collect();
+    let manifests = crate_manifests(&crate_of);
     let self_defined: BTreeMap<&PathBuf, BTreeSet<String>> = production
         .iter()
         .map(|p| (p, defined_names(&code_only(&bodies[p]))))
@@ -1039,15 +1086,7 @@ fn measure(root: &Path) -> Result<Outcome, String> {
         // this module too. It does not make the module a capability surface,
         // so it is read here and not in the export count. Only a name no
         // other production file defines can stand as evidence.
-        let crate_fns: Vec<String> = names_after(body, "pub(crate) fn", true)
-            .into_iter()
-            .filter(|n| {
-                let definition = format!("fn {n}(");
-                !production
-                    .iter()
-                    .any(|other| other != path && bodies[other].contains(&definition))
-            })
-            .collect();
+        let crate_fns = crate_visible_fns(body, path, &production, &bodies);
 
         // One needle map per module, one scan per candidate body: the same
         // predicate as before, without a full-body copy per exported name.
@@ -1094,22 +1133,7 @@ fn measure(root: &Path) -> Result<Outcome, String> {
             .display()
             .to_string();
 
-        if !wired && !declared {
-            problems.push(format!(
-                "{rel} exports {} public functions and no production module calls any of \
-                 them. Either wire it up, delete it, or declare its class in the module doc: \
-                 `//! WIRING: closed - <reason>` (off in the feature matrix, refusal tested) or \
-                 `//! WIRING: library - <reason>` (a tool, a benchmark or another crate calls it).",
-                fns.len()
-            ));
-        }
-        if wired && declared {
-            problems.push(format!(
-                "{rel} declares a WIRING class and something calls it. The marker is \
-                 stale, and a stale marker is worse than none: it tells the next reader \
-                 not to look."
-            ));
-        }
+        report_wiring(&rel, fns.len(), wired, declared, &mut problems);
     }
 
     Ok(Outcome {
@@ -1432,6 +1456,11 @@ fn self_test_mentions_canaries(problems: &mut Vec<String>) {
         ));
     }
 
+    self_test_call_canaries(problems);
+}
+
+/// Canaries for what `mentions` counts as a call and what it does not.
+fn self_test_call_canaries(problems: &mut Vec<String>) {
     // A mention in a doc comment is not a call.
     if mentions(
         &strip_noise("//! see [`crate::x::alpha`]\n"),

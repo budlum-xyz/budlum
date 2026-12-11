@@ -232,15 +232,15 @@ impl Executor {
         BudlumError::validation(code, error.to_string())
     }
 
-    /// The B.U.D. grant row a Pollen AI read stands on must still be live:
-    /// revoking the row, or letting it end, closes the AI read on every path
-    /// a request can take, the contract call and the direct transaction
-    /// alike. A request that reads no Pollen asset passes.
+    /// The B.U.D. grant row a data-market AI read stands on must still be
+    /// live: revoking the row, or letting it end, closes the AI read on every
+    /// path a request can take, the contract call and the direct transaction
+    /// alike. A request that reads no data asset passes.
     fn require_live_bud_row(
         state: &AccountState,
-        pollen_grant: Option<&crate::data_market::GrantId>,
+        access_grant: Option<&crate::data_market::GrantId>,
     ) -> BudlumResult<()> {
-        let Some(grant_id) = pollen_grant else {
+        let Some(grant_id) = access_grant else {
             return Ok(());
         };
         let row_live = state
@@ -2912,11 +2912,11 @@ impl Executor {
                 // refused fail-closed (see ai_inference::admit_inference_request).
                 crate::ai_inference::admit_inference_request(&state.ai_registry, &req)
                     .map_err(|e| BudlumError::validation("ai_perception_rejected", e))?;
-                let pollen_grant = state
+                let access_grant = state
                     .marketplace
                     .validate_ai_read_ref(req.input_ref.as_slice(), &tx.from, current_block)
                     .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;
-                Self::require_live_bud_row(state, pollen_grant.as_ref())?;
+                Self::require_live_bud_row(state, access_grant.as_ref())?;
                 if let Some(perception) = req.perception.as_ref() {
                     state
                         .marketplace
@@ -2931,7 +2931,7 @@ impl Executor {
                     .ai_registry
                     .submit_request(req.clone(), current_block)
                     .map_err(|e| BudlumError::validation("ai_request_failed", e))?;
-                if let Some(grant_id) = pollen_grant {
+                if let Some(grant_id) = access_grant {
                     state
                         .marketplace
                         .consume_ai_read_grant(&grant_id, &tx.from, current_block)

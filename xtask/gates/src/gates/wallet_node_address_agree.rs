@@ -259,10 +259,11 @@ const GOOD_NODE: &str = "pub const ADDRESS_TAG: &[u8] = b\"BDLM_ADDRESS_V4\";\n\
 pub fn address_v4(policy: &[u8; 32]) -> [u8; 32] {\n    fields(&[ADDRESS_TAG, policy])\n}\n";
 
 fn good_mount() -> String {
-    MOUNTS
-        .iter()
-        .map(|m| format!("{m}\npub mod x;\n"))
-        .collect::<String>()
+    MOUNTS.iter().fold(String::new(), |mut out, m| {
+        out.push_str(m);
+        out.push_str("\npub mod x;\n");
+        out
+    })
 }
 
 /// Stage a single-source tree, with an optional extra wallet source.

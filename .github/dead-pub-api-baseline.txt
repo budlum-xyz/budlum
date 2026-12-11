@@ -124,7 +124,6 @@ src/rpc/server.rs:with_security
 src/persistence/db.rs:put_content
 src/persistence/pruning.rs:archive_node_default
 src/persistence/pruning.rs:full_node_default
-src/tokenomics/mod.rs:address_of
 src/tokenomics/mod.rs:amount_of
 src/tokenomics/mod.rs:calculate_epoch_reward
 src/tokenomics/reward_pool.rs:total_epoch_payout
