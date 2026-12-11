@@ -1307,14 +1307,13 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "eigen-babylon-mainnet";
 
     struct HybridSigner {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         weight: u64,
         shared_avs: u32,
     }
@@ -1323,7 +1322,6 @@ mod tests {
         fn new(seed: u8, weight: u64, shared_avs: u32) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: DisabledSignatureProfile::generate(),
                 weight,
                 shared_avs,
             }
@@ -1333,7 +1331,7 @@ mod tests {
             AvsQuorumMember {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 stake_weight: self.weight,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1342,7 +1340,7 @@ mod tests {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 raw_stake: self.weight,
                 shared_avs_count: self.shared_avs,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1350,10 +1348,7 @@ mod tests {
             AvsSignature {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1494,7 +1489,7 @@ mod tests {
         assert_eq!(att.state_root, [0xA1; 32]);
         assert_eq!(att.attested_event_root, Some([0xC3; 32]));
         assert_eq!(att.attested_tx_root, Some([0xB2; 32]));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
         match att.security {
             SecurityBacking::SignatureSet {
                 scheme,
@@ -1502,7 +1497,7 @@ mod tests {
                 slashable,
                 ..
             } => {
-                assert_eq!(scheme, ObservedScheme::Scheme(SchemeId::BURNED_0102));
+                assert_eq!(scheme, ObservedScheme::Scheme(SchemeId::ED25519));
                 assert!(slashable);
                 // Conservative min of total effective restaked (1900) and EOTS (2000) = 1900.
                 assert_eq!(total_weight, 1_900);
@@ -1512,7 +1507,10 @@ mod tests {
 
         let (report, selftest_facts) = admit_observed(&adapter, &policy);
         assert!(report.admitted, "selftest must admit: {report:?}");
-        assert_eq!(selftest_facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(
+            selftest_facts.quantum_class(),
+            Some(QuantumClass::Classical)
+        );
 
         crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
             &adapter.descriptor(),
@@ -1532,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn restaking_avs_refuses_single_quorum_short_horizon_overleverage_and_pq_strip_forgery() {
+    fn restaking_avs_refuses_single_quorum_short_horizon_overleverage_and_stray_pq_cosig() {
         let fx = build_fixture();
         let policy = VerificationPolicy::strict(500);
 
@@ -1575,13 +1573,14 @@ mod tests {
             "{oerr:?}"
         );
 
-        // 4. Stripped disabled signature profile co-signature forgery fails closed.
-        let mut pq_stripped = fx.bundle.clone();
-        pq_stripped.native_sigs[0].pq_sig.clear();
-        raw.payload = encode_restaking_evidence(&pq_stripped).unwrap();
+        // 4. A stray co-signature in the retired post-quantum profile, riding
+        //    along with a valid Ed25519 vote, is a second encoding: refused.
+        let mut pq_stray = fx.bundle.clone();
+        pq_stray.native_sigs[0].pq_sig = vec![0x24; 4_627];
+        raw.payload = encode_restaking_evidence(&pq_stray).unwrap();
         let perr = adapter
             .verify(&raw, &policy)
-            .expect_err("stripping mandatory disabled signature profile signature must be refused");
+            .expect_err("a stray retired-profile co-signature must be refused");
         assert!(matches!(perr, AdapterError::Crypto { .. }), "{perr:?}");
 
         // 5. Missing EOTS quorum when pinned set carries EOTS providers.
@@ -1655,7 +1654,7 @@ mod tests {
         assert_eq!(slash_e.slashed_effective_weight, 500);
 
         let mut forged_sig = fx.eots[1].sign(&eb);
-        forged_sig.pq_sig.clear();
+        forged_sig.ed25519_sig[0] ^= 0x01;
         let forged_e = RestakingSlashingProof::EotsDoubleSign {
             epoch: 5,
             height: 420,

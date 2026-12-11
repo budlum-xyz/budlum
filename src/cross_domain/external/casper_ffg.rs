@@ -40,7 +40,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::ctx;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 
@@ -236,27 +235,17 @@ fn verify_single_vote_crypto(
             what: format!("invalid Ed25519 signature in a {label} vote"),
         },
     )?;
-    if member.pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if vote.pq_signature.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!(
-                    "a {label} vote is missing its disabled signature profile co-signature"
-                ),
-            });
-        }
-        crate::crypto::primitives::DisabledSignatureProfile::verify(
-            &member.pq_pubkey,
-            ctx::CROSS_DOMAIN_V1,
-            &digest,
-            &vote.pq_signature,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid disabled signature profile co-signature in a {label} vote"),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !member.pq_pubkey.is_empty() || !vote.pq_signature.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: format!(
+                "a {label} vote carries a co-signature in the retired post-quantum profile"
+            ),
+        });
     }
+    Ok(false)
 }
 
 /// Verify Casper FFG Rule-1 or Rule-2 equivocation against a pinned committee.
@@ -925,7 +914,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NETWORK: &str = "budlum-ffg";
     const SOURCE_EPOCH: u64 = 10;
@@ -937,7 +926,6 @@ mod tests {
     struct Signer {
         key: KeyPair,
         pubkey: [u8; 32],
-        pq: Option<DisabledSignatureProfile>,
     }
 
     fn signers() -> (Vec<Signer>, PinnedFfgCommittee) {
@@ -951,11 +939,7 @@ mod tests {
                 stake: 100,
                 pq_pubkey: Vec::new(),
             });
-            signers.push(Signer {
-                key,
-                pubkey,
-                pq: None,
-            });
+            signers.push(Signer { key, pubkey });
         }
         (
             signers,
@@ -982,9 +966,6 @@ mod tests {
         };
         let digest = v.digest(network);
         v.signature = signer.key.sign(&digest).to_vec();
-        if let Some(pq) = &signer.pq {
-            v.pq_signature = pq.sign(ctx::CROSS_DOMAIN_V1, &digest).expect("pq sign");
-        }
         v
     }
 
@@ -1205,7 +1186,6 @@ mod tests {
         let outsider = Signer {
             pubkey: outsider_key.public_key_bytes(),
             key: outsider_key,
-            pq: None,
         };
         let parsed = parse_payload(&evidence_with(&signers, 3, 3).payload).expect("payload");
         let mut target_votes = parsed.target_votes.clone();
@@ -1452,52 +1432,32 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_ml_dsa_committee_observes_pq_and_refuses_stripped_cosignature() {
-        let mut pq_signers = Vec::new();
-        let mut members = Vec::new();
-        for seed in 1u8..=4 {
-            let key = KeyPair::from_seed(&[seed; 32]).expect("ed25519");
-            let pubkey = key.public_key_bytes();
-            let pq = DisabledSignatureProfile::generate();
-            members.push(FfgValidator {
-                pubkey,
+    fn a_committee_that_pins_a_retired_pq_key_is_refused_and_votes_observe_ed25519() {
+        // The post-quantum co-signature profile is retired: a member that
+        // pins a key in it cannot form a committee at all.
+        let key = KeyPair::from_seed(&[1; 32]).expect("ed25519");
+        let refused = PinnedFfgCommittee::new(
+            TARGET_EPOCH,
+            vec![FfgValidator {
+                pubkey: key.public_key_bytes(),
                 stake: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
-            });
-            pq_signers.push(Signer {
-                key,
-                pubkey,
-                pq: Some(pq),
-            });
-        }
-        let committee = PinnedFfgCommittee::new(TARGET_EPOCH, members).expect("pq committee");
-        let adapter = adapter_with(&pq_signers, &committee);
-        let ev = evidence_with(&pq_signers, 3, 3);
+                pq_pubkey: vec![0x42; 2_592],
+            }],
+        )
+        .expect_err("a retired post-quantum key is not a committee key");
+        assert!(matches!(refused, AdapterError::ConsensusRule { .. }));
+
+        // The classical committee's votes are observed as Ed25519.
+        let (signers, committee) = signers();
+        let adapter = adapter_with(&signers, &committee);
         let mut obs = CryptoFacts::default();
         let att = adapter
-            .verify_observed(&ev, &policy(), &mut obs)
-            .expect("hybrid verify");
+            .verify_observed(&evidence_with(&signers, 3, 3), &policy(), &mut obs)
+            .expect("classical verify");
         assert_eq!(
             att.security.observed_scheme(),
-            Some(ObservedScheme::Scheme(SchemeId::BURNED_0102))
+            Some(ObservedScheme::Scheme(SchemeId::ED25519))
         );
-
-        let mut parsed = parse_payload(&ev.payload).expect("parse");
-        if let Some(first) = parsed.source_votes.first_mut() {
-            first.pq_signature.clear();
-        }
-        let mut stripped = ev;
-        stripped.payload = encode(
-            SOURCE_EPOCH,
-            SOURCE_ROOT,
-            PARENT_ROOT,
-            TARGET_EPOCH,
-            TARGET_ROOT,
-            &parsed.source_votes,
-            &parsed.target_votes,
-        );
-        let err = adapter.verify(&stripped, &policy()).unwrap_err();
-        assert!(matches!(err, AdapterError::Crypto { .. }));
     }
 
     #[test]

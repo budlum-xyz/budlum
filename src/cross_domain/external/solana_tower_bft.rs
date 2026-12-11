@@ -331,7 +331,6 @@ impl SolanaTowerBftAdapter {
         }
         let mut index = BTreeMap::new();
         let mut seen_ed25519 = BTreeSet::new();
-        let mut seen_pq = BTreeSet::new();
         let mut total_stake: u128 = 0;
         for (idx, validator) in pinned.validators.iter().enumerate() {
             if validator.vote_account == [0u8; 32] {
@@ -355,19 +354,11 @@ impl SolanaTowerBftAdapter {
                 });
             }
             if !validator.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &validator.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                        rule:
-                            "invalid disabled signature profile public key in pinned Solana epoch"
-                                .into(),
-                    })?;
-                if !seen_pq.insert(validator.pq_pubkey.as_slice()) {
-                    return Err(AdapterError::ConsensusRule {
-                        rule:
-                            "duplicate disabled signature profile public key in pinned Solana epoch"
-                                .into(),
-                    });
-                }
+                return Err(AdapterError::ConsensusRule {
+                    rule:
+                        "pinned Solana validator names the retired post-quantum signature profile"
+                            .into(),
+                });
             }
             if index.insert(validator.vote_account, idx).is_some() {
                 return Err(AdapterError::ConsensusRule {
@@ -546,26 +537,15 @@ impl SolanaTowerBftAdapter {
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature on Solana Tower vote".into(),
             })?;
-            if validator.pq_pubkey.is_empty() {
-                all_pq = false;
-            } else {
-                if vote.pq_sig.is_empty() {
-                    return Err(AdapterError::Crypto {
-                        what: "missing mandatory disabled signature profile co-signature on Solana Tower vote"
-                            .into(),
-                    });
-                }
-                crate::crypto::primitives::DisabledSignatureProfile::verify(
-                    &validator.pq_pubkey,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &msg,
-                    &vote.pq_sig,
-                )
-                .map_err(|_| AdapterError::Crypto {
-                    what: "invalid disabled signature profile co-signature on Solana Tower vote"
+            // The post-quantum co-signature profile is retired: a co-signature
+            // riding along with a valid Ed25519 vote is refused, not ignored.
+            if !validator.pq_pubkey.is_empty() || !vote.pq_sig.is_empty() {
+                return Err(AdapterError::Crypto {
+                    what: "Solana Tower vote carries a co-signature in the retired post-quantum profile"
                         .into(),
-                })?;
+                });
             }
+            all_pq = false;
             signed_stake = signed_stake
                 .checked_add(u128::from(validator.stake_lamports))
                 .ok_or_else(|| AdapterError::ConsensusRule {
@@ -716,7 +696,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NETWORK: &str = "mainnet-beta";
     const GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -727,7 +707,6 @@ mod tests {
 
     struct StakeNode {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         vote_account: [u8; 32],
         stake: u64,
     }
@@ -740,7 +719,6 @@ mod tests {
             vote_account[1] = 0x5A;
             Self {
                 ed,
-                pq: DisabledSignatureProfile::generate(),
                 vote_account,
                 stake,
             }
@@ -771,10 +749,7 @@ mod tests {
                 confirmation_count,
                 last_voted_slot,
                 ed25519_sig: self.ed.sign(&msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -802,7 +777,7 @@ mod tests {
                 vote_account: n.vote_account,
                 stake_lamports: n.stake,
                 ed25519_pubkey: n.id(),
-                pq_pubkey: n.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let pinned = PinnedSolEpoch {
@@ -893,7 +868,7 @@ mod tests {
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         // Honest disclosure: bare mainnet stake fails require_slashable.
@@ -947,7 +922,6 @@ mod tests {
         // (40% stake) could be replayed verbatim under VA_1 (30% stake) to reach 70% > 2/3.
         let mut aliased_pinned = pinned.clone();
         aliased_pinned.validators[1].ed25519_pubkey = aliased_pinned.validators[0].ed25519_pubkey;
-        aliased_pinned.validators[1].pq_pubkey = aliased_pinned.validators[0].pq_pubkey.clone();
         let single_vote =
             nodes[0].sign_vote(&net_hash, SLOT, &bundle_a.bank.bank_hash, 32, SLOT - 32);
         let mut replayed_vote = single_vote.clone();
@@ -1017,7 +991,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 

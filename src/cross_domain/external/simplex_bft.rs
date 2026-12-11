@@ -1267,14 +1267,13 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "monad-simplex-1";
 
     struct ValSigner {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         stake: u64,
     }
 
@@ -1282,7 +1281,6 @@ mod tests {
         fn new(seed: u8, stake: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: DisabledSignatureProfile::generate(),
                 stake,
             }
         }
@@ -1291,7 +1289,7 @@ mod tests {
             SimplexValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 stake_weight: self.stake,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1299,10 +1297,7 @@ mod tests {
             SimplexSignature {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1433,11 +1428,11 @@ mod tests {
             .expect("valid 2-round Simplex + NEC evidence verifies");
         assert_eq!(att.height, 1_500);
         assert_eq!(att.attested_event_root, Some([0x63; 32]));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 total_weight: 1_000,
                 slashable: false,
                 ..

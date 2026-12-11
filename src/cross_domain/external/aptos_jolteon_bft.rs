@@ -367,24 +367,17 @@ fn verify_validator_sig_set(
             .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature in Jolteon {label}"),
         })?;
-        if member.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory disabled signature profile co-signature in Jolteon {label}"),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid disabled signature profile co-signature in Jolteon {label}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!(
+                    "Jolteon {label} carries a co-signature in the retired post-quantum profile"
+                ),
+            });
         }
+        all_pq = false;
         signed_power = signed_power.saturating_add(u128::from(member.voting_power));
     }
 
@@ -566,16 +559,13 @@ pub fn verify_jolteon_equivocation(
                 what: format!("invalid Ed25519 signature on {label} Jolteon equivocation vote"),
             },
         )?;
-        if !member.pq_pubkey.is_empty() {
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid disabled signature profile signature on {label} Jolteon equivocation vote"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{label} Jolteon equivocation vote carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok((offender, member.voting_power))
@@ -867,12 +857,11 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TestSigner {
         ed: KeyPair,
         ed_pk: [u8; 32],
-        pq: DisabledSignatureProfile,
     }
 
     fn make_signers() -> (Vec<TestSigner>, PinnedJolteonEpochState) {
@@ -881,13 +870,12 @@ mod tests {
         for i in 1u8..=4 {
             let ed = KeyPair::from_seed(&[i; 32]).unwrap();
             let ed_pk = ed.public_key_bytes();
-            let pq = DisabledSignatureProfile::generate();
             validators.push(JolteonValidator {
                 ed25519_pubkey: ed_pk,
                 voting_power: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             });
-            signers.push(TestSigner { ed, ed_pk, pq });
+            signers.push(TestSigner { ed, ed_pk });
         }
         (
             signers,
@@ -905,10 +893,7 @@ mod tests {
             .map(|s| JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(digest).to_vec(),
-                pq_sig: s
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, digest)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             })
             .collect()
     }
@@ -1119,12 +1104,12 @@ mod tests {
             first_sig: JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(&m1).to_vec(),
-                pq_sig: s.pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &m1).unwrap(),
+                pq_sig: Vec::new(),
             },
             second_sig: JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(&m2).to_vec(),
-                pq_sig: s.pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &m2).unwrap(),
+                pq_sig: Vec::new(),
             },
         };
         let (offender, power) =

@@ -559,27 +559,16 @@ fn verify_doomslug_bundle(
             what: "invalid Ed25519 approval signature in NEAR approvals_after_next".into(),
         })?;
 
-        if bp.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if approval.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory disabled signature profile co-signature for PQ-enrolled NEAR producer"
-                        .into(),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &bp.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &sign_digest,
-                &approval.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what:
-                    "invalid disabled signature profile co-signature in NEAR approvals_after_next"
-                        .into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !bp.pq_pubkey.is_empty() || !approval.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "NEAR approval carries a co-signature in the retired post-quantum profile"
+                    .into(),
+            });
         }
+        all_pq = false;
         signed_stake =
             signed_stake
                 .checked_add(bp.stake)
@@ -741,23 +730,13 @@ pub fn verify_near_approval_slash(
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature in NEAR approval slash proof".into(),
             })?;
-        if !bp.pq_pubkey.is_empty() {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing disabled signature profile co-signature in NEAR approval slash proof".into(),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &bp.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what:
-                    "invalid disabled signature profile co-signature in NEAR approval slash proof"
-                        .into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !bp.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "NEAR approval slash proof carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
     }
 
@@ -1022,14 +1001,13 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NET: &str = "near-mainnet";
 
     struct NearFixture {
         pinned: PinnedNearEpoch,
         ed_keys: Vec<KeyPair>,
-        pq_keys: Vec<DisabledSignatureProfile>,
         next_bps: Vec<NearBlockProducer>,
         b0: NearLightHeader,
         b1: NearLightHeader,
@@ -1067,7 +1045,6 @@ mod tests {
 
     fn sign_approval(
         ed: &KeyPair,
-        pq: &DisabledSignatureProfile,
         epoch_id: &Hash32,
         inner: &NearApprovalInner,
         target_height: u64,
@@ -1076,17 +1053,12 @@ mod tests {
         NearApprovalSig {
             signer_pubkey: ed.public_key_bytes(),
             ed25519_sig: ed.sign(&digest).to_vec(),
-            pq_sig: pq
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &digest)
-                .expect("disabled signature profile sign"),
+            pq_sig: Vec::new(),
         }
     }
 
     fn build_near_fixture() -> NearFixture {
         let ed_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
-        let pq_keys: Vec<DisabledSignatureProfile> = (0..4)
-            .map(|_| DisabledSignatureProfile::generate())
-            .collect();
         let stakes = [300u128, 250, 250, 200]; // total = 1000; first 3 = 800 > 666
 
         let bps: Vec<NearBlockProducer> = (0..4)
@@ -1094,17 +1066,17 @@ mod tests {
                 account_id: format!("bp{i}.poolv1.near"),
                 ed25519_pubkey: ed_keys[i].public_key_bytes(),
                 stake: stakes[i],
-                pq_pubkey: pq_keys[i].public_key_bytes().to_vec(),
+                // The post-quantum co-signature profile is retired.
+                pq_pubkey: Vec::new(),
             })
             .collect();
 
         let next_ed = KeyPair::generate().unwrap();
-        let next_pq = DisabledSignatureProfile::generate();
         let next_bps = vec![NearBlockProducer {
             account_id: "next0.poolv1.near".into(),
             ed25519_pubkey: next_ed.public_key_bytes(),
             stake: 5_000,
-            pq_pubkey: next_pq.public_key_bytes().to_vec(),
+            pq_pubkey: Vec::new(),
         }];
         let next_bp_hash = compute_near_bp_hash(&next_bps);
 
@@ -1148,7 +1120,7 @@ mod tests {
         };
         let target = b2.height + 1;
         let approvals: Vec<NearApprovalSig> = (0..3)
-            .map(|i| sign_approval(&ed_keys[i], &pq_keys[i], &epoch_id, &inner, target))
+            .map(|i| sign_approval(&ed_keys[i], &epoch_id, &inner, target))
             .collect();
 
         let payload =
@@ -1167,7 +1139,6 @@ mod tests {
         NearFixture {
             pinned,
             ed_keys,
-            pq_keys,
             next_bps,
             b0,
             b1,
@@ -1282,7 +1253,7 @@ mod tests {
                 account_id: format!("bp{i}.poolv1.near"),
                 ed25519_pubkey: fx.ed_keys[i].public_key_bytes(),
                 stake: skew_stakes[i],
-                pq_pubkey: fx.pq_keys[i].public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let skew_pin = PinnedNearEpoch {
@@ -1294,13 +1265,7 @@ mod tests {
             parent_height: fx.b2.height,
         };
         let skew_target = fx.b2.height + 1;
-        let skew_sig = sign_approval(
-            &fx.ed_keys[0],
-            &fx.pq_keys[0],
-            &skew_pin.epoch_id,
-            &skew_inner,
-            skew_target,
-        );
+        let skew_sig = sign_approval(&fx.ed_keys[0], &skew_pin.epoch_id, &skew_inner, skew_target);
         let skew_ev = RawConsensusEvidence {
             payload: encode_near_doomslug_evidence(
                 fx.b0.clone(),
@@ -1324,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn near_doomslug_refuses_stripped_pq_sig_subquorum_and_verifies_double_and_surround_slashes() {
+    fn near_doomslug_refuses_retired_pq_key_subquorum_and_verifies_double_and_surround_slashes() {
         let fx = build_near_fixture();
         let adapter = NearDoomslugAdapter::new(NET, Some(fx.pinned.clone()));
         let policy = VerificationPolicy {
@@ -1340,46 +1305,17 @@ mod tests {
         };
         let target = fx.b2.height + 1;
 
-        // 1. Strip disabled signature profile co-signature on PQ-enrolled validator => Crypto refusal!
-        let mut stripped: Vec<NearApprovalSig> = (0..3)
-            .map(|i| {
-                sign_approval(
-                    &fx.ed_keys[i],
-                    &fx.pq_keys[i],
-                    &fx.pinned.epoch_id,
-                    &inner,
-                    target,
-                )
-            })
-            .collect();
-        stripped[1].pq_sig.clear();
-        let stripped_ev = RawConsensusEvidence {
-            payload: encode_near_doomslug_evidence(
-                fx.b0.clone(),
-                fx.b1.clone(),
-                fx.b2.clone(),
-                target,
-                stripped,
-            )
-            .unwrap(),
-            ..fx.golden.clone()
-        };
-        assert!(matches!(
-            adapter.verify(&stripped_ev, &policy),
-            Err(AdapterError::Crypto { .. })
-        ));
+        // 1. A block producer that pins a key in the retired post-quantum
+        //    profile can never co-sign, so its approval is refused.
+        let mut retired = fx.pinned.clone();
+        retired.block_producers[1].pq_pubkey = vec![0x42; 2_592];
+        assert!(NearDoomslugAdapter::new(NET, Some(retired))
+            .verify(&fx.golden, &policy)
+            .is_err());
 
         // 2. Sub-supermajority stake (300 + 250 = 550 / 1000 <= 2/3) => refused!
         let sub_sigs: Vec<NearApprovalSig> = (0..2)
-            .map(|i| {
-                sign_approval(
-                    &fx.ed_keys[i],
-                    &fx.pq_keys[i],
-                    &fx.pinned.epoch_id,
-                    &inner,
-                    target,
-                )
-            })
+            .map(|i| sign_approval(&fx.ed_keys[i], &fx.pinned.epoch_id, &inner, target))
             .collect();
         let sub_ev = RawConsensusEvidence {
             payload: encode_near_doomslug_evidence(
@@ -1405,22 +1341,10 @@ mod tests {
         let double_proof = NearApprovalSlashProof {
             inner_a: inner,
             target_a: target,
-            sig_a: sign_approval(
-                &fx.ed_keys[0],
-                &fx.pq_keys[0],
-                &fx.pinned.epoch_id,
-                &inner,
-                target,
-            ),
+            sig_a: sign_approval(&fx.ed_keys[0], &fx.pinned.epoch_id, &inner, target),
             inner_b: fork_inner,
             target_b: target,
-            sig_b: sign_approval(
-                &fx.ed_keys[0],
-                &fx.pq_keys[0],
-                &fx.pinned.epoch_id,
-                &fork_inner,
-                target,
-            ),
+            sig_b: sign_approval(&fx.ed_keys[0], &fx.pinned.epoch_id, &fork_inner, target),
         };
         let (acct, stake, kind) =
             verify_near_approval_slash(NET, &fx.pinned, &double_proof).expect("double approval");
@@ -1437,22 +1361,10 @@ mod tests {
         let surround_proof = NearApprovalSlashProof {
             inner_a: outer,
             target_a: 110,
-            sig_a: sign_approval(
-                &fx.ed_keys[2],
-                &fx.pq_keys[2],
-                &fx.pinned.epoch_id,
-                &outer,
-                110,
-            ),
+            sig_a: sign_approval(&fx.ed_keys[2], &fx.pinned.epoch_id, &outer, 110),
             inner_b: surrounded,
             target_b: 104,
-            sig_b: sign_approval(
-                &fx.ed_keys[2],
-                &fx.pq_keys[2],
-                &fx.pinned.epoch_id,
-                &surrounded,
-                104,
-            ),
+            sig_b: sign_approval(&fx.ed_keys[2], &fx.pinned.epoch_id, &surrounded, 104),
         };
         let (acct2, stake2, kind2) =
             verify_near_approval_slash(NET, &fx.pinned, &surround_proof).expect("surround slash");

@@ -4801,15 +4801,15 @@ mod tests {
             MYSTICETI_DAG_ADAPTER_NAME, MYSTICETI_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::profile::DomainState;
-        use crate::crypto::ctx;
-        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let mut intake = IntakeState::new();
         intake.on_block_committed(50);
         let ed = KeyPair::from_seed(&[0x31; 32]).expect("ed");
-        let pq = DisabledSignatureProfile::generate();
         let pub_ed = ed.public_key_bytes();
-        let pub_pq = pq.public_key_bytes().to_vec();
+        // The post-quantum co-signature profile is retired: no member pins a
+        // key in it.
+        let pub_pq: Vec<u8> = Vec::new();
         let mut non_slash_policy = VerificationPolicy::strict(0);
         non_slash_policy.require_slashable = false;
 
@@ -4837,7 +4837,6 @@ mod tests {
                 };
                 let digest = vote.digest(ffg_net);
                 vote.signature = ed.sign(&digest).to_vec();
-                vote.pq_signature = pq.sign(ctx::CROSS_DOMAIN_V1, &digest).expect("pq");
                 vote
             };
         let v1 = sign_ffg(8, [0x11; 32], 9, [0x21; 32]);
@@ -4933,7 +4932,6 @@ mod tests {
             };
             let digest = vtx.digest(my_net);
             vtx.ed25519_sig = ed.sign(&digest).to_vec();
-            vtx.pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &digest).expect("pq");
             vtx
         };
         let commit = MysticetiAnchorCommitment {
@@ -5014,15 +5012,13 @@ mod tests {
             BITVM_EVIDENCE_VERSION, POW_HEADER_LEN,
         };
         use crate::cross_domain::external::profile::DomainState;
-        use crate::crypto::ctx;
-        use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let mut intake = IntakeState::new();
         intake.on_block_committed(50);
         let op_ed = KeyPair::from_seed(&[0x32; 32]).expect("ed");
-        let op_pq = DisabledSignatureProfile::generate();
         let pub_ed = op_ed.public_key_bytes();
-        let pub_pq = op_pq.public_key_bytes().to_vec();
+        let pub_pq: Vec<u8> = Vec::new();
         let mut non_slash_policy = VerificationPolicy::strict(0);
         non_slash_policy.require_slashable = false;
 
@@ -5065,7 +5061,6 @@ mod tests {
         };
         let claim_digest = claim.signing_digest(bv_net);
         claim.operator_ed25519_sig = op_ed.sign(&claim_digest).to_vec();
-        claim.operator_pq_sig = op_pq.sign(ctx::CROSS_DOMAIN_V1, &claim_digest).expect("pq");
         let txid =
             crate::cross_domain::external::bitcoin_spv::sha256d(&claim.covenant_tx_bytes(bv_net));
         let target = expand_compact_bits(bits).expect("target");
@@ -5148,7 +5143,6 @@ mod tests {
         };
         let bad_digest = bad_claim.signing_digest(bv_net);
         bad_claim.operator_ed25519_sig = op_ed.sign(&bad_digest).to_vec();
-        bad_claim.operator_pq_sig = op_pq.sign(ctx::CROSS_DOMAIN_V1, &bad_digest).expect("pq");
         let disprove_proof = DisproveScriptProof {
             claim: bad_claim,
             disputed_chunk: bad_chunk,
@@ -5214,14 +5208,15 @@ mod tests {
             )
             .expect("register hotstuff");
 
-        let Some((culprit_ed, culprit_pq)) = keys.get(1) else {
+        let Some(culprit_ed) = keys.get(1) else {
             panic!("missing validator fixture");
         };
-        let mut proof = sign_hotstuff_equivocation_proof(
-            net, 7, 45, [0xA1; 32], [0xB2; 32], culprit_ed, culprit_pq,
-        );
-        // Missing disabled signature profile signature is rejected without faulting or adding adverse rounds.
-        let saved_pq = std::mem::take(&mut proof.vote_b.pq_sig);
+        let mut proof =
+            sign_hotstuff_equivocation_proof(net, 7, 45, [0xA1; 32], [0xB2; 32], culprit_ed);
+        // A vote whose signature was tampered with is rejected without
+        // faulting the domain or adding adverse rounds.
+        let saved_sig = proof.vote_b.ed25519_sig.clone();
+        proof.vote_b.ed25519_sig[0] ^= 0x01;
         assert!(intake
             .adjudicate_hotstuff_equivocation(&hs_key, &proof)
             .is_err());
@@ -5234,7 +5229,7 @@ mod tests {
             .record_of(&hs_key)
             .is_none_or(|g| g.adverse_round_blocks.is_empty()));
 
-        proof.vote_b.pq_sig = saved_pq;
+        proof.vote_b.ed25519_sig = saved_sig;
         let (reported_signer, weight) = intake
             .adjudicate_hotstuff_equivocation(&hs_key, &proof)
             .expect("hotstuff equivocation");

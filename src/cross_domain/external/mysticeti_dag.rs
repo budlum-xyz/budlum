@@ -30,7 +30,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::ctx;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 
@@ -119,13 +118,10 @@ impl PinnedMysticetiCommittee {
                 });
             }
             if !m.pq_pubkey.is_empty() {
-                crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
-                    &m.pq_pubkey,
-                )
-                .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "Mysticeti committee member has malformed disabled signature profile public key"
+                return Err(AdapterError::ConsensusRule {
+                    rule: "Mysticeti committee member names the retired post-quantum signature profile"
                         .to_string(),
-                })?;
+                });
             }
         }
         Ok(Self { epoch, members })
@@ -298,29 +294,17 @@ fn verify_vertex_crypto(
         .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature on Mysticeti {role} vertex"),
         })?;
-    if member.pq_pubkey.is_empty() {
-        Ok((digest, false))
-    } else {
-        if vertex.pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!(
-                    "missing disabled signature profile co-signature on Mysticeti {role} vertex"
-                ),
-            });
-        }
-        crate::crypto::primitives::DisabledSignatureProfile::verify(
-            &member.pq_pubkey,
-            ctx::CROSS_DOMAIN_V1,
-            &digest,
-            &vertex.pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
+    // The post-quantum co-signature profile is retired: a committee member never
+    // pins a key in it, and a co-signature riding along with a valid Ed25519
+    // signature is refused rather than ignored, so a vertex has one encoding.
+    if !member.pq_pubkey.is_empty() || !vertex.pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
             what: format!(
-                "invalid disabled signature profile co-signature on Mysticeti {role} vertex"
+                "Mysticeti {role} vertex carries a co-signature in the retired post-quantum profile"
             ),
-        })?;
-        Ok((digest, true))
+        });
     }
+    Ok((digest, false))
 }
 
 /// Verify objective Mysticeti same-`(author, epoch, round)` equivocation and
@@ -1056,7 +1040,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NET: &str = "sui-mysticeti-testnet";
     const EPOCH: u64 = 7;
@@ -1064,7 +1048,6 @@ mod tests {
 
     struct ValSigner {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         pub_ed: [u8; 32],
     }
 
@@ -1073,14 +1056,13 @@ mod tests {
         let mut members = Vec::new();
         for seed in 1u8..=4 {
             let ed = KeyPair::from_seed(&[seed; 32]).expect("ed");
-            let pq = DisabledSignatureProfile::generate();
             let pub_ed = ed.public_key_bytes();
             members.push(MysticetiMember {
                 ed25519_pubkey: pub_ed,
                 voting_weight: 250,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             });
-            signers.push(ValSigner { ed, pq, pub_ed });
+            signers.push(ValSigner { ed, pub_ed });
         }
         let committee = PinnedMysticetiCommittee::new(EPOCH, members).expect("committee");
         (signers, committee)
@@ -1104,7 +1086,6 @@ mod tests {
         };
         let d = v.digest(net);
         v.ed25519_sig = signer.ed.sign(&d).to_vec();
-        v.pq_sig = signer.pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq sign");
         v
     }
 
@@ -1221,7 +1202,7 @@ mod tests {
         assert_eq!(att.attested_block_hash, Some(wave.commitment.block_hash));
         assert_eq!(
             att.security.observed_scheme(),
-            Some(ObservedScheme::Scheme(SchemeId::BURNED_0102))
+            Some(ObservedScheme::Scheme(SchemeId::ED25519))
         );
         assert_eq!(
             adapter.attested_parent(&raw),
@@ -1230,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn mysticeti_refuses_subquorum_broken_links_stripped_pq_and_slashes_equivocation() {
+    fn mysticeti_refuses_subquorum_broken_links_stray_pq_cosig_and_slashes_equivocation() {
         let (signers, committee) = committee_fixture();
         let (wave, raw) = wave_bundle(&signers);
         let adapter = MysticetiDagAdapter::new(NET, Some(committee.clone()));
@@ -1257,14 +1238,24 @@ mod tests {
         bad_raw.payload = encode_mysticeti_evidence(&unlinked_dec);
         assert!(adapter.verify(&bad_raw, &policy).is_err());
 
-        let mut stripped = wave;
-        if let Some(first_dec) = stripped.decision_vertices.first_mut() {
-            first_dec.pq_sig.clear();
+        // A co-signature in the retired post-quantum profile riding along with a
+        // valid Ed25519 signature is a second encoding of the same vote: refused.
+        let mut stray = wave;
+        if let Some(first_dec) = stray.decision_vertices.first_mut() {
+            first_dec.pq_sig = vec![0x24; 4_627];
         }
-        bad_raw.payload = encode_mysticeti_evidence(&stripped);
+        bad_raw.payload = encode_mysticeti_evidence(&stray);
+        let refused = adapter.verify(&bad_raw, &policy);
+        assert!(
+            matches!(&refused, Err(AdapterError::Crypto { what }) if what.contains("retired")),
+            "{refused:?}"
+        );
+
+        let mut retired = committee.clone();
+        retired.members[0].pq_pubkey = vec![0x42; 2_592];
         assert!(matches!(
-            adapter.verify(&bad_raw, &policy),
-            Err(AdapterError::Crypto { .. })
+            retired.validate(),
+            Err(AdapterError::ConsensusRule { rule }) if rule.contains("retired")
         ));
 
         let offender = signers.first().expect("s0");
@@ -1430,7 +1421,7 @@ mod tests {
             .map(|(i, s)| MysticetiMember {
                 ed25519_pubkey: s.pub_ed,
                 voting_weight: if i == 0 { 800 } else { 100 },
-                pq_pubkey: s.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let skewed_committee =

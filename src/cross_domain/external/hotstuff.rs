@@ -252,28 +252,15 @@ fn verify_single_qc(
         .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature in HotStuff {phase} QC"),
         })?;
-        if member.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!(
-                        "missing mandatory disabled signature profile co-signature in HotStuff {phase} QC"
-                    ),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &vote_digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!(
-                    "invalid disabled signature profile co-signature in HotStuff {phase} QC"
-                ),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("HotStuff {phase} QC carries a co-signature in the retired post-quantum profile"),
+            });
         }
+        all_pq = false;
         signed_stake = signed_stake
             .checked_add(u128::from(member.voting_weight))
             .ok_or_else(|| AdapterError::ConsensusRule {
@@ -747,7 +734,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     fn make_block(
         network: &str,
@@ -773,22 +760,15 @@ mod tests {
         blk
     }
 
-    fn sign_qc(
-        network: &str,
-        blk: &HotStuffBlock,
-        keys: &[(KeyPair, DisabledSignatureProfile)],
-        count: usize,
-    ) -> HotStuffQc {
+    fn sign_qc(network: &str, blk: &HotStuffBlock, keys: &[KeyPair], count: usize) -> HotStuffQc {
         let msg = hotstuff_vote_sign_bytes(network, blk.epoch, blk.view, &blk.block_hash);
         let signatures = keys
             .iter()
             .take(count)
-            .map(|(ek, pk)| HotStuffVoteSig {
+            .map(|ek| HotStuffVoteSig {
                 signer_pubkey: ek.public_key_bytes(),
                 ed25519_sig: ek.sign(&msg).to_vec(),
-                pq_sig: pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                    .expect("pq sign"),
+                pq_sig: Vec::new(),
             })
             .collect();
         HotStuffQc {
@@ -801,7 +781,7 @@ mod tests {
 
     fn hotstuff_fixture() -> (
         PinnedHotStuffCommittee,
-        Vec<(KeyPair, DisabledSignatureProfile)>,
+        Vec<KeyPair>,
         HotStuffThreeChainEvidence,
         RawConsensusEvidence,
     ) {
@@ -812,11 +792,7 @@ mod tests {
         network: &str,
         epoch: u64,
         submitter: Address,
-    ) -> (
-        PinnedHotStuffCommittee,
-        Vec<(KeyPair, DisabledSignatureProfile)>,
-        RawConsensusEvidence,
-    ) {
+    ) -> (PinnedHotStuffCommittee, Vec<KeyPair>, RawConsensusEvidence) {
         let (committee, keys, _bundle, ev) = hotstuff_fixture_for(network, epoch, submitter);
         (committee, keys, ev)
     }
@@ -827,7 +803,7 @@ mod tests {
         submitter: Address,
     ) -> (
         PinnedHotStuffCommittee,
-        Vec<(KeyPair, DisabledSignatureProfile)>,
+        Vec<KeyPair>,
         HotStuffThreeChainEvidence,
         RawConsensusEvidence,
     ) {
@@ -835,13 +811,12 @@ mod tests {
         let mut members = Vec::new();
         for _ in 0..4 {
             let ek = KeyPair::generate().expect("ed25519 keypair");
-            let pk = DisabledSignatureProfile::generate();
             members.push(HotStuffValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             });
-            keys.push((ek, pk));
+            keys.push(ek);
         }
 
         let b0 = make_block(network, epoch, 40, 1_000, 1_750_000_000, [0x10; 32], 0x21);
@@ -894,7 +869,6 @@ mod tests {
         block_hash_a: Hash32,
         block_hash_b: Hash32,
         culprit_ed: &KeyPair,
-        culprit_pq: &DisabledSignatureProfile,
     ) -> HotStuffEquivocationProof {
         let ma = hotstuff_vote_sign_bytes(network, epoch, view, &block_hash_a);
         let mb = hotstuff_vote_sign_bytes(network, epoch, view, &block_hash_b);
@@ -906,16 +880,12 @@ mod tests {
             vote_a: HotStuffVoteSig {
                 signer_pubkey: culprit_ed.public_key_bytes(),
                 ed25519_sig: culprit_ed.sign(&ma).to_vec(),
-                pq_sig: culprit_pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ma)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
             vote_b: HotStuffVoteSig {
                 signer_pubkey: culprit_ed.public_key_bytes(),
                 ed25519_sig: culprit_ed.sign(&mb).to_vec(),
-                pq_sig: culprit_pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &mb)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
         }
     }
@@ -923,7 +893,7 @@ mod tests {
     #[test]
     fn hotstuff_three_chain_passes_selftest_and_refuses_forgery_vectors() {
         let (pinned, keys, bundle, golden) = hotstuff_fixture();
-        let adapter = HotStuffThreeChainAdapter::new("aptos-jolteon-1", Some(pinned))
+        let adapter = HotStuffThreeChainAdapter::new("aptos-jolteon-1", Some(pinned.clone()))
             .with_golden(golden.clone());
         let policy = VerificationPolicy::strict(1_010);
 
@@ -946,9 +916,10 @@ mod tests {
             att.attested_block_hash,
             Some(bundle.prepare_block.block_hash)
         );
+        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         // 1. Forgery: non-consecutive view gap (40, 41, 43) breaks the 3-chain lock rule.
@@ -1001,34 +972,27 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
 
-        // 4. Forgery: stripping disabled signature profile co-signature on a PQ-enrolled validator.
-        let mut stripped_pq = bundle;
-        stripped_pq.commit_qc.signatures[0].pq_sig.clear();
-        let mut stripped_ev = golden;
-        stripped_ev.payload = encode_hotstuff_evidence(&stripped_pq).expect("encode");
+        // 4. A validator that pins a key in the retired post-quantum profile
+        //    can never co-sign, so its votes are refused.
+        let mut retired = pinned;
+        retired.members[0].pq_pubkey = vec![0x42; 2_592];
         assert!(matches!(
-            adapter.verify(&stripped_ev, &policy),
+            HotStuffThreeChainAdapter::new("aptos-jolteon-1", Some(retired))
+                .verify(&golden, &policy),
             Err(AdapterError::Crypto { .. })
         ));
     }
 
     #[test]
     fn hotstuff_verifies_pacemaker_timeout_certificate_and_double_vote_equivocation() {
-        let keys: Vec<(KeyPair, DisabledSignatureProfile)> = (0..4)
-            .map(|_| {
-                (
-                    KeyPair::generate().unwrap(),
-                    DisabledSignatureProfile::generate(),
-                )
-            })
-            .collect();
+        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
         let pinned = PinnedHotStuffCommittee {
             epoch: 7,
             members: keys
                 .iter()
-                .map(|(ed, pq)| HotStuffValidator {
+                .map(|ed| HotStuffValidator {
                     ed25519_pubkey: ed.public_key_bytes(),
-                    pq_pubkey: pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                     voting_weight: 25,
                 })
                 .collect(),
@@ -1040,13 +1004,13 @@ mod tests {
             .iter()
             .take(3)
             .zip(high_qcs)
-            .map(|((ed, pq), hqc)| {
+            .map(|(ed, hqc)| {
                 let d = hotstuff_timeout_sign_bytes("aptos-jolteon-1", 7, 50, hqc);
                 HotStuffTimeoutVote {
                     signer_pubkey: ed.public_key_bytes(),
                     high_qc_view: hqc,
                     ed25519_sig: ed.sign(&d).to_vec(),
-                    pq_sig: pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &d).unwrap(),
+                    pq_sig: Vec::new(),
                 }
             })
             .collect();
@@ -1060,7 +1024,7 @@ mod tests {
             verify_hotstuff_timeout_certificate("aptos-jolteon-1", &pinned, &tc).unwrap();
         assert_eq!(max_hqc, 48);
         assert_eq!(stake, 75);
-        assert!(all_pq);
+        assert!(!all_pq, "classical votes carry no post-quantum half");
 
         // Lying about max_high_qc_view (safety-lock downgrade attack) is refused.
         let mut downgraded_tc = tc;
@@ -1071,8 +1035,8 @@ mod tests {
         ));
 
         // 2. Slashable same-view double-vote equivocation extracts exact culprit & weight,
-        //    and refuses classical-only framing lacking disabled signature profile co-signature.
-        let (culprit_ed, culprit_pq) = &keys[1];
+        //    and refuses framing with a vote the culprit never signed.
+        let culprit_ed = &keys[1];
         let ha = [0xA1; 32];
         let hb = [0xB2; 32];
         let ma = hotstuff_vote_sign_bytes("aptos-jolteon-1", 7, 51, &ha);
@@ -1085,16 +1049,12 @@ mod tests {
             vote_a: HotStuffVoteSig {
                 signer_pubkey: culprit_ed.public_key_bytes(),
                 ed25519_sig: culprit_ed.sign(&ma).to_vec(),
-                pq_sig: culprit_pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &ma)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             },
             vote_b: HotStuffVoteSig {
                 signer_pubkey: culprit_ed.public_key_bytes(),
                 ed25519_sig: culprit_ed.sign(&mb).to_vec(),
-                pq_sig: culprit_pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &mb)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             },
         };
         let (slashed_pk, weight) =
@@ -1103,10 +1063,10 @@ mod tests {
         assert_eq!(weight, 25);
 
         let mut framed = eq_proof;
-        framed.vote_b.pq_sig.clear();
+        framed.vote_b.ed25519_sig[0] ^= 0x01;
         assert!(matches!(
             verify_hotstuff_equivocation("aptos-jolteon-1", &pinned, &framed),
-            Err(AdapterError::Crypto { ref what }) if what.contains("disabled signature profile")
+            Err(AdapterError::Crypto { ref what }) if what.contains("Ed25519")
         ));
     }
 

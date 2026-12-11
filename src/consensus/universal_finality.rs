@@ -706,27 +706,15 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::BabylonEots { pinned, .. } => {
-                let (valid, pq_all) = pinned.as_ref().map_or((false, false), |p| {
-                    let ok = p.validate().is_ok();
-                    let pq = ok
-                        && !p.epoch_pq_keys.is_empty()
-                        && p.epoch_keys.iter().all(|(epoch, _)| {
-                            p.epoch_pq_keys
-                                .iter()
-                                .any(|(pq_epoch, _)| pq_epoch == epoch)
-                        });
-                    (ok, pq)
-                });
+                let valid = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
                 Self {
                     // EOTS finality is economic: a conflicting pair is a
                     // slashable equivocation, but a single finality provider
                     // has no Byzantine fault tolerance to speak of.
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    // A valid pin carries no post-quantum key (its profile is
+                    // retired), so the vote is backed by BIP340 alone.
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: false,
@@ -762,18 +750,17 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::PoSpaceVdf { pinned, .. } => {
-                let sealed = pinned.is_some();
-                let confirmations = pinned.as_ref().map_or(0, |p| u64::from(p.required_depth));
-                let pq = pinned
+                // An anchor that asks for a farmer attestation names the retired
+                // post-quantum signature profile: the adapter refuses it, so it
+                // seals nothing and claims no lattice posture.
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
+                let confirmations = pinned
                     .as_ref()
-                    .is_some_and(|p| p.require_pq_attestation || p.pq_attestor_pubkey.is_some());
+                    .filter(|_| sealed)
+                    .map_or(0, |p| u64::from(p.required_depth));
                 Self {
                     reversibility: FinalityReversibility::ProbabilisticWork { confirmations },
-                    quantum_posture: if pq {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: sealed,
                         tx_root: false,
@@ -821,17 +808,12 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::ChainKeyNiDkg { pinned, .. } => {
-                let sealed = pinned.is_some();
-                let pq = pinned
-                    .as_ref()
-                    .is_some_and(|p| !p.root_pq_pubkey.is_empty());
+                // A root that pins a key in the retired post-quantum profile
+                // attests nothing, so it seals nothing either.
+                let sealed = pinned.as_ref().is_some_and(|p| p.root_pq_pubkey.is_empty());
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: sealed,
                         tx_root: false,
@@ -2174,7 +2156,9 @@ mod tests {
         });
         assert!(g_dag.slashable_backing);
         assert!(g_dag.admits_cross_domain_value());
-        assert_eq!(g_dag.quantum_posture, QuantumClass::Lattice);
+        // The member's post-quantum key names the retired profile, so the
+        // committee is classical however long that key is.
+        assert_eq!(g_dag.quantum_posture, QuantumClass::Classical);
 
         let g_hs = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::HotStuffQc {
             network: "aptos-jolteon".into(),
@@ -2189,7 +2173,7 @@ mod tests {
         });
         assert!(g_hs.slashable_backing);
         assert!(g_hs.admits_cross_domain_value());
-        assert_eq!(g_hs.quantum_posture, QuantumClass::Lattice);
+        assert_eq!(g_hs.quantum_posture, QuantumClass::Classical);
 
         // Economic conservation: 10_000 bonded atoms at 3333 bps -> safe outflow ceiling = 3333.
         let econ = EconomicSecurityBound::derive(&g_hs, 10_000, 50_000);
@@ -2227,7 +2211,10 @@ mod tests {
             dag_to_btc.bottleneck_reversibility,
             FinalityReversibility::ProbabilisticWork { confirmations: 6 }
         );
-        assert_eq!(dag_to_btc.bottleneck_quantum_posture, QuantumClass::Lattice);
+        assert_eq!(
+            dag_to_btc.bottleneck_quantum_posture,
+            QuantumClass::Classical
+        );
         assert_eq!(
             dag_to_btc.bottleneck_fault_tolerance_bps,
             BFT_FAULT_TOLERANCE_BPS
@@ -2310,7 +2297,7 @@ mod tests {
                 }],
             }),
         });
-        assert_eq!(g_da.quantum_posture, QuantumClass::Lattice);
+        assert_eq!(g_da.quantum_posture, QuantumClass::Classical);
         let da_to_zk = compose_cross_domain_route(&g_da, &hub, &g_zk);
         assert_eq!(
             da_to_zk.bottleneck_reversibility,
@@ -2435,7 +2422,7 @@ mod tests {
                 .expect("ffg"),
             ),
         });
-        assert_eq!(g_ffg.quantum_posture, QuantumClass::Lattice);
+        assert_eq!(g_ffg.quantum_posture, QuantumClass::Classical);
         assert!(!g_ffg.slashable_backing);
         assert_eq!(g_ffg.fault_tolerance_bps, BFT_FAULT_TOLERANCE_BPS);
 
@@ -3281,19 +3268,21 @@ mod external_backing_tests {
         assert_eq!(classical.fault_tolerance_bps, 0);
         assert_eq!(classical.quantum_posture, QuantumClass::Classical);
 
-        // The same table with a PQ key for the epoch the classical key
-        // belongs to moves the posture to `Lattice` without changing the
-        // backing shape.
+        // A post-quantum key pinned for the epoch names the retired profile:
+        // the pin is refused, so it claims neither a lattice posture nor any
+        // backing at all.
         let mut with_pq = test_support::pinned();
         with_pq
             .epoch_pq_keys
             .push((test_support::EPOCH, vec![0x42; 1_952]));
-        let lattice = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::BabylonEots {
+        assert!(with_pq.validate().is_err());
+        let refused = FinalityGuarantee::for_external_spec_declared(&AdapterSpec::BabylonEots {
             network: test_support::NETWORK.to_string(),
             pinned: Some(with_pq),
         });
-        assert_eq!(lattice.quantum_posture, QuantumClass::Lattice);
-        assert!(lattice.slashable_backing);
+        assert_eq!(refused.quantum_posture, QuantumClass::Classical);
+        assert!(!refused.slashable_backing);
+        assert!(!refused.admits_cross_domain_value());
 
         // A pinned table whose keys are not on the curve is not a valid pin:
         // it does not attest anything, so the posture claims nothing either.

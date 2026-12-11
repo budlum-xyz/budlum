@@ -27,14 +27,16 @@
 //!    segment must contain at least `pinned.required_depth` contiguous blocks
 //!    above the claimed finalized block, and strictly accumulating integer
 //!    `cumulative_weight` must clear `pinned.min_cumulative_weight`.
-//! 5. **Post-quantum farmer / timelord signage (`disabled signature profile`)**: verified under
-//!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`] when present and strictly
-//!    mandatory whenever `pinned.require_pq_attestation` is true (including all
-//!    quantum canary alarm deployments).
+//! 5. **No farmer / timelord signature**: the post-quantum co-signature
+//!    profile this adapter once carried is retired. A pinned anchor that asks
+//!    for a farmer attestation or pins an attestor key is refused, and
+//!    evidence that carries an attestation signature is refused: the segment
+//!    is backed by hash work alone and reports [`SecurityBacking::Work`].
 //! 6. **Double-signage equivocation verifier**:
-//!    [`verify_double_signage_equivocation`] cryptographically verifies a
-//!    farmer or timelord signing two distinct block hashes at the exact same
-//!    `(network, sub_slot, signage_index)` for permissionless slashing.
+//!    [`verify_double_signage_equivocation`] checks the shape of a farmer or
+//!    timelord signing two distinct block hashes at the exact same
+//!    `(network, sub_slot, signage_index)`. Its signer keys name the retired
+//!    signature profile, so no such proof verifies and nothing is slashed.
 //!
 //! WIRING: implements [`ExternalFinalityAdapter`] for
 //! [`super::ExternalDomainRegistry`], wired via `AdapterSpec::PoSpaceVdf` in
@@ -88,8 +90,6 @@ pub const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
 pub const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
 /// Domain tag for finalized block infusion hash derivation (external adapter namespace).
 pub const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
-/// Domain tag for disabled signature profile timelord/farmer finality attestation (external adapter namespace).
-pub const TAG_POSPACE_ATTEST: &[u8] = b"BDLM_POSPACE_EXT_ATTEST_V1";
 /// Domain tag for slashable per-signage-point block commitment (external adapter namespace).
 pub const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
 
@@ -108,9 +108,11 @@ pub struct PinnedPoSpaceAnchor {
     pub required_depth: u32,
     /// Minimum cumulative space-time weight at the tip of the segment.
     pub min_cumulative_weight: u128,
-    /// Whether an disabled signature profile post-quantum attestation is strictly mandatory.
+    /// Must be `false`: a farmer attestation names the retired post-quantum
+    /// co-signature profile, and an anchor that requires one is refused.
     pub require_pq_attestation: bool,
-    /// Optional pinned disabled signature profile timelord/farmer public key (`CROSS_DOMAIN_V1`).
+    /// Must be `None`: an attestor key names the retired post-quantum
+    /// co-signature profile, and an anchor that pins one is refused.
     pub pq_attestor_pubkey: Option<Vec<u8>>,
 }
 
@@ -324,25 +326,6 @@ pub const fn block_space_time_weight(plot_k: u8, difficulty: u64, vdf_iterations
     k_weight.saturating_mul(d_weight).saturating_mul(i_weight)
 }
 
-/// Canonical message signed by an disabled signature profile attestor over a verified PoSpace+VDF segment.
-#[must_use]
-pub fn pospace_attest_sign_bytes(
-    network: &str,
-    genesis_challenge: &Hash32,
-    target_block_hash: &Hash32,
-    tip_block_hash: &Hash32,
-    tip_cumulative_weight: u128,
-) -> Hash32 {
-    crate::core::hash::hash_fields_bytes(&[
-        TAG_POSPACE_ATTEST,
-        network.as_bytes(),
-        genesis_challenge,
-        target_block_hash,
-        tip_block_hash,
-        &tip_cumulative_weight.to_le_bytes(),
-    ])
-}
-
 /// Canonical message signed by a farmer/timelord for a single signage point.
 #[must_use]
 pub fn pospace_signage_sign_bytes(
@@ -516,6 +499,19 @@ pub struct PoSpaceVdfAdapter {
     descriptor: AdapterDescriptor,
 }
 
+impl PinnedPoSpaceAnchor {
+    /// Checks the anchor's bounds and refuses any farmer attestation, which
+    /// names the retired post-quantum signature profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::ConsensusRule`] naming the first bound the
+    /// anchor breaks.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        PoSpaceVdfAdapter::validate_pin(self)
+    }
+}
+
 impl PoSpaceVdfAdapter {
     /// Constructs a [`PoSpaceVdfAdapter`] bound to `network` and `pinned`.
     #[must_use]
@@ -583,18 +579,10 @@ impl PoSpaceVdfAdapter {
                 rule: "pinned pospace min_cumulative_weight must be positive".into(),
             });
         }
-        if pinned.require_pq_attestation && pinned.pq_attestor_pubkey.is_none() {
+        if pinned.require_pq_attestation || pinned.pq_attestor_pubkey.is_some() {
             return Err(AdapterError::ConsensusRule {
-                rule: "require_pq_attestation set without pinned disabled signature profile pubkey"
-                    .into(),
+                rule: "pinned pospace anchor asks for a farmer attestation in the retired post-quantum signature profile".into(),
             });
-        }
-        if let Some(pk) = &pinned.pq_attestor_pubkey {
-            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, pk).map_err(|_| {
-                AdapterError::ConsensusRule {
-                    rule: "pinned pospace pq_attestor_pubkey is not a valid disabled signature profile key".into(),
-                }
-            })?;
         }
         Ok(())
     }
@@ -603,7 +591,7 @@ impl PoSpaceVdfAdapter {
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
-    ) -> Result<(FinalityAttestation, bool), AdapterError> {
+    ) -> Result<FinalityAttestation, AdapterError> {
         if evidence.adapter != self.descriptor.id {
             return Err(AdapterError::ConsensusRule {
                 rule: "evidence adapter id does not match pospace-vdf-v1".into(),
@@ -843,60 +831,19 @@ impl PoSpaceVdfAdapter {
             });
         }
 
-        // Verify optional or mandated disabled signature profile post-quantum attestation.
-        let pq_verified = if pinned.require_pq_attestation || !decoded.pq_attestation_sig.is_empty()
-        {
-            let Some(pk) = &pinned.pq_attestor_pubkey else {
-                return Err(AdapterError::Crypto {
-                    what: "pospace-vdf carries PQ signature without pinned disabled signature profile key".into(),
-                });
-            };
-            if decoded.pq_attestation_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory disabled signature profile pospace-vdf attestation"
-                        .into(),
-                });
-            }
-            let msg = pospace_attest_sign_bytes(
-                &self.network,
-                &pinned.genesis_challenge,
-                &target.infusion_block_hash,
-                &tip.infusion_block_hash,
-                tip.cumulative_weight,
-            );
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                pk,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &msg,
-                &decoded.pq_attestation_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: "invalid disabled signature profile signature on pospace-vdf finality attestation".into(),
-            })?;
-            true
-        } else {
-            false
-        };
+        if !decoded.pq_attestation_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "pospace-vdf evidence carries an attestation in the retired post-quantum signature profile".into(),
+            });
+        }
 
         if policy.require_slashable {
             return Err(AdapterError::UnslashableBacking);
         }
 
         let weight_bits = 128u32.saturating_sub(verified_segment_weight.leading_zeros());
-        let security = if pq_verified {
-            SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::BURNED_0102),
-                signers: 1,
-                required: 1,
-                total_weight: verified_segment_weight,
-                // External PoSpace farmer/timelord signatures have no local Budlum
-                // confiscation bond or BridgeEconomicGuard arm yet.
-                slashable: false,
-            }
-        } else {
-            SecurityBacking::Work {
-                difficulty_bits: weight_bits,
-            }
+        let security = SecurityBacking::Work {
+            difficulty_bits: weight_bits,
         };
 
         let att = FinalityAttestation {
@@ -914,7 +861,7 @@ impl PoSpaceVdfAdapter {
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
         };
-        Ok((att, pq_verified))
+        Ok(att)
     }
 }
 
@@ -932,7 +879,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
-        self.verify_inner(evidence, policy).map(|(att, _)| att)
+        self.verify_inner(evidence, policy)
     }
 
     fn verify_observed(
@@ -941,20 +888,13 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
         policy: &VerificationPolicy,
         observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
-        let (att, pq_verified) = self.verify_inner(evidence, policy)?;
+        let att = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
-        if pq_verified {
-            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
-        }
         Ok(att)
     }
 
     fn fault_probes(&self) -> Vec<FaultProbe> {
-        let sig_tail = self
-            .golden
-            .as_ref()
-            .map_or(32, |g| g.payload.len().saturating_sub(16));
-        let mut probes = vec![
+        vec![
             FaultProbe {
                 name: "refuses unsupported pospace-vdf evidence version".into(),
                 patch: BytePatch::EvidenceVersion { value: 9 },
@@ -998,22 +938,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
                 patch: BytePatch::TruncatePayload { keep: 4 },
                 expect: ExpectedRefusal::Kind(RefusalKind::Malformed),
             },
-        ];
-        if self
-            .pinned
-            .as_ref()
-            .is_some_and(|p| p.require_pq_attestation)
-        {
-            probes.push(FaultProbe {
-                name: "refuses corrupted disabled signature profile pospace-vdf attestation".into(),
-                patch: BytePatch::InPayload {
-                    offset: sig_tail,
-                    bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-                },
-                expect: ExpectedRefusal::Kind(RefusalKind::Crypto),
-            });
-        }
-        probes
+        ]
     }
 
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
@@ -1026,7 +951,6 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, admit_observed};
-    use crate::crypto::primitives::DisabledSignatureProfile;
 
     fn mine_valid_block(
         network: &str,
@@ -1094,15 +1018,12 @@ mod tests {
         network: &str,
         block_count: usize,
         target_index: u32,
-        require_pq: bool,
     ) -> (
         PoSpaceVdfAdapter,
         PinnedPoSpaceAnchor,
         PoSpaceVdfEvidence,
         RawConsensusEvidence,
-        DisabledSignatureProfile,
     ) {
-        let kp = DisabledSignatureProfile::generate();
         let genesis_challenge = [0x77; 32];
         let mut blocks = Vec::with_capacity(block_count);
         let mut parent = genesis_challenge;
@@ -1117,25 +1038,12 @@ mod tests {
             blocks.push(blk);
         }
         let target = blocks.get(target_index as usize).unwrap().clone();
-        let tip = blocks.last().unwrap().clone();
-        let pq_sig = if require_pq {
-            let msg = pospace_attest_sign_bytes(
-                network,
-                &genesis_challenge,
-                &target.infusion_block_hash,
-                &tip.infusion_block_hash,
-                tip.cumulative_weight,
-            );
-            kp.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg).unwrap()
-        } else {
-            Vec::new()
-        };
         let ev_body = PoSpaceVdfEvidence {
             genesis_challenge,
             base_cumulative_weight: 1_000,
             blocks,
             target_index,
-            pq_attestation_sig: pq_sig,
+            pq_attestation_sig: Vec::new(),
         };
         let payload = encode_pospace_payload(&ev_body).unwrap();
         let raw = RawConsensusEvidence {
@@ -1154,45 +1062,65 @@ mod tests {
             max_iterations_per_block: 1_024,
             required_depth: 3,
             min_cumulative_weight: 5_000,
-            require_pq_attestation: require_pq,
-            pq_attestor_pubkey: require_pq.then(|| kp.public_key_bytes().to_vec()),
+            require_pq_attestation: false,
+            pq_attestor_pubkey: None,
         };
         let adapter =
             PoSpaceVdfAdapter::new(network, Some(pinned.clone())).with_golden(raw.clone());
-        (adapter, pinned, ev_body, raw, kp)
+        (adapter, pinned, ev_body, raw)
     }
 
     #[test]
     fn pospace_vdf_selftest_admission_and_crypto_observation_pass() {
-        let (adapter, _, _, raw, _) = build_fixture("chia-pq-mainnet", 5, 1, true);
+        let (adapter, pinned, ev_body, raw) = build_fixture("chia-hash-only", 5, 1);
         let policy = VerificationPolicy::strict(110);
         let report = admit(&adapter, &policy);
         assert!(report.admitted, "selftest probes: {:?}", report.probes);
-        assert_eq!(report.probes.len(), 8);
+        assert_eq!(report.probes.len(), 7);
 
         let (observed, facts) = admit_observed(&adapter, &policy);
         assert!(observed.admitted);
         assert!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)) >= 1);
-        assert!(facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)) >= 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            0,
+            "a hash-work segment observes no signature scheme"
+        );
 
         let att = adapter.verify(&raw, &policy).unwrap();
         assert_eq!(att.height, 101);
         assert_eq!(att.finalized_at, 104);
+        assert!(matches!(att.security, SecurityBacking::Work { .. }));
 
-        // Pure hash-VDF mode (no PQ key required) also passes selftest and reports only Hash.
-        let (hash_only, _, _, _, _) = build_fixture("chia-hash-only", 5, 0, false);
-        let (report_h, hash_facts) = admit_observed(&hash_only, &policy);
-        assert!(report_h.admitted, "hash-only probes: {:?}", report_h.probes);
-        assert!(hash_facts.count(ObservedScheme::Proof(AssumptionClass::Hash)) >= 1);
-        assert_eq!(
-            hash_facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            0
-        );
+        // An anchor that asks for a farmer attestation, or pins an attestor key,
+        // names the retired post-quantum signature profile and is refused.
+        let mut wants_attestation = pinned.clone();
+        wants_attestation.require_pq_attestation = true;
+        assert!(matches!(
+            wants_attestation.validate(),
+            Err(AdapterError::ConsensusRule { rule }) if rule.contains("retired")
+        ));
+        let mut pins_attestor = pinned;
+        pins_attestor.pq_attestor_pubkey = Some(vec![0x42; 2_592]);
+        assert!(matches!(
+            pins_attestor.validate(),
+            Err(AdapterError::ConsensusRule { rule }) if rule.contains("retired")
+        ));
+
+        // Evidence that carries an attestation signature is refused, not ignored.
+        let mut attested = ev_body;
+        attested.pq_attestation_sig = vec![0x24; 4_627];
+        let mut attested_raw = raw;
+        attested_raw.payload = encode_pospace_payload(&attested).unwrap();
+        assert!(matches!(
+            adapter.verify(&attested_raw, &policy),
+            Err(AdapterError::Crypto { what }) if what.contains("retired")
+        ));
     }
 
     #[test]
     fn pospace_vdf_rejects_vdf_forgery_shallow_depth_low_k_weight_and_grinding() {
-        let (adapter, pinned, ev_body, raw, kp) = build_fixture("chia-pq-mainnet", 5, 1, true);
+        let (adapter, pinned, ev_body, raw) = build_fixture("chia-pq-mainnet", 5, 1);
         let policy = VerificationPolicy::strict(110);
 
         // 1. Insufficient confirmation depth (target_index = 3 -> only 1 confirmation < 3).
@@ -1210,7 +1138,7 @@ mod tests {
             })
         ));
 
-        // 2. Forged sequential VDF output fails Crypto check even with recomputed infusion & PQ sig.
+        // 2. Forged sequential VDF output fails Crypto check even with recomputed infusion.
         let mut bad_vdf = ev_body.clone();
         if let Some(first) = bad_vdf.blocks.first_mut() {
             first.vdf_output[0] ^= 0x01;
@@ -1241,16 +1169,6 @@ mod tests {
             last.cumulative_weight += 1;
             last.infusion_block_hash = last.compute_infusion_hash("chia-pq-mainnet");
         }
-        let target_hash = inflated.blocks.get(1).unwrap().infusion_block_hash;
-        let tip = inflated.blocks.last().unwrap();
-        let msg = pospace_attest_sign_bytes(
-            "chia-pq-mainnet",
-            &pinned.genesis_challenge,
-            &target_hash,
-            &tip.infusion_block_hash,
-            tip.cumulative_weight,
-        );
-        inflated.pq_attestation_sig = kp.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg).unwrap();
         let mut inflated_raw = raw.clone();
         inflated_raw.payload = encode_pospace_payload(&inflated).unwrap();
         assert!(matches!(
@@ -1281,13 +1199,10 @@ mod tests {
         // 6. Unauthenticated base_cumulative_weight spoofing cannot bypass min_cumulative_weight.
         let mut high_min_pinned = pinned;
         high_min_pinned.min_cumulative_weight = 100_000;
-        high_min_pinned.require_pq_attestation = false;
-        high_min_pinned.pq_attestor_pubkey = None;
         let high_min_adapter = PoSpaceVdfAdapter::new("chia-pq-mainnet", Some(high_min_pinned));
         let mut spoofed_base = ev_body;
         let spoof_offset = 1u128 << 126;
         spoofed_base.base_cumulative_weight = spoof_offset;
-        spoofed_base.pq_attestation_sig.clear();
         let mut running = spoof_offset;
         for blk in &mut spoofed_base.blocks {
             running += block_space_time_weight(blk.plot_k, blk.difficulty, blk.vdf_iterations);
@@ -1303,95 +1218,79 @@ mod tests {
     }
 
     #[test]
-    fn double_signage_equivocation_accepts_real_conflict_and_rejects_honest_or_forged() {
-        let farmer = DisabledSignatureProfile::generate();
-        let bystander = DisabledSignatureProfile::generate();
+    fn double_signage_equivocation_is_refused_under_the_retired_signature_profile() {
+        // Signer keys name the retired post-quantum profile; no byte string is
+        // a valid key in it, so even a structurally genuine conflict is refused.
+        let farmer = vec![0x42; 2_592];
+        let bystander = vec![0x43; 2_592];
         let net = "chia-pq-mainnet";
         let block_a = [0x11; 32];
         let block_b = [0x22; 32];
-
-        let msg_a = pospace_signage_sign_bytes(net, 42, 7, &block_a);
-        let msg_b = pospace_signage_sign_bytes(net, 42, 7, &block_b);
-        let sig_a = farmer
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg_a)
-            .unwrap();
-        let sig_b = farmer
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg_b)
-            .unwrap();
 
         let s1 = SignedPoSpaceSignage {
             network: net.into(),
             sub_slot: 42,
             signage_index: 7,
             infusion_block_hash: block_a,
-            signer_pq_pubkey: farmer.public_key_bytes().to_vec(),
-            signature: sig_a,
+            signer_pq_pubkey: farmer.clone(),
+            signature: vec![0x24; 4_627],
         };
         let s2 = SignedPoSpaceSignage {
             network: net.into(),
             sub_slot: 42,
             signage_index: 7,
             infusion_block_hash: block_b,
-            signer_pq_pubkey: farmer.public_key_bytes().to_vec(),
-            signature: sig_b,
+            signer_pq_pubkey: farmer,
+            signature: vec![0x25; 4_627],
         };
 
-        let proof = verify_double_signage_equivocation(net, &s1, &s2)
-            .expect("genuine double-signage at same (sub_slot, signage_index) must verify");
-        assert_eq!(proof.sub_slot, 42);
-        assert_eq!(proof.signage_index, 7);
-        assert_eq!(proof.first_block_hash, block_a);
-        assert_eq!(proof.second_block_hash, block_b);
+        // Same key, same slot, two distinct blocks: the shape of an equivocation,
+        // refused at the signature layer because the profile is retired.
+        assert!(matches!(
+            verify_double_signage_equivocation(net, &s1, &s2),
+            Err(AdapterError::Crypto { .. })
+        ));
 
         // Identical statement is not equivocation.
-        assert!(verify_double_signage_equivocation(net, &s1, &s1).is_err());
+        assert!(matches!(
+            verify_double_signage_equivocation(net, &s1, &s1),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
 
         // Empty or whitespace expected_network is refused.
-        assert!(verify_double_signage_equivocation("   ", &s1, &s2).is_err());
+        assert!(matches!(
+            verify_double_signage_equivocation("   ", &s1, &s2),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
 
         // Different signage index is honest sequential farming, not equivocation.
-        let msg_next = pospace_signage_sign_bytes(net, 42, 8, &block_b);
         let s_next = SignedPoSpaceSignage {
             signage_index: 8,
-            signature: farmer
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg_next)
-                .unwrap(),
             ..s2.clone()
         };
-        assert!(verify_double_signage_equivocation(net, &s1, &s_next).is_err());
-
-        // Forged second signature is rejected.
-        let mut forged = s2.clone();
-        forged.signature[0] ^= 0x55;
         assert!(matches!(
-            verify_double_signage_equivocation(net, &s1, &forged),
-            Err(AdapterError::Crypto { .. })
+            verify_double_signage_equivocation(net, &s1, &s_next),
+            Err(AdapterError::ConsensusRule { .. })
         ));
 
         // Two distinct farmers signing different competing blocks is not self-equivocation.
         let s_other = SignedPoSpaceSignage {
-            signer_pq_pubkey: bystander.public_key_bytes().to_vec(),
-            signature: bystander
-                .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg_b)
-                .unwrap(),
+            signer_pq_pubkey: bystander,
             ..s2
         };
-        assert!(verify_double_signage_equivocation(net, &s1, &s_other).is_err());
+        assert!(matches!(
+            verify_double_signage_equivocation(net, &s1, &s_other),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
 
-        let (slash_adapter, _, _, slash_raw, _) = build_fixture("chia-pq-mainnet", 5, 1, true);
+        let (slash_adapter, _, _, slash_raw) = build_fixture("chia-pq-mainnet", 5, 1);
         let unbonded_policy = VerificationPolicy::strict(110);
         let att = slash_adapter
             .verify(&slash_raw, &unbonded_policy)
             .expect("valid PoSpace+VDF evidence verifies when slashability is not required");
         assert!(
-            matches!(
-                att.security,
-                SecurityBacking::SignatureSet {
-                    slashable: false,
-                    ..
-                }
-            ),
-            "timelord/farmer PQ attestation without a local Budlum confiscation arm must report slashable=false"
+            matches!(att.security, SecurityBacking::Work { .. }),
+            "a hash-work segment carries no signer to slash"
         );
         let mut slash_policy = unbonded_policy;
         slash_policy.require_slashable = true;

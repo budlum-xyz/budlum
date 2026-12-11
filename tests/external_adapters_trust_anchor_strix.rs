@@ -72,7 +72,7 @@ fn all_eight_external_adapters_enforce_fail_closed_pinned_trust_anchor() {
         slots_per_sub_window: 7,
         slots_per_epoch: 77,
         min_window_density_slots: 50,
-        aggregator_pq_pubkey: vec![4u8; 32],
+        aggregator_ed25519_pubkey: [4u8; 32],
     };
     assert!(SuccinctRecursiveAdapter::new("mina-mainnet", Some(ok_mina)).has_pinned_trust_anchor());
 

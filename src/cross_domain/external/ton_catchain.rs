@@ -475,12 +475,9 @@ fn validate_validator_set(
             });
         }
         if !v.pq_pubkey.is_empty() {
-            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &v.pq_pubkey).map_err(
-                |_| AdapterError::ConsensusRule {
-                    rule: "invalid disabled signature profile public key in TON validator set"
-                        .into(),
-                },
-            )?;
+            return Err(AdapterError::ConsensusRule {
+                rule: "TON validator names the retired post-quantum signature profile".into(),
+            });
         }
         if by_key.insert(v.ed25519_pubkey, v).is_some() {
             return Err(AdapterError::ConsensusRule {
@@ -528,26 +525,15 @@ fn verify_catchain_quorum(
             .map_err(|_| AdapterError::Crypto {
                 what: format!("invalid Ed25519 signature in {what}"),
             })?;
-        if v.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!(
-                        "missing mandatory disabled signature profile co-signature in {what}"
-                    ),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &v.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                msg,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid disabled signature profile co-signature in {what}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature
+        // riding along with a valid Ed25519 signature is refused, not ignored,
+        // so one vote has exactly one accepted encoding.
+        if !v.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
+        all_pq = false;
         signed = signed.checked_add(u128::from(v.weight)).ok_or_else(|| {
             AdapterError::ConsensusRule {
                 rule: format!("{what} signed weight overflow"),
@@ -728,23 +714,10 @@ fn verify_ton_slash_side(
             .map_err(|_| AdapterError::Crypto {
                 what: format!("invalid Ed25519 signature in {what}"),
             })?;
-        if !val.pq_pubkey.is_empty() {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!(
-                        "missing mandatory disabled signature profile co-signature in {what}"
-                    ),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &val.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                msg,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid disabled signature profile co-signature in {what}"),
-            })?;
+        if !val.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok(seen)
@@ -1242,11 +1215,10 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TonTestKey {
         ed: KeyPair,
-        pq: DisabledSignatureProfile,
         weight: u64,
     }
 
@@ -1254,7 +1226,6 @@ mod tests {
         fn new(seed: u8, weight: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: DisabledSignatureProfile::generate(),
                 weight,
             }
         }
@@ -1263,7 +1234,7 @@ mod tests {
             TonValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 weight: self.weight,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1271,10 +1242,7 @@ mod tests {
             CatchainSig {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1381,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn ton_keyblock_rotation_and_split_shard_passes_selftest_with_hybrid_pq() {
+    fn ton_keyblock_rotation_and_split_shard_passes_selftest_under_ed25519() {
         let (pinned, _, _, golden) = build_rotated_shard_fixture();
         let adapter =
             TonCatchainAdapter::new("ton-mainnet", Some(pinned)).with_golden(golden.clone());
@@ -1404,7 +1372,7 @@ mod tests {
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         let report = admit(&adapter, &policy);
@@ -1451,14 +1419,15 @@ mod tests {
         ));
         bundle.target_shard.as_mut().unwrap().topology_step = orig_tr;
 
-        // 3. Stripping disabled signature profile co-signature from key-block rotation vote fails closed.
-        let saved_pq = std::mem::take(&mut bundle.rotations[0].prev_committee_sigs[0].pq_sig);
+        // 3. A stray co-signature in the retired post-quantum profile on a
+        //    key-block rotation vote is a second encoding of that vote: refused.
+        bundle.rotations[0].prev_committee_sigs[0].pq_sig = vec![0x24; 4_627];
         ev.payload = encode_ton_evidence(&bundle).unwrap();
         assert!(matches!(
             adapter.verify(&ev, &policy),
-            Err(AdapterError::Crypto { .. })
+            Err(AdapterError::Crypto { ref what }) if what.contains("retired")
         ));
-        bundle.rotations[0].prev_committee_sigs[0].pq_sig = saved_pq;
+        bundle.rotations[0].prev_committee_sigs[0].pq_sig.clear();
 
         // 4. Key-block rotation with <= 2/3 stake (only 40/100) fails closed.
         bundle.rotations[0].prev_committee_sigs.truncate(1);
@@ -1470,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
@@ -1546,7 +1515,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 

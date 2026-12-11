@@ -79,26 +79,15 @@ pub fn verify_hotstuff_timeout_certificate(
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature in HotStuff TimeoutCertificate".into(),
             })?;
-        if member.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if v.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what:
-                        "missing mandatory disabled signature profile co-signature in HotStuff TC"
-                            .into(),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &digest,
-                &v.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: "invalid disabled signature profile co-signature in HotStuff TC".into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !v.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "HotStuff TimeoutCertificate carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
+        all_pq = false;
         observed_max_high_qc = observed_max_high_qc.max(v.high_qc_view);
         signed_stake = signed_stake
             .checked_add(u128::from(member.voting_weight))
@@ -208,23 +197,13 @@ pub fn verify_hotstuff_equivocation(
         .map_err(|_| AdapterError::Crypto {
             what: "invalid Ed25519 signature in HotStuff equivocation proof".into(),
         })?;
-        if !member.pq_pubkey.is_empty() {
-            if vote.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory disabled signature profile co-signature in HotStuff equivocation"
-                        .into(),
-                });
-            }
-            crate::crypto::primitives::DisabledSignatureProfile::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &msg,
-                &vote.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: "invalid disabled signature profile co-signature in HotStuff equivocation"
-                    .into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !vote.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "HotStuff equivocation vote carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
     }
 
@@ -235,17 +214,15 @@ pub fn verify_hotstuff_equivocation(
 mod tests {
     use super::super::{HotStuffTimeoutVote, HotStuffValidator, MAX_HOTSTUFF_COMMITTEE};
     use super::*;
-    use crate::crypto::ctx;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     #[test]
     fn hotstuff_faults_reject_duplicate_committee_pubkeys_and_empty_network() {
         let ed = KeyPair::from_seed(&[0x41; 32]).expect("ed");
-        let pq = DisabledSignatureProfile::generate();
         let pub_ed = ed.public_key_bytes();
-        let pub_pq = pq.public_key_bytes().to_vec();
+        let pub_pq = Vec::new();
 
-        // Duplicate ed25519_pubkey with classical-only row preceding PQ-enrolled row must be rejected.
+        // A duplicate ed25519_pubkey must be rejected whatever the rows carry.
         let dup_committee = PinnedHotStuffCommittee {
             epoch: 7,
             members: vec![
@@ -301,7 +278,7 @@ mod tests {
             Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("duplicate")
         ));
 
-        assert_blank_network_and_bad_pq_rejected(&ed, &pq, pub_ed, pub_pq);
+        assert_blank_network_and_bad_pq_rejected(&ed, pub_ed, pub_pq);
         assert_committee_bounds_rejected(&classical_eq, &classical_tc, pub_ed);
     }
 
@@ -369,12 +346,7 @@ mod tests {
         .is_err());
     }
 
-    fn assert_blank_network_and_bad_pq_rejected(
-        ed: &KeyPair,
-        pq: &DisabledSignatureProfile,
-        pub_ed: [u8; 32],
-        pub_pq: Vec<u8>,
-    ) {
+    fn assert_blank_network_and_bad_pq_rejected(ed: &KeyPair, pub_ed: [u8; 32], pub_pq: Vec<u8>) {
         let single = PinnedHotStuffCommittee {
             epoch: 7,
             members: vec![HotStuffValidator {
@@ -393,16 +365,12 @@ mod tests {
             vote_a: HotStuffVoteSig {
                 signer_pubkey: pub_ed,
                 ed25519_sig: ed.sign(&blank_vote_first).to_vec(),
-                pq_sig: pq
-                    .sign(ctx::CROSS_DOMAIN_V1, &blank_vote_first)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
             vote_b: HotStuffVoteSig {
                 signer_pubkey: pub_ed,
                 ed25519_sig: ed.sign(&blank_vote_second).to_vec(),
-                pq_sig: pq
-                    .sign(ctx::CROSS_DOMAIN_V1, &blank_vote_second)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
         };
         assert!(verify_hotstuff_equivocation("   ", &single, &blank_eq).is_err());
@@ -416,7 +384,7 @@ mod tests {
                 signer_pubkey: pub_ed,
                 high_qc_view: 14,
                 ed25519_sig: ed.sign(&blank_tc_digest).to_vec(),
-                pq_sig: pq.sign(ctx::CROSS_DOMAIN_V1, &blank_tc_digest).expect("pq"),
+                pq_sig: Vec::new(),
             }],
         };
         assert!(verify_hotstuff_timeout_certificate("", &single, &blank_tc).is_err());

@@ -427,27 +427,15 @@ fn verify_validator_sig(
             what: format!("invalid Ed25519 signature on {what}"),
         },
     )?;
-    if member.pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!(
-                    "missing mandatory disabled signature profile co-signature on {what}"
-                ),
-            });
-        }
-        crate::crypto::primitives::DisabledSignatureProfile::verify(
-            &member.pq_pubkey,
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            msg,
-            pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid disabled signature profile co-signature on {what}"),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !member.pq_pubkey.is_empty() || !pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+        });
     }
+    Ok(false)
 }
 
 fn verify_quorum_sigs(
@@ -1152,41 +1140,34 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{DisabledSignatureProfile, KeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TestSigner {
         ed: KeyPair,
-        pq: Option<DisabledSignatureProfile>,
         weight: u64,
     }
 
     impl TestSigner {
-        fn new(seed: u8, weight: u64, with_pq: bool) -> Self {
+        fn new(seed: u8, weight: u64) -> Self {
             let ed = KeyPair::from_seed(&[seed; 32]).unwrap();
-            let pq = with_pq.then(DisabledSignatureProfile::generate);
-            Self { ed, pq, weight }
+            Self { ed, weight }
         }
 
         fn to_validator(&self) -> BasedPreconfValidator {
             BasedPreconfValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 voting_weight: self.weight,
-                pq_pubkey: self
-                    .pq
-                    .as_ref()
-                    .map_or_else(Vec::new, |pk| pk.public_key_bytes().to_vec()),
+                // The post-quantum co-signature profile is retired: members
+                // pin no key in it.
+                pq_pubkey: Vec::new(),
             }
         }
 
         fn sign(&self, msg: &Hash32) -> BasedSig {
-            let ed_sig = self.ed.sign(msg).to_vec();
-            let pq_sig = self.pq.as_ref().map_or_else(Vec::new, |pq| {
-                pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg).unwrap()
-            });
             BasedSig {
                 signer_pubkey: self.ed.public_key_bytes(),
-                ed25519_sig: ed_sig,
-                pq_sig,
+                ed25519_sig: self.ed.sign(msg).to_vec(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1217,7 +1198,6 @@ mod tests {
     fn build_fixture(
         network: &str,
         state_root: Hash32,
-        with_pq: bool,
     ) -> (
         PinnedBasedPreconfCommittee,
         Vec<TestSigner>,
@@ -1225,10 +1205,10 @@ mod tests {
         RawConsensusEvidence,
     ) {
         let signers = vec![
-            TestSigner::new(1, 30, with_pq),
-            TestSigner::new(2, 30, with_pq),
-            TestSigner::new(3, 25, with_pq),
-            TestSigner::new(4, 15, with_pq),
+            TestSigner::new(1, 30),
+            TestSigner::new(2, 30),
+            TestSigner::new(3, 25),
+            TestSigner::new(4, 15),
         ];
         let pinned = PinnedBasedPreconfCommittee {
             epoch: 5,
@@ -1291,8 +1271,8 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_based_preconf_focil_and_l1_settlement_passes_selftest_and_records_pq() {
-        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32], true);
+    fn based_preconf_focil_and_l1_settlement_passes_selftest_under_ed25519() {
+        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32]);
         let adapter =
             BasedPreconfAdapter::new("taiko-based-1", Some(pinned)).with_golden(golden.clone());
         let policy = VerificationPolicy::strict(1_510);
@@ -1307,7 +1287,7 @@ mod tests {
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         let report = admit(&adapter, &policy);
@@ -1319,10 +1299,9 @@ mod tests {
     }
 
     #[test]
-    fn focil_censorship_pq_stripping_and_sub_quorum_are_refused() {
-        let (pinned, signers, mut bundle, mut ev) =
-            build_fixture("taiko-based-1", [0xBB; 32], true);
-        let adapter = BasedPreconfAdapter::new("taiko-based-1", Some(pinned));
+    fn focil_censorship_a_retired_pq_key_and_sub_quorum_are_refused() {
+        let (pinned, signers, mut bundle, mut ev) = build_fixture("taiko-based-1", [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new("taiko-based-1", Some(pinned.clone()));
         let policy = VerificationPolicy::strict(1_510);
 
         // 1. Censoring a FOCIL-mandated tx by corrupting its Merkle path fails closed.
@@ -1335,14 +1314,15 @@ mod tests {
         ));
         bundle.focil_proofs[1].siblings[0] = saved_sib;
 
-        // 2. Stripping mandatory disabled signature profile co-signature from any signer fails closed.
-        let saved_pq = std::mem::take(&mut bundle.preconf_sigs[0].pq_sig);
+        // 2. A committee that pins a post-quantum key names the retired
+        //    co-signature profile, so it attests nothing.
+        let mut retired = pinned.clone();
+        retired.members[0].pq_pubkey = vec![0x42; 2_592];
         ev.payload = encode_based_evidence(&bundle).unwrap();
         assert!(matches!(
-            adapter.verify(&ev, &policy),
-            Err(AdapterError::Crypto { .. })
+            BasedPreconfAdapter::new("taiko-based-1", Some(retired)).verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { .. })
         ));
-        bundle.preconf_sigs[0].pq_sig = saved_pq;
 
         // 3. Sub-quorum 60/100 <= 2/3 stake is refused.
         let saved_sigs = bundle.preconf_sigs.clone();
@@ -1393,13 +1373,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
 
         let net = "taiko-based-1";
-        let (pinned, signers, mut bundle_b, ev_a) = build_fixture(net, [0xB1; 32], true);
+        let (pinned, signers, mut bundle_b, ev_a) = build_fixture(net, [0xB1; 32]);
         let prover = ev_a.submitter;
         let challenger = Address::from([0x0A; 32]);
 
@@ -1456,7 +1436,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 

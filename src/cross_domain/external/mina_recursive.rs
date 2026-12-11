@@ -37,9 +37,13 @@
 //!    `block_height == tip.blockchain_length`, `final_state_root ==
 //!    tip.snarked_ledger_root`, and `state_writes_digest ==
 //!    tip.protocol_state_hash`.
-//! 6. **Post-quantum disabled signature profile binding**: `pinned.aggregator_pq_pubkey` signs
-//!    the canonical binding of `(network, protocol_state_hash,
-//!    public_inputs_hash)` under `CROSS_DOMAIN_V1`.
+//! 6. **Aggregator binding (Ed25519)**: `pinned.aggregator_ed25519_pubkey`
+//!    signs the domain-separated binding of `(network, genesis_state_hash,
+//!    protocol_state_hash, public_inputs_hash)`. The step proof binds only
+//!    63-bit tags of the tip, so this signature is what ties the whole tip to
+//!    the proof. The post-quantum co-signature profile it once used is
+//!    retired, so the binding is classical and the domain is quantum-isolated
+//!    on a quantum alarm like every other classical domain.
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
 //! over `bud_proof::DefaultAdapter`; `AdapterSpec` tag append joins `intake.rs`
@@ -91,14 +95,15 @@ pub struct PinnedSuccinctGenesis {
     pub slots_per_epoch: u64,
     /// Minimum exact-integer Samasika window density required for acceptance.
     pub min_window_density_slots: u64,
-    /// Mandatory disabled signature profile public key binding recursive proof relay envelopes.
-    pub aggregator_pq_pubkey: Vec<u8>,
+    /// Ed25519 key of the relay aggregator that binds each recursive proof to
+    /// its network, genesis and tip. Must be non-zero.
+    pub aggregator_ed25519_pubkey: [u8; 32],
 }
 
 impl PinnedSuccinctGenesis {
     /// Canonical length-prefixed SHA3-256 commitment over the pinned genesis
     /// protocol state hash, initial staking ledger root, verified recursive
-    /// step-program hash, Samasika window density parameters, and disabled signature profile
+    /// step-program hash, Samasika window density parameters, and Ed25519
     /// aggregator public key.
     ///
     /// WIRING: checked in constant time by `crate::cross_domain::economic_guard`
@@ -113,7 +118,7 @@ impl PinnedSuccinctGenesis {
             &self.slots_per_sub_window.to_le_bytes(),
             &self.slots_per_epoch.to_le_bytes(),
             &self.min_window_density_slots.to_le_bytes(),
-            &self.aggregator_pq_pubkey,
+            &self.aggregator_ed25519_pubkey,
         ])
     }
 }
@@ -194,7 +199,7 @@ struct SuccinctRecursiveEvidence {
     envelope: ProofEnvelope,
     inputs: ExecutionPublicInputs,
     step_program: Vec<u64>,
-    aggregator_pq_sig: Vec<u8>,
+    aggregator_sig: Vec<u8>,
 }
 
 #[must_use]
@@ -388,10 +393,11 @@ impl SuccinctRecursiveAdapter {
                 rule: "pinned Samasika slot geometry is degenerate".into(),
             });
         }
-        crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &pinned.aggregator_pq_pubkey)
-            .map_err(|_| AdapterError::ConsensusRule {
-                rule: "pinned succinct aggregator_pq_pubkey is not a valid disabled signature profile key".into(),
-            })?;
+        if pinned.aggregator_ed25519_pubkey == [0u8; 32] {
+            return Err(AdapterError::ConsensusRule {
+                rule: "pinned succinct aggregator_ed25519_pubkey must be non-zero".into(),
+            });
+        }
         Ok(())
     }
 
@@ -623,28 +629,20 @@ impl SuccinctRecursiveAdapter {
             what: format!("recursive transparent STARK verification failed: {e:?}"),
         })?;
 
-        // Mandatory disabled signature profile post-quantum attestation binding proof to network and genesis.
-        if decoded.aggregator_pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what:
-                    "missing mandatory disabled signature profile recursive attestation signature"
-                        .into(),
-            });
-        }
-        let pq_msg = recursive_attest_sign_bytes(
+        // Mandatory aggregator signature binding the proof to network, genesis and tip.
+        let attest_msg = recursive_attest_sign_bytes(
             &self.network,
             &pinned.genesis_state_hash,
             &tip.protocol_state_hash,
             &decoded.envelope.public_inputs_hash,
         );
-        crate::crypto::primitives::DisabledSignatureProfile::verify(
-            &pinned.aggregator_pq_pubkey,
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            &pq_msg,
-            &decoded.aggregator_pq_sig,
+        crate::crypto::primitives::verify_signature(
+            &attest_msg,
+            &decoded.aggregator_sig,
+            &pinned.aggregator_ed25519_pubkey,
         )
         .map_err(|_| AdapterError::Crypto {
-            what: "invalid disabled signature profile signature on recursive STARK attestation"
+            what: "missing or invalid Ed25519 aggregator signature on recursive STARK attestation"
                 .into(),
         })?;
 
@@ -679,7 +677,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
         self.pinned.as_ref().is_some_and(|p| {
             p.genesis_state_hash != [0u8; 32]
                 && p.step_program_hash != [0u8; 32]
-                && !p.aggregator_pq_pubkey.is_empty()
+                && p.aggregator_ed25519_pubkey != [0u8; 32]
         })
     }
 
@@ -699,7 +697,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let att = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
-        observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
+        observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         Ok(att)
     }
 
@@ -748,7 +746,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
                 expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
             },
             FaultProbe {
-                name: "refuses corrupted disabled signature profile aggregator attestation".into(),
+                name: "refuses corrupted Ed25519 aggregator attestation".into(),
                 patch: BytePatch::InPayload {
                     offset: sig_tail,
                     bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
@@ -774,7 +772,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::DisabledSignatureProfile;
+    use crate::crypto::primitives::KeyPair;
     use bud_proof::ProverAdapter;
 
     fn recursive_step_program() -> Vec<u64> {
@@ -784,15 +782,15 @@ mod tests {
 
     fn build_succinct_fixture(
         snarked_root: Hash32,
-        existing_pq: Option<DisabledSignatureProfile>,
+        existing_aggregator: Option<KeyPair>,
     ) -> (
         PinnedSuccinctGenesis,
-        DisabledSignatureProfile,
+        KeyPair,
         SuccinctRecursiveEvidence,
         RawConsensusEvidence,
     ) {
         let net = "mina-stark-1";
-        let pq = existing_pq.unwrap_or_else(DisabledSignatureProfile::generate);
+        let aggregator = existing_aggregator.unwrap_or_else(|| KeyPair::generate().unwrap());
         let program = recursive_step_program();
         let prog_hash = bud_proof::canonical_set::program_hash_of(&program);
         let genesis_hash = [0x11; 32];
@@ -806,7 +804,7 @@ mod tests {
             slots_per_sub_window: 10,
             slots_per_epoch: 110,
             min_window_density_slots: 77,
-            aggregator_pq_pubkey: pq.public_key_bytes().to_vec(),
+            aggregator_ed25519_pubkey: aggregator.public_key_bytes(),
         };
 
         let mut step1 = EpochLedgerStep {
@@ -869,15 +867,13 @@ mod tests {
             state_writes_digest: [0; 32],
         };
         let envelope = bud_proof::DefaultAdapter::prove(&vm.trace, &inputs, &program).unwrap();
-        let pq_msg = recursive_attest_sign_bytes(
+        let attest_msg = recursive_attest_sign_bytes(
             net,
             &genesis_hash,
             &tip.protocol_state_hash,
             &envelope.public_inputs_hash,
         );
-        let pq_sig = pq
-            .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &pq_msg)
-            .unwrap();
+        let aggregator_sig = aggregator.sign(&attest_msg).to_vec();
 
         let bundle = SuccinctRecursiveEvidence {
             tip,
@@ -885,7 +881,7 @@ mod tests {
             envelope,
             inputs,
             step_program: program,
-            aggregator_pq_sig: pq_sig,
+            aggregator_sig,
         };
         let payload = encode_recursive_evidence(&bundle).unwrap();
         let ev = RawConsensusEvidence {
@@ -897,7 +893,7 @@ mod tests {
             declared_root: snarked_root,
             submitter: Address::from([0x05; 32]),
         };
-        (pinned, pq, bundle, ev)
+        (pinned, aggregator, bundle, ev)
     }
 
     #[test]
@@ -926,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_pq_recursive_stark_and_samasika_density_passes_selftest() {
+    fn recursive_stark_with_ed25519_binding_and_samasika_density_passes_selftest() {
         let (pinned, _, _, golden) = build_succinct_fixture([0x77; 32], None);
         let adapter =
             SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned)).with_golden(golden.clone());
@@ -945,12 +941,13 @@ mod tests {
                 ..
             }
         ));
-        // Pure post-quantum path: only Hash-STARK + disabled signature profile observed, zero classical curves.
+        // Hash-STARK plus the Ed25519 aggregator binding; no retired profile.
         assert_eq!(facts.observed().len(), 2);
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
+        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(
             facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
-            1
+            0
         );
 
         let report = admit(&adapter, &policy);
@@ -999,14 +996,14 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_crqc_hash_pq_immunity() {
+    fn registry_lifecycle_contradiction_slash_and_classical_quantum_isolation() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
         use crate::crypto::facts::QuantumClass;
 
-        let (pinned, pq, _, ev_a) = build_succinct_fixture([0x77; 32], None);
-        let (_, _, _, mut ev_b) = build_succinct_fixture([0x99; 32], Some(pq));
+        let (pinned, aggregator, _, ev_a) = build_succinct_fixture([0x77; 32], None);
+        let (_, _, _, mut ev_b) = build_succinct_fixture([0x99; 32], Some(aggregator));
         let prover = ev_a.submitter;
         let challenger = Address::from([0x95; 32]);
         ev_b.submitter = challenger;
@@ -1057,7 +1054,8 @@ mod tests {
             ),
             "future-dated blockchain_length above policy.now must fail closed when max_age > 0"
         );
-        // Pure Hash+Lattice PQ domain survives CRQC classical isolation untouched!
+        // The Ed25519 aggregator binding is classical: a quantum alarm isolates
+        // the domain instead of trusting a hash-only claim.
         assert_eq!(
             registry
                 .domain(&domain)
@@ -1065,9 +1063,14 @@ mod tests {
                 .record
                 .crypto_facts
                 .quantum_class(),
-            Some(QuantumClass::Lattice)
+            Some(QuantumClass::Classical)
         );
-        assert_eq!(registry.isolate_classical_domains(), 0);
+        let mut alarmed = registry.clone();
+        assert_eq!(alarmed.isolate_classical_domains(), 1);
+        assert_eq!(
+            alarmed.domain(&domain).unwrap().record.state,
+            DomainState::QuantumIsolated
+        );
         assert_eq!(
             registry.domain(&domain).unwrap().record.state,
             DomainState::Active
