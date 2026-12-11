@@ -264,7 +264,7 @@ pub(super) fn verify_auth_policy_in(
     signature: &[u8],
 ) -> Result<(), PqError> {
     check_context(ctx)?;
-    if ctx != super::ctx::TX_V9 {
+    if !super::ctx::ACCOUNT_POLICY.contains(&ctx) {
         return Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87));
     }
     verify_in_role(
@@ -483,7 +483,7 @@ pub(super) fn auth_policy_ml_dsa_sign(
     rnd: &[u8; 32],
 ) -> Result<Vec<u8>, PqError> {
     check_context(ctx)?;
-    if ctx != super::ctx::TX_V9 {
+    if !super::ctx::ACCOUNT_POLICY.contains(&ctx) {
         return Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87));
     }
     ml_dsa_87::sign(seed, message, ctx, rnd)

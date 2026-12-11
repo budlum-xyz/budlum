@@ -121,6 +121,12 @@ pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 /// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
 pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
 
+/// The contexts an account policy signs under: transactions, and the proof
+/// that a device controls the account (a phone binding itself to its
+/// owner). The context is bound into every domain's signature, so a
+/// signature under one is never a signature under the other.
+pub const ACCOUNT_POLICY: [&[u8]; 2] = [TX_V9, KEY_BINDING_V1];
+
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
     TX_V7,

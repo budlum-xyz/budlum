@@ -440,6 +440,16 @@ impl PolicySignature {
     }
 }
 
+fn check_context(ctx: &[u8]) -> Result<(), PolicyError> {
+    if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
+        return Err(PolicyError::BadContext);
+    }
+    if !super::ctx::ACCOUNT_POLICY.contains(&ctx) {
+        return Err(PolicyError::RoleNotPermitted);
+    }
+    Ok(())
+}
+
 /// Verify a policy signature under the scheme statuses of a chain: every
 /// domain must verify, and each is checked even when another already failed.
 ///
@@ -453,12 +463,7 @@ pub fn verify_in(
     payload: &[u8],
     signature: &PolicySignature,
 ) -> Result<(), PolicyError> {
-    if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
-        return Err(PolicyError::BadContext);
-    }
-    if ctx != super::ctx::TX_V9 {
-        return Err(PolicyError::RoleNotPermitted);
-    }
+    check_context(ctx)?;
     let message = representative(ctx, payload);
     let ed = if registry.scheme_verifies(SchemeId::ED25519) {
         verify_ed25519(&keys.ed25519, &message, &signature.ed25519)
@@ -658,12 +663,7 @@ impl PolicySigner {
         leaf: u32,
         rnd: &[u8; 32],
     ) -> Result<PolicySignature, PolicyError> {
-        if ctx.is_empty() || ctx.len() > super::ctx::MAX_CONTEXT_LEN {
-            return Err(PolicyError::BadContext);
-        }
-        if ctx != super::ctx::TX_V9 {
-            return Err(PolicyError::RoleNotPermitted);
-        }
+        check_context(ctx)?;
         if leaf >= self.keys.device.row.leaves() {
             return Err(PolicyError::LeafOutOfRange);
         }
