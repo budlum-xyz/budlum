@@ -146,6 +146,7 @@ mod gates {
     pub mod no_float_in_consensus_paths;
     pub mod no_idle_code;
     pub mod no_internal_ids;
+    pub mod no_legacy_signature_names;
     pub mod no_legacy_storage;
     pub mod no_new_shell_gates;
     pub mod no_numbered_bud;
@@ -631,6 +632,14 @@ const GATES: &[Gate] = &[
         run: gates::no_idle_code::run,
         run_args: None,
         self_test: gates::no_idle_code::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-legacy-signature-names",
+        replaces: None,
+        run: gates::no_legacy_signature_names::run,
+        run_args: None,
+        self_test: gates::no_legacy_signature_names::self_test,
         run_log: None,
     },
     Gate {

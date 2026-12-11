@@ -231,7 +231,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ))
 }
 
-const CLEAN_MANIFEST: &str = "[package]\nname = \"x\"\n\n[features]\ndefault = [\"pq-ml-dsa\"]\npq-ml-dsa = []\nagg-native-backend = []\n\n[dependencies]\n";
+const CLEAN_MANIFEST: &str = "[package]\nname = \"x\"\n\n[features]\ndefault = []\np2p-mdns = []\nagg-native-backend = []\n\n[dependencies]\n";
 const CLEAN_MODULE: &str = "pub mod merkle;\n#[cfg(any(test, feature = \"agg-native-backend\"))]\npub mod native;\npub mod object;\n";
 const CLEAN_DOCKERFILE: &str = "FROM rust\nRUN cargo build --release --locked\n";
 
@@ -269,7 +269,7 @@ pub fn self_test() -> Result<String, String> {
         ("gated-use", CLEAN_MANIFEST, CLEAN_MODULE, gated_use, CLEAN_DOCKERFILE, true),
         (
             "default-feature",
-            "[features]\ndefault = [\"pq-ml-dsa\", \"agg-native-backend\"]\nagg-native-backend = []\n",
+            "[features]\ndefault = [\"p2p-mdns\", \"agg-native-backend\"]\nagg-native-backend = []\n",
             CLEAN_MODULE,
             "fn f() {}\n",
             CLEAN_DOCKERFILE,

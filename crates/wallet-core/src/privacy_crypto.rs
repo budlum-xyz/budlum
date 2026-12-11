@@ -50,7 +50,7 @@ pub fn privacy_commit(amount: u64, blinding: u64, recipient_tag: u64) -> u64 {
     poseidon4_hash3(amount, blinding, recipient_tag)
 }
 
-/// Nullifier = Poseidon2(secret, DOMAIN_NULLIFIER)
+/// Nullifier = Poseidon(secret, DOMAIN_NULLIFIER), the two-input compression.
 #[must_use]
 pub fn privacy_nullifier(secret: u64) -> u64 {
     poseidon4_hash(secret, DOMAIN_NULLIFIER)

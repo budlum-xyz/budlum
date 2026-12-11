@@ -2696,7 +2696,7 @@ pub fn pospace_commit_signing_message(
 }
 
 /// The (`Ed25519 + ML-DSA-87`) digest a post-quantum DAG authority signs.
-/// WIRING: domain producer signing surface paired with `verify_dag_pq_anchor_finality`.
+/// WIRING: domain producer signing surface paired with `verify_dag_paired_quorum_finality`.
 #[must_use]
 pub fn dag_pq_commit_digest(
     chain_id: u64,
@@ -2982,7 +2982,7 @@ fn verify_dag_anchor_finality_in(
     dag_family_quorum(registry, domain, authorities, signatures, &msg, "DAG")
 }
 
-fn verify_dag_pq_anchor_finality(
+fn verify_dag_paired_quorum_finality(
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
     domain: &ConsensusDomain,
     commitment: &DomainCommitment,
@@ -3391,7 +3391,7 @@ impl DomainFinalityAdapter for DagFinalityAdapter {
                 verify_dag_anchor_finality_in(registry, domain, commitment, proof)
             }
             FinalityProof::DagPq { .. } => {
-                verify_dag_pq_anchor_finality(registry, domain, commitment, proof)
+                verify_dag_paired_quorum_finality(registry, domain, commitment, proof)
             }
             _ => Err(FinalityError("Expected DAG quorum finality proof".into())),
         }

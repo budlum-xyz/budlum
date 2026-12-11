@@ -1458,14 +1458,10 @@ fn hardens_bud_air_aux_preallocation_and_executor_verify_stark_bounds() {
 }
 
 #[test]
-fn node_claim_refs_and_program_auth_reject_uninvited_and_build_atomic_block() {
+fn node_claim_refs_reject_uninvited_and_build_atomic_block() {
     use crate::aggregation::air_registry::external_fib_air_id;
-    use crate::aggregation::chain::claim_program_auth;
     use crate::aggregation::node::{AggNode, ObjectRefusal};
     use crate::aggregation::pool::Rejection;
-    use crate::aggregation::programs::hidden_multisig::{
-        prove_hidden_multisig_auth, HiddenMultisigPolicy,
-    };
 
     let params = phase5_params();
     let registry = SchemeStatusRegistry::genesis();
@@ -1542,23 +1538,6 @@ fn node_claim_refs_and_program_auth_reject_uninvited_and_build_atomic_block() {
         &backend,
     )
     .expect("atomic AggNode Phase 5 block passes full consensus verification");
-
-    // 2. Phase 4 `BudZKVM` program-authorized account admission via `admit_with_auth`.
-    let policy = HiddenMultisigPolicy::new(1, vec![101, 202], 777).unwrap();
-    let compiled = policy.compile().expect("compile hidden multisig policy");
-    let prog_sender = Address::from([0xB4; 32]);
-    let mut raw_prog_tx = Transaction::new(prog_sender, Address::from([0xB5; 32]), 250, Vec::new());
-    raw_prog_tx.chain_id = chain_id;
-    raw_prog_tx.nonce = 0;
-    raw_prog_tx.fee = 20_000;
-    let tx_hash = raw_prog_tx.signing_hash();
-    let (_, stark_obj) =
-        prove_hidden_multisig_auth(&policy, &[0], tx_hash, domain).expect("prove hidden 1-of-2");
-    let (prog_tx, prog_env) =
-        claim_program_auth(&raw_prog_tx, compiled.program_hash, &stark_obj).expect("claim prog");
-    assert!(node
-        .admit_with_auth(prog_env, prog_tx, Some(compiled.program_hash), &registry)
-        .expect("program-authorized account admits cleanly via admit_with_auth"));
 }
 
 #[test]

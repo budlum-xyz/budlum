@@ -2797,11 +2797,15 @@ impl Node {
         // missed one.
         let best_height = chain.get_height().await.saturating_add(1);
         let validator_set_hash = chain.get_validator_set_hash().await;
-        let supported_schemes = vec![
-            "ED25519".to_string(),
-            crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            "DILITHIUM".to_string(),
-        ];
+        // The BLS ciphersuite the vote lane requires, then the canonical name
+        // of every scheme row this build verifies at genesis.
+        let mut supported_schemes = vec![crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string()];
+        supported_schemes.extend(
+            crate::crypto::scheme::SCHEMES
+                .iter()
+                .filter(|row| row.genesis_status.verifies())
+                .map(|row| row.canonical.to_string()),
+        );
         if ack {
             NetworkMessage::HandshakeAck {
                 version_major,

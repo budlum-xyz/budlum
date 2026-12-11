@@ -1034,9 +1034,9 @@ pub struct UniversalLightProofBundle {
     pub all_pq_attested: bool,
     /// Maximum per-domain outflow in basis points (`<= MAX_ULP_OUTFLOW_BPS`).
     pub max_outflow_bps: u16,
-    /// In-circuit Poseidon256 `input_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `input_hash` (four-limb digest) of `Claim::Prog`.
     pub input_hash: Hash32,
-    /// In-circuit Poseidon256 `output_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `output_hash` (four-limb digest) of `Claim::Prog`.
     pub output_hash: Hash32,
     /// Merkle root of `master_frame.claims` for `O(log C)` claim-inclusion checks.
     pub claims_merkle_root: Hash32,

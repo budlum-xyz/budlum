@@ -63,7 +63,6 @@ dependencies = [
 name = "budlum-bpqs"
 version = "0.1.0"
 dependencies = [
- "cmov",
  "keccak",
  "sha2",
  "sha3 0.12.0",

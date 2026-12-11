@@ -20,8 +20,8 @@ pinned test named in section 9.
 
 Covers: the BPQS construction exactly as implemented in `crates/bpqs`:
 epoch-chained Winternitz few-time signatures over a Merkle epoch tree,
-with all three hash backends (canonical SHAKE-256, FIPS-202 SHA3-256, and
-the research-only Poseidon2-Goldilocks-16) and both parameter rows (L5 canonical, L3
+with both FIPS 202 hash backends (canonical SHAKE-256 and the SHA3-256
+cross-check) and both parameter rows (L5 canonical, L3
 transportable; test rows share the same hash discipline).
 
 Does not cover, and explicitly does not claim: committee ceremony
@@ -161,7 +161,7 @@ BHT). The leaf-set size 2^16 does not help the attacker: membership is
 proved against the fixed root.
 
 Standard construction; no tailor-made parts. Test pins: auth-path tamper
-refusals across three backends and two rows (`tamper_refuses_*`).
+refusals across both backends and two rows (`tamper_refuses_*`).
 
 ### Lemma 4 (epoch binding / replay classes)
 
@@ -175,7 +175,7 @@ Off-by-one safety is a CODE property here, pinned: window-zero refusal,
 flips exactly at multiples of W (`epoch_flips_exactly_at_the_window_boundary`),
 moved-to-another-epoch refusal per backend (`epoch_replay_refuses_*`).
 
-## 5. Hash workload budgets (A2, A3, A4)
+## 5. Hash workload budgets (A2, A4)
 
 Classical-quantum summary used below; "work" = calls to the primitive.
 
@@ -183,26 +183,10 @@ Classical-quantum summary used below; "work" = calls to the primitive.
   standardized budgets: preimage 2^256 classical / 2^128 Grover,
   second-preimage same, collision 2^128 classical / ~2^85 BHT. These are
   the mature end of the tree and not argued in this document.
-- A3: the sponge runs with 8 x
-  64-bit capacity elements = 512 bits of capacity, which is what a 256
-  1st-preimage/128 collision budget asks of an ideal sponge. The
-  assumption on record: the Poseidon2 permutation used induces no
-  structure that makes the BPQS-POSEIDON2-SPONGE-v0 binding easier than
-  its capacity budgets. This is the heaviest explicit assumption of the
-  design (risk R3 of the pre-registration): the PQ-hash literature for
-  algebraic hashes is thin compared to FIPS-202, and this document does
-  not raise it past ASSUMED. Section 6's residual-risk line is the
-  reason the SHAKE-256 backend exists and is exercised on every CI run.
-  The canonical label has moved: of
-  made SHAKE-256 the canonical backend for any long-lived use, so A2 is the
-  assumption a deployment relies on and A3 stays a research assumption.
 - A4 (framing injectivity): the packaging (u16/u32 length prefixes) is
-  injective on (domain, parts); the Poseidon backend's u32-per-element
-  chunking is injective modulo exactly one ambiguity class - a final
-  partial chunk's zero padding - which is killed because the chunk's
-  byte length is itself recoverable from the frame's own length prefixes.
-  Pinned: `tail_padding_ambiguity_is_killed_by_frame_lengths`,
-  `frame_matches_the_documented_sketch`, per-backend packaging tests.
+  injective on (domain, parts). No algebraic backend exists, so no
+  field-element chunking enters the frame.
+  Pinned: `frame_matches_the_documented_sketch`, per-backend packaging tests.
 
 L3 truncation: rows with N=24 use the 24-byte prefix of a 32-byte digest
 under the same per-step domains. Preimage/second-preimage at the truncated
@@ -398,14 +382,9 @@ every mechanism except the few-time term; that term is decision item 7.
   in-family posture (R-2 + R-3 with the PRF-derived randomizer, decision
   item 7 of 2026-09-22) suffices for the cold-committee use case or
   whether R-4 becomes the recommendation.
-- bar 4 (VerifyMerkle expressibility): unchanged by this document; the
-  verify chain's primitive projection (Poseidon single-primitive lane)
-  stands as section 5/A3 records.
 - constant-time audit: named in section 1 as out of scope; a sideways
-  open item listed here so it is owned by exactly one list. CLOSED for
-  the poseidon2 field arithmetic 2026-09-23: structurally (no reachable
-  128-bit software divider) and statistically (dudect, controls passed).
-  The rest of the signing path stays as section 1 scopes it.
+  open item listed here so it is owned by exactly one list. The signing
+  path stays as section 1 scopes it.
 
 ### Constant-time posture, confined pre-answer (code-read, not measured)
 
@@ -423,141 +402,18 @@ SIGNED-PATH secret flow inventory (each item points at code):
    recomputable (msg + public sig.randomizer), so the digit-dependent
    timing profile carries no key signal. The per-chain index `i` is the
    public loop counter.
-4. Backends: poseidon2.rs schedules a fixed 30-round pattern; S-BOX and
-   MDS arithmetic routes through fe_add/fe_mul. CLOSED 2026-09-23 (this
-   was the one finding of this section). The caveat was: fe_add/fe_mul
-   were written as `(a+b) % p` / `(a*b) % p` on u128, so while the
-   algorithmic schedule is data-independent, the lowering of a 128-bit
-   remainder carries operand-dependent latency. That lowering was
-   confirmed rather than assumed: `nm -u` on the release rlib listed
-   `U __umodti3`, i.e. the compiler-rt software divider really was
-   being called from this crate.
-   The candidate hardening named here (an explicit conditional subtract
-   instead of u128-%) is now the implementation. fe_add is a wrapping
-   add plus a conditional-move-backed subtract; fe_mul reduces the
-   128-bit product with the Goldilocks identities 2^64 == 2^32 - 1 and
-   2^96 == -1 (mod p), with borrow/carry corrections also routed
-   through `cmov::Cmov`. This is the 2026-09-24 follow-up to the
-   residual-branch review: the first division-free rewrite still used raw
-   bool-derived masked selects, and release x86-64 codegen could recover
-   a short data-dependent branch from them. The current code depends on
-   `cmov` directly so supported targets use CMOV/CSEL-style predication
-   for those secret-fed selections rather than relying on LLVM to keep a
-   source-level mask. After the original change `nm -u` listed no
-   128-bit division helper at all; after this follow-up the arithmetic no
-   longer contains the masked-select shape the review flagged. Equivalence
-   is pinned by three tests: comparison against the retained `%`
-   reference over boundary and pseudorandom inputs, the upstream Plonky3
-   width-16 known-answer vector, and a separate canonicality test (a
-   result congruent mod p but >= p would change the squeezed digest; an
-   early draft of the reduction did exactly that for
-   0xffff_ffff_0000_0000 squared).
-   MEASURED 2026-09-23 (the statistical half, previously open here).
-   `examples/dudect_poseidon2.rs`, Welch t-test, 200k interleaved
-   measurements per class, 90th-percentile crop, threshold |t| > 4.5:
-
-   | run | |t| | meaning |
-   |---|---|---|
-   | null control (both classes random) | 0.46 | no harness bias |
-   | positive control (synthetic operand-dependent load) | 442.63 | the harness CAN return a positive |
-   | subject, 8 distinct constant pairs | worst 1.93 | no value-dependent timing |
-   | legacy `%` arithmetic, same protocol | 0.09 | see below |
-
-   RE-MEASURED after the cmov change. The first pass of this table was taken
-   against the masked-select arithmetic; that arithmetic was then replaced
-   (secret-fed corrections now go through `cmov::Cmov::cmovnz`), so the old
-   numbers described code that no longer ships and were replaced rather than
-   kept alongside. The verdict is unchanged, and two things moved:
-
-   - The permutation got SLOWER: the same sweep reads 134.6 us per batch
-     against 82.4 us before, i.e. 1.63x. The conditional-move path costs real
-     time, and that cost belongs in the record next to the security argument
-     it buys - the legacy `%` arithmetic this replaced runs at 171 us, so the
-     shipped code is still the faster of the two, but the margin narrowed from
-     2.1x to 1.3x.
-
-     That cost was then attacked rather than accepted on faith. Five variants
-     were measured (`examples/bench_perm.rs`, 200k permutations, best of
-     three, with `objdump` jump counts beside each):
-
-     | variant | ns/perm | cond. jumps |
-     | :-- | --: | --: |
-     | `cmov` crate (shipped) | 5714 | 6 |
-     | masked select (pre-fix) | 3796 | 41 |
-     | correction by multiply | 7789 | 28 |
-     | correction by mask-AND | 7745 | 28 |
-     | shipped + `inline(always)` | 5674 | 6 |
-
-     No variant is both faster and branch-free. The fast one is the leak
-     the review reported, now quantified: removing the conditional-move backend
-     takes the jump count from 6 to 41. Replacing the select with arithmetic
-     on a 0/1 is worse on BOTH axes. A hand-rolled `asm!` cmov was tried and
-     rejected because this crate forbids `unsafe`, and trading a zero-unsafe
-     surface for throughput is the worse deal. The six remaining jumps are
-     backward round-loop control, not data-dependent branches.
-
-     So the 1.6x is the price of the guarantee on this target, not an
-     implementation slip. The bar for reclaiming it is written down: beat
-     5714 ns/perm at a jump count of 6.
-   - The fix-vs-random residency artifact collapsed from 110 to 0.56. That is
-     consistent with the artifact having been a cache-residency effect all
-     along: a uniformly slower, more regular inner loop leaves less headroom
-     for one class's working set to stay resident. It is NOT evidence that
-     fix-vs-random is now a valid shape for this target, and the verdict still
-     does not rest on it.
-
-   Three things this measurement forced into the open, all of which are
-   findings about the METHOD and are recorded because a harness nobody
-   can check is not evidence:
-
-   a. The positive control is not decoration. The first three drafts of
-      the harness each reported a confident verdict that was wrong, and
-      only the controls caught it: one charged class-1 input generation
-      to the timer (reported |t| = 106 for code with no data-dependent
-      operation and 0.57 for code that provably calls a software
-      divider - backwards); one let class 0 replay a single cache-hot
-      input while class 1 walked a pool.
-   b. Fix-vs-random, the classic dudect shape, does NOT work on this
-      target and the harness prints the artifact next to the verdict so
-      the claim stays checkable: the same shipped code reads |t| = 110
-      under fix-vs-random and 0.52 under random-vs-random (measured on the
-      pre-cmov arithmetic; see the re-measurement note above). A permutation
-      scrambles its whole state over 30 rounds, so repeating one input
-      measures residency, not the field ops. The verdict therefore uses
-      pairs of CONSTANTS, where the only difference between classes is
-      the bytes.
-   c. The legacy `%` arithmetic did NOT show a timing signal under this
-      protocol (0.09). Stated plainly rather than buried: the structural
-      finding - a reachable `__umodti3` on a secret-fed path - stands on
-      its own, but this host did not turn it into a measurable one. The
-      removal remains the right change (a divider whose timing is not
-      resolvable HERE is not a divider that is safe on every target,
-      microcode and operand distribution), and this line records that
-      the justification is defence in depth, not a measured exploit.
-
-   Borderline crossings are re-measured before they are reported: an
-   eight-pair sweep is eight chances to cross, and the first full run
-   put one pair at 4.88 against 0.46-3.62 for the rest. A value-dependent
-   operation reproduces; drift does not. Only a second crossing counts,
-   and both numbers are printed either way.
-
-   Scope, unchanged: this is a wall-clock test on one host, not a formal
-   constant-time proof, and it covers the field arithmetic through the
-   permutation - which is what the caveat named.
-5. shake256.rs (class keccak): fixed 24-round permutation,
+4. shake256.rs (class keccak): fixed 24-round permutation,
    table-free by construction; absorb boundaries depend on input LENGTH
    (public), never on input bytes.
-6. Absent from the whole signing path: secret-indexed table access,
+5. Absent from the whole signing path: secret-indexed table access,
    secret-dependent early exits, secret-dependent allocation sizes.
 
 Claim, confined: the signing path's algorithmic schedule is
 data-independent, and its timing variables all derive from publicly
-recomputable values (height, count, msg, the carried randomizer). The
-named u128-remainder leak candidate in Poseidon2 field arithmetic is
-closed structurally by removing the software divider and by moving the
-remaining conditional corrections onto `cmov`; the statistical harness is
-still evidence on one host, not a formal target-independent constant-time
-proof.
+recomputable values (height, count, msg, the carried randomizer). Both
+backends are Keccak sponges with a fixed round schedule and no
+field arithmetic; this is a code-read, not a formal target-independent
+constant-time proof.
 
 ## 9. Test map (claim -> pin)
 
@@ -565,8 +421,7 @@ proof.
   per-backend rows in `kat/bpqs-kat-v1.txt` verified by
   `kat_file_matches_computation` and frozen by `kat_rows_are_frozen`.
 - Framing injectivity (A4): `frame_matches_the_documented_sketch`,
-  `tail_padding_ambiguity_is_killed_by_frame_lengths`,
-  `packaging_is_length_honest` (x3 backends via hash-face tests).
+  `packaging_is_length_honest` (both backends via hash-face tests).
 - WOTS checksum behavior: `digits_of` unit tests + per-backend tamper
   matrices (`tamper_refuses_*`, 6 cases) + mutated-walk panic safety
   (`bpqs_wots_reject` fuzz harness, wired into quick and nightly fuzz).

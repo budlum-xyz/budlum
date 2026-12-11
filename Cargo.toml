@@ -13,8 +13,7 @@ license = "LicenseRef-PolyForm-Shield-1.0.0"
 # The PQ crates are unconditional dependencies for the approved policy and
 # shared verification facade. The command-line wallet signs through the
 # account policy and is part of every build.
-default = ["pq-ml-dsa"]
-pq-ml-dsa = []
+default = []
 p2p-mdns = ["libp2p/mdns"]
 # F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
 # Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
@@ -322,8 +321,8 @@ name = "agg_phase3_stark"
 path = "benches/agg_phase3_stark.rs"
 harness = false
 
-# Phase 4 benchmark: hidden m-of-n multisig Claim::Prog, domain state-transition
-# Claim::Prog, and ClaimedDomainFinalityAdapter MasterProof finality.
+# Phase 4 benchmark: domain state-transition Claim::Prog, the signature claim
+# that invites it, and ClaimedDomainFinalityAdapter MasterProof finality.
 [[bench]]
 name = "agg_phase4_prog"
 path = "benches/agg_phase4_prog.rs"

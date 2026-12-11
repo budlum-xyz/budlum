@@ -87,12 +87,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-pq-build
-      - name: "Feature matrix: pq-ml-dsa solo"
+      - name: "Feature matrix: no default features"
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo check --no-default-features --features pq-ml-dsa
-          cargo clippy --no-default-features --features pq-ml-dsa --all-targets -- -D warnings
+          cargo check --no-default-features
+          cargo clippy --no-default-features --all-targets -- -D warnings
   budlum-pq-crypto:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -132,14 +132,13 @@ jobs:
         run: |
           set -euo pipefail
           # `check` and `clippy` prove it compiles. They do not run a single
-          # signature. `pq-ml-dsa` carries the account policy's ML-DSA-87
-          # third, so the crypto module's own tests are the minimum bar for
-          # the build an operator selects.
-          cargo test --no-default-features --features pq-ml-dsa --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
+          # signature. The ML-DSA-87 account-policy component is in every
+          # build, so the crypto module's own tests are the minimum bar.
+          cargo test --no-default-features --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
           # Guard against the filter silently matching nothing: a `cargo test`
           # that runs zero tests exits 0 and looks identical to a pass.
           if grep -qE 'running 0 tests' /tmp/mldsa-tests.log; then
-            echo "ERROR: 0 tests ran under pq-ml-dsa -> the filter did not match (vacuous)"
+            echo "ERROR: 0 tests ran under crypto:: -> the filter did not match (vacuous)"
             exit 1
           fi
           # And that the ones that matter are among them. `crypto::` also
@@ -147,7 +146,7 @@ jobs:
           # a single signature being produced.
           for t in test_keypair_generation test_sign_and_verify test_deterministic_signature; do
             grep -qE "primitives::tests::$t \.\.\. ok" /tmp/mldsa-tests.log \
-              || { echo "ERROR: $t did not run/pass under pq-ml-dsa"; exit 1; }
+              || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/mldsa-tests.log
   budlum-pq-aa:
@@ -194,7 +193,7 @@ jobs:
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features --features pq-ml-dsa \
+          cargo test --no-default-features \
             --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
           if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
@@ -443,10 +442,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-quality
-      # pq-dilithium took the mutually-exclusive pair with it (304cfe8): the
-      # remaining backends coexist, so --all-features MUST BUILD. A refusal
-      # here now means a feature broke, and a guard that no longer exists
-      # cannot be what refused it.
+      # No two features are mutually exclusive, so --all-features MUST BUILD.
+      # A refusal here means a feature combination broke.
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
@@ -463,7 +460,7 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features pq-ml-dsa 2>&1 | tee /tmp/doc.log
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps 2>&1 | tee /tmp/doc.log
           echo "cargo doc: warnings as errors - passed"
   # The gate suite used to sit at the tail of `budlum`, after Format, Clippy and Test.
   # GitHub Actions skips every step after the first failure of a job, and run 50
@@ -802,6 +799,7 @@ jobs:
             bud-proto-is-total \
             no-numbered-bud \
             bud-params-from-genesis \
+            no-legacy-signature-names \
             no-legacy-storage \
             no-private-blob-store \
             module-contract \
@@ -838,6 +836,7 @@ jobs:
             bud-proto-is-total \
             no-numbered-bud \
             bud-params-from-genesis \
+            no-legacy-signature-names \
             no-legacy-storage \
             no-private-blob-store \
             module-contract \

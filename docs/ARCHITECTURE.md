@@ -653,7 +653,7 @@ flowchart TD
     Seed --> SpendSecret[derive_spend_secret seed // commitment -> u64]
     Seed --> Blinding[derive_blinding seed // counter -> u64]
     Seed --> ViewKey[derive_view_key seed // 0xVIEW -> 32 bytes]
-    SpendSecret --> Nullifier[Poseidon2 secret DOMAIN_NULLIFIER]
+    SpendSecret --> Nullifier[Poseidon secret DOMAIN_NULLIFIER]
     Blinding --> Commit[Poseidon3 amount blinding recipient_tag]
   end
 
@@ -1061,7 +1061,7 @@ flowchart LR
   Derive --> Note[PrivateNoteInput / PrivateNoteOutput]
   Note --> Commit[PrivacyCommit opcode -> Poseidon3]
   Commit --> Reg[L1NoteRegistry live_commitments]
-  Note --> Null[NullifierCheck opcode -> Poseidon2]
+  Note --> Null[NullifierCheck opcode -> Poseidon]
   Null --> Spent[spent_nullifiers set]
   Reg --> Transfer[PrivateTransferSubmit tx]
   Transfer --> Verify[SumConservation opcode]

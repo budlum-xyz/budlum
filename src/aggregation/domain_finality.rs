@@ -12,8 +12,8 @@
 //! ```text
 //! Claim::Prog {
 //!     program_hash: domain_transition_program_hash,
-//!     input_hash:   Poseidon256("BDLM_DOM_TRANS_IN_V1",  domain_id, domain_chain_id, prev_height, prev_state_root),
-//!     output_hash:  Poseidon256("BDLM_DOM_TRANS_OUT_V1", domain_id, domain_chain_id, new_height, parent_block_hash, block_hash, state_root, tx_root, event_root, timestamp_ms),
+//!     input_hash:   PoseidonDigest4("BDLM_DOM_TRANS_IN_V1",  domain_id, domain_chain_id, prev_height, prev_state_root),
+//!     output_hash:  PoseidonDigest4("BDLM_DOM_TRANS_OUT_V1", domain_id, domain_chain_id, new_height, parent_block_hash, block_hash, state_root, tx_root, event_root, timestamp_ms),
 //! }
 //! ```
 //!

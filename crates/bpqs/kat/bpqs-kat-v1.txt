@@ -11,4 +11,3 @@
 # sig_digest is SHA3-256 over the wire sketch (epoch_le || randomizer || LEN chains || path).
 backend=sha3-256 root=4c8d13c5a4898ba985ac46befeb7fced4a92dfca9125209fb7eba4a4503da763 sig_digest=5d7401700ab4ffdbf2ed2795ef33e3e8e80663360aa43549ed362b281753cb96
 backend=shake256 root=edefec721f91617ab509bedb9028e704a15bae85f1ae3393f5a682a70a6099d6 sig_digest=ed85aae3bc8d201821a6a2b63ad5c13bd7c5b999dd8fc3955da3aef67c670353
-backend=poseidon2-goldilocks-16 root=595565a34a69b873c4d1d98a679199dd5616af200cb23ea87d9f9396acd23a68 sig_digest=b6930027189185fa70bacd5c284c5deb844b0a29a5ffa19cf83b2e5790d18dd1

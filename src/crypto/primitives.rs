@@ -1558,7 +1558,7 @@ fn bls_rejects_zero_scalar_and_identity_points() {
 
 /// Regression tests for retired signature profiles and the still-supported
 /// context table. There is deliberately no signing fixture for a retired scheme.
-#[cfg(all(test, feature = "pq-ml-dsa"))]
+#[cfg(test)]
 mod disabled_signature_profile_tests {
     use crate::crypto::{ctx, pq, primitives::DisabledSignatureProfile, scheme::SchemeId};
 

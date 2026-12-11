@@ -1,15 +1,13 @@
-//! 256-bit four-limb Goldilocks digest (`Digest4`) and suite-tagged commitments
-//! for `note-packing` V2 ( Step 1, KP-2 `no_64bit_commitments`, KP-5
-//! `commitments_carry_hash_suite`).
-//!
-//! WIRING: unwired - staged for  Digest4 V2 activation.
+//! 256-bit four-limb Goldilocks digest (`Digest4`) and hash-tagged commitments
+//! for `note-packing` V2. A V2 commitment is never a 64-bit single limb and
+//! always names the hash it was computed with.
 
 use crate::{is_canonical_field, NoteHash};
 
-/// Canonical hash suite identifier carried alongside V2 commitments.
+/// The hash function a V2 commitment was computed with, carried as its first byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum HashSuiteId {
+pub enum CommitmentHash {
     /// Goldilocks width-12 Poseidon (`POSEIDON_G12_V1`).
     PoseidonG12V1 = 0x01,
     /// NIST FIPS 202 SHA3-256 (`SHA3_256_V1`).
@@ -18,8 +16,8 @@ pub enum HashSuiteId {
     Blake3_256V1 = 0x03,
 }
 
-impl HashSuiteId {
-    /// Wire byte for this hash suite.
+impl CommitmentHash {
+    /// Wire byte for this hash.
     ///
     /// WIRING: exposed for BudZero V2 commitment encoders and wallet consent records.
     #[must_use]
@@ -27,7 +25,7 @@ impl HashSuiteId {
         self as u8
     }
 
-    /// Decode a hash suite tag, refusing unknown or zero suite bytes.
+    /// Decode a hash tag, refusing unknown or zero tag bytes.
     ///
     /// WIRING: exposed for BudZero V2 commitment decoders and wallet consent records.
     #[must_use]
@@ -42,7 +40,7 @@ impl HashSuiteId {
 }
 
 /// Four canonical Goldilocks field elements (`4 * 64 = 256` bits), replacing
-/// 64-bit single-limb commitments ( Step 1 / KP-2).
+/// 64-bit single-limb commitments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Digest4([u64; 4]);
 
@@ -122,16 +120,16 @@ impl Digest4 {
     }
 }
 
-/// 33-byte suite-tagged V2 commitment (`[suite_id, digest[0..32]]`, KP-5).
+/// 33-byte hash-tagged V2 commitment (`[hash_tag, digest[0..32]]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SuiteTaggedCommitment {
-    pub suite: HashSuiteId,
+pub struct HashTaggedCommitment {
+    pub hash: CommitmentHash,
     pub digest: NoteHash,
 }
 
-impl SuiteTaggedCommitment {
+impl HashTaggedCommitment {
     /// Build a Poseidon G12 V2 commitment from a canonical `Digest4`, refusing
-    /// all-zero and 64-bit single-limb truncated digests (`KP-2`).
+    /// all-zero and 64-bit single-limb truncated digests.
     ///
     /// WIRING: exposed for V2 privacy note and consent commitment producers.
     #[must_use]
@@ -142,44 +140,44 @@ impl SuiteTaggedCommitment {
             return None;
         }
         Some(Self {
-            suite: HashSuiteId::PoseidonG12V1,
+            hash: CommitmentHash::PoseidonG12V1,
             digest: d.to_bytes(),
         })
     }
 
-    /// Encode as `[suite_byte, digest[0..32]]`.
+    /// Encode as `[hash_tag, digest[0..32]]`.
     ///
     /// WIRING: exposed for V2 wire encoding.
     #[must_use]
     pub fn encode(&self) -> [u8; 33] {
         let mut out = [0u8; 33];
-        out[0] = self.suite.as_byte();
+        out[0] = self.hash.as_byte();
         out[1..].copy_from_slice(&self.digest);
         out
     }
 
-    /// Decode `[suite_byte, digest[0..32]]`, refusing all-zero or 64-bit
-    /// zero-padded V1 truncated commitments across every suite and validating
-    /// canonical Goldilocks limbs when `suite == PoseidonG12V1`.
+    /// Decode `[hash_tag, digest[0..32]]`, refusing all-zero or 64-bit
+    /// zero-padded V1 truncated commitments under every hash and validating
+    /// canonical Goldilocks limbs when `hash == PoseidonG12V1`.
     ///
     /// WIRING: exposed for V2 wire decoding.
     #[must_use]
     pub fn decode(raw: &[u8; 33]) -> Option<Self> {
-        let suite = HashSuiteId::from_byte(raw[0])?;
+        let hash = CommitmentHash::from_byte(raw[0])?;
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&raw[1..]);
         // Refuse both all-zero commitments and 64-bit single-limb zero-padded
-        // commitments (`digest[8..32] == 0`) regardless of suite tag (`KP-2`).
+        // commitments (`digest[8..32] == 0`) regardless of the hash tag.
         if digest[8..].iter().all(|&b| b == 0) {
             return None;
         }
-        if matches!(suite, HashSuiteId::PoseidonG12V1) {
+        if matches!(hash, CommitmentHash::PoseidonG12V1) {
             let d4 = Digest4::from_bytes_checked(&digest)?;
             if d4.is_single_limb_truncated() {
                 return None;
             }
         }
-        Some(Self { suite, digest })
+        Some(Self { hash, digest })
     }
 }
 
@@ -201,19 +199,19 @@ mod tests {
     }
 
     #[test]
-    fn suite_tagged_commitment_enforces_suite_and_no_64bit_truncation() {
+    fn hash_tagged_commitment_enforces_hash_and_no_64bit_truncation() {
         let truncated = Digest4::try_new([42, 0, 0, 0]).unwrap();
         assert!(truncated.is_single_limb_truncated());
-        assert!(SuiteTaggedCommitment::from_poseidon_digest4(truncated).is_none());
+        assert!(HashTaggedCommitment::from_poseidon_digest4(truncated).is_none());
 
         let full = Digest4::try_new([42, 7, 9, 13]).unwrap();
-        let tagged = SuiteTaggedCommitment::from_poseidon_digest4(full).unwrap();
+        let tagged = HashTaggedCommitment::from_poseidon_digest4(full).unwrap();
         let wire = tagged.encode();
-        assert_eq!(wire[0], HashSuiteId::PoseidonG12V1.as_byte());
-        assert_eq!(SuiteTaggedCommitment::decode(&wire), Some(tagged));
+        assert_eq!(wire[0], CommitmentHash::PoseidonG12V1.as_byte());
+        assert_eq!(HashTaggedCommitment::decode(&wire), Some(tagged));
 
-        let mut unknown_suite = wire;
-        unknown_suite[0] = 0xFF;
-        assert_eq!(SuiteTaggedCommitment::decode(&unknown_suite), None);
+        let mut unknown_hash = wire;
+        unknown_hash[0] = 0xFF;
+        assert_eq!(HashTaggedCommitment::decode(&unknown_hash), None);
     }
 }

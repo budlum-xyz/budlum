@@ -821,7 +821,7 @@ impl Vm {
             //
             // NullifierCheck (0x21):
             //   Claimed_nullifier = rs1, secret = rs2
-            //   Rd = 1 iff Poseidon2(secret, DOMAIN_NULLIFIER) == claimed_nullifier
+            //   Rd = 1 iff Poseidon(secret, DOMAIN_NULLIFIER) == claimed_nullifier
             //   (Spent set membership is on the NoteRegistry side; the VM proves the ownership binding.)
             //
             // SumConservation (0x22):

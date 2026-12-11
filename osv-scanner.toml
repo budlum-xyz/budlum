@@ -56,8 +56,8 @@ reason = "paste unmaintained (a maintenance warning, not a vulnerability); a pro
 
 
 # 2026-10-26: the three pqcrypto records (RUSTSEC-2024-0380, RUSTSEC-2026-0162,
-# RUSTSEC-2026-0163) were DELETED with the crates they described. The legacy Dilithium5
-# path (PQClean) is gone; ML-DSA comes from RustCrypto `ml-dsa` and `libcrux-ml-dsa`.
+# RUSTSEC-2026-0163) were DELETED with the crates they described. The PQClean
+# path is gone; ML-DSA comes from RustCrypto `ml-dsa` and `libcrux-ml-dsa`.
 
 # 2026-08-18: CI red roots (repository-wide transitive findings).
 # 2026-08-28: lru via rqrr (transitive). rqrr 0.9 -> 0.10.1 moved lru to 0.16.4,

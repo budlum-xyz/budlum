@@ -1,15 +1,10 @@
-//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, hidden m-of-n
-//! multisig program accounts (`Account.auth_program_hash`), and domain
-//! state-transition finality through `ClaimedDomainFinalityAdapter`.
+//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, program accounts
+//! (`Account.auth_program_hash`), and domain state-transition finality
+//! through `ClaimedDomainFinalityAdapter`.
 
 use zeroize::Zeroizing;
 
 use crate::aggregation::backend::{AggBackend, TickCtx};
-use crate::aggregation::chain::{
-    account_claim_for, check_block_with_backend, claim_program_auth, claim_signature,
-    settlement_of_with_accounts,
-};
-use crate::aggregation::claim::Claim;
 use crate::aggregation::domain_finality::{
     compile_domain_transition, derive_transition_state_root, domain_transition_claim,
     prove_domain_transition, ClaimedDomainFinalityAdapter, TAG_DOMAIN_TRANSITION_IN,
@@ -17,20 +12,15 @@ use crate::aggregation::domain_finality::{
 };
 use crate::aggregation::frame::FrameLimits;
 use crate::aggregation::hash::{
-    auth_ok, TAG_AGG_MERGE, TAG_AGG_TICK, TAG_CLAIM, TAG_CLAIM_ROOT, TAG_FRAME, TAG_OBJECT,
+    TAG_AGG_MERGE, TAG_AGG_TICK, TAG_CLAIM, TAG_CLAIM_ROOT, TAG_FRAME, TAG_OBJECT,
 };
-use crate::aggregation::object::{derive_claim, ObjectError};
+use crate::aggregation::object::derive_claim;
 use crate::aggregation::params::{AggMode, AggParams};
 use crate::aggregation::pool::PoolItem;
-use crate::aggregation::programs::hidden_multisig::{
-    prove_hidden_multisig_auth, prove_hidden_multisig_with_witnesses, HiddenMultisigPolicy,
-    MemberSignatureWitness,
-};
 use crate::aggregation::programs::prog_claim::{verify_vm_proof, ProgClaimError, StarkProofObject};
 use crate::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
-use crate::core::account::{Account, AccountState};
+use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::block::Block;
 use crate::core::transaction::Transaction;
 use crate::crypto::primitives::WalletKeyPair;
 use crate::crypto::scheme::SchemeStatusRegistry;
@@ -87,218 +77,6 @@ fn test_commitment(height: u64, state_root: Hash32) -> DomainCommitment {
         echo_opening: None,
         delivered: Vec::new(),
     }
-}
-
-#[test]
-fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_policy() {
-    let registry = SchemeStatusRegistry::genesis();
-    let params = AggParams {
-        mode: AggMode::On,
-        ..AggParams::default()
-    };
-    let backend = StarkBackend::new(
-        registry.clone(),
-        FrameLimits::from(&params),
-        STARK_PARAMETER_SET,
-    );
-
-    // Hidden 2-of-3 multisig policy (never published on chain).
-    let policy = HiddenMultisigPolicy::new(2, vec![11_111, 22_222, 33_333], 99_991)
-        .expect("valid 2-of-3 policy");
-    let compiled = policy.compile().expect("compile hidden multisig");
-
-    let prog_addr = Address::from([0x77; 32]);
-    let recipient = Address::from([0x88; 32]);
-
-    // Verify Account.auth_program_hash commits into state_root without perturbing
-    // accounts that keep auth_program_hash == None.
-    let mut state_without = AccountState::new();
-    state_without
-        .accounts
-        .insert(prog_addr, Account::with_balance(prog_addr, 10_000_000));
-    let root_without = state_without.calculate_state_root();
-
-    let mut state = AccountState::new();
-    state.accounts.insert(
-        prog_addr,
-        Account::with_auth_program(prog_addr, 10_000_000, compiled.program_hash),
-    );
-    let root_with = state.calculate_state_root();
-    assert_ne!(root_without, root_with);
-    assert_eq!(
-        state.auth_program_hash(&prog_addr),
-        Some(compiled.program_hash)
-    );
-
-    // Construct a transfer from the hidden-multisig program account.
-    let mut raw_tx = Transaction::new(prog_addr, recipient, 1_000, Vec::new());
-    raw_tx.fee = 100_000;
-    raw_tx.nonce = 0;
-    raw_tx.chain_id = CHAIN_ID;
-    let msg_hash = raw_tx.signing_hash();
-
-    // Negative guest checks before generating the valid proof.
-    // 1. Duplicate signer index (0, 0) must abort guest Assert.
-    let s0 = policy.sign_as(0, &msg_hash).expect("sign 0");
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 2. Unordered indices (2, 0) must abort guest Assert.
-    let s2 = policy.sign_as(2, &msg_hash).expect("sign 2");
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s2, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 3. Forged signature scalar must abort guest Assert.
-    let forged = MemberSignatureWitness {
-        signature: s2.signature ^ 1,
-        ..s2
-    };
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, forged],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-
-    // Valid hidden 2-of-3 STARK proof using signers {0, 2}.
-    let (prog_again, stark_obj) = prove_hidden_multisig_auth(&policy, &[0, 2], msg_hash, DOMAIN)
-        .expect("hidden 2-of-3 proves");
-    assert_eq!(prog_again.program_hash, compiled.program_hash);
-
-    // Tamper checks on verify_vm_proof:
-    // Cross-domain replay must be refused.
-    assert_eq!(
-        verify_vm_proof(DOMAIN + 1, &stark_obj),
-        Err(ObjectError::Invalid)
-    );
-    // Tampering output_hash away from AUTH_OK must be refused.
-    let mut bad_out = stark_obj.clone();
-    bad_out.output_hash[0] ^= 0x01;
-    assert_eq!(verify_vm_proof(DOMAIN, &bad_out), Err(ObjectError::Invalid));
-
-    // Convert into claimed tx + ObjectKind::StarkProof envelope.
-    let (claimed_tx, prog_env) =
-        claim_program_auth(&raw_tx, compiled.program_hash, &stark_obj).expect("claim_program_auth");
-    assert!(claimed_tx.signature.is_none());
-    assert!(claimed_tx.signer_public_key.is_empty());
-
-    // Verify derive_claim produces the exact Phase 4 program-account claim.
-    let derived = derive_claim(&registry, &prog_env).expect("derive_claim StarkProof");
-    let expected_claim =
-        account_claim_for(&claimed_tx, Some(compiled.program_hash)).expect("program account claim");
-    assert_eq!(
-        expected_claim,
-        Claim::Prog {
-            program_hash: compiled.program_hash,
-            input_hash: msg_hash,
-            output_hash: auth_ok(),
-        }
-    );
-    assert_eq!(derived, expected_claim);
-
-    // Also include a standard ML-DSA-87 V5 transaction in the same block,
-    // proving heterogeneous Sig + Prog aggregation into one MasterProof.
-    let kp = WalletKeyPair::generate();
-    let mut sig_tx = Transaction::new(kp.address(), recipient, 500, Vec::new());
-    sig_tx.fee = 100_000;
-    sig_tx.nonce = 0;
-    sig_tx.chain_id = CHAIN_ID;
-    sig_tx.sign_v5(&kp);
-    let (claimed_sig_tx, sig_env) = claim_signature(&sig_tx).expect("claim_signature");
-    let sig_claim = derive_claim(&registry, &sig_env).expect("derive sig claim");
-
-    let prog_tick = backend
-        .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA1; 32])).expect("ctx 1"),
-            &[PoolItem {
-                envelope: prog_env,
-                claim: derived,
-            }],
-        )
-        .expect("prog tick proves");
-    let sig_tick = backend
-        .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA2; 32])).expect("ctx 2"),
-            &[PoolItem {
-                envelope: sig_env,
-                claim: sig_claim,
-            }],
-        )
-        .expect("sig tick proves");
-
-    let merged_proof = backend
-        .prove_merge(&prog_tick, &sig_tick)
-        .expect("merge prog + sig ticks");
-    let master =
-        crate::aggregation::frame::ClaimFrame::combine(&prog_tick, &sig_tick, merged_proof)
-            .expect("combine frames");
-    assert!(master.proof.len() <= params.max_proof_bytes);
-    backend
-        .verify(&master, DOMAIN)
-        .expect("heterogeneous MasterProof verifies");
-
-    // Bond both segment aggregators above the Devnet validator floor before
-    // consensus block validation.
-    let agg_floor = state.validator_stake_floor(CHAIN_ID);
-    for seg in &master.segments {
-        state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
-    }
-
-    // Build block and validate against AccountState (resolving auth_program_hash).
-    let mut block = Block::new_with_chain_id(
-        1,
-        "0".repeat(64),
-        vec![claimed_tx.clone(), claimed_sig_tx],
-        CHAIN_ID,
-    );
-    block.frame_hash = Some(master.hash(DOMAIN).expect("frame hash"));
-    block.claim_frame = Some(master);
-
-    check_block_with_backend(&params, &registry, Some(&state), &block, &backend)
-        .expect("block with hidden-multisig program account passes all 10 rules");
-    let settlement =
-        settlement_of_with_accounts(&params, Some(&state), &block).expect("settlement succeeds");
-    assert_eq!(settlement.failed, vec![false, false]);
-    state
-        .validate_claimed_transaction(&claimed_tx)
-        .expect("claimed program tx validates against AccountState");
-
-    // Block rule 6 negative check: if the account's registered auth_program_hash
-    // differs, the exact same block MUST be refused.
-    let mut wrong_prog_state = state.clone();
-    wrong_prog_state.set_auth_program_hash(&prog_addr, Some([0xFF; 32]));
-    assert!(check_block_with_backend(
-        &params,
-        &registry,
-        Some(&wrong_prog_state),
-        &block,
-        &backend
-    )
-    .is_err());
 }
 
 #[test]

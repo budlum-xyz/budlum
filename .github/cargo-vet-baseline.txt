@@ -27,7 +27,7 @@
 # inflated by "imports not fetched yet", it shows the real audit debt.
 #
 # Debt paydown priority (the crypto/FFI surface first):
-#   ring, pqcrypto-dilithium, cryptoki, bls12_381, aes-gcm, chacha20
+#   ring, cryptoki, bls12_381, aes-gcm, chacha20
 #
 # 2026-11-19: 409 -> 405. Dropping the unused default feature of a
 # serialization dependency removed a fixed-capacity collection crate and its

@@ -92,12 +92,9 @@ allow-git = []
 # as an artifact. The job came back green and not a single advisory name appeared
 # in the log.
 #
-# Somut bedeli: RUSTSEC-2024-0380 (`pqcrypto-dilithium` - `pqcrypto-mldsa`
-# was superseded by) sits on the mainnet default PQ signature path. The decision
-# was made and is recorded with its reason in `osv-scanner.toml`; even so
-# it never appeared on the cargo audit side in any run. Of the two tools scanning the
-# same tree only one result was readable - the visibility the "warn, no fail" decision
-# rested on stood on one leg.
+# The cost of that gap: an unmaintained crate on a signature path was recorded
+# in `osv-scanner.toml` and never appeared on the cargo audit side in any run.
+# Of the two tools scanning the same tree only one result was readable.
 #
 # the `audit-deps` tool (xtask/tools) now prints the raw output of both lockfiles into the log and summarises the
 # RUSTSEC identifiers it saw in a single list. The justification for this line holds only as long

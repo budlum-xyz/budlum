@@ -1,22 +1,17 @@
-//! Backend differential battery (milestone M2): the *same* construction run
-//! under three hash families - the canonical SHAKE-256, the SHA3-256
-//! cross-check and the research-only Poseidon2-Goldilocks-16. If a behavior binds the scheme (roundtrip, tamper
-//! refusal, epoch refusal, quota refusal), it must bind under every backend;
-//! if a behavior binds the hash family (digests), it must differ across
-//! backends. That two-sentence contract is the whole differential argument
-//! an auditor has to check before trusting the Poseidon swap, spelled out in
-//! the 2026-09-19 decision record as the planned SHAKE-256 cross-reference.
+//! Backend differential battery: the *same* construction run under two
+//! FIPS 202 members - the canonical SHAKE-256 and the SHA3-256 cross-check.
+//! If a behavior binds the scheme (roundtrip, tamper refusal, epoch refusal,
+//! quota refusal), it must bind under both backends; if a behavior binds the
+//! hash function (digests), it must differ across them.
 //!
 //! Frozen known-answer section: the KAT digests below are pinned against
-//! `kat/bpqs-kat-v1.txt`; regeneration is a deliberate, reviewable edit (run
-//! the ignored `kat_file_regenerates_identically` test's writer mode and
-//! paste), never a background recompute.
+//! `kat/bpqs-kat-v1.txt`; regeneration is a deliberate, reviewable edit,
+//! never a background recompute.
 
 use crate::epoch::EpochWindow;
 use crate::error::BpqsError;
 use crate::hash::{BpqsHash, Sha3_256Hash};
 use crate::params::{BpqsParams, ParamsTestFast};
-use crate::poseidon2::Poseidon2GoldilocksHash;
 use crate::shake256::Shake256Hash;
 use crate::sign::{keygen_root, verify_at_height, BpqsSignature, BpqsSigner};
 
@@ -213,12 +208,11 @@ macro_rules! backend_battery {
 
 backend_battery!(sha3_battery, Sha3_256Hash);
 backend_battery!(shake_battery, Shake256Hash);
-backend_battery!(poseidon_battery, Poseidon2GoldilocksHash);
 
 #[test]
-fn the_canonical_backend_is_shake256_and_not_poseidon2() {
-    // the canonical label names the FIPS 202 member. The alias must
-    // compute exactly SHAKE-256, and it must not be the algebraic backend.
+fn the_canonical_backend_is_shake256() {
+    // The canonical label names the FIPS 202 XOF member. The alias must
+    // compute exactly SHAKE-256 and must not be the SHA3-256 cross-check.
     let framed: [&[u8]; 2] = [&[0u8; 16], b"x"];
     let canonical = crate::CanonicalHash::digest32(crate::domains::MESSAGE_BIND_V1, &framed);
     assert_eq!(
@@ -227,20 +221,17 @@ fn the_canonical_backend_is_shake256_and_not_poseidon2() {
     );
     assert_ne!(
         canonical,
-        Poseidon2GoldilocksHash::digest32(crate::domains::MESSAGE_BIND_V1, &framed)
+        Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &framed)
     );
 }
 
 #[test]
-fn backends_are_three_distinct_functions() {
-    // One framing, one payload, three different digests: proves the battery
-    // above is not comparing one function to itself under three names.
+fn backends_are_two_distinct_functions() {
+    // One framing, one payload, two different digests: proves the battery
+    // above is not comparing one function to itself under two names.
     let a = Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &[&[0u8; 16], b"x"]);
     let b = Shake256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &[&[0u8; 16], b"x"]);
-    let c = Poseidon2GoldilocksHash::digest32(crate::domains::MESSAGE_BIND_V1, &[&[0u8; 16], b"x"]);
     assert_ne!(a, b);
-    assert_ne!(b, c);
-    assert_ne!(a, c);
 }
 
 /// Canonical wire sketch (shared with `tests.rs`'s size contract): epoch,
@@ -282,7 +273,7 @@ fn to_hex(bytes: &[u8]) -> alloc::string::String {
     bytes.iter().map(|b| alloc::format!("{b:02x}")).collect()
 }
 
-const KAT_ROWS: [KatRow; 3] = [
+const KAT_ROWS: [KatRow; 2] = [
     KatRow {
         backend: "sha3-256",
         root_hex: "4c8d13c5a4898ba985ac46befeb7fced4a92dfca9125209fb7eba4a4503da763",
@@ -292,11 +283,6 @@ const KAT_ROWS: [KatRow; 3] = [
         backend: "shake256",
         root_hex: "edefec721f91617ab509bedb9028e704a15bae85f1ae3393f5a682a70a6099d6",
         sig_digest_hex: "ed85aae3bc8d201821a6a2b63ad5c13bd7c5b999dd8fc3955da3aef67c670353",
-    },
-    KatRow {
-        backend: "poseidon2-goldilocks-16",
-        root_hex: "595565a34a69b873c4d1d98a679199dd5616af200cb23ea87d9f9396acd23a68",
-        sig_digest_hex: "b6930027189185fa70bacd5c284c5deb844b0a29a5ffa19cf83b2e5790d18dd1",
     },
 ];
 
@@ -313,11 +299,8 @@ fn kat_compute<H: BpqsHash>() -> ([u8; 32], [u8; 32]) {
 
 #[test]
 fn kat_rows_are_frozen() {
-    let computed: [([u8; 32], [u8; 32]); 3] = [
-        kat_compute::<Sha3_256Hash>(),
-        kat_compute::<Shake256Hash>(),
-        kat_compute::<Poseidon2GoldilocksHash>(),
-    ];
+    let computed: [([u8; 32], [u8; 32]); 2] =
+        [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     for (row, (root, sig_digest)) in KAT_ROWS.iter().zip(computed.iter()) {
         assert_eq!(
             hx32(row.root_hex),
@@ -341,11 +324,8 @@ fn kat_rows_are_frozen() {
 #[test]
 #[ignore = "KAT writer: runs on demand, not in the battery"]
 fn kat_file_writer() {
-    let rows: [([u8; 32], [u8; 32]); 3] = [
-        kat_compute::<Sha3_256Hash>(),
-        kat_compute::<Shake256Hash>(),
-        kat_compute::<Poseidon2GoldilocksHash>(),
-    ];
+    let rows: [([u8; 32], [u8; 32]); 2] =
+        [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     std::println!("# Budlum-BPQS known-answer vectors v1 (milestone M2, 2026-09-22;");
     std::println!("#       regenerated 2026-12-06 for the BPQS-2 forward-secure seed chain)");
     std::println!("# construction: epoch-chained Winternitz (one-time per epoch, q_max=1,");
@@ -372,11 +352,8 @@ fn kat_file_writer() {
 #[test]
 fn kat_file_matches_computation() {
     let body = include_str!("../kat/bpqs-kat-v1.txt");
-    let rows: [([u8; 32], [u8; 32]); 3] = [
-        kat_compute::<Sha3_256Hash>(),
-        kat_compute::<Shake256Hash>(),
-        kat_compute::<Poseidon2GoldilocksHash>(),
-    ];
+    let rows: [([u8; 32], [u8; 32]); 2] =
+        [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     let mut found = 0usize;
     for (name, (root, sig_digest)) in KAT_ROWS.iter().zip(rows.iter()) {
         let needle = alloc::format!(
@@ -393,55 +370,5 @@ fn kat_file_matches_computation() {
         );
         found += 1;
     }
-    assert_eq!(found, 3, "every backend row must appear exactly once");
-}
-
-#[test]
-fn permutation_level_kat_is_pinned_from_outside_the_backend_module() {
-    // Second KAT layer, deliberate: the sponge-level rows above pin the
-    // construction; this pins the permutation itself from OUTSIDE its
-    // defining file, so a refactor that silently swaps the arithmetic (or a
-    // lane order) is caught by a caller, not only by the module's own unit
-    // tests. Verbatim p3 width-16 vector, duplicated on purpose.
-    let mut state: [u64; 16] = [
-        0x4d3f967fab9d4979,
-        0x57e1fba55677697e,
-        0x57429a86e75a3774,
-        0x31d379f3a592b5eb,
-        0x497232e1b648e3f1,
-        0x325a7db57173c39e,
-        0xa802252d78bee916,
-        0x8920f55e154adef8,
-        0xa1225bc9c7913658,
-        0xd687be5097ffd038,
-        0x89f514ef0c913e48,
-        0x21fd4a9cf548cd84,
-        0x570a1586ada436ff,
-        0x46bfbf38ccd740ae,
-        0x23651b3f3ab26484,
-        0xe90f3b02127fa552,
-    ];
-    let expected: [u64; 16] = [
-        0xf0f7717837c7032a,
-        0xf12fbcc838feb15b,
-        0xd8661f6fa4165ad8,
-        0x351cdc546760d1a9,
-        0x99474334bf02445f,
-        0x46fc4e9ceb376d6a,
-        0x4601808321fcd920,
-        0xc58bfd0342dc60df,
-        0xb7f3acd43f3c029c,
-        0x5c7afa6a6997dfc5,
-        0xecbef8b82906c887,
-        0xd490e3b4e945d87c,
-        0x31866766b83ebe0b,
-        0xb32d52f6e7a5bea2,
-        0x9522431667b3c5f9,
-        0xeaf5638a69518f65,
-    ];
-    crate::poseidon2::permute16(&mut state);
-    assert_eq!(
-        state, expected,
-        "permutation-level KAT drifted (external caller)"
-    );
+    assert_eq!(found, 2, "every backend row must appear exactly once");
 }
