@@ -316,9 +316,6 @@ fn verify_in_role(
     if scheme == SchemeId::SLH_DSA_SHAKE_256S {
         return slh_verdict(slh_shake_256s::verify(public_key, message, ctx, signature)?);
     }
-    if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-        return slh_verdict(slh_shake_128s::verify(public_key, message, ctx, signature)?);
-    }
     Err(PqError::Unsupported(scheme))
 }
 
@@ -520,9 +517,6 @@ pub fn slh_dsa_seed_len(scheme: SchemeId) -> Result<usize, PqError> {
     if scheme == SchemeId::SLH_DSA_SHAKE_256S {
         return Ok(slh_shake_256s::SEED_LEN);
     }
-    if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-        return Ok(slh_shake_128s::SEED_LEN);
-    }
     Err(PqError::Unsupported(scheme))
 }
 
@@ -534,9 +528,6 @@ pub fn slh_dsa_seed_len(scheme: SchemeId) -> Result<usize, PqError> {
 pub fn slh_dsa_public_key(scheme: SchemeId, seed: &[u8]) -> Result<Vec<u8>, PqError> {
     if scheme == SchemeId::SLH_DSA_SHAKE_256S {
         return slh_shake_256s::public_key(seed);
-    }
-    if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-        return slh_shake_128s::public_key(seed);
     }
     Err(PqError::Unsupported(scheme))
 }
@@ -558,9 +549,6 @@ pub fn slh_dsa_sign(
     check_context(ctx)?;
     if scheme == SchemeId::SLH_DSA_SHAKE_256S {
         return slh_shake_256s::sign(seed, message, ctx, rnd);
-    }
-    if scheme == SchemeId::SLH_DSA_SHAKE_128S {
-        return slh_shake_128s::sign(seed, message, ctx, rnd);
     }
     Err(PqError::Unsupported(scheme))
 }
@@ -672,7 +660,7 @@ ml_dsa_set!(
 
 /// SLH-DSA for one parameter set.
 macro_rules! slh_dsa_set {
-    ($module:ident, $param:ty, $n:expr) => {
+    ($module:ident, $param:ty, $n:expr, $scheme:expr) => {
         mod $module {
             use super::PqError;
             use slh_dsa::{Signature, SigningKey, VerifyingKey};
@@ -683,7 +671,7 @@ macro_rules! slh_dsa_set {
             fn key_from_seed(seed: &[u8]) -> Result<SigningKey<$param>, PqError> {
                 if seed.len() != SEED_LEN {
                     return Err(PqError::SeedLength {
-                        scheme: super::scheme_of_n($n),
+                        scheme: $scheme,
                         expected: SEED_LEN,
                         got: seed.len(),
                     });
@@ -734,17 +722,12 @@ macro_rules! slh_dsa_set {
     };
 }
 
-slh_dsa_set!(slh_shake_128s, slh_dsa::Shake128s, 16);
-slh_dsa_set!(slh_shake_256s, slh_dsa::Shake256s, 32);
-
-/// The scheme of an SLH-DSA parameter set by its `n`, for error messages.
-const fn scheme_of_n(n: usize) -> SchemeId {
-    if n == 16 {
-        SchemeId::SLH_DSA_SHAKE_128S
-    } else {
-        SchemeId::SLH_DSA_SHAKE_256S
-    }
-}
+slh_dsa_set!(
+    slh_shake_256s,
+    slh_dsa::Shake256s,
+    32,
+    super::SchemeId::SLH_DSA_SHAKE_256S
+);
 
 #[cfg(test)]
 mod tests {

@@ -4232,6 +4232,7 @@ impl AccountState {
         }
 
         self.epoch_index = self.epoch_index.saturating_add(1);
+        self.apply_due_scheme_cutoffs();
         self.last_epoch_time = current_timestamp as u64;
         tracing::info!("Epoch advanced to {}", self.epoch_index);
 
@@ -4770,6 +4771,75 @@ impl AccountState {
                     }
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
+            }
+            ProposalType::SchemeStep {
+                scheme,
+                to,
+                cutoff_epoch,
+            } => self.execute_scheme_step(proposal.id, *scheme, *to, *cutoff_epoch),
+        }
+    }
+
+    /// Carry out a passed scheme decision: an immediate step moves the
+    /// scheme now, a forward-dated one is written down for its epoch.
+    fn execute_scheme_step(&mut self, proposal_id: u64, scheme: u16, to: u8, cutoff: Option<u64>) {
+        let id = crate::crypto::scheme::SchemeId(scheme);
+        let Some(status) = crate::crypto::scheme::SchemeStatus::from_byte(to) else {
+            tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: status byte {to} names no status");
+            return;
+        };
+        match cutoff {
+            None => match self.scheme_step_by_decision(id, status) {
+                Ok(()) => tracing::info!(
+                    "Executing Governance: scheme 0x{scheme:04x} moved to {status:?}"
+                ),
+                Err(e) => tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: {e}"),
+            },
+            Some(cutoff_epoch) => {
+                self.governance.scheduled_scheme_cutoffs.insert(
+                    crate::core::governance::ScheduledSchemeCutoff {
+                        cutoff_epoch,
+                        scheme,
+                        to,
+                        proposal_id,
+                    },
+                );
+                tracing::info!(
+                    "Executing Governance: scheme 0x{scheme:04x} retires to {status:?} at epoch {cutoff_epoch}"
+                );
+            }
+        }
+    }
+
+    /// Apply every forward-dated scheme retirement whose epoch has come, in
+    /// cutoff order. A step the registry refuses (the scheme moved on in the
+    /// meantime) is dropped, never retried.
+    fn apply_due_scheme_cutoffs(&mut self) {
+        let epoch = self.epoch_index;
+        let due: Vec<crate::core::governance::ScheduledSchemeCutoff> = self
+            .governance
+            .scheduled_scheme_cutoffs
+            .iter()
+            .take_while(|c| c.cutoff_epoch <= epoch)
+            .copied()
+            .collect();
+        for cutoff in due {
+            self.governance.scheduled_scheme_cutoffs.remove(&cutoff);
+            let id = crate::crypto::scheme::SchemeId(cutoff.scheme);
+            let Some(status) = crate::crypto::scheme::SchemeStatus::from_byte(cutoff.to) else {
+                continue;
+            };
+            match self.scheme_retire_at_cutoff(id, status, cutoff.cutoff_epoch, epoch) {
+                Ok(()) => tracing::info!(
+                    "Scheme 0x{:04x} retired to {status:?} at its cutoff epoch {}",
+                    cutoff.scheme,
+                    cutoff.cutoff_epoch
+                ),
+                Err(e) => tracing::warn!(
+                    "Scheme cutoff for 0x{:04x} at epoch {} dropped: {e}",
+                    cutoff.scheme,
+                    cutoff.cutoff_epoch
+                ),
             }
         }
     }
@@ -5904,14 +5974,13 @@ impl AccountState {
     /// The body digest of the state root: every committed field, with the
     /// global header summary written as zeros. See
     /// [`Self::root_from_opening`].
-    /// Move a scheme one rung along its lifecycle because the Frost Alarm
-    /// accepted a proof in this block.
+    /// Retire a scheme one rung because the quantum canary alarm accepted a
+    /// proof in this block. The alarm never activates.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
+    /// forward or would activate.
     pub fn scheme_transition_from_alarm(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
@@ -5925,26 +5994,25 @@ impl AccountState {
     }
 
     /// Retire a scheme one rung under a forward-dated protocol decision. The
-    /// decision names its cutoff height when it is adopted; the step is
-    /// refused at any height below it, so a retirement never takes effect
+    /// decision names its cutoff epoch when it is adopted; the step is
+    /// refused at any epoch below it, so a retirement never takes effect
     /// early and no key or committee can bring it forward.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the cutoff has not been
     /// reached, the step is not one rung forward, or it would activate.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
     pub fn scheme_retire_at_cutoff(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
-        cutoff_height: u64,
-        height: u64,
+        cutoff_epoch: u64,
+        epoch: u64,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
-        if height < cutoff_height {
+        if epoch < cutoff_epoch {
             return Err(crate::crypto::scheme::SchemeError::BeforeCutoff {
-                cutoff_height,
-                height,
+                cutoff_epoch,
+                epoch,
             });
         }
         self.scheme_registry.transition_scheme(
@@ -5954,21 +6022,21 @@ impl AccountState {
         )
     }
 
-    /// Open a `Reserved` scheme by an ordinary governance decision. The only
-    /// step governance may take is `Reserved -> Active`.
+    /// Move a scheme one rung by a decision both lanes adopted.
     ///
     /// # Errors
     ///
-    /// [`crate::crypto::scheme::SchemeError`] when the scheme is not `Reserved`.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn scheme_activate_by_governance(
+    /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
+    /// forward or would disable the finality domain.
+    pub fn scheme_step_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
+        to: crate::crypto::scheme::SchemeStatus,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
         self.scheme_registry.transition_scheme(
             id,
-            crate::crypto::scheme::SchemeStatus::Active,
-            crate::crypto::scheme::TransitionSource::Governance,
+            to,
+            crate::crypto::scheme::TransitionSource::ProtocolDecision,
         )
     }
 

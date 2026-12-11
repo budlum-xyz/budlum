@@ -76,6 +76,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::PoaAddAdmin { .. }
         | ProposalType::PinExternalAnchor { .. }
         | ProposalType::InstallBridgeCeiling { .. }
+        | ProposalType::SchemeStep { .. }
         | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
@@ -391,6 +392,78 @@ pub enum ProposalType {
         content: crate::bud::ContentId,
         reason_hash: [u8; 32],
     },
+    /// Move a signature scheme one rung along its lifecycle
+    /// (`Reserved -> Active -> Deprecated -> Disabled`). `to` is the status
+    /// byte of [`crate::crypto::scheme::SchemeStatus`]. With `cutoff_epoch`
+    /// the step is a forward-dated retirement: it is written when the
+    /// proposal executes and takes effect at the start of that epoch, never
+    /// before; it must lie at least [`SCHEME_CUTOFF_MIN_LEAD_EPOCHS`] past the
+    /// epoch the proposal was opened in, and it never activates. The finality
+    /// domain can never be disabled.
+    SchemeStep {
+        scheme: u16,
+        to: u8,
+        cutoff_epoch: Option<u64>,
+    },
+}
+
+/// The least number of epochs between opening a forward-dated scheme
+/// retirement and its cutoff.
+pub const SCHEME_CUTOFF_MIN_LEAD_EPOCHS: u64 = 100;
+
+/// A forward-dated scheme retirement written by an executed decision and
+/// waiting for its epoch.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScheduledSchemeCutoff {
+    /// The epoch the step takes effect at.
+    pub cutoff_epoch: u64,
+    /// The scheme identifier.
+    pub scheme: u16,
+    /// The status byte the scheme moves to.
+    pub to: u8,
+    /// The proposal that wrote it.
+    pub proposal_id: u64,
+}
+
+/// Check a scheme step a proposal asks for, before the vote opens.
+///
+/// # Errors
+///
+/// A message naming the first rule the step breaks.
+pub fn validate_scheme_step(
+    scheme: u16,
+    to: u8,
+    cutoff_epoch: Option<u64>,
+    current_epoch: u64,
+) -> Result<(), String> {
+    use crate::crypto::scheme::{SchemeId, SchemeStatus};
+    let id = SchemeId(scheme);
+    if id.info().is_none() {
+        return Err(format!(
+            "SchemeStep: 0x{scheme:04x} has no row in the scheme table"
+        ));
+    }
+    let status = SchemeStatus::from_byte(to)
+        .ok_or_else(|| format!("SchemeStep: status byte {to} names no status"))?;
+    if matches!(status, SchemeStatus::Reserved | SchemeStatus::Burned) {
+        return Err(format!("SchemeStep: no step reaches {status:?}"));
+    }
+    crate::core::constitution::guard::check_scheme_step(id, status)
+        .map_err(|e| format!("SchemeStep: {e}"))?;
+    if let Some(cutoff) = cutoff_epoch {
+        if status == SchemeStatus::Active {
+            return Err("SchemeStep: a forward-dated cutoff never activates".into());
+        }
+        let earliest = current_epoch
+            .checked_add(SCHEME_CUTOFF_MIN_LEAD_EPOCHS)
+            .ok_or_else(|| "SchemeStep: cutoff epoch overflow".to_string())?;
+        if cutoff < earliest {
+            return Err(format!(
+                "SchemeStep: the cutoff must lie at least {SCHEME_CUTOFF_MIN_LEAD_EPOCHS} epochs ahead (epoch {earliest} or later, not {cutoff})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl ProposalType {
@@ -670,6 +743,11 @@ pub struct GovernanceState {
     /// validator more than once.
     #[serde(default)]
     pub consumed_slash_evidence: std::collections::BTreeSet<[u8; 32]>,
+    /// Forward-dated scheme retirements written by executed decisions,
+    /// ordered by cutoff epoch. Each is applied once, at the start of its
+    /// epoch.
+    #[serde(default)]
+    pub scheduled_scheme_cutoffs: std::collections::BTreeSet<ScheduledSchemeCutoff>,
 }
 
 mod proposer_epoch_count_as_seq {
@@ -736,6 +814,7 @@ impl GovernanceState {
             || self.constitution.has_non_default_updates()
             || !self.applied_domain_unfreezes.is_empty()
             || !self.consumed_slash_evidence.is_empty()
+            || !self.scheduled_scheme_cutoffs.is_empty()
     }
 
     #[must_use]
@@ -764,6 +843,16 @@ impl GovernanceState {
             hasher.update(b"consumed_slash_evidence_v1");
             for digest in &self.consumed_slash_evidence {
                 hasher.update(digest);
+            }
+        }
+        if !self.scheduled_scheme_cutoffs.is_empty() {
+            hasher.update(b"scheduled_scheme_cutoffs_v1");
+            hasher.update((self.scheduled_scheme_cutoffs.len() as u64).to_le_bytes());
+            for cutoff in &self.scheduled_scheme_cutoffs {
+                hasher.update(cutoff.cutoff_epoch.to_le_bytes());
+                hasher.update(cutoff.scheme.to_le_bytes());
+                hasher.update([cutoff.to]);
+                hasher.update(cutoff.proposal_id.to_le_bytes());
             }
         }
         hasher.finalize().into()
@@ -916,6 +1005,11 @@ impl GovernanceState {
                 crate::cross_domain::economic_guard::validate_policy(policy)
                     .map_err(|e| format!("InstallBridgeCeiling: {e}"))?;
             }
+            ProposalType::SchemeStep {
+                scheme,
+                to,
+                cutoff_epoch,
+            } => validate_scheme_step(*scheme, *to, *cutoff_epoch, current_epoch)?,
             _ => {}
         }
 
@@ -1159,6 +1253,7 @@ impl GovernanceState {
                 | ProposalType::FreezePoaAccount { .. }
                 | ProposalType::RecommitSegment { .. }
                 | ProposalType::TakedownContent { .. }
+                | ProposalType::SchemeStep { .. }
                 | ProposalType::UnfreezePoaAccount { .. } => None,
             };
             if let Some(a) = action {

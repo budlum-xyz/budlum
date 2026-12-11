@@ -1559,7 +1559,7 @@ mod disabled_signature_profile_tests {
 
     #[test]
     fn generic_disabled_profile_fails_closed() {
-        let profile = DisabledSignatureProfile::default();
+        let profile = DisabledSignatureProfile;
         assert!(profile.public_key_bytes().is_empty());
         assert!(profile.sign(ctx::TX_V9, b"m").is_err());
         assert!(DisabledSignatureProfile::from_bytes(&[], &[]).is_err());
