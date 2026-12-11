@@ -19,6 +19,8 @@ pub struct MigrationFeeSchedule {
 }
 
 impl MigrationFeeSchedule {
+    /// This constant is exposed for the tests in `src/execution/coordinator/foreign/foreign_tests.rs`, `src/execution/coordinator/migration/mod.rs`.
+    ///
     /// Default testnet chain schedule used when installing a migration in a UEL block.
     pub const TESTNET_DEFAULT: Self = Self {
         bgu_per_proof_node: 2_000,

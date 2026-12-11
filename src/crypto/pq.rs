@@ -467,6 +467,8 @@ pub fn validate_public_key(scheme: SchemeId, public_key: &[u8]) -> Result<(), Pq
 /// The seed length of an ML-DSA key (FIPS 204 `xi`).
 pub const ML_DSA_SEED_LEN: usize = 32;
 
+/// This function is exposed for the tests in `src/cross_domain/external/babylon_eots.rs`, `src/crypto/primitives.rs`.
+///
 /// Derive the encoded ML-DSA public key from a 32-byte seed.
 ///
 /// # Errors
@@ -639,6 +641,8 @@ macro_rules! ml_dsa_set {
             use super::PqError;
             use ml_dsa::signature::Keypair as _;
 
+            // This helper is exposed for the parent module, which runs both verifiers on
+            // every signature and refuses when they disagree.
             pub(super) fn rustcrypto_verify(
                 public_key: &[u8],
                 message: &[u8],
@@ -657,6 +661,7 @@ macro_rules! ml_dsa_set {
                 Ok(vk.verify_with_context(message, ctx, &sig))
             }
 
+            // This helper is exposed for the parent module: the second verifier of the pair.
             pub(super) fn libcrux_verify(
                 public_key: &[u8],
                 message: &[u8],
@@ -736,8 +741,11 @@ macro_rules! slh_dsa_set {
             use super::PqError;
             use slh_dsa::{Signature, SigningKey, VerifyingKey};
 
+            /// This constant is exposed for the parent module in this file, which
+            /// answers each scheme's seed length.
+            ///
             /// `sk_seed || sk_prf || pk_seed`.
-            pub(super) const SEED_LEN: usize = 3 * $n;
+            pub const SEED_LEN: usize = 3 * $n;
 
             fn key_from_seed(seed: &[u8]) -> Result<SigningKey<$param>, PqError> {
                 if seed.len() != SEED_LEN {

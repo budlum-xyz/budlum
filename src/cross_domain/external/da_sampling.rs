@@ -17,6 +17,8 @@
 //!    `col_roots_root`) so withheld shares cannot pass without breaking both axes.
 //! 4. **Stake-Weighted `> 2/3` Committee Attestation**: verifies Ed25519 (plus
 //!    optional paired disabled signature profile PQ) signatures over the DA header.
+//!
+//! WIRING: library - verify_da_fraud_proof: the dispute entry point for a DA committee that signed a badly encoded square; no settlement door accepts a DA fraud proof yet, and the door that does calls this check.
 
 use crate::cross_domain::external::selftest::{
     BytePatch, ExpectedRefusal, FaultProbe, RefusalKind,

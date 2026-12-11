@@ -56,15 +56,15 @@ pub const ZSTD_WINDOW_LOG: u32 = 23;
 pub const MAX_BLOCK_BYTES: u64 = 8 << 20;
 
 /// The level of the probe.
-pub const PROBE_LEVEL: i32 = 3;
+const PROBE_LEVEL: i32 = 3;
 /// The level of the stored candidate.
 pub const STORE_LEVEL: i32 = 19;
 /// The level of the sampled trial.
-pub const SAMPLE_LEVEL: i32 = 1;
+const SAMPLE_LEVEL: i32 = 1;
 /// The size of one sample of the sampled trial.
-pub const SAMPLE_BYTES: usize = 64 << 10;
+const SAMPLE_BYTES: usize = 64 << 10;
 /// The sampled trial keeps content raw above this ratio, in percent.
-pub const SAMPLE_RAW_PERCENT: u64 = 97;
+const SAMPLE_RAW_PERCENT: u64 = 97;
 
 /// The version byte of the block frame.
 /// The block frame's format version.
@@ -155,7 +155,7 @@ fn decode_stream(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec
 }
 
 /// One block of a frame: its codec, its content length and its payload.
-pub struct FrameBlock<'a> {
+struct FrameBlock<'a> {
     /// The block's codec.
     pub codec: CodecId,
     /// The block's content length.
@@ -171,7 +171,7 @@ pub struct FrameBlock<'a> {
 ///
 /// [`CodecError::Malformed`] for a frame that does not cover exactly
 /// `content_len` bytes in blocks of its declared size.
-pub fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>, CodecError> {
+fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>, CodecError> {
     let bad = |why: &str| CodecError::Malformed(format!("block frame: {why}"));
     if payload.first().copied() != Some(BLOCK_FRAME as u8)
         || payload.get(1).copied() != Some(FRAME_VERSION)
@@ -264,7 +264,7 @@ pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Ve
 ///
 /// [`CodecError`] for an unknown codec, a malformed stream, a length that is
 /// not `content_len`, or an error from `sink`.
-pub fn decode_into(
+fn decode_into(
     codec: CodecId,
     payload: &[u8],
     content_len: u64,

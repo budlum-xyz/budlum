@@ -333,38 +333,20 @@ impl NftRegistry {
         self.lineages.get(&id).map(Vec::as_slice)
     }
 
-    /// Move an NFT to another object and add the link to its lineage: a
-    /// rebind or a succession keeps the content id (a succession also
-    /// raises the generation), a publish goes from sealed to public and a
-    /// reseal from public to sealed. The new content id must fit the
-    /// metadata: a publish opens empty public metadata, a reseal takes the
-    /// sealed block's commitment.
+    /// Check a move of an NFT to another object without making it; the move
+    /// adds a link to its lineage. A rebind or a succession keeps the content
+    /// id (a succession also raises the generation), a publish goes from
+    /// sealed to public and a reseal from public to sealed. The new content id
+    /// must fit the metadata: a publish opens empty public metadata, a reseal
+    /// takes the sealed block's commitment. A caller that must change other
+    /// state in the same step plans first, changes that state, then commits
+    /// ([`Self::commit_rebind`]).
     ///
     /// # Errors
     ///
     /// [`NftError::NotFound`], [`NftError::LineageRefused`] for a link the
     /// chain rules refuse or a chain at its bound, and
     /// [`NftError::MetaMismatch`] for a reseal without a commitment.
-    pub fn rebind(
-        &mut self,
-        id: u64,
-        kind: crate::bud::lineage::TransitionKind,
-        new_object: [u8; 32],
-        new_content_id: ContentId,
-        epoch: u64,
-        sealed_meta: Option<[u8; 32]>,
-    ) -> Result<[u8; 32], NftError> {
-        let plan = self.plan_rebind(id, kind, new_object, new_content_id, epoch, sealed_meta)?;
-        Ok(self.commit_rebind(plan))
-    }
-
-    /// Check a move without making it: what [`Self::rebind`] would write.
-    /// A caller that must change other state in the same step plans first,
-    /// changes that state, then commits.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::rebind`].
     pub fn plan_rebind(
         &self,
         id: u64,

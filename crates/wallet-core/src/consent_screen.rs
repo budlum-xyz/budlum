@@ -48,6 +48,8 @@ pub const fn padme_bucket_len(raw_len: u64) -> u64 {
     }
 }
 
+/// This type is exposed for readers of the `mode` field(s) that carry it.
+///
 /// Consent mode displayed on the wallet confirmation screen ( Step 9).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConsentMode {
@@ -63,7 +65,7 @@ pub enum ConsentMode {
 /// Human-readable consent prompt rendered locally on the user's wallet screen
 /// prior to signing ( Step 9). Never serialized onto the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsentScreenPrompt {
+struct ConsentScreenPrompt {
     pub issuer_address: [u8; 32],
     pub grantee_address: [u8; 32],
     pub content_id: [u8; 32],
@@ -75,7 +77,7 @@ pub struct ConsentScreenPrompt {
 /// Blinded on-chain consent record carrying zero plaintext `issuer`, `grantee`,
 /// or `content_id` fields (`KP-9` / `TSO9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlindedConsentRecord {
+struct BlindedConsentRecord {
     pub hash_suite: u8,
     pub grant_commitment: [u8; 32],
     pub revocation_handle: [u8; 32],

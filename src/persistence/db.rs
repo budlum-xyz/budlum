@@ -1973,7 +1973,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_content(&self, cid: &crate::bud::ContentId) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    pub(crate) fn get_content(&self, cid: &crate::bud::ContentId) -> std::io::Result<Vec<u8>> {
         let bytes = self
             .db
             .get(Self::content_key(cid).as_bytes())?

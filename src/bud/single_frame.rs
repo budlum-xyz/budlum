@@ -19,12 +19,14 @@ use super::qr::matrix::{QrMatrix, QrMatrixError};
 use super::qr::png::{matrix_to_png, QrPngError};
 
 /// What a Single Frame symbol's text starts with.
-pub const SINGLE_FRAME_PREFIX: &str = "BUD:";
+const SINGLE_FRAME_PREFIX: &str = "BUD:";
 
 /// The largest object one symbol carries: `BUD:` and the Base45 of 2 861
 /// bytes fill the 4 296 characters of a version-40 level-L symbol.
-pub const SINGLE_FRAME_MAX_BYTES: usize = 2861;
+const SINGLE_FRAME_MAX_BYTES: usize = 2861;
 
+/// This type is exposed for callers of `base45_decode`, `object_from_single_frame_png`, `single_frame_png`, which name it in their signatures.
+///
 /// Why an object has no Single Frame, or a symbol is not one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SingleFrameError {
@@ -127,7 +129,7 @@ pub fn fits_single_frame(object_len: u64) -> bool {
 ///
 /// [`SingleFrameError::TooLarge`] past [`SINGLE_FRAME_MAX_BYTES`], or
 /// [`SingleFrameError::Object`].
-pub fn single_frame_text(object: &Object) -> Result<String, SingleFrameError> {
+fn single_frame_text(object: &Object) -> Result<String, SingleFrameError> {
     let bytes = object.encode().map_err(SingleFrameError::Object)?;
     if bytes.len() > SINGLE_FRAME_MAX_BYTES {
         return Err(SingleFrameError::TooLarge(bytes.len()));
@@ -142,7 +144,7 @@ pub fn single_frame_text(object: &Object) -> Result<String, SingleFrameError> {
 /// # Errors
 ///
 /// As [`single_frame_text`], or [`SingleFrameError::Matrix`].
-pub fn single_frame_matrix(object: &Object) -> Result<QrMatrix, SingleFrameError> {
+fn single_frame_matrix(object: &Object) -> Result<QrMatrix, SingleFrameError> {
     QrMatrix::encode_alphanumeric(&single_frame_text(object)?).map_err(SingleFrameError::Matrix)
 }
 
@@ -161,7 +163,7 @@ pub fn single_frame_png(object: &Object) -> Result<Vec<u8>, SingleFrameError> {
 ///
 /// [`SingleFrameError::NotSingleFrame`], [`SingleFrameError::Base45`] or
 /// [`SingleFrameError::Object`].
-pub fn object_from_single_frame(text: &str, meter: &mut Meter) -> Result<Object, SingleFrameError> {
+fn object_from_single_frame(text: &str, meter: &mut Meter) -> Result<Object, SingleFrameError> {
     let body = text
         .strip_prefix(SINGLE_FRAME_PREFIX)
         .ok_or(SingleFrameError::NotSingleFrame)?;

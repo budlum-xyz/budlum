@@ -23,7 +23,7 @@
 use crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN;
 use sha3::{Digest, Sha3_256};
 
-pub const MAX_MULTISIG_OWNERS: usize = 16;
+const MAX_MULTISIG_OWNERS: usize = 16;
 pub use crate::crypto::primitives::ADDRESS_DOMAIN_V2;
 pub const SEED_DOMAIN_V1: &[u8] = b"BUDLUM_MLDSA87_SEED_V1";
 pub const RECOVERY_DOMAIN_V3: &[u8] = b"BUDLUM_WALLET_RECOVERY_PROPOSAL_V3";
@@ -387,7 +387,8 @@ impl RecoveryProposal {
     }
 
     #[must_use]
-    pub const fn is_timelock_satisfied(&self, current: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) const fn is_timelock_satisfied(&self, current: u64) -> bool {
         current >= self.executable_after
     }
 }

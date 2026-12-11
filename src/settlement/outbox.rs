@@ -34,18 +34,20 @@ use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use crate::settlement::registries::{FactId, FactKind};
 
 /// Messages one sender may hold in flight at once.
-pub const MAX_IN_FLIGHT_PER_SENDER: usize = 256;
+const MAX_IN_FLIGHT_PER_SENDER: usize = 256;
 
 /// The inbox key the external receiver keeps for hub sequence `sequence`:
 /// `"bdlm/inbox/" ‖ be64(sequence)`. Empty while the message is not taken
 /// in; the message digest once it is.
 #[must_use]
-pub fn inbox_slot_key(sequence: u64) -> Vec<u8> {
+fn inbox_slot_key(sequence: u64) -> Vec<u8> {
     let mut key = b"bdlm/inbox/".to_vec();
     key.extend_from_slice(&sequence.to_be_bytes());
     key
 }
 
+/// This type is exposed for callers of `get`, which name it in their signatures.
+///
 /// One message in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundMessage {
@@ -126,7 +128,7 @@ impl ExternalOutbox {
 
     /// The messages in flight to `target`, by sequence.
     #[must_use]
-    pub fn in_flight_to(&self, target: DomainId) -> Vec<&OutboundMessage> {
+    fn in_flight_to(&self, target: DomainId) -> Vec<&OutboundMessage> {
         self.in_flight
             .range((target, 0)..=(target, u64::MAX))
             .map(|(_, m)| m)

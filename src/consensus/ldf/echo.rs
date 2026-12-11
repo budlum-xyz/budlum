@@ -41,6 +41,7 @@ pub struct EchoDomain {
     /// Its finality adapter, such as `bft-quorum-commit`.
     pub adapter: String,
     /// Its signer set and weights (empty for a work domain).
+    #[serde(with = "crate::core::map_keys")]
     pub signers: BTreeMap<[u8; 32], u128>,
     /// Whether it runs the hub's own consensus engine.
     pub shares_hub_engine: bool,
@@ -95,6 +96,8 @@ impl EchoAttestation {
     }
 }
 
+/// This type is exposed for the tests in `src/tests/ldf_scenarios.rs`.
+///
 /// Why an echo is not counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EchoRefusal {

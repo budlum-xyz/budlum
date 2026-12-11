@@ -39,16 +39,18 @@ use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
 
 /// The domain tag of the address.
-pub const ADDRESS_TAG: &[u8] = b"BDLM_ADDRESS_V4";
+const ADDRESS_TAG: &[u8] = b"BDLM_ADDRESS_V4";
 /// The domain tag of the policy commitment.
-pub const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V4";
+const POLICY_TAG: &[u8] = b"BDLM_AUTH_POLICY_V4";
 /// The domain tag of a device key digest.
-pub const DEVICE_TAG: &[u8] = b"BDLM_AUTH_DEVICE_V4";
+const DEVICE_TAG: &[u8] = b"BDLM_AUTH_DEVICE_V4";
 /// The domain tag of the signed representative.
-pub const MESSAGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_MSG_V4";
+const MESSAGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_MSG_V4";
 
 /// The Ed25519 public key length.
-pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+const ED25519_PUBLIC_KEY_LEN: usize = 32;
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// The Ed25519 signature length.
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 /// The Ed25519 seed length.
@@ -58,12 +60,14 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// The ML-DSA-87 signature length.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 /// The encoded device key length: row byte and root.
-pub const DEVICE_KEY_LEN: usize = 33;
+const DEVICE_KEY_LEN: usize = 33;
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
 /// The encoded policy keys length.
 pub const POLICY_KEYS_LEN: usize =
     1 + ED25519_PUBLIC_KEY_LEN + ML_DSA_87_PUBLIC_KEY_LEN + DEVICE_KEY_LEN + 32;
 /// The version byte of both encodings.
-pub const ENCODING_VERSION: u8 = 4;
+const ENCODING_VERSION: u8 = 4;
 
 /// The BPQS parameter row of a device key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -302,7 +306,7 @@ pub fn address_v4(policy: &[u8; 32]) -> [u8; 32] {
 
 /// The representative every domain signs.
 #[must_use]
-pub fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
+fn representative(ctx: &[u8], payload: &[u8]) -> [u8; 32] {
     fields(&[MESSAGE_TAG, ctx, payload])
 }
 

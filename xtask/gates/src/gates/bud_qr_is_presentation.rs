@@ -20,8 +20,18 @@ fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))
 }
 
+/// The source before its test module. A `#[cfg(test)]` on a single item
+/// above the module (a test-only helper) does not end the production text.
 fn strip_cfg_test(src: &str) -> &str {
-    match src.find("#[cfg(test)]") {
+    let module = [
+        "#[cfg(test)]\nmod ",
+        "#[cfg(test)]\npub mod ",
+        "#[cfg(test)]\npub(crate) mod ",
+    ]
+    .iter()
+    .filter_map(|m| src.find(m))
+    .min();
+    match module {
         Some(idx) => src.get(..idx).unwrap_or(src),
         None => src,
     }

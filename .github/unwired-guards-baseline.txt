@@ -10,8 +10,6 @@
 # - src/ai_inference/verify.rs: helper/scaffold proof format is not the
 #   transaction verifier. The module documents serialization, program-hash,
 #   and public-input mismatches; tests lock out production callers.
-# - src/consensus/zk_verifier.rs: the ZK QC fault-proof path stays fail-closed
-#   until BudZero STARK verification is integrated.
 # - src/light_client/mod.rs: remote-state verification is not consumed
 #   by a production transition before its post-M7 activation.
 #

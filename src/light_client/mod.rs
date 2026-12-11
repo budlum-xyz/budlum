@@ -25,6 +25,8 @@
 //! conservative: the validator set is fixed at bootstrap, so a certificate
 //! whose `set_hash` differs from the trusted one is rejected, not silently
 //! followed. A set change needs a new trust anchor out-of-band.
+//!
+//! WIRING: library - check_value_gate_liveness, verify_for_chain, verify_multi_hop_light_route: the client side of the light client, called by a wallet or a relayer that follows a remote chain; the node itself serves the proofs and does not verify them.
 
 /// Export proof profiles (`evm-ldf`, `wasm-ldf`): the hub verified by another chain.
 pub mod export_profile;

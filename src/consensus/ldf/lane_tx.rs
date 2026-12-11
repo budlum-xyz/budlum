@@ -30,7 +30,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
 /// Epochs a slashed work bond waits before it is destroyed.
-pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
+const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
     crate::consensus::universal_finality::SLASH_EXECUTION_DELAY_EPOCHS;
 
 /// A lane transaction. The sender is the member: its account address bytes
@@ -92,8 +92,10 @@ pub struct ConflictingCertificates {
 
 /// The most attestations one conflicting-certificate half may carry, per
 /// lane.
-pub const MAX_EVIDENCE_ATTESTATIONS: usize = crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS;
+const MAX_EVIDENCE_ATTESTATIONS: usize = crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS;
 
+/// This type is exposed for callers of `LaneEvidence::verify`, which returns it.
+///
 /// A member a verified piece of evidence convicts, with its lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Offender {
@@ -126,8 +128,10 @@ pub struct LeafReuse {
 }
 
 /// The largest message a leaf-reuse half may carry.
-pub const MAX_EVIDENCE_MESSAGE_BYTES: usize = 4_096;
+const MAX_EVIDENCE_MESSAGE_BYTES: usize = 4_096;
 
+/// This type is exposed for callers of `apply`, `verify`, which name it in their signatures.
+///
 /// Why a lane transaction was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneTxError {
@@ -353,16 +357,6 @@ pub struct LaneTxContext {
     pub height: u64,
     /// The chain id the transaction is signed for.
     pub chain_id: u64,
-}
-
-/// The amount a lane transaction takes from the sender beyond its fee: the
-/// bond of a registration, nothing otherwise.
-#[must_use]
-pub const fn bonded_amount(tx: &LaneTx, amount: u64) -> u64 {
-    match tx {
-        LaneTx::RegisterWork { .. } => amount,
-        _ => 0,
-    }
 }
 
 /// Apply a lane transaction. The caller has checked the sender can pay the
@@ -639,7 +633,7 @@ pub fn derived_lane_a(state: &AccountState) -> super::lanes::LaneSet {
 /// key covers the first checkpoint the set signs, `boundary` plus one
 /// window.
 #[must_use]
-pub fn derived_lane_a_at(state: &AccountState, boundary: Option<u64>) -> super::lanes::LaneSet {
+fn derived_lane_a_at(state: &AccountState, boundary: Option<u64>) -> super::lanes::LaneSet {
     let work = &state.settlement.work_lane;
     let mut set = super::lanes::LaneSet::new(Lane::A);
     for (address, v) in &state.validators {

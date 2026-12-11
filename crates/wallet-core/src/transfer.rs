@@ -103,7 +103,7 @@ impl UnsignedTransfer {
 
     /// The hash of the policy transaction (`BDLM_TX_V9`).
     #[must_use]
-    pub fn signing_hash_v9(&self) -> [u8; 32] {
+    fn signing_hash_v9(&self) -> [u8; 32] {
         self.signing_hash_for(SIGNATURE_VERSION_V9, b"BDLM_TX_V9")
     }
 
@@ -206,7 +206,7 @@ pub fn signed_transfer_v9_json(
 ///
 /// The refusing check, or [`crate::tx_safety::TxSafetyError::SigningFailed`]
 /// when the policy signature itself fails.
-pub fn signed_transfer_after_simulation(
+fn signed_transfer_after_simulation(
     account: &mut PolicyAccount,
     transfer: &UnsignedTransfer,
     leaf: u32,

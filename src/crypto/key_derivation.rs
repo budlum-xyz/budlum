@@ -66,7 +66,7 @@ pub const SLHDSA256S_TAG: &[u8] = b"BDLM_KDF_SLHDSA256S_V1";
 pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 
 /// The tag of a device's BPQS seed.
-pub const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
+const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
 
 /// Why a derivation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +181,7 @@ impl RootSecret {
 
     /// The BPQS seed of device `device` of `(account, index)`.
     #[must_use]
-    pub fn seed_bpqs_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
+    fn seed_bpqs_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
         shake::<32>(&[
             BPQS_DEVICE_TAG,
             self.0.as_slice(),

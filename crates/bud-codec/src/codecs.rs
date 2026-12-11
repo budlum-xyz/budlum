@@ -35,7 +35,7 @@ pub const SHARED_DICTIONARY_MAX_BYTES: usize = 1 << 20;
 /// The frozen small-text class dictionary of codec 3 (a zstd dictionary,
 /// 16 KiB). Trained once on text, JSON, TOML and markdown; it never changes,
 /// because every codec 3 payload depends on it.
-pub const SMALL_TEXT_DICT: &[u8] = include_bytes!("../dict/small_text_v1.zdict");
+const SMALL_TEXT_DICT: &[u8] = include_bytes!("../dict/small_text_v1.zdict");
 /// The largest object codec 3 is offered for.
 pub const SMALL_OBJECT_MAX_BYTES: usize = 16 * 1024;
 
@@ -522,7 +522,7 @@ fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
 
 /// The derivation payload naming `len` bytes of the base from `offset`.
 #[must_use]
-pub fn derivation_payload(offset: u64, len: u64) -> Vec<u8> {
+fn derivation_payload(offset: u64, len: u64) -> Vec<u8> {
     let mut out = vec![tag_byte(DERIVATION), 1];
     put_varint(&mut out, offset);
     put_varint(&mut out, len);

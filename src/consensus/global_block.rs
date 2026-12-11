@@ -156,6 +156,8 @@ pub struct LaneSetRoots {
     pub lane_b: Hash32,
 }
 
+/// This type is exposed for callers of `push`, which name it in their signatures.
+///
 /// Why a header cannot follow its predecessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderChainError {
@@ -320,7 +322,7 @@ impl GlobalBlockHeader {
     /// # Errors
     ///
     /// The first rule the header breaks.
-    pub fn check_successor(&self, previous: Option<&Self>) -> Result<(), HeaderChainError> {
+    fn check_successor(&self, previous: Option<&Self>) -> Result<(), HeaderChainError> {
         if self.version != GLOBAL_HEADER_VERSION {
             return Err(HeaderChainError::Version(self.version));
         }

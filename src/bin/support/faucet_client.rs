@@ -28,11 +28,14 @@ pub fn parse_address(raw: &str) -> Result<Address, String> {
 
 pub fn pow_hash(chain_id: u64, token: &[u8; 16], address: &Address, nonce: u64) -> [u8; 32] {
     use sha2_010::{Digest as _, Sha256};
+    // Both values are fixed-width, so their concatenation is unambiguous.
+    let token_16: [u8; 16] = *token;
+    let address_32: [u8; 32] = *address.as_bytes();
     let mut hasher = Sha256::new();
     hasher.update(POW_DOMAIN);
     hasher.update(chain_id.to_le_bytes());
-    hasher.update(token);
-    hasher.update(address.as_bytes());
+    hasher.update(token_16);
+    hasher.update(address_32);
     hasher.update(nonce.to_le_bytes());
     hasher.finalize().into()
 }

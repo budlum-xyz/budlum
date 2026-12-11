@@ -397,27 +397,6 @@ impl UnifiedStorageFabric {
         self.insert_object_checked(None, record)
     }
 
-    /// Registers or updates a content object authenticated by a non-zero
-    /// `owner_id`. Once bound to `owner_id`, neither unauthenticated callers nor
-    /// any other owner may overwrite or downgrade its replica set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageFabricError`] if `owner_id` is zero, the object is owned
-    /// by another principal, or metadata/capacity validation fails.
-    pub fn register_owned_object(
-        &mut self,
-        owner_id: Hash32,
-        record: UnifiedContentRecord,
-    ) -> Result<Hash32, StorageFabricError> {
-        if owner_id == [0u8; 32] {
-            return Err(StorageFabricError::InvalidMetadata(String::from(
-                "owner_id must be non-zero",
-            )));
-        }
-        self.insert_object_checked(Some(owner_id), record)
-    }
-
     fn insert_object_checked(
         &mut self,
         caller_owner: Option<Hash32>,
@@ -508,27 +487,6 @@ impl UnifiedStorageFabric {
         digest: Hash32,
     ) -> Result<(), StorageFabricError> {
         self.bind_bns_checked(None, bns_name, digest)
-    }
-
-    /// Binds a `bns://name.bud` Web3 name to a registered `digest` under
-    /// authenticated `owner_id`. Rejects hijacks by foreign or unauthenticated callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageFabricError`] if `owner_id` is zero, `bns_name` is already
-    /// locked by another owner, `bns_name` is malformed, or `digest` is unregistered.
-    pub fn bind_owned_bns_name(
-        &mut self,
-        owner_id: Hash32,
-        bns_name: &str,
-        digest: Hash32,
-    ) -> Result<(), StorageFabricError> {
-        if owner_id == [0u8; 32] {
-            return Err(StorageFabricError::InvalidMetadata(String::from(
-                "owner_id must be non-zero",
-            )));
-        }
-        self.bind_bns_checked(Some(owner_id), bns_name, digest)
     }
 
     fn bind_bns_checked(

@@ -12,7 +12,7 @@ facade, and `crates/wallet-core` runs the same tests on the wallet build (wasm32
 | `acvp-slhdsa-keygen.json` | `SLH-DSA-keyGen-FIPS205/internalProjection.json` | SLH-DSA-SHAKE-256s, all tests |
 | `acvp-slhdsa-siggen.json` | `SLH-DSA-sigGen-FIPS205/internalProjection.json` | external interface, pure, deterministic, SHAKE-256s, messages up to 2048 bytes, first 2 |
 | `acvp-slhdsa-sigver.json` | `SLH-DSA-sigVer-FIPS205/internalProjection.json` | external interface, pure, SHAKE-256s, 7 tests covering valid, modified message, modified R, SIGFORS and SIGHT, too large and too small signatures |
-| `wycheproof-mldsa-87.json` | C2SP Wycheproof `testvectors_v1/mldsa_87_verify_test.json` | every test with a length, context, modified-signature or hint-encoding flag, plus the first few of each remaining flag and 6 valid tests |
+| `wycheproof-mldsa-87.json` | C2SP Wycheproof ML-DSA-87 verify vectors (upstream `testvectors_v1` directory) | every test with a length, context, modified-signature or hint-encoding flag, plus the first few of each remaining flag and 6 valid tests |
 
 Upstream locations (branch `master` for ACVP-Server, `main` for Wycheproof):
 

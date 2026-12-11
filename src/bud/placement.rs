@@ -32,9 +32,9 @@
 use crate::core::hash::hash_fields_bytes;
 
 /// Rendezvous draw tag.
-pub const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V2";
+const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V2";
 /// Directory snapshot digest tag.
-pub const DIRECTORY_TAG: &[u8] = b"BDLM_BUD_DIRECTORY_V1";
+const DIRECTORY_TAG: &[u8] = b"BDLM_BUD_DIRECTORY_V1";
 
 /// The weight a Full custodian is drawn with when it declared less: a Full
 /// validator runs a server, so its declared quota is never read below 1 TiB.
@@ -215,7 +215,7 @@ pub const fn fault_base(n: u32, k: u32) -> (u32, u32) {
 /// The largest Full range a first placement takes, over every network size
 /// from four Full holders to `max_full`.
 #[must_use]
-pub fn base_bound(k: u32, max_full: u32) -> u64 {
+fn base_bound(k: u32, max_full: u32) -> u64 {
     (4..=max_full.max(4))
         .map(|n| u64::from(n) * u64::from(fault_base(n, k).1))
         .max()

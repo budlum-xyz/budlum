@@ -260,7 +260,7 @@ pub struct ValueGateVerdict {
 /// route admits transfer, and the bottleneck fault tolerance is strictly
 /// positive.
 #[must_use]
-pub fn evaluate_route_guarantee(
+fn evaluate_route_guarantee(
     source: &FinalityGuarantee,
     hub: &FinalityGuarantee,
     target: &FinalityGuarantee,

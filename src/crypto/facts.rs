@@ -40,18 +40,6 @@ pub const fn domain_quantum_class(kind: &crate::domain::types::ConsensusKind) ->
     }
 }
 
-/// The weakest class among the given consensus kinds. With no domain at all
-/// only the hub's own LDF finality stands behind the chain, and it signs with
-/// hash signatures: hash.
-pub fn weakest_domain_class<'a>(
-    kinds: impl Iterator<Item = &'a crate::domain::types::ConsensusKind>,
-) -> QuantumClass {
-    kinds
-        .map(domain_quantum_class)
-        .min()
-        .unwrap_or(QuantumClass::Hash)
-}
-
 impl QuantumClass {
     /// The lowercase name the profile prints.
     #[must_use]

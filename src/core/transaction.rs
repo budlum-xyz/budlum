@@ -50,6 +50,8 @@ pub const SIGNATURE_VERSION_V6: u32 = 6;
 /// its own; the account state holds the keys to the sender's policy and the
 /// leaf to the device's counter (`AuthPolicyRegistry::check`).
 pub const SIGNATURE_VERSION_V9: u32 = 9;
+/// This constant is exposed for the tests in `src/network/proto_conversions.rs`.
+///
 /// Legacy V6 wire label. V6 is disabled because standalone ML-DSA-87
 /// multisig is outside the approved AuthPolicy/account-policy role. The label
 /// is retained only so old payloads can be identified and rejected; it is not
@@ -66,7 +68,8 @@ pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
 /// security statements, and if they shared an address the lower threshold would spend
 /// the funds of the higher one.
 #[must_use]
-pub fn multisig_address(
+#[cfg(test)]
+pub(crate) fn multisig_address(
     owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
     threshold: usize,
 ) -> Address {
@@ -2234,6 +2237,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grant_row_encoding_is_its_chain_form() {
+        let row = crate::bud::grants::GrantRow {
+            grant_tag: [1; 32],
+            revoke_lock: [2; 32],
+            capsule: [3; 32],
+            expires_at_epoch: 0x0102_0304_0506_0708,
+            policy: crate::bud::grants::GrantPolicy(0x0A0B_0C0D),
+            reserved: 0x1122_3344,
+        };
+        let mut out = Vec::new();
+        encode_grant_row(&row, &mut out);
+        assert_eq!(out, row.to_bytes().to_vec());
+    }
+
+    #[test]
+    fn auth_policy_encoding_is_its_bincode() {
+        use crate::account_abstraction::auth_policy::{AuthPolicyTx, PolicyChange};
+        for removed in [[0u8; 32], [4; 32]] {
+            let tx = AuthPolicyTx {
+                account: test_addr_from_byte(9),
+                opening: None,
+                change: PolicyChange::RemoveDevice(removed),
+                root_key: vec![5; 40],
+                root_signature: vec![6; 70],
+            };
+            let mut out = Vec::new();
+            encode_auth_policy_tx(&tx, &mut out);
+            let mut want = Vec::new();
+            put_bytes(&mut want, &bincode::serialize(&tx).unwrap());
+            assert_eq!(out, want);
+        }
+    }
+
+    #[test]
     fn settlement_signing_tags_separate_awards_from_shared_security() {
         use crate::settlement::domains::SettlementTx;
         let award =
@@ -2504,6 +2541,58 @@ mod tests {
 
 // Canonical signing helpers. All variable-sized values carry a u64 LE
 // Length; enum and Option values have explicit tags.
+/// An `AuthPolicy` payload: the canonical bincode bytes of the whole record,
+/// length-prefixed. bincode writes a struct as its fields in order, so the
+/// bytes are built field by field and every field is visibly signed;
+/// `auth_policy_encoding_is_its_bincode` holds the equality.
+fn encode_auth_policy_tx(
+    policy_tx: &crate::account_abstraction::auth_policy::AuthPolicyTx,
+    out: &mut Vec<u8>,
+) {
+    // Naming every field makes a new one a compile error here until someone
+    // decides how it is signed.
+    let crate::account_abstraction::auth_policy::AuthPolicyTx {
+        account: _,
+        opening: _,
+        change: _,
+        root_key: _,
+        root_signature: _,
+    } = policy_tx;
+    let mut body = Vec::new();
+    for part in [
+        bincode::serialize(&policy_tx.account),
+        bincode::serialize(&policy_tx.opening),
+        bincode::serialize(&policy_tx.change),
+        bincode::serialize(&policy_tx.root_key),
+        bincode::serialize(&policy_tx.root_signature),
+    ] {
+        body.extend(part.unwrap_or_default());
+    }
+    put_bytes(out, &body);
+}
+
+/// A view grant row in its 112-byte chain form, field by field: byte for
+/// byte what `GrantRow::to_bytes` writes (`grant_row_encoding_is_its_chain_form`
+/// holds it).
+fn encode_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
+    // Naming every field makes a new one a compile error here until it is
+    // signed.
+    let crate::bud::grants::GrantRow {
+        grant_tag: _,
+        revoke_lock: _,
+        capsule: _,
+        expires_at_epoch: _,
+        policy: _,
+        reserved: _,
+    } = row;
+    put_fixed(out, &row.grant_tag);
+    put_fixed(out, &row.revoke_lock);
+    put_fixed(out, &row.capsule);
+    put_fixed(out, &row.expires_at_epoch.to_le_bytes());
+    put_fixed(out, &row.policy.0.to_le_bytes());
+    put_fixed(out, &row.reserved.to_le_bytes());
+}
+
 fn put_u8(out: &mut Vec<u8>, value: u8) {
     out.push(value);
 }
@@ -3421,10 +3510,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         // length-prefixed.
         TransactionType::AuthPolicy(policy_tx) => {
             put_u8(out, 82);
-            put_bytes(
-                out,
-                &bincode::serialize(policy_tx.as_ref()).unwrap_or_default(),
-            );
+            encode_auth_policy_tx(policy_tx, out);
         }
         TransactionType::ExternalDomain(external_tx) => {
             put_u8(out, 53);
@@ -4150,8 +4236,7 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u8(out, 8);
             put_fixed(out, nft);
             put_fixed(out, grant_nonce);
-            // The row's own 112-byte chain form.
-            put_fixed(out, &row.to_bytes());
+            encode_grant_row(row, out);
             put_bytes(out, capsule);
         }
         BudTx::RevokeViewGrant {

@@ -17,6 +17,8 @@ use crate::consensus::ldf::certificate::{CheckpointSubject, LaneAttestation, Ldf
 use crate::consensus::ldf::deep_lock::DeepLock;
 use crate::consensus::ldf::lanes::LaneSet;
 
+/// This function is exposed for the tests in `src/light_client/export_profile.rs`.
+///
 /// The subject as the client reads it.
 #[must_use]
 pub fn subject_wire(subject: &CheckpointSubject) -> LdfSubject {

@@ -359,8 +359,8 @@ through: `Sealed` (the owner opens it), `Granted` (grant holders too), `Once`
 Grants, revocations, a one-time claim, a listing and a purchase move a state in
 place; `publish` and `reseal` always make a new object, so public content is
 never made secret again, only no longer served. Every state but `Public` shows
-the neutral sealed card and keeps zero plaintext on chain (`K3Confidential` of
-`src/privacy/data_layering.rs`).
+the neutral sealed card and keeps zero plaintext on chain: only the sealed
+capsule and its commitments are stored (`src/bud/seal.rs`).
 
 `src/bud/key_release/` is the board that releases a capsule while its owner is
 away (a one-time view, an offline sale, a time lock); direct sharing never

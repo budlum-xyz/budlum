@@ -205,15 +205,6 @@ impl PohEngine {
         Ok(next_hash)
     }
 
-    /// Verify that `hash` is the exact `PoH` digest at `expected_count`.
-    #[must_use]
-    pub fn verify_hash(&self, hash: &[u8; 32], expected_count: u64) -> bool {
-        let Ok(ledger) = self.ledger.read() else {
-            return false;
-        };
-        Self::checkpoint_at(&ledger, expected_count).is_some_and(|expected| expected == *hash)
-    }
-
     fn verify_block_witness_against_ledger(
         &self,
         ledger: &PohLedger,
@@ -553,18 +544,6 @@ mod tests {
         let h2 = engine.tick().expect("tick 2");
         assert_ne!(h1, h2);
         assert_eq!(engine.state().hash_count, 2);
-    }
-
-    #[test]
-    fn poh_verify_hash_accepts_historical_and_rejects_forged_or_unbounded() {
-        let engine = PohEngine::new(PohConfig::default());
-        let h1 = engine.tick().expect("tick 1");
-        let h2 = engine.tick().expect("tick 2");
-        assert!(engine.verify_hash(&h1, 1));
-        assert!(engine.verify_hash(&h2, 2));
-        assert!(!engine.verify_hash(&[0xFF; 32], 2));
-        assert!(!engine.verify_hash(&h2, 3));
-        assert!(!verify_poh_sequence(&h1, 1, MAX_POH_VERIFY_STEPS + 1, &h2));
     }
 
     #[test]

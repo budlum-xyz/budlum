@@ -275,7 +275,8 @@ impl PqCanonicalSource {
     }
 
     /// Forget the finality checkpoints above `height` (a reorg dropped them).
-    pub fn forget_finality_above(&mut self, height: u64) {
+    #[cfg(test)]
+    pub(crate) fn forget_finality_above(&mut self, height: u64) {
         self.finality.split_off(&height.saturating_add(1));
     }
 

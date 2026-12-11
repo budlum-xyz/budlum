@@ -112,7 +112,7 @@ fn table(headers: &[&str], rows: &[Vec<String>], max_chars: usize) -> String {
 /// Turns the context into a compact table. If `max_chars` is exceeded it
 /// truncates (relations first, then low-confidence facts).
 #[must_use]
-pub fn render(ctx: &CompactContext, max_chars: Option<usize>) -> String {
+fn render(ctx: &CompactContext, max_chars: Option<usize>) -> String {
     let max_chars = max_chars.unwrap_or(DEFAULT_CONTEXT_MAX_CHARS);
     let cell_max = DEFAULT_CELL_MAX_CHARS;
 

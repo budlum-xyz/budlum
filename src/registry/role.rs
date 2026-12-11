@@ -118,6 +118,8 @@ pub mod roles {
     /// For `SocialFi` NFT registry. New (`RoleId` 9).
     pub const CONTENT_VALIDATOR: RoleId = RoleId(9);
 
+    /// This constant is exposed for the `Display` impl of `RoleId` in this file and for its tests.
+    ///
     /// Work-lane validator: a member of lane B, the second local lane of
     /// LDF finality (`crate::consensus::ldf`). It bonds its own collateral,
     /// signs block locks and LDF certificates with LMS over SHA-256, and may

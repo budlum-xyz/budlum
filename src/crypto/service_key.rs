@@ -20,7 +20,7 @@ use super::pq::{self, PqError};
 use super::scheme::{SchemeId, SchemeStatusRegistry};
 
 /// The scheme every service key uses.
-pub const SERVICE_SCHEME: SchemeId = SchemeId::SLH_DSA_SHAKE_256S;
+const SERVICE_SCHEME: SchemeId = SchemeId::SLH_DSA_SHAKE_256S;
 
 /// Domain tag of the seed expansion.
 const SEED_TAG: &[u8] = b"BDLM_SERVICE_KEY_SEED_V1";

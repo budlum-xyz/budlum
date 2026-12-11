@@ -10,19 +10,6 @@ fn is_software_token(value: &str) -> bool {
     lower.contains("softhsm") || lower.contains("kryoptic")
 }
 
-/// Whether a PKCS#11 module path names a software token (`SoftHSM` or
-/// kryoptic). Case insensitive, and the symlink target counts too.
-#[must_use]
-pub fn is_software_token_path(path: &str) -> bool {
-    if is_software_token(path) {
-        return true;
-    }
-    std::fs::canonicalize(path)
-        .ok()
-        .and_then(|resolved| resolved.to_str().map(is_software_token))
-        .unwrap_or(false)
-}
-
 /// SHA3-256 digests of the PKCS#11 module files a mainnet release sanctions
 /// for custody.
 ///
@@ -73,11 +60,13 @@ pub fn module_digest(path: &str) -> Option<[u8; 32]> {
 /// answers `false` for anything the release has not pinned, including every
 /// module while [`SANCTIONED_MODULE_DIGESTS`] is empty.
 #[must_use]
-pub fn is_sanctioned_module_path(path: &str) -> bool {
+fn is_sanctioned_module_path(path: &str) -> bool {
     module_digest(path)
         .is_some_and(|digest| module_digest_is_sanctioned(&digest, SANCTIONED_MODULE_DIGESTS))
 }
 
+/// This type is exposed for the tests in `src/tests/hardening_h4_locks.rs`, `src/tests/protocol_guardrails.rs` and for library users through the re-export in `src/crypto/mod.rs`.
+///
 /// Why a mainnet validator configuration is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainnetKeyPolicyViolation {

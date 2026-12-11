@@ -409,7 +409,7 @@ pub enum ProposalType {
 
 /// The least number of epochs between opening a forward-dated scheme
 /// retirement and its cutoff.
-pub const SCHEME_CUTOFF_MIN_LEAD_EPOCHS: u64 = 100;
+const SCHEME_CUTOFF_MIN_LEAD_EPOCHS: u64 = 100;
 
 /// A forward-dated scheme retirement written by an executed decision and
 /// waiting for its epoch.
@@ -430,7 +430,7 @@ pub struct ScheduledSchemeCutoff {
 /// # Errors
 ///
 /// A message naming the first rule the step breaks.
-pub fn validate_scheme_step(
+fn validate_scheme_step(
     scheme: u16,
     to: u8,
     cutoff_epoch: Option<u64>,
@@ -559,9 +559,9 @@ impl LaneTotals {
 }
 
 /// The share of each lane's eligible weight a decision needs.
-pub const DECISION_QUORUM_NUMERATOR: u64 = 2;
+const DECISION_QUORUM_NUMERATOR: u64 = 2;
 /// See [`DECISION_QUORUM_NUMERATOR`].
-pub const DECISION_QUORUM_DENOMINATOR: u64 = 3;
+const DECISION_QUORUM_DENOMINATOR: u64 = 3;
 const _: () = assert!(guard::quorum_holds(
     DECISION_QUORUM_NUMERATOR,
     DECISION_QUORUM_DENOMINATOR
@@ -804,17 +804,6 @@ impl GovernanceState {
             .iter()
             .filter(|proposal| proposal.status == ProposalStatus::Active)
             .count()
-    }
-
-    #[must_use]
-    pub fn has_non_default_state(&self) -> bool {
-        !self.proposals.is_empty()
-            || self.next_proposal_id != 0
-            || !self.proposer_epoch_count.is_empty()
-            || self.constitution.has_non_default_updates()
-            || !self.applied_domain_unfreezes.is_empty()
-            || !self.consumed_slash_evidence.is_empty()
-            || !self.scheduled_scheme_cutoffs.is_empty()
     }
 
     #[must_use]

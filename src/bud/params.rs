@@ -24,6 +24,8 @@ const DAY_SECS: u64 = 86_400;
 /// genesis file.
 pub const TESTNET_EPOCH_SECS: u64 = 150;
 
+/// This type is exposed for readers of the `BudParams::audit` field.
+///
 /// Audit windows and loss times, in seconds, and audit rates, in ppm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditTimes {
@@ -60,6 +62,8 @@ pub struct PlacementParams {
     pub ack_deadline_secs: u64,
 }
 
+/// This type is exposed for readers of the `BudParams::repair` field.
+///
 /// The repair space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairParams {
@@ -71,6 +75,8 @@ pub struct RepairParams {
     pub repair_audit_ppm: u32,
 }
 
+/// This type is exposed for readers of the `BudParams::retention` field.
+///
 /// How long retired records stay in state, and how many a validator may
 /// hold. Each bounds a set that would otherwise grow with every event ever
 /// recorded.
@@ -130,6 +136,8 @@ pub struct BudParams {
     pub epoch_secs: u64,
 }
 
+/// This type is exposed for callers of `audit_epochs`, which name it in their signatures.
+///
 /// Audit windows and loss times converted to epochs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditEpochs {
@@ -211,6 +219,8 @@ impl BudParams {
         self
     }
 
+    /// This function is exposed for the tests in `src/tests/bud_custody_acceptance.rs`.
+    ///
     /// Epochs covering `secs` seconds: rounded up, at least one.
     #[must_use]
     pub const fn epochs_for(&self, secs: u64) -> u64 {

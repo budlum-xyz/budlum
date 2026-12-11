@@ -1,6 +1,8 @@
 //! WIRING: [`verify_spv_raw_tx_inclusion`] opens a Bitcoin echo output
 //! (`crate::settlement::hub_echo`); the confirmed-payment Merkle verifier
 //! awaits the BTC bridge redemption transaction door.
+//!
+//! WIRING: library - verify_confirmed_payment: a client checks a confirmed Bitcoin payment with it; the chain has no BTC redemption door yet, and that door calls this check when it lands.
 
 use super::{
     compute_next_work_required_with_limit, median_time_past_floor, meets_target, sha256d,
@@ -310,7 +312,8 @@ impl VerifiedBitcoinChain {
     /// binding fails, `block_hash` is absent, confirmation depth is below
     /// `min_confirmations`, or Merkle inclusion fails.
     ///
-    /// Convenience: kept for the CLI and bridge Bitcoin payment verifiers.
+    /// For a client verifying a confirmed Bitcoin payment; no on-chain door
+    /// calls it yet.
     pub fn verify_confirmed_payment(
         &self,
         block_hash: &[u8; 32],

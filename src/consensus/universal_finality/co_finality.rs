@@ -113,6 +113,8 @@ pub struct CoFinalityLeg {
     pub guarantee: FinalityGuarantee,
 }
 
+/// This type is exposed for readers of the `CoFinality::break_conditions` field.
+///
 /// What it takes to revert a leg.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BreakCondition {
@@ -146,7 +148,7 @@ pub struct CoFinality {
 
 /// The break condition text of a family.
 #[must_use]
-pub fn family_break_condition(family: FinalityFamily) -> &'static str {
+fn family_break_condition(family: FinalityFamily) -> &'static str {
     match family {
         FinalityFamily::StakeQuorum => "at least one third of the domain's stake double-signs",
         FinalityFamily::Work => "a majority of the domain's work rewrites the confirmations",
@@ -228,14 +230,15 @@ impl CoFinality {
 
     /// The LDF leg's guarantee. The grade never changes it.
     #[must_use]
-    pub fn hub_guarantee(&self) -> FinalityGuarantee {
+    #[cfg(test)]
+    pub(crate) fn hub_guarantee(&self) -> FinalityGuarantee {
         self.legs[0].guarantee
     }
 }
 
 /// The grade of a route: the least grade of its stops.
-#[must_use]
-pub fn route_grade(stops: &[CoFinality]) -> Option<FinalityGrade> {
+#[cfg(test)]
+pub(crate) fn route_grade(stops: &[CoFinality]) -> Option<FinalityGrade> {
     stops.iter().map(|s| s.grade).min()
 }
 
@@ -275,6 +278,8 @@ pub enum GatedAction {
     ConsumableFact,
 }
 
+/// This type is exposed for callers of `GatedAction::requirement`, which returns it.
+///
 /// What a gated action needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateRequirement {
@@ -290,6 +295,8 @@ pub struct GateRequirement {
     pub delay_epochs: u64,
 }
 
+/// This constant is exposed for `consensus::ldf::lane_tx`, which reads it through the `universal_finality` re-export (both files define the name, so the idle scan cannot attribute the read).
+///
 /// Epochs an irreversible slash waits after finality.
 pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 = 2;
 

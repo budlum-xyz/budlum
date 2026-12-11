@@ -13,7 +13,7 @@
 use crate::bud::registry::ObjectKey;
 
 /// The path prefix of the content door.
-pub const BUD_PATH_PREFIX: &str = "/bud/";
+const BUD_PATH_PREFIX: &str = "/bud/";
 
 /// The commitment a `/bud/<commitment>` path names: 64 hex digits, an
 /// optional `0x`, and nothing after them.
@@ -252,7 +252,7 @@ pub fn range_headers(commitment: &ObjectKey, range: ByteRange, len: u64) -> Vec<
 }
 
 /// The smallest whole answer worth compressing.
-pub const GZIP_MIN_BYTES: usize = 256;
+const GZIP_MIN_BYTES: usize = 256;
 
 /// The strong `ETag` of the gzip-coded answer: a content coding is another
 /// representation of the same bytes, so it carries its own tag.
@@ -420,6 +420,13 @@ mod tests {
             ByteRange::Partial { start: 5, end: 9 }
         );
         assert_eq!(parse_range(Some("bytes=10-"), 10), ByteRange::Unsatisfiable);
+        assert!(
+            !matches!(
+                parse_range(Some("bytes=10-"), 10),
+                ByteRange::Partial { .. } | ByteRange::Full
+            ),
+            "a range that starts past the end is refused, never served"
+        );
         assert_eq!(parse_range(Some("bytes=0-1,4-5"), 10), ByteRange::Full);
         assert_eq!(parse_range(Some("items=0-1"), 10), ByteRange::Full);
         assert_eq!(parse_range(Some("bytes=4-2"), 10), ByteRange::Full);

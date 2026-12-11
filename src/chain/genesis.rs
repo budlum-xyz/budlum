@@ -127,7 +127,7 @@ impl BootstrapDomainConfig {
     /// ceremony set starts frozen and a BFT domain without one finalizes
     /// nothing.
     #[must_use]
-    pub fn testnet_defaults() -> Vec<Self> {
+    fn testnet_defaults() -> Vec<Self> {
         let mut domains = Self::mainnet_defaults();
         for domain in &mut domains {
             domain.poa_authorities.clear();
@@ -854,58 +854,87 @@ impl GenesisConfig {
     /// key, lane B the work members with a production LMS key, every member
     /// unique and the two lanes disjoint by account and by key.
     fn validate_launch_lanes(&self, network: Network) -> Result<(), String> {
+        use crate::consensus::ldf::lanes::{check_disjoint, LaneError, LaneMember, LaneSet};
         use crate::consensus::ldf::params::MIN_LANE_VALIDATORS;
         use crate::consensus::ldf::sig::{Lane, LaneKey};
+        // The lane sets the genesis seats, built the way the chain builds
+        // them, so the launch rules are the lane guards themselves
+        // (`LaneSet::check_network`, `check_disjoint`) and not a copy.
+        let weight = u128::from(self.validator_stake()).max(1);
+        let refused = |lane: &str, e: LaneError| -> String {
+            match e {
+                LaneError::TestKey(id) => format!(
+                    "{lane} member {} needs a production key at the {network} launch (lane A: BPQS row L5; lane B: LMS height 10 or 15)",
+                    Address(id)
+                ),
+                LaneError::TooFew { have, need, .. } => format!(
+                    "{network} genesis seats {have} {lane} members; dual-lane finality needs at least {need}"
+                ),
+                LaneError::NotDisjoint(id) => format!(
+                    "work member {} also sits in lane A; the lanes are disjoint",
+                    Address(id)
+                ),
+                other => format!("{lane} member refused: {other:?}"),
+            }
+        };
+        let mut lane_a = LaneSet::new(Lane::A);
         let mut lane_a_keys = std::collections::BTreeSet::new();
         for keys in &self.validator_consensus_keys {
             let key = LaneKey::from_bytes(&keys.registration.lane_key).map_err(|e| {
                 format!("validator {} carries no lane A key: {e:?}", keys.validator)
             })?;
-            if key.lane() != Lane::A || !key.is_production() {
+            if key.lane() != Lane::A {
                 return Err(format!(
                     "validator {} needs a production lane A key at the {network} launch",
                     keys.validator
                 ));
             }
-            lane_a_keys.insert(key.digest());
+            if !lane_a_keys.insert(key.digest()) {
+                return Err(format!(
+                    "validator {} or its lane A key appears twice",
+                    keys.validator
+                ));
+            }
+            lane_a
+                .insert(LaneMember {
+                    id: keys.validator.0,
+                    weight,
+                    key,
+                    export_key: Vec::new(),
+                })
+                .map_err(|e| refused("lane A", e))?;
         }
-        if lane_a_keys.len() < MIN_LANE_VALIDATORS {
-            return Err(format!(
-                "{network} genesis seats {} lane A validators; dual-lane finality needs at least {MIN_LANE_VALIDATORS}",
-                lane_a_keys.len()
-            ));
-        }
+        lane_a
+            .check_network(MIN_LANE_VALIDATORS)
+            .map_err(|e| refused("lane A", e))?;
         let validators: std::collections::BTreeSet<Address> =
             self.validators.iter().copied().collect();
-        let mut members = std::collections::BTreeSet::new();
+        let mut lane_b = LaneSet::new(Lane::B);
         let mut lane_b_keys = std::collections::BTreeSet::new();
         for member in &self.work_lane {
             let (key, _) = member.decode()?;
-            if !key.is_production() {
-                return Err(format!(
-                    "work member {} needs a production LMS key (height 10 or 15) at the {network} launch",
-                    member.address
-                ));
+            if validators.contains(&member.address) {
+                return Err(refused("lane B", LaneError::NotDisjoint(member.address.0)));
             }
-            if validators.contains(&member.address) || lane_a_keys.contains(&key.digest()) {
-                return Err(format!(
-                    "work member {} also sits in lane A; the lanes are disjoint",
-                    member.address
-                ));
-            }
-            if !members.insert(member.address) || !lane_b_keys.insert(key.digest()) {
+            if lane_b.get(&member.address.0).is_some() || !lane_b_keys.insert(key.digest()) {
                 return Err(format!(
                     "work member {} or its key appears twice",
                     member.address
                 ));
             }
+            lane_b
+                .insert(LaneMember {
+                    id: member.address.0,
+                    weight,
+                    key,
+                    export_key: Vec::new(),
+                })
+                .map_err(|e| refused("lane B", e))?;
         }
-        if members.len() < MIN_LANE_VALIDATORS {
-            return Err(format!(
-                "{network} genesis seats {} lane B work members; dual-lane finality needs at least {MIN_LANE_VALIDATORS}",
-                members.len()
-            ));
-        }
+        lane_b
+            .check_network(MIN_LANE_VALIDATORS)
+            .map_err(|e| refused("lane B work", e))?;
+        check_disjoint(&lane_a, &lane_b).map_err(|e| refused("lane B", e))?;
         let bond = u128::from(self.validator_stake());
         let floor = crate::consensus::ldf::lanes::work_bond_floor(self.chain_id);
         if bond < floor {

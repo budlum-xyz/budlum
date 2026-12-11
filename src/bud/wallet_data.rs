@@ -50,27 +50,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
 /// Domain of the Data Root.
-pub const DATA_ROOT_TAG: &[u8] = b"bud/data-root/v1";
+const DATA_ROOT_TAG: &[u8] = b"bud/data-root/v1";
 /// Domain of an object's content key.
-pub const CONTENT_KEY_TAG: &[u8] = b"bud/content-key/v1";
+const CONTENT_KEY_TAG: &[u8] = b"bud/content-key/v1";
 /// Domain of the catalog tag.
-pub const CATALOG_TAG_TAG: &[u8] = b"bud/catalog-tag/v1";
+const CATALOG_TAG_TAG: &[u8] = b"bud/catalog-tag/v1";
 /// Domain of the catalog key.
-pub const CATALOG_KEY_TAG: &[u8] = b"bud/catalog-key/v1";
+const CATALOG_KEY_TAG: &[u8] = b"bud/catalog-key/v1";
 /// Domain of the receive seed.
-pub const RECEIVE_SEED_TAG: &[u8] = b"bud/receive/v1";
+const RECEIVE_SEED_TAG: &[u8] = b"bud/receive/v1";
 /// Domain of a vault key.
-pub const VAULT_KEY_TAG: &[u8] = b"bud/vault-key/v1";
+#[cfg(test)]
+const VAULT_KEY_TAG: &[u8] = b"bud/vault-key/v1";
 /// Domain of an object's sealing salt.
-pub const SEAL_SALT_TAG: &[u8] = b"bud/seal-salt/v1";
+const SEAL_SALT_TAG: &[u8] = b"bud/seal-salt/v1";
 /// Domain of a sealed NFT's metadata commitment.
-pub const NFT_META_TAG: &[u8] = b"bud/nft-meta/v1";
+const NFT_META_TAG: &[u8] = b"bud/nft-meta/v1";
 
 /// The catalog format version this module writes and reads.
-pub const CATALOG_VERSION: u16 = 1;
+const CATALOG_VERSION: u16 = 1;
 
 /// The most operations one catalog carries across all devices.
-pub const MAX_CATALOG_OPS: usize = 1 << 20;
+const MAX_CATALOG_OPS: usize = 1 << 20;
 
 /// The root of a wallet's data keys. Zeroed on drop.
 #[derive(Clone, PartialEq, Eq)]
@@ -121,7 +122,7 @@ impl DataRoot {
 
     /// The seed of the X-Wing pair others seal grants to.
     #[must_use]
-    pub fn receive_seed(&self) -> [u8; 32] {
+    fn receive_seed(&self) -> [u8; 32] {
         hash_fields_bytes(&[RECEIVE_SEED_TAG, &self.0])
     }
 
@@ -201,14 +202,16 @@ impl DataRoot {
 
     /// The key of a vault opened by `passphrase` on top of the seed.
     #[must_use]
-    pub fn vault_key(&self, passphrase: &[u8]) -> ContentKey {
+    #[cfg(test)]
+    fn vault_key(&self, passphrase: &[u8]) -> ContentKey {
         ContentKey(hash_fields_bytes(&[VAULT_KEY_TAG, &self.0, passphrase]))
     }
 
+    #[cfg(test)]
     fn guardian_check(&self) -> [u8; 16] {
         let digest = hash_fields_bytes(&[GUARDIAN_CHECK_TAG, &self.0]);
         let mut check = [0u8; 16];
-        check.copy_from_slice(&digest[..16]);
+        check.iter_mut().zip(digest).for_each(|(o, d)| *o = d);
         check
     }
 
@@ -219,7 +222,8 @@ impl DataRoot {
     /// # Errors
     ///
     /// [`GuardianError::BadThreshold`] unless `2 <= threshold <= count < 255`.
-    pub fn guardian_shares(
+    #[cfg(test)]
+    fn guardian_shares(
         &self,
         threshold: u8,
         count: u8,
@@ -250,7 +254,8 @@ impl DataRoot {
     ///
     /// [`GuardianError`] for shares of different roots, fewer than the
     /// threshold, or a set that does not rebuild the root its check names.
-    pub fn recover(shares: &[GuardianShare]) -> Result<Self, GuardianError> {
+    #[cfg(test)]
+    fn recover(shares: &[GuardianShare]) -> Result<Self, GuardianError> {
         let first = shares
             .first()
             .ok_or(GuardianError::TooFew { have: 0, need: 2 })?;
@@ -281,18 +286,22 @@ impl DataRoot {
 }
 
 /// Domain of a guardian share's root check.
-pub const GUARDIAN_CHECK_TAG: &[u8] = b"bud/guardian-check/v1";
+#[cfg(test)]
+const GUARDIAN_CHECK_TAG: &[u8] = b"bud/guardian-check/v1";
 
 /// The guardian share format this module writes and reads.
-pub const GUARDIAN_SHARE_VERSION: u8 = 1;
+#[cfg(test)]
+const GUARDIAN_SHARE_VERSION: u8 = 1;
 
 /// A guardian share's encoded length: version, threshold, point, value and
 /// the root check.
-pub const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
+#[cfg(test)]
+const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
 
 /// One guardian's share of a Data Root. Zeroed on drop.
 #[derive(Clone, PartialEq, Eq, zeroize::ZeroizeOnDrop)]
-pub struct GuardianShare {
+#[cfg(test)]
+struct GuardianShare {
     /// Shares needed to rebuild the root.
     pub threshold: u8,
     /// The share's evaluation point.
@@ -303,6 +312,7 @@ pub struct GuardianShare {
     pub check: [u8; 16],
 }
 
+#[cfg(test)]
 impl core::fmt::Debug for GuardianShare {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -313,6 +323,7 @@ impl core::fmt::Debug for GuardianShare {
     }
 }
 
+#[cfg(test)]
 impl GuardianShare {
     /// The share's bytes: version, threshold, point, value, check.
     #[must_use]
@@ -353,7 +364,8 @@ impl GuardianShare {
 
 /// Why guardian sharing or recovery failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum GuardianError {
+#[cfg(test)]
+enum GuardianError {
     /// A threshold below two, above the share count, or a count of 255.
     #[error("guardian shares need 2 <= threshold <= count < 255")]
     BadThreshold,
@@ -466,6 +478,8 @@ pub enum CatalogOp {
     },
 }
 
+/// This type is exposed for callers of the `Catalog` methods, which return it.
+///
 /// Why a catalog does not open or does not take an operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {

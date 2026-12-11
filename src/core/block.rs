@@ -189,10 +189,14 @@ fn hash_block_preimage(p: &BlockPreimage<'_>) -> [u8; 32] {
     hash_fields_bytes(&refs)
 }
 
+/// This constant is exposed for the parity test in `src/light_client/export_profile.rs`, which checks the shared crate's copy against it.
+///
 /// Where the lock fields sit in the block hash preimage, and where the
 /// presence-tagged `next_lane_set_root` sits inside them: what an export
 /// target reads the committee rotation from.
 pub const PREIMAGE_LOCK_FIELD: usize = 16;
+/// This constant is exposed for the parity test in `src/light_client/export_profile.rs`, which checks the shared crate's copy against it.
+///
 /// Offset of the presence tag of `next_lane_set_root` in the lock field.
 pub const LOCK_NEXT_LANE_SET_ROOT_AT: usize = 32 + 32 + 8 + 32 + 1 + 33 + 33;
 

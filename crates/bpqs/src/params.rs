@@ -114,7 +114,7 @@ impl BpqsParams for ParamsL5 {
 }
 
 /// The smallest tree a device row may carry: 1024 leaves.
-pub const DEVICE_T_LOG2: usize = 10;
+const DEVICE_T_LOG2: usize = 10;
 
 /// The account device row: the level-5 Winternitz shape of [`ParamsL5`] on a
 /// 1024-leaf tree. A device signs one transaction per leaf, and a spent tree

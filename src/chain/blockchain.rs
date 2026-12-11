@@ -150,7 +150,7 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
 }
 
 /// Gathered domain commitments a node holds for its next block at most.
-pub const MAX_PENDING_CARRIAGE: usize = 64;
+const MAX_PENDING_CARRIAGE: usize = 64;
 
 pub struct Blockchain {
     pub chain: Vec<Block>,
@@ -3923,16 +3923,6 @@ impl Blockchain {
         self.ldf_signed = self.ldf_signed.split_off(&floor);
     }
 
-    /// The checkpoint subject this node derived for `height`, if it applied
-    /// that checkpoint block.
-    #[must_use]
-    pub fn ldf_subject(
-        &self,
-        height: u64,
-    ) -> Option<&crate::consensus::ldf::certificate::CheckpointSubject> {
-        self.ldf_subjects.get(&height)
-    }
-
     /// Take one lane attestation into the round of its checkpoint, and import
     /// the certificate the moment both lanes reach two thirds.
     ///
@@ -4144,7 +4134,7 @@ impl Blockchain {
     ///
     /// A bridge signer outside the previous committee, or a signature that
     /// does not verify.
-    pub fn take_deep_lock_bridge(
+    fn take_deep_lock_bridge(
         &mut self,
         att: &crate::consensus::ldf::aggregate::LdfAttestation,
     ) -> Result<bool, String> {
@@ -4415,7 +4405,7 @@ impl Blockchain {
     /// lock) bridge signatures of more than a third of the previous
     /// committee.
     #[must_use]
-    pub fn assemble_deep_lock(&self) -> Option<crate::consensus::ldf::deep_lock::DeepLock> {
+    fn assemble_deep_lock(&self) -> Option<crate::consensus::ldf::deep_lock::DeepLock> {
         use crate::consensus::ldf::certificate::LaneAttestation;
         use crate::consensus::ldf::deep_lock::DeepLock;
         let ldf = &self.state.settlement.ldf;
@@ -4453,7 +4443,7 @@ impl Blockchain {
 
     /// Submit the pending deep lock from this node's validator account, once
     /// it can be assembled. Returns whether a record went into the pool.
-    pub fn submit_deep_lock(&mut self) -> bool {
+    fn submit_deep_lock(&mut self) -> bool {
         let Some(lock) = self.assemble_deep_lock() else {
             return false;
         };
@@ -4729,6 +4719,8 @@ impl Blockchain {
         })
     }
 
+    /// This function is exposed for the tests in `src/tests/finality_adversarial.rs`.
+    ///
     /// Whether a checkpoint needs its LDF certificate to finalize: always on
     /// testnet and mainnet, and on any chain whose state holds both lane sets.
     /// A devnet without lane sets finalizes on the BLS certificate alone.
@@ -4816,7 +4808,7 @@ impl Blockchain {
     /// its height over a different subject and at least one member signed
     /// both with a signature that verifies. Both certificates are trimmed to
     /// those members. Returns whether evidence was recorded.
-    pub fn record_certificate_conflict(&mut self, cert: &LdfCertificate) -> bool {
+    fn record_certificate_conflict(&mut self, cert: &LdfCertificate) -> bool {
         use crate::consensus::ldf::lane_tx::{ConflictingCertificates, LaneEvidence};
         let height = cert.subject.height;
         let Some(ours) = self.get_ldf_certificate(height) else {
@@ -4874,7 +4866,7 @@ impl Blockchain {
     /// conflicting certificates) into lane transactions from its validator
     /// account and admit them to the pool. Evidence the pool refuses stays
     /// recorded for the next try. Returns how many went in.
-    pub fn submit_lane_evidence(&mut self) -> usize {
+    fn submit_lane_evidence(&mut self) -> usize {
         use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
         let Some(sender) = self.consensus.validator_address() else {
             return 0;
@@ -4982,7 +4974,7 @@ impl Blockchain {
     /// from this validator, into the pool its next block draws from. The
     /// carrier pays the fee and, when the commitment advances its domain,
     /// earns the inclusion share back. Returns how many were admitted.
-    pub fn submit_carriage(&mut self) -> usize {
+    fn submit_carriage(&mut self) -> usize {
         let Some(sender) = self.consensus.validator_address() else {
             return 0;
         };
@@ -6301,7 +6293,7 @@ impl Blockchain {
             return;
         }
         let closed_epoch = (block.index / epoch_length).saturating_sub(1);
-        crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch);
+        crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch, block.chain_id);
     }
 
     fn apply_epoch_close_liveness(
@@ -8398,6 +8390,10 @@ impl Blockchain {
         fork_choice(&tip(candidate), &tip(&self.chain)) == std::cmp::Ordering::Greater
     }
 
+    /// This function is exposed for the actor's `try_reorg` in `src/chain/chain_actor.rs`
+    /// (both files define the name, so the idle scan cannot attribute the call)
+    /// and for the tests in `src/aggregation/tests/chain.rs`, `src/tests/chaos.rs`.
+    ///
     pub fn try_reorg(&mut self, new_chain: Vec<Block>) -> Result<bool, String> {
         if !self.prefers_candidate(&new_chain) {
             return Ok(false);
@@ -10918,7 +10914,8 @@ impl Blockchain {
     ///
     /// Returns an explicit reason if any item fails verification, belongs to an
     /// unknown/tombstoned object, or persistence fails.
-    pub fn store_verified_bud_symbols(
+    #[cfg(test)]
+    pub(crate) fn store_verified_bud_symbols(
         &mut self,
         holder: &[u8; 32],
         object: &[u8; 32],
@@ -10996,36 +10993,6 @@ impl Blockchain {
             .object_roots(&live_key)
             .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
         Ok((entry.record.profile.symbol_size, roots, resp.items))
-    }
-
-    /// Decode and verify a public B.U.D. object under G8 paid fallback,
-    /// enforcing live on-chain `PaidViewReceipt` expiry and unconditionally
-    /// refusing sealed objects.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::bud::view::ViewBudError`].
-    pub fn decode_bud_paid_content(
-        &self,
-        receipt: &crate::bud::view::PaidViewReceipt,
-    ) -> Result<Vec<u8>, crate::bud::view::ViewBudError> {
-        use crate::bud::content_id::ContentIdKind;
-        use crate::bud::view::{fallback_decode_public, ViewBudError};
-        let Some((_, entry)) = self.state.bud.resolve_live_object(&receipt.object) else {
-            return Err(ViewBudError::UnknownObject);
-        };
-        if entry.record.content_id.kind == ContentIdKind::Sealed {
-            return Err(ViewBudError::SealedFallbackForbidden);
-        }
-        if !self
-            .state
-            .bud
-            .verify_paid_view_at(receipt, self.state.epoch_index)
-        {
-            return Err(ViewBudError::UnpaidFallbackView);
-        }
-        let source = self.bud_symbol_source();
-        fallback_decode_public(&self.state.bud, &receipt.object, receipt, &source)
     }
 
     fn fetch_verified_bud_symbols(

@@ -447,7 +447,8 @@ impl Account {
     /// Creates a program-authorized account (Phase 4) with `balance` and
     /// `auth_program_hash`.
     #[must_use]
-    pub const fn with_auth_program(
+    #[cfg(test)]
+    pub(crate) const fn with_auth_program(
         public_key: Address,
         balance: u64,
         auth_program_hash: [u8; 32],

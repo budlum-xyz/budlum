@@ -178,12 +178,19 @@ impl SketchBuilder {
             if (self.chunk_len >= CHUNK_MIN && self.hash & BOUNDARY_MASK == 0)
                 || self.chunk_len >= CHUNK_MAX
             {
-                self.chunk.update(&data[start..=i]);
+                self.absorb(&data[start..=i]);
                 self.cut();
                 start = i + 1;
             }
         }
-        self.chunk.update(&data[start..]);
+        self.absorb(&data[start..]);
+    }
+
+    /// Feed bytes to the open chunk. A chunk digest covers one contiguous run
+    /// of the content; [`Self::cut`] closes it, so two calls on either side of
+    /// a cut never land in the same digest.
+    fn absorb(&mut self, bytes: &[u8]) {
+        self.chunk.update(bytes);
     }
 
     fn cut(&mut self) {

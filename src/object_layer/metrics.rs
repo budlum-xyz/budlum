@@ -33,10 +33,14 @@
 
 use std::collections::BTreeMap;
 
+/// This constant is exposed for the tests in `src/tests/object_layer_metrics.rs`.
+///
 /// The number of observations one duration series keeps (Section 9's metric
 /// note: "the last 256 measurements per domain").
 pub const RING_SIZE: usize = 256;
 
+/// This type is exposed for the tests in `src/tests/object_layer_metrics.rs` and for library users through the re-export in `src/object_layer/mod.rs`.
+///
 /// A duration series: the last [`RING_SIZE`] observations, oldest first.
 ///
 /// The ring stores raw block counts. It deliberately does not store a mean: a
@@ -101,6 +105,8 @@ impl Ring {
         out
     }
 
+    /// This function is exposed for the tests in `src/tests/object_layer_metrics.rs`.
+    ///
     /// The percentile the reader asks for, in whole blocks.
     ///
     /// Nearest-rank, the definition an operator can check by hand: sort the
@@ -125,6 +131,8 @@ impl Ring {
         sorted.get(index).copied()
     }
 
+    /// This method is exposed for the tests in `src/tests/object_layer_metrics.rs`.
+    ///
     /// The pair the metric table names: `(p50, p95)`.
     #[must_use]
     pub fn median_and_tail(&self) -> (Option<u64>, Option<u64>) {
@@ -150,9 +158,13 @@ pub struct Counters {
     pub dependencies_resolved: u64,
 }
 
+/// This constant is exposed for the tests in `src/tests/object_layer_metrics.rs`.
+///
 /// The composite width buckets the table names: 1, 2, 3, 4+.
 pub const COMPOSITE_BUCKETS: usize = 4;
 
+/// This type is exposed for the tests in `src/tests/object_layer_metrics.rs` and for library users through the re-export in `src/object_layer/mod.rs`.
+///
 /// One domain's object-layer measurement surface.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DomainMetrics {
@@ -251,6 +263,8 @@ impl ObjectLayerMetrics {
     }
 }
 
+/// This type is exposed for the tests in `src/tests/object_layer_metrics.rs` and for library users through the re-export in `src/object_layer/mod.rs`.
+///
 /// The four duration series the table names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Series {

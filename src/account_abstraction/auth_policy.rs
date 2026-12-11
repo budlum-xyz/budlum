@@ -37,10 +37,10 @@ use crate::crypto::auth_policy::{self as policy_keys, DeviceKey, DeviceRow, Poli
 use crate::crypto::scheme::SchemeStatusRegistry;
 
 /// The most devices one policy lists.
-pub const MAX_DEVICES: usize = 16;
+const MAX_DEVICES: usize = 16;
 
 /// The SLH-DSA-SHAKE-256s public key length.
-pub const ROOT_KEY_LEN: usize = 64;
+const ROOT_KEY_LEN: usize = 64;
 
 const ROOT_TAG: &[u8] = b"BDLM_AUTH_POLICY_ROOT_V1";
 const CHANGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_CHANGE_V1";
@@ -78,6 +78,8 @@ impl DeviceRecord {
     }
 }
 
+/// This type is exposed for readers of the `devices` field(s) that carry it.
+///
 /// One device of a policy and its leaf counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -97,11 +99,14 @@ pub struct AccountPolicy {
     /// The digest of the SLH-DSA-SHAKE-256s root key.
     pub root_digest: [u8; 32],
     /// The devices, by device key digest.
+    #[serde(with = "crate::core::map_keys")]
     pub devices: BTreeMap<[u8; 32], DeviceState>,
     /// The number of changes applied: a root signature names it.
     pub version: u64,
 }
 
+/// This type is exposed for the tests in `src/tests/auth_policy_door.rs`.
+///
 /// The opening keys of a policy, for a change to an account that never
 /// transacted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +173,8 @@ impl AuthPolicyTx {
     }
 }
 
+/// This type is exposed for callers of `apply`, `authorize`, `check`, which name it in their signatures.
+///
 /// Why a policy check or change was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthPolicyError {

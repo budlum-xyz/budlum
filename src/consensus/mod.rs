@@ -14,7 +14,6 @@ pub mod pospace;
 pub mod pow;
 pub mod split_resolver;
 pub mod universal_finality;
-pub mod zk_verifier;
 use crate::core::block::Block;
 pub use dag::DagEngine;
 pub use poa::PoAEngine;

@@ -66,7 +66,6 @@ const CALLS: &[(&str, Class)] = &[
     ("consensus", Read),
     ("consensus_domains_with_garden", Read),
     ("credit_development_account", DevnetOnly),
-    ("decode_bud_paid_content", Read),
     ("domain_commitments_with_garden", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
@@ -78,6 +77,22 @@ const CALLS: &[(&str, Class)] = &[
     ("external_quorum_rounds", Read),
     ("fetch_verified_bud_symbol_page", Read),
     ("find_common_height", Read),
+    // Light-client proofs and the trust root they start from: `&self`.
+    ("ldf_checkpoint_proof", Read),
+    ("ldf_export_proof", Read),
+    ("ldf_trust", Read),
+    // The lock and bridge pools: a received lock or equivocation, this
+    // node's own lock and the heights it signed, and its deep-lock bridge
+    // signature. Each waits in a node-local pool; a block carries it into the
+    // state through the block rules.
+    ("handle_block_lock", NodeLocal),
+    ("produce_block_lock", NodeLocal),
+    ("produce_deep_lock_bridge", NodeLocal),
+    // A verified domain finality proof waits in the node's carriage pool
+    // until a block it produces carries it.
+    ("gather_carriage", NodeLocal),
+    // `&self`: the finality grade and covering certificate of one height.
+    ("finality_status", Read),
     ("fund_development_account", DevnetOnly),
     ("get_aggregator_state", Read),
     ("global_header", Read),
@@ -109,7 +124,10 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
-    ("store_verified_bud_symbols", NodeLocal),
+    // Verifies symbols against `self.state.bud` through a shared borrow and
+    // writes only the node's symbol cache and, with `persist`, its own `sled`
+    // tree.
+    ("admit_bud_symbols", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),

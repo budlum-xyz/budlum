@@ -12,7 +12,7 @@ use bincode::Options;
 use super::certificate::LdfCertificate;
 
 /// Version byte in front of every encoded certificate.
-pub const LDF_WIRE_VERSION: u8 = 1;
+const LDF_WIRE_VERSION: u8 = 1;
 /// Bytes of one transfer chunk.
 pub const LDF_CHUNK_BYTES: usize = 256 * 1024;
 /// The largest lane signature either lane can carry: BPQS L5 (2,676 bytes)

@@ -29,6 +29,8 @@ pub fn is_final(state: &AccountState, height: u64) -> bool {
     state.settlement.hub_final(height)
 }
 
+/// This function is exposed for the tests in `src/tests/quarantine.rs`.
+///
 /// The grade of the certified checkpoint that holds hub height `height`:
 /// the first certified checkpoint at or above it. `Dual` until echoes add
 /// to it.

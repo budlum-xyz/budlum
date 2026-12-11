@@ -411,10 +411,10 @@ const BUDGETS: &[Budget] = &[
         reason: "the mainnet known-answer fixture holds two 512-entry committee arrays on the stack exactly as the state they pin does; the size is fixed by Ethereum's SYNC_COMMITTEE_SIZE, the function is test-only, and a heap copy would obscure the byte-for-byte comparison the fixture exists for",
     },
     Budget {
-        file: "crates/ai-inference/crates/ai-ops/src/logparse.rs",
-        lint: "dead_code",
+        file: "crates/wallet-core/src/lib.rs",
+        lint: "clippy::too_many_arguments",
         count: 1,
-        reason: "the module header says it is not wired yet (WIRING note), so its items have no caller; the allow is removed when the module is wired",
+        reason: "the WebAssembly export for a policy transfer takes the transaction fields as flat arguments because wasm-bindgen cannot take a Rust struct from the page; a struct would need its own JS binding for one call",
     },
     Budget {
         file: "crates/budlum-explorer/src/query.rs",
@@ -425,8 +425,8 @@ const BUDGETS: &[Budget] = &[
     Budget {
         file: "xtask/gates/src/gates/ast_security_gates.rs",
         lint: "clippy::struct_excessive_bools",
-        count: 2,
-        reason: "two visitor state structs whose booleans are independent guard flags of one syn walk; a bit set would hide which guard each flag records",
+        count: 1,
+        reason: "a visitor state struct whose booleans are independent guard flags of one syn walk; a bit set would hide which guard each flag records",
     },
     Budget {
         file: "xtask/gates/src/gates/explorer_patchset.rs",

@@ -47,6 +47,8 @@ pub const MAX_PENDING_PER_CLAIMER: usize = 16;
 /// Longest message of a collision proof.
 /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub const MAX_COLLISION_MESSAGE_LEN: usize = 64 * 1024;
+/// This constant is exposed for the tests in `src/core/transaction.rs`.
+///
 /// Largest proof a `CanaryReveal` carries: two collision messages and their
 /// length prefixes, the largest proof of any puzzle.
 pub const MAX_CANARY_PROOF_BYTES: usize = 2 * MAX_COLLISION_MESSAGE_LEN + 8;
@@ -608,7 +610,7 @@ impl QuantumAlarmState {
 
     /// The breaks that are not a curve falling.
     #[must_use]
-    pub fn kinds(&self) -> &BTreeSet<AlarmKind> {
+    fn kinds(&self) -> &BTreeSet<AlarmKind> {
         &self.kinds
     }
 

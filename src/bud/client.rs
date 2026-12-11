@@ -28,9 +28,12 @@ use super::grants::{
     build_grant, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
 };
 use super::limits::{BudLimits, Profile};
+#[cfg(test)]
 use super::pipeline::{
-    prepare_public_upload, prepare_sealed_object, prepare_sealed_upload,
-    prepare_sealed_upload_csprng, verify_object_symbols, view_public, view_sealed, ObjectRecord,
+    prepare_public_upload, prepare_sealed_upload_csprng, view_public, view_sealed,
+};
+use super::pipeline::{
+    prepare_sealed_object, prepare_sealed_upload, verify_object_symbols, ObjectRecord,
     PipelineError, PreparedUpload,
 };
 use super::registry::{Address, NftId, ObjectKey};
@@ -43,6 +46,8 @@ use super::tx::BudTx;
 use super::wallet_data::DataRoot;
 use serde_json::Value;
 
+/// This type is exposed for callers of `cut_share`, `grant`, `open_view_derived`, which name it in their signatures.
+///
 /// Why a client step failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
@@ -210,7 +215,8 @@ pub fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
 /// # Errors
 ///
 /// [`ClientError::Pipeline`] for a refused length or a coding error.
-pub fn prepare_upload(
+#[cfg(test)]
+fn prepare_upload(
     content: &[u8],
     key: Option<&ContentKey>,
     symbols_per_segment: u32,
@@ -363,7 +369,8 @@ pub fn prepare_sealed(
 ///
 /// [`ClientError::ShareOutOfRange`] for a segment the upload does not have
 /// or a range past its committed space.
-pub fn share_items(
+#[cfg(test)]
+fn share_items(
     prepared: &PreparedUpload,
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
@@ -433,7 +440,8 @@ pub fn cut_share(
 /// [`ClientError::KeyRequired`] for a sealed object without a key, and
 /// [`ClientError::Pipeline`] when the symbols do not recover the object or
 /// the key does not open it.
-pub fn open_view<I>(
+#[cfg(test)]
+fn open_view<I>(
     record: &ObjectRecord,
     symbols: I,
     key: Option<&ContentKey>,

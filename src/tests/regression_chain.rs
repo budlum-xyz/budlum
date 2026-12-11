@@ -426,7 +426,7 @@ fn default_secret_and_data_dirs_are_git_ignored() {
 fn reward_pool_is_paid_from_the_epoch_transition() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
     let at = src
-        .find("crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch)")
+        .find("crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch, block.chain_id)")
         .expect("pay_epoch must be called from the production epoch transition");
     assert!(
         src[..at]

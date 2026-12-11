@@ -17,7 +17,7 @@ use super::sig::Lane;
 
 /// Attestations one round keeps per lane; a set larger than this cannot be
 /// a lane of this network.
-pub const MAX_ROUND_ATTESTATIONS: usize = 4_096;
+const MAX_ROUND_ATTESTATIONS: usize = 4_096;
 
 /// One lane attestation of a checkpoint subject.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,8 @@ pub struct LdfAttestation {
     pub signature: Vec<u8>,
 }
 
+/// This type is exposed for callers of `add`, which name it in their signatures.
+///
 /// Why an attestation was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AggregateError {
@@ -141,10 +143,12 @@ impl LdfRound {
             let melted = super::leak::apply_leak(set, &signers, missed, params);
             melted.reaches_two_thirds(melted.weight_of(signers.iter()))
         };
-        if lane_a.is_empty()
-            || committee.is_empty()
-            || !reached(lane_a, &self.lane_a)
-            || !reached(committee, &self.lane_b)
+        // Finality needs both lanes: a certificate is assembled only when
+        // each lane reached its quorum on its own.
+        let lane_a_quorum = !lane_a.is_empty() && reached(lane_a, &self.lane_a);
+        let lane_b_quorum = !committee.is_empty() && reached(committee, &self.lane_b);
+        if crate::core::constitution::guard::check_finality_lanes(lane_a_quorum, lane_b_quorum)
+            .is_err()
         {
             return None;
         }

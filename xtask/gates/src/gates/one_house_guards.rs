@@ -152,11 +152,6 @@ const FAMILIES: &[Family] = &[
                 file: "src/cross_domain/event_tree.rs",
                 start: "pub fn verify(&self, expected_root: Hash32) -> bool {",
             },
-            Sibling {
-                name: "qc-root",
-                file: "src/consensus/qc.rs",
-                start: "pub fn compute_merkle_root(",
-            },
         ],
         guards: &[Guard {
             name: "shared primitive",
@@ -183,11 +178,6 @@ const FAMILIES: &[Family] = &[
                 name: "event-verify-binding",
                 file: "src/cross_domain/event_tree.rs",
                 start: "pub fn verify(&self, expected_root: Hash32) -> bool {",
-            },
-            Sibling {
-                name: "qc-binding",
-                file: "src/consensus/qc.rs",
-                start: "pub fn compute_merkle_root(",
             },
         ],
         guards: &[Guard {
@@ -365,7 +355,6 @@ pub fn self_test() -> Result<String, String> {
         "src/consensus/pos.rs",
         "src/settlement/commitment_tree.rs",
         "src/cross_domain/event_tree.rs",
-        "src/consensus/qc.rs",
     ];
     for rel in files {
         if let Some(dir) = std::path::Path::new(rel).parent() {

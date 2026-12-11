@@ -154,6 +154,29 @@ fn derives_serialize(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Does the struct serialize through another type (`#[serde(into = "..")]`)?
+/// Its own fields are then never written; the type it converts into is a
+/// struct of its own and is scanned like any other.
+fn serializes_through_another_type(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("serde") {
+            return false;
+        }
+        let mut through = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("into") {
+                through = true;
+            }
+            if meta.input.peek(syn::Token![=]) {
+                let _eq: syn::Token![=] = meta.input.parse()?;
+                let _value: syn::Expr = meta.input.parse()?;
+            }
+            Ok(())
+        });
+        through
+    })
+}
+
 /// Does the field opt out of the derived map encoding?
 fn field_is_handled(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
@@ -293,6 +316,9 @@ fn scan_items(
                 }
                 seen += 1;
                 let name = s.ident.to_string();
+                if serializes_through_another_type(&s.attrs) {
+                    continue;
+                }
                 if SELF_EXEMPT
                     .iter()
                     .any(|(suffix, strukt)| rel.ends_with(suffix) && *strukt == name)
@@ -586,6 +612,24 @@ fn alias_and_shape_canaries(dir: &Path, failures: &mut Vec<String>) -> Result<()
     }
     fs::remove_file(dir.join("src/aliases2.rs")).map_err(|e| e.to_string())?;
     fs::remove_file(dir.join("src/aliases.rs")).map_err(|e| e.to_string())?;
+
+    // 4d. A struct that serializes through another type writes none of its
+    //     own fields; the type it converts into is what reaches the wire.
+    let through = "use serde::Serialize;\nuse std::collections::BTreeMap;\n\
+        #[derive(Serialize)]\n#[serde(from = \"Flat\", into = \"Flat\")]\npub struct Reg {\n\
+          pub hidden: BTreeMap<[u8; 32], u64>,\n\
+        }\n\
+        #[derive(Serialize)]\npub struct Flat {\n\
+          pub rows: Vec<([u8; 32], u64)>,\n\
+          pub leaked: BTreeMap<[u8; 32], u64>,\n\
+        }\n";
+    let f = fixture_findings(dir, through)?;
+    let fields: Vec<&str> = f.iter().map(|x| x.field.as_str()).collect();
+    if fields != ["leaked"] {
+        failures.push(format!(
+            "serde(into) handling wrong, findings on {fields:?}"
+        ));
+    }
 
     // 5. A map hidden inside Option / Vec / a map value is still seen.
     let nested = "use serde::Serialize;\nuse std::collections::{BTreeMap, HashMap};\n\

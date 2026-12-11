@@ -37,17 +37,26 @@ use crate::ldf::{
 
 /// The domain of the precommit message lane A's BLS quorum signs.
 pub const PRECOMMIT_DOMAIN: &[u8] = b"BUDLUM_PRECOMMIT_V2";
+/// This constant is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`)
+/// and for the tests in `src/light_client/export_profile.rs`.
+///
 /// The BLS ciphersuite the precommit message names, and the hash-to-curve
 /// domain separation tag.
 pub const BLS_SCHEME: &str = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 /// The first field of a block hash preimage.
-pub const BLOCK_TAG: &[u8] = b"BDLM_BLOCK_V5";
+const BLOCK_TAG: &[u8] = b"BDLM_BLOCK_V5";
 /// The field that opens a block's lock fields.
-pub const LOCK_TAG: &[u8] = b"BDLM_BLOCK_LOCK_FIELDS_V1";
+const LOCK_TAG: &[u8] = b"BDLM_BLOCK_LOCK_FIELDS_V1";
+/// This constant is exposed for the tests in `src/light_client/export_profile.rs`, which check it against the node's own in `src/core/block.rs`.
+///
 /// The index of the lock bytes in a block hash preimage.
 pub const PREIMAGE_LOCK_FIELD: usize = 16;
+/// This constant is exposed for the tests in `src/light_client/export_profile.rs`, which check it against the node's own in `src/core/block.rs`.
+///
 /// Where the presence-tagged `next_lane_set_root` sits in the lock bytes.
 pub const LOCK_NEXT_LANE_SET_ROOT_AT: usize = 32 + 32 + 8 + 32 + 1 + 33 + 33;
+/// This constant is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`), which links this crate.
+///
 /// The size of a compressed BLS12-381 G2 public key.
 pub const BLS_PUBLIC_KEY_LEN: usize = 96;
 /// The size of a compressed BLS12-381 G1 signature.
@@ -184,6 +193,8 @@ pub struct LdfExportProof {
     pub rotation: Option<ExportRotation>,
 }
 
+/// This type is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`), which links this crate.
+///
 /// What a target trusts: the chain, the policy and the two set roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +211,8 @@ pub struct ExportTrust {
     pub lane_b_root: [u8; 32],
 }
 
+/// This type is exposed for callers of `verify_export_proof`, which returns it.
+///
 /// A checkpoint a target accepted, and the trust after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedExport {
@@ -213,6 +226,8 @@ pub struct VerifiedExport {
     pub trust: ExportTrust,
 }
 
+/// This type is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`), which links this crate.
+///
 /// Why a target refuses an export proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportError {
@@ -258,6 +273,8 @@ impl core::fmt::Display for ExportError {
     }
 }
 
+/// This trait is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`), which links this crate.
+///
 /// The BLS12-381 operations a target supplies.
 pub trait BlsBackend {
     /// Whether `signature` (48-byte compressed G1) is a BLS signature of
@@ -277,6 +294,8 @@ pub trait BlsBackend {
     ) -> Result<(), ExportError>;
 }
 
+/// This function is exposed for the tests in `src/light_client/export_profile.rs`, through its re-export.
+///
 /// The bytes lane A's BLS quorum signs: the precommit message of the
 /// checkpoint the subject names (the node's `checkpoint_signing_message`).
 #[must_use]
@@ -308,6 +327,8 @@ pub fn next_lane_set_root(
     ])
 }
 
+/// This function is exposed for the tests in `src/light_client/export_profile.rs`, through its re-export.
+///
 /// Read the `next_lane_set_root` from a block hash preimage that hashes to
 /// `block_hash`.
 ///
@@ -340,6 +361,8 @@ pub fn rotation_root(fields: &[HexBytes], block_hash: &[u8; 32]) -> Result<[u8; 
     Ok(root)
 }
 
+/// This function is exposed for the tests in `src/light_client/export_profile.rs`, through its re-export.
+///
 /// The signer indices a bitmap over `n` members names.
 ///
 /// # Errors
@@ -366,7 +389,7 @@ pub fn bls_signers(n: usize, bitmap: &[u8]) -> Result<Vec<usize>, ExportError> {
 /// # Errors
 ///
 /// The first refusal: bitmap, key, quorum or pairing.
-pub fn verify_bls_quorum(
+fn verify_bls_quorum(
     lane_a: &[ExportLaneAMember],
     subject: &LdfSubject,
     bls: &BlsQuorum,
@@ -399,6 +422,8 @@ pub fn verify_bls_quorum(
     )
 }
 
+/// This function is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`) and for the node's `light_client::export_profile`, which both run this one reference verifier.
+///
 /// Verify an export proof the way a target does, and return the checkpoint
 /// and the trust after it.
 ///

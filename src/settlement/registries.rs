@@ -194,7 +194,7 @@ impl SettlementRegistries {
     /// registers. The block clock does not count, for the reason given at
     /// [`Self::is_empty`].
     #[must_use]
-    pub fn has_external_intake(&self) -> bool {
+    fn has_external_intake(&self) -> bool {
         let intake = &self.external_intake;
         !(intake.entries.is_empty()
             && intake.registry.is_empty()
@@ -351,6 +351,8 @@ impl SettlementRegistries {
     /// The empty intake is decided by the caller ([`Self::has_external_intake`]):
     /// this function only answers what to put in the field once the intake is
     /// known to hold a record.
+    ///
+    /// This function is exposed for the tests in `src/tests/intake_root_honesty.rs`.
     #[must_use]
     pub fn intake_root_for_header(digest: Result<[u8; 32], String>) -> Option<[u8; 32]> {
         Some(digest.unwrap_or_else(|_| unencodable_marker()))
@@ -752,7 +754,7 @@ pub const FACT_TTL_BLOCKS: u64 = 100_800;
 
 /// The share of a fact's usage fee that goes to its first prover, in basis
 /// points; the rest is burned. There is no pool: the protocol owes no one.
-pub const FACT_PROVER_SHARE_BPS: u64 = 5_000;
+const FACT_PROVER_SHARE_BPS: u64 = 5_000;
 
 /// What a fact is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -808,13 +810,6 @@ impl FactKind {
             Self::HubCheckpoint => 10,
             Self::BundleDecision => 11,
         }
-    }
-
-    /// Whether the fact creates value when used (a lock event): such a fact
-    /// is consumed by its first use.
-    #[must_use]
-    pub const fn single_use(self) -> bool {
-        matches!(self, Self::Event | Self::Message)
     }
 }
 
@@ -911,6 +906,8 @@ impl FactRecord {
     }
 }
 
+/// This type is exposed for the tests in `src/tests/content_facts.rs`, `src/tests/quarantine.rs`.
+///
 /// Why the ledger refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FactError {
@@ -932,6 +929,8 @@ pub enum FactError {
     NotFinal(String),
 }
 
+/// This type is exposed for readers of the `facts` field(s) that carry it.
+///
 /// The Fact Ledger: verified facts by id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactLedger {

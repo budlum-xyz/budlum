@@ -128,7 +128,8 @@ impl ContextManifest {
     /// The content id the dictionary is published under: the base an
     /// object coded against this generation names.
     #[must_use]
-    pub fn dictionary_id(&self) -> ContentId {
+    #[cfg(test)]
+    pub(crate) fn dictionary_id(&self) -> ContentId {
         ContentId::public(&self.dictionary)
     }
 }
@@ -160,7 +161,11 @@ fn manifest_digest(
 /// # Errors
 ///
 /// [`ContextError::Codec`] when the codec refuses the content.
-pub fn encode_with_context(content: &[u8], ctx: &ContextManifest) -> Result<Vec<u8>, ContextError> {
+#[cfg(test)]
+pub(crate) fn encode_with_context(
+    content: &[u8],
+    ctx: &ContextManifest,
+) -> Result<Vec<u8>, ContextError> {
     bud_codec::encode_with_base(CODEC_LZ_CONTEXT, content, &ctx.dictionary)
         .map_err(|e| ContextError::Codec(format!("{e:?}")))
 }
@@ -172,7 +177,8 @@ pub fn encode_with_context(content: &[u8], ctx: &ContextManifest) -> Result<Vec<
 ///
 /// [`ContextError::Codec`] for a payload this dictionary does not open or a
 /// length mismatch.
-pub fn decode_with_context(
+#[cfg(test)]
+pub(crate) fn decode_with_context(
     payload: &[u8],
     ctx: &ContextManifest,
     content_len: u64,
@@ -222,7 +228,8 @@ impl ContextState {
     }
 
     /// Mark a burned corpus object: the next generation leaves it out.
-    pub fn evict_burned_corpus(&mut self, content_id: &ContentId) -> bool {
+    #[cfg(test)]
+    pub(crate) fn evict_burned_corpus(&mut self, content_id: &ContentId) -> bool {
         self.corpus.get_mut(content_id).is_some_and(|entry| {
             entry.burned = true;
             true

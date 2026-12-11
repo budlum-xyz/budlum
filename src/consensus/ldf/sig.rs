@@ -71,6 +71,8 @@ pub enum LaneKey {
     },
 }
 
+/// This type is exposed for callers of `from_bytes`, `verify`, which name it in their signatures.
+///
 /// Why a lane signature was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneSigError {
@@ -83,7 +85,7 @@ pub enum LaneSigError {
 }
 
 /// The largest encoded lane key: an LMS public key with its prefixes.
-pub const MAX_LANE_KEY_BYTES: usize = 128;
+const MAX_LANE_KEY_BYTES: usize = 128;
 
 impl BpqsRow {
     /// The leaves of one tree of the row: the chain epochs one era covers.
@@ -304,6 +306,8 @@ impl std::fmt::Debug for LaneSigner {
 }
 
 impl LaneSigner {
+    /// This function is exposed for the tests in `src/chain/blockchain.rs`, `src/consensus/ldf/certificate.rs` and 4 more.
+    ///
     /// A lane A signer on the test row that has never signed. Its epoch
     /// window is `window` blocks: one signature per epoch.
     ///
@@ -321,7 +325,7 @@ impl LaneSigner {
     /// # Errors
     ///
     /// The BPQS key generation error, as text.
-    pub fn bpqs_l5(seed: [u8; 32], window: u64) -> Result<Self, String> {
+    fn bpqs_l5(seed: [u8; 32], window: u64) -> Result<Self, String> {
         BpqsSigner::<ParamsL5, CanonicalHash>::fresh_device(seed, EpochWindow(window))
             .map(|s| Self::BpqsL5(Box::new(s)))
             .map_err(|e| format!("{e:?}"))

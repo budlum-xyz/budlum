@@ -2002,13 +2002,6 @@ impl PermissionlessRegistry {
             && self.claimable_rewards.is_empty()
     }
 
-    pub fn has_non_default_state(&self) -> bool {
-        !self.is_empty()
-            || !self.slashing_history.is_empty()
-            || !self.charged_offences.is_empty()
-            || self.params != RegistryParams::default()
-    }
-
     /// Framed, versioned consensus commitment. Each section has a distinct
     /// tag and an explicit count; each encoded record has a length prefix.
     /// V1 concatenated records from different sections without boundaries, so

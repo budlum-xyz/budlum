@@ -29,13 +29,13 @@ use sha2::{Digest, Sha256};
 /// The keyed tree domain of a lane set root.
 pub const LANE_SET_DOMAIN: &[u8] = b"BDLM_LANE_SET_V1";
 /// The keyed tree domain of a certificate's signer root.
-pub const SIGNERS_DOMAIN: &[u8] = b"BDLM_LDF_SIGNERS_V1";
+const SIGNERS_DOMAIN: &[u8] = b"BDLM_LDF_SIGNERS_V1";
 /// Lane A's tag in every signed message.
-pub const LANE_A_TAG: u8 = 0xA0;
+const LANE_A_TAG: u8 = 0xA0;
 /// Lane B's tag in every signed message.
 pub const LANE_B_TAG: u8 = 0xB0;
 /// The largest encoded lane key.
-pub const MAX_LANE_KEY_BYTES: usize = 128;
+const MAX_LANE_KEY_BYTES: usize = 128;
 
 /// SHA-256 over length-framed fields: each field is preceded by its length
 /// as a little-endian `u64`. The node's `hash_fields_bytes`.

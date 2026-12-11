@@ -189,6 +189,7 @@ impl NotaryAnchorRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotaryRegistry {
     /// Anchored batch roots.
+    #[serde(with = "crate::core::map_keys")]
     pub roots: BTreeMap<[u8; 32], NotaryAnchorRecord>,
 }
 

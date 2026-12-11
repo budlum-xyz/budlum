@@ -191,6 +191,8 @@ impl PoSEngine {
         }
     }
 
+    /// This function is exposed for the tests in `src/tests/block_lock_chain.rs`.
+    ///
     /// Attest and lock for the work lane (lane B) as member `member` with
     /// `signer`, an LMS key whose leaf counter the operator restored, and
     /// `hcle`, the member's work-lane HCLE chain.
@@ -614,7 +616,7 @@ impl PoSEngine {
 
     /// Whether an HCLE eligibility output clears the leadership threshold.
     #[must_use]
-    pub fn meets_threshold(&self, eligibility_output: &[u8; 32], threshold: u64) -> bool {
+    fn meets_threshold(&self, eligibility_output: &[u8; 32], threshold: u64) -> bool {
         let hash: [u8; 32] = Sha3_256::digest(eligibility_output).into();
         let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = hash;
         u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) < threshold

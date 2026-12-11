@@ -247,11 +247,16 @@ fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32]) -> ChaCha20Poly1305 {
 
 fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEXT_LEN] {
     let mut pt = [0u8; KEYPKG_PLAINTEXT_LEN];
-    pt[..32].copy_from_slice(object);
-    pt[32..].copy_from_slice(&content_key.0);
+    pt.iter_mut()
+        .zip(object.iter().chain(content_key.0.iter()))
+        .for_each(|(o, b)| *o = *b);
     pt
 }
 
+/// WIRING: library - the board flow runs in clients, not in the node: the
+/// seller seals here, a member answers with `release_share`, the buyer opens
+/// with `open_released`.
+///
 /// Seal `(object, content_key)` for the board: a fresh mask split among
 /// `members` (with their receive keys, ascending), each share sealed to its
 /// member, and the key package wrapped under the mask. `fill` supplies the

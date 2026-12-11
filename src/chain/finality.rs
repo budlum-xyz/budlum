@@ -100,10 +100,12 @@ impl ValidatorSetSnapshot {
     }
 
     #[must_use]
-    pub fn find_validator(&self, address: &Address) -> Option<&ValidatorEntry> {
+    fn find_validator(&self, address: &Address) -> Option<&ValidatorEntry> {
         self.validators.iter().find(|v| &v.address == address)
     }
 
+    /// This method is exposed for the tests in `src/tests/integration.rs`.
+    ///
     #[must_use]
     pub fn validator_index(&self, address: &Address) -> Option<usize> {
         self.validators.iter().position(|v| &v.address == address)
@@ -126,7 +128,7 @@ impl ValidatorSetSnapshot {
     /// `u64` clamped the product to `u64::MAX` and the division then handed
     /// back a third of the range, a threshold a minority could pass.
     #[must_use]
-    pub fn quorum_stake(&self) -> u128 {
+    fn quorum_stake(&self) -> u128 {
         (self.stake_sum() * u128::from(FINALITY_QUORUM_NUMERATOR))
             / u128::from(FINALITY_QUORUM_DENOMINATOR)
             + 1
@@ -135,7 +137,8 @@ impl ValidatorSetSnapshot {
     /// The signer-count threshold ceil(2n/3). The BLS finality path does not
     /// use it: that quorum is counted in committee seats.
     #[must_use]
-    pub fn quorum_count(&self) -> usize {
+    #[cfg(test)]
+    fn quorum_count(&self) -> usize {
         self.validators
             .len()
             .saturating_mul(FINALITY_QUORUM_NUMERATOR as usize)

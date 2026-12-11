@@ -31,7 +31,7 @@ use tracing::info;
 const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
 
 /// The most members one `bud_sendTxBundle` call admits.
-pub const MAX_BUNDLE_TXS: usize = 16;
+const MAX_BUNDLE_TXS: usize = 16;
 
 /// Retrieval challenges establish only that an operator responded for the
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to

@@ -128,6 +128,8 @@ pub fn verify_proven(
 /// proved against the record.
 pub type RootCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
 
+/// This type is exposed for callers of `verify_segment` and `verify_object_segments`, which return it.
+///
 /// A segment recovered from candidate symbols whose committed symbol space
 /// codes to an accepted root.
 #[derive(Debug, Clone)]

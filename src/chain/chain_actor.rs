@@ -236,10 +236,6 @@ pub enum ChainCommand {
         count: u32,
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
-    BudGetContent {
-        receipt: crate::bud::view::PaidViewReceipt,
-        reply: oneshot::Sender<Result<Vec<u8>, crate::bud::view::ViewBudError>>,
-    },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
@@ -1444,19 +1440,6 @@ impl ChainHandle {
                 count,
                 reply,
             })
-            .await
-            .map_err(|_| "B.U.D. chain actor is unavailable")?;
-        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
-    }
-
-    /// G8 paid public fallback decode via the chain actor's verified symbol store.
-    pub async fn bud_get_content(
-        &self,
-        receipt: crate::bud::view::PaidViewReceipt,
-    ) -> Result<Result<Vec<u8>, crate::bud::view::ViewBudError>, &'static str> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ChainCommand::BudGetContent { receipt, reply })
             .await
             .map_err(|_| "B.U.D. chain actor is unavailable")?;
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
@@ -3288,12 +3271,9 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
                 ChainCommand::GetBudObjectRecord(key, tx) => {
-                    let record = self
-                        .blockchain
-                        .state
-                        .bud
-                        .object(&key)
-                        .map(|entry| entry.record.clone());
+                    // A shared borrow: the lookup cannot write the registry.
+                    let registry = &self.blockchain.state.bud;
+                    let record = registry.object(&key).map(|entry| entry.record.clone());
                     let _ = tx.send(record);
                 }
                 ChainCommand::GetBud(query, tx) => {
@@ -3378,10 +3358,6 @@ impl ChainActor {
                         });
                     let _ = reply.send(res);
                 }
-                ChainCommand::BudGetContent { receipt, reply } => {
-                    let res = self.blockchain.decode_bud_paid_content(&receipt);
-                    let _ = reply.send(res);
-                }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
                     let record = self
                         .blockchain
@@ -3438,8 +3414,10 @@ impl ChainActor {
                     ));
                 }
                 ChainCommand::GetBoundAccounts(hub, tx) => {
+                    // A shared borrow: the lookup cannot write the registry.
+                    let identity = &self.blockchain.state.identity;
                     let _ = tx.send(crate::registry::account_binding::accounts_json(
-                        self.blockchain.state.identity.account_bindings(),
+                        identity.account_bindings(),
                         self.blockchain.chain_id,
                         &hub,
                     ));
@@ -3475,13 +3453,9 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.ldf_trust());
                 }
                 ChainCommand::GetAuthPolicy(address, tx) => {
-                    let _ = tx.send(
-                        self.blockchain
-                            .state
-                            .auth_policies
-                            .policy(&address)
-                            .cloned(),
-                    );
+                    // A shared borrow: the lookup cannot write the registry.
+                    let policies = &self.blockchain.state.auth_policies;
+                    let _ = tx.send(policies.policy(&address).cloned());
                 }
                 ChainCommand::GetLdfExportProof(height, profile, tx) => {
                     let _ = tx.send(self.blockchain.ldf_export_proof(height, profile));
@@ -4077,7 +4051,9 @@ impl ChainActor {
                     );
                 }
                 ChainCommand::SchemeRegistry { response } => {
-                    let _ = response.send(self.blockchain.state.scheme_registry.clone());
+                    // A shared borrow: the registry is copied out, never written.
+                    let registry = &self.blockchain.state.scheme_registry;
+                    let _ = response.send(registry.clone());
                 }
                 ChainCommand::IdentityResolve { subject, response } => {
                     // The epoch travels with the record so liveness is

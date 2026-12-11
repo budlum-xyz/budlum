@@ -20,9 +20,9 @@
 //! * **Provisional block.** When no rank locks, from round
 //!   `provisional_min_round` on the block is accepted as provisional
 //!   ([`LaneFlags::PROVISIONAL`]): transactions go on, finality waits.
-//! * **Catch-up lock.** When the committee is back, one catch-up lock covers
-//!   the run of provisional blocks ([`CatchUpLock`]) and the next LDF
-//!   certificate closes it.
+//! * **Catch-up lock.** When the committee is back, the first lock after a
+//!   provisional run carries [`LaneFlags::CATCH_UP`]; its parent-lock chain
+//!   runs over the provisional blocks and the next LDF certificate closes it.
 //! * **Fork choice.** Higher `final_height` first, then the longer ladder,
 //!   then the lower hash ([`fork_choice`]). A chain that reverts a final
 //!   checkpoint is never chosen.
@@ -39,7 +39,8 @@
 //!   witnesses were pruned.
 //! * **Reward share.** The work lane takes
 //!   [`super::params::LdfParams::work_share_of_consensus_bps`] of the
-//!   consensus reward and `work_fee_share_bps` of the fees ([`split_reward`]).
+//!   consensus reward (`tokenomics::reward_pool`) and `work_fee_share_bps` of
+//!   the fees (the executor's fee split).
 
 use std::cmp::Ordering;
 
@@ -49,11 +50,6 @@ use sha2::{Digest, Sha256};
 use super::lanes::{work_hcle_opens, CommitteeSeat, LaneMember, LaneSet};
 use super::params::LdfParams;
 use super::sig::Lane;
-
-/// Bond burned for lock equivocation, in basis points.
-pub const LOCK_EQUIVOCATION_SLASH_BPS: u16 = 5_000;
-/// Bond burned for an LDF double signature, in basis points.
-pub const LDF_DOUBLE_SIGN_SLASH_BPS: u16 = 10_000;
 
 /// Header flags of the lock state of a block.
 #[derive(
@@ -68,6 +64,8 @@ impl LaneFlags {
     pub const PROVISIONAL: u8 = 1 << 1;
     /// The block carries a catch-up lock that closes a provisional run.
     pub const CATCH_UP: u8 = 1 << 2;
+    /// This constant is exposed for the tests in `src/consensus/ldf/mod.rs`, `src/network/proto_conversions.rs` and 1 more.
+    ///
     /// The block is a checkpoint block.
     pub const CHECKPOINT: u8 = 1 << 3;
     /// The block is the last checkpoint block of its epoch and carries the
@@ -223,6 +221,8 @@ pub struct BlockLock {
     pub pruned: Option<PrunedSignature>,
 }
 
+/// This type is exposed for the tests in `src/consensus/ldf/mod.rs`.
+///
 /// What a lock keeps of its signature once the witnesses of its block are
 /// pruned: the LMS leaf the signature used and the lock hash it gave. The
 /// header's ladder fields stay for good; the signature, nearly all of the
@@ -253,9 +253,12 @@ pub enum LockError {
     BadSignature,
     /// A block without a lock before `provisional_min_round`.
     MissingLock { round: u32 },
-    /// The catch-up lock does not cover the provisional run.
-    CatchUpMismatch,
 }
+
+/// The length of [`BlockLock::message`]: a tag, the lane byte and fixed-width
+/// fields only.
+#[cfg(test)]
+const LOCK_MESSAGE_LEN: usize = 18 + 1 + 8 + 8 + 4 + 32 + 32 + 8 + 32 + 1 + 32 + 32;
 
 impl BlockLock {
     /// The bytes the leader signs.
@@ -330,9 +333,13 @@ impl BlockLock {
     /// The lock hash: the next block's `parent_lock_hash`.
     #[must_use]
     pub fn hash(&self) -> [u8; 32] {
+        // Every field of the signed message is fixed-width, so the message is
+        // always LOCK_MESSAGE_LEN bytes and the signature after it cannot take
+        // bytes from it; `lock_message_is_fixed_width` holds this.
+        let fixed_width_message = self.message();
         let mut h = Sha256::new();
         h.update(b"BDLM_BLOCK_LOCK_HASH_V1");
-        h.update(self.message());
+        h.update(&fixed_width_message);
         h.update(&self.signature);
         h.finalize().into()
     }
@@ -517,68 +524,6 @@ pub fn block_status(
     }
 }
 
-/// A lock that closes a run of provisional blocks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatchUpLock {
-    /// The first provisional height.
-    pub from_height: u64,
-    /// The last provisional height.
-    pub to_height: u64,
-    /// SHA-256 chain over the provisional block hashes in order.
-    pub segment_root: [u8; 32],
-    /// The lock of the block that carries the catch-up.
-    pub lock: BlockLock,
-}
-
-impl CatchUpLock {
-    /// The segment root over `hashes`.
-    #[must_use]
-    pub fn segment_root_of(hashes: &[[u8; 32]]) -> [u8; 32] {
-        let mut acc = [0u8; 32];
-        for h in hashes {
-            let mut d = Sha256::new();
-            d.update(b"BDLM_CATCH_UP_SEGMENT_V1");
-            d.update(acc);
-            d.update(h);
-            acc = d.finalize().into();
-        }
-        acc
-    }
-
-    /// The commitment the carrying block's lock signs over.
-    #[must_use]
-    pub fn proposal_commit(&self, block_commit: &[u8; 32]) -> [u8; 32] {
-        let mut d = Sha256::new();
-        d.update(b"BDLM_CATCH_UP_COMMIT_V1");
-        d.update(self.from_height.to_le_bytes());
-        d.update(self.to_height.to_le_bytes());
-        d.update(self.segment_root);
-        d.update(block_commit);
-        d.finalize().into()
-    }
-
-    /// Check that the catch-up covers exactly the provisional run `hashes`
-    /// from `from_height`.
-    ///
-    /// # Errors
-    ///
-    /// [`LockError::CatchUpMismatch`].
-    pub fn check_covers(&self, from_height: u64, hashes: &[[u8; 32]]) -> Result<(), LockError> {
-        let to = from_height
-            .saturating_add(hashes.len() as u64)
-            .saturating_sub(1);
-        if hashes.is_empty()
-            || self.from_height != from_height
-            || self.to_height != to
-            || self.segment_root != Self::segment_root_of(hashes)
-            || self.lock.height != to.saturating_add(1)
-        {
-            return Err(LockError::CatchUpMismatch);
-        }
-        Ok(())
-    }
-}
-
 /// A chain tip as fork choice sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForkTip {
@@ -646,19 +591,31 @@ pub fn penalty(bond: u128, bps: u16) -> u128 {
     bond.saturating_mul(u128::from(bps)) / 10_000
 }
 
-/// Split `reward` and `fees` between the lanes: `(lane A, lane B)`.
-#[must_use]
-pub fn split_reward(reward: u128, fees: u128, params: &LdfParams) -> (u128, u128) {
-    let b_reward = penalty(reward, params.work_share_of_consensus_bps);
-    let b_fees = penalty(fees, params.work_fee_share_bps);
-    let b = b_reward.saturating_add(b_fees);
-    (reward.saturating_add(fees).saturating_sub(b), b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::ldf::lanes::{committee_set, work_hcle_link, LaneMember};
+
+    #[test]
+    fn lock_message_is_fixed_width() {
+        for (v, signature) in [(0u8, Vec::new()), (0xFF, vec![7u8; 1000])] {
+            let lock = BlockLock {
+                chain_id: u64::from(v),
+                height: u64::MAX - u64::from(v),
+                round: u32::from(v),
+                proposal_commit: [v; 32],
+                parent_lock_hash: [v; 32],
+                ladder_index: u64::from(v),
+                ladder_value: [v; 32],
+                rank: v,
+                leader: [v; 32],
+                hcle_reveal: [v; 32],
+                signature,
+                pruned: None,
+            };
+            assert_eq!(lock.message().len(), LOCK_MESSAGE_LEN);
+        }
+    }
     use crate::consensus::ldf::sig::LaneSigner;
     use budlum_bpqs::lms::LmsHeight;
     use std::collections::BTreeMap;
@@ -786,24 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn a_catch_up_lock_covers_exactly_the_provisional_run() {
-        let mut f = fixture();
-        let hashes = [[1u8; 32], [2; 32]];
-        let c = CatchUpLock {
-            from_height: 5,
-            to_height: 6,
-            segment_root: CatchUpLock::segment_root_of(&hashes),
-            lock: make_lock(&mut f, 0, [9; 32]),
-        };
-        c.check_covers(5, &hashes).unwrap();
-        assert_eq!(
-            c.check_covers(5, &hashes[..1]),
-            Err(LockError::CatchUpMismatch)
-        );
-        assert_eq!(c.check_covers(4, &hashes), Err(LockError::CatchUpMismatch));
-    }
-
-    #[test]
     fn fork_choice_prefers_finality_then_ladder() {
         let a = ForkTip {
             final_height: 10,
@@ -838,12 +777,5 @@ mod tests {
             second: l1,
         };
         assert_eq!(same.verify(&f.set), Err(LockError::WrongLeader));
-        assert_eq!(penalty(1_000, LOCK_EQUIVOCATION_SLASH_BPS), 500);
-    }
-
-    #[test]
-    fn the_work_lane_takes_its_reward_and_fee_share() {
-        let p = LdfParams::testnet();
-        assert_eq!(split_reward(1_000, 400, &p), (1_050, 350));
     }
 }

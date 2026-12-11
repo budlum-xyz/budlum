@@ -583,6 +583,81 @@ fn pub_types(src: &str) -> BTreeSet<String> {
     out
 }
 
+/// The constants and statics a body defines, whatever their visibility. A
+/// file that defines `const X` and names `X` reads its own value: that
+/// mention is no evidence of a read from another module that also defines
+/// `X`, which is how a private copy of a length once read as a call into a
+/// closed adapter. Functions are left out on purpose: a method that shares a
+/// name with another module's function often calls it.
+fn defined_names(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for kw in ["const ", "static "] {
+        out.extend(names_after(src, kw, false));
+    }
+    out.remove("fn");
+    out.remove("mut");
+    out
+}
+
+/// `needles` without the names `defined` holds, borrowed as is when no name
+/// is shared (the common case, so the pair loop does not copy every map).
+fn without_defined<'m, 'a>(
+    needles: &'m BTreeMap<&'a str, bool>,
+    defined: &BTreeSet<String>,
+) -> std::borrow::Cow<'m, BTreeMap<&'a str, bool>> {
+    if needles.keys().any(|n| defined.contains(*n)) {
+        std::borrow::Cow::Owned(
+            needles
+                .iter()
+                .filter(|(n, _)| !defined.contains(**n))
+                .map(|(n, c)| (*n, *c))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(needles)
+    }
+}
+
+/// The manifest directory of the crate `file` belongs to: the nearest
+/// ancestor below `root` holding a `Cargo.toml`.
+fn crate_dir(root: &Path, file: &Path) -> Option<PathBuf> {
+    let mut dir = file.parent()?;
+    while dir.starts_with(root) {
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// The `[package] name` of a manifest's text.
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if in_package {
+            if let Some(rest) = t.strip_prefix("name") {
+                let value = rest.trim_start().strip_prefix('=')?.trim();
+                return Some(value.trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether code in the crate whose manifest is `caller_manifest` can call
+/// into the crate named `callee`: the same crate, or one that names it. A
+/// crate that does not depend on another cannot call it, so a mention there
+/// is a name collision and not evidence.
+fn may_reach(same_crate: bool, caller_manifest: &str, callee: Option<&str>) -> bool {
+    same_crate || callee.is_none_or(|name| caller_manifest.contains(name))
+}
+
 /// Whether `hay` contains an unqualified `<mod_name>::<fn>(` call for a unique
 /// module stem (`mod_name` not preceded by an identifier character or `:`).
 fn mentions_unique_module_call(hay: &[char], mod_name: &str, mod_fns: &BTreeSet<String>) -> bool {
@@ -910,6 +985,22 @@ fn measure(root: &Path) -> Result<Outcome, String> {
 
     let ambiguous = ambiguous_names(&production, &bodies);
     let stem_counts = stem_counts_of(&production);
+    let crate_of: BTreeMap<&PathBuf, Option<PathBuf>> =
+        production.iter().map(|p| (p, crate_dir(root, p))).collect();
+    let manifests: BTreeMap<PathBuf, String> = crate_of
+        .values()
+        .flatten()
+        .map(|d| {
+            (
+                d.clone(),
+                std::fs::read_to_string(d.join("Cargo.toml")).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let self_defined: BTreeMap<&PathBuf, BTreeSet<String>> = production
+        .iter()
+        .map(|p| (p, defined_names(&code_only(&bodies[p]))))
+        .collect();
 
     let ubiquitous: BTreeSet<String> = UBIQUITOUS.iter().map(|s| (*s).to_string()).collect();
 
@@ -968,15 +1059,32 @@ fn measure(root: &Path) -> Result<Outcome, String> {
             needles.insert(n.as_str(), true);
         }
         let unique_stem = stem_counts.get(&mod_name).copied() == Some(1);
+        let own_crate = crate_of[path].as_ref();
+        let own_package = own_crate
+            .and_then(|d| manifests.get(d))
+            .and_then(|m| package_name(m));
         let wired = production.iter().any(|other| {
+            let other_crate = crate_of[other].as_ref();
+            let caller_manifest = other_crate
+                .and_then(|d| manifests.get(d))
+                .map_or("", String::as_str);
             other != path
-                && (mentions_any(&evidence_chars[other], &needles, &mod_name, &own_types)
-                    || (unique_stem
-                        && mentions_unique_module_call(
-                            &evidence_chars[other],
-                            &mod_name,
-                            &all_pub_fns,
-                        )))
+                && may_reach(
+                    other_crate == own_crate,
+                    caller_manifest,
+                    own_package.as_deref(),
+                )
+                && (mentions_any(
+                    &evidence_chars[other],
+                    &without_defined(&needles, &self_defined[other]),
+                    &mod_name,
+                    &own_types,
+                ) || (unique_stem
+                    && mentions_unique_module_call(
+                        &evidence_chars[other],
+                        &mod_name,
+                        &all_pub_fns,
+                    )))
         });
 
         let declared = declares_unwired(body, &fns);
@@ -1265,6 +1373,65 @@ fn self_test_strip_canaries(problems: &mut Vec<String>) {
 /// module's members are not calls; plain, turbofish, own-module and
 /// own-type paths are.
 fn self_test_mentions_canaries(problems: &mut Vec<String>) {
+    // A crate that does not depend on another cannot call it.
+    if may_reach(
+        false,
+        "[dependencies]\nserde = \"1\"\n",
+        Some("budlum-wallet-core"),
+    ) {
+        problems.push(String::from(
+            "VACUOUS: a mention from a crate that does not depend on the module's crate counted as a call",
+        ));
+    }
+    if !may_reach(
+        false,
+        "[dependencies]\nbudlum-wallet-core = { path = \"crates/wallet-core\" }\n",
+        Some("budlum-wallet-core"),
+    ) || !may_reach(true, "", Some("budlum-wallet-core"))
+    {
+        problems.push(String::from(
+            "VACUOUS: a dependent crate or the same crate stopped counting as a caller",
+        ));
+    }
+    if package_name("[package]\nname = \"budlum-wallet-core\"\n[dependencies]\nname = \"x\"\n")
+        .as_deref()
+        != Some("budlum-wallet-core")
+    {
+        problems.push(String::from(
+            "VACUOUS: the package name was not read from [package]",
+        ));
+    }
+
+    // A file that defines its own `ED25519_LEN` and reads it does not call
+    // another module's `ED25519_LEN`: the needle is dropped for that file.
+    let other = "const ED25519_LEN: usize = 32;\nfn f() -> usize { ED25519_LEN }\n";
+    let mut needles: BTreeMap<&str, bool> = BTreeMap::new();
+    needles.insert("ED25519_LEN", false);
+    let hay: Vec<char> = strip_noise(other).chars().collect();
+    if mentions_any(
+        &hay,
+        &without_defined(&needles, &defined_names(&code_only(other))),
+        "adapter",
+        &BTreeSet::new(),
+    ) {
+        problems.push(String::from(
+            "VACUOUS: a file's own private constant counted as a call into another module",
+        ));
+    }
+    // The filter must not drop a name the file does not define.
+    let caller = "fn f() -> usize { ED25519_LEN }\n";
+    let hay: Vec<char> = strip_noise(caller).chars().collect();
+    if !mentions_any(
+        &hay,
+        &without_defined(&needles, &defined_names(&code_only(caller))),
+        "adapter",
+        &BTreeSet::new(),
+    ) {
+        problems.push(String::from(
+            "VACUOUS: a plain use of another module's constant stopped counting",
+        ));
+    }
+
     // A mention in a doc comment is not a call.
     if mentions(
         &strip_noise("//! see [`crate::x::alpha`]\n"),

@@ -31,9 +31,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod co_finality;
 pub use co_finality::{
-    grade_of, route_grade, BreakCondition, CoFinality, CoFinalityLeg, FinalityFamily,
-    FinalityGrade, GateContext, GateRefusal, GateRequirement, GatedAction, HUB_DOMAIN,
-    SLASH_EXECUTION_DELAY_EPOCHS,
+    grade_of, CoFinality, CoFinalityLeg, FinalityFamily, FinalityGrade, GateContext, GateRefusal,
+    GatedAction, HUB_DOMAIN, SLASH_EXECUTION_DELAY_EPOCHS,
 };
 
 /// Basis-point ceiling representing `100.00%` (`10_000 bps`).

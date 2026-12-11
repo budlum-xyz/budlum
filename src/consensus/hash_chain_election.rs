@@ -525,6 +525,8 @@ pub fn read_seed_file(path: &std::path::Path) -> Result<Link, String> {
     })
 }
 
+/// This function is exposed for the tests in `src/tests/permissionless.rs`.
+///
 /// The number of links of the chain a validator registers on `chain_id`.
 #[must_use]
 pub fn chain_length_for_network(chain_id: u64) -> u64 {

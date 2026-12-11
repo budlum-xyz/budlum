@@ -1,65 +1,61 @@
-//! The wallet and the node must derive the same address from the same key.
+//! The wallet and the node must derive the same address from the same keys.
 //!
-//! Two independent implementations compute a user's address:
-//!
-//!   * `crates/wallet-core/src/lib.rs`, `Wallet::address_from_public_key`, and
-//!   * `src/crypto/primitives.rs`, `wallet_address_from_ml_dsa_87_public_key`.
-//!
-//! The node's version carries a doc comment saying it "must match" the
-//! wallet's. Nothing enforced that. The two crates do not depend on each
-//! other, since wallet-core is a separate workspace built as a `cdylib`, so
-//! the compiler cannot see the pair, and no test called both.
+//! An account's address is its Address V4: `address_v4(policy_commitment(..))`
+//! in `src/crypto/auth_policy.rs`, and its keys come from the mnemonic through
+//! `src/crypto/key_derivation.rs`. The wallet is a separate workspace built as
+//! a `cdylib`, so the compiler cannot see a second copy drift from the node's.
+//! The wallet therefore compiles the node's own files: `crates/wallet-core/
+//! src/crypto.rs` mounts both by `#[path]`.
 //!
 //! # Why this is worth a gate
 //!
-//! This is not a style rule. The node's function is on the live path: both
-//! `src/core/block.rs` and `src/core/transaction.rs` call it to decide which
-//! account a signature authorizes. The wallet's function decides which address
-//! it shows the user and hands out to receive funds.
-//!
 //! If the two ever diverge, a wallet displays an address the chain will never
 //! credit, and value sent there is unspendable. There is no error, no panic,
-//! and no failing test: both sides work perfectly and disagree. That is the
-//! shape of bug a gate is for, because a reviewer editing one file has no
-//! mechanical reason to open the other.
+//! and no failing test: both sides work perfectly and disagree. One file
+//! cannot disagree with itself, so the gate holds the single-source shape:
 //!
-//! # What is checked
-//!
-//! Both sides must hash the same domain separator with the same construction:
-//!
-//!   * the same separator string, `BUDLUM_ADDRESS_V2`,
-//!   * the same hash, SHA3-256,
-//!   * the separator absorbed BEFORE the public key, not after, since
-//!     `H(key || tag)` and `H(tag || key)` are different functions, and
-//!   * a 32-byte output on both sides.
-//!
-//! Ordering is checked because it is the difference that a reader is least
-//! likely to notice and that changes every address in the system.
+//!   * the node file defines `pub fn address_v4` and absorbs the recorded
+//!     `BDLM_ADDRESS_V4` tag before the policy commitment,
+//!   * wallet-core mounts that file and `key_derivation.rs` by path,
+//!   * no wallet-core source carries an address tag of its own (a second
+//!     derivation is the drift this gate exists to stop),
+//!   * the retired V2 derivation in `src/crypto/primitives.rs`, if it is
+//!     still declared, refuses rather than computing an address, and
+//!   * the CLI wallet reads the same BIP39 word list and the same key
+//!     derivation module as wallet-core.
 
 use std::fs;
 use std::path::Path;
 
-/// The wallet's derivation, and the file that must agree with it.
-const WALLET_FILE: &str = "crates/wallet-core/src/lib.rs";
-const WALLET_FN: &str = "pub fn address_from_public_key";
+/// The one Address V4 derivation.
+const NODE_FILE: &str = "src/crypto/auth_policy.rs";
+const NODE_FN: &str = "pub fn address_v4";
+/// The recorded tag: changing it moves every address in the system.
+// The declaration, with or without `pub`: the wallet mounts this very file,
+// so the bytes are shared whatever the visibility.
+const ADDRESS_TAG_DECL: &str = "const ADDRESS_TAG: &[u8] = b\"BDLM_ADDRESS_V4\";";
 
-/// The node's derivation, on the live block and transaction path.
-const NODE_FILE: &str = "src/crypto/primitives.rs";
-const NODE_FN: &str = "pub fn wallet_address_from_ml_dsa_87_public_key";
+/// The wallet's mount of the node's files.
+const MOUNT_FILE: &str = "crates/wallet-core/src/crypto.rs";
+const MOUNTS: &[&str] = &[
+    "#[path = \"../../../src/crypto/auth_policy.rs\"]",
+    "#[path = \"../../../src/crypto/key_derivation.rs\"]",
+];
+/// The wallet's own sources, which must not carry a second derivation.
+const WALLET_SRC: &str = "crates/wallet-core/src";
+/// Byte-string prefixes that would start an address derivation of its own.
+const ADDRESS_TAG_PREFIXES: &[&str] = &["b\"BDLM_ADDRESS_", "b\"BUDLUM_ADDRESS_"];
 
-/// The domain separator both sides must absorb first.
-const SEPARATOR: &str = "BUDLUM_ADDRESS_V2";
+/// The retired V2 derivation: present only as a refusal.
+const RETIRED_FILE: &str = "src/crypto/primitives.rs";
+const RETIRED_FN: &str = "pub fn wallet_address_from_ml_dsa_87_public_key";
 
-/// What one side's derivation does, reduced to what has to match.
-#[derive(Debug, PartialEq, Eq)]
-struct Derivation {
-    /// The domain separator string it absorbs.
-    separator: String,
-    /// The hash constructor it uses, for example `Sha3_256`.
-    hasher: String,
-    /// Whether the separator is absorbed before the public key.
-    separator_first: bool,
-}
+/// The command-line wallet in the node crate.
+const CLI_WALLET_FILE: &str = "src/wallet/mod.rs";
+/// The one BIP39 word list both wallets read.
+const WORDLIST_FILE: &str = "crates/wallet-core/src/bip39_wordlist.rs";
+/// The key derivation both wallets call.
+const KEY_DERIVATION: &str = "crate::crypto::key_derivation::";
 
 /// Reads the body of the first function starting with `signature`.
 ///
@@ -75,7 +71,7 @@ fn function_body(text: &str, signature: &str) -> Option<String> {
         match byte {
             b'{' => depth += 1,
             b'}' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return rest.get(open + 1..idx).map(str::to_string);
                 }
@@ -86,174 +82,151 @@ fn function_body(text: &str, signature: &str) -> Option<String> {
     None
 }
 
-/// Extracts what a derivation body actually does.
-///
-/// # Errors
-///
-/// Returns a message when the body does not look like a hash-and-absorb
-/// derivation at all, which is itself a finding: the gate must not silently
-/// pass a function it failed to understand.
-fn parse_derivation(body: &str, what: &str) -> Result<Derivation, String> {
-    let body = body
-        .lines()
+/// The text without `//` comments, so a mention in prose proves nothing.
+fn code_only(text: &str) -> String {
+    text.lines()
         .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
-        .join("\n");
-    let body = body.as_str();
-    let hasher = body
-        .match_indices("::new()")
-        .filter_map(|(at, _)| {
-            let head = body.get(..at)?;
-            let start = head
-                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .map_or(0, |p| p + 1);
-            head.get(start..).map(str::to_string)
-        })
-        .find(|name| {
-            ["Sha", "Keccak", "Blake", "Hash"]
-                .iter()
-                .any(|k| name.contains(k))
-        })
-        .ok_or_else(|| format!("{what}: no `<Hasher>::new()` call found"))?;
-
-    // `hasher.update(b"SEPARATOR")` - the separator is a byte-string literal.
-    let sep_at = body
-        .find("update(b\"")
-        .ok_or_else(|| format!("{what}: no byte-string domain separator is absorbed"))?;
-    let after = body
-        .get(sep_at + "update(b\"".len()..)
-        .ok_or_else(|| format!("{what}: truncated separator literal"))?;
-    let sep_end = after
-        .find('"')
-        .ok_or_else(|| format!("{what}: unterminated separator literal"))?;
-    let separator = after
-        .get(..sep_end)
-        .ok_or_else(|| format!("{what}: unreadable separator literal"))?
-        .to_string();
-
-    // The key absorb is the `update` that takes something other than a literal.
-    let key_at = body
-        .match_indices("update(")
-        .find(|(at, _)| {
-            !body
-                .get(at + "update(".len()..)
-                .is_some_and(|t| t.starts_with("b\""))
-        })
-        .map(|(at, _)| at)
-        .ok_or_else(|| format!("{what}: no public-key absorb found"))?;
-
-    Ok(Derivation {
-        separator,
-        hasher,
-        separator_first: sep_at < key_at,
-    })
+        .join("\n")
 }
 
-/// Reads one side and reduces it to a [`Derivation`].
-fn read_side(root: &Path, file: &str, signature: &str) -> Result<Derivation, String> {
-    let path = root.join(file);
-    let text =
-        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let body = function_body(&text, signature)
-        .ok_or_else(|| format!("{file}: `{signature}` not found - was it renamed?"))?;
-    parse_derivation(&body, file)
+fn read(root: &Path, rel: &str) -> Result<String, String> {
+    fs::read_to_string(root.join(rel)).map_err(|e| format!("cannot read {rel}: {e}"))
 }
 
-/// # Errors
-///
-/// Returns a finding when the two derivations disagree on the separator, the
-/// hash, or the absorb order, or when either side cannot be read.
-/// The command-line V5 wallet in the node crate.
-const CLI_WALLET_FILE: &str = "src/wallet/mod.rs";
-/// The separator both wallets hash the BIP39 entropy under to get the
-/// ML-DSA-87 seed.
-const SEED_SEPARATOR: &str = "BUDLUM_MLDSA87_SEED_V1";
-/// The one BIP39 word list both wallets read.
-const WORDLIST_FILE: &str = "crates/wallet-core/src/bip39_wordlist.rs";
-
-/// The CLI wallet derives its key from a mnemonic the way wallet-core does:
-/// the same seed separator and the same word list file. Absent in a staged
-/// canary tree, where there is nothing to compare.
-fn cli_wallet_findings(root: &Path) -> Vec<String> {
-    let cli_path = root.join(CLI_WALLET_FILE);
-    if !cli_path.is_file() {
-        return Vec::new();
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
     }
-    let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap_or_default();
-    let cli = read(CLI_WALLET_FILE);
-    let core = read(WALLET_FILE);
+}
+
+/// The node's derivation absorbs the recorded tag before the commitment.
+fn node_findings(root: &Path) -> Result<Vec<String>, String> {
+    let text = read(root, NODE_FILE)?;
     let mut findings = Vec::new();
-    if !(cli.contains(SEED_SEPARATOR) && core.contains(SEED_SEPARATOR)) {
+    if !text.contains(ADDRESS_TAG_DECL) {
         findings.push(format!(
-            "seed separator differs: {CLI_WALLET_FILE} and {WALLET_FILE} must both hash \"{SEED_SEPARATOR}\" || entropy"
+            "{NODE_FILE}: the address tag is no longer `{ADDRESS_TAG_DECL}` - if it changed on \
+             purpose, every existing address changed with it"
         ));
     }
+    let body = code_only(
+        &function_body(&text, NODE_FN)
+            .ok_or_else(|| format!("{NODE_FILE}: `{NODE_FN}` not found - was it renamed?"))?,
+    );
+    match (body.find("ADDRESS_TAG"), body.find("policy")) {
+        (Some(tag), Some(input)) if tag < input => {}
+        (Some(_), Some(_)) => findings.push(format!(
+            "{NODE_FILE}: `{NODE_FN}` absorbs the policy before ADDRESS_TAG; a trailing tag \
+             does not domain-separate a prefix-extendable input"
+        )),
+        _ => findings.push(format!(
+            "{NODE_FILE}: `{NODE_FN}` does not absorb both ADDRESS_TAG and the policy \
+             commitment"
+        )),
+    }
+    Ok(findings)
+}
+
+/// The wallet compiles the node's files and has no derivation of its own.
+fn wallet_findings(root: &Path) -> Result<Vec<String>, String> {
+    let mount = code_only(&read(root, MOUNT_FILE)?);
+    let mut findings = Vec::new();
+    for m in MOUNTS {
+        if !mount.contains(m) {
+            findings.push(format!(
+                "{MOUNT_FILE} no longer mounts `{m}`: the wallet would derive from a copy"
+            ));
+        }
+    }
+    let mut files = Vec::new();
+    rust_files(&root.join(WALLET_SRC), &mut files);
+    files.sort();
+    for path in files {
+        let text = code_only(&fs::read_to_string(&path).unwrap_or_default());
+        for prefix in ADDRESS_TAG_PREFIXES {
+            if text.contains(prefix) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                findings.push(format!(
+                    "{rel} carries an address tag of its own (`{prefix}...`): a second \
+                     derivation can drift from {NODE_FILE}"
+                ));
+            }
+        }
+    }
+    Ok(findings)
+}
+
+/// The retired V2 function, if declared, refuses.
+fn retired_findings(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join(RETIRED_FILE)) else {
+        return Vec::new();
+    };
+    let Some(body) = function_body(&text, RETIRED_FN) else {
+        return Vec::new();
+    };
+    let body = code_only(&body);
+    if body.contains("Err(") && !body.contains("::new()") {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{RETIRED_FILE}: `{RETIRED_FN}` computes an address again; the V2 derivation is \
+             retired and must refuse"
+        )]
+    }
+}
+
+/// The CLI wallet reads the shared word list and the shared key derivation.
+/// Absent in a staged canary tree, where there is nothing to compare.
+fn cli_wallet_findings(root: &Path) -> Vec<String> {
+    let Ok(cli) = fs::read_to_string(root.join(CLI_WALLET_FILE)) else {
+        return Vec::new();
+    };
+    let cli = code_only(&cli);
+    let mut findings = Vec::new();
     if !cli.contains(WORDLIST_FILE) {
         findings.push(format!(
             "{CLI_WALLET_FILE} does not read the shared word list {WORDLIST_FILE}"
         ));
     }
+    if !cli.contains(KEY_DERIVATION) {
+        findings.push(format!(
+            "{CLI_WALLET_FILE} does not derive its keys through `{KEY_DERIVATION}`"
+        ));
+    }
     findings
 }
 
+/// # Errors
+///
+/// Returns every finding when the wallet could derive an address the node
+/// would not, or when a side cannot be read.
 pub fn run(root: &Path) -> Result<String, String> {
-    let wallet = read_side(root, WALLET_FILE, WALLET_FN)?;
-    let node = read_side(root, NODE_FILE, NODE_FN)?;
-
-    let mut findings: Vec<String> = cli_wallet_findings(root);
-
-    if wallet.separator != node.separator {
-        findings.push(format!(
-            "domain separator differs: wallet absorbs \"{}\", node absorbs \"{}\"",
-            wallet.separator, node.separator
-        ));
-    } else if wallet.separator != SEPARATOR {
-        findings.push(format!(
-            "both sides absorb \"{}\", but the recorded separator is \"{SEPARATOR}\" - \
-             if the separator changed on purpose, every existing address changed with it",
-            wallet.separator
-        ));
-    }
-
-    if wallet.hasher != node.hasher {
-        findings.push(format!(
-            "hash differs: wallet uses `{}`, node uses `{}`",
-            wallet.hasher, node.hasher
-        ));
-    }
-
-    if wallet.separator_first != node.separator_first {
-        findings.push(format!(
-            "absorb order differs: wallet absorbs the separator {}, node absorbs it {} - \
-             H(tag || key) and H(key || tag) are different functions",
-            if wallet.separator_first {
-                "first"
-            } else {
-                "second"
-            },
-            if node.separator_first {
-                "first"
-            } else {
-                "second"
-            },
-        ));
-    } else if !wallet.separator_first {
-        findings.push(String::from(
-            "both sides absorb the public key before the domain separator; \
-             a trailing tag does not domain-separate a prefix-extendable input",
-        ));
-    }
-
+    let mut findings = node_findings(root)?;
+    findings.extend(wallet_findings(root)?);
+    findings.extend(retired_findings(root));
+    findings.extend(cli_wallet_findings(root));
     if findings.is_empty() {
         return Ok(format!(
-            "Wallet and node agree on address derivation: {}(\"{}\" || public_key), \
-             checked across two workspaces that cannot see each other.",
-            wallet.hasher, wallet.separator
+            "Wallet and node agree on address derivation: wallet-core compiles {NODE_FILE} \
+             and key_derivation.rs by path, and no second derivation exists."
         ));
     }
-
     let mut msg = format!(
-        "{} disagreement(s) between {WALLET_FILE} and {NODE_FILE}:\n",
+        "{} finding(s) on the wallet/node address:\n",
         findings.len()
     );
     for f in &findings {
@@ -262,11 +235,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         msg.push('\n');
     }
     msg.push_str(
-        "\n  These two functions must produce the same address for the same key.\n  \
-         They live in separate workspaces, so the compiler cannot catch this and\n  \
-         no test calls both. When they diverge the wallet shows an address the\n  \
-         chain will never credit, and the funds sent to it cannot be spent.\n  \
-         Nothing errors: both sides work, and disagree.",
+        "\n  The wallet and the node must produce the same address for the same keys.\n  \
+         When they diverge the wallet shows an address the chain will never credit,\n  \
+         and the funds sent to it cannot be spent. Nothing errors: both sides work,\n  \
+         and disagree.",
     );
     Err(msg)
 }
@@ -276,35 +248,32 @@ fn scratch_dir() -> Result<std::path::PathBuf, String> {
     crate::gates::rust_literals::exclusive_scratch_dir("budlum-wallet-node-agree")
 }
 
-/// Stages a tree with the given wallet and node function bodies.
-fn stage(root: &Path, wallet_body: &str, node_body: &str) -> Result<(), String> {
-    let wallet_path = root.join(WALLET_FILE);
-    let node_path = root.join(NODE_FILE);
-    for p in [&wallet_path, &node_path] {
-        fs::create_dir_all(p.parent().ok_or("staged path has no parent")?)
-            .map_err(|e| format!("cannot create staged dir: {e}"))?;
-    }
-    fs::write(
-        &wallet_path,
-        format!("{WALLET_FN}(public_key: &PublicKeyBytes) -> BudlumAddress {{\n{wallet_body}}}\n"),
-    )
-    .map_err(|e| format!("cannot write staged wallet: {e}"))?;
-    fs::write(
-        &node_path,
-        format!("{NODE_FN}(public_key: &[u8]) -> Result<Address, CryptoError> {{\n{node_body}}}\n"),
-    )
-    .map_err(|e| format!("cannot write staged node: {e}"))?;
-    Ok(())
+fn write(root: &Path, rel: &str, body: &str) -> Result<(), String> {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().ok_or("staged path has no parent")?)
+        .map_err(|e| format!("cannot create staged dir: {e}"))?;
+    fs::write(&path, body).map_err(|e| format!("cannot write {rel}: {e}"))
 }
 
-/// The body both sides are supposed to have.
-fn agreeing_body() -> String {
-    format!(
-        "    let mut hasher = Sha3_256::new();\n    \
-         hasher.update(b\"{SEPARATOR}\");\n    \
-         hasher.update(public_key);\n    \
-         hasher.finalize().into()\n"
-    )
+const GOOD_NODE: &str = "pub const ADDRESS_TAG: &[u8] = b\"BDLM_ADDRESS_V4\";\n\
+pub fn address_v4(policy: &[u8; 32]) -> [u8; 32] {\n    fields(&[ADDRESS_TAG, policy])\n}\n";
+
+fn good_mount() -> String {
+    MOUNTS
+        .iter()
+        .map(|m| format!("{m}\npub mod x;\n"))
+        .collect::<String>()
+}
+
+/// Stage a single-source tree, with an optional extra wallet source.
+fn stage(dir: &Path, node: &str, mount: &str, wallet_extra: Option<&str>) -> Result<(), String> {
+    write(dir, NODE_FILE, node)?;
+    write(dir, MOUNT_FILE, mount)?;
+    write(dir, "crates/wallet-core/src/lib.rs", "pub mod crypto;\n")?;
+    if let Some(extra) = wallet_extra {
+        write(dir, "crates/wallet-core/src/address.rs", extra)?;
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -312,92 +281,76 @@ fn agreeing_body() -> String {
 /// Returns the first canary that misbehaves.
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;
-    let good = agreeing_body();
+    let outcome = (|| -> Result<(), String> {
+        let good_mount = good_mount();
 
-    // Agreement must pass, or every canary below is meaningless.
-    let dir = tmp.join("agree");
-    stage(&dir, &good, &good)?;
-    if let Err(msg) = run(&dir) {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(format!("canary: agreeing derivations were rejected: {msg}"));
-    }
+        let dir = tmp.join("agree");
+        stage(&dir, GOOD_NODE, &good_mount, None)?;
+        run(&dir).map_err(|e| format!("canary: a single-source tree was rejected: {e}"))?;
 
-    // A changed separator on one side must fail: this is the case that silently
-    // moves every address the wallet shows.
-    let dir = tmp.join("sep");
-    stage(&dir, &good, &good.replace(SEPARATOR, "BUDLUM_ADDRESS_V3"))?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from("canary: a differing domain separator passed"));
-    }
+        let dir = tmp.join("tag");
+        stage(&dir, &GOOD_NODE.replace("V4", "V5"), &good_mount, None)?;
+        if run(&dir).is_ok() {
+            return Err("canary: a changed address tag passed".into());
+        }
 
-    // A changed hash must fail.
-    let dir = tmp.join("hash");
-    stage(&dir, &good, &good.replace("Sha3_256", "Sha256"))?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from("canary: a differing hash passed"));
-    }
+        let dir = tmp.join("order");
+        stage(
+            &dir,
+            &GOOD_NODE.replace("[ADDRESS_TAG, policy]", "[policy, ADDRESS_TAG]"),
+            &good_mount,
+            None,
+        )?;
+        if run(&dir).is_ok() {
+            return Err("canary: a trailing address tag passed".into());
+        }
 
-    // Swapped absorb order must fail. Both sides still hash the same two
-    // inputs with the same hash, so only the order distinguishes them.
-    let swapped = format!(
-        "    let mut hasher = Sha3_256::new();\n    \
-         hasher.update(public_key);\n    \
-         hasher.update(b\"{SEPARATOR}\");\n    \
-         hasher.finalize().into()\n"
-    );
-    let dir = tmp.join("order");
-    stage(&dir, &good, &swapped)?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: a swapped absorb order passed - H(tag || key) was treated as H(key || tag)",
-        ));
-    }
+        let dir = tmp.join("unmounted");
+        stage(
+            &dir,
+            GOOD_NODE,
+            &good_mount.replace("auth_policy.rs", "copy.rs"),
+            None,
+        )?;
+        if run(&dir).is_ok() {
+            return Err("canary: a wallet that does not mount the node file passed".into());
+        }
 
-    // Both sides absorbing the key first must fail even though they agree:
-    // agreement on a weak construction is still a finding.
-    let dir = tmp.join("both-trailing");
-    stage(&dir, &swapped, &swapped)?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: both sides absorbing the separator last passed",
-        ));
-    }
+        let dir = tmp.join("second-copy");
+        stage(
+            &dir,
+            GOOD_NODE,
+            &good_mount,
+            Some("pub fn address(k: &[u8]) -> [u8; 32] { h(&[b\"BDLM_ADDRESS_V4\", k]) }\n"),
+        )?;
+        if run(&dir).is_ok() {
+            return Err("canary: a second wallet-side derivation passed".into());
+        }
 
-    // A renamed or deleted function must fail rather than silently pass, or
-    // the gate quietly stops checking anything the day someone refactors.
-    let dir = tmp.join("renamed");
-    stage(&dir, &good, &good)?;
-    fs::write(
-        dir.join(NODE_FILE),
-        "pub fn some_other_name() -> u8 { 0 }\n",
-    )
-    .map_err(|e| format!("cannot write renamed fixture: {e}"))?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: a missing node derivation passed instead of failing",
-        ));
-    }
+        let dir = tmp.join("retired-revived");
+        stage(&dir, GOOD_NODE, &good_mount, None)?;
+        write(
+            &dir,
+            RETIRED_FILE,
+            &format!("{RETIRED_FN}(k: &[u8]) -> Result<Address, E> {{\n    let mut h = Sha3_256::new();\n    h.update(k);\n    Ok(h.finalize().into())\n}}\n"),
+        )?;
+        if run(&dir).is_ok() {
+            return Err("canary: a revived V2 derivation passed".into());
+        }
 
-    // A body the parser cannot understand must fail, not pass by default.
-    let dir = tmp.join("opaque");
-    stage(&dir, &good, "    derive_it(public_key)\n")?;
-    if run(&dir).is_ok() {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: an unparsable derivation passed instead of failing",
-        ));
-    }
-
+        let dir = tmp.join("renamed");
+        stage(&dir, "pub fn other() {}\n", &good_mount, None)?;
+        if run(&dir).is_ok() {
+            return Err("canary: a missing node derivation passed instead of failing".into());
+        }
+        Ok(())
+    })();
     let _ = fs::remove_dir_all(&tmp);
+    outcome?;
     Ok(String::from(
-        "wallet-node-address-agree canary OK (agreement PASSes; separator, hash, and absorb-order \
-         differences FAIL; agreeing on a trailing tag FAILs; a renamed or unparsable derivation \
-         FAILs).",
+        "wallet-node-address-agree canary OK (a single-source tree PASSes; a changed tag, a \
+         trailing tag, an unmounted file, a second wallet derivation, a revived V2 derivation \
+         and a renamed derivation FAIL).",
     ))
 }
 
@@ -406,10 +359,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hasher_is_a_hash_constructor_not_any_new() {
-        let body = "let mut v = Vec::new();\n// Keccak256::new()\nlet mut h = Sha3_256::new();\nh.update(b\"TAG\");\nh.update(key);\n";
-        let d = parse_derivation(body, "x").expect("parses");
-        assert_eq!(d.hasher, "Sha3_256");
-        assert!(d.separator_first);
+    fn comments_do_not_count_as_code() {
+        let body = "// fields(&[ADDRESS_TAG, policy])\nfields(&[policy])\n";
+        let code = code_only(body);
+        assert!(!code.contains("ADDRESS_TAG"));
+    }
+
+    #[test]
+    fn self_test_passes() {
+        assert!(self_test().is_ok(), "{:?}", self_test());
     }
 }

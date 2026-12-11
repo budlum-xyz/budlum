@@ -518,6 +518,8 @@ pub struct AccessGrant {
 }
 
 impl AccessGrant {
+    /// This function is exposed for the tests in `src/tests/pollen_ai_data_rights.rs`.
+    ///
     /// The same access bound to the B.U.D. grant row `grant_tag`. Bind
     /// before signing: the signing hash covers the tag.
     #[must_use]

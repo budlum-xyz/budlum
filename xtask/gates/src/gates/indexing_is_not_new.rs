@@ -51,7 +51,6 @@ const SCAN_ROOTS: &[&str] = &["src"];
 /// range slicing (`&buf[a..b]`) and the binaries under `src/bin`, which the
 /// `--lib` clippy run never reaches. 66 files carried the original frozen debt; fourteen more joined it on 2026-10-27, each measured against the bound beside it.
 const BASELINE: &[&str] = &[
-    "src/account_abstraction/tee_attestation.rs",
     "src/ai/execution/guest.rs",
     "src/ai/execution/verify.rs",
     "src/ai/mod.rs",
@@ -118,6 +117,9 @@ const BASELINE: &[&str] = &[
     "src/security/quantum_canary.rs", // try-and-increment: P-192/P-224/P-256 field sizes 24/28/32 never exceed the 32-byte SHA3-256 digest
     "src/settlement/app_binding.rs",  // "origin.len() <= 32" guard in origin_emitter
     "src/persistence/db.rs",          // &[1u8][..] is a one-byte literal
+    "src/bud/key_release/mod.rs", // share plaintexts are [u8; 33] or refused unless 33 bytes long; the key package is refused unless KEYPKG_PLAINTEXT_LEN (64) bytes long
+    "src/bud/wallet_data.rs", // guardian shares are [u8; GUARDIAN_SHARE_LEN] (51): to_bytes writes a fixed array, from_bytes converts with try_into first
+    "src/bud/reference/mod.rs", // GEAR is filled in a const block, where an out-of-range index is a compile error; reads index it with a u8 into 256 entries
 ];
 
 /// Strip every `#[cfg(test)]` item. A body-less item (`use`, `mod tests;`)
