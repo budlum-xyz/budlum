@@ -1063,9 +1063,11 @@ impl GovernanceState {
             .ok_or_else(|| "Proposal end_epoch overflow".to_string())?;
 
         let id = self.next_proposal_id;
-        // Checked before anything is written: a release build wraps `+= 1`
-        // back to 0, and a vote names a proposal by its id alone, so a
-        // wrapped counter would point old ballots at new proposals.
+        // Checked before anything is written. `+= 1` at `u64::MAX` panics,
+        // and the release profile pins overflow checks under panic=abort, so
+        // every node executing the proposal would abort on it: a halt, not a
+        // refusal. A wrapping step would instead point old ballots, which
+        // name a proposal by its id alone, at new proposals.
         let next_proposal_id = self
             .next_proposal_id
             .checked_add(1)

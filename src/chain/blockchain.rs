@@ -18,12 +18,9 @@ use crate::core::transaction::Transaction;
 use crate::cross_domain::{BridgeState, CrossDomainMessageRegistry};
 #[cfg(test)]
 use crate::cross_domain::{DomainEvent, MerkleProof};
-use crate::domain::{
-    ConsensusDomain, ConsensusDomainRegistry, DomainCommitment, DomainCommitmentRegistry, DomainId,
-    DomainPluginRegistry,
-};
 #[cfg(test)]
-use crate::domain::{FinalityProof, Hash32};
+use crate::domain::{ConsensusDomain, FinalityProof, Hash32};
+use crate::domain::{DomainCommitment, DomainId, DomainPluginRegistry};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
@@ -236,21 +233,6 @@ pub struct Blockchain {
         ),
     >,
     pub plugin_registry: DomainPluginRegistry,
-    /// Node-local registry for sovereign, bridgeless `PoA` Garden domains.
-    /// Kept outside `self.state` and outside the state root so a private
-    /// Garden observed by one node never diverges Budlum's consensus state
-    /// from peers (G-1).
-    pub garden_domains: ConsensusDomainRegistry,
-    /// Node-local commitments verified for Garden domains through
-    /// `PoAFinalityAdapter`, kept outside `self.state`.
-    pub garden_commitments: DomainCommitmentRegistry,
-    /// Insertion-ordered `(height, sequence)` keys retained per Garden domain
-    /// so `garden_commitments` stays bounded to a sliding window and drains
-    /// cleanly when a Garden retires.
-    garden_commitment_keys: BTreeMap<DomainId, std::collections::VecDeque<(u64, u64)>>,
-    /// Garden domains frozen for equivocation; the operator cannot reactivate
-    /// them.
-    pub garden_quarantined: BTreeSet<DomainId>,
     /// Durable alarm & quarantine ledger. Node-local and persisted
     /// through the storage layer; deliberately not folded into the state root
     /// (see `registry/quarantine_ledger.rs`).
@@ -1375,10 +1357,6 @@ impl Blockchain {
             global_header_openings,
             app_binding_payment_windows: BTreeMap::new(),
             plugin_registry: DomainPluginRegistry::new(),
-            garden_domains: ConsensusDomainRegistry::new(),
-            garden_commitments: DomainCommitmentRegistry::new(),
-            garden_commitment_keys: BTreeMap::new(),
-            garden_quarantined: BTreeSet::new(),
             quarantine_ledger,
             quarantine_dirty: false,
             pending_slashing_evidence: Vec::new(),
@@ -1590,35 +1568,6 @@ impl Blockchain {
         ))
     }
 
-    /// Canonical in-block domains together with this node's local Garden
-    /// domains (which live outside `self.state` and never alter consensus
-    /// roots). When a local Garden domain exists, it always takes precedence
-    /// over any canonical row sharing the id.
-    pub fn consensus_domains_with_garden(&self) -> Vec<ConsensusDomain> {
-        let mut out: Vec<ConsensusDomain> = self
-            .state
-            .settlement
-            .domains
-            .domains()
-            .into_iter()
-            .filter(|d| self.garden_domains.get(d.id).is_none())
-            .collect();
-        out.extend(self.garden_domains.domains());
-        out
-    }
-
-    /// Canonical in-block domain commitments together with verified
-    /// commitments for this node's local Garden domains.
-    pub fn domain_commitments_with_garden(&self) -> Vec<DomainCommitment> {
-        let mut out = self
-            .state
-            .settlement
-            .commitments
-            .commitments_for_global_block();
-        out.extend(self.garden_commitments.commitments_for_global_block());
-        out
-    }
-
     /// Fail-closed domain block validation and commitment extraction through
     /// [`DomainPluginRegistry`]: resolves the registered consensus
     /// plugin for `domain_id`, checks its consensus kind and finality adapter
@@ -1644,7 +1593,6 @@ impl Blockchain {
             .settlement
             .domains
             .get(domain_id)
-            .or_else(|| self.garden_domains.get(domain_id))
             .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
         if !domain.is_active() {
             return Err(format!("Consensus domain {domain_id} is not active"));
@@ -11261,10 +11209,6 @@ impl Clone for Blockchain {
             global_header_openings: self.global_header_openings.clone(),
             app_binding_payment_windows: self.app_binding_payment_windows.clone(),
             plugin_registry: DomainPluginRegistry::new(),
-            garden_domains: self.garden_domains.clone(),
-            garden_commitments: self.garden_commitments.clone(),
-            garden_commitment_keys: self.garden_commitment_keys.clone(),
-            garden_quarantined: self.garden_quarantined.clone(),
             quarantine_ledger: self.quarantine_ledger.clone(),
             quarantine_dirty: self.quarantine_dirty,
             pending_slashing_evidence: self.pending_slashing_evidence.clone(),
