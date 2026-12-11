@@ -148,15 +148,6 @@ impl Network {
     }
 
     #[must_use]
-    pub fn finality_quorum(&self) -> (u64, u64) {
-        let params = self.consensus_params();
-        (
-            params.finality_quorum_numerator,
-            params.finality_quorum_denominator,
-        )
-    }
-
-    #[must_use]
     pub fn slot_ms(&self) -> u64 {
         self.consensus_params().slot_ms
     }
@@ -173,8 +164,6 @@ impl Network {
                 min_stake_mobile: crate::tokenomics::bud(1),
                 slot_ms: 6_000,
                 finality_checkpoint_interval: 10,
-                finality_quorum_numerator: 2,
-                finality_quorum_denominator: 3,
                 max_votes_per_msg: 128,
                 transport_v2_activation_height: 0,
             },
@@ -186,8 +175,6 @@ impl Network {
                 min_stake_mobile: crate::tokenomics::bud(10),
                 slot_ms: 3_000,
                 finality_checkpoint_interval: 5,
-                finality_quorum_numerator: 2,
-                finality_quorum_denominator: 3,
                 max_votes_per_msg: 128,
                 transport_v2_activation_height: 0,
             },
@@ -197,8 +184,6 @@ impl Network {
                 min_stake_mobile: 100,
                 slot_ms: 1_000,
                 finality_checkpoint_interval: 2,
-                finality_quorum_numerator: 1,
-                finality_quorum_denominator: 2,
                 max_votes_per_msg: 64,
                 transport_v2_activation_height: 0,
             },
@@ -424,8 +409,15 @@ pub fn finality_checkpoint_interval_for_chain_id(chain_id: u64) -> u64 {
     })
 }
 
+/// The share of the lane weight finality needs. One value for every
+/// network: no profile, devnet included, finalizes on less than two thirds.
 pub const FINALITY_QUORUM_NUMERATOR: u64 = 2;
+/// See [`FINALITY_QUORUM_NUMERATOR`].
 pub const FINALITY_QUORUM_DENOMINATOR: u64 = 3;
+const _: () = assert!(crate::core::constitution::guard::quorum_holds(
+    FINALITY_QUORUM_NUMERATOR,
+    FINALITY_QUORUM_DENOMINATOR
+));
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
 pub const VRF_BASE_PROB: u64 = FIXED_POINT_SCALE;
 
@@ -556,8 +548,6 @@ pub struct ConsensusParams {
     pub min_stake_mobile: u64,
     pub slot_ms: u64,
     pub finality_checkpoint_interval: u64,
-    pub finality_quorum_numerator: u64,
-    pub finality_quorum_denominator: u64,
     pub max_votes_per_msg: usize,
     /// (P0 Transport v2) activation block height for fail-closed v2 wire transport.
     pub transport_v2_activation_height: u64,

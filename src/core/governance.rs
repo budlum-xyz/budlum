@@ -1,5 +1,5 @@
 use crate::core::address::Address;
-use crate::core::constitution::{ConstitutionParameter, ConstitutionRegistry};
+use crate::core::constitution::{guard, ConstitutionParameter, ConstitutionRegistry};
 use crate::registry::params::RegistryParams;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -206,7 +206,7 @@ pub fn validate_governance_parameter_update(key: &str, value: &str) -> Result<()
         // `create_proposal` (that is how `ai_model_register_fee` panicked).
         other => return Err(format!("governance parameter has no validator: {other}")),
     }
-    params.validate()
+    guard::check_validated(key, params.validate()).map_err(|violation| violation.to_string())
 }
 
 /// Governance parameter values travel as strings; a switch accepts exactly
@@ -466,17 +466,33 @@ pub struct LaneTotals {
 
 impl LaneTotals {
     /// Whether `a_for` and `b_for` reach two thirds of each lane's whole
-    /// eligible weight, each lane on its own. A lane that holds no weight at
-    /// all (a chain still bringing its work lane up) cannot block; a chain
-    /// with no weight in either lane passes nothing.
+    /// eligible weight, each lane on its own.
+    ///
+    /// A lane that holds no eligible weight passes nothing: a decision is the
+    /// two lanes agreeing, and a lane that is not there cannot agree. A chain
+    /// whose work lane is still empty therefore takes no decision until the
+    /// lane is registered (registration itself needs no decision).
     #[must_use]
     pub fn passes(&self, a_for: u128, b_for: u128) -> bool {
+        if guard::check_decision_lanes(self.lane_a, self.lane_b).is_err() {
+            return false;
+        }
         let lane = |votes: u128, total: u128| {
-            total == 0 || votes.saturating_mul(3) >= total.saturating_mul(2)
+            votes.saturating_mul(u128::from(DECISION_QUORUM_DENOMINATOR))
+                >= total.saturating_mul(u128::from(DECISION_QUORUM_NUMERATOR))
         };
-        (self.lane_a > 0 || self.lane_b > 0) && lane(a_for, self.lane_a) && lane(b_for, self.lane_b)
+        lane(a_for, self.lane_a) && lane(b_for, self.lane_b)
     }
 }
+
+/// The share of each lane's eligible weight a decision needs.
+pub const DECISION_QUORUM_NUMERATOR: u64 = 2;
+/// See [`DECISION_QUORUM_NUMERATOR`].
+pub const DECISION_QUORUM_DENOMINATOR: u64 = 3;
+const _: () = assert!(guard::quorum_holds(
+    DECISION_QUORUM_NUMERATOR,
+    DECISION_QUORUM_DENOMINATOR
+));
 
 /// Stand-in bytes hashed when a governance record cannot be serialized.
 ///
@@ -1293,13 +1309,19 @@ mod tests {
         // Lane A alone at full weight cannot carry lane B.
         assert!(!totals.passes(900, 199));
         assert!(!totals.passes(599, 300));
-        // A chain without a work lane tallies lane A alone; a chain with
-        // no weight passes nothing.
+        // An empty lane passes nothing, however much of the other lane
+        // votes for it, and a chain with no weight passes nothing.
         let bring_up = LaneTotals {
             lane_a: 900,
             lane_b: 0,
         };
-        assert!(bring_up.passes(600, 0));
+        assert!(!bring_up.passes(900, 0));
+        assert!(!bring_up.passes(900, 1));
+        let no_stake = LaneTotals {
+            lane_a: 0,
+            lane_b: 300,
+        };
+        assert!(!no_stake.passes(0, 300));
         assert!(!LaneTotals::default().passes(0, 0));
 
         let proposer = Address::from([1u8; 32]);

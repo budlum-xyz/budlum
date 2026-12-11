@@ -149,6 +149,27 @@ mod integration_tests {
 
         Executor::apply_transaction(&mut state, &vote_tx).unwrap();
 
+        // A decision needs both lanes: the work lane votes with its bond.
+        let worker_kp = KeyPair::generate().unwrap();
+        let worker = Address::from(worker_kp.public_key_bytes());
+        state.settlement.work_lane.members.insert(
+            worker.0,
+            crate::consensus::ldf::lanes::WorkMember {
+                bond: 10_000,
+                key: crate::consensus::ldf::sig::LaneKey::Lms {
+                    public_key: vec![0; 56],
+                },
+                hcle_commitment: [0; 32],
+                last_leaf: None,
+                recent_leaves: Vec::new(),
+                work_credit: 0,
+                joined_epoch: 0,
+            },
+        );
+        let mut lane_b_vote = Transaction::new_vote(worker, prop_id, true, 0);
+        lane_b_vote.sign(&worker_kp);
+        Executor::apply_transaction(&mut state, &lane_b_vote).unwrap();
+
         // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
         // check before incrementing, so 11 calls reach the close of voting
         // (epoch 0→10, the 11th sees 10>=10 and finalises the tally).

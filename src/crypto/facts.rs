@@ -114,6 +114,9 @@ impl ObservedScheme {
                         QuantumClass::Lattice
                     }
                     SchemeFamily::Hash | SchemeFamily::Stark => QuantumClass::Hash,
+                    // A rule over both lanes has no assumption of its own;
+                    // as an observed scheme it earns no post-quantum credit.
+                    SchemeFamily::PairConsensus => QuantumClass::Classical,
                 },
                 None => QuantumClass::Classical,
             },

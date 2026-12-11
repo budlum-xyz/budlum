@@ -21,10 +21,11 @@ mod tests {
         let proposer = addr(1);
         let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
         p.add_vote(proposer, 1_000_000, true, 0).unwrap();
+        p.add_lane_b_vote(addr(2), 10_000, true, 0).unwrap();
         p.finalize(
             crate::core::governance::LaneTotals {
                 lane_a: 1_000_000,
-                lane_b: 0,
+                lane_b: 10_000,
             },
             5,
         );
@@ -32,7 +33,7 @@ mod tests {
         p.finalize(
             crate::core::governance::LaneTotals {
                 lane_a: 1_000_000,
-                lane_b: 0,
+                lane_b: 10_000,
             },
             10,
         );

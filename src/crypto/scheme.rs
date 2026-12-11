@@ -75,6 +75,10 @@ impl SchemeId {
     /// BPQS-2 on the 16-leaf test tree. No network genesis carries a key of
     /// it; devnet and the test battery do.
     pub const BPQS2_TEST: Self = Self(0x0414);
+    /// The LDF pair seal: the finality domain of the chain, one A-lane
+    /// signer and one B-lane locker per block. It has no key of its own; it
+    /// names the rule. It can never be disabled.
+    pub const LDF_PAIR_SEAL: Self = Self(0x0601);
     /// X25519MLKEM768, RFC 10024.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const X25519_MLKEM768: Self = Self(0x1001);
@@ -147,6 +151,8 @@ pub enum SchemeFamily {
     LatticeKem,
     /// Hash-based proof system.
     Stark,
+    /// A consensus rule that combines the signatures of both lanes.
+    PairConsensus,
 }
 
 /// The lifecycle state of a scheme.
@@ -406,6 +412,16 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2292),
     },
     SchemeInfo {
+        id: SchemeId::LDF_PAIR_SEAL,
+        canonical: "ldf-v2-pair-seal",
+        short: "ldf-v2",
+        family: SchemeFamily::PairConsensus,
+        nist_category: None,
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: None,
+    },
+    SchemeInfo {
         id: SchemeId::X25519_MLKEM768,
         canonical: "x25519mlkem768-rfc10024",
         short: "x25519mlkem768",
@@ -479,6 +495,9 @@ pub enum SchemeError {
         /// The requested status.
         to: SchemeStatus,
     },
+    /// The finality domain cannot leave the ladder's working rungs: no
+    /// source may disable it.
+    FinalityDomainStaysEnabled,
     /// A forward-dated retirement asked for before its cutoff height.
     BeforeCutoff {
         /// The height the decision takes effect at.
@@ -497,6 +516,9 @@ impl std::fmt::Display for SchemeError {
             }
             Self::SourceNotAllowed { source, to } => {
                 write!(f, "{source:?} may not move a scheme to {to:?}")
+            }
+            Self::FinalityDomainStaysEnabled => {
+                write!(f, "the finality domain 0x0601 can never be disabled")
             }
             Self::BeforeCutoff {
                 cutoff_height,
@@ -644,19 +666,23 @@ impl SchemeStatusRegistry {
         let from = self
             .scheme_status(id)
             .ok_or(SchemeError::UnknownScheme(id))?;
-        check_step(from, to, source)?;
+        check_step(id, from, to, source)?;
         self.schemes.insert(id.0, to);
         Ok(())
     }
 }
 
 fn check_step(
+    id: SchemeId,
     from: SchemeStatus,
     to: SchemeStatus,
     source: TransitionSource,
 ) -> Result<(), SchemeError> {
     if from.next() != Some(to) {
         return Err(SchemeError::IllegalTransition { from, to });
+    }
+    if id == SchemeId::LDF_PAIR_SEAL && to == SchemeStatus::Disabled {
+        return Err(SchemeError::FinalityDomainStaysEnabled);
     }
     let allowed = match source {
         TransitionSource::CanaryAlarm => true,
@@ -738,6 +764,33 @@ mod tests {
                 .is_ok());
         }
         assert!(!reg.scheme_verifies(SchemeId::ML_DSA_87));
+    }
+
+    #[test]
+    fn no_source_can_disable_the_finality_domain() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        assert_eq!(
+            reg.scheme_status(SchemeId::LDF_PAIR_SEAL),
+            Some(SchemeStatus::Active)
+        );
+        assert!(reg
+            .transition_scheme(
+                SchemeId::LDF_PAIR_SEAL,
+                SchemeStatus::Deprecated,
+                TransitionSource::CanaryAlarm
+            )
+            .is_ok());
+        for source in [
+            TransitionSource::CanaryAlarm,
+            TransitionSource::ProtocolCutoff,
+            TransitionSource::Governance,
+        ] {
+            assert_eq!(
+                reg.transition_scheme(SchemeId::LDF_PAIR_SEAL, SchemeStatus::Disabled, source),
+                Err(SchemeError::FinalityDomainStaysEnabled)
+            );
+        }
+        assert!(reg.scheme_verifies(SchemeId::LDF_PAIR_SEAL));
     }
 
     #[test]
