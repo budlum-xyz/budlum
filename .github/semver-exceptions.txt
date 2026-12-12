@@ -104,3 +104,9 @@ trait_missing | PR #126: legacy BlockchainStorage and superseded traits retired 
 # pre-mainnet 0.1.0 changes made inside this PR, not accidental drift.
 enum_changed_kind | PR #126: `network::peer_manager::SubnetKey` is now a struct with a private 16-byte bucket key instead of an enum, because the enum bucketed IPv4-mapped IPv6 peers as a bare IPv6 address and left IPv6 peers unbucketed, so the eclipse bound was enforced on one family and on neither mapped form (1 item) | Budlum core specification v1.0 approval (126)
 inherent_associated_pub_const_missing | PR #126: `BnsRegistry::MAX_NAMES` moved from an associated constant to a stored `max_names` field seeded from `registry::params::DEFAULT_MAX_NAMES`, so the capacity is genesis-configurable instead of compiled in (2 items) | Budlum core specification v1.0 approval (126)
+
+# PR #255 (pair-seal finality, signature schemes and testnet readiness): two
+# deliberate pre-genesis breaks, measured in Semver Check run 48985181803.
+# Approved by the repository owner on PR #255 on 2026-12-12.
+trait_method_default_impl_removed | PR #255: DomainFinalityAdapter::verify_finality_in lost its default body, so every adapter verifies under the live scheme registry instead of silently falling back to the genesis one (2 items) | PR #255 owner approval 2026-12-12
+partial_ord_enum_variants_reordered | PR #255: ProtoTransactionType variants after the retired storage kinds moved up by one when those kinds were removed; the wire numbers are unchanged and the removed numbers are reserved (38 items) | PR #255 owner approval 2026-12-12
