@@ -596,7 +596,12 @@ impl SlashingReport {
                 };
                 let h1 = norm(block_hash_1);
                 let h2 = norm(block_hash_2);
-                if h1.is_empty() || h2.is_empty() || h1 == h2 {
+                // A blank hash names no block; it is malformed, not a
+                // second copy of the other one.
+                if h1.is_empty() || h2.is_empty() {
+                    return Err(EvidenceError::MalformedBlockHash);
+                }
+                if h1 == h2 {
                     return Err(EvidenceError::NonConflictingHashes);
                 }
                 if signature_1.is_empty() || signature_2.is_empty() {

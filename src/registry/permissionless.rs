@@ -2190,8 +2190,9 @@ mod tests {
             ..RegistryParams::default()
         });
         for index in 0..cap {
+            // Delegators start at 0x10: the zero address is refused.
             let mut byte = [0u8; 32];
-            byte[0] = u8::try_from(index).unwrap();
+            byte[0] = 0x10 + u8::try_from(index).unwrap();
             reg.delegate(Address::from(byte), validator, 1).unwrap();
         }
         let err = reg
@@ -2200,8 +2201,9 @@ mod tests {
         assert!(err.contains("maximum of 8"), "got: {err}");
         // A position already held is still grown: the cap bounds rows, not
         // stake.
-        reg.delegate(Address::from([0u8; 32]), validator, 1)
-            .unwrap();
+        let mut first = [0u8; 32];
+        first[0] = 0x10;
+        reg.delegate(Address::from(first), validator, 1).unwrap();
         assert_eq!(reg.delegations_for(&validator).len(), cap as usize);
     }
 

@@ -31,6 +31,8 @@ extend-exclude = [
   ".github/concept-names-baseline.txt",
   "docs/NAMING.md",
   "xtask/gates/src/gates/bud_forbidden_phrases.rs",
+  "tests/vectors/near/*.json",  # recorded mainnet RPC output: base58 hashes and
+                                # base64 signatures, compared byte for byte
 ]
 
 [default]

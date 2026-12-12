@@ -150,7 +150,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     })
     .unwrap();
 
-    // 2. Domain 102: BLS12-381 quorum with BPQS lane A keys (`bft-quorum-commit`)
+    // 2. Domain 102: BLS12-381 quorum with hash-based lane A keys (`bft-quorum-commit`)
     let bft_chain_id = 9_102u64;
     let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
@@ -376,20 +376,23 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     assert_eq!(state.settlement.domains.observed(101).quantum_class(), None);
     for id in 102u32..=105 {
         let facts = state.settlement.domains.observed(id);
-        // The BFT quorum names BPQS L5 beside its BLS aggregate when every
-        // signer binds a lane A key; the other families name ML-DSA-87 or the
-        // burned hybrid row. Whichever it is, a post-quantum scheme was seen.
-        assert!(
-            facts
-                .observed()
-                .iter()
-                .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical),
-            "domain {id} must record a verified post-quantum signature: {}",
+        // The BFT quorum names the hash-based lane key beside its BLS
+        // aggregate, so it records a post-quantum scheme. The other families
+        // sign with an Ed25519 + ML-DSA-87 authority pair; lattice schemes
+        // earn no post-quantum credit, so every row they record is classical.
+        let post_quantum = facts
+            .observed()
+            .iter()
+            .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical);
+        assert_eq!(
+            post_quantum,
+            id == 102,
+            "domain {id} post-quantum credit: {}",
             facts.summary()
         );
         // Flat multiset `CryptoFacts::quantum_class()` takes `min()` across observed
-        // schemes, so a classical scheme beside the post-quantum one (BLS12-381
-        // beside BPQS L5, Ed25519 beside ML-DSA-87) reports `Classical`.
+        // schemes, so a classical scheme beside any other one reports
+        // `Classical`.
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
     }
 
@@ -432,7 +435,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     ];
     let mut proof_entries = Vec::with_capacity(proof_pairs.len());
     for (id, dom, verified) in proof_pairs {
-        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof, true);
+        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof);
         let verdict =
             // The rule the registry applies: every commitment field bound and
             // a non-zero fault tolerance. The hub echo bit is an addition a
@@ -644,8 +647,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     .is_err());
 
     // Economic security & weakest-link route composition across heterogeneous families.
-    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof, true);
-    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof, true);
+    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof);
+    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof);
     let hub_guarantee = FinalityGuarantee::settlement_hub();
 
     let route = compose_cross_domain_route(&pow_guarantee, &hub_guarantee, &dag_guarantee);
@@ -653,7 +656,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         route.bottleneck_reversibility,
         FinalityReversibility::ProbabilisticWork { confirmations: 2 }
     ));
-    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Lattice);
+    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Classical);
     assert!(!route.end_to_end_slashable);
     assert!(!route.source_admits_value_transfer);
 

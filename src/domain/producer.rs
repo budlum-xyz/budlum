@@ -1251,15 +1251,18 @@ mod tests {
 
         // The builder derives the PoH digest itself: a supplied block hash
         // that no hash chain produced is replaced, never signed.
+        // The lane signers already spent this epoch's one signature, so the
+        // rebuild uses a fresh signer set over the same keys.
         let mut stranger = spec.clone();
         stranger.block_hash = [0x5a; 32];
+        let mut fresh = bft_members(4);
         let rebuilt = build_poh_certificate_commitment(
             &stranger,
             hashes_per_slot,
             45_262,
             1,
             0,
-            &mut members,
+            &mut fresh,
             &[0, 1, 2],
         )
         .expect("the builder rewrites the hash to the PoH digest");

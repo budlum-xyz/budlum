@@ -137,6 +137,7 @@ pub mod prover;
 #[cfg(test)]
 #[cfg(test)]
 pub mod real_chain_fixtures;
+pub mod real_chain_vectors;
 #[cfg(test)]
 pub mod regression_lock;
 #[cfg(test)]

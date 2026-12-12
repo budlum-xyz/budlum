@@ -9194,17 +9194,11 @@ impl BudlumApiServer for RpcServer {
             .await
             .into_iter()
             .find(|domain| domain.id == domain_id);
-        let pq_enforced = self.chain.get_chain_id().await
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value();
         match domain {
             Some(domain) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
-                let guarantee = crate::consensus::universal_finality::FinalityGuarantee::for_domain(
-                    &domain,
-                    pq_enforced,
-                );
+                let guarantee =
+                    crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
                 let route_bound: crate::consensus::universal_finality::RouteFinalityBound =
                     crate::consensus::universal_finality::compose_cross_domain_route(
                         &guarantee, &hub, &hub,

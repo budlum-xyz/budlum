@@ -388,6 +388,11 @@ pub fn apply(
             if work.members.contains_key(&member) || work.exits.contains_key(&member) {
                 return Err(LaneTxError::AlreadyMember);
             }
+            // The bond is checked before anything is written, so a sender
+            // who cannot pay it leaves no member behind.
+            if state.get_balance(&ctx.sender) < ctx.amount {
+                return Err(LaneTxError::BondTooLow);
+            }
             let lane_a = state.settlement.ldf.lane_a.clone();
             state
                 .settlement
@@ -817,6 +822,30 @@ mod tests {
             apply(&mut state, &ctx(who, 1 + window), &LaneTx::WithdrawWork),
             Err(LaneTxError::ExitNotMatured)
         );
+    }
+
+    #[test]
+    fn a_sender_who_cannot_pay_the_bond_leaves_no_member_behind() {
+        let mut state = AccountState::new();
+        let who = Address([6; 32]);
+        funded(&mut state, who, 19_999);
+        let signer = LaneSigner::lms(LmsHeight::H5, [6; 32], [6; 16]);
+        assert_eq!(
+            apply(
+                &mut state,
+                &LaneTxContext {
+                    amount: 20_000,
+                    ..ctx(who, 0)
+                },
+                &LaneTx::RegisterWork {
+                    key: signer.key(),
+                    hcle_commitment: WorkHcleChain::new(who.0, [6; 32], 4).commitment(),
+                },
+            ),
+            Err(LaneTxError::BondTooLow)
+        );
+        assert!(!state.settlement.work_lane.members.contains_key(&who.0));
+        assert_eq!(state.get_balance(&who), 19_999);
     }
 
     #[test]

@@ -107,7 +107,7 @@ fn commit_and_prove(state: &mut AccountState, event: &DomainEvent, prover: Addre
         },
         archive: None,
     };
-    let fact = proof.verify(state, DEFAULT_CHAIN_ID).unwrap();
+    let fact = proof.verify(state).unwrap();
     let id = fact.id();
     let height = state.current_block_height;
     state

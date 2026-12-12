@@ -653,11 +653,7 @@ mod laws {
     }
 
     fn quantum() -> impl Strategy<Value = QuantumClass> {
-        prop_oneof![
-            Just(QuantumClass::Classical),
-            Just(QuantumClass::Lattice),
-            Just(QuantumClass::Hash),
-        ]
+        prop_oneof![Just(QuantumClass::Classical), Just(QuantumClass::Hash),]
     }
 
     fn guarantee() -> impl Strategy<Value = FinalityGuarantee> {

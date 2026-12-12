@@ -167,7 +167,6 @@ impl CrossDomainMessageRegistry {
                 let qclass_tag: u8 = match msg.source_quantum_class {
                     None => 0,
                     Some(crate::crypto::facts::QuantumClass::Classical) => 1,
-                    Some(crate::crypto::facts::QuantumClass::Lattice) => 2,
                     Some(crate::crypto::facts::QuantumClass::Hash) => 3,
                 };
                 hash_fields_bytes(&[

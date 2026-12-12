@@ -112,7 +112,6 @@ fn quantum_meet(a: QuantumClass, b: QuantumClass) -> QuantumClass {
     let rank = |q: QuantumClass| -> u8 {
         match q {
             QuantumClass::Classical => 0,
-            QuantumClass::Lattice => 1,
             QuantumClass::Hash => 2,
         }
     };
@@ -163,14 +162,13 @@ impl FinalityGuarantee {
     }
 
     /// Derive the baseline finality guarantee of a registered [`ConsensusDomain`].
-    /// `pq_enforced` reflects whether the settlement chain requires post-quantum
-    /// quorum co-signatures (true on mainnet or when a PQ proof variant settled).
+    /// A signed quorum is classical: the post-quantum classes are hash-based
+    /// only, so no signature posture lifts a quorum above `Classical`.
     #[must_use]
-    pub fn for_domain(domain: &ConsensusDomain, pq_enforced: bool) -> Self {
+    pub fn for_domain(domain: &ConsensusDomain) -> Self {
         Self::with_attestation(
             domain,
             CommitmentAttestation::for_domain(domain),
-            pq_enforced,
             matches!(domain.kind, ConsensusKind::PoS | ConsensusKind::Bft)
                 && domain.validator_set_hash != [0u8; 32],
         )
@@ -187,11 +185,7 @@ impl FinalityGuarantee {
     ///
     /// WIRING: proof-aware settlement route surface paired with `CommitmentAttestation::for_proof`.
     #[must_use]
-    pub fn for_proof(
-        domain: &ConsensusDomain,
-        proof: &crate::domain::FinalityProof,
-        pq_enforced: bool,
-    ) -> Self {
+    pub fn for_proof(domain: &ConsensusDomain, proof: &crate::domain::FinalityProof) -> Self {
         // Raw bytes are refused by every adapter and bind nothing: the
         // guarantee is the empty one, whatever the domain's kind.
         if matches!(proof, crate::domain::FinalityProof::Raw(_)) {
@@ -218,7 +212,6 @@ impl FinalityGuarantee {
                 },
             };
         }
-        let pq_proof = pq_enforced || !proof.is_classical_only_quorum();
         let proof_is_stake_slashable = domain.validator_set_hash != [0u8; 32]
             && matches!(
                 proof,
@@ -239,7 +232,6 @@ impl FinalityGuarantee {
         Self::with_attestation(
             domain,
             CommitmentAttestation::for_proof(domain, proof),
-            pq_proof,
             proof_is_stake_slashable,
         )
     }
@@ -248,14 +240,9 @@ impl FinalityGuarantee {
     fn with_attestation(
         domain: &ConsensusDomain,
         attestation: CommitmentAttestation,
-        pq_enforced: bool,
         quorum_slashable: bool,
     ) -> Self {
-        let quorum_q = if pq_enforced {
-            QuantumClass::Lattice
-        } else {
-            QuantumClass::Classical
-        };
+        let quorum_q = QuantumClass::Classical;
         match &domain.kind {
             ConsensusKind::PoW => Self {
                 reversibility: FinalityReversibility::ProbabilisticWork {
@@ -420,25 +407,19 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::DataAvailability { committee, .. } => {
-                let (valid, min_samples, pq_all) =
-                    committee.as_ref().map_or((false, 0, false), |c| {
-                        let (ok, pq) =
-                            validate_pinned_committee_keys(c.members.iter().map(|m| {
-                                (&m.ed25519_pubkey, m.voting_weight, m.pq_pubkey.as_slice())
-                            }));
-                        let valid = ok
-                            && c.min_samples > 0
-                            && c.min_square_size >= 2
-                            && c.min_square_size.is_power_of_two();
-                        (valid, if valid { c.min_samples } else { 0 }, valid && pq)
-                    });
+                let (valid, min_samples) = committee.as_ref().map_or((false, 0), |c| {
+                    let valid = validate_pinned_committee_keys(
+                        c.members
+                            .iter()
+                            .map(|m| (&m.ed25519_pubkey, m.voting_weight)),
+                    ) && c.min_samples > 0
+                        && c.min_square_size >= 2
+                        && c.min_square_size.is_power_of_two();
+                    (valid, if valid { c.min_samples } else { 0 })
+                });
                 Self {
                     reversibility: FinalityReversibility::DataAvailabilitySampled { min_samples },
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -452,20 +433,16 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::HotStuffQc { committee, .. } => {
-                let (valid, pq_all) = committee.as_ref().map_or((false, false), |c| {
+                let valid = committee.as_ref().is_some_and(|c| {
                     validate_pinned_committee_keys(
                         c.members
                             .iter()
-                            .map(|m| (&m.ed25519_pubkey, m.voting_weight, m.pq_pubkey.as_slice())),
+                            .map(|m| (&m.ed25519_pubkey, m.voting_weight)),
                     )
                 });
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -479,20 +456,16 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::DagCertificate { committee, .. } => {
-                let (valid, pq_all) = committee.as_ref().map_or((false, false), |c| {
+                let valid = committee.as_ref().is_some_and(|c| {
                     validate_pinned_committee_keys(
                         c.members
                             .iter()
-                            .map(|m| (&m.ed25519_pubkey, m.voting_weight, m.pq_pubkey.as_slice())),
+                            .map(|m| (&m.ed25519_pubkey, m.voting_weight)),
                     )
                 });
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -506,23 +479,15 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::CasperFfg { committee, .. } => {
-                let (valid, pq_all) = committee.as_ref().map_or((false, false), |c| {
-                    if c.epoch == 0 {
-                        return (false, false);
-                    }
-                    validate_pinned_committee_keys(
-                        c.validators
-                            .iter()
-                            .map(|m| (&m.pubkey, m.stake, m.pq_pubkey.as_slice())),
-                    )
+                let valid = committee.as_ref().is_some_and(|c| {
+                    c.epoch != 0
+                        && validate_pinned_committee_keys(
+                            c.validators.iter().map(|m| (&m.pubkey, m.stake)),
+                        )
                 });
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: false,
@@ -536,23 +501,17 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::MysticetiDag { committee, .. } => {
-                let (valid, pq_all) = committee.as_ref().map_or((false, false), |c| {
-                    if c.epoch == 0 {
-                        return (false, false);
-                    }
-                    validate_pinned_committee_keys(
-                        c.members
-                            .iter()
-                            .map(|m| (&m.ed25519_pubkey, m.voting_weight, m.pq_pubkey.as_slice())),
-                    )
+                let valid = committee.as_ref().is_some_and(|c| {
+                    c.epoch != 0
+                        && validate_pinned_committee_keys(
+                            c.members
+                                .iter()
+                                .map(|m| (&m.ed25519_pubkey, m.voting_weight)),
+                        )
                 });
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq_all {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -566,20 +525,15 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::BitVmCovenant { anchor, .. } => {
-                let (valid, confs, pq_op) = anchor.as_ref().map_or((false, 0, false), |a| {
+                let (valid, confs) = anchor.as_ref().map_or((false, 0), |a| {
                     let ok = a.validate().is_ok();
-                    let pq = ok && !a.operator_pq_pubkey.is_empty();
-                    (ok, if ok { a.min_pow_confirmations } else { 0 }, pq)
+                    (ok, if ok { a.min_pow_confirmations } else { 0 })
                 });
                 Self {
                     reversibility: FinalityReversibility::ProbabilisticWork {
                         confirmations: confs,
                     },
-                    quantum_posture: if pq_op {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -614,11 +568,7 @@ impl FinalityGuarantee {
                     // SHA-256 work is the one primitive here Shor's algorithm
                     // does not touch: the posture is lattice-grade even though
                     // nothing on this path is a signature.
-                    quantum_posture: if valid {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -657,11 +607,7 @@ impl FinalityGuarantee {
                     },
                     // SHA-256d work is outside Shor's reach: the posture is
                     // lattice-grade even though nothing here is a signature.
-                    quantum_posture: if valid {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -688,11 +634,7 @@ impl FinalityGuarantee {
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     // disabled signature profile is the only assumption on the verify path.
-                    quantum_posture: if valid {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: valid,
                         tx_root: valid,
@@ -843,15 +785,9 @@ impl FinalityGuarantee {
             }
             AdapterSpec::HeterogeneousMultiProver { pinned, .. } => {
                 let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
-                // A posture is claimed only for a pin that can seal at all.
-                let pq = sealed && pinned.as_ref().is_some_and(|p| p.require_pq_leg);
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
-                    quantum_posture: if pq {
-                        QuantumClass::Lattice
-                    } else {
-                        QuantumClass::Classical
-                    },
+                    quantum_posture: QuantumClass::Classical,
                     attestation: CommitmentAttestation {
                         state_root: sealed,
                         tx_root: sealed,
@@ -1405,7 +1341,6 @@ impl FinalityGuarantee {
         };
         let quantum = match self.quantum_posture {
             QuantumClass::Classical => "classical",
-            QuantumClass::Lattice => "lattice",
             QuantumClass::Hash => "hash",
         };
         let slash = if self.slashable_backing {
@@ -1447,33 +1382,20 @@ fn committee_is_sound<'a>(members: impl Iterator<Item = (&'a [u8; 32], u64)>) ->
 }
 
 /// Validate a pinned external quorum committee: non-empty, bounded non-zero
-/// `voting_weight` without `u128` overflow, unique non-zero `Ed25519` keys, and
-/// canonical disabled signature profile public-key encoding before advertising `QuantumClass::Lattice`.
-fn validate_pinned_committee_keys<'a>(
-    members: impl Iterator<Item = (&'a [u8; 32], u64, &'a [u8])>,
-) -> (bool, bool) {
+/// `voting_weight` without `u128` overflow and unique non-zero `Ed25519` keys.
+fn validate_pinned_committee_keys<'a>(members: impl Iterator<Item = (&'a [u8; 32], u64)>) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0u128;
-    let mut pq_all = true;
-    for (ed_pk, weight, pq_pk) in members {
+    for (ed_pk, weight) in members {
         if *ed_pk == [0u8; 32] || weight == 0 || !seen.insert(*ed_pk) {
-            return (false, false);
+            return false;
         }
         let Some(next) = total.checked_add(u128::from(weight)) else {
-            return (false, false);
+            return false;
         };
         total = next;
-        if pq_pk.is_empty()
-            || crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(pq_pk)
-                .is_err()
-        {
-            pq_all = false;
-        }
     }
-    if seen.is_empty() || total == 0 {
-        return (false, false);
-    }
-    (true, pq_all)
+    !seen.is_empty() && total > 0
 }
 
 /// End-to-end guarantee of a composed cross-domain settlement route.
@@ -1877,8 +1799,8 @@ fn absorb_guarantee_keccak(hasher: &mut sha3::Keccak256, guarantee: &FinalityGua
         FinalityReversibility::CryptographicValidity => (3, 0),
     };
     let quantum_tag: u8 = match guarantee.quantum_posture {
+        // Tag 1 named the retired lattice class and is never written.
         QuantumClass::Classical => 0,
-        QuantumClass::Lattice => 1,
         QuantumClass::Hash => 2,
     };
     hasher.update([rev_tag]);
@@ -2561,7 +2483,7 @@ mod tests {
     fn hub_guarantee() -> FinalityGuarantee {
         FinalityGuarantee {
             reversibility: FinalityReversibility::DeterministicQuorum,
-            quantum_posture: QuantumClass::Lattice,
+            quantum_posture: QuantumClass::Classical,
             attestation: CommitmentAttestation {
                 state_root: true,
                 tx_root: true,
@@ -2586,8 +2508,8 @@ mod tests {
         //    `validator_set_hash` is populated.
         let mut dag = default_domain(1, ConsensusKind::Dag, 1001, "dag-tip-vote-v1", 1);
         dag.validator_set_hash = [0xAA; 32];
-        assert!(!FinalityGuarantee::for_domain(&dag, true).slashable_backing);
-        assert!(!FinalityGuarantee::for_domain(&dag, true).admits_cross_domain_value());
+        assert!(!FinalityGuarantee::for_domain(&dag).slashable_backing);
+        assert!(!FinalityGuarantee::for_domain(&dag).admits_cross_domain_value());
         let dag_pq = crate::domain::FinalityProof::DagPq {
             round: 1,
             anchor: [0x11; 32],
@@ -2595,10 +2517,10 @@ mod tests {
             authorities: Vec::new(),
             signatures: Vec::new(),
         };
-        let g_dag_auth = FinalityGuarantee::for_proof(&dag, &dag_pq, false);
+        let g_dag_auth = FinalityGuarantee::for_proof(&dag, &dag_pq);
         assert!(!g_dag_auth.slashable_backing);
         assert!(!g_dag_auth.admits_cross_domain_value());
-        assert_eq!(g_dag_auth.quantum_posture, QuantumClass::Lattice);
+        assert_eq!(g_dag_auth.quantum_posture, QuantumClass::Classical);
 
         // 2. PoH, PoSpace, StorageAttestation, and AiInference authority proofs
         //    are likewise strictly non-slashable; stake-weighted `BftPq` proofs
@@ -2620,18 +2542,15 @@ mod tests {
             authorities: Vec::new(),
             signatures: Vec::new(),
         };
-        assert!(!FinalityGuarantee::for_proof(&poh, &poh_auth, false).slashable_backing);
-        assert!(!FinalityGuarantee::for_proof(&poh, &poh_auth, false).admits_cross_domain_value());
-        assert!(!FinalityGuarantee::for_proof(&pospace, &pospace_auth, false).slashable_backing);
-        assert!(
-            !FinalityGuarantee::for_proof(&pospace, &pospace_auth, false)
-                .admits_cross_domain_value()
-        );
+        assert!(!FinalityGuarantee::for_proof(&poh, &poh_auth).slashable_backing);
+        assert!(!FinalityGuarantee::for_proof(&poh, &poh_auth).admits_cross_domain_value());
+        assert!(!FinalityGuarantee::for_proof(&pospace, &pospace_auth).slashable_backing);
+        assert!(!FinalityGuarantee::for_proof(&pospace, &pospace_auth).admits_cross_domain_value());
         // Bonded PoS/BFT domains retain `slashable_backing = true` on `for_domain`
         // and on stake-weighted `PoSPq` / `BftPq` proofs.
         let mut bft_dom = default_domain(99, ConsensusKind::Bft, 1099, "bft-qc-v1", 1);
         bft_dom.validator_set_hash = [0xDD; 32];
-        assert!(FinalityGuarantee::for_domain(&bft_dom, true).slashable_backing);
+        assert!(FinalityGuarantee::for_domain(&bft_dom).slashable_backing);
         let pos_proof = crate::domain::FinalityProof::PoS {
             cert: crate::chain::finality::FinalityCert {
                 epoch: 1,
@@ -2650,7 +2569,7 @@ mod tests {
                 total_stake: 0,
             },
         };
-        assert!(FinalityGuarantee::for_proof(&poh, &pos_proof, true).slashable_backing);
+        assert!(FinalityGuarantee::for_proof(&poh, &pos_proof).slashable_backing);
 
         // 3. Bonded stake-weighted PQ Bullshark DAG-BFT (`AdapterSpec::DagCertificate`)
         //    and HotStuff 3-chain (`AdapterSpec::HotStuffQc`) genuinely attest all 4 roots
@@ -2713,7 +2632,7 @@ mod tests {
             crate::domain::types::BITCOIN_SPV_ADAPTER,
             6,
         );
-        let g_btc = FinalityGuarantee::for_domain(&btc, true);
+        let g_btc = FinalityGuarantee::for_domain(&btc);
         assert_eq!(g_btc.quantum_posture, QuantumClass::Hash);
         assert!(!g_btc.admits_cross_domain_value());
         assert!(g_btc.attestation.tx_root);
@@ -2754,8 +2673,8 @@ mod tests {
             crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
             2,
         );
-        assert!(FinalityGuarantee::for_domain(&pow_deep, true).admits_cross_domain_value());
-        assert!(!FinalityGuarantee::for_domain(&pow_shallow, true).admits_cross_domain_value());
+        assert!(FinalityGuarantee::for_domain(&pow_deep).admits_cross_domain_value());
+        assert!(!FinalityGuarantee::for_domain(&pow_shallow).admits_cross_domain_value());
 
         // 5. External adapters: TendermintCommit (pinned validator set, slashable,
         //    block_hash-bound), EthereumSync (unslashable, classical), ZkVm
@@ -2877,7 +2796,7 @@ mod tests {
         assert!(!empty_da.attestation.state_root);
         assert!(!empty_da.attestation.tx_root);
 
-        // Short 32-byte non-disabled signature profile pq_pubkey must never claim QuantumClass::Lattice.
+        // A pq_pubkey on a pinned member never lifts a quorum above Classical.
         let short_pq_dag =
             FinalityGuarantee::for_external_spec_declared(&AdapterSpec::DagCertificate {
                 network: "dag-short-pq".into(),
@@ -3716,7 +3635,6 @@ mod external_backing_tests {
         let g = FinalityGuarantee::for_proof(
             &domain,
             &crate::domain::FinalityProof::Raw(vec![1, 2, 3]),
-            true,
         );
         assert_eq!(g.fault_tolerance_bps, 0);
         assert!(!g.slashable_backing);
@@ -3942,9 +3860,8 @@ mod external_backing_tests {
     /// Babylon / BTC-restaking EOTS: a valid pinned epoch-key table is
     /// economically slashable but carries no BFT fault tolerance, so it admits
     /// cross-domain value only under the observed-backing path and admits
-    /// nothing at all without the pin. An epoch-key table with post-quantum
-    /// keys for every epoch moves the quantum posture to `Lattice`; one
-    /// without them stays `Classical`.
+    /// nothing at all without the pin. Its posture is `Classical` either way:
+    /// a table carrying post-quantum keys is refused.
     #[test]
     fn babylon_eots_pinned_table_is_slashable_without_fault_tolerance() {
         use crate::cross_domain::external::babylon_eots::{test_support, EotsPublicKey};
@@ -3982,8 +3899,7 @@ mod external_backing_tests {
         assert_eq!(classical.quantum_posture, QuantumClass::Classical);
 
         // A post-quantum key pinned for the epoch names the retired profile:
-        // the pin is refused, so it claims neither a lattice posture nor any
-        // backing at all.
+        // the pin is refused, so it claims no backing at all.
         let mut with_pq = test_support::pinned();
         with_pq
             .epoch_pq_keys

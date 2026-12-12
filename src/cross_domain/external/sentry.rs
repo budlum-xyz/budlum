@@ -71,10 +71,9 @@ pub enum DomainQuantumPosture {
     /// Schnorr, BLS12-381, Groth16, KZG); must be isolated under a CRQC alarm.
     ClassicalOnly,
     /// Dual enforcement requiring both a classical signature/proof and a
-    /// post-quantum lattice or hash signature/proof (for example Ed25519 + disabled signature profile).
+    /// hash-based signature/proof (for example BLS12-381 plus LMS).
     HybridPostQuantum,
-    /// Pure post-quantum hash or lattice security (SHA-256 `PoW`, Plonky3 FRI STARK,
-    /// disabled signature profile/87, SLH-DSA, ML-KEM-768/1024).
+    /// Pure hash-based security (SHA-256 `PoW`, FRI STARK, LMS, SLH-DSA).
     PurePostQuantum,
 }
 

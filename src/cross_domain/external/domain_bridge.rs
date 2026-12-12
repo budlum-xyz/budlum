@@ -619,10 +619,13 @@ mod tests {
                 .unwrap(),
             FinalityStatus::Finalized
         );
+        // Bytes the commitment does not bind are refused before any adapter
+        // reads them.
         let wrong = FinalityProof::Raw(vec![0; 3]);
-        assert!(bridge
-            .verify_finality(&domain, &commitment, &wrong)
-            .is_err());
+        assert!(matches!(
+            bridge.verify_finality(&domain, &commitment, &wrong),
+            Ok(FinalityStatus::Rejected(message)) if message.contains("does not match the commitment")
+        ));
     }
 
     /// A valid evidence cannot carry a free block hash,

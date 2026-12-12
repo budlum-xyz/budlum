@@ -766,6 +766,7 @@ mod rpc_tests {
         blockchain
             .register_consensus_domain(domain.clone())
             .unwrap();
+        crate::cross_domain::bridge_tx::install_test_ceiling(&mut blockchain.state, 1);
         let (server, chain) = setup_with_blockchain(blockchain).await;
 
         let mut block = crate::core::block::Block::new(1, "aa".repeat(32), vec![]);
@@ -816,6 +817,28 @@ mod rpc_tests {
         let domains = server.get_consensus_domains().await.unwrap();
         assert_eq!(domains.as_array().unwrap().len(), 1);
         assert_eq!(domains[0]["domainId"], 1);
+
+        // One commitment by (domain, height), with its registry proof; a
+        // height nothing was accepted at is refused.
+        let one = server
+            .get_domain_commitment(1, commitment.domain_height)
+            .await
+            .expect("an accepted commitment is served with its proof");
+        assert_eq!(one["commitment"]["domainId"], 1);
+        assert!(one["registryRoot"].is_string());
+        assert!(server
+            .get_domain_commitment(1, commitment.domain_height + 1_000)
+            .await
+            .is_err());
+
+        // The bridge guard of a domain with a ceiling, and a refusal for a
+        // domain the guard holds no record for.
+        let guard = server
+            .get_bridge_guard(1)
+            .await
+            .expect("an installed ceiling is readable");
+        assert_eq!(guard["status"]["state"], "active");
+        assert!(server.get_bridge_guard(77).await.is_err());
 
         let poa_domain = crate::domain::plugin::default_domain(
             2,

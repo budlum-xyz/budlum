@@ -293,7 +293,9 @@ mod tests {
         miner_engine
             .register_committed_plot("miner-a", 8_000_000, leaves)
             .expect("commit Merkle plot");
-        let mut block = Block::new(1, "0".repeat(64), Vec::new());
+        // The block names the domain's own chain: the gate refuses a block
+        // signed for any other chain id.
+        let mut block = Block::new_with_chain_id(1, "0".repeat(64), Vec::new(), 77_700);
         miner_engine
             .prepare_block(&mut block, &bc.state)
             .expect("prepare Merkle-proven PoSpace block");

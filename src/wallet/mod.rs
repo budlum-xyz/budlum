@@ -961,8 +961,9 @@ mod tests {
         let file = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
         file.replace(&path).expect("writes");
         let key = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
+        // The wallet signs only as its own sender.
         let mut tx = Transaction::new_with_chain_id(
-            Address::zero(),
+            key.address(),
             Address::from([2u8; 32]),
             5,
             1,

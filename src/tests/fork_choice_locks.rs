@@ -36,6 +36,25 @@ fn chain_of(len: usize, tag: &str) -> Vec<Block> {
     chain
 }
 
+/// A mined chain of `len` blocks: fork choice counts verified work only, so
+/// a chain whose hashes do not meet the difficulty scores nothing. `seed`
+/// shifts the timestamps so two chains of one length differ in every hash.
+fn mined_chain(engine: &PoWEngine, len: u64, seed: u128) -> Vec<Block> {
+    let state = crate::core::account::AccountState::new();
+    let mut genesis = Block::new(0, "0".repeat(64), vec![]);
+    genesis.timestamp = 1_000 + seed;
+    genesis.hash = genesis.calculate_hash();
+    let mut chain = vec![genesis];
+    for index in 1..len {
+        let parent = chain.last().expect("parent").clone();
+        let mut block = Block::new(index, parent.hash.clone(), vec![]);
+        block.timestamp = parent.timestamp + 1_000;
+        engine.prepare_block(&mut block, &state).expect("mine");
+        chain.push(block);
+    }
+    chain
+}
+
 mod pos_checkpoint_is_a_limit_not_a_score {
     use super::*;
 
@@ -306,12 +325,16 @@ mod pow_work_does_not_saturate {
             "the u128 view saturates here, which is the whole point"
         );
         assert_eq!(engine.fork_choice_score(&long), u128::MAX);
+        // The reorg decision reads the U256 accumulator, which does not
+        // saturate: the longer chain carries strictly more work. (Blocks at
+        // difficulty 32 cannot be mined in a test; the decision itself is
+        // pinned on mined chains in `low_difficulty_chains_are_still_ordered`.)
         assert!(
-            engine.is_better_chain(&short, &long),
-            "the reorg must still be accepted despite the u128 view being equal"
+            engine.accumulated_work(&long) > engine.accumulated_work(&short),
+            "the U256 work must still order the chains despite the u128 view being equal"
         );
         assert!(
-            !engine.is_better_chain(&long, &short),
+            engine.accumulated_work(&short) < engine.accumulated_work(&long),
             "and the comparison must not be symmetric"
         );
     }
@@ -326,10 +349,12 @@ mod pow_work_does_not_saturate {
             adjustment_interval: 0,
             ..Default::default()
         });
-        let short = chain_of(3, "aa");
-        let long = chain_of(7, "aa");
+        let short = mined_chain(&engine, 3, 0);
+        let long = mined_chain(&engine, 7, 0);
         assert!(engine.fork_choice_score(&long) > engine.fork_choice_score(&short));
+        assert!(engine.verified_work(&long) > engine.verified_work(&short));
         assert!(engine.is_better_chain(&short, &long));
+        assert!(!engine.is_better_chain(&long, &short));
     }
 
     #[test]
@@ -354,7 +379,7 @@ mod equal_weight_resolves_in_every_family {
 
     fn pow_engine() -> PoWEngine {
         PoWEngine::with_config(PoWConfig {
-            difficulty: 4,
+            difficulty: 1,
             target_block_time: 10,
             adjustment_interval: 0,
             ..Default::default()
@@ -368,12 +393,17 @@ mod equal_weight_resolves_in_every_family {
     #[test]
     fn pow_equal_work_picks_one_side_in_both_directions() {
         let engine = pow_engine();
-        let a = chain_of(6, "aa");
-        let b = chain_of(6, "bb");
+        let a = mined_chain(&engine, 6, 0);
+        let b = mined_chain(&engine, 6, 7);
+        assert_ne!(a.last().map(|t| &t.hash), b.last().map(|t| &t.hash));
         assert_eq!(
-            engine.accumulated_work(&a),
-            engine.accumulated_work(&b),
-            "same difficulty and length: the accumulated work is equal"
+            engine.verified_work(&a),
+            engine.verified_work(&b),
+            "same difficulty and length: the verified work is equal"
+        );
+        assert!(
+            engine.verified_work(&a) > U256::ZERO,
+            "both chains are mined"
         );
         let a_beats_b = engine.is_better_chain(&a, &b);
         let b_beats_a = engine.is_better_chain(&b, &a);
@@ -388,14 +418,34 @@ mod equal_weight_resolves_in_every_family {
     /// score left equal-length competing tails to arrival order.
     #[test]
     fn poa_equal_length_picks_one_side_in_both_directions() {
-        let engine = PoAEngine::new(PoAConfig::default(), None);
-        let a = chain_of(6, "aa");
-        let b = chain_of(6, "bb");
+        // Fork choice counts authority-signed blocks only, so both tails are
+        // signed by the one authority.
+        let key = crate::crypto::primitives::KeyPair::generate().expect("keygen");
+        let who = crate::core::address::Address::from(key.public_key_bytes());
+        let engine = PoAEngine::new(PoAConfig::default(), None).with_authorities(vec![who]);
+        let signed_chain = |seed: u128| {
+            let mut genesis = Block::new(0, "0".repeat(64), vec![]);
+            genesis.timestamp = 1_000_000 + seed;
+            genesis.hash = genesis.calculate_hash();
+            let mut chain = vec![genesis];
+            for index in 1..6u64 {
+                let parent = chain.last().expect("parent").clone();
+                let mut block = Block::new(index, parent.hash.clone(), vec![]);
+                block.timestamp = parent.timestamp + crate::consensus::MIN_BLOCK_INTERVAL_MS;
+                block.producer = Some(who);
+                block.sign(&key);
+                chain.push(block);
+            }
+            chain
+        };
+        let a = signed_chain(0);
+        let b = signed_chain(7);
         assert_eq!(
             engine.fork_choice_score(&a),
             engine.fork_choice_score(&b),
             "same length: the scores are equal"
         );
+        assert!(engine.fork_choice_score(&a) > 0, "both tails are signed");
         let a_beats_b = engine.is_better_chain(&a, &b);
         let b_beats_a = engine.is_better_chain(&b, &a);
         assert_ne!(

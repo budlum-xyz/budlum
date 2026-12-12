@@ -234,7 +234,7 @@ mod tests {
         facts.record(ObservedScheme::Scheme(if bls {
             SchemeId::BLS12381_MINSIG
         } else {
-            SchemeId::ML_DSA_87
+            SchemeId::LMS_SHA256
         }));
         state.settlement.domains.record_observed(id, &facts);
     }
@@ -255,7 +255,7 @@ mod tests {
         }
     }
 
-    /// Isolate freezes the classical native domain and leaves the lattice one.
+    /// Isolate freezes the classical native domain and leaves the hash-signed one.
     #[test]
     fn isolate_freezes_classical_domains_only() {
         let mut state = state_with_alarm(&[CanaryId::EccK1]);
@@ -280,15 +280,8 @@ mod tests {
     #[test]
     fn a_classical_domain_registration_is_refused_under_isolate() {
         use crate::domain::types::ConsensusKind;
-        let classical = || {
-            crate::domain::default_domain(
-                9,
-                ConsensusKind::Custom("ecdsa-chain".to_string()),
-                1338,
-                "custom",
-                0,
-            )
-        };
+        let classical =
+            || crate::domain::default_domain(9, ConsensusKind::PoS, 1338, "pos-qc-finality", 0);
         let mut alarmed = state_with_alarm(&[CanaryId::EccK1]);
         let err = crate::settlement::domains::register_domain(&mut alarmed, classical())
             .expect_err("Isolate refuses a classical domain");

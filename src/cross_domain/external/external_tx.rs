@@ -2609,7 +2609,7 @@ mod tests {
             10,
             [0x31; 32],
             std::slice::from_ref(&fv1),
-            &[fv2],
+            std::slice::from_ref(&fv2),
         );
         let ffg_key = register_fault_test_domain(
             state,
@@ -2636,9 +2636,11 @@ mod tests {
         };
         assert!(execute_external_domain_tx(state, &ctx(challenger), &wrong).is_err());
         assert_fault_domain_state(state, &ffg_key, DomainState::Admitted);
+        // Both votes fall in the committee's own epochs (it was pinned for
+        // epoch 10): 7 -> 11 surrounds 9 -> 10.
         let ffg_proof = FfgEquivocationProof {
-            vote_a: sign_ffg(7, [0x17; 32], 10, [0x98; 32]),
-            vote_b: fv1,
+            vote_a: sign_ffg(7, [0x17; 32], 11, [0x98; 32]),
+            vote_b: fv2,
         };
         let ok_tx = ExternalDomainTx::SubmitFaultProof {
             domain: ffg_key,

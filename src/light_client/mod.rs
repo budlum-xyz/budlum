@@ -2958,7 +2958,7 @@ mod tests {
         assert_eq!(verified.state_root, [0x55; 32]);
         assert_eq!(
             verified.guarantee_label,
-            "deterministic-quorum|lattice|non-slashable|ft=3333bps"
+            "deterministic-quorum|classical|non-slashable|ft=3333bps"
         );
 
         let mut bad_cert = cert.clone();

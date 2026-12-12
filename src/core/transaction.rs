@@ -3674,7 +3674,6 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 match message.source_quantum_class {
                     None => 0,
                     Some(crate::crypto::facts::QuantumClass::Classical) => 1,
-                    Some(crate::crypto::facts::QuantumClass::Lattice) => 2,
                     Some(crate::crypto::facts::QuantumClass::Hash) => 3,
                 },
             );
@@ -7387,7 +7386,6 @@ mod v29_signing_tests {
         let hashes = [
             hash_with_class(None),
             hash_with_class(Some(QuantumClass::Classical)),
-            hash_with_class(Some(QuantumClass::Lattice)),
             hash_with_class(Some(QuantumClass::Hash)),
         ];
         let distinct: std::collections::BTreeSet<&[u8; 32]> = hashes.iter().collect();

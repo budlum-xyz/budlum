@@ -4076,11 +4076,21 @@ mod tests {
             }
         }
         let forged_proof = encode_external_evidence(&forged).expect("forged encodes");
-        let result = bridge.verify_finality(&domain, &commitment, &forged_proof);
+        // The commitment binds the forged bytes, so the refusal is the
+        // signature's and not the proof-hash check's.
+        let mut forged_commitment = commitment.clone();
+        forged_commitment.finality_proof_hash =
+            crate::domain::hash_finality_proof(&forged_proof).expect("hashes");
+        let result = bridge.verify_finality(&domain, &forged_commitment, &forged_proof);
         assert!(
             result.is_err(),
             "a forged signature must not finalize: {result:?}"
         );
+        // Unbound bytes are refused by the proof-hash check.
+        assert!(!matches!(
+            bridge.verify_finality(&domain, &commitment, &forged_proof),
+            Ok(FinalityStatus::Finalized)
+        ));
     }
 
     fn build_rfc6962_tree_and_proof(
