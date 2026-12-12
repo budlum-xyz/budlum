@@ -52,6 +52,8 @@ pub const ATTO_PER_OCTA: u128 = 10_000_000_000;
 
 /// Maximum published Move module size (`256 KiB`).
 pub const MAX_MOVE_MODULE_BYTES: usize = 256 * 1024;
+/// Maximum uncharged state reads allowed inside a gasless `MoveQuery::View` call.
+const MAX_VIEW_HOST_READS: usize = 64;
 
 const KEY_TAG_MODULE: u8 = 0x01;
 const KEY_TAG_RESOURCE: u8 = 0x02;
@@ -202,15 +204,24 @@ fn decode_addr32(bytes: &[u8], label: &str) -> Result<[u8; 32], String> {
 
 fn decode_bcs_bytes(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
     let mut idx = 0usize;
-    let mut len = 0usize;
+    let mut len_u32 = 0u32;
     let mut shift = 0u32;
     loop {
         let Some(&b) = bytes.get(idx) else {
             return Err(format!("{label}: truncated BCS length"));
         };
         idx += 1;
-        len |= usize::from(b & 0x7F) << shift;
+        if shift > 0 && b == 0 {
+            return Err(format!("{label}: non-canonical BCS ULEB128 trailing zero"));
+        }
+        if shift == 28 && (b & 0xF0) != 0 {
+            return Err(format!("{label}: BCS ULEB128 exceeds u32"));
+        }
+        len_u32 |= u32::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
+            if len_u32 > (u32::MAX >> 1) {
+                return Err(format!("{label}: BCS ULEB128 exceeds 2^31 - 1"));
+            }
             break;
         }
         shift += 7;
@@ -218,10 +229,14 @@ fn decode_bcs_bytes(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
             return Err(format!("{label}: BCS ULEB128 overflow"));
         }
     }
-    let Some(slice) = bytes.get(idx..idx.saturating_add(len)) else {
+    let len = usize::try_from(len_u32).map_err(|_| format!("{label}: BCS length overflow"))?;
+    let end = idx
+        .checked_add(len)
+        .ok_or_else(|| format!("{label}: BCS slice overflow"))?;
+    let Some(slice) = bytes.get(idx..end) else {
         return Err(format!("{label}: truncated BCS vector payload"));
     };
-    if idx + len != bytes.len() {
+    if end != bytes.len() {
         return Err(format!("{label}: trailing bytes after BCS vector"));
     }
     Ok(slice.to_vec())
@@ -318,9 +333,28 @@ impl MoveWorker {
                 // call(caller: &signer, ee: u8, target: vector<u8>, input: vector<u8>,
                 //      value_octas: u64, gas_bgu: u64): (bool, vector<u8>)
                 charge_bgu(host, gas_used, 8 * APTOS_GAS_TO_BGU, cap)?;
-                let to_ee = EeId(args.first().and_then(|b| b.first().copied()).ok_or_else(
-                    || StepErr::Revert("budlum_universal::call missing ee u8".to_string()),
-                )?);
+                if args.len() != 5 {
+                    return Err(StepErr::Revert(
+                        "budlum_universal::call expects exactly 5 arguments".to_string(),
+                    ));
+                }
+                let ee_arg = args.first().ok_or_else(|| {
+                    StepErr::Revert("budlum_universal::call missing ee u8".to_string())
+                })?;
+                if ee_arg.len() != 1 {
+                    return Err(StepErr::Revert(
+                        "budlum_universal::call ee expects 1-byte u8".to_string(),
+                    ));
+                }
+                let raw_ee = *ee_arg.first().ok_or_else(|| {
+                    StepErr::Revert("budlum_universal::call missing ee u8".to_string())
+                })?;
+                if raw_ee > EeId::RV32.0 {
+                    return Err(StepErr::Revert(format!(
+                        "budlum_universal::call unknown target ee {raw_ee}"
+                    )));
+                }
+                let to_ee = EeId(raw_ee);
                 let target_bytes = args
                     .get(1)
                     .ok_or_else(|| {
@@ -347,6 +381,11 @@ impl MoveWorker {
                         StepErr::Revert("budlum_universal::call missing gas_bgu".to_string())
                     })
                     .and_then(|b| decode_u64_le(b, "gas_bgu").map_err(StepErr::Revert))?;
+                if call_gas_bgu == 0 {
+                    return Err(StepErr::Revert(
+                        "budlum_universal::call gas_bgu must be non-zero".to_string(),
+                    ));
+                }
                 let value_attos = u128::from(value_octas)
                     .checked_mul(ATTO_PER_OCTA)
                     .ok_or_else(|| StepErr::Revert("value_octas overflow".to_string()))?;
@@ -428,6 +467,13 @@ impl MoveWorker {
                     resource_tag,
                     value,
                 } => {
+                    if value.len() > 65_536 {
+                        return Err(StepErr::Revert("Move resource exceeds 64 KiB limit".into()));
+                    }
+                    let byte_cost = u64::try_from(value.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(25);
+                    charge_bgu(host, gas_used, byte_cost, cap)?;
                     let key = resource_state_key(&signer, resource_tag);
                     journal.write(host, ns, &key, value).map_err(map_host_err)?;
                 }
@@ -438,6 +484,13 @@ impl MoveWorker {
                     let val = args.get(*arg_index).ok_or_else(|| {
                         StepErr::Revert(format!("missing Move argument at index {arg_index}"))
                     })?;
+                    if val.len() > 65_536 {
+                        return Err(StepErr::Revert("Move resource exceeds 64 KiB limit".into()));
+                    }
+                    let byte_cost = u64::try_from(val.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(25);
+                    charge_bgu(host, gas_used, byte_cost, cap)?;
                     let key = resource_state_key(&signer, resource_tag);
                     journal.write(host, ns, &key, val).map_err(map_host_err)?;
                 }
@@ -453,6 +506,11 @@ impl MoveWorker {
                         .unwrap_or_default();
                 }
                 MoveOp::TransferOctas { recipient, octas } => {
+                    if *recipient == [0u8; 32] {
+                        return Err(StepErr::Revert(
+                            "Move transfer recipient cannot be zero".into(),
+                        ));
+                    }
                     if *octas > 0 {
                         let attos = u128::from(*octas).saturating_mul(ATTO_PER_OCTA);
                         host.bud_transfer(
@@ -473,7 +531,10 @@ impl MoveWorker {
                     let to_ee = EeId(*target_ee);
                     let target_id = EeIdentity::new(to_ee, target.clone())
                         .map_err(|e| StepErr::Revert(e.to_string()))?;
-                    let value_attos = u128::from(*value_octas).saturating_mul(ATTO_PER_OCTA);
+                    let value_attos = u128::from(*value_octas)
+                        .checked_mul(ATTO_PER_OCTA)
+                        .ok_or_else(|| StepErr::Revert("value_octas overflow".to_string()))?;
+                    let sub_cap = (*gas_bgu).min(cap.saturating_sub(*gas_used));
                     let resp = host
                         .universal_call(UniversalCall {
                             from: move_identity(signer),
@@ -481,14 +542,11 @@ impl MoveWorker {
                             target: target_id,
                             value: BudAmount(value_attos),
                             input: input.clone(),
-                            gas_limit: *gas_bgu,
+                            gas_limit: sub_cap,
                             is_static: false,
                         })
                         .map_err(map_host_err)?;
-                    *gas_used = gas_used.saturating_add(resp.gas_used);
-                    if *gas_used > cap {
-                        return Err(StepErr::OutOfGas);
-                    }
+                    charge_bgu(host, gas_used, resp.gas_used, cap)?;
                     last_ret = bcs_encode_bool_and_bytes(resp.success, &resp.output);
                 }
                 MoveOp::EmitEvent {
@@ -916,12 +974,22 @@ impl ExecutionEnvironment for MoveWorker {
                         message: format!("view function {module_name}::{function_name} not found"),
                     })?;
                 let mut out = Vec::new();
+                let mut host_reads = 0usize;
                 for op in &func.code {
                     match op {
                         MoveOp::ReadResource {
                             owner,
                             resource_tag,
                         } => {
+                            host_reads = host_reads.saturating_add(1);
+                            if host_reads > MAX_VIEW_HOST_READS {
+                                return Err(EeRefusal {
+                                    code: RefusalCode::Denied,
+                                    message: format!(
+                                        "view function exceeds {MAX_VIEW_HOST_READS} host reads"
+                                    ),
+                                });
+                            }
                             let target_owner = owner.unwrap_or(module_address);
                             let rkey = resource_state_key(&target_owner, resource_tag);
                             out = host
@@ -1241,5 +1309,161 @@ mod tests {
             panic!("join");
         };
         assert!(srv.is_ok());
+    }
+
+    #[test]
+    fn move_universal_call_refuses_bad_arity_oversized_ee_byte_zero_gas_and_noncanonical_bcs() {
+        let mut worker = MoveWorker::new();
+        let mut host = MemoryHost::new(2_000_000);
+
+        // Non-canonical ULEB128 (`0x80, 0x00` for len 0) and u32 overflow must fail decode_bcs_bytes.
+        assert!(
+            decode_bcs_bytes(&[0x80, 0x00], "noncanonical").is_err(),
+            "non-canonical trailing-zero ULEB128 must be refused"
+        );
+        assert!(
+            decode_bcs_bytes(&[0x80, 0x80, 0x80, 0x80, 0x10], "u32_overflow").is_err(),
+            "5th ULEB128 byte overflowing u32 must be refused"
+        );
+
+        // Multi-byte `ee` arg (`vec![1, 2]`), trailing 6th arg, and `gas_bgu == 0` must revert.
+        for bad_args in [
+            vec![
+                vec![EeId::EVM.0, 0x99],
+                vec![0xAA; 20],
+                vec![0x01],
+                0u64.to_le_bytes().to_vec(),
+                50_000u64.to_le_bytes().to_vec(),
+            ],
+            vec![
+                vec![EeId::EVM.0],
+                vec![0xAA; 20],
+                vec![0x01],
+                0u64.to_le_bytes().to_vec(),
+                0u64.to_le_bytes().to_vec(),
+            ],
+            vec![
+                vec![EeId::EVM.0],
+                vec![0xAA; 20],
+                vec![0x01],
+                0u64.to_le_bytes().to_vec(),
+                50_000u64.to_le_bytes().to_vec(),
+                vec![0xFF],
+            ],
+        ] {
+            let payload = MovePayload::EntryFunction {
+                module_address: FRAMEWORK_ADDRESS,
+                module_name: "budlum_universal".to_string(),
+                function_name: "call".to_string(),
+                ty_args: Vec::new(),
+                args: bad_args,
+            };
+            let input = serde_json::to_vec(&payload).expect("serialize");
+            let res = worker
+                .execute(
+                    &sample_ctx(),
+                    &make_call([0x44u8; 32], FRAMEWORK_ADDRESS, input),
+                    &mut host,
+                )
+                .expect("execute");
+            assert_eq!(res.status, OutcomeStatus::Revert);
+        }
+    }
+
+    #[test]
+    fn script_universal_call_caps_sub_gas_and_charges_host_meter() {
+        let mut worker = MoveWorker::new();
+        let mut host = MemoryHost::new(5_000).with_universal_handler(Box::new(|ucall| {
+            // 5_000 total cap minus 100 BGU step cost leaves 4_900 BGU max for child call.
+            assert_eq!(ucall.gas_limit, 4_900);
+            Ok(UniversalResult {
+                success: true,
+                output: vec![0x42],
+                gas_used: 3_000,
+            })
+        }));
+        let Ok(input) = serde_json::to_vec(&MovePayload::Script {
+            ops: vec![MoveOp::UniversalCall {
+                target_ee: EeId::EVM.0,
+                target: vec![0xAA; 20],
+                input: Vec::new(),
+                value_octas: 0,
+                gas_bgu: 999_999,
+            }],
+            args: Vec::new(),
+        }) else {
+            panic!("serialize script");
+        };
+        let mut call = make_call([0x77u8; 32], [0x77u8; 32], input);
+        call.gas_limit = 5_000;
+        let Ok(res) = worker.execute(&sample_ctx(), &call, &mut host) else {
+            panic!("execute script");
+        };
+        assert_eq!(res.status, OutcomeStatus::Success);
+        assert_eq!(res.gas_used, 3_100);
+        assert_eq!(host.gas_charged, 3_100);
+    }
+
+    #[test]
+    fn view_query_and_bcs_decoder_reject_unbounded_steps_and_non_canonical_uleb128() {
+        assert!(
+            decode_bcs_bytes(&[0x80, 0x00], "vec").is_err(),
+            "non-canonical ULEB128 with trailing zero byte must be rejected"
+        );
+
+        let mut worker = MoveWorker::new();
+        let mut host = MemoryHost::new(20_000_000);
+        let ctx = sample_ctx();
+        let publisher = [0x88u8; 32];
+        let module = CompiledMoveModule {
+            address: publisher,
+            name: "runaway".to_string(),
+            functions: vec![MoveFunctionDef {
+                name: "spin".to_string(),
+                is_entry: false,
+                is_view: true,
+                code: vec![
+                    MoveOp::ReadResource {
+                        owner: Some(publisher),
+                        resource_tag: "0x88::runaway::R".to_string(),
+                    };
+                    MAX_VIEW_HOST_READS + 1
+                ],
+            }],
+        };
+        let Ok(raw_mod) = encode_move_module(&module) else {
+            panic!("encode");
+        };
+        let Ok(pub_input) = serde_json::to_vec(&MovePayload::PublishPackage {
+            metadata_serialized: Vec::new(),
+            modules: vec![raw_mod],
+        }) else {
+            panic!("serialize publish");
+        };
+        let mut pub_call = make_call(publisher, publisher, pub_input);
+        pub_call.gas_limit = 20_000_000;
+        let Ok(pub_res) = worker.execute(&ctx, &pub_call, &mut host) else {
+            panic!("publish");
+        };
+        assert_eq!(pub_res.status, OutcomeStatus::Success);
+
+        let Ok(q_bytes) = serde_json::to_vec(&MoveQuery::View {
+            module_address: publisher,
+            module_name: "runaway".to_string(),
+            function_name: "spin".to_string(),
+            ty_args: Vec::new(),
+            args: Vec::new(),
+        }) else {
+            panic!("serialize view");
+        };
+        let q_res = worker.query(
+            &ctx,
+            &EeQuery {
+                target: move_identity(publisher),
+                input: q_bytes,
+            },
+            &host,
+        );
+        assert!(q_res.is_err(), "oversized #[view] op list must be rejected");
     }
 }

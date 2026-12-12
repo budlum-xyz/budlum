@@ -202,12 +202,31 @@ pub fn decode_sui_package_bundle(raw: &[u8]) -> Result<Vec<SuiCompiledModule>, E
     let body = raw.get(4..).unwrap_or_default();
     let mods: Vec<SuiCompiledModule> = serde_json::from_slice(body)
         .map_err(|e| ee_bad_code(format!("bad Sui module bundle: {e}")))?;
-    if mods.is_empty() {
-        return Err(ee_bad_code("empty Sui package".into()));
+    if mods.is_empty() || mods.len() > 256 {
+        return Err(ee_bad_code("invalid Sui package module count".into()));
     }
-    for m in &mods {
-        if m.name.is_empty() || m.exported_functions.is_empty() {
-            return Err(ee_bad_code("empty module or function table".into()));
+    for (idx, m) in mods.iter().enumerate() {
+        if m.name.is_empty()
+            || m.exported_functions.is_empty()
+            || m.exported_functions.len() > 1_024
+        {
+            return Err(ee_bad_code(
+                "empty or oversized module/function table".into(),
+            ));
+        }
+        if mods[(idx + 1)..].iter().any(|other| other.name == m.name) {
+            return Err(ee_bad_code("duplicate Sui module name in package".into()));
+        }
+        for (f_idx, fn_name) in m.exported_functions.iter().enumerate() {
+            if fn_name.is_empty()
+                || m.exported_functions[(f_idx + 1)..]
+                    .iter()
+                    .any(|other| other == fn_name)
+            {
+                return Err(ee_bad_code(
+                    "empty or duplicate Sui exported function".into(),
+                ));
+            }
         }
     }
     Ok(mods)
@@ -677,13 +696,26 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         object_ids,
                         recipient,
                     } => {
+                        if *recipient == [0u8; 32] {
+                            return Err(ee_reverted(
+                                b"TransferObjects recipient cannot be zero".to_vec(),
+                                gas_used,
+                            ));
+                        }
                         if object_ids.len() > MAX_SUI_BATCH_ITEMS {
                             return Err(ee_reverted(
                                 b"TransferObjects exceeds max batch size".to_vec(),
                                 gas_used,
                             ));
                         }
+                        let mut seen_xfer = std::collections::BTreeSet::new();
                         for oid in object_ids {
+                            if !seen_xfer.insert(*oid) {
+                                return Err(ee_reverted(
+                                    b"duplicate object_id in TransferObjects".to_vec(),
+                                    gas_used,
+                                ));
+                            }
                             if charge_gas(&mut gas_used, call.gas_limit, SUI_CMD_STEP_BGU, host)
                                 .is_err()
                             {
@@ -755,9 +787,37 @@ impl ExecutionEnvironment for MoveSuiWorker {
                                 gas_used,
                             ));
                         }
+                        if shared_inputs.len() > MAX_SUI_BATCH_ITEMS {
+                            return Err(ee_reverted(
+                                b"MoveCall shared_inputs exceeds max batch size".to_vec(),
+                                gas_used,
+                            ));
+                        }
+                        if shared_inputs.len() > MAX_SUI_BATCH_ITEMS {
+                            return Err(ee_reverted(
+                                b"MoveCall shared_inputs exceeds max batch size".to_vec(),
+                                gas_used,
+                            ));
+                        }
+                        let mut seen_shared = std::collections::BTreeSet::new();
+                        for sid in shared_inputs {
+                            if !seen_shared.insert(*sid) {
+                                return Err(ee_reverted(
+                                    b"duplicate mutable shared_input in MoveCall".to_vec(),
+                                    gas_used,
+                                ));
+                            }
+                        }
                         let package_prefix = format!("0x{}::", hex::encode(package_id));
                         let mut lamport_ver: u64 = 1;
+                        let mut seen_shared = std::collections::BTreeSet::new();
                         for sid in shared_inputs {
+                            if !seen_shared.insert(*sid) {
+                                return Err(ee_reverted(
+                                    b"duplicate shared input in MoveCall".to_vec(),
+                                    gas_used,
+                                ));
+                            }
                             let Ok(Some(mut sh)) = read_sui_object(host, sid) else {
                                 return Err(ee_reverted(
                                     b"shared input missing".to_vec(),
@@ -849,6 +909,19 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         value_mist,
                         gas_limit,
                     } => {
+                        if target.is_empty() {
+                            return Err(ee_reverted(
+                                b"invalid bridge target identity".to_vec(),
+                                gas_used,
+                            ));
+                        }
+                        let Ok(target_id) = EeIdentity::new(EeId(*target_ee), target.clone())
+                        else {
+                            return Err(ee_reverted(
+                                b"invalid bridge target identity".to_vec(),
+                                gas_used,
+                            ));
+                        };
                         let sub_cap = (*gas_limit).min(call.gas_limit.saturating_sub(gas_used));
                         let Some(attos) = u128::from(*value_mist).checked_mul(ATTO_PER_MIST) else {
                             return Err(ee_reverted(b"bridge value overflow".to_vec(), gas_used));
@@ -856,16 +929,16 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         let res = match host.universal_call(UniversalCall {
                             from: call.caller.clone(),
                             to_ee: EeId(*target_ee),
-                            target: EeIdentity {
-                                ee: EeId(*target_ee),
-                                id: target.clone(),
-                            },
+                            target: target_id,
                             value: BudAmount(attos),
                             input: input.clone(),
                             gas_limit: sub_cap,
                             is_static: false,
                         }) {
                             Ok(r) => r,
+                            Err(budlum_uel_abi::HostError::OutOfGas) => {
+                                return Err(ee_out_of_gas(call.gas_limit));
+                            }
                             Err(_) => {
                                 return Err(ee_reverted(
                                     b"universal_call failed".to_vec(),
@@ -1734,6 +1807,108 @@ mod tests {
         assert_eq!(
             last_log.emitter.id, owner.id,
             "MoveCall log emitter must be the calling sender, not the caller-named package"
+        );
+    }
+
+    #[test]
+    fn move_sui_caps_shared_inputs_and_validates_bridge_target_identity() {
+        let mut worker = MoveSuiWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(200_000_000);
+        let owner = publisher();
+        let (pkg, _) = publish(&mut worker, &mut host, &owner, "counter", 0xC0);
+        let shared_id = create_shared(&mut worker, &mut host, &owner, pkg, vec![1], 0xC1);
+
+        // 1a. Duplicate mutable shared_inputs (&mut aliasing) in a single MoveCall must revert.
+        let alias_attack = run(
+            &mut worker,
+            &mut host,
+            &owner,
+            vec![call(pkg, "counter", vec![shared_id, shared_id], vec![0x01])],
+            0xC2,
+        );
+        assert_eq!(
+            alias_attack.status,
+            OutcomeStatus::Revert,
+            "MoveCall must reject duplicate mutable shared_input object references"
+        );
+        assert_eq!(
+            alias_attack.output,
+            b"duplicate mutable shared_input in MoveCall"
+        );
+
+        // 1b. MoveCall with >MAX_SUI_BATCH_ITEMS shared_inputs must revert immediately.
+        let flood = run(
+            &mut worker,
+            &mut host,
+            &owner,
+            vec![call(
+                pkg,
+                "counter",
+                vec![shared_id; MAX_SUI_BATCH_ITEMS + 1],
+                vec![0x01],
+            )],
+            0xC4,
+        );
+        assert_eq!(
+            flood.status,
+            OutcomeStatus::Revert,
+            "MoveCall must reject shared_inputs exceeding MAX_SUI_BATCH_ITEMS"
+        );
+        assert_eq!(
+            flood.output,
+            b"MoveCall shared_inputs exceeds max batch size"
+        );
+
+        // 2. UniversalBridgeCall with empty target identity must revert via EeIdentity::new.
+        let bad_bridge = run(
+            &mut worker,
+            &mut host,
+            &owner,
+            vec![SuiPtbCommand::UniversalBridgeCall {
+                target_ee: EeId::EVM.0,
+                target: Vec::new(),
+                input: Vec::new(),
+                value_mist: 0,
+                gas_limit: 10_000,
+            }],
+            0xC3,
+        );
+        assert_eq!(
+            bad_bridge.status,
+            OutcomeStatus::Revert,
+            "UniversalBridgeCall must reject empty target identity before dispatching"
+        );
+    }
+
+    #[test]
+    fn sui_package_rejects_duplicate_modules_and_duplicate_or_empty_exports() {
+        let dup_mod = encode_sui_package_bundle(&[
+            SuiCompiledModule {
+                name: "counter".into(),
+                exported_functions: vec!["inc".into()],
+                bytecode: vec![1],
+            },
+            SuiCompiledModule {
+                name: "counter".into(),
+                exported_functions: vec!["dec".into()],
+                bytecode: vec![2],
+            },
+        ])
+        .unwrap();
+        assert!(
+            decode_sui_package_bundle(&dup_mod).is_err(),
+            "duplicate Sui module names in one package must be refused"
+        );
+
+        let dup_fn = encode_sui_package_bundle(&[SuiCompiledModule {
+            name: "counter".into(),
+            exported_functions: vec!["inc".into(), "inc".into()],
+            bytecode: vec![1],
+        }])
+        .unwrap();
+        assert!(
+            decode_sui_package_bundle(&dup_fn).is_err(),
+            "duplicate exported function names in Sui module must be refused"
         );
     }
 }

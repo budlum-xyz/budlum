@@ -129,10 +129,29 @@ pub fn decode_tvm_blob(bytes: &[u8]) -> Result<TvmContract, EeRefusal> {
             message: String::from("TVM blob missing TVM\\0 header"),
         });
     };
-    serde_json::from_slice(rest).map_err(|e| EeRefusal {
+    let contract: TvmContract = serde_json::from_slice(rest).map_err(|e| EeRefusal {
         code: RefusalCode::InvalidCode,
         message: format!("invalid TVM cell package: {e}"),
-    })
+    })?;
+    if contract.init.len() > 16_384 || contract.handlers.len() > 512 {
+        return Err(EeRefusal {
+            code: RefusalCode::TooLarge,
+            message: String::from("TVM contract exceeds handler/instruction bounds"),
+        });
+    }
+    for (idx, h) in contract.handlers.iter().enumerate() {
+        if h.body.len() > 16_384
+            || contract.handlers[(idx + 1)..]
+                .iter()
+                .any(|other| other.op == h.op)
+        {
+            return Err(EeRefusal {
+                code: RefusalCode::InvalidCode,
+                message: String::from("duplicate or oversized TVM op handler"),
+            });
+        }
+    }
+    Ok(contract)
 }
 
 fn code_key(addr32: &[u8; 32]) -> Vec<u8> {
@@ -184,6 +203,17 @@ struct TvmScope<'a> {
     gas_limit: u64,
 }
 
+/// Maximum TVM evaluation stack depth per call.
+const MAX_TVM_STACK_ITEMS: usize = 1_000;
+
+fn push_tvm_stack(stack: &mut Vec<i128>, val: i128) -> Result<(), Vec<u8>> {
+    if stack.len() >= MAX_TVM_STACK_ITEMS {
+        return Err(b"TVM stack overflow".to_vec());
+    }
+    stack.push(val);
+    Ok(())
+}
+
 fn run_tvm_body(
     scope: &TvmScope<'_>,
     insns: &[TvmInsn],
@@ -201,12 +231,12 @@ fn run_tvm_body(
         }
         *gas_used = next;
         match insn {
-            TvmInsn::PushInt(v) => stack.push(*v),
+            TvmInsn::PushInt(v) => push_tvm_stack(&mut stack, *v)?,
             TvmInsn::PushMsgWord(idx) => {
                 let Some(v) = args.get(*idx) else {
                     return Err(b"TVM msg underflow".to_vec());
                 };
-                stack.push(*v);
+                push_tvm_stack(&mut stack, *v)?;
             }
             TvmInsn::Add => {
                 let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
@@ -250,7 +280,11 @@ fn run_tvm_body(
                 }
             }
             TvmInsn::ThrowUnlessOwner(code) => {
-                let owner = host.read(scope.ns, &owner_key(scope.addr32)).ok().flatten();
+                let owner = match host.read(scope.ns, &owner_key(scope.addr32)) {
+                    Ok(v) => v,
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
+                    Err(_) => return Err(b"TVM owner read failed".to_vec()),
+                };
                 if owner.as_deref() != Some(scope.caller) {
                     return Err(format!("TVM_EXIT_{code}").into_bytes());
                 }
@@ -272,7 +306,7 @@ fn run_tvm_body(
                     Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
                     Err(_) => return Err(b"TVM c4 read failed".to_vec()),
                 };
-                stack.push(raw);
+                push_tvm_stack(&mut stack, raw)?;
             }
             TvmInsn::StoreC4Word { key } => {
                 let Some(val) = stack.pop() else {
@@ -301,7 +335,7 @@ fn run_tvm_body(
                 if let Some(src) = d.get(..16) {
                     head.copy_from_slice(src);
                 }
-                stack.push(i128::from_le_bytes(head));
+                push_tvm_stack(&mut stack, i128::from_le_bytes(head))?;
             }
             TvmInsn::EmitExtOut { topic } => {
                 let top = stack.last().copied().unwrap_or(0);
@@ -419,6 +453,17 @@ impl ExecutionEnvironment for TvmWorker {
                     gas_used,
                 });
             };
+            let publish_gas = u64::try_from(call.input.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(publish_gas);
+            if gas_used > call.gas_limit || host.charge(publish_gas).is_err() {
+                return Ok(EeOutcome {
+                    status: OutcomeStatus::OutOfGas,
+                    output: Vec::new(),
+                    gas_used: call.gas_limit,
+                });
+            }
             let addr = derive_tvm_addr(&call.caller.id, &call.tx_hash);
             match host.read(&ns, &code_key(&addr)) {
                 Ok(Some(_)) => {
@@ -519,6 +564,17 @@ impl ExecutionEnvironment for TvmWorker {
                     gas_used,
                 });
             };
+            let load_gas = u64::try_from(blob.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(load_gas);
+            if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+                return Ok(EeOutcome {
+                    status: OutcomeStatus::OutOfGas,
+                    output: Vec::new(),
+                    gas_used: call.gas_limit,
+                });
+            }
             let Ok(contract) = decode_tvm_blob(&blob) else {
                 return Ok(EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -1078,6 +1134,118 @@ mod tests {
             dep_res.status,
             OutcomeStatus::Revert,
             "TVM Deploy must fail closed on code: host.read error"
+        );
+    }
+
+    #[test]
+    fn tvm_deploy_and_call_meter_per_byte_blob_bytes() {
+        let mut worker = TvmWorker::with_activation_height(Some(0));
+        let contract = TvmContract {
+            init: vec![TvmInsn::PushInt(7); 80],
+            handlers: vec![TvmMethod {
+                op: 1,
+                body: vec![TvmInsn::PushInt(9), TvmInsn::AcceptRetTop],
+            }],
+        };
+        let Ok(blob) = encode_tvm_blob(&contract) else {
+            panic!("encode tvm");
+        };
+        let expected_base = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::TVM, vec![0xA7; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+
+        let Ok(low_deploy) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob.clone(),
+                gas_limit: expected_base - 1,
+                depth: 0,
+                tx_hash: [0xE1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low deploy");
+        };
+        assert_eq!(
+            low_deploy.status,
+            OutcomeStatus::OutOfGas,
+            "TVM Deploy must charge per-byte publication gas"
+        );
+
+        let Ok(dep_ok) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob,
+                gas_limit: expected_base + 50_000,
+                depth: 0,
+                tx_hash: [0xE2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy ok");
+        };
+        assert_eq!(dep_ok.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::TVM, dep_ok.output) else {
+            panic!("target");
+        };
+        let Ok(msg) = serde_json::to_vec(&TvmInternalMsg {
+            op: 1,
+            args: Vec::new(),
+        }) else {
+            panic!("msg");
+        };
+        let Ok(low_call) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: msg,
+                gas_limit: expected_base - 1,
+                depth: 0,
+                tx_hash: [0xE3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low call");
+        };
+        assert_eq!(
+            low_call.status,
+            OutcomeStatus::OutOfGas,
+            "TVM Call must meter stored contract reload bytes"
+        );
+    }
+
+    #[test]
+    fn tvm_blob_rejects_duplicate_op_handlers() {
+        let dup = encode_tvm_blob(&TvmContract {
+            init: Vec::new(),
+            handlers: vec![
+                TvmMethod {
+                    op: 0x10,
+                    body: vec![TvmInsn::PushInt(1)],
+                },
+                TvmMethod {
+                    op: 0x10,
+                    body: vec![TvmInsn::PushInt(2)],
+                },
+            ],
+        })
+        .unwrap();
+        assert!(
+            decode_tvm_blob(&dup).is_err(),
+            "duplicate TVM 32-bit op handlers must be refused"
         );
     }
 }

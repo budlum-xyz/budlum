@@ -21,6 +21,17 @@ pub const SYSCALL_UNIVERSAL_CALL: i32 = 0x40;
 const MAX_CODE_BYTES: usize = 1024 * 1024;
 const WORKER_VM_MEMORY_BYTES: usize = 8192;
 const MAX_SLOTS_PER_CALL: usize = 256;
+const OWNER_KEY_PREFIX: &[u8] = b"owner:";
+
+fn validate_target_id(id: &[u8]) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("empty BudZero target id");
+    }
+    if id.starts_with(OWNER_KEY_PREFIX) {
+        return Err("reserved BudZero owner key prefix");
+    }
+    Ok(())
+}
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -94,17 +105,26 @@ fn parse_call_payload(mut cur: &[u8]) -> Result<ParsedCallPayload, String> {
         return Err("declared slot limit exceeded".into());
     }
     let mut declared = Vec::with_capacity(decl_count);
+    let mut seen_decl = std::collections::BTreeSet::new();
     for _ in 0..decl_count {
-        declared.push(take_u64(&mut cur)?);
+        let s = take_u64(&mut cur)?;
+        if !seen_decl.insert(s) {
+            return Err("duplicate declared slot in call payload".into());
+        }
+        declared.push(s);
     }
     let input_count = take_u32(&mut cur)? as usize;
     if input_count > MAX_SLOTS_PER_CALL {
         return Err("input slot limit exceeded".into());
     }
     let mut pairs = Vec::with_capacity(input_count);
+    let mut seen_input = std::collections::BTreeSet::new();
     for _ in 0..input_count {
         let s = take_u64(&mut cur)?;
         let v = take_u64(&mut cur)?;
+        if !seen_input.insert(s) {
+            return Err("duplicate input slot in call payload".into());
+        }
         pairs.push((s, v));
     }
     if !cur.is_empty() {
@@ -197,6 +217,24 @@ impl ExecutionEnvironment for BudZeroWorker {
                 gas_used: 0,
             });
         };
+        if call.caller.id.is_empty()
+            || call.target.id.is_empty()
+            || call.target.id.starts_with(b"owner:")
+        {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"invalid BudZero caller or reserved target prefix".to_vec(),
+                gas_used: 0,
+            });
+        }
+
+        if let Err(msg) = validate_target_id(&call.target.id) {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: msg.as_bytes().to_vec(),
+                gas_used: 0,
+            });
+        }
 
         match call.kind {
             EeCallKind::Deploy => {
@@ -221,12 +259,29 @@ impl ExecutionEnvironment for BudZeroWorker {
                         gas_used: call.gas_limit,
                     });
                 }
-                if matches!(host.read(&prog_ns, &call.target.id), Ok(Some(_))) {
-                    return Ok(EeOutcome {
-                        status: OutcomeStatus::Revert,
-                        output: b"program already deployed".to_vec(),
-                        gas_used: 0,
-                    });
+                match host.read(&prog_ns, &call.target.id) {
+                    Ok(Some(_)) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"program already deployed".to_vec(),
+                            gas_used: deploy_gas,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(HostError::OutOfGas) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::OutOfGas,
+                            output: Vec::new(),
+                            gas_used: call.gas_limit,
+                        });
+                    }
+                    Err(_) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"program existence check failed".to_vec(),
+                            gas_used: deploy_gas,
+                        });
+                    }
                 }
                 let Ok(cp) = host.checkpoint_begin() else {
                     return Ok(EeOutcome {
@@ -247,7 +302,13 @@ impl ExecutionEnvironment for BudZeroWorker {
                         .is_err()
                     || host.checkpoint_commit(cp).is_err()
                 {
-                    let _ = host.checkpoint_rollback(cp);
+                    host.checkpoint_rollback(cp).map_err(|_| EeFault {
+                        ee: EeId::BUDZERO,
+                        panic_digest: budlum_uel_abi::panic_digest(
+                            EeId::BUDZERO,
+                            "checkpoint rollback failed",
+                        ),
+                    })?;
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: Vec::new(),
@@ -261,12 +322,29 @@ impl ExecutionEnvironment for BudZeroWorker {
                 })
             }
             EeCallKind::Call => {
-                let Some(code_bytes) = host.read(&prog_ns, &call.target.id).ok().flatten() else {
-                    return Ok(EeOutcome {
-                        status: OutcomeStatus::Revert,
-                        output: b"program not found".to_vec(),
-                        gas_used: 0,
-                    });
+                let code_bytes = match host.read(&prog_ns, &call.target.id) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"program not found".to_vec(),
+                            gas_used: 0,
+                        });
+                    }
+                    Err(HostError::OutOfGas) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::OutOfGas,
+                            output: Vec::new(),
+                            gas_used: call.gas_limit,
+                        });
+                    }
+                    Err(_) => {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"program read failed".to_vec(),
+                            gas_used: 0,
+                        });
+                    }
                 };
                 let Ok(program) = decode_gated(&code_bytes) else {
                     return Ok(EeOutcome {
@@ -420,11 +498,31 @@ impl ExecutionEnvironment for BudZeroWorker {
 
                 let mut ucall_gas = 0u64;
                 if program_has_universal_syscall(&program) {
-                    let is_owner_or_self = call.caller.id == call.target.id
-                        || matches!(
-                            host.read(&prog_ns, &[b"owner:", call.target.id.as_slice()].concat()),
-                            Ok(Some(ref owner)) if owner.as_slice() == call.caller.id.as_slice()
-                        );
+                    let is_owner_or_self = if call.caller.id == call.target.id {
+                        true
+                    } else {
+                        match host.read(&prog_ns, &[b"owner:", call.target.id.as_slice()].concat())
+                        {
+                            Ok(Some(owner)) => owner.as_slice() == call.caller.id.as_slice(),
+                            Ok(None) => false,
+                            Err(HostError::OutOfGas) => {
+                                let _ = host.checkpoint_rollback(call_cp);
+                                return Ok(EeOutcome {
+                                    status: OutcomeStatus::OutOfGas,
+                                    output: Vec::new(),
+                                    gas_used: call.gas_limit,
+                                });
+                            }
+                            Err(_) => {
+                                let _ = host.checkpoint_rollback(call_cp);
+                                return Ok(EeOutcome {
+                                    status: OutcomeStatus::Revert,
+                                    output: b"owner read failed".to_vec(),
+                                    gas_used: 0,
+                                });
+                            }
+                        }
+                    };
                     if !is_owner_or_self {
                         let _ = host.checkpoint_rollback(call_cp);
                         return Ok(EeOutcome {
@@ -439,19 +537,33 @@ impl ExecutionEnvironment for BudZeroWorker {
                     let req_gas = vm.storage.get(&0x4001).copied().unwrap_or(call.gas_limit);
                     let val_lo = u128::from(vm.storage.get(&0x4002).copied().unwrap_or(0));
                     let val_hi = u128::from(vm.storage.get(&0x4003).copied().unwrap_or(0));
+                    let value_attos = (val_hi << 64) | val_lo;
+                    if is_static && value_attos != 0 {
+                        let _ = host.checkpoint_rollback(call_cp);
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"static budzero universal call cannot carry value".to_vec(),
+                            gas_used: 0,
+                        });
+                    }
                     let t_len = (vm.storage.get(&0x4004).copied().unwrap_or(0) as usize).min(64);
                     let i_len =
                         (vm.storage.get(&0x4005).copied().unwrap_or(0) as usize).min(16_384);
                     let target_bytes = read_packed_bytes(&vm.storage, 0x4010, t_len);
                     let input_bytes = read_packed_bytes(&vm.storage, 0x4100, i_len);
+                    let Ok(target_id) = EeIdentity::new(to_ee, target_bytes) else {
+                        let _ = host.checkpoint_rollback(call_cp);
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"invalid budzero universal target".to_vec(),
+                            gas_used: 0,
+                        });
+                    };
                     let ucall = UniversalCall {
                         from: call.target.clone(),
                         to_ee,
-                        target: EeIdentity {
-                            ee: to_ee,
-                            id: target_bytes,
-                        },
-                        value: BudAmount((val_hi << 64) | val_lo),
+                        target: target_id,
+                        value: BudAmount(value_attos),
                         input: input_bytes,
                         gas_limit: req_gas.min(call.gas_limit),
                         is_static,
@@ -459,6 +571,7 @@ impl ExecutionEnvironment for BudZeroWorker {
                     match host.universal_call(ucall) {
                         Ok(ures) => {
                             ucall_gas = ures.gas_used;
+                            vm.gas_limit = call.gas_limit.saturating_sub(ucall_gas);
                             vm.storage.insert(0x4006, u64::from(ures.success));
                         }
                         Err(HostError::OutOfGas) => {
@@ -482,7 +595,7 @@ impl ExecutionEnvironment for BudZeroWorker {
 
                 let receipt = vm.run_receipt(&program);
                 let total_gas = receipt.gas_used.saturating_add(ucall_gas);
-                if host.charge(total_gas).is_err() {
+                if total_gas > call.gas_limit || host.charge(total_gas).is_err() {
                     let _ = host.checkpoint_rollback(call_cp);
                     return Ok(EeOutcome {
                         status: OutcomeStatus::OutOfGas,
@@ -562,6 +675,10 @@ impl ExecutionEnvironment for BudZeroWorker {
         q: &EeQuery,
         host: &dyn HostRead,
     ) -> Result<Vec<u8>, EeRefusal> {
+        validate_target_id(&q.target.id).map_err(|message| EeRefusal {
+            code: RefusalCode::InvalidCode,
+            message: message.into(),
+        })?;
         let prog_ns = Namespace::new(NS_BUDZERO_PROGRAM).map_err(|e| EeRefusal {
             code: RefusalCode::InvalidCode,
             message: e.to_string(),
@@ -1405,5 +1522,208 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert_eq!(ok.gas_used, expected_gas);
+    }
+
+    #[test]
+    fn owner_prefix_target_collision_and_duplicate_declared_slots_are_rejected() {
+        let mut fx = Fixture::new();
+        // Caller ID of 32 zero bytes is simultaneously valid 4-word `Opcode::Halt` bytecode!
+        let zero_caller = EeIdentity {
+            ee: EeId::BUDZERO,
+            id: vec![0u8; 32],
+        };
+        let victim_target = EeIdentity {
+            ee: EeId::BUDZERO,
+            id: vec![0x55u8; 32],
+        };
+        let halt_code = bud_isa::Instruction {
+            opcode: bud_isa::Opcode::Halt,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode()
+        .to_le_bytes()
+        .to_vec();
+
+        let Ok(dep) = fx.worker.execute(
+            &fx.ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: zero_caller.clone(),
+                target: victim_target.clone(),
+                value: BudAmount(0),
+                input: halt_code.clone(),
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA1; 32],
+            },
+            &mut fx.host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+
+        // Forged target `b"owner:" ++ victim_target.id` must NOT execute the owner metadata as code!
+        let forged_owner_target = EeIdentity {
+            ee: EeId::BUDZERO,
+            id: [b"owner:".as_slice(), victim_target.id.as_slice()].concat(),
+        };
+        let Ok(forged_call) = fx.worker.execute(
+            &fx.ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: fx.caller.clone(),
+                target: forged_owner_target.clone(),
+                value: BudAmount(0),
+                input: Vec::new(),
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA2; 32],
+            },
+            &mut fx.host,
+        ) else {
+            panic!("forged call");
+        };
+        assert_eq!(forged_call.status, OutcomeStatus::Revert);
+
+        // Deploying at `b"owner:" ++ ...` must also be refused so owner records can never be clobbered.
+        let Ok(forged_dep) = fx.worker.execute(
+            &fx.ctx,
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: fx.caller.clone(),
+                target: forged_owner_target,
+                value: BudAmount(0),
+                input: halt_code,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA3; 32],
+            },
+            &mut fx.host,
+        ) else {
+            panic!("forged deploy");
+        };
+        assert_eq!(forged_dep.status, OutcomeStatus::Revert);
+
+        // Duplicate slots in `declared` must be rejected in both `execute` and `query`.
+        let dup_payload = encode_call_payload(&[7, 7], &[]);
+        let Ok(dup_exec) = fx.worker.execute(
+            &fx.ctx,
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: zero_caller,
+                target: victim_target.clone(),
+                value: BudAmount(0),
+                input: dup_payload.clone(),
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xA4; 32],
+            },
+            &mut fx.host,
+        ) else {
+            panic!("dup exec");
+        };
+        assert_eq!(dup_exec.status, OutcomeStatus::Revert);
+        assert!(fx
+            .worker
+            .query(
+                &fx.ctx,
+                &EeQuery {
+                    target: victim_target,
+                    input: dup_payload,
+                },
+                &fx.host,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn budzero_worker_prevents_owner_key_prefix_collision_and_accounts_duplicate_deploy_gas() {
+        let mut worker = BudZeroWorker;
+        let mut host = budlum_uel_abi::mock::MemoryHost::new(5_000_000);
+        let ctx = BlockContext {
+            chain_id: 45_262,
+            height: 1,
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let halt_code = Instruction {
+            opcode: Opcode::Halt,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode()
+        .to_le_bytes()
+        .to_vec();
+
+        // Deploying to reserved "owner:..." target id must be refused so no contract
+        // can collide with `owner:<victim>` metadata keys in NS_BUDZERO_PROGRAM.
+        let caller = EeIdentity::new(EeId::BUDZERO, vec![0x11; 32]).unwrap();
+        let reserved_target = EeIdentity::new(EeId::BUDZERO, b"owner:victim".to_vec()).unwrap();
+        let refused = worker
+            .execute(
+                &ctx,
+                &EeCall {
+                    kind: EeCallKind::Deploy,
+                    caller: caller.clone(),
+                    target: reserved_target,
+                    value: BudAmount(0),
+                    input: halt_code.clone(),
+                    gas_limit: 100_000,
+                    depth: 0,
+                    tx_hash: [0xA1; 32],
+                },
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(
+            refused.status,
+            OutcomeStatus::Revert,
+            "deploying to reserved owner: prefix target id must be refused"
+        );
+
+        // Duplicate deploy after charging deploy_gas must report deploy_gas, not 0.
+        let honest_target = EeIdentity::new(EeId::BUDZERO, vec![0x22; 32]).unwrap();
+        let first = worker
+            .execute(
+                &ctx,
+                &EeCall {
+                    kind: EeCallKind::Deploy,
+                    caller: caller.clone(),
+                    target: honest_target.clone(),
+                    value: BudAmount(0),
+                    input: halt_code.clone(),
+                    gas_limit: 100_000,
+                    depth: 0,
+                    tx_hash: [0xA2; 32],
+                },
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(first.status, OutcomeStatus::Success);
+        let dup = worker
+            .execute(
+                &ctx,
+                &EeCall {
+                    kind: EeCallKind::Deploy,
+                    caller,
+                    target: honest_target,
+                    value: BudAmount(0),
+                    input: halt_code,
+                    gas_limit: 100_000,
+                    depth: 0,
+                    tx_hash: [0xA3; 32],
+                },
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(dup.status, OutcomeStatus::Revert);
+        assert!(
+            dup.gas_used > 0,
+            "duplicate deploy must report charged deploy_gas"
+        );
     }
 }
