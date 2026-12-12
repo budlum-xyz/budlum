@@ -9,12 +9,7 @@
 // Security invariant: unverified RPC responses are NEVER rendered, and
 // decryption keys for Sealed B.U.D. objects NEVER leave the browser.
 
-import {
-  RESERVED_LABELS,
-  bnsVisualSkeleton,
-  detectConfusableBudName,
-  parseBnsHost
-} from "./bns_host.js";
+import { confusableRefusal, parseBnsHost } from "./bns_host.js";
 import { formatPaymentPrompt, parsePaymentRequestUri } from "./payment_uri.js";
 
 const statusEl = document.getElementById("status");
@@ -121,28 +116,11 @@ async function run() {
     "trustedNames"
   ]);
 
-  // A lookalike of a name the user trusts (skeleton or one edit away), or of
-  // a reserved protocol name (skeleton only: reserved labels are short and
-  // common, so an edit-distance match would refuse honest names).
-  let confusable = detectConfusableBudName(
-    hostResult.name,
-    Array.isArray(trustedNames) ? trustedNames : []
-  );
-  if (!confusable) {
-    const apexSkeleton = bnsVisualSkeleton(hostResult.apex);
-    const reserved = RESERVED_LABELS.find((label) => bnsVisualSkeleton(label) === apexSkeleton);
-    if (reserved) {
-      confusable = {
-        candidate: hostResult.name,
-        similarTo: reserved + ".bud",
-        reason: "visual_skeleton_match"
-      };
-    }
-  }
+  const confusable = confusableRefusal(hostResult.name, hostResult.apex, trustedNames);
   if (confusable) {
     showError(
-      "Warning: confusable .bud name detected",
-      `${confusable.candidate} closely resembles your trusted name ${confusable.similarTo} (${confusable.reason}). Verify the exact recipient before continuing.`
+      "Refused: confusable .bud name",
+      `${confusable.candidate} closely resembles ${confusable.similarTo} (${confusable.reason}), so it is not resolved. Type the exact name of the recipient you trust.`
     );
     return;
   }

@@ -7,6 +7,7 @@ import {
   isValidLabel,
   parseBnsHost,
   detectConfusableBudName,
+  confusableRefusal,
 } from "./bns_host.js";
 import {
   parsePaymentRequestUri,
@@ -107,4 +108,14 @@ test("canonical budlum:pay/v1 URI roundtrip and fail-closed rejections", () => {
   assert.equal(prompt.headline, "100000000 USDC");
   assert.equal(prompt.headline.includes("domain"), false);
   assert.equal(prompt.advancedDetails.targetDomain, "2");
+});
+
+test("the resolver refuses a lookalike of a trusted or reserved name and resolves an exact one", () => {
+  const trusted = ["paypal.bud"];
+  const refused = confusableRefusal("paypa1.bud", "paypa1", trusted);
+  assert.equal(refused?.similarTo, "paypal.bud");
+  const reserved = confusableRefusal("budlurn.bud", "budlurn", trusted);
+  assert.equal(reserved?.similarTo, "budlum.bud");
+  assert.equal(confusableRefusal("paypal.bud", "paypal", trusted), null);
+  assert.equal(confusableRefusal("coffee.bud", "coffee", "not a list"), null);
 });
