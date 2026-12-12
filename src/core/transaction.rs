@@ -2158,7 +2158,8 @@ impl Transaction {
             ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::SubmitFaultProof { .. }
-                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. },
+                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. }
+                | crate::cross_domain::external::ExternalDomainTx::ChallengeScheduledFork(_),
             ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2,
             TransactionType::ExternalDomain(_) => schedule.contract_call_gas * 2,
             // Registration validates the domain record and escrows a bond; a
@@ -4555,6 +4556,13 @@ fn encode_external_domain_tx(
             put_fixed(out, &domain.0);
             put_string(out, reason);
         }
+        // Tag 13: refutation of a fork waiting out its challenge window.
+        ExternalDomainTx::ChallengeScheduledFork(challenge) => {
+            put_u8(out, 13);
+            put_fixed(out, &challenge.domain.0);
+            encode_raw_evidence(&challenge.refuting_evidence, out);
+            put_fixed(out, challenge.challenger.as_bytes());
+        }
     }
 }
 
@@ -5947,6 +5955,50 @@ mod v29_signing_tests {
             reason: "b".to_string(),
         }));
         assert_ne!(a.signing_hash(), b.signing_hash(), "the reason is signed");
+    }
+
+    #[test]
+    fn a_fork_challenge_keeps_its_wire_tag_and_signs_every_field() {
+        use crate::cross_domain::external::{
+            AdapterId, DomainKey, ExternalDomainTx, RawConsensusEvidence, ScheduledForkChallenge,
+        };
+
+        let base = ScheduledForkChallenge {
+            domain: DomainKey([0x71; 32]),
+            refuting_evidence: RawConsensusEvidence {
+                adapter: AdapterId::from_name("eth"),
+                evidence_version: 2,
+                network: "sepolia".to_string(),
+                payload: vec![1, 2, 3, 4],
+                declared_height: 520,
+                declared_root: [0x82; 32],
+                submitter: test_addr_from_byte(3),
+            },
+            challenger: test_addr_from_byte(3),
+        };
+        let tx = ExternalDomainTx::ChallengeScheduledFork(Box::new(base.clone()));
+        let wire = bincode::serialize(&tx).expect("serializes");
+        assert_eq!(wire[..4], 13u32.to_le_bytes(), "bincode index");
+        let mut bytes = Vec::new();
+        encode_external_domain_tx(&tx, &mut bytes);
+        assert_eq!(bytes[0], 13, "signing preimage tag");
+
+        let hash = |c: ScheduledForkChallenge| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::ChallengeScheduledFork(Box::new(c)),
+            ))
+            .signing_hash()
+        };
+        let base_hash = hash(base.clone());
+        let mut other = base.clone();
+        other.domain = DomainKey([0x72; 32]);
+        assert_ne!(hash(other), base_hash, "the domain is signed");
+        let mut other = base.clone();
+        other.refuting_evidence.declared_height = 521;
+        assert_ne!(hash(other), base_hash, "the evidence is signed");
+        let mut other = base;
+        other.challenger = test_addr_from_byte(4);
+        assert_ne!(hash(other), base_hash, "the challenger is signed");
     }
 
     #[test]

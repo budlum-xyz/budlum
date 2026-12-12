@@ -444,6 +444,47 @@ impl AdapterSpec {
         }
     }
 
+    /// The canonical hard-fork activation heights this spec's network pins.
+    ///
+    /// A public Ethereum network forks at fixed epochs, so its Deneb
+    /// (evidence versions 2 and 4) and Electra (version 3) slots are part of
+    /// the adapter definition, not of anyone's say-so. A fork schedule may not
+    /// move a pinned version earlier than its slot, and a live-bonded prover
+    /// may queue the canonical transition when the registrant does not. Every
+    /// other network pins nothing.
+    #[must_use]
+    pub fn pinned_fork_schedule(&self) -> Vec<PinnedForkRule> {
+        const SLOTS_PER_EPOCH: u64 = 32;
+        let (deneb_epoch, electra_epoch) = match self {
+            Self::EthereumSync { network, .. } => match network.as_str() {
+                "mainnet" => (269_568, 364_032),
+                "sepolia" => (132_608, 222_464),
+                "holesky" => (29_696, 115_968),
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let rule = |evidence_version, epoch: u64| PinnedForkRule {
+            evidence_version,
+            activation_height: epoch * SLOTS_PER_EPOCH,
+        };
+        vec![
+            rule(2, deneb_epoch),
+            rule(3, electra_epoch),
+            rule(4, deneb_epoch),
+        ]
+    }
+
+    /// The pinned activation height of `evidence_version`, if this spec's
+    /// network pins one.
+    #[must_use]
+    pub fn pinned_fork_height(&self, evidence_version: u32) -> Option<u64> {
+        self.pinned_fork_schedule()
+            .into_iter()
+            .find(|rule| rule.evidence_version == evidence_version)
+            .map(|rule| rule.activation_height)
+    }
+
     /// Builds the live adapter. `bls` is the node's pairing implementation,
     /// injected so this module can be tested without curve arithmetic and so
     /// the spec stays serializable. `golden` is attached when the caller is
@@ -863,6 +904,10 @@ pub struct IntakeState {
     /// tombstone ledger, folded into [`Self::state_digest`].
     #[serde(default)]
     pub guard: IntakeGuard,
+    /// Evidence-format forks waiting out their challenge window before they
+    /// change a domain's version policy, folded into [`Self::state_digest`].
+    #[serde(default, with = "crate::core::map_keys")]
+    pub pending_fork_schedules: std::collections::BTreeMap<DomainKey, PendingForkSchedule>,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -1210,6 +1255,57 @@ pub enum IntakeError {
     InvalidContradiction { reason: String },
     #[error(transparent)]
     Guard(#[from] IntakeGuardError),
+    #[error(
+        "a fork to version {version} at height {requested_height} comes before the pinned activation height {pinned_height}"
+    )]
+    ForkViolatesPinnedSchedule {
+        version: u32,
+        requested_height: u64,
+        pinned_height: u64,
+    },
+    #[error("the domain already has a fork waiting out its challenge window")]
+    PendingForkAlreadyScheduled,
+    #[error("the domain has no fork open for challenge")]
+    NoPendingForkSchedule,
+    #[error("the fork challenge window closed at height {closed_at}")]
+    ForkChallengeWindowClosed { closed_at: u64 },
+    #[error("refused by the version policy: {0}")]
+    Fork(#[from] crate::cross_domain::external::versioning::ForkError),
+}
+
+/// How many Budlum blocks a scheduled fork waits before it changes the
+/// domain's version policy. Inside the window anyone may refute it.
+pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
+
+/// A canonical hard-fork activation an adapter definition pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedForkRule {
+    pub evidence_version: u32,
+    pub activation_height: u64,
+}
+
+/// An evidence-format fork queued by `ExternalDomainTx::ScheduleFork`,
+/// waiting out its challenge window before it reaches the version policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingForkSchedule {
+    pub proposer: Address,
+    pub old_version: u32,
+    pub new_version: u32,
+    pub fork_height: u64,
+    pub grace_heights: u64,
+    pub proposed_at_height: u64,
+    pub activates_at_height: u64,
+}
+
+/// A refutation of a pending fork: finality evidence of the outgoing version
+/// strictly past the claimed sunset height (`fork_height + grace_heights`),
+/// which shows the old format still finalizes where the proposer said it
+/// would not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledForkChallenge {
+    pub domain: DomainKey,
+    pub refuting_evidence: RawConsensusEvidence,
+    pub challenger: Address,
 }
 
 /// Verified receipt emitted by [`IntakeState::slash_on_contradiction`].
@@ -2109,6 +2205,7 @@ impl IntakeState {
     /// the same schedule everywhere, or the digests diverge.
     pub fn on_block_committed(&mut self, height: u64) {
         self.registry.set_height(height);
+        self.activate_matured_fork_schedules();
         self.quorum.sweep(height);
         self.guard.sweep(height);
     }
@@ -3079,6 +3176,221 @@ impl IntakeState {
         self.registry
             .set_version_policy(key, versions)
             .map_err(|e| e.to_string())
+    }
+
+    /// Queues an evidence-format fork for [`FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`]
+    /// Budlum blocks. The fork is checked now, against the version policy as
+    /// it stands and against the spec's pinned fork schedule, but the version
+    /// policy does not change until the window has passed unrefuted
+    /// ([`Self::activate_matured_fork_schedules`]). One fork per domain waits
+    /// at a time.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or non-serving domain, a fork already waiting, a fork the
+    /// version policy refuses, or a fork height before the network's pinned
+    /// activation height.
+    pub fn propose_fork_schedule(
+        &mut self,
+        key: &DomainKey,
+        proposer: Address,
+        (old_version, new_version): (u32, u32),
+        fork_height: u64,
+        grace_heights: u64,
+    ) -> Result<PendingForkSchedule, IntakeError> {
+        let (entry, _) = self.serving_entry(key)?;
+        if self.pending_fork_schedules.contains_key(key) {
+            return Err(IntakeError::PendingForkAlreadyScheduled);
+        }
+        if let Some(pinned_height) = entry.spec.pinned_fork_height(new_version) {
+            if fork_height < pinned_height {
+                return Err(IntakeError::ForkViolatesPinnedSchedule {
+                    version: new_version,
+                    requested_height: fork_height,
+                    pinned_height,
+                });
+            }
+        }
+        let Some(reg) = self.registry.domain(key) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        // A dry run: the fork lands only on a version the adapter itself
+        // accepts, and the same check runs again when the window closes.
+        let mut dry_run = reg.versions.clone();
+        dry_run.schedule_fork(
+            old_version,
+            new_version,
+            fork_height,
+            grace_heights,
+            &reg.record.descriptor.accepted_evidence_versions,
+        )?;
+        let proposed_at_height = self.registry.height();
+        let pending = PendingForkSchedule {
+            proposer,
+            old_version,
+            new_version,
+            fork_height,
+            grace_heights,
+            proposed_at_height,
+            activates_at_height: proposed_at_height
+                .saturating_add(FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS),
+        };
+        self.pending_fork_schedules.insert(*key, pending.clone());
+        Ok(pending)
+    }
+
+    /// Moves every pending fork whose challenge window has passed into its
+    /// domain's version policy. Driven by [`Self::on_block_committed`], so
+    /// every node promotes the same forks at the same height. A fork whose
+    /// domain stopped serving in the meantime, or that the version policy no
+    /// longer takes, is dropped rather than applied.
+    pub fn activate_matured_fork_schedules(&mut self) -> usize {
+        let height = self.registry.height();
+        let matured: Vec<DomainKey> = self
+            .pending_fork_schedules
+            .iter()
+            .filter(|(_, pending)| height >= pending.activates_at_height)
+            .map(|(key, _)| *key)
+            .collect();
+        let mut activated = 0usize;
+        for key in matured {
+            let Some(pending) = self.pending_fork_schedules.remove(&key) else {
+                continue;
+            };
+            let Some(reg) = self.registry.domain(&key) else {
+                continue;
+            };
+            if !reg.record.state.serves() {
+                continue;
+            }
+            let mut versions = reg.versions.clone();
+            if versions
+                .schedule_fork(
+                    pending.old_version,
+                    pending.new_version,
+                    pending.fork_height,
+                    pending.grace_heights,
+                    &reg.record.descriptor.accepted_evidence_versions,
+                )
+                .is_ok()
+                && self.set_version_policy(&key, versions).is_ok()
+            {
+                activated = activated.saturating_add(1);
+            }
+        }
+        activated
+    }
+
+    /// Refutes a pending fork inside its challenge window. The challenger
+    /// shows finality evidence of the outgoing version strictly past the
+    /// claimed sunset height, verified by the domain's own adapter. The fork
+    /// is cancelled, the proposer's bond is slashed, and the domain keeps
+    /// serving under the version policy it had.
+    ///
+    /// # Errors
+    ///
+    /// No pending fork, a closed window, a challenge by the proposer, evidence
+    /// of another domain or version, evidence at or below the sunset height,
+    /// or evidence the adapter refuses. A refusal leaves `self` unchanged.
+    pub fn challenge_scheduled_fork(
+        &mut self,
+        challenge: &ScheduledForkChallenge,
+        bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        let evidence = &challenge.refuting_evidence;
+        if evidence.submitter != challenge.challenger {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "refuting evidence submitter must match challenger".to_string(),
+            });
+        }
+        let Some(pending) = self.pending_fork_schedules.get(&challenge.domain).cloned() else {
+            return Err(IntakeError::NoPendingForkSchedule);
+        };
+        if challenge.challenger == pending.proposer || challenge.challenger == Address::zero() {
+            return Err(IntakeError::SelfChallengeForbidden);
+        }
+        let local_height = self.registry.height();
+        if local_height >= pending.activates_at_height {
+            return Err(IntakeError::ForkChallengeWindowClosed {
+                closed_at: pending.activates_at_height,
+            });
+        }
+        let Some(entry) = self.entries.get(&challenge.domain) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        if matches!(entry.spec, AdapterSpec::EthereumSync { .. }) && bls.is_none() {
+            return Err(IntakeError::MissingBlsVerifier);
+        }
+        if DomainKey::from_parts(&evidence.adapter, &evidence.network) != challenge.domain {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "refuting evidence names another domain".to_string(),
+            });
+        }
+        if evidence.evidence_version != pending.old_version {
+            return Err(IntakeError::InvalidContradiction {
+                reason: format!(
+                    "refuting evidence carries version {}, the outgoing version is {}",
+                    evidence.evidence_version, pending.old_version
+                ),
+            });
+        }
+        let Some(sunset_height) = pending.fork_height.checked_add(pending.grace_heights) else {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "the pending fork's sunset height overflows".to_string(),
+            });
+        };
+        if evidence.declared_height <= sunset_height {
+            return Err(IntakeError::InvalidContradiction {
+                reason: format!(
+                    "refuting evidence height {} does not exceed the claimed sunset height {sunset_height}",
+                    evidence.declared_height
+                ),
+            });
+        }
+        let Some(reg) = self.registry.domain(&challenge.domain) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        reg.versions
+            .gate(evidence.evidence_version, evidence.declared_height)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let adapter = entry.spec.build(bls, None);
+        let mut challenge_policy = entry.policy.clone();
+        challenge_policy.max_age = 0;
+        challenge_policy.require_declared_match = true;
+        let verified = adapter
+            .verify(evidence, &challenge_policy)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let evidence_bytes =
+            bincode::serialize(evidence).map_err(|e| IntakeError::InvalidContradiction {
+                reason: e.to_string(),
+            })?;
+        let digest = hash_fields_bytes(&[
+            b"BDLM_FORK_SCHEDULE_CHALLENGE_V1",
+            challenge.domain.as_bytes(),
+            &pending.old_version.to_le_bytes(),
+            &pending.new_version.to_le_bytes(),
+            &pending.fork_height.to_le_bytes(),
+            &pending.grace_heights.to_le_bytes(),
+            &evidence_bytes,
+        ]);
+        let (slashed_atoms, challenger_reward_atoms) = self.registry.slash_fork_proposer(
+            &challenge.domain,
+            pending.proposer,
+            digest,
+            challenge.challenger,
+        )?;
+        self.pending_fork_schedules.remove(&challenge.domain);
+        self.guard
+            .record_adverse_round(challenge.domain, local_height);
+        Ok(ContradictionSlashOutcome {
+            domain: challenge.domain,
+            slashed_prover: pending.proposer,
+            contradicted_digest: digest,
+            height: verified.height,
+            evidence_version: evidence.evidence_version,
+            slashed_atoms,
+            challenger_reward_atoms,
+        })
     }
 
     /// The descriptor a registered domain was admitted under, for the RPC

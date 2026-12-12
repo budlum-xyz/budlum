@@ -238,7 +238,8 @@ pub use hotstuff::{
 pub(crate) use intake::live_policy_clock;
 pub use intake::{
     AdapterSpec, ContradictionSlashOutcome, IntakeEntry, IntakeError, IntakeState,
-    RegistrationRequest,
+    PendingForkSchedule, PinnedForkRule, RegistrationRequest, ScheduledForkChallenge,
+    FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS,
 };
 pub use intake_guard::{ContradictedClaim, DomainGuardRecord, IntakeGuard, IntakeGuardError};
 pub use intake_quorum::{

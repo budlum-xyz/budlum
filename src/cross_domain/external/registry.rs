@@ -1245,6 +1245,42 @@ impl ExternalDomainRegistry {
     ) -> Result<(u128, u128), RegistryError> {
         self.slash(domain, prover, evidence_digest, value_atoms, challenger)
     }
+
+    /// Slashes a prover whose pending fork schedule was refuted inside its
+    /// challenge window. The fork never reached the version policy, so the
+    /// domain keeps serving; the proposer loses its whole live bond, since a
+    /// fork that sunsets a live format would have stopped every honest
+    /// prover. One refutation digest is one offence.
+    pub(crate) fn slash_fork_proposer(
+        &mut self,
+        domain: &DomainKey,
+        proposer: Address,
+        challenge_digest: [u8; 32],
+        challenger: Address,
+    ) -> Result<(u128, u128), RegistryError> {
+        let height = self.height;
+        let Some(reg) = self.domains.get_mut(domain) else {
+            return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
+        };
+        let Some(bond) = reg.provers.get_mut(&proposer) else {
+            return Err(RegistryError::UnknownProver(hex(proposer.as_bytes())));
+        };
+        if bond
+            .slashings
+            .iter()
+            .any(|slashing| slashing.evidence_digest == challenge_digest)
+        {
+            return Err(RegistryError::AlreadySlashed {
+                evidence: hex(&challenge_digest),
+            });
+        }
+        let penalty = bond.live_atoms();
+        let reward = reg.economics.challenge.for_slash(penalty);
+        let taken = bond.slash(height, challenge_digest, penalty, challenger, reward);
+        let reward = reward.min(taken);
+        reg.sync_record_bond_facts();
+        Ok((taken, reward))
+    }
 }
 
 impl DomainRegistration {
