@@ -278,7 +278,8 @@ pub fn aggregate_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
 ///
 /// # Errors
 ///
-/// Rejects empty, unsorted, duplicate, zero-weight, or malformed signatures.
+/// Rejects empty, unsorted, duplicate signer or duplicate key, zero-weight,
+/// or malformed signatures.
 pub fn aggregate_signatures(
     message_digest: [u8; 32],
     committee_root: [u8; 32],
@@ -288,13 +289,16 @@ pub fn aggregate_signatures(
         return Err(SigAggError::EmptyBatch);
     }
     let mut seen = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
     let mut prev_idx: Option<u32> = None;
     let mut total_weight = 0u64;
     let mut leaves = Vec::with_capacity(signatures.len());
     let mut indices = Vec::with_capacity(signatures.len());
 
     for sig in &signatures {
-        if !seen.insert(sig.signer_index) {
+        // One key signs once: the same key under two indices would count
+        // its weight twice.
+        if !seen.insert(sig.signer_index) || !seen_keys.insert(sig.public_key_digest) {
             return Err(SigAggError::DuplicateSigner(sig.signer_index));
         }
         if let Some(prev) = prev_idx {
@@ -389,8 +393,13 @@ where
         return Err(SigAggError::CommitteeMismatch);
     }
     let mut seen_committee = BTreeSet::new();
+    let mut seen_committee_keys = BTreeSet::new();
     for &(idx, weight, _, key) in committee {
-        if !seen_committee.insert(idx) || weight == 0 || key == [0u8; 32] {
+        if !seen_committee.insert(idx)
+            || !seen_committee_keys.insert(key)
+            || weight == 0
+            || key == [0u8; 32]
+        {
             return Err(SigAggError::CommitteeMismatch);
         }
     }
@@ -505,6 +514,40 @@ mod tests {
         entries: Vec<SignerSignature>,
     ) -> AggregatedSignatureBatch {
         aggregate_signatures(message, compute_committee_root(committee), entries).unwrap()
+    }
+
+    /// One key under two signer indices is one signer: it cannot count its
+    /// weight twice, in a batch or in a committee.
+    #[test]
+    fn a_key_repeated_under_two_indices_is_refused() {
+        let message = [9u8; 32];
+        let members = committee();
+        let mut twin = honest(&members[1], &message);
+        twin.signer_index = 1;
+        let first = SignerSignature {
+            signer_index: 0,
+            ..twin.clone()
+        };
+        assert_eq!(
+            aggregate_signatures(message, compute_committee_root(&members), vec![first, twin]),
+            Err(SigAggError::DuplicateSigner(1))
+        );
+
+        let mut doubled = members.clone();
+        doubled[0].3 = doubled[1].3;
+        let entries: Vec<_> = doubled.iter().map(|m| honest(m, &message)).collect();
+        let batch = AggregatedSignatureBatch {
+            message_digest: message,
+            committee_root: compute_committee_root(&doubled),
+            signer_indices: entries.iter().map(|e| e.signer_index).collect(),
+            total_weight: doubled.iter().map(|m| m.1).sum(),
+            aggregate_digest: [0; 32],
+            signatures: entries,
+        };
+        assert_eq!(
+            verify_aggregated_batch(&batch, &doubled, 1, verifies),
+            Err(SigAggError::CommitteeMismatch)
+        );
     }
 
     #[test]
