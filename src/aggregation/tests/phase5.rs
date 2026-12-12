@@ -1235,6 +1235,31 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
         watcher,
     )
     .is_err());
+    // The same contradicting pair presented on another chain is not evidence
+    // there: the claim domain belongs to this chain only.
+    let other_chain = devnet_id + 1;
+    let stake_before = state.get_validator(&eq_ctx.aggregator).map(|v| v.stake);
+    assert!(slash_conflicting_segment_attestation(
+        &mut state,
+        &registry,
+        other_chain,
+        domain,
+        &ContradictingSegmentEvidence {
+            first_segment: f1.segments.first().unwrap(),
+            first_claim: &contra_a,
+            first_proof: &p1,
+            second_segment: f2.segments.first().unwrap(),
+            second_claim: &contra_b,
+            second_proof: &p2,
+        },
+        watcher,
+    )
+    .unwrap_err()
+    .contains("is not the claim domain of chain"));
+    assert_eq!(
+        state.get_validator(&eq_ctx.aggregator).map(|v| v.stake),
+        stake_before
+    );
     let eq_report = slash_conflicting_segment_attestation(
         &mut state,
         &registry,
