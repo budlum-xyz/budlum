@@ -321,10 +321,14 @@ pub fn check_certificate_value_gate(
     // certificate from its own rows before reading a single verdict.
     cert.verify_integrity()
         .map_err(|_| ValueGateRefusal::CertificateNotDerived)?;
-    // The quantum posture is a parameter of the decision, not a separate call.
+    // The quantum posture and the circuit are parameters of the decision,
+    // not separate calls a caller may forget: handed the Sentry, the door
+    // asks both for every domain on the route.
     enforce_quantum_posture(sentry, source_domain)?;
+    enforce_sentry_circuit_clear(sentry, gate, source_domain)?;
     if let Some(dst) = target_domain {
         enforce_quantum_posture(sentry, dst)?;
+        enforce_sentry_circuit_clear(sentry, gate, dst)?;
     }
     let src = cert
         .prove_domain(source_domain)
@@ -1171,6 +1175,58 @@ mod tests {
             ),
             Err(ValueGateRefusal::CertificateNotDerived)
         );
+    }
+
+    #[test]
+    fn the_shared_door_asks_the_sentry_circuit() {
+        use crate::cross_domain::external::sentry::{
+            ConsensusSentry, DomainQuantumPosture, SentryDomainPolicy, SentryObservation,
+            DEFAULT_MAX_RESTAKE_SHARE_PPM,
+        };
+        let cert = single_domain_cert(17);
+        let mut sentry = ConsensusSentry::new();
+        let key = ConsensusSentry::domain_key_for_id(17);
+        sentry
+            .register_domain(
+                key.clone(),
+                SentryDomainPolicy {
+                    consensus_family: "test-family".into(),
+                    quantum_posture: DomainQuantumPosture::PurePostQuantum,
+                    max_finality_stall_secs: 60,
+                    min_trusting_window_secs: 30,
+                    max_reorg_blocks: 0,
+                    max_consecutive_proof_failures: 2,
+                    max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+                    recovery_cooldown_secs: 300,
+                },
+            )
+            .expect("register sentry domain");
+        let door = |sentry: &ConsensusSentry| {
+            check_certificate_value_gate(
+                &cert,
+                sentry,
+                ValueGate::BridgeMint,
+                17,
+                None,
+                FinalityBinds::NONE,
+            )
+        };
+        door(&sentry).expect("an open circuit admits value");
+        sentry
+            .observe(&SentryObservation {
+                domain_id: key,
+                height: 100,
+                state_root: [0x22; 32],
+                observed_at_secs: 1_000,
+                remaining_trust_window_secs: Some(600),
+                restake_share_ppm: 100_000,
+            })
+            .expect("initial observation");
+        sentry.check_liveness(1_100);
+        assert!(matches!(
+            door(&sentry),
+            Err(ValueGateRefusal::SentryCircuitEscalated { domain_id: 17, .. })
+        ));
     }
 
     #[test]

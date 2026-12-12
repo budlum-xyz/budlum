@@ -3075,15 +3075,22 @@ impl BudlumApiServer for RpcServer {
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
         );
-        let established = matches!(
-            proof.entry.verdict,
-            crate::consensus::universal_finality::FinalityVerdict::Established
+        // The answer comes from the same door every value move passes: the
+        // re-derived certificate, the Sentry's quantum and circuit questions,
+        // the event-root floor and the route arithmetic. A per-endpoint
+        // reading of the row would admit what the door refuses.
+        let sentry = self.chain.get_consensus_sentry().await;
+        let gate = crate::settlement::finality_gate::check_certificate_value_gate(
+            &cert,
+            &sentry,
+            crate::settlement::finality_gate::ValueGate::UniversalPayment,
+            domain_id,
+            None,
+            crate::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
         );
-        let admits_value = established && proof.entry.guarantee.admits_cross_domain_value();
-        let safe_ceiling = if admits_value {
-            econ.safe_value_outflow_ceiling_atoms
-        } else {
-            0
+        let (admits_value, refusal_reason, safe_ceiling) = match gate {
+            Ok(verdict) => (true, None, verdict.safe_value_outflow_ceiling_atoms),
+            Err(refusal) => (false, Some(refusal.to_string()), 0),
         };
         Ok(serde_json::json!({
             "domainId": domain_id,
@@ -3094,6 +3101,7 @@ impl BudlumApiServer for RpcServer {
             "rowDigest": Self::bytes32_to_0x(proof.entry.row_digest()),
             "guaranteeLabel": proof.entry.guarantee.label(),
             "admitsCrossDomainValue": admits_value,
+            "refusalReason": refusal_reason,
             "corruptionCostAtoms": econ.corruption_cost_atoms.to_string(),
             "safeValueOutflowCeilingAtoms": safe_ceiling.to_string(),
             "entry": proof.entry,
