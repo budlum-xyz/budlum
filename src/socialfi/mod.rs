@@ -141,6 +141,10 @@ impl NftRegistry {
     /// [`NftError::MetaMismatch`] refuses sealed metadata over public content
     /// and the reverse.
     pub fn mint(&mut self, owner: Address, req: NftMint, epoch: u64) -> Result<u64, NftError> {
+        if owner == Address::zero() || req.object == [0u8; 32] || req.content_id.digest == [0u8; 32]
+        {
+            return Err(NftError::ZeroField);
+        }
         if !req.fits() {
             return Err(NftError::MetaMismatch);
         }
@@ -267,6 +271,9 @@ impl NftRegistry {
     ///
     /// Returns an error if the operation fails.
     pub fn transfer(&mut self, id: u64, from: &Address, to: Address) -> Result<(), NftError> {
+        if to == Address::zero() {
+            return Err(NftError::ZeroField);
+        }
         let nft_owner = self.nfts.get(&id).ok_or(NftError::NotFound)?.owner;
         if &nft_owner != from {
             return Err(NftError::NotOwner);
@@ -582,6 +589,29 @@ mod tests {
                 0
             )
             .is_ok());
+    }
+
+    #[test]
+    fn mint_and_transfer_refuse_zero_identities() {
+        let mut reg = NftRegistry::new();
+        let owner = Address::from([1u8; 32]);
+        let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
+        let zero_cid = crate::bud::ContentId::from_public_digest([0u8; 32], 0);
+        let mint = |c: crate::bud::ContentId| crate::socialfi::NftMint::public(c.digest, c, None);
+        assert!(matches!(
+            reg.mint(Address::zero(), mint(cid), 0),
+            Err(NftError::ZeroField)
+        ));
+        assert!(matches!(
+            reg.mint(owner, mint(zero_cid), 0),
+            Err(NftError::ZeroField)
+        ));
+        let id = reg.mint(owner, mint(cid), 0).expect("a real mint");
+        assert!(matches!(
+            reg.transfer(id, &owner, Address::zero()),
+            Err(NftError::ZeroField)
+        ));
+        assert_eq!(reg.nfts.get(&id).map(|n| n.owner), Some(owner));
     }
 
     #[test]

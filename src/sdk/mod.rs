@@ -110,10 +110,44 @@ impl BudlumToml {
             path: path.to_path_buf(),
             source: e,
         })?;
-        toml::from_str(&content).map_err(|e| BudlumTomlError::Parse {
+        let cfg: Self = toml::from_str(&content).map_err(|e| BudlumTomlError::Parse {
             path: path.to_path_buf(),
             source: e,
-        })
+        })?;
+        cfg.validate_metadata(path)?;
+        Ok(cfg)
+    }
+
+    /// Project metadata names a project and is printed and joined into
+    /// paths by tooling, so each field must be a short, printable name.
+    fn validate_metadata(&self, path: &std::path::Path) -> Result<(), BudlumTomlError> {
+        let valid_field = |s: &str| {
+            !s.trim().is_empty()
+                && s.len() <= 128
+                && !s.contains("..")
+                && !s.contains('/')
+                && !s.contains('\\')
+                && s.bytes().all(|b| !b.is_ascii_control())
+        };
+        let invalid = |field| BudlumTomlError::InvalidMetadata {
+            path: path.to_path_buf(),
+            field,
+        };
+        if !valid_field(&self.project.name) {
+            return Err(invalid("name"));
+        }
+        if !valid_field(&self.project.version) {
+            return Err(invalid("version"));
+        }
+        if self
+            .project
+            .budlum_version
+            .as_deref()
+            .is_some_and(|v| !valid_field(v))
+        {
+            return Err(invalid("budlum_version"));
+        }
+        Ok(())
     }
 
     /// Returns the default project configuration, for scaffolding a new project.
@@ -134,6 +168,7 @@ impl BudlumToml {
     ///
     /// Returns `Serialize` when serialization fails, `Io` when the write fails.
     pub fn save(&self, path: &std::path::Path) -> Result<(), BudlumTomlError> {
+        self.validate_metadata(path)?;
         let content = toml::to_string_pretty(self).map_err(|e| BudlumTomlError::Serialize {
             path: path.to_path_buf(),
             source: e,
@@ -172,6 +207,12 @@ pub enum BudlumTomlError {
         path: std::path::PathBuf,
         source: toml::ser::Error,
     },
+    /// A project field is empty, over 128 bytes, holds a control byte, or
+    /// looks like a path (`/`, `\\` or `..`).
+    InvalidMetadata {
+        path: std::path::PathBuf,
+        field: &'static str,
+    },
 }
 
 impl std::fmt::Display for BudlumTomlError {
@@ -199,6 +240,13 @@ impl std::fmt::Display for BudlumTomlError {
                     source
                 )
             }
+            Self::InvalidMetadata { path, field } => {
+                write!(
+                    f,
+                    "budlum.toml at {} has an invalid project.{field}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -210,6 +258,7 @@ impl std::error::Error for BudlumTomlError {
             Self::Read { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
             Self::Serialize { source, .. } => Some(source),
+            Self::InvalidMetadata { .. } => None,
         }
     }
 }
