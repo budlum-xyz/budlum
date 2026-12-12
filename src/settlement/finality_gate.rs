@@ -63,6 +63,22 @@ pub enum ValueGate {
 }
 
 impl ValueGate {
+    /// The commitments every cross-domain value move demands of its rows.
+    ///
+    /// Each gate moves value on an event the origin emitted, so the event root
+    /// is the floor. A caller may add to it; passing
+    /// [`FinalityBinds::NONE`] does not take it away.
+    const fn required_binds(self) -> FinalityBinds {
+        match self {
+            Self::BridgeMint
+            | Self::BridgeUnlock
+            | Self::RelayerIntentSettle
+            | Self::AppBindingClaim
+            | Self::ObjectLayerArrive
+            | Self::UniversalPayment => FinalityBinds::EVENT_ROOT,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::BridgeMint => "bridge-mint",
@@ -331,14 +347,6 @@ pub fn check_certificate_value_gate(
         }
     }
 
-    // What this move requires, checked against what the row carries. Placed
-    // after the verdict reads so a pending or refuted domain is refused with
-    // the more precise reason rather than with a binding complaint.
-    enforce_required_binds(cert, source_domain, required_binds)?;
-    if let Some(dst) = target_domain {
-        enforce_required_binds(cert, dst, required_binds)?;
-    }
-
     let hub = FinalityGuarantee::settlement_hub();
     let (target_guarantee, target_econ_ceiling, target_row) = match target_domain {
         Some(dst_id) => {
@@ -373,6 +381,16 @@ pub fn check_certificate_value_gate(
         }
         None => (hub, u128::MAX, None),
     };
+
+    // What this move requires, checked against what the rows carry: the
+    // gate's own floor and whatever the caller adds. Placed after both
+    // verdict reads so a pending or refuted domain is refused with the more
+    // precise reason rather than with a binding complaint.
+    let required_binds = gate.required_binds().union(required_binds);
+    enforce_required_binds(cert, source_domain, required_binds)?;
+    if let Some(dst) = target_domain {
+        enforce_required_binds(cert, dst, required_binds)?;
+    }
 
     let composed = src.entry.guarantee.meet(&hub).meet(&target_guarantee);
     let Some(route) = evaluate_route_guarantee(&src.entry.guarantee, &hub, &target_guarantee)
@@ -434,14 +452,15 @@ pub fn check_certificate_value_gate(
 /// would make the check decorative. `0` means "this move makes no binding
 /// demand", and then nothing is refused.
 ///
-/// A domain absent from the certificate is not refused here - `prove_domain`
-/// already refuses it with a more precise reason, and two checks racing to
-/// report the same domain would make the refusal depend on call order.
+/// A domain absent from the certificate does not meet a non-empty
+/// requirement: it is refused with the same `DomainMissing` `prove_domain`
+/// gives, so the reason does not depend on which check reaches it first.
 ///
 /// # Errors
 ///
 /// Returns [`ValueGateRefusal::RequiredBindMissing`] naming both bit sets when
-/// the row is present and under-bound.
+/// the row is present and under-bound, and [`ValueGateRefusal::DomainMissing`]
+/// when it is absent.
 /// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
 /// RPC value gate call it; this helper is the binds half of that door).
 pub fn enforce_required_binds(
@@ -454,8 +473,10 @@ pub fn enforce_required_binds(
     }
     // `prove_domain` returns an inclusion proof, not the row: the fields live
     // behind `entry`.
+    // A requirement against a row that is not there is not met: the check
+    // fails closed instead of reading absence as coverage.
     let Some(proof) = cert.prove_domain(domain_id) else {
-        return Ok(());
+        return Err(ValueGateRefusal::DomainMissing { domain_id });
     };
     if !proof.entry.binds.covers(required_binds) {
         return Err(ValueGateRefusal::RequiredBindMissing {
@@ -1324,13 +1345,38 @@ mod tests {
     }
 
     #[test]
-    fn bind_gate_defers_missing_domain_to_prove_domain() {
-        // Order and single-reason principle: the missing domain is `prove_domain`'s
-        // to report. If two checks raced on the same domain the refusal would depend
-        // on call order.
+    fn every_value_gate_demands_the_event_root() {
+        for gate in [
+            ValueGate::BridgeMint,
+            ValueGate::BridgeUnlock,
+            ValueGate::RelayerIntentSettle,
+            ValueGate::AppBindingClaim,
+            ValueGate::ObjectLayerArrive,
+            ValueGate::UniversalPayment,
+        ] {
+            assert!(
+                gate.required_binds().covers(FinalityBinds::EVENT_ROOT),
+                "{gate:?} must demand the event root"
+            );
+            // A caller passing no requirement keeps the floor.
+            assert!(gate
+                .required_binds()
+                .union(FinalityBinds::NONE)
+                .covers(FinalityBinds::EVENT_ROOT));
+        }
+    }
+
+    #[test]
+    fn bind_gate_refuses_a_missing_domain() {
+        // A requirement against a row the certificate does not hold is not
+        // met. The refusal is the same `DomainMissing` `prove_domain` gives,
+        // so whichever check reaches the domain first reports one reason.
         let cert = single_domain_cert(23);
-        enforce_required_binds(&cert, 99, FinalityBinds::ALL)
-            .expect("missing domain is prove_domain's call");
+        assert_eq!(
+            enforce_required_binds(&cert, 99, FinalityBinds::ALL),
+            Err(ValueGateRefusal::DomainMissing { domain_id: 99 })
+        );
+        enforce_required_binds(&cert, 99, FinalityBinds::NONE).expect("no requirement, no refusal");
     }
 
     #[test]
