@@ -2189,6 +2189,28 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_checkpoint_lock_fails_closed_for_fork_choice() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let mut checkpoint = Block::new(10, "checkpoint-parent".into(), vec![]);
+        checkpoint.hash = String::from("canonical-checkpoint");
+        engine
+            .add_checkpoint(&checkpoint, None)
+            .expect("record checkpoint");
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = engine.checkpoints.write().expect("checkpoint lock");
+            panic!("poison checkpoint lock");
+        }));
+        assert!(poisoned.is_err(), "fixture must poison the checkpoint lock");
+
+        let mut fork = Block::new(10, "fork-parent".into(), vec![]);
+        fork.hash = String::from("conflicting-checkpoint");
+        let candidate = [fork];
+        assert!(!engine.chain_honours_checkpoint(&candidate));
+        assert_eq!(engine.fork_choice_score(&candidate), 0);
+    }
+
+    #[test]
     fn empty_validator_set_rejects_unsigned_remote_block() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let state = AccountState::new();
