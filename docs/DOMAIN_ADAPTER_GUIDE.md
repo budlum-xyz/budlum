@@ -72,7 +72,10 @@ admitted.
    Evidence the registry refuses for a registered domain is still an
    accepted transaction: the refusal is recorded.
 4. A faulted domain returns with `Readmit`, which reruns admission from the
-   stored spec and golden sample.
+   stored spec and golden sample. It waits for the freeze to run its
+   resolution period: the later of the intake guard's cooldown and one
+   first-strike cooldown counted from the block the domain last became
+   faulted.
 5. A new evidence format is introduced with `ScheduleFork`; a multi-prover
    rule with `SetQuorumPolicy`. Only the registrant changes the rules.
 
@@ -87,6 +90,14 @@ that waited the registered depth is not charged, and the sender is paid
 nothing. `bud domain work-witness` builds the transaction from three files
 of hex headers (the shared run, the attested tail, the competing tail) and
 refuses a run that is not whole headers before it signs.
+
+A frozen domain does not serve. `bud_getExternalDomainProfile` keeps
+`lastBacking` as the record of what was once checked, and derives the
+guarantee it reports from the backing in force, which is none once the
+domain is faulted, isolated or retired: such a domain reports no fault
+tolerance and a closed value outflow. The bridge guard of every settlement
+domain bound to it is frozen by the same proof, and a lock toward it returns
+to its owner at the lock's own expiry.
 
 External-domain writes are refused on mainnet until the mainnet readiness
 gates are met (`docs/MAINNET_READINESS.md`).

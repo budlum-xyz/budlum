@@ -3547,14 +3547,15 @@ impl BudlumApiServer for RpcServer {
         let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
         // The guarantee is bound to the backing the domain's LAST ACCEPTED
         // attestation actually carried, not to the registration spec alone.
-        // `profile.last_backing` is that backing (`None` until the domain has
-        // produced its first accepted attestation), so a domain that has never
-        // been attested reports zero fault tolerance instead of the
-        // registration's promise.
+        // `profile.backing_in_force()` is that backing while the domain serves
+        // (`None` until its first accepted attestation, and `None` again once
+        // it is faulted, isolated or retired), so a domain that has never been
+        // attested, or whose attestation a freeze withdrew, reports zero fault
+        // tolerance instead of the registration's promise.
         let finality_guarantee =
             crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &entry.spec,
-                profile.last_backing.as_ref(),
+                profile.backing_in_force(),
             );
         let economic_security = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &finality_guarantee,
