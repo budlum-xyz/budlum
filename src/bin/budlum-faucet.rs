@@ -215,34 +215,6 @@ struct Ledger {
     grants_total: u64,
 }
 
-/// Canonicalize client IP addresses for faucet quota accounting:
-/// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) collapses to `IpAddr::V4(a.b.c.d)` so
-///   dual-stack callers cannot claim separate v4 and v6 grants.
-/// - Non-zero-prefix IPv6 addresses collapse to their `/64` routing prefix so
-///   rotating interface identifiers inside one `/64` allocation shares one slot.
-fn canonical_quota_ip(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            if segs.get(0..4) != Some(&[0, 0, 0, 0]) {
-                IpAddr::V6(std::net::Ipv6Addr::new(
-                    segs.first().copied().unwrap_or(0),
-                    segs.get(1).copied().unwrap_or(0),
-                    segs.get(2).copied().unwrap_or(0),
-                    segs.get(3).copied().unwrap_or(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                ))
-            } else {
-                IpAddr::V6(v6)
-            }
-        }
-    }
-}
-
 impl Ledger {
     /// Refuse the request if a limit stands in the way; change nothing.
     fn check(
@@ -252,7 +224,7 @@ impl Ledger {
         ip: IpAddr,
         now: u64,
     ) -> Result<(), Refusal> {
-        let quota_ip = canonical_quota_ip(ip);
+        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
         self.roll_day(now);
         self.forget_expired(policy, now);
         if let Some(last) = self.by_address.get(to) {
@@ -282,7 +254,7 @@ impl Ledger {
 
     /// Reserve an allowance before submission, even if the RPC response is lost.
     fn record(&mut self, policy: &Policy, to: Address, ip: IpAddr, now: u64) {
-        let quota_ip = canonical_quota_ip(ip);
+        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
         self.roll_day(now);
         self.by_address.insert(to, now);
         self.by_ip.insert(quota_ip, now);
