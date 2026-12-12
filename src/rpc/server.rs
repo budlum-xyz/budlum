@@ -3299,6 +3299,14 @@ impl BudlumApiServer for RpcServer {
             "commitment": Self::domain_commitment_to_json(view.commitment),
             "acceptedAt": view.accepted_at,
             "registryRoot": Self::bytes32_to_0x(view.root),
+            "latestHeader": view.latest_header.map(|(height, hash, committed)| {
+                serde_json::json!({
+                    "globalHeight": height,
+                    "hash": Self::bytes32_to_0x(hash),
+                    "domainCommitmentRoot": Self::bytes32_to_0x(committed),
+                    "commitsRegistryRoot": committed == view.root,
+                })
+            }),
             "proof": {
                 "leaf": Self::bytes32_to_0x(view.proof.leaf),
                 "index": view.proof.index,

@@ -547,7 +547,7 @@
       "x-listener": "public"
     },
     {
-      "description": "One accepted commitment of `domain_id` at `domain_height`, the\nsettlement height it was accepted at, and its Merkle inclusion proof\nagainst the commitment registry root a global header commits. A\nreader checks the commitment without trusting this node.",
+      "description": "One accepted commitment of `domain_id` at `domain_height`, the\nsettlement height it was accepted at, and its Merkle inclusion proof\nagainst the commitment registry root a global header commits. A\nreader checks the commitment without trusting this node.\n`latestHeader` names the newest global header and whether it already\ncommits the registry root; a commitment accepted after it is proven\nagainst the root the next header will carry.",
       "name": "bud_getDomainCommitment",
       "paramStructure": "by-position",
       "params": [
