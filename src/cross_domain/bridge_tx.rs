@@ -2495,4 +2495,132 @@ mod tests {
         assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 6)).is_err());
         assert!(ensure_relay_credits_fit(&state, (both, 11), (other, 0)).is_err());
     }
+
+    /// A lock-and-mint opens only when the domain is priced, backed and
+    /// bonded: with no ceiling the mint is refused, with a ceiling but no
+    /// verified backing it reads zero, a backing with no bond earns nothing,
+    /// and once a prover bond stands behind the verified backing the same
+    /// mint lands within the bond's haircut.
+    #[test]
+    fn a_mint_lands_only_once_the_domain_is_priced_backed_and_bonded() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+        use crate::domain::types::DomainCommitment;
+        use crate::registry::role::roles::RELAYER;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        let prover = Address::from([0x71; 32]);
+        let min_stake = state.registry.params().min_stake;
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&recipient, FEE);
+        state.add_balance(&prover, 10_000);
+        state.add_balance(&carrier, min_stake.saturating_add(1_000));
+        state
+            .registry
+            .register(carrier, RELAYER, min_stake, 0)
+            .unwrap();
+
+        let lock_req = LockRequest {
+            source_domain: 10,
+            target_domain: 11,
+            source_height: 1,
+            event_index: 0,
+            asset_id: ASSET,
+            recipient,
+            amount: 500,
+            expiry_height: 500,
+        };
+        let (_, lock_event) = lock(&mut state, owner, &lock_req, FEE, 1).unwrap();
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let proof = tree.proof(0).unwrap();
+        let block_hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: block_hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mint = BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+            domain: 10,
+            height: 1,
+            sequence: 0,
+            expected_block_hash: block_hash,
+            event: lock_event,
+            proof,
+        }));
+
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                10,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .adopt_intake_backing(
+                10,
+                SecurityBacking::SignatureSet {
+                    scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+                    signers: 4,
+                    required: 3,
+                    total_weight: 1_000_000,
+                    slashable: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err(),
+            "a backing with no bond earns nothing"
+        );
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::PostProverBond {
+                domain: 10,
+                bond_atoms: 2_000,
+            },
+        )
+        .unwrap();
+        execute_bridge_tx(&mut state, &ctx(carrier), &mint).unwrap();
+        assert!(state.get_balance(&recipient) > FEE);
+    }
 }
