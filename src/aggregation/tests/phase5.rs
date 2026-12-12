@@ -135,10 +135,13 @@ fn attested(ctx: &TickCtx, claims: Vec<Claim>) -> ClaimFrame {
         .expect("an attested tick")
 }
 
-/// The answer of the aggregator of `ctx` to a challenge of `segment`.
-fn respond(ctx: &TickCtx, segment: &Segment, backing: &[Envelope]) -> Vec<u8> {
+/// The answer of the aggregator of `ctx` on `chain_id` to a challenge of
+/// `segment`.
+fn respond(ctx: &TickCtx, chain_id: u64, segment: &Segment, backing: &[Envelope]) -> Vec<u8> {
     ctx.with_key(|key| {
-        crate::aggregation::fraud::sign_backing_response(key, ctx.domain, segment, backing)
+        crate::aggregation::fraud::sign_backing_response(
+            key, chain_id, ctx.domain, segment, backing,
+        )
     })
     .expect("the key of the aggregator")
     .expect("a backing response")
@@ -1018,7 +1021,12 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
     );
     let watcher = Address::from([0x77; 32]);
     let honest_seg = frame.segments.first().expect("segment 0");
-    let honest_resp_sig = respond(&ctx, honest_seg, std::slice::from_ref(&object_env));
+    let honest_resp_sig = respond(
+        &ctx,
+        devnet_id,
+        honest_seg,
+        std::slice::from_ref(&object_env),
+    );
     assert!(slash_unbacked_segment(
         &mut state,
         &registry,
@@ -1036,7 +1044,7 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
     // Regression: a griefing challenger CANNOT frame an honest aggregator
     // by passing `&[]` with a stranger's signature or reusing the honest signature.
     let attacker = agg_ctx(domain, 0xA8);
-    let forged_empty_sig = respond(&attacker, honest_seg, &[]);
+    let forged_empty_sig = respond(&attacker, devnet_id, honest_seg, &[]);
     assert!(slash_unbacked_segment(
         &mut state,
         &registry,
@@ -1084,7 +1092,7 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
     let forged_claim = unbacked(0xDE, 0xEE);
     let forged_frame = attested(&ctx, vec![forged_claim.clone()]);
     let forged_seg = forged_frame.segments.first().expect("forged seg");
-    let bad_resp_sig = respond(&ctx, forged_seg, &[]);
+    let bad_resp_sig = respond(&ctx, devnet_id, forged_seg, &[]);
     // Self-challenge is refused.
     assert!(slash_unbacked_segment(
         &mut state,
@@ -1294,6 +1302,7 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
         .is_err());
     let def_sig = respond(
         &def_ctx,
+        devnet_id,
         def_frame.segments.first().unwrap(),
         std::slice::from_ref(&object_env),
     );
