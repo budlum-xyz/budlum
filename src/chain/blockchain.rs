@@ -10291,8 +10291,10 @@ impl Blockchain {
     }
 
     /// Keep a vote whose round has not started (or has no prevote quorum)
-    /// yet, bounded and de-duplicated by (voter, epoch, height): a re-delivered
-    /// or repeated gossip of the same vote must not fill the buffer.
+    /// yet, bounded and de-duplicated by `(voter, epoch, height, hash)`: a
+    /// re-delivered gossip of the same vote must not fill the buffer, while a
+    /// conflicting vote for a different checkpoint hash is preserved so replay
+    /// can emit equivocation evidence.
     fn keep_early_prevote(&mut self, vote: Prevote) {
         const MAX_EARLY_VOTES_PER_VOTER: usize = 2;
         let votes = &mut self.early_finality_votes.prevotes;
@@ -10300,6 +10302,7 @@ impl Blockchain {
             kept.voter_id == vote.voter_id
                 && kept.epoch == vote.epoch
                 && kept.checkpoint_height == vote.checkpoint_height
+                && kept.checkpoint_hash == vote.checkpoint_hash
         }) {
             return;
         }
@@ -10324,6 +10327,7 @@ impl Blockchain {
             kept.voter_id == vote.voter_id
                 && kept.epoch == vote.epoch
                 && kept.checkpoint_height == vote.checkpoint_height
+                && kept.checkpoint_hash == vote.checkpoint_hash
         }) {
             return;
         }
@@ -10342,19 +10346,23 @@ impl Blockchain {
     }
 
     /// Offer the kept prevotes to the round that just started. Votes for
-    /// another (epoch, height, hash) stay kept - a node that is one round
-    /// behind votes at a height this node has already moved past, and the
-    /// next round may still be the one they belong to.
+    /// another `(epoch, height)` stay kept, while all votes matching
+    /// `(epoch, height)` (canonical first, conflicting second) are replayed so
+    /// early equivocations produce slashing evidence.
     fn replay_early_prevotes(&mut self, epoch: u64, checkpoint_height: u64, checkpoint_hash: &str) {
         let kept = std::mem::take(&mut self.early_finality_votes.prevotes);
+        let mut matching = Vec::new();
+        let mut conflicting = Vec::new();
         for vote in kept {
-            if vote.epoch != epoch
-                || vote.checkpoint_height != checkpoint_height
-                || vote.checkpoint_hash != checkpoint_hash
-            {
+            if vote.epoch != epoch || vote.checkpoint_height != checkpoint_height {
                 self.keep_early_prevote(vote);
-                continue;
+            } else if vote.checkpoint_hash == checkpoint_hash {
+                matching.push(vote);
+            } else {
+                conflicting.push(vote);
             }
+        }
+        for vote in matching.into_iter().chain(conflicting) {
             if let Err(e) = self.handle_prevote(vote) {
                 tracing::debug!("kept prevote not admitted when its round started: {e}");
             }
@@ -10376,14 +10384,18 @@ impl Blockchain {
             return;
         };
         let kept = std::mem::take(&mut self.early_finality_votes.precommits);
+        let mut matching = Vec::new();
+        let mut conflicting = Vec::new();
         for vote in kept {
-            if vote.epoch != epoch
-                || vote.checkpoint_height != checkpoint_height
-                || vote.checkpoint_hash != checkpoint_hash
-            {
+            if vote.epoch != epoch || vote.checkpoint_height != checkpoint_height {
                 self.keep_early_precommit(vote);
-                continue;
+            } else if vote.checkpoint_hash == checkpoint_hash {
+                matching.push(vote);
+            } else {
+                conflicting.push(vote);
             }
+        }
+        for vote in matching.into_iter().chain(conflicting) {
             if let Err(e) = self.handle_precommit(vote) {
                 tracing::debug!("kept precommit not admitted when the quorum came in: {e}");
             }
@@ -13775,6 +13787,118 @@ mod tests {
         assert!(
             bc.early_finality_votes.precommits.is_empty(),
             "the kept precommit was replayed into its own round"
+        );
+    }
+
+    /// Two conflicting votes from one voter that both arrive before their
+    /// round are both kept, and replay offers the canonical one first so the
+    /// conflicting one is caught as an equivocation instead of being dropped
+    /// as a mismatch.
+    #[test]
+    fn early_conflicting_votes_produce_equivocation_reports_on_replay() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let mut bc = Blockchain::new(consensus, None, 45262, None);
+        let voter_id = Address::from([0x5au8; 32]);
+        let bls = register_signed_early_voter(&mut bc, voter_id);
+        let peer = Address::from([0x5bu8; 32]);
+        let peer_bls = register_signed_early_voter(&mut bc, peer);
+        let _other = register_signed_early_voter(&mut bc, Address::from([0x5cu8; 32]));
+        bc.current_epoch_snapshot_cache = None;
+
+        let checkpoint_height =
+            crate::core::chain_config::finality_checkpoint_interval_for_chain_id(45262);
+        for height in 1..=checkpoint_height {
+            bc.chain.push(crate::core::block::Block::new_with_chain_id(
+                height,
+                "0".repeat(64),
+                Vec::new(),
+                45262,
+            ));
+        }
+        let epoch = checkpoint_height
+            / crate::core::chain_config::epoch_len_for_chain_id(
+                crate::core::transaction::DEFAULT_CHAIN_ID,
+            );
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        let prevote = |hash: &str| {
+            sign_early_prevote(
+                &bls,
+                Prevote {
+                    chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
+                    epoch,
+                    checkpoint_height,
+                    checkpoint_hash: hash.to_string(),
+                    voter_id,
+                    sig_bls: Vec::new(),
+                    auth_sig: Vec::new(),
+                },
+            )
+        };
+
+        // The conflicting vote arrives first; both are kept.
+        assert!(bc.handle_prevote(prevote(&hash_b)).is_err());
+        assert!(bc.handle_prevote(prevote(&hash_a)).is_err());
+        assert_eq!(
+            bc.early_finality_votes.prevotes.len(),
+            2,
+            "both conflicting early prevotes must be kept"
+        );
+
+        bc.start_prevote_task(checkpoint_height, hash_a.clone());
+        assert!(
+            bc.early_finality_votes.prevotes.is_empty(),
+            "every prevote for the round's (epoch, height) is replayed"
+        );
+        assert!(
+            !bc.pending_registry_slashing_reports.is_empty(),
+            "replaying conflicting early prevotes must enqueue a slashing report"
+        );
+
+        // Two conflicting precommits from another voter, before the prevote
+        // quorum: both are kept and both are replayed into the round.
+        let round_epoch = bc.finality_aggregator.as_ref().expect("round").epoch;
+        let precommit = |hash: &str| {
+            sign_early_precommit(
+                &peer_bls,
+                Precommit {
+                    chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
+                    epoch: round_epoch,
+                    checkpoint_height,
+                    checkpoint_hash: hash.to_string(),
+                    voter_id: peer,
+                    sig_bls: Vec::new(),
+                    auth_sig: Vec::new(),
+                    lane_sig: Vec::new(),
+                },
+            )
+        };
+        bc.finality_aggregator
+            .as_mut()
+            .expect("round")
+            .prevote_quorum_reached = false;
+        for hash in [&hash_b, &hash_a] {
+            let err = bc
+                .handle_precommit(precommit(hash))
+                .expect_err("no prevote quorum yet");
+            assert!(
+                err.contains("Cannot precommit before prevote quorum"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            bc.early_finality_votes.precommits.len(),
+            2,
+            "both conflicting early precommits must be kept"
+        );
+        bc.finality_aggregator
+            .as_mut()
+            .expect("round")
+            .prevote_quorum_reached = true;
+        bc.replay_early_precommits();
+        assert!(
+            bc.early_finality_votes.precommits.is_empty(),
+            "every precommit for the round's (epoch, height) is replayed"
         );
     }
 
