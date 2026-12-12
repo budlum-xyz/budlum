@@ -1172,6 +1172,16 @@ async fn async_main() {
                         keys.as_ref()
                             .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
                     });
+            // The lane A signer is derived before the node starts, on its
+            // own thread beside the work-lane key load: a production-row
+            // tree takes seconds, and a node that met that cost at its
+            // first checkpoint did so holding the chain, with every other
+            // task of the node waiting on it.
+            let lane_a_chain_id = config.network.chain_id().0;
+            let lane_a_derivation = keys.clone().map(|k| {
+                tracing::info!("Deriving the lane A signer before the node starts");
+                std::thread::spawn(move || k.lane_signer(lane_a_chain_id))
+            });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
@@ -1187,7 +1197,7 @@ async fn async_main() {
                 std::env::var(budlum_core::consensus::ldf::work_key::WORK_LANE_KEY_FILE_ENV)
                     .ok()
                     .filter(|path| !path.is_empty());
-            Arc::new(match work_key_file {
+            let engine = match work_key_file {
                 Some(path) => {
                     if config.network == budlum_core::core::chain_config::Network::Testnet
                         && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(
@@ -1207,6 +1217,20 @@ async fn async_main() {
                             std::process::exit(1);
                         }
                     }
+                }
+                None => engine,
+            };
+            // A key set without a lane seed has no lane A signer: the node
+            // then signs no lane A share, as before.
+            Arc::new(match lane_a_derivation.map(std::thread::JoinHandle::join) {
+                Some(Ok(Ok(signer))) => engine.with_lane_a_signer(signer),
+                Some(Ok(Err(e))) => {
+                    tracing::warn!("No lane A signer derived at start-up: {e}");
+                    engine
+                }
+                Some(Err(_)) => {
+                    tracing::warn!("The lane A derivation thread panicked");
+                    engine
                 }
                 None => engine,
             })
