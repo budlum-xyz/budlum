@@ -239,7 +239,10 @@ pub fn register_bridge_message(
             message.source_domain
         ));
     }
-    if message.expiry_height > 0 && height > message.expiry_height {
+    // Half-open live window `[source_height, expiry_height)`, the one every
+    // other message door and the expiry sweep use: at the expiry height the
+    // message is already dead.
+    if message.expiry_height > 0 && height >= message.expiry_height {
         return Err(format!(
             "Cross-domain message expired (expiry={}, current={height})",
             message.expiry_height
@@ -2330,6 +2333,31 @@ mod tests {
             .expect_err("externally claimed burn must not unlock through relay");
         assert!(cerr.contains("claim"), "got: {cerr}");
         assert_eq!(state.get_balance(&owner), owner_before);
+    }
+
+    #[test]
+    fn a_bridge_message_is_dead_at_its_expiry_height() {
+        use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
+        let message = |nonce: u64| {
+            CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 1,
+                target_domain: 2,
+                source_height: 1,
+                event_index: 0,
+                nonce,
+                sender: Address::from([0x31; 32]),
+                recipient: Address::from([0x32; 32]),
+                payload_hash: [0x33; 32],
+                kind: MessageKind::BridgeLock,
+                expiry_height: 50,
+            })
+        };
+        let mut state = AccountState::new();
+        let err = register_bridge_message(&mut state, message(1), 50)
+            .expect_err("at the expiry height the message is dead");
+        assert!(err.contains("expired"), "got: {err}");
+        register_bridge_message(&mut state, message(2), 49)
+            .expect("one block before expiry the message lives");
     }
 
     #[test]
