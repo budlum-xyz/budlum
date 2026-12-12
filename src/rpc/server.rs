@@ -3957,7 +3957,8 @@ impl BudlumApiServer for RpcServer {
         domain_key_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         use crate::cross_domain::external::{
-            honesty_is_cheaper, profile_of, BOND_RATIO_DEN, BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
+            honesty_is_cheaper, honesty_is_cheaper_across_the_range, profile_of, BOND_RATIO_DEN,
+            BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
         };
         let key = Self::parse_external_domain_key(&domain_key_hex)?;
         let Some((registration, clock_height)) = self.chain.external_domain_registration(key).await
@@ -4047,9 +4048,11 @@ impl BudlumApiServer for RpcServer {
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
                        "unbondingHeights": economics.unbonding_heights,
-        // The registration-time inequality, re-evaluated live: lying
-        // at the ceiling must cost more than honest fees earn.
+        // The registration-time inequality, re-evaluated live: lying must
+        // cost more, net of the challenger's share, than honest fees earn, at
+        // the ceiling and across the whole routed range.
                        "honestyIsCheaperAtCeiling": honesty_is_cheaper(&economics, ceiling),
+                       "honestyIsCheaperAcrossRange": honesty_is_cheaper_across_the_range(&economics),
                    },
                    "versionPolicy": {
                        "windows": windows,

@@ -42,7 +42,7 @@ use crate::cross_domain::external::intake_quorum::{
     QuorumRounds, RoundEntry, RoundError, RoundKey, RoundState,
 };
 use crate::cross_domain::external::prover::{
-    honesty_is_cheaper, ChallengeReward, DomainEconomics, ProverFee,
+    honesty_is_cheaper_across_the_range, ChallengeReward, DomainEconomics, ProverFee,
 };
 use crate::cross_domain::external::quorum::{
     DisputeBehavior, LowParticipantsBehavior, QuorumPolicy,
@@ -2619,7 +2619,7 @@ impl IntakeState {
         // framework checks the bond amount; whether the fee/penalty shape
         // rewards honesty is a question only the intake asks, because the
         // framework cannot know the chain's stance on it.
-        if !honesty_is_cheaper(&economics, economics.routing_ceiling_atoms) {
+        if !honesty_is_cheaper_across_the_range(&economics) {
             return Err(IntakeError::DishonestEconomics);
         }
         let adapter = spec.build(bls, Some(golden.clone()));
@@ -4938,12 +4938,11 @@ mod tests {
     }
 
     #[test]
-    fn conservative_economics_keep_honesty_cheaper_at_the_ceiling() {
-        let economics = IntakeState::conservative_economics(1_000_000_000);
-        assert!(honesty_is_cheaper(
-            &economics,
-            economics.routing_ceiling_atoms
-        ));
+    fn conservative_economics_keep_honesty_cheaper_across_the_range() {
+        for ceiling in [1_000, 1_000_000, 1_000_000_000] {
+            let economics = IntakeState::conservative_economics(ceiling);
+            assert!(honesty_is_cheaper_across_the_range(&economics), "{ceiling}");
+        }
     }
 
     // --- PairingBls: the production pairing check's own gates ---

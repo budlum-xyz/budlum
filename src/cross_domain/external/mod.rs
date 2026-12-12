@@ -277,8 +277,8 @@ pub use pospace_vdf::{
 };
 pub use profile::{profile_of, DomainProfile, DomainRecord, DomainState, StateEvent, BOND_UNIT};
 pub use prover::{
-    honesty_is_cheaper, required_bond_atoms, ChallengeReward, DomainEconomics, ProverBond,
-    ProverFee, Slashing, BOND_RATIO_DEN, BOND_RATIO_NUM, BPS_DEN,
+    honesty_is_cheaper, honesty_is_cheaper_across_the_range, required_bond_atoms, ChallengeReward,
+    DomainEconomics, ProverBond, ProverFee, Slashing, BOND_RATIO_DEN, BOND_RATIO_NUM, BPS_DEN,
 };
 pub use quorum::{
     decide, group_answers, lead_is_unassailable, Answer, AnswerGroup, DisputeBehavior,
