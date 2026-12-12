@@ -747,6 +747,59 @@ fn observe(
     Ok(())
 }
 
+/// The governance-pinned Tendermint anchor of `domain`: its `config_hash`
+/// names an intake record whose spec is a `TendermintCommit` on a network
+/// with a pinned anchor of the same chain id.
+fn pinned_tendermint_anchor_for(
+    state: &AccountState,
+    domain: &crate::domain::types::ConsensusDomain,
+) -> Result<crate::cross_domain::external::tendermint::PinnedTendermintAnchor, SettlementTxError> {
+    if domain.config_hash == [0u8; 32] {
+        return Err(refused(
+            "Tendermint slash domain names no external intake record",
+        ));
+    }
+    use crate::cross_domain::external::{AdapterId, AdapterSpec, DomainKey};
+    let intake = &state.settlement.external_intake;
+    let (pinned, chain_id) = if let Some(entry) = intake.entries.get(&DomainKey(domain.config_hash))
+    {
+        let AdapterSpec::TendermintCommit {
+            network, chain_id, ..
+        } = &entry.spec
+        else {
+            return Err(refused(
+                "Tendermint slash domain intake record is not a Tendermint commit spec",
+            ));
+        };
+        let pinned = intake
+            .pinned_tendermint_anchors
+            .get(network)
+            .ok_or_else(|| refused("Tendermint slash domain network has no pinned anchor"))?;
+        (pinned, chain_id.as_str())
+    } else {
+        // No intake record: the key must be the one a Tendermint commit
+        // adapter derives for a pinned network, or the domain has no anchor.
+        let (_, pinned) = intake
+            .pinned_tendermint_anchors
+            .iter()
+            .find(|(network, _)| {
+                let adapter = AdapterId::from_name(&format!("tendermint-commit-{network}"));
+                DomainKey::from_parts(&adapter, network).0 == domain.config_hash
+            })
+            .ok_or_else(|| refused("Tendermint slash domain has no pinned Tendermint anchor"))?;
+        (pinned, pinned.chain_id.as_str())
+    };
+    if pinned.chain_id.trim().is_empty()
+        || pinned.chain_id != chain_id
+        || pinned.validator_set_hash == [0u8; 32]
+    {
+        return Err(refused(
+            "Tendermint slash domain intake record disagrees with its pinned anchor",
+        ));
+    }
+    Ok(pinned.clone())
+}
+
 /// Verify ICS-07 `CometBFT` misbehaviour and slash culpable restaked operators.
 ///
 /// Runs full IBC ICS-07 misbehaviour verification through a pinned
@@ -794,9 +847,53 @@ pub fn execute_tendermint_misbehaviour_slash(
             "Tendermint slash requires an active Tendermint/BFT settlement domain",
         ));
     }
+    // The trusted state comes from the caller. Unbound, a caller could name
+    // any chain and any validator set, so a signed header from elsewhere, or
+    // an honest header judged against a forged trusted state, would slash an
+    // operator. It must match the governance-pinned anchor of the domain's
+    // own intake record: the same chain id and the same validator set.
+    let pinned = pinned_tendermint_anchor_for(state, domain)?;
     let _ = TendermintLightParams::standard_for_unbonding(light_params.unbonding_period_secs)
         .map_err(|e| refused(format!("Tendermint unbonding period rejected: {e}")))?;
     let anchor_root = validator_set_hash(&trusted.validators);
+    if trusted.chain_id != pinned.chain_id {
+        return Err(refused(
+            "trusted Tendermint state chain_id does not match the pinned anchor",
+        ));
+    }
+    if anchor_root != pinned.validator_set_hash {
+        return Err(refused(
+            "trusted Tendermint validator set does not match the pinned anchor",
+        ));
+    }
+    // The pinned anchor commits a chain id and a validator set, not a header
+    // with its next-validators hash. A single-header lunatic claim judges a
+    // header against that unauthenticated field, so it would let a caller
+    // frame an honest block: two conflicting signed commits are required.
+    let Some(header_2) = misbehaviour.header_2.as_ref() else {
+        return Err(refused(
+            "a single-header Tendermint lunatic claim needs an authenticated parent commit: \
+             supply two conflicting commits",
+        ));
+    };
+    let trusting = trusted
+        .trusting_period_secs
+        .min(light_params.trusting_period_secs)
+        .min(crate::cross_domain::external::IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS);
+    if trusting == 0 {
+        return Err(refused("Tendermint trusting period must be positive"));
+    }
+    let earliest_commit = misbehaviour.header_1.commit_time.min(header_2.commit_time);
+    if trusted.time_secs > earliest_commit {
+        return Err(refused(
+            "trusted Tendermint state cannot postdate the misbehaviour it judges",
+        ));
+    }
+    if now_secs.saturating_sub(earliest_commit) >= trusting {
+        return Err(refused(
+            "Tendermint misbehaviour is older than the trusting window",
+        ));
+    }
     let mut client =
         TendermintLightClient::new(trusted.clone(), anchor_root, anchor_root, *light_params)
             .map_err(|e| refused(format!("Tendermint trusted anchor rejected: {e}")))?;
@@ -2008,6 +2105,15 @@ mod tests {
         );
         domain.operator = Some(dom_op);
         domain.plugin_code_hash = Some([0x77; 32]);
+        // The domain names the intake key of its pinned provider network.
+        let network = "ics-provider";
+        domain.config_hash = crate::cross_domain::external::DomainKey::from_parts(
+            &crate::cross_domain::external::AdapterId::from_name(&format!(
+                "tendermint-commit-{network}"
+            )),
+            network,
+        )
+        .0;
         state.add_balance(&dom_op, domain.operator_bond.saturating_add(FEE));
         crate::settlement::domains::register_domain(&mut state, domain).expect("tm domain");
 
@@ -2141,6 +2247,13 @@ mod tests {
                 .collect();
             c
         };
+        state.settlement.external_intake.pin_tendermint_anchor(
+            network,
+            crate::cross_domain::external::tendermint::PinnedTendermintAnchor {
+                chain_id: chain_id.to_string(),
+                validator_set_hash: set_hash,
+            },
+        );
         let light_params = TendermintLightParams::standard_for_unbonding(1_814_400).unwrap();
         let trusted = TrustedTendermintState {
             chain_id: chain_id.to_string(),
@@ -2154,6 +2267,80 @@ mod tests {
             header_1: mk_fork([0xA1; 32], &[0, 1, 2]),
             header_2: Some(mk_fork([0xB2; 32], &[1, 2, 3])),
         };
+
+        // A trusted state naming another chain is not the pinned anchor.
+        let foreign = TrustedTendermintState {
+            chain_id: "foreign-devnet-9".to_string(),
+            ..trusted.clone()
+        };
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &foreign,
+                &light_params,
+                &misbehaviour,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // A validator set other than the pinned one is refused the same way.
+        let mut other_set = trusted.clone();
+        other_set.validators[0].voting_power = 101;
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &other_set,
+                &light_params,
+                &misbehaviour,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // A single honest header judged against a forged next-validators hash
+        // frames nobody: two conflicting commits are required.
+        let lunatic_trusted = TrustedTendermintState {
+            height: 899,
+            time_secs: 1_790_000_590,
+            next_validators_hash: [0xFF; 32],
+            ..trusted.clone()
+        };
+        let framing = TendermintMisbehaviour {
+            header_1: mk_fork([0xA1; 32], &[0, 1, 2]),
+            header_2: None,
+        };
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &lunatic_trusted,
+                &light_params,
+                &framing,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // Evidence older than the trusting window slashes nobody.
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &trusted,
+                &light_params,
+                &misbehaviour,
+                1_790_000_600 + light_params.trusting_period_secs,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        assert_eq!(
+            state.settlement.shared_security.validators[&culprit_val].status,
+            RestakeStatus::Active
+        );
 
         let records = execute_tendermint_misbehaviour_slash(
             &mut state,

@@ -1021,19 +1021,7 @@ pub fn execute_app_binding_tx(
                     "a retired AppBinding application cannot be claimed",
                 ));
             }
-            crate::settlement::finality_gate::enforce_domain_not_refuted(
-                &state.settlement,
-                block,
-                crate::settlement::finality_gate::ValueGate::AppBindingClaim,
-                app.domain_key,
-            )
-            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
-            crate::settlement::finality_gate::enforce_sentry_circuit_clear(
-                &state.bridge_state.consensus_sentry,
-                crate::settlement::finality_gate::ValueGate::AppBindingClaim,
-                app.domain_key,
-            )
-            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            gate_app_binding_value(state, block, app.domain_key)?;
             ensure_serving_origin(state, app.domain_key)?;
             if evidence.chain.domain_id() != app.domain_key {
                 return Err(refused(
@@ -1115,6 +1103,9 @@ pub fn execute_app_binding_tx(
                     "a retired AppBinding application cannot be claimed",
                 ));
             }
+            // A signed claim moves the same value as an anchored one: the
+            // domain's finality row and its Sentry circuit decide alike.
+            gate_app_binding_value(state, block, app.domain_key)?;
             ensure_serving_origin(state, app.domain_key)?;
             if *valid_until_block <= app.claim_expiry {
                 return Err(refused(
@@ -1487,6 +1478,7 @@ pub fn execute_app_binding_tx(
             // `Register`, `Claim` and `OpenIntent`: an app binding whose domain
             // cannot serve as a trust anchor, or that has stopped anchoring,
             // must not settle, even for an intent opened while it could.
+            gate_app_binding_value(state, block, app.domain_key)?;
             ensure_serving_origin(state, app.domain_key)?;
             // The intent's own snapshot decides which emitter may prove this
             // call, so a rotation after the award cannot invalidate work the
@@ -1559,6 +1551,33 @@ pub fn execute_app_binding_tx(
             settle_expired_intent(state, &intent)
         }
     }
+}
+
+/// The shared finality and Sentry doors for every AppBinding arm that pays
+/// out: a domain refuted or pending in the derived certificate, or whose
+/// Sentry circuit is escalated, moves no value through `Claim`,
+/// `ClaimBySignature` or `Fulfill`.
+fn gate_app_binding_value(
+    state: &AccountState,
+    block: u64,
+    domain_key: u32,
+) -> Result<(), SettlementTxError> {
+    use crate::settlement::finality_gate::{
+        enforce_domain_not_refuted, enforce_sentry_circuit_clear, ValueGate,
+    };
+    enforce_domain_not_refuted(
+        &state.settlement,
+        block,
+        ValueGate::AppBindingClaim,
+        domain_key,
+    )
+    .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+    enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        ValueGate::AppBindingClaim,
+        domain_key,
+    )
+    .map_err(|e| SettlementTxError::Refused(e.to_string()))
 }
 
 /// Retire one intent that is past its deadline: drop the row, settle the
@@ -3758,5 +3777,82 @@ mod tests {
         apply_claim(&mut state, &app_after, &id, payout).unwrap();
         assert_eq!(state.get_balance(&payout), 500);
         assert_eq!(state.get_balance(&mirror_addr), 0);
+    }
+
+    #[test]
+    fn claim_by_signature_refuses_while_the_domain_sentry_is_escalated() {
+        use crate::cross_domain::external::sentry::{
+            ConsensusSentry, DomainQuantumPosture, SentryCircuitState, SentryDomainPolicy,
+            SentryObservation, DEFAULT_MAX_RESTAKE_SHARE_PPM,
+        };
+        const SIGNATURE: &str = "d988638ac25e6650eb787f5ccc329eecc9af09d0848904c3f88948628ac3afe335e456596a9c5234d20371a472d961555aeb9768a78961699233975f3e6998511c";
+        let operator = Address::from([0x01; 32]);
+        let registrant = Address::from([0x02; 32]);
+        let payout = Address::from([0x33; 32]);
+        let mut state = state_with_domain(operator);
+        state.add_balance(&registrant, 1_000_000);
+        let eoa = hex::decode("2c7536e3605d9c16a7a3d7b1898e529396a65c23").unwrap();
+        run_binding_tx(
+            &mut state,
+            &ctx(registrant),
+            &BindingTx::Register {
+                domain_key: DOMAIN,
+                origin_app: eoa.clone(),
+                manifest_hash: [0x11; 32],
+            },
+        )
+        .unwrap();
+        let id = calc_binding_id(DOMAIN, &eoa);
+        let claim = BindingTx::ClaimBySignature {
+            app_binding_id: id,
+            payout,
+            valid_until_block: 100,
+            signature: hex::decode(SIGNATURE).unwrap(),
+        };
+
+        // Halt the domain's circuit: a stall past its bound.
+        let key = ConsensusSentry::domain_key_for_id(DOMAIN);
+        let sentry = &mut state.bridge_state.consensus_sentry;
+        if sentry.domain(&key).is_none() {
+            sentry
+                .register_domain(
+                    key.clone(),
+                    SentryDomainPolicy {
+                        consensus_family: "test-domain".into(),
+                        quantum_posture: DomainQuantumPosture::ClassicalOnly,
+                        max_finality_stall_secs: 60,
+                        min_trusting_window_secs: 30,
+                        max_reorg_blocks: 0,
+                        max_consecutive_proof_failures: 2,
+                        max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+                        recovery_cooldown_secs: 300,
+                    },
+                )
+                .expect("register sentry domain");
+        }
+        sentry
+            .observe(&SentryObservation {
+                domain_id: key.clone(),
+                height: 100,
+                state_root: [0x22; 32],
+                observed_at_secs: 1_000,
+                remaining_trust_window_secs: Some(600),
+                restake_share_ppm: 100_000,
+            })
+            .expect("initial observation");
+        sentry.check_liveness(1_000 + 3_600 * 24);
+        assert_ne!(
+            sentry.domain(&key).expect("watched").circuit,
+            SentryCircuitState::Open
+        );
+
+        let err = execute_app_binding_tx(&mut state, &ctx(registrant), &claim).unwrap_err();
+        assert!(err.to_string().contains("sentry"), "got: {err}");
+        assert!(state
+            .settlement
+            .app_binding
+            .apps
+            .get(&id)
+            .is_some_and(|app| app.claim_expiry < 100));
     }
 }

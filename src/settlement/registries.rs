@@ -510,7 +510,12 @@ impl SettlementRegistries {
         if self.domains.is_empty() {
             return None;
         }
-        let all_commitments = self.commitments.commitments_for_global_block();
+        // Only evidence that already existed at this checkpoint may finalise
+        // it: reading the whole map let a later commitment settle an earlier
+        // height, so one checkpoint could carry different certificates.
+        let all_commitments = self
+            .commitments
+            .commitments_accepted_at_or_before(checkpoint_height);
         let mut entries = Vec::new();
         for domain in self.domains.domains() {
             let pq_attested = matches!(

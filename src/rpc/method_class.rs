@@ -122,6 +122,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getExternalDomainProfile", Public, Read),
     row("bud_getExternalDomains", Public, Read),
     row("bud_getBridgeGuard", Public, Read),
+    row("bud_getDomainCommitment", Public, Read),
     row("bud_getExternalIntakeDigest", Public, Read),
     // refused; the doors are `ExternalDomainTx::Readmit` and
     // `ExternalDomainTx::ScheduleFork`.

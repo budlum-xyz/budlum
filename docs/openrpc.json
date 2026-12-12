@@ -547,6 +547,36 @@
       "x-listener": "public"
     },
     {
+      "description": "One accepted commitment of `domain_id` at `domain_height`, the\nsettlement height it was accepted at, and its Merkle inclusion proof\nagainst the commitment registry root a global header commits. A\nreader checks the commitment without trusting this node.",
+      "name": "bud_getDomainCommitment",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "domain_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "One accepted commitment of `domain_id` at `domain_height`, the settlement height it was accepted at, and its Merkle inclusion proof against the commitment registry root a global header commits.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "One fact of the Fact Ledger by its 32-byte id (hex): the fact, its\nfirst prover, when it was verified, whether it was consumed, whether\nit is still live, whether it may leave the hub (a B.U.D. content fact\nwaits for its checkpoint to be LDF-final), whether its guarantee\ncarries data availability, and the proof archive. A transaction names\na live fact instead of sending its proof again.",
       "name": "bud_getFact",
       "paramStructure": "by-position",

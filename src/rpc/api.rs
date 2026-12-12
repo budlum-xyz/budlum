@@ -153,6 +153,17 @@ pub trait BudlumApi {
     #[method(name = "bud_getDomainCommitments")]
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// One accepted commitment of `domain_id` at `domain_height`, the
+    /// settlement height it was accepted at, and its Merkle inclusion proof
+    /// against the commitment registry root a global header commits. A
+    /// reader checks the commitment without trusting this node.
+    #[method(name = "bud_getDomainCommitment")]
+    async fn get_domain_commitment(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// One fact of the Fact Ledger by its 32-byte id (hex): the fact, its
     /// first prover, when it was verified, whether it was consumed, whether
     /// it is still live, whether it may leave the hub (a B.U.D. content fact

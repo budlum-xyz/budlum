@@ -3075,15 +3075,22 @@ impl BudlumApiServer for RpcServer {
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
         );
-        let established = matches!(
-            proof.entry.verdict,
-            crate::consensus::universal_finality::FinalityVerdict::Established
+        // The answer comes from the same door every value move passes: the
+        // re-derived certificate, the Sentry's quantum and circuit questions,
+        // the event-root floor and the route arithmetic. A per-endpoint
+        // reading of the row would admit what the door refuses.
+        let sentry = self.chain.get_consensus_sentry().await;
+        let gate = crate::settlement::finality_gate::check_certificate_value_gate(
+            &cert,
+            &sentry,
+            crate::settlement::finality_gate::ValueGate::UniversalPayment,
+            domain_id,
+            None,
+            crate::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
         );
-        let admits_value = established && proof.entry.guarantee.admits_cross_domain_value();
-        let safe_ceiling = if admits_value {
-            econ.safe_value_outflow_ceiling_atoms
-        } else {
-            0
+        let (admits_value, refusal_reason, safe_ceiling) = match gate {
+            Ok(verdict) => (true, None, verdict.safe_value_outflow_ceiling_atoms),
+            Err(refusal) => (false, Some(refusal.to_string()), 0),
         };
         Ok(serde_json::json!({
             "domainId": domain_id,
@@ -3094,6 +3101,7 @@ impl BudlumApiServer for RpcServer {
             "rowDigest": Self::bytes32_to_0x(proof.entry.row_digest()),
             "guaranteeLabel": proof.entry.guarantee.label(),
             "admitsCrossDomainValue": admits_value,
+            "refusalReason": refusal_reason,
             "corruptionCostAtoms": econ.corruption_cost_atoms.to_string(),
             "safeValueOutflowCeilingAtoms": safe_ceiling.to_string(),
             "entry": proof.entry,
@@ -3267,6 +3275,41 @@ impl BudlumApiServer for RpcServer {
                 .map(Self::domain_commitment_to_json)
                 .collect(),
         ))
+    }
+
+    async fn get_domain_commitment(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let view = self
+            .chain
+            .get_domain_commitment(domain_id, domain_height)
+            .await
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    -32004,
+                    format!(
+                        "no accepted commitment for domain {domain_id} at height {domain_height}"
+                    ),
+                    None::<()>,
+                )
+            })?;
+        Ok(serde_json::json!({
+            "commitment": Self::domain_commitment_to_json(view.commitment),
+            "acceptedAt": view.accepted_at,
+            "registryRoot": Self::bytes32_to_0x(view.root),
+            "proof": {
+                "leaf": Self::bytes32_to_0x(view.proof.leaf),
+                "index": view.proof.index,
+                "siblings": view
+                    .proof
+                    .siblings
+                    .iter()
+                    .map(|s| Self::bytes32_to_0x(*s))
+                    .collect::<Vec<_>>(),
+            },
+        }))
     }
 
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {

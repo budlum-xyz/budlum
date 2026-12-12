@@ -248,12 +248,13 @@ fn finality_read_refusal(
 /// and the inclusion path. The anchor line names the flags `bud finality
 /// show|route` takes, so the CLI's trust input comes from this verified
 /// chain rather than from the node it then queries. Nothing is returned
-/// unless every row of every read verified. A verified inclusion is not yet
+/// unless every row of every read verified; each read's certificate then
+/// becomes the head the next one must continue. A verified inclusion is not yet
 /// finality: the row is reported only when its verdict is `Established` and it
 /// carries every binding in `required_binds`; any other row refuses the read,
 /// with the same two sets the value gate names.
 fn verify_finality_reads(
-    client: &LightClient,
+    client: &mut LightClient,
     verified: &VerifiedCheckpoint,
     opening: Option<(&GlobalHeaderOpening, [u8; 32])>,
     reads: &[FinalityRead],
@@ -320,6 +321,12 @@ fn verify_finality_reads(
                 proof.entry.binds
             ));
         }
+        client.accept_certificate(&read.certificate).map_err(|e| {
+            format!(
+                "finality read for checkpoint {} rejected: {e}",
+                verified.height
+            )
+        })?;
     }
     Ok(lines)
 }
@@ -635,7 +642,7 @@ fn main() -> ExitCode {
                     );
                 }
                 match verify_finality_reads(
-                    &client,
+                    &mut client,
                     &verified,
                     opening,
                     &export.finality_reads,
@@ -948,9 +955,9 @@ mod finality_read_tests {
     fn a_committed_certificate_yields_verified_rows_and_the_cli_anchor() {
         let honest = certificate(0x01);
         let digest = hex::encode(honest.certificate_digest);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[1, 2])],
@@ -986,9 +993,9 @@ mod finality_read_tests {
         };
         let cert = compose_global_finality_certificate(&[row(1, 0x01), stalled])
             .expect("compose the certificate");
-        let (client, checkpoint, opening, body) = anchored(&cert);
+        let (mut client, checkpoint, opening, body) = anchored(&cert);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(cert, &[2])],
@@ -1005,9 +1012,9 @@ mod finality_read_tests {
         rejected.verdict = FinalityVerdict::Refuted { code: 7 };
         let cert = compose_global_finality_certificate(&[row(1, 0x01), rejected])
             .expect("compose the certificate");
-        let (client, checkpoint, opening, body) = anchored(&cert);
+        let (mut client, checkpoint, opening, body) = anchored(&cert);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(cert, &[2])],
@@ -1021,9 +1028,9 @@ mod finality_read_tests {
     #[test]
     fn the_verified_line_names_the_binds_the_row_carries() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[1])],
@@ -1086,9 +1093,9 @@ mod finality_read_tests {
         // it is refused there and nothing is printed as verified.
         let mut forged = certificate(0x01);
         forged.established[0].binds = FinalityBinds::EVENT_ROOT;
-        let (client, checkpoint, opening, body) = anchored(&forged);
+        let (mut client, checkpoint, opening, body) = anchored(&forged);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(forged, &[1])],
@@ -1117,9 +1124,9 @@ mod finality_read_tests {
     #[test]
     fn a_self_consistent_forgery_the_header_does_not_commit_to_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(certificate(0xEE), &[1])],
@@ -1130,11 +1137,64 @@ mod finality_read_tests {
     }
 
     #[test]
+    fn a_later_certificate_cannot_take_a_certified_domain_backwards() {
+        let at = |checkpoint: u64, height: u64| {
+            let mut entry = row(1, 0x01);
+            entry.checkpoint_height = checkpoint;
+            entry.height = height;
+            compose_global_finality_certificate(&[entry]).expect("compose")
+        };
+        let honest = certificate(0x01);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
+        verify_finality_reads(
+            &mut client,
+            &checkpoint,
+            Some((&opening, body)),
+            &[read(honest.clone(), &[1, 2])],
+            FinalityBinds::NONE,
+        )
+        .expect("the first certificate becomes the head");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(honest.certificate_digest)
+        );
+        // The same certificate read again is current.
+        client
+            .ensure_certificate_is_current(&honest)
+            .expect("the head is current");
+        // An older or equal checkpoint is not.
+        let stale = at(HEIGHT, 500);
+        assert!(client.ensure_certificate_is_current(&stale).is_err());
+        let earlier = at(HEIGHT - 1, 500);
+        assert!(client.accept_certificate(&earlier).is_err());
+        // A later checkpoint that reports domain 1 at an older block is refused.
+        let rollback = at(HEIGHT + 10, 100);
+        let err = client
+            .accept_certificate(&rollback)
+            .expect_err("domain 1 was certified at height 101");
+        assert!(err.to_string().contains("goes back"), "{err}");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(honest.certificate_digest),
+            "a refused certificate leaves the head where it was"
+        );
+        // A later checkpoint that moves the domain forward becomes the head.
+        let forward = at(HEIGHT + 10, 101);
+        client
+            .accept_certificate(&forward)
+            .expect("same height is fine");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(forward.certificate_digest)
+        );
+    }
+
+    #[test]
     fn a_read_without_a_verified_global_header_opening_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, _opening, _body) = anchored(&honest);
+        let (mut client, checkpoint, _opening, _body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             None,
             &[read(honest, &[1])],
@@ -1150,9 +1210,9 @@ mod finality_read_tests {
     #[test]
     fn a_read_that_proves_no_domain_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[])],
@@ -1165,11 +1225,11 @@ mod finality_read_tests {
     #[test]
     fn a_read_for_another_checkpoint_is_left_for_that_checkpoint() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let mut later = read(certificate(0x01), &[1]);
         later.certificate.checkpoint_height = HEIGHT + 10;
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[later],

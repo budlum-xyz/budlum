@@ -192,6 +192,11 @@ impl FinalityGuarantee {
         proof: &crate::domain::FinalityProof,
         pq_enforced: bool,
     ) -> Self {
+        // Raw bytes are refused by every adapter and bind nothing: the
+        // guarantee is the empty one, whatever the domain's kind.
+        if matches!(proof, crate::domain::FinalityProof::Raw(_)) {
+            return Self::no_observed_backing();
+        }
         if matches!(proof, crate::domain::FinalityProof::AggregatedProg { .. }) {
             let allowlisted = !domain.zk_program_allowlist.is_empty();
             return Self {
@@ -1235,7 +1240,26 @@ impl FinalityGuarantee {
                     ..promised
                 }
             }
-            SecurityBacking::Zk { .. } => promised,
+            // A validity proof anchors the state root and nothing beside it,
+            // so it neither raises nor lowers the promised bound. When the
+            // registration itself declares no state-root binding, though, the
+            // proof would stand in for a binding nothing checked: the root
+            // claims are scrubbed and the bound is left as pinned.
+            SecurityBacking::Zk { .. } => {
+                if promised.attestation.state_root {
+                    return promised;
+                }
+                Self {
+                    attestation: CommitmentAttestation {
+                        state_root: false,
+                        tx_root: false,
+                        event_root: false,
+                        parent: false,
+                        hub_echo: false,
+                    },
+                    ..promised
+                }
+            }
         }
     }
 
@@ -3482,6 +3506,198 @@ mod external_backing_tests {
     /// The rule that makes the two halves one: the observed backing may only
     /// ever REDUCE the promised bound. A backing stronger than the
     /// registration promised must not inflate it.
+    /// Every adapter family left in its closed admission state (nothing
+    /// pinned) promises nothing: no fault tolerance and no value. A family
+    /// added later must join this list.
+    #[test]
+    fn every_unpinned_adapter_spec_is_fail_closed() {
+        let specs = vec![
+            AdapterSpec::EthereumSync {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::BitcoinSpv {
+                network: "net".into(),
+                anchor: None,
+            },
+            AdapterSpec::DataAvailability {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::HotStuffQc {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::DagCertificate {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::CasperFfg {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::MysticetiDag {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::BitVmCovenant {
+                network: "net".into(),
+                anchor: None,
+            },
+            AdapterSpec::SolanaTowerBft {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::PoSpaceVdf {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::AptosJolteonBft {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::NearDoomslugBft {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::ChainKeyNiDkg {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::BabylonEots {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::NipopowSuperblock {
+                network: "net".into(),
+                genesis: None,
+            },
+            AdapterSpec::Ghostdag {
+                network: "net".into(),
+                anchor: None,
+            },
+            AdapterSpec::HoneyBadgerBft {
+                network: "net".into(),
+                committee: None,
+            },
+            AdapterSpec::HeterogeneousMultiProver {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::StarkValidityRollup {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::AuxPowPop {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::BasedPreconf {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::OuroborosMithril {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::RestakingAvs {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::SimplexBft {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::StellarScp {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::TonCatchainBft {
+                network: "net".into(),
+                pinned: None,
+            },
+            AdapterSpec::ZkVm {
+                network: "net".into(),
+                program_hash: None,
+                chain_id: None,
+            },
+            AdapterSpec::TendermintCommit {
+                network: "net".into(),
+                chain_id: "chain".into(),
+                validator_set_hash: None,
+            },
+        ];
+        for spec in specs {
+            let g = FinalityGuarantee::for_external_spec_declared(&spec);
+            assert_eq!(
+                g.fault_tolerance_bps, 0,
+                "unpinned spec keeps a bound: {spec:?}"
+            );
+            assert!(
+                !g.admits_cross_domain_value(),
+                "unpinned spec admits value: {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_finality_proof_carries_no_guarantee() {
+        let mut domain = crate::domain::plugin::default_domain(
+            99,
+            crate::domain::types::ConsensusKind::PoS,
+            9_999,
+            "native-pos-v1",
+            1,
+        );
+        domain.validator_set_hash = [0xAA; 32];
+        let g = FinalityGuarantee::for_proof(
+            &domain,
+            &crate::domain::FinalityProof::Raw(vec![1, 2, 3]),
+            true,
+        );
+        assert_eq!(g.fault_tolerance_bps, 0);
+        assert!(!g.slashable_backing);
+        assert!(!g.attestation.binds_every_commitment());
+        assert!(!g.attestation.state_root);
+        assert!(!g.admits_cross_domain_value());
+    }
+
+    #[test]
+    fn a_validity_proof_does_not_bind_roots_the_registration_never_declared() {
+        // A header-chain registration declares the transaction root and the
+        // parent, never the state root; a validity proof observed for it is a
+        // contradiction and must not keep root claims nothing checked.
+        let spec = AdapterSpec::BitcoinSpv {
+            network: "btc".into(),
+            anchor: Some(
+                crate::cross_domain::external::bitcoin_spv::PinnedBitcoinAnchor {
+                    height: 840_000,
+                    block_hash: [0x11; 32],
+                    bits: 0x1703_4219,
+                },
+            ),
+        };
+        let promised = FinalityGuarantee::for_external_spec_declared(&spec);
+        assert!(!promised.attestation.state_root);
+        assert!(promised.attestation.tx_root && promised.attestation.parent);
+        let observed = FinalityGuarantee::for_external_spec_with_backing(
+            &spec,
+            Some(&SecurityBacking::Zk {
+                system: ProofSystem::Stark,
+                public_inputs_digest: [1; 32],
+            }),
+        );
+        assert!(!observed.attestation.state_root);
+        assert!(!observed.attestation.tx_root);
+        assert!(!observed.attestation.event_root);
+        assert!(!observed.attestation.parent);
+        assert_eq!(observed.fault_tolerance_bps, promised.fault_tolerance_bps);
+    }
+
     #[test]
     fn the_observed_backing_can_only_reduce_the_promised_bound() {
         let spec = AdapterSpec::BitcoinSpv {

@@ -440,6 +440,69 @@ pub fn check_ingest_garden_domain_reservation(
     Ok(())
 }
 
+/// Put a freshly registered domain in front of the Sentry at once.
+///
+/// The Sentry is otherwise filled at block end
+/// (`AccountState::refresh_consensus_sentry`), but a domain registered by a
+/// transaction can reach a value door in that same block, where the circuit
+/// check would read "no record" as clear. The record seeded here carries the
+/// same family and the same conservative posture the block-end pass gives a
+/// domain nothing has been observed for, so that pass finds it and leaves it.
+/// A full Sentry is left to the block-end pass to report: a capacity limit
+/// never turns into a registration failure.
+fn seed_sentry_for_registered_domain(state: &mut AccountState, domain: &ConsensusDomain) {
+    use crate::cross_domain::external::sentry::{
+        ConsensusSentry, DomainQuantumPosture, SentryDomainPolicy, DEFAULT_MAX_RESTAKE_SHARE_PPM,
+    };
+    let key = ConsensusSentry::domain_key_for_id(domain.id);
+    if state.bridge_state.consensus_sentry.domain(&key).is_some() {
+        return;
+    }
+    let mut posture = match domain.kind {
+        ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,
+        _ => DomainQuantumPosture::ClassicalOnly,
+    };
+    let mut consensus_family = if domain.finality_adapter.is_empty() {
+        "consensus-domain".to_owned()
+    } else {
+        domain.finality_adapter.clone()
+    };
+    // A domain bound to an external intake record reads its posture from the
+    // backing that record carries, as the block-end pass does.
+    if domain.finality_adapter == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER {
+        use crate::cross_domain::external::spec::{AssumptionClass, SecurityBacking};
+        if let Some(reg) = state.settlement.external_intake.registry.domain(
+            &crate::cross_domain::external::DomainKey(domain.config_hash),
+        ) {
+            posture = match &reg.record.last_backing {
+                Some(SecurityBacking::Work { .. }) => DomainQuantumPosture::PurePostQuantum,
+                Some(SecurityBacking::Zk { system, .. })
+                    if system.assumption_class() == AssumptionClass::Hash =>
+                {
+                    DomainQuantumPosture::PurePostQuantum
+                }
+                _ => DomainQuantumPosture::ClassicalOnly,
+            };
+            if !reg.record.descriptor.name.is_empty() {
+                consensus_family = reg.record.descriptor.name.clone();
+            }
+        }
+    }
+    let _ = state.bridge_state.consensus_sentry.register_domain(
+        key,
+        SentryDomainPolicy {
+            consensus_family,
+            quantum_posture: posture,
+            max_finality_stall_secs: 3_600,
+            min_trusting_window_secs: 600,
+            max_reorg_blocks: 6,
+            max_consecutive_proof_failures: 3,
+            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            recovery_cooldown_secs: 3_600,
+        },
+    );
+}
+
 /// Register a consensus domain in the settlement registry.
 ///
 /// # Errors
@@ -1160,6 +1223,17 @@ impl CommitmentAttestation {
     /// finality profile derivation without loosening [`Self::for_domain`].
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &FinalityProof) -> Self {
+        // Raw bytes are refused by every adapter and bind no commitment
+        // field, whatever the domain's kind would otherwise attest.
+        if matches!(proof, FinalityProof::Raw(_)) {
+            return Self {
+                state_root: false,
+                tx_root: false,
+                event_root: false,
+                parent: false,
+                hub_echo: false,
+            };
+        }
         match (&domain.kind, proof) {
             (ConsensusKind::Dag, FinalityProof::Dag { .. } | FinalityProof::DagPq { .. })
             | (ConsensusKind::Poh, FinalityProof::Poh { .. } | FinalityProof::PohPq { .. })
@@ -2059,7 +2133,9 @@ pub fn execute_settlement_tx(
             // beside the other settlement bonds.
             state
                 .lock_external_bond(&ctx.sender, domain.operator_bond)
-                .map_err(SettlementTxError::Refused)
+                .map_err(SettlementTxError::Refused)?;
+            seed_sentry_for_registered_domain(state, domain);
+            Ok(())
         }
         SettlementTx::SubmitCommitment(payload) => {
             refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
@@ -3490,6 +3566,35 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_domain_is_in_front_of_the_sentry_in_the_same_block() {
+        use crate::cross_domain::external::sentry::{ConsensusSentry, DomainQuantumPosture};
+        let mut state = AccountState::new();
+        let domain = pow(43);
+        let operator = operator(&domain);
+        state.add_balance(&operator, MIN_DOMAIN_OPERATOR_BOND + FEE);
+        let key = ConsensusSentry::domain_key_for_id(43);
+        assert!(state.bridge_state.consensus_sentry.domain(&key).is_none());
+        execute_settlement_tx(
+            &mut state,
+            &ctx(operator),
+            &SettlementTx::RegisterDomain(Box::new(domain)),
+        )
+        .expect("register domain 43");
+        // No block end has run: the record is there already, so the value
+        // doors read a real circuit instead of none.
+        let watched = state
+            .bridge_state
+            .consensus_sentry
+            .domain(&key)
+            .expect("the registration seeds the sentry");
+        assert_eq!(
+            watched.policy.quantum_posture,
+            DomainQuantumPosture::PurePostQuantum
+        );
+        assert!(watched.circuit.accepts_settlement());
+    }
+
+    #[test]
     fn domain_registration_escrow_overflow_does_not_register_or_debit() {
         let mut state = AccountState::new();
         let domain = pow(41);
@@ -3892,12 +3997,13 @@ mod tests {
             .expect("commits");
         accept_verified_commitment(&mut state, committed.clone()).expect("accepted");
 
+        // Delivery is relayer-free: the carrier holds no registry role and no
+        // bond, and the proof alone decides.
         let relayer = Address::from([0x54; 32]);
-        let stake = state.registry.params().min_stake;
-        state
+        assert!(state
             .registry
-            .register(relayer, crate::registry::role::roles::RELAYER, stake, 0)
-            .unwrap();
+            .get(&relayer, crate::registry::role::roles::RELAYER)
+            .is_none());
         let delivery = |event: DomainEvent| {
             SettlementTx::DeliverMessage(Box::new(DeliverMessage {
                 domain_id: 101,
@@ -3918,6 +4024,48 @@ mod tests {
         assert!(
             execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event)).is_err(),
             "a message is delivered once"
+        );
+    }
+
+    /// Mandatory inclusion is checked where the domain block enters the hub:
+    /// a commitment whose block leaves out a message past its deadline is
+    /// refused before its proof is even read, and naming it lets the
+    /// commitment through to the proof check.
+    #[test]
+    fn a_domain_block_that_omits_a_due_message_is_refused() {
+        let mut state = AccountState::new();
+        let domain = pow(103);
+        state.add_balance(&operator(&domain), MIN_DOMAIN_OPERATOR_BOND + FEE);
+        execute_settlement_tx(
+            &mut state,
+            &ctx(operator(&domain)),
+            &SettlementTx::RegisterDomain(Box::new(domain.clone())),
+        )
+        .unwrap();
+        let due_id = [0x7D; 32];
+        state.settlement.delivery.enqueue(103, due_id, 1);
+        state.current_block_height = 1_000_000;
+
+        let mut committed = commitment(&domain, &block(1, &"00".repeat(32), 0x71), 0);
+        let submit = |committed: &DomainCommitment| {
+            SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
+                commitment: committed.clone(),
+                proof: FinalityProof::Raw(vec![0u8; 4]),
+            }))
+        };
+        let carrier = Address::from([0xCB; 32]);
+        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
+            .expect_err("a block that omits a due message is refused");
+        assert!(err.to_string().contains("overdue"), "got: {err}");
+
+        // Naming the message moves the refusal past the inclusion check:
+        // the raw proof is what refuses it now.
+        committed.delivered = vec![due_id];
+        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
+            .expect_err("a raw proof still refuses");
+        assert!(
+            !err.to_string().to_lowercase().contains("overdue"),
+            "got: {err}"
         );
     }
 
@@ -6447,6 +6595,17 @@ mod tests {
     /// different blocks at one height freeze the domain whichever lands
     /// first, the same commitment twice is idempotent, and a passed height
     /// cannot be rewritten.
+    #[test]
+    fn a_raw_proof_attests_nothing_whatever_the_domain_kind() {
+        let mut domain = default_domain(777, ConsensusKind::Dag, 7777, "dag-v1", 1);
+        for kind in [ConsensusKind::Dag, ConsensusKind::PoW, ConsensusKind::PoA] {
+            domain.kind = kind;
+            let att = CommitmentAttestation::for_proof(&domain, &FinalityProof::Raw(vec![1, 2, 3]));
+            assert!(!att.state_root && !att.tx_root && !att.event_root && !att.parent);
+            assert!(!att.hub_echo);
+        }
+    }
+
     #[test]
     fn accept_commitment_answers_the_same_in_both_arrival_orders() {
         #[derive(Debug, PartialEq)]
