@@ -45,6 +45,11 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "new",
         "a pool starts at genesis statuses and is set from the chain on sync",
     ),
+    (
+        "src/consensus/poa.rs",
+        "standalone_registry",
+        "the registry-less PoA trait methods score under genesis statuses; the chain's fork choice calls is_better_chain_under with its own registry",
+    ),
 ];
 
 /// Directories that are never production source.

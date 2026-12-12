@@ -674,6 +674,19 @@ pub trait ConsensusEngine: Send + Sync {
         self.fork_choice_score(candidate) > self.fork_choice_score(current)
     }
 
+    /// [`Self::is_better_chain`] under the chain's own scheme registry. An
+    /// engine whose score verifies signatures overrides it, so fork choice
+    /// reads the same scheme statuses block validation reads; every other
+    /// engine scores as `is_better_chain` does.
+    fn is_better_chain_under(
+        &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        current: &[Block],
+        candidate: &[Block],
+    ) -> bool {
+        self.is_better_chain(current, candidate)
+    }
+
     /// Whether `is_better_chain` can never prefer a candidate that is strictly
     /// shorter than the current chain.
     ///
