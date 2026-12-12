@@ -1129,6 +1129,13 @@ impl GenesisConfig {
     #[must_use]
     pub fn build_state(&self) -> AccountState {
         let mut state = AccountState::new();
+        // The bridge economic guard's mode is chain state, committed through
+        // the bridge root, and genesis decides it: strict on the public
+        // chains (an inbound external domain carries no mint or unlock until
+        // a ceiling is installed for it), permissive on a devnet. The guard's
+        // constructor cannot know the chain, so a genesis that did not say so
+        // left every public chain routing external flow with no ceiling.
+        crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode(&mut state, self.chain_id);
         // Fee rates and the unbonding window belong to genesis state, not a
         // node-local overlay, so every replay commits the same profile.
         state
@@ -2047,6 +2054,43 @@ mod tests {
 
         assert_eq!(genesis1.hash, genesis2.hash);
         assert_eq!(genesis1.timestamp, GENESIS_TIMESTAMP);
+    }
+
+    /// The bridge economic guard is strict on the public chains and
+    /// permissive on a devnet, and the genesis state says which: a strict
+    /// chain refuses an unconfigured external domain before any ceiling
+    /// arithmetic.
+    #[test]
+    fn genesis_state_binds_the_bridge_economic_guard_to_the_chain() {
+        for (config, strict) in [
+            (mainnet_genesis(), true),
+            (testnet_genesis(), true),
+            (devnet_genesis(), false),
+        ] {
+            let state = config.build_state();
+            assert_eq!(
+                state
+                    .bridge_state
+                    .economic_guard
+                    .requires_configured_domains(),
+                strict,
+                "chain {} must start with strict={strict}",
+                config.chain_id
+            );
+        }
+        let mut strict_state = testnet_genesis().build_state();
+        let refused = strict_state
+            .bridge_state
+            .economic_guard
+            .check_and_record_flow(7, 1, 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                crate::cross_domain::economic_guard::EconomicGuardError::UnknownDomain(7)
+            ),
+            "got {refused:?}"
+        );
     }
 
     /// The `docker-smoke-mainnet` tool (`xtask/tools`) pins the devnet genesis hash and
