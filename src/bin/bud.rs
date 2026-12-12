@@ -6935,6 +6935,7 @@ mod rpc_auth_tests {
                 data_availability: false,
                 fault_tolerance_bps: 4_999,
             },
+            independence_group_id: None,
             verdict: FinalityVerdict::Established,
         };
 
@@ -7004,6 +7005,7 @@ mod finality_anchor_tests {
                 data_availability: false,
                 fault_tolerance_bps: 4_999,
             },
+            independence_group_id: None,
             verdict: FinalityVerdict::Established,
         }
     }

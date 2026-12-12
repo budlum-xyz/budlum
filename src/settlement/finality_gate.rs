@@ -12,9 +12,9 @@
 use std::fmt;
 
 use crate::consensus::universal_finality::{
-    compose_cross_domain_route, EconomicSecurityBound, FinalityBinds, FinalityBucket,
-    FinalityGuarantee, FinalityPendingReason, FinalityVerdict, GlobalFinalityCertificate,
-    RouteFinalityBound,
+    compose_cross_domain_route, independence_group_bonds, EconomicSecurityBound, FinalityBinds,
+    FinalityBucket, FinalityGuarantee, FinalityPendingReason, FinalityVerdict,
+    GlobalFinalityCertificate, JoinWork, RouteFinalityBound,
 };
 use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
 use crate::settlement::registries::SettlementRegistries;
@@ -250,6 +250,12 @@ pub struct ValueGateVerdict {
     pub source_bucket: FinalityBucket,
     /// Safe per-epoch cross-domain value outflow ceiling in atoms.
     pub safe_value_outflow_ceiling_atoms: u128,
+    /// The work the route was priced over, in validators, one leg per
+    /// independence group. No certificate row carries a validator count, so
+    /// `population` is zero and `work` is the lower bound of one corrupt
+    /// validator per group: two disjoint groups report `work = 2`, a shared
+    /// or undeclared group `work = 1`.
+    pub join_work: JoinWork,
 }
 
 /// Compose and admit a cross-domain value route through [`compose_cross_domain_route`]
@@ -334,7 +340,7 @@ pub fn check_certificate_value_gate(
     }
 
     let hub = FinalityGuarantee::settlement_hub();
-    let (target_guarantee, target_econ_ceiling) = match target_domain {
+    let (target_guarantee, target_econ_ceiling, target_row) = match target_domain {
         Some(dst_id) => {
             let dst = cert
                 .prove_domain(dst_id)
@@ -362,9 +368,10 @@ pub fn check_certificate_value_gate(
             (
                 dst.entry.guarantee,
                 dst_econ.safe_value_outflow_ceiling_atoms,
+                Some((dst.entry.independence_group_id, dst.entry.bond_atoms)),
             )
         }
-        None => (hub, u128::MAX),
+        None => (hub, u128::MAX, None),
     };
 
     let composed = src.entry.guarantee.meet(&hub).meet(&target_guarantee);
@@ -376,14 +383,37 @@ pub fn check_certificate_value_gate(
             label: composed.label(),
         });
     };
-    let src_econ = EconomicSecurityBound::derive(
-        &src.entry.guarantee,
-        src.entry.bond_atoms,
-        src.entry.bond_atoms,
-    );
-    let safe_ceiling = src_econ
-        .safe_value_outflow_ceiling_atoms
-        .min(target_econ_ceiling);
+    // Price the route over its independence groups. The groups come from the
+    // rows (derived from each domain's registered validator set), not from a
+    // caller: rows in one group share a validator set, so one corrupt set
+    // breaks both and one bond stands behind the route; a row with no
+    // registered set shares with everything. Only rows in disjoint registered
+    // groups make the adversary buy a minority in each, and only then do
+    // both bonds stand behind the route.
+    let mut rows = vec![(src.entry.independence_group_id, src.entry.bond_atoms)];
+    rows.extend(target_row);
+    let group_bonds = independence_group_bonds(&rows);
+    let join_work = JoinWork::over_groups(&vec![None; group_bonds.len()]);
+    let pair = src.entry.guarantee.meet(&target_guarantee);
+    let safe_ceiling = if group_bonds.len() > 1 && pair.slashable_backing {
+        // Both legs must be slashable for both bonds to be at risk; the
+        // fraction is the weaker leg's, taken over the summed bonds.
+        let total_bond = group_bonds
+            .iter()
+            .try_fold(0u128, |acc, bond| acc.checked_add(*bond));
+        total_bond
+            .and_then(|total| EconomicSecurityBound::derive_conjunction(&pair, &group_bonds, total))
+            .map_or(0, |econ| econ.safe_value_outflow_ceiling_atoms)
+    } else {
+        let src_econ = EconomicSecurityBound::derive(
+            &src.entry.guarantee,
+            src.entry.bond_atoms,
+            src.entry.bond_atoms,
+        );
+        src_econ
+            .safe_value_outflow_ceiling_atoms
+            .min(target_econ_ceiling)
+    };
     Ok(ValueGateVerdict {
         gate,
         source_domain,
@@ -393,6 +423,7 @@ pub fn check_certificate_value_gate(
         guarantee_label: composed.label(),
         source_bucket: src.bucket,
         safe_value_outflow_ceiling_atoms: safe_ceiling,
+        join_work,
     })
 }
 
@@ -649,6 +680,7 @@ mod tests {
                 data_availability: false,
                 fault_tolerance_bps: bps,
             },
+            independence_group_id: None,
             verdict,
         }
     }
@@ -1228,5 +1260,103 @@ mod tests {
         // set comparison, not "all or nothing".
         enforce_required_binds(&cert, 25, FinalityBinds::EVENT_ROOT)
             .expect("the demanded binding is present");
+    }
+
+    /// Two value-admitting quorum rows with a 10_000 atom bond each, in the
+    /// given independence groups.
+    fn grouped_cert(source: Option<u32>, target: Option<u32>) -> GlobalFinalityCertificate {
+        let row = |id: u32, group: Option<u32>| DomainFinalityEntry {
+            bond_atoms: 10_000,
+            independence_group_id: group,
+            ..entry(
+                id,
+                FinalityReversibility::DeterministicQuorum,
+                true,
+                3_333,
+                FinalityVerdict::Established,
+            )
+        };
+        compose(&[row(1, source), row(2, target)]).expect("compose grouped certificate")
+    }
+
+    fn route_verdict(cert: &GlobalFinalityCertificate) -> ValueGateVerdict {
+        check_certificate_value_gate(
+            cert,
+            &empty_sentry(),
+            ValueGate::UniversalPayment,
+            1,
+            Some(2),
+            FinalityBinds::NONE,
+        )
+        .expect("a quorum route between established rows passes")
+    }
+
+    #[test]
+    fn a_route_over_one_validator_set_prices_one_bond() {
+        let verdict = route_verdict(&grouped_cert(Some(4), Some(4)));
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 3_333,
+            "one corrupt set breaks both rows, so one bond stands behind the route"
+        );
+        assert_eq!(
+            verdict.join_work,
+            JoinWork {
+                work: 1,
+                population: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_route_over_two_disjoint_groups_prices_both_bonds() {
+        let verdict = route_verdict(&grouped_cert(Some(4), Some(5)));
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 6_666,
+            "a minority in each group, so both bonds at the weaker leg's 3333 bps"
+        );
+        assert_eq!(
+            verdict.join_work,
+            JoinWork {
+                work: 2,
+                population: 0
+            },
+            "two groups, and no validator count is invented from the bonds"
+        );
+        // The composed guarantee is still the meet: the grouping prices bonds,
+        // it never raises the fraction.
+        assert_eq!(verdict.guarantee.fault_tolerance_bps, 3_333);
+    }
+
+    #[test]
+    fn an_undeclared_group_adds_no_bond() {
+        for (source, target) in [(None, Some(4)), (Some(4), None), (None, None)] {
+            let verdict = route_verdict(&grouped_cert(source, target));
+            assert_eq!(
+                verdict.safe_value_outflow_ceiling_atoms, 3_333,
+                "({source:?}, {target:?}): an undeclared row shares a group with everything"
+            );
+            assert_eq!(verdict.join_work.work, 1);
+        }
+    }
+
+    #[test]
+    fn an_unslashable_pair_is_not_priced_over_summed_bonds() {
+        let row = |id: u32, group: Option<u32>| DomainFinalityEntry {
+            bond_atoms: 10_000,
+            independence_group_id: group,
+            ..entry(
+                id,
+                FinalityReversibility::CryptographicValidity,
+                false,
+                9_999,
+                FinalityVerdict::Established,
+            )
+        };
+        let cert = compose(&[row(1, Some(4)), row(2, Some(5))]).expect("compose");
+        let verdict = route_verdict(&cert);
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 10_000,
+            "no bond is slashable, so two groups do not double the routing ceiling"
+        );
     }
 }

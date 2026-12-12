@@ -3659,6 +3659,7 @@ mod tests {
                 data_availability: false,
                 fault_tolerance_bps: 3_333,
             },
+            independence_group_id: None,
             verdict,
         };
 
@@ -3931,6 +3932,7 @@ mod tests {
                 fault_tolerance_bps: 3_333,
             },
             binds: crate::consensus::universal_finality::FinalityBinds::ALL,
+            independence_group_id: None,
             verdict: crate::consensus::universal_finality::FinalityVerdict::Pending {
                 reason:
                     crate::consensus::universal_finality::FinalityPendingReason::EvidenceMissing,
@@ -4148,6 +4150,7 @@ mod tests {
                 fault_tolerance_bps: 10_000,
             },
             binds: FinalityBinds::ALL,
+            independence_group_id: None,
             verdict: FinalityVerdict::Established,
         }])
         .expect("valid certificate")

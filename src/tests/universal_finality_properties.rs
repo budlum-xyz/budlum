@@ -43,6 +43,7 @@ fn sample_entry(
         bond_atoms: 1_000_000_000,
         binds: crate::consensus::universal_finality::FinalityBinds::ALL,
         guarantee,
+        independence_group_id: None,
         verdict,
     }
 }

@@ -1451,8 +1451,38 @@ pub struct DomainFinalityEntry {
     pub binds: FinalityBinds,
     /// Exact finality guarantee derived strictly from consensus state.
     pub guarantee: FinalityGuarantee,
+    /// Independence group this row belongs to, derived from the domain's
+    /// registered validator set by [`independence_group_of`], never declared.
+    ///
+    /// Two rows in the same group share a validator set: the same corrupt
+    /// validators break both, so their work and their bonds are not added.
+    /// `None` means the domain has no registered validator set, and it is the
+    /// conservative reading: such a row shares a group with every other row,
+    /// so nothing is added on its behalf.
+    #[serde(default)]
+    pub independence_group_id: Option<u32>,
     /// Three-valued verdict of the domain's own finality rule.
     pub verdict: FinalityVerdict,
+}
+
+/// The independence group of a domain whose registered validator set hashes
+/// to `validator_set_hash`: the hash's first word, or `None` when no set is
+/// registered (an all-zero hash).
+///
+/// Derived from the set itself, so a row cannot claim independence it does
+/// not have by naming a group: two domains registering the same set land in
+/// the same group.
+#[must_use]
+pub fn independence_group_of(validator_set_hash: &[u8; 32]) -> Option<u32> {
+    if *validator_set_hash == [0u8; 32] {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        validator_set_hash[0],
+        validator_set_hash[1],
+        validator_set_hash[2],
+        validator_set_hash[3],
+    ]))
 }
 
 impl DomainFinalityEntry {
@@ -1479,6 +1509,16 @@ impl DomainFinalityEntry {
         // `binds` is part of the sealed row: a binding set that is not digested
         // could be widened after `compose` without breaking the seal.
         hasher.update([self.binds.bits()]);
+        // Presence-tagged so `None` and `Some(0)` hash apart: a row with no
+        // registered set is not a row in group zero, and a row cannot be
+        // moved between groups without breaking its own digest.
+        match self.independence_group_id {
+            Some(group) => {
+                hasher.update([1u8]);
+                hasher.update(group.to_be_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
         absorb_guarantee_keccak(&mut hasher, &self.guarantee);
         absorb_verdict_keccak(&mut hasher, self.verdict);
         hasher.finalize().into()
@@ -1946,6 +1986,99 @@ const fn mul_bps_floor_u128(amount: u128, bps: u16) -> u128 {
         .saturating_add((r * factor) / scale)
 }
 
+/// Corrupt validators an adversary must buy to break a conjunction of finality
+/// legs, and the validators that work is taken over.
+///
+/// `fault_tolerance_bps` is a fraction of one leg and a conjunction does not
+/// raise it: two 90-validator groups tolerate 3333 bps when they share a set
+/// and 3388 bps when they are disjoint, never the 5556 bps a product of
+/// independent failures would claim. What a conjunction over disjoint groups
+/// buys is absolute work: 31 corrupt validators for a shared set, 62 for two
+/// disjoint sets.
+///
+/// Both halves dedupe by independence group and travel together: dividing a
+/// shared set's 31 by a per-leg population of 180 would read 1666 bps where
+/// the truth is 31 of 90. `population` is zero when any group's size is
+/// unknown; it is never filled from a bond, because an atom amount read as a
+/// validator count measures nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinWork {
+    /// Corrupt validators that break every independence group at once (a
+    /// lower bound when a group's size is unknown: at least one each).
+    pub work: u64,
+    /// Validators the work is taken over, one set per group; zero when any
+    /// group's size is unknown.
+    pub population: u64,
+}
+
+impl JoinWork {
+    /// The fewest byzantine validators that break a set of `validators` under
+    /// a `ceil(2n/3)` quorum: `n - ceil(2n/3) + 1`, which is `floor(n/3) + 1`.
+    /// Zero for an empty set.
+    #[must_use]
+    pub const fn breaks_at(validators: u64) -> u64 {
+        if validators == 0 {
+            0
+        } else {
+            validators / 3 + 1
+        }
+    }
+
+    /// The work of a conjunction over disjoint independence groups, one entry
+    /// per group: the group's validator count, or `None` when no row carries
+    /// it. Groups must already be deduped ([`independence_group_bonds`]);
+    /// two legs of one group are one entry.
+    #[must_use]
+    pub fn over_groups(groups: &[Option<u64>]) -> Self {
+        let mut work: u64 = 0;
+        let mut population: Option<u64> = Some(0);
+        for group in groups {
+            match group {
+                Some(validators) => {
+                    work = work.saturating_add(Self::breaks_at(*validators));
+                    population = population.map(|p| p.saturating_add(*validators));
+                }
+                None => {
+                    work = work.saturating_add(1);
+                    population = None;
+                }
+            }
+        }
+        Self {
+            work,
+            population: population.unwrap_or(0),
+        }
+    }
+}
+
+/// The bond standing behind each independence group of `rows`, given as
+/// `(independence_group_id, bond_atoms)`: one bond per group, the smallest in
+/// that group, so only disjoint groups add.
+///
+/// A row with no group (`None`, no registered validator set) shares a group
+/// with every other row, so any such row collapses the whole set into one
+/// group: charging a second bond would claim an independence nobody
+/// registered. Empty for no rows.
+#[must_use]
+pub fn independence_group_bonds(rows: &[(Option<u32>, u128)]) -> Vec<u128> {
+    if rows.iter().any(|(group, _)| group.is_none()) {
+        return rows
+            .iter()
+            .map(|(_, bond)| *bond)
+            .min()
+            .into_iter()
+            .collect();
+    }
+    let mut groups: std::collections::BTreeMap<u32, u128> = std::collections::BTreeMap::new();
+    for (group, bond) in rows {
+        if let Some(group) = group {
+            let entry = groups.entry(*group).or_insert(*bond);
+            *entry = (*entry).min(*bond);
+        }
+    }
+    groups.into_values().collect()
+}
+
 /// Pure-integer economic security and value-outflow conservation envelope for
 /// a heterogeneous consensus domain (`attacker profit <= slashable corruption cost`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1995,6 +2128,34 @@ impl EconomicSecurityBound {
             corruption_cost_atoms,
             safe_value_outflow_ceiling_atoms,
         }
+    }
+
+    /// Derive the economic envelope of a conjunction over independence groups.
+    ///
+    /// [`Self::derive`] takes one bond. A value route that needs finality over
+    /// two disjoint validator groups makes the adversary buy a quorum-breaking
+    /// minority in each, so every group's bond stands behind it: the bond is
+    /// the sum of `group_bonds_atoms`, and the fraction stays `conjunction`'s
+    /// own (the weakest leg's, via [`FinalityGuarantee::meet`], never a
+    /// product bound). The caller dedupes by group with
+    /// [`independence_group_bonds`]; passing one group twice would price a
+    /// risk that exists once.
+    ///
+    /// With one group it is atom-identical to [`Self::derive`]. `None` when no
+    /// group is given or the bonds overflow, so a caller fails closed.
+    #[must_use]
+    pub fn derive_conjunction(
+        conjunction: &FinalityGuarantee,
+        group_bonds_atoms: &[u128],
+        routing_ceiling_atoms: u128,
+    ) -> Option<Self> {
+        if group_bonds_atoms.is_empty() {
+            return None;
+        }
+        let total = group_bonds_atoms
+            .iter()
+            .try_fold(0u128, |acc, bond| acc.checked_add(*bond))?;
+        Some(Self::derive(conjunction, total, routing_ceiling_atoms))
     }
 
     /// Derive the weakest-link economic security bound across a multi-domain
@@ -2515,6 +2676,7 @@ mod tests {
                 data_availability: false,
                 fault_tolerance_bps: bps,
             },
+            independence_group_id: None,
             verdict,
         }
     }
@@ -3571,5 +3733,243 @@ mod external_backing_tests {
                 "{name}: a degenerate pin attests to no state"
             );
         }
+    }
+
+    /// A quorum leg over a 90-validator set: 3333 bps, slashable, all roots.
+    fn quorum_leg() -> FinalityGuarantee {
+        FinalityGuarantee::settlement_hub()
+    }
+
+    fn work_leg(event_root: bool) -> FinalityGuarantee {
+        FinalityGuarantee {
+            reversibility: FinalityReversibility::ProbabilisticWork { confirmations: 12 },
+            quantum_posture: QuantumClass::Classical,
+            attestation: CommitmentAttestation {
+                state_root: true,
+                tx_root: true,
+                event_root,
+                parent: true,
+                hub_echo: false,
+            },
+            slashable_backing: false,
+            data_availability: false,
+            fault_tolerance_bps: POW_FAULT_TOLERANCE_BPS,
+        }
+    }
+
+    /// Tolerated byzantine fraction of a conjunction, in basis points: the
+    /// validators that do not yet break it over its population.
+    fn join_tolerance_bps(join: JoinWork) -> u64 {
+        assert!(join.population > 0, "a tolerance needs a known population");
+        join.work.saturating_sub(1) * 10_000 / join.population
+    }
+
+    #[test]
+    fn meet_reports_one_leg_and_binds_only_what_both_legs_bind() {
+        let a = quorum_leg();
+        let b = work_leg(true);
+        let m = a.meet(&b);
+        // The weaker class on every graded axis, never above either input.
+        assert_eq!(m.quantum_posture, QuantumClass::Classical);
+        assert_eq!(
+            m.reversibility,
+            FinalityReversibility::ProbabilisticWork { confirmations: 12 }
+        );
+        assert_eq!(m.fault_tolerance_bps, 3_333);
+        assert_eq!(a.meet(&a), a, "idempotent");
+        assert_eq!(a.meet(&b), b.meet(&a), "commutative");
+        // The attestation is a conjunction: a leg that leaves the event root
+        // unbound clears it for the block that needs both legs.
+        assert!(m.attestation.event_root);
+        assert!(!a.meet(&work_leg(false)).attestation.event_root);
+        // A second leg never raises the reported fraction: two independent
+        // 3333-bps legs would give 5556 bps only under independent random
+        // failure, which an adversary choosing where to spend does not grant.
+        assert_eq!(a.meet(&quorum_leg()).fault_tolerance_bps, 3_333);
+    }
+
+    #[test]
+    fn the_independence_rule_dedupes_the_population_with_the_work() {
+        assert_eq!(JoinWork::breaks_at(9), 4);
+        assert_eq!(JoinWork::breaks_at(90), 31);
+        assert_eq!(JoinWork::breaks_at(900), 301);
+        assert_eq!(JoinWork::breaks_at(0), 0);
+
+        // Two signatures over one set are one group: one entry.
+        let shared = JoinWork::over_groups(&[Some(90)]);
+        assert_eq!(
+            shared,
+            JoinWork {
+                work: 31,
+                population: 90
+            }
+        );
+        assert_eq!(join_tolerance_bps(shared), 3_333);
+
+        // Two disjoint sets: a minority in each.
+        let disjoint = JoinWork::over_groups(&[Some(90), Some(90)]);
+        assert_eq!(
+            disjoint,
+            JoinWork {
+                work: 62,
+                population: 180
+            }
+        );
+        assert_eq!(join_tolerance_bps(disjoint), 3_388);
+
+        // Carrying only the work and dividing by a per-leg population
+        // understates the shared case: 31 of a double-counted 180.
+        let miscounted = JoinWork {
+            work: 31,
+            population: 180,
+        };
+        assert_eq!(join_tolerance_bps(miscounted), 1_666);
+
+        // An unknown group size adds a lower bound of one corrupt validator
+        // and leaves the population unclaimed.
+        assert_eq!(
+            JoinWork::over_groups(&[Some(90), None]),
+            JoinWork {
+                work: 32,
+                population: 0
+            }
+        );
+        assert_eq!(
+            JoinWork::over_groups(&[None, None]),
+            JoinWork {
+                work: 2,
+                population: 0
+            }
+        );
+        assert_eq!(JoinWork::over_groups(&[]), JoinWork::default());
+    }
+
+    #[test]
+    fn a_shared_corruption_budget_does_not_buy_the_product_bound() {
+        let mut gains = Vec::new();
+        for n in [9u64, 90, 900] {
+            let one = JoinWork::over_groups(&[Some(n)]);
+            let two = JoinWork::over_groups(&[Some(n), Some(n)]);
+            assert!(two.work <= two.population, "work cannot exceed validators");
+            assert!(two.work >= one.work, "a conjunction is never cheaper");
+            let single = join_tolerance_bps(one);
+            let pooled = join_tolerance_bps(two);
+            assert!(single < 3_400, "one leg of {n} tolerates {single} bps");
+            assert!(pooled >= single);
+            // The product formula would claim 5556 bps; a shared budget buys
+            // only the rounding of the discrete quorum.
+            assert!(pooled < 5_556);
+            gains.push(pooled - single);
+        }
+        assert!(
+            gains[0] > gains[1] && gains[1] > gains[2],
+            "the gain shrinks with n ({gains:?}): rounding, not independence"
+        );
+        assert!(gains.iter().all(|g| *g < 600));
+        assert!(gains[2] <= 10);
+    }
+
+    #[test]
+    fn independence_groups_charge_one_bond_each() {
+        assert_eq!(
+            independence_group_bonds(&[(Some(4), 10_000), (Some(4), 7_000)]),
+            vec![7_000],
+            "one group, the smallest bond in it"
+        );
+        assert_eq!(
+            independence_group_bonds(&[(Some(4), 10_000), (Some(5), 7_000)]),
+            vec![10_000, 7_000]
+        );
+        for rows in [
+            [(None, 10_000), (Some(5), 7_000)],
+            [(Some(4), 10_000), (None, 7_000)],
+            [(None, 10_000), (None, 7_000)],
+        ] {
+            assert_eq!(
+                independence_group_bonds(&rows),
+                vec![7_000],
+                "an undeclared row adds no bond: {rows:?}"
+            );
+        }
+        assert!(independence_group_bonds(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_conjunction_over_two_groups_prices_both_bonds() {
+        let leg = quorum_leg();
+        let one = EconomicSecurityBound::derive(&leg, 10_000, 10_000);
+        let two = EconomicSecurityBound::derive_conjunction(&leg, &[10_000, 10_000], 20_000)
+            .expect("two groups price");
+        assert_eq!(one.corruption_cost_atoms, 3_333);
+        assert_eq!(two.corruption_cost_atoms, 6_666);
+        assert_eq!(two.slashable_bond_atoms, 20_000);
+        assert_eq!(two.safe_value_outflow_ceiling_atoms, 6_666);
+
+        // One group is atom-identical to `derive`.
+        assert_eq!(
+            EconomicSecurityBound::derive_conjunction(&leg, &[7_500], 4_000),
+            Some(EconomicSecurityBound::derive(&leg, 7_500, 4_000))
+        );
+        // No group, or bonds that overflow, price nothing.
+        assert_eq!(
+            EconomicSecurityBound::derive_conjunction(&leg, &[], 1),
+            None
+        );
+        assert_eq!(
+            EconomicSecurityBound::derive_conjunction(&leg, &[u128::MAX, 1], 1),
+            None
+        );
+        // Without an event root the conjunction admits no value at all.
+        let mut unbound = leg;
+        unbound.attestation.event_root = false;
+        let priced = EconomicSecurityBound::derive_conjunction(&unbound, &[10_000, 10_000], 20_000)
+            .expect("priced");
+        assert_eq!(priced.safe_value_outflow_ceiling_atoms, 0);
+        // Without slashable backing no bond is at risk.
+        let mut unbacked = leg;
+        unbacked.slashable_backing = false;
+        let priced = EconomicSecurityBound::derive_conjunction(&unbacked, &[10_000, 10_000], 0)
+            .expect("priced");
+        assert_eq!(priced.corruption_cost_atoms, 0);
+    }
+
+    #[test]
+    fn an_independence_group_is_derived_from_the_validator_set() {
+        assert_eq!(independence_group_of(&[0u8; 32]), None);
+        let mut set = [0u8; 32];
+        set[0] = 0xab;
+        set[31] = 1;
+        assert_eq!(independence_group_of(&set), Some(0xab00_0000));
+        assert_eq!(
+            independence_group_of(&set),
+            independence_group_of(&set),
+            "one validator set, one group"
+        );
+
+        let row = |group: Option<u32>| DomainFinalityEntry {
+            domain_id: 1,
+            height: 100,
+            checkpoint_height: 100,
+            state_root: [1u8; 32],
+            adapter_id: "test".into(),
+            adapter_version: 1,
+            finality_proof_hash: [2u8; 32],
+            guarantee_backing_hash: [3u8; 32],
+            bond_atoms: 10_000,
+            binds: FinalityBinds::ALL,
+            guarantee: quorum_leg(),
+            independence_group_id: group,
+            verdict: FinalityVerdict::Established,
+        };
+        assert_ne!(
+            row(Some(7)).row_digest(),
+            row(Some(8)).row_digest(),
+            "a row cannot be moved between groups without breaking its digest"
+        );
+        assert_ne!(
+            row(None).row_digest(),
+            row(Some(0)).row_digest(),
+            "no registered set is not group zero"
+        );
     }
 }

@@ -78,6 +78,7 @@ fn established_entry(domain_id: u32, height: u64) -> DomainFinalityEntry {
             data_availability: false,
         },
         binds: FinalityBinds::ALL,
+        independence_group_id: None,
         verdict: FinalityVerdict::Established,
     }
 }
