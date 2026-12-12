@@ -1,43 +1,105 @@
-//! PulAir: the statement and the batch layout of the PUL stamp.
+//! PulAir: the statement-bound sponge of a PUL stamp batch.
 //!
 //! A stamp claims, for a batch of transactions, that each `(txid,
 //! from_address, suite_id)` carries a valid signature of its suite. This
-//! module fixes what is proven and how a batch is laid out for the chips:
+//! module proves one half of that claim and binds it to the statements:
 //!
-//! * [`PulStatement`] and its canonical encoding (length-prefixed fields);
-//! * [`absorb_states`]: the Keccak-f inputs of the sponge over the encoded
-//!   batch (rate 136 bytes, pad10*1 with the Keccak domain byte), which the
-//!   Keccak chip proves;
-//! * [`prove_batch`] / [`verify_batch`]: the chip proof of those
-//!   permutations together with the statements it was made for.
+//! * [`PulStatement`] and [`encode_batch`]: the canonical length-prefixed
+//!   batch encoding;
+//! * [`absorb_states`]: the FIPS-202 `Keccak-f[1600]` absorptions of the
+//!   sponge over the encoded batch (rate 136 bytes, `pad10*1` with domain byte
+//!   `0x01`);
+//! * [`PulSpongeAir`]: the Keccak AIR with every permutation's input and output
+//!   state in preprocessed columns the verifier rebuilds from the statements,
+//!   and the statement count, block count and squeezed 256-bit digest as public
+//!   values constrained against the trace;
+//! * [`prove_batch`] / [`verify_batch`]: a proof made for one statement list is
+//!   refused beside any other list, reordered, truncated or mutated.
 //!
-//! What this does not yet do, and so what no claim may rest on: the chip AIR
-//! exposes no public inputs, so nothing inside the proof binds the sponge
-//! inputs to the statements, and the ML-DSA verification is not part of the
-//! trace. Because a chip proof of one batch of permutations therefore verifies
-//! beside *any* statement list, [`verify_batch`] refuses every batch instead
-//! of accepting one it cannot bind - a verifier that says yes to whatever it is
-//! handed is worse than one that says nothing. Both gaps are the remaining
-//! work, and the refusal is lifted with the binding.
+//! What this does not prove: the signature verification of each statement is
+//! not part of the trace. A verified batch says "this proof is the sponge of
+//! exactly these statements", never "these signatures are valid", and no
+//! caller may read it as the latter until that verification is in the trace.
 //! WIRING: library - the AIR-shape helpers here are the proof-side surface the chip benches and tests drive; no node path calls them.
 
-use crate::keccak_chip::{prove_keccak_f, verify_keccak_f, KeccakChipError, MAX_PERMUTATIONS};
-use bud_proof::plonky3_prover::ChipProof;
+use crate::keccak_chip::{
+    keccak_f_trace, output_state, KeccakChipError, MAX_PERMUTATIONS, ROWS_PER_PERMUTATION,
+};
+use bud_proof::chips::p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
+use bud_proof::plonky3_prover::{
+    prove_chip_with_preprocessed, verify_chip_with_preprocessed, ChipProof,
+};
+use p3_field::PrimeCharacteristicRing;
+use p3_goldilocks::Goldilocks;
+use p3_keccak_air::{KeccakAir, NUM_KECCAK_COLS, NUM_ROUNDS, U64_LIMBS};
+use p3_matrix::dense::RowMajorMatrix;
 
 /// The Keccak-256 rate in bytes.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const RATE_BYTES: usize = 136;
 
-/// The domain separator that opens every encoded stamp batch, so a batch
-/// sponge can never be read as the sponge of some other Keccak input.
-const STAMP_BATCH_DOMAIN: &[u8; 19] = b"BDLM_STAMP_BATCH_V1";
-
 /// The bytes one encoded statement takes.
 const ENCODED_STATEMENT_BYTES: usize = 3 * 8 + 32 + 32 + 2;
 
-/// The most statements whose sponge still fits the chip's permutation cap.
+/// The most statements whose sponge still fits the chip's permutation cap:
+/// the count word, every statement and at least one padding byte.
 const MAX_BATCH_STATEMENTS: usize =
-    (MAX_PERMUTATIONS * RATE_BYTES - (STAMP_BATCH_DOMAIN.len() + 8 + 1)) / ENCODED_STATEMENT_BYTES;
+    (MAX_PERMUTATIONS * RATE_BYTES - (8 + 1)) / ENCODED_STATEMENT_BYTES;
+
+/// Packed 32-bit half-lanes per 25-lane Keccak state (`25 * 2 = 50`).
+const BOUND_STATE_WORDS: usize = 50;
+
+/// Preprocessed column marking active permutation rows (`0 .. 24 * K`).
+const COL_PREP_IS_ACTIVE: usize = BOUND_STATE_WORDS;
+
+/// Preprocessed column marking the single final squeeze row (`24 * (K - 1) + 23`).
+const COL_PREP_IS_FINAL_SQUEEZE: usize = BOUND_STATE_WORDS + 1;
+
+/// Total width of [`PulSpongeAir`]'s preprocessed trace.
+const PUL_PREPROCESSED_WIDTH: usize = BOUND_STATE_WORDS + 2;
+
+/// First-round step-flag column index in `KeccakCols`.
+const COL_STEP_FLAG_FIRST: usize = 0;
+
+/// Final-round step-flag column index in `KeccakCols`.
+const COL_STEP_FLAG_FINAL: usize = NUM_ROUNDS - 1;
+
+/// Public-value count for [`prove_batch`] / [`verify_batch`].
+///
+/// Layout:
+/// - `[0..2]`:   `statement_count` (`lo`, `hi` `u32` halves)
+/// - `[2]`:      `block_count` (`K`)
+/// - `[3]`:      `mode_tag` (`PUL_MODE_BATCH`)
+/// - `[4..12]`:  8 `u32` little-endian words of `Keccak256(encode_batch(statements))`
+const BATCH_PUBLIC_VALUES: usize = 12;
+
+const PUL_MODE_BATCH: u64 = 1;
+
+mod air_cols {
+    use super::*;
+
+    const PREIMAGE: usize = NUM_ROUNDS + 1;
+    const A_PRIME_PRIME: usize =
+        PREIMAGE + 25 * U64_LIMBS + 25 * U64_LIMBS + 5 * 64 + 5 * 64 + 5 * 5 * 64;
+    const A_PRIME_PRIME_PRIME_0_0: usize = A_PRIME_PRIME + 25 * U64_LIMBS + 64;
+
+    const _: () = assert!(
+        NUM_KECCAK_COLS == A_PRIME_PRIME_PRIME_0_0 + U64_LIMBS,
+        "p3-keccak-air KeccakCols layout changed"
+    );
+
+    pub fn preimage(y: usize, x: usize, limb: usize) -> usize {
+        PREIMAGE + (y * 5 + x) * U64_LIMBS + limb
+    }
+
+    pub fn output(y: usize, x: usize, limb: usize) -> usize {
+        if y == 0 && x == 0 {
+            A_PRIME_PRIME_PRIME_0_0 + limb
+        } else {
+            A_PRIME_PRIME + (y * 5 + x) * U64_LIMBS + limb
+        }
+    }
+}
 
 /// One proven transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,16 +132,28 @@ impl PulStatement {
     }
 }
 
-/// The encoded batch: the domain separator, the statement count, then every
-/// statement.
+/// A batch must hold at least one statement, no more than the chip can absorb,
+/// and no statement with an all-zero txid or sender.
+fn check_batch_bounds(statements: &[PulStatement]) -> Result<(), KeccakChipError> {
+    if statements.is_empty() {
+        return Err(KeccakChipError::Empty);
+    }
+    if statements.len() > MAX_BATCH_STATEMENTS {
+        return Err(KeccakChipError::TooMany(statements.len()));
+    }
+    if !statements.iter().all(PulStatement::is_non_zero) {
+        return Err(KeccakChipError::Rejected(
+            "stamp statement txid and sender address must be non-zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The encoded batch: the statement count, then every statement.
 #[must_use]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn encode_batch(statements: &[PulStatement]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        STAMP_BATCH_DOMAIN.len() + 8 + statements.len().saturating_mul(ENCODED_STATEMENT_BYTES),
-    );
-    out.extend_from_slice(STAMP_BATCH_DOMAIN);
-    out.extend_from_slice(&(statements.len() as u64).to_le_bytes());
+    let mut out = (statements.len() as u64).to_le_bytes().to_vec();
     for statement in statements {
         out.extend_from_slice(&statement.encode());
     }
@@ -104,7 +178,9 @@ pub fn absorb_states(bytes: &[u8]) -> Vec<[u64; 25]> {
         for (i, lane) in block.chunks(8).enumerate() {
             let mut word = [0u8; 8];
             word.copy_from_slice(lane);
-            state[i] ^= u64::from_le_bytes(word);
+            if let Some(slot) = state.get_mut(i) {
+                *slot ^= u64::from_le_bytes(word);
+            }
         }
         inputs.push(state);
         let mut next = state;
@@ -172,65 +248,336 @@ fn keccak_f(a: &mut [u64; 25]) {
     }
 }
 
+/// The statement-bound Keccak sponge AIR behind [`prove_batch`].
+#[derive(Clone, Debug)]
+struct PulSpongeAir {
+    inputs: Vec<[u64; 25]>,
+    outputs: Vec<[u64; 25]>,
+    num_public_values: usize,
+}
+
+impl PulSpongeAir {
+    fn new(inputs: Vec<[u64; 25]>, outputs: Vec<[u64; 25]>) -> Result<Self, KeccakChipError> {
+        if inputs.is_empty() {
+            return Err(KeccakChipError::Empty);
+        }
+        if inputs.len() > MAX_PERMUTATIONS {
+            return Err(KeccakChipError::TooMany(inputs.len()));
+        }
+        if inputs.len() != outputs.len() {
+            return Err(KeccakChipError::Rejected(String::from(
+                "input/output permutation count mismatch",
+            )));
+        }
+        Ok(Self {
+            inputs,
+            outputs,
+            num_public_values: BATCH_PUBLIC_VALUES,
+        })
+    }
+
+    fn write_packed_state<F: PrimeCharacteristicRing>(row: &mut [F], state: &[u64; 25]) {
+        for (lane, &word) in state.iter().enumerate() {
+            let lo = word & 0xFFFF_FFFF;
+            let hi = word >> 32;
+            let base = 2 * lane;
+            if let Some(slot_lo) = row.get_mut(base) {
+                *slot_lo = F::from_u64(lo);
+            }
+            if let Some(slot_hi) = row.get_mut(base + 1) {
+                *slot_hi = F::from_u64(hi);
+            }
+        }
+    }
+}
+
+impl<F: PrimeCharacteristicRing + Clone + Send + Sync> BaseAir<F> for PulSpongeAir {
+    fn width(&self) -> usize {
+        NUM_KECCAK_COLS
+    }
+
+    fn num_public_values(&self) -> usize {
+        self.num_public_values
+    }
+
+    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
+        if self.inputs.is_empty() || self.inputs.len() != self.outputs.len() {
+            return None;
+        }
+        let num_rows = (self.inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
+        let mut values = vec![F::ZERO; num_rows * PUL_PREPROCESSED_WIDTH];
+        let last_perm = self.inputs.len().saturating_sub(1);
+
+        for (i, (input, output)) in self.inputs.iter().zip(self.outputs.iter()).enumerate() {
+            let base_row = i * ROWS_PER_PERMUTATION;
+            for r in 0..ROWS_PER_PERMUTATION {
+                let row_offset = (base_row + r) * PUL_PREPROCESSED_WIDTH;
+                if let Some(active) = values.get_mut(row_offset + COL_PREP_IS_ACTIVE) {
+                    *active = F::ONE;
+                }
+            }
+            let first_offset = base_row * PUL_PREPROCESSED_WIDTH;
+            if let Some(slice) = values.get_mut(first_offset..first_offset + BOUND_STATE_WORDS) {
+                Self::write_packed_state(slice, input);
+            }
+            let final_row = base_row + (ROWS_PER_PERMUTATION - 1);
+            let final_offset = final_row * PUL_PREPROCESSED_WIDTH;
+            if let Some(slice) = values.get_mut(final_offset..final_offset + BOUND_STATE_WORDS) {
+                Self::write_packed_state(slice, output);
+            }
+            if i == last_perm {
+                if let Some(squeeze_flag) = values.get_mut(final_offset + COL_PREP_IS_FINAL_SQUEEZE)
+                {
+                    *squeeze_flag = F::ONE;
+                }
+            }
+        }
+        Some(RowMajorMatrix::new(values, PUL_PREPROCESSED_WIDTH))
+    }
+}
+
+impl<AB: AirBuilder> Air<AB> for PulSpongeAir
+where
+    AB::F: Send + Sync,
+{
+    fn eval(&self, builder: &mut AB) {
+        KeccakAir {}.eval(builder);
+
+        let shift = AB::Expr::from_u64(1u64 << 16);
+        let pv: Vec<AB::Expr> = builder
+            .public_values()
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect();
+        if pv.len() < self.num_public_values {
+            return;
+        }
+
+        let (is_active, is_final_squeeze, first_step, final_step, prep_words, in_limbs, out_limbs) = {
+            let main = builder.main();
+            let local = main.current_slice();
+            let pre = builder.preprocessed();
+            let pre_cur = pre.current_slice();
+            if local.len() < NUM_KECCAK_COLS || pre_cur.len() < PUL_PREPROCESSED_WIDTH {
+                return;
+            }
+
+            let is_active: AB::Expr = pre_cur
+                .get(COL_PREP_IS_ACTIVE)
+                .cloned()
+                .map_or(AB::Expr::ZERO, Into::into);
+            let is_final_squeeze: AB::Expr = pre_cur
+                .get(COL_PREP_IS_FINAL_SQUEEZE)
+                .cloned()
+                .map_or(AB::Expr::ZERO, Into::into);
+            let first_step: AB::Expr = local
+                .get(COL_STEP_FLAG_FIRST)
+                .cloned()
+                .map_or(AB::Expr::ZERO, Into::into);
+            let final_step: AB::Expr = local
+                .get(COL_STEP_FLAG_FINAL)
+                .cloned()
+                .map_or(AB::Expr::ZERO, Into::into);
+            let prep_words: [AB::Expr; BOUND_STATE_WORDS] = core::array::from_fn(|i| {
+                pre_cur.get(i).cloned().map_or(AB::Expr::ZERO, Into::into)
+            });
+            let in_limbs: [[AB::Expr; 4]; 25] = core::array::from_fn(|lane| {
+                let y = lane / 5;
+                let x = lane % 5;
+                core::array::from_fn(|limb| {
+                    local
+                        .get(air_cols::preimage(y, x, limb))
+                        .cloned()
+                        .map_or(AB::Expr::ZERO, Into::into)
+                })
+            });
+            let out_limbs: [[AB::Expr; 4]; 25] = core::array::from_fn(|lane| {
+                let y = lane / 5;
+                let x = lane % 5;
+                core::array::from_fn(|limb| {
+                    local
+                        .get(air_cols::output(y, x, limb))
+                        .cloned()
+                        .map_or(AB::Expr::ZERO, Into::into)
+                })
+            });
+            (
+                is_active,
+                is_final_squeeze,
+                first_step,
+                final_step,
+                prep_words,
+                in_limbs,
+                out_limbs,
+            )
+        };
+
+        let bind_input = is_active.clone() * first_step;
+        let bind_output = is_active * final_step;
+
+        let mut in_lo_words: [AB::Expr; 25] = core::array::from_fn(|_| AB::Expr::ZERO);
+        let mut in_hi_words: [AB::Expr; 25] = core::array::from_fn(|_| AB::Expr::ZERO);
+        let mut out_lo_words: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
+        let mut out_hi_words: [AB::Expr; 4] = core::array::from_fn(|_| AB::Expr::ZERO);
+
+        for lane in 0..25 {
+            let base = 2 * lane;
+            let in_lo = in_limbs[lane][0].clone() + shift.clone() * in_limbs[lane][1].clone();
+            let in_hi = in_limbs[lane][2].clone() + shift.clone() * in_limbs[lane][3].clone();
+            let out_lo = out_limbs[lane][0].clone() + shift.clone() * out_limbs[lane][1].clone();
+            let out_hi = out_limbs[lane][2].clone() + shift.clone() * out_limbs[lane][3].clone();
+
+            builder
+                .when(bind_input.clone())
+                .assert_eq(in_lo.clone(), prep_words[base].clone());
+            builder
+                .when(bind_input.clone())
+                .assert_eq(in_hi.clone(), prep_words[base + 1].clone());
+            builder
+                .when(bind_output.clone())
+                .assert_eq(out_lo.clone(), prep_words[base].clone());
+            builder
+                .when(bind_output.clone())
+                .assert_eq(out_hi.clone(), prep_words[base + 1].clone());
+
+            in_lo_words[lane] = in_lo;
+            in_hi_words[lane] = in_hi;
+            if lane < 4 {
+                out_lo_words[lane] = out_lo;
+                out_hi_words[lane] = out_hi;
+            }
+        }
+
+        // Public-value binding on the final squeeze row: all 256 bits of the
+        // Keccak-256 digest (lanes 0..4) must equal `pv[4..12]`.
+        for lane in 0..4 {
+            if let (Some(pv_lo), Some(pv_hi)) = (pv.get(4 + 2 * lane), pv.get(5 + 2 * lane)) {
+                builder
+                    .when(is_final_squeeze.clone())
+                    .assert_eq(out_lo_words[lane].clone(), pv_lo.clone());
+                builder
+                    .when(is_final_squeeze.clone())
+                    .assert_eq(out_hi_words[lane].clone(), pv_hi.clone());
+            }
+        }
+
+        // First-row public-value binding directly against block 0's preimage wires.
+        let mut first_row = builder.when_first_row();
+        if let Some(pv_blocks) = pv.get(2) {
+            first_row.assert_eq(
+                pv_blocks.clone(),
+                AB::Expr::from_u64(self.inputs.len() as u64),
+            );
+        }
+        if let Some(pv_mode) = pv.get(3) {
+            first_row.assert_eq(pv_mode.clone(), AB::Expr::from_u64(PUL_MODE_BATCH));
+        }
+        // Lane 0 of `encode_batch`: `statement_count` (`u64` LE) == `pv[0..2]`.
+        if let (Some(cnt_lo), Some(cnt_hi)) = (pv.first(), pv.get(1)) {
+            first_row.assert_eq(in_lo_words[0].clone(), cnt_lo.clone());
+            first_row.assert_eq(in_hi_words[0].clone(), cnt_hi.clone());
+        }
+    }
+}
+
+fn push_u64_halves(pv: &mut Vec<Goldilocks>, value: u64) {
+    pv.push(Goldilocks::new(value & 0xFFFF_FFFF));
+    pv.push(Goldilocks::new(value >> 32));
+}
+
+fn push_bytes32_u32_words(pv: &mut Vec<Goldilocks>, bytes: &[u8; 32]) {
+    for chunk in bytes.chunks_exact(4) {
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(chunk);
+        pv.push(Goldilocks::new(u64::from(u32::from_le_bytes(arr))));
+    }
+}
+
+fn squeeze_digest_from_state(final_state: &[u64; 25]) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    for (lane, &word) in final_state.iter().take(4).enumerate() {
+        if let Some(dst) = digest.get_mut(lane * 8..(lane + 1) * 8) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    digest
+}
+
+fn compute_sponge_outputs(inputs: &[[u64; 25]]) -> Vec<[u64; 25]> {
+    inputs
+        .iter()
+        .copied()
+        .map(|mut s| {
+            keccak_f(&mut s);
+            s
+        })
+        .collect()
+}
+
+fn build_batch_public_values(
+    statement_count: usize,
+    block_count: usize,
+    digest: &[u8; 32],
+) -> Vec<Goldilocks> {
+    let mut pv = Vec::with_capacity(BATCH_PUBLIC_VALUES);
+    push_u64_halves(&mut pv, statement_count as u64);
+    pv.push(Goldilocks::new(block_count as u64));
+    pv.push(Goldilocks::new(PUL_MODE_BATCH));
+    push_bytes32_u32_words(&mut pv, digest);
+    pv
+}
+
 /// A batch proof: the statements and the chip proof over their sponge.
+#[derive(Clone)]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct PulBatchProof {
     pub statements: Vec<PulStatement>,
     pub keccak: ChipProof,
 }
 
-/// A batch must hold at least one statement, no more than the chip can absorb,
-/// and no statement with an all-zero txid or sender.
-fn check_batch_bounds(statements: &[PulStatement]) -> Result<(), KeccakChipError> {
-    if statements.is_empty() {
-        return Err(KeccakChipError::Empty);
-    }
-    if statements.len() > MAX_BATCH_STATEMENTS {
-        return Err(KeccakChipError::TooMany(statements.len()));
-    }
-    if !statements.iter().all(PulStatement::is_non_zero) {
-        return Err(KeccakChipError::Rejected(
-            "stamp statement txid and sender address must be non-zero".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Prove the sponge of a batch with the Keccak chip.
+/// Prove the sponge of a batch with the statement-bound Keccak AIR.
 ///
 /// # Errors
 ///
-/// An empty batch or a chip refusal.
+/// An empty batch, an oversized batch, or a chip refusal.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, KeccakChipError> {
     check_batch_bounds(&statements)?;
     let inputs = absorb_states(&encode_batch(&statements));
-    let keccak = prove_keccak_f(&inputs)?;
+    let trace = keccak_f_trace(&inputs)?;
+    let outputs: Vec<[u64; 25]> = (0..inputs.len()).map(|i| output_state(&trace, i)).collect();
+    let final_state = outputs.last().ok_or(KeccakChipError::Empty)?;
+    let digest = squeeze_digest_from_state(final_state);
+    let pv = build_batch_public_values(statements.len(), inputs.len(), &digest);
+    let air = PulSpongeAir::new(inputs, outputs)?;
+    let keccak =
+        prove_chip_with_preprocessed(&air, trace, &pv).map_err(KeccakChipError::Rejected)?;
     Ok(PulBatchProof { statements, keccak })
 }
 
-/// Verify a batch proof.
+/// Verify a batch proof against its statement list inside [`PulSpongeAir`].
 ///
 /// # Errors
 ///
-/// An empty batch, a chip proof that does not verify, or - always, until the
-/// statement binding exists - the unbound-proof refusal.
-///
-/// # Why it refuses
-///
-/// The chip AIR exposes no public inputs and the trace is the whole proof, so
-/// the verification says only "some batch of permutations was run". It does not
-/// say which, and nothing in it is tied to `proof.statements`: a valid chip
-/// proof produced for unrelated inputs, or replayed from an earlier batch,
-/// verifies beside any statement list. The previous version verified the chip
-/// proof and returned `Ok`, which certified statements that were never proven -
-/// on a stamp-verification path that is exactly a forged PUL stamp. Fail-closed
-/// until the AIR binds the sponge inputs of the batch.
+/// Refuses empty or oversized batches, wrong trace heights, any replayed or
+/// mutated statement list, or any invalid STARK proof.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
     check_batch_bounds(&proof.statements)?;
-    verify_keccak_f(&proof.keccak)?;
-    Err(KeccakChipError::UnboundProof)
+    let inputs = absorb_states(&encode_batch(&proof.statements));
+    if inputs.len() > MAX_PERMUTATIONS {
+        return Err(KeccakChipError::TooMany(inputs.len()));
+    }
+    let outputs = compute_sponge_outputs(&inputs);
+    let final_state = outputs.last().ok_or(KeccakChipError::Empty)?;
+    let digest = squeeze_digest_from_state(final_state);
+    let pv = build_batch_public_values(proof.statements.len(), inputs.len(), &digest);
+    let expected_rows = (inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
+    let expected_degree_bits = expected_rows.trailing_zeros() as usize;
+    let air = PulSpongeAir::new(inputs, outputs)?;
+    verify_chip_with_preprocessed(&air, &proof.keccak, expected_degree_bits, &pv)
+        .map_err(KeccakChipError::Rejected)
 }
 
 #[cfg(test)]
@@ -254,48 +601,146 @@ mod tests {
         }
     }
 
-    /// The prover produces the chip proof of the batch's sponge; the verifier
-    /// refuses it, because nothing binds that proof to these statements.
-    ///
-    /// The previous test asserted `verify_batch(&proof).is_ok()` and so locked
-    /// the gap in: it is the only reason nothing caught a verifier that accepted
-    /// arbitrary statement lists.
     #[test]
-    fn a_batch_proves_but_the_unbound_proof_is_refused() {
-        let statement = statement(1);
+    fn honest_single_and_multiblock_batches_verify_with_bound_public_values() {
+        let single = statement(1);
         assert_eq!(
-            absorb_states(&encode_batch(std::slice::from_ref(&statement))).len(),
+            absorb_states(&encode_batch(std::slice::from_ref(&single))).len(),
             1
         );
-        let proof = prove_batch(vec![statement]).expect("proves");
-        assert_eq!(verify_batch(&proof), Err(KeccakChipError::UnboundProof));
-        assert!(prove_batch(Vec::new()).is_err());
+        let single_proof = prove_batch(vec![single]).expect("single batch proves");
+        assert_eq!(verify_batch(&single_proof), Ok(()));
+        assert_eq!(prove_batch(Vec::new()).err(), Some(KeccakChipError::Empty));
+
+        let multi: Vec<PulStatement> = (1..=5).map(statement).collect();
+        assert!(absorb_states(&encode_batch(&multi)).len() > 1);
+        let multi_proof = prove_batch(multi).expect("multi-block batch proves");
+        assert_eq!(verify_batch(&multi_proof), Ok(()));
     }
 
-    /// A chip proof is not a statement: the same proof verifies beside any
-    /// statement list, and it is refused beside every one of them.
     #[test]
-    fn a_proof_from_another_batch_does_not_verify_these_statements() {
-        let honest = prove_batch(vec![statement(1)]).expect("proves");
+    fn a_proof_from_another_batch_or_mutated_statement_is_refused() {
+        let honest = prove_batch(vec![statement(1), statement(2)]).expect("proves");
+        assert_eq!(verify_batch(&honest), Ok(()));
+
         let replayed = PulBatchProof {
-            statements: vec![statement(9)],
+            statements: vec![statement(9), statement(2)],
             keccak: honest.keccak.clone(),
         };
-        assert_eq!(verify_batch(&replayed), Err(KeccakChipError::UnboundProof));
+        assert!(matches!(
+            verify_batch(&replayed),
+            Err(KeccakChipError::Rejected(_))
+        ));
 
-        let honest_again = PulBatchProof {
+        let swapped = PulBatchProof {
+            statements: vec![statement(2), statement(1)],
+            keccak: honest.keccak.clone(),
+        };
+        assert!(matches!(
+            verify_batch(&swapped),
+            Err(KeccakChipError::Rejected(_))
+        ));
+
+        let truncated = PulBatchProof {
             statements: vec![statement(1)],
+            keccak: honest.keccak.clone(),
+        };
+        assert!(matches!(
+            verify_batch(&truncated),
+            Err(KeccakChipError::Rejected(_))
+        ));
+
+        let mut from_mutated = honest.statements.clone();
+        from_mutated[1].from_address[31] ^= 0x80;
+        let mutated_from_proof = PulBatchProof {
+            statements: from_mutated,
+            keccak: honest.keccak.clone(),
+        };
+        assert!(matches!(
+            verify_batch(&mutated_from_proof),
+            Err(KeccakChipError::Rejected(_))
+        ));
+
+        let mut suite_mutated = honest.statements.clone();
+        suite_mutated[0].suite_id ^= 1;
+        let mutated_suite_proof = PulBatchProof {
+            statements: suite_mutated,
             keccak: honest.keccak,
         };
-        assert_eq!(
-            verify_batch(&honest_again),
-            Err(KeccakChipError::UnboundProof),
-            "the honest batch is refused too: the refusal is not a statement check"
-        );
+        assert!(matches!(
+            verify_batch(&mutated_suite_proof),
+            Err(KeccakChipError::Rejected(_))
+        ));
     }
 
-    /// A zero txid or sender, an over-long batch and an empty batch are all
-    /// refused before any proving, and the encoding opens with the domain tag.
+    #[test]
+    fn tampered_witness_or_public_values_in_pul_sponge_air_are_refused() {
+        let stmts = vec![statement(3), statement(4)];
+        let inputs = absorb_states(&encode_batch(&stmts));
+        let honest_trace = keccak_f_trace(&inputs).expect("trace");
+        let outputs: Vec<[u64; 25]> = (0..inputs.len())
+            .map(|i| output_state(&honest_trace, i))
+            .collect();
+        let digest = squeeze_digest_from_state(outputs.last().expect("non-empty"));
+        let pv = build_batch_public_values(stmts.len(), inputs.len(), &digest);
+        let air = PulSpongeAir::new(inputs.clone(), outputs.clone()).expect("air");
+        let expected_rows = (inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
+        let deg = expected_rows.trailing_zeros() as usize;
+
+        // Forgery 1 (attacks `is_final_squeeze` public-value digest constraint):
+        // Malicious prover proves an internally valid Keccak trace while claiming a
+        // forged squeezed digest in `public_values[4]`.
+        let mut forged_pv = pv.clone();
+        forged_pv[4] += Goldilocks::new(1);
+        let forged_pv_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove_chip_with_preprocessed(&air, honest_trace.clone(), &forged_pv)
+        }));
+        match forged_pv_attempt {
+            Err(_) => {}
+            Ok(Err(_)) => {}
+            Ok(Ok(forged_proof)) => {
+                assert!(
+                    verify_chip_with_preprocessed(&air, &forged_proof, deg, &forged_pv).is_err(),
+                    "forged public digest must not verify"
+                );
+            }
+        }
+
+        // Forgery 2 (attacks `bind_input` preprocessed preimage constraint):
+        // Malicious prover generates a valid Keccak-f trace for `forged_inputs`
+        // (mutating lane 1 of block 0) and tries to prove it against `air`'s
+        // preprocessed `inputs` (even if `outputs` in `air` matched the forged trace).
+        let mut forged_inputs = inputs.clone();
+        forged_inputs[0][1] ^= 1;
+        let forged_trace = keccak_f_trace(&forged_inputs).expect("valid keccak trace");
+        let forged_outputs: Vec<[u64; 25]> = (0..forged_inputs.len())
+            .map(|i| output_state(&forged_trace, i))
+            .collect();
+        let forged_digest = squeeze_digest_from_state(forged_outputs.last().expect("non-empty"));
+        let forged_matching_pv =
+            build_batch_public_values(stmts.len(), inputs.len(), &forged_digest);
+        let mismatched_in_air = PulSpongeAir::new(inputs.clone(), forged_outputs).expect("air");
+        let forged_in_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove_chip_with_preprocessed(&mismatched_in_air, forged_trace, &forged_matching_pv)
+        }));
+        match forged_in_attempt {
+            Err(_) => {}
+            Ok(Err(_)) => {}
+            Ok(Ok(forged_proof)) => {
+                assert!(
+                    verify_chip_with_preprocessed(
+                        &mismatched_in_air,
+                        &forged_proof,
+                        deg,
+                        &forged_matching_pv
+                    )
+                    .is_err(),
+                    "forged preimage witness must not verify against preprocessed input commitment"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_stamp_batch_refuses_zero_statements_and_oversize() {
         let mut zero_txid = statement(1);
@@ -316,10 +761,7 @@ mod tests {
             Err(KeccakChipError::TooMany(MAX_BATCH_STATEMENTS + 1))
         );
         assert_eq!(check_batch_bounds(&[]), Err(KeccakChipError::Empty));
-        assert!(encode_batch(&[statement(1)]).starts_with(STAMP_BATCH_DOMAIN));
-        let fits =
-            (STAMP_BATCH_DOMAIN.len() + 8 + 1 + MAX_BATCH_STATEMENTS * ENCODED_STATEMENT_BYTES)
-                .div_ceil(RATE_BYTES);
+        let fits = (8 + 1 + MAX_BATCH_STATEMENTS * ENCODED_STATEMENT_BYTES).div_ceil(RATE_BYTES);
         assert!(fits <= MAX_PERMUTATIONS);
     }
 }
