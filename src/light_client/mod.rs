@@ -204,6 +204,10 @@ pub enum LightClientError {
     /// A global header does not reopen the finalized state root, or does
     /// not belong to the checkpoint it is presented for.
     GlobalHeaderBinding(String),
+    /// A finality certificate does not continue the certificate head the
+    /// client already accepted: it is older, or it takes a certified domain
+    /// backwards.
+    FinalitySequence(String),
 }
 
 impl fmt::Display for LightClientError {
@@ -231,6 +235,9 @@ impl fmt::Display for LightClientError {
             Self::HeaderChain(reason) => write!(f, "header chain invalid: {reason}"),
             Self::GlobalHeaderBinding(reason) => {
                 write!(f, "global header does not bind to the checkpoint: {reason}")
+            }
+            Self::FinalitySequence(reason) => {
+                write!(f, "finality certificate is not current: {reason}")
             }
         }
     }
@@ -262,6 +269,11 @@ pub struct LightClient {
     lane_roots: Option<LaneSetRoots>,
     /// The finality policy the client's chain runs.
     policy_id: u32,
+    /// The newest finality certificate whose rows the client has reported.
+    /// A later certificate must continue it: it may not be older, and it may
+    /// not report a domain it certified at a lower height.
+    accepted_certificate:
+        Option<Box<crate::consensus::universal_finality::GlobalFinalityCertificate>>,
 }
 
 /// What a light client's verified checkpoints rest on (Section 6.2 of the PQ
@@ -314,6 +326,7 @@ impl LightClient {
             linked: BTreeMap::new(),
             lane_roots: None,
             policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            accepted_certificate: None,
         })
     }
 
@@ -818,6 +831,7 @@ impl LightClient {
     ) -> Result<VerifiedDomainFinality, LightClientError> {
         self.ensure_checkpoint_bound_to_trust(checkpoint)?;
         Self::verify_global_header(checkpoint, state_root_body, global_header)?;
+        self.ensure_certificate_is_current(certificate)?;
 
         let Some(committed_root) = global_header.finality_certificate_root else {
             return Err(LightClientError::GlobalHeaderBinding(
@@ -873,6 +887,76 @@ impl LightClient {
                 .meet(&crate::consensus::universal_finality::FinalityGuarantee::settlement_hub()),
             guarantee_label: proof.entry.guarantee.label(),
         })
+    }
+
+    /// Refuse a finality certificate that does not continue the accepted head.
+    ///
+    /// The head itself is current. Any other certificate must sit at a later
+    /// checkpoint, and every domain the head certified `Established` that the
+    /// candidate also certifies `Established` must be at the same or a higher
+    /// domain height. A domain may leave the `Established` bucket (it went
+    /// stale or was refuted), but it may never be reported final at an older
+    /// block than the client already reported.
+    ///
+    /// # Errors
+    ///
+    /// [`LightClientError::FinalitySequence`] naming the first break.
+    pub fn ensure_certificate_is_current(
+        &self,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
+    ) -> Result<(), LightClientError> {
+        let Some(head) = self.accepted_certificate.as_deref() else {
+            return Ok(());
+        };
+        if head.certificate_digest == certificate.certificate_digest {
+            return Ok(());
+        }
+        if certificate.checkpoint_height <= head.checkpoint_height {
+            return Err(LightClientError::FinalitySequence(format!(
+                "checkpoint {} does not follow the accepted checkpoint {}",
+                certificate.checkpoint_height, head.checkpoint_height
+            )));
+        }
+        for previous in &head.established {
+            if let Some(next) = certificate
+                .established
+                .iter()
+                .find(|row| row.domain_id == previous.domain_id)
+            {
+                if next.height < previous.height {
+                    return Err(LightClientError::FinalitySequence(format!(
+                        "domain {} goes back from height {} to {}",
+                        previous.domain_id, previous.height, next.height
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make `certificate` the head later certificates must continue.
+    ///
+    /// Call it once every row read from the certificate verified.
+    ///
+    /// # Errors
+    ///
+    /// [`LightClientError::FinalitySequence`] when the certificate does not
+    /// continue the current head; the head is left unchanged.
+    pub fn accept_certificate(
+        &mut self,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
+    ) -> Result<(), LightClientError> {
+        self.ensure_certificate_is_current(certificate)?;
+        self.accepted_certificate = Some(Box::new(certificate.clone()));
+        Ok(())
+    }
+
+    /// The digest of the accepted finality certificate head, if any.
+    #[must_use]
+    pub fn accepted_certificate_digest(&self) -> Option<[u8; 32]> {
+        self.accepted_certificate
+            .as_ref()
+            .map(|head| head.certificate_digest)
     }
 
     /// Verifies a multi-hop cross-domain light-client route (`A -> B -> C ...`)
