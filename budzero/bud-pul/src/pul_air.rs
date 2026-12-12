@@ -21,12 +21,23 @@
 //! work, and the refusal is lifted with the binding.
 //! WIRING: library - the AIR-shape helpers here are the proof-side surface the chip benches and tests drive; no node path calls them.
 
-use crate::keccak_chip::{prove_keccak_f, verify_keccak_f, KeccakChipError};
+use crate::keccak_chip::{prove_keccak_f, verify_keccak_f, KeccakChipError, MAX_PERMUTATIONS};
 use bud_proof::plonky3_prover::ChipProof;
 
 /// The Keccak-256 rate in bytes.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const RATE_BYTES: usize = 136;
+
+/// The domain separator that opens every encoded stamp batch, so a batch
+/// sponge can never be read as the sponge of some other Keccak input.
+const STAMP_BATCH_DOMAIN: &[u8; 19] = b"BDLM_STAMP_BATCH_V1";
+
+/// The bytes one encoded statement takes.
+const ENCODED_STATEMENT_BYTES: usize = 3 * 8 + 32 + 32 + 2;
+
+/// The most statements whose sponge still fits the chip's permutation cap.
+const MAX_BATCH_STATEMENTS: usize =
+    (MAX_PERMUTATIONS * RATE_BYTES - (STAMP_BATCH_DOMAIN.len() + 8 + 1)) / ENCODED_STATEMENT_BYTES;
 
 /// One proven transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +53,7 @@ impl PulStatement {
     /// length.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(3 * 8 + 32 + 32 + 2);
+        let mut out = Vec::with_capacity(ENCODED_STATEMENT_BYTES);
         for field in [
             &self.txid[..],
             &self.from_address[..],
@@ -53,13 +64,22 @@ impl PulStatement {
         }
         out
     }
+
+    fn is_non_zero(&self) -> bool {
+        self.txid != [0u8; 32] && self.from_address != [0u8; 32]
+    }
 }
 
-/// The encoded batch: the statement count, then every statement.
+/// The encoded batch: the domain separator, the statement count, then every
+/// statement.
 #[must_use]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn encode_batch(statements: &[PulStatement]) -> Vec<u8> {
-    let mut out = (statements.len() as u64).to_le_bytes().to_vec();
+    let mut out = Vec::with_capacity(
+        STAMP_BATCH_DOMAIN.len() + 8 + statements.len().saturating_mul(ENCODED_STATEMENT_BYTES),
+    );
+    out.extend_from_slice(STAMP_BATCH_DOMAIN);
+    out.extend_from_slice(&(statements.len() as u64).to_le_bytes());
     for statement in statements {
         out.extend_from_slice(&statement.encode());
     }
@@ -159,6 +179,23 @@ pub struct PulBatchProof {
     pub keccak: ChipProof,
 }
 
+/// A batch must hold at least one statement, no more than the chip can absorb,
+/// and no statement with an all-zero txid or sender.
+fn check_batch_bounds(statements: &[PulStatement]) -> Result<(), KeccakChipError> {
+    if statements.is_empty() {
+        return Err(KeccakChipError::Empty);
+    }
+    if statements.len() > MAX_BATCH_STATEMENTS {
+        return Err(KeccakChipError::TooMany(statements.len()));
+    }
+    if !statements.iter().all(PulStatement::is_non_zero) {
+        return Err(KeccakChipError::Rejected(
+            "stamp statement txid and sender address must be non-zero".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Prove the sponge of a batch with the Keccak chip.
 ///
 /// # Errors
@@ -166,9 +203,7 @@ pub struct PulBatchProof {
 /// An empty batch or a chip refusal.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, KeccakChipError> {
-    if statements.is_empty() {
-        return Err(KeccakChipError::Empty);
-    }
+    check_batch_bounds(&statements)?;
     let inputs = absorb_states(&encode_batch(&statements));
     let keccak = prove_keccak_f(&inputs)?;
     Ok(PulBatchProof { statements, keccak })
@@ -193,9 +228,7 @@ pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, Kecca
 /// until the AIR binds the sponge inputs of the batch.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
-    if proof.statements.is_empty() {
-        return Err(KeccakChipError::Empty);
-    }
+    check_batch_bounds(&proof.statements)?;
     verify_keccak_f(&proof.keccak)?;
     Err(KeccakChipError::UnboundProof)
 }
@@ -259,5 +292,34 @@ mod tests {
             Err(KeccakChipError::UnboundProof),
             "the honest batch is refused too: the refusal is not a statement check"
         );
+    }
+
+    /// A zero txid or sender, an over-long batch and an empty batch are all
+    /// refused before any proving, and the encoding opens with the domain tag.
+    #[test]
+    fn a_stamp_batch_refuses_zero_statements_and_oversize() {
+        let mut zero_txid = statement(1);
+        zero_txid.txid = [0u8; 32];
+        assert!(matches!(
+            prove_batch(vec![zero_txid]),
+            Err(KeccakChipError::Rejected(_))
+        ));
+        let mut zero_sender = statement(1);
+        zero_sender.from_address = [0u8; 32];
+        assert!(matches!(
+            prove_batch(vec![zero_sender]),
+            Err(KeccakChipError::Rejected(_))
+        ));
+        let too_many = vec![statement(1); MAX_BATCH_STATEMENTS + 1];
+        assert_eq!(
+            check_batch_bounds(&too_many),
+            Err(KeccakChipError::TooMany(MAX_BATCH_STATEMENTS + 1))
+        );
+        assert_eq!(check_batch_bounds(&[]), Err(KeccakChipError::Empty));
+        assert!(encode_batch(&[statement(1)]).starts_with(STAMP_BATCH_DOMAIN));
+        let fits =
+            (STAMP_BATCH_DOMAIN.len() + 8 + 1 + MAX_BATCH_STATEMENTS * ENCODED_STATEMENT_BYTES)
+                .div_ceil(RATE_BYTES);
+        assert!(fits <= MAX_PERMUTATIONS);
     }
 }
