@@ -32,16 +32,15 @@ awarded origin account recorded by that permit.
 
 ## Under the quantum alarm
 
-The verifier has no alarm switch of its own, and needs none. It records a
-height only when both lanes verified: lane A's BLS12-381 aggregate and an LMS
-signature from every counted work-lane member. `ClassicalOnly` is never
-recorded, so no receiver can settle on the classical half alone, whatever it
-overrides. When the alarm on Budlum reaches Isolate, lane A stops producing
-BLS votes (the vote must carry an empty BLS signature) and signs with hash
-seals the EVM cannot check: the verifier stops recording new heights and is
-closed until a succinct proof path replaces lane A's half. A forged BLS
-aggregate from a broken curve still needs the work lane's LMS quorum, so it
-can only ever record a root both lanes signed.
+The verifier has no alarm switch of its own. It records a height only when
+both lanes verified: lane A's BLS12-381 aggregate and an LMS signature from
+every counted work-lane member. `ClassicalOnly` is never recorded, so no
+receiver can settle on the classical half alone, whatever it overrides. A
+broken curve lets an attacker forge lane A's aggregate, but not the work
+lane's hash-based quorum, so the verifier can still only record a root the
+work lane signed. On Budlum the alarm at Isolate takes the BLS certificate
+out of finality (`bls_required_for_finality`); a deployment that wants to stop
+reading new heights at that point stops submitting to the verifier.
 
 ## Speaking to Budlum
 
