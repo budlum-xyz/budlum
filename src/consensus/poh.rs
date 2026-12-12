@@ -245,6 +245,58 @@ impl PohEngine {
     fn current_hash_count(&self) -> u64 {
         self.ledger.read().map_or(0, |l| l.state.hash_count)
     }
+
+    /// The longest prefix of `chain` that carries its own sequential hash
+    /// work, replayed from the configured seed.
+    ///
+    /// Fork choice used to follow links and timestamps alone, so a run of
+    /// blocks with no witness at all scored as high as one that did the
+    /// hashing. Here every block above genesis must be its own hash, sit at
+    /// the next height, link to its parent, keep the parent's timestamp floor,
+    /// and carry a witness that continues exactly where the parent's ended
+    /// and verifies step by step. The walk stops at the first block that does
+    /// not; a chain whose genesis is not at height zero, or is not its own
+    /// hash, has no verified prefix at all.
+    fn verified_prefix<'a>(&self, chain: &'a [Block]) -> Option<&'a [Block]> {
+        let first = chain.first()?;
+        if first.index != 0 || first.hash != first.calculate_hash() {
+            return None;
+        }
+        let required_steps = self.config.hashes_per_slot.max(1);
+        let mut valid_len = 1usize;
+        let mut verified_tip = first;
+        let mut expected_count = 0u64;
+        let mut expected_hash = self.config.seed;
+        for block in chain.iter().skip(1) {
+            if block.hash != block.calculate_hash()
+                || Some(block.index) != verified_tip.index.checked_add(1)
+                || block.previous_hash != verified_tip.hash
+                || block.timestamp < verified_tip.timestamp
+            {
+                break;
+            }
+            let Ok((start_count, steps, end_hash)) = decode_poh_witness(block) else {
+                break;
+            };
+            if start_count != expected_count
+                || steps < required_steps
+                || steps > MAX_POH_VERIFY_STEPS
+            {
+                break;
+            }
+            let Some(next_count) = start_count.checked_add(steps) else {
+                break;
+            };
+            if !verify_poh_sequence(&expected_hash, start_count, steps, &end_hash) {
+                break;
+            }
+            expected_count = next_count;
+            expected_hash = end_hash;
+            verified_tip = block;
+            valid_len = valid_len.saturating_add(1);
+        }
+        chain.get(..valid_len)
+    }
 }
 
 impl ConsensusEngine for PohEngine {
@@ -450,24 +502,9 @@ impl ConsensusEngine for PohEngine {
     }
 
     fn fork_choice_score(&self, chain: &[Block]) -> u128 {
-        let Some(first) = chain.first() else {
-            return 0;
-        };
-        let mut verified_tip = first;
-        for blk in chain.iter().skip(1) {
-            if Some(blk.index) != verified_tip.index.checked_add(1)
-                || blk.previous_hash != verified_tip.hash
-                || blk.timestamp < verified_tip.timestamp
-            {
-                break;
-            }
-            verified_tip = blk;
-        }
-        // Refuse single-block unanchored high-index inflation (must start at genesis 0).
-        if first.index != 0 {
-            return 0;
-        }
-        u128::from(verified_tip.index)
+        self.verified_prefix(chain)
+            .and_then(<[Block]>::last)
+            .map_or(0, |tip| u128::from(tip.index))
     }
 
     fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {
@@ -476,9 +513,13 @@ impl ConsensusEngine for PohEngine {
         if candidate_score != current_score {
             return candidate_score > current_score;
         }
+        // Equal scores are ordered by the verified tips, not by whatever an
+        // unverified tail appended to either chain.
+        let current_prefix = self.verified_prefix(current).unwrap_or(&[]);
+        let candidate_prefix = self.verified_prefix(candidate).unwrap_or(&[]);
         resolve_split_tie(
-            &SplitCandidate::from_chain_tip(current, current_score),
-            &SplitCandidate::from_chain_tip(candidate, candidate_score),
+            &SplitCandidate::from_chain_tip(current_prefix, current_score),
+            &SplitCandidate::from_chain_tip(candidate_prefix, candidate_score),
         ) == SplitDecision::RightWins
     }
 }
@@ -741,5 +782,53 @@ mod tests {
             engine.fork_choice_score(&[genesis.clone(), b1.clone(), forged]),
             1
         );
+    }
+
+    #[test]
+    fn a_witnessless_or_forged_chain_never_outranks_a_hashed_one() {
+        let config = PohConfig {
+            hashes_per_slot: 8,
+            seed: [0x42; 32],
+        };
+        let honest_engine = PohEngine::new(config.clone());
+        let state = AccountState::new();
+        let mut genesis = Block::new_with_chain_id(0, "0".repeat(64), Vec::new(), 1);
+        genesis.timestamp = 1_000;
+        genesis.hash = genesis.calculate_hash();
+        let mut b1 = Block::new_with_chain_id(1, genesis.hash.clone(), Vec::new(), 1);
+        b1.timestamp = 1_001;
+        honest_engine
+            .prepare_block(&mut b1, &state)
+            .expect("prepare");
+        honest_engine.record_block(&b1, None).expect("record");
+        let honest = vec![genesis.clone(), b1.clone()];
+
+        // A longer run with valid hashes and links and no hash work at all.
+        let mut f1 = Block::new_with_chain_id(1, genesis.hash.clone(), Vec::new(), 1);
+        f1.timestamp = 1_001;
+        f1.hash = f1.calculate_hash();
+        let mut f2 = Block::new_with_chain_id(2, f1.hash.clone(), Vec::new(), 1);
+        f2.timestamp = 1_002;
+        f2.hash = f2.calculate_hash();
+        let witnessless = vec![genesis.clone(), f1, f2];
+
+        // A fresh observer that never saw the honest block decides alone.
+        let observer = PohEngine::new(config);
+        assert_eq!(observer.fork_choice_score(&honest), 1);
+        assert_eq!(observer.fork_choice_score(&witnessless), 0);
+        assert!(!observer.is_better_chain(&honest, &witnessless));
+
+        // A witness whose end hash is not where the steps lead.
+        let mut forged = b1.clone();
+        let mut digest = forged.domain_digest.clone();
+        digest[0] ^= 1;
+        forged.domain_digest = digest;
+        forged.hash = forged.calculate_hash();
+        assert_eq!(observer.fork_choice_score(&[genesis.clone(), forged]), 0);
+
+        // A block whose stored hash is not its own.
+        let mut renamed = b1;
+        renamed.nonce = renamed.nonce.wrapping_add(1);
+        assert_eq!(observer.fork_choice_score(&[genesis, renamed]), 0);
     }
 }
