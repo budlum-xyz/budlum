@@ -156,6 +156,9 @@ pub fn decode_precompile_call(calldata: &[u8]) -> Option<ParsedPrecompileCall> {
         }
         let target_ee = read_u8_word(args, 0)?;
         let (target_start, target_end, target) = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        if target.len() > budlum_uel_abi::types::MAX_IDENTITY_BYTES {
+            return None;
+        }
         let (input_start, input_end, input) = read_dyn_bytes(args, 64, HEAD_LEN)?;
         if !tails_cover_exact(
             HEAD_LEN,
@@ -181,6 +184,9 @@ pub fn decode_precompile_call(calldata: &[u8]) -> Option<ParsedPrecompileCall> {
         }
         let target_ee = read_u8_word(args, 0)?;
         let (target_start, target_end, target) = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        if target.len() > budlum_uel_abi::types::MAX_IDENTITY_BYTES {
+            return None;
+        }
         let (input_start, input_end, input) = read_dyn_bytes(args, 64, HEAD_LEN)?;
         if !tails_cover_exact(
             HEAD_LEN,
@@ -442,7 +448,7 @@ pub fn decode_uol_offer_bytes(raw: &[u8]) -> Option<UolOfferRecord> {
     let mut tl_arr = [0u8; 4];
     tl_arr.copy_from_slice(raw.get(108..112)?);
     let taker_len = usize::try_from(u32::from_le_bytes(tl_arr)).ok()?;
-    if taker_len > MAX_PRECOMPILE_BYTES {
+    if taker_len != 0 && taker_len != UOL_TAKER_LEN {
         return None;
     }
     let taker_end = 112usize.checked_add(taker_len)?;
