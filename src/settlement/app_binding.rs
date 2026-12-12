@@ -1506,6 +1506,7 @@ pub fn execute_app_binding_tx(
             if message.kind != MessageKind::Custom(APP_BINDING_FULFILLED_KIND.to_vec())
                 || message.correlation_id != Some(*intent_id)
                 || message.sender != origin_emitter(&executor)
+                || message.recipient != ctx.sender
                 || message.payload_hash
                     != fulfilled_payload_hash(&intent, &app.origin_app, ctx.sender)
             {
@@ -2232,7 +2233,7 @@ mod tests {
         other.call_hash = [0x23; 32];
         let wrong = message(
             origin_emitter(&executor),
-            Address::zero(),
+            solver,
             fulfilled_payload_hash(&other, &origin, solver),
             APP_BINDING_FULFILLED_KIND,
             intent.intent_id,
@@ -2243,10 +2244,21 @@ mod tests {
             evidence,
         };
         assert!(execute_app_binding_tx(&mut state, &ctx(solver), &fulfil(evidence)).is_err());
+        // An event for this call that names someone else as its recipient
+        // pays nothing: the executor emits the solver as the recipient.
+        let misaddressed = message(
+            origin_emitter(&executor),
+            Address::zero(),
+            fulfilled_payload_hash(&intent, &origin, solver),
+            APP_BINDING_FULFILLED_KIND,
+            intent.intent_id,
+        );
+        let evidence = anchored(&mut state, misaddressed);
+        assert!(execute_app_binding_tx(&mut state, &ctx(solver), &fulfil(evidence)).is_err());
 
         let right = message(
             origin_emitter(&executor),
-            Address::zero(),
+            solver,
             fulfilled_payload_hash(&intent, &origin, solver),
             APP_BINDING_FULFILLED_KIND,
             intent.intent_id,
