@@ -2890,7 +2890,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults
-      - name: buf v1.71.0 kur (sha256 pinli)
+      - name: Install buf v1.71.0 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/buf \
@@ -2903,11 +2903,11 @@ jobs:
           set -o pipefail
           buf build
           buf lint
-      - name: "buf breaking: baseline varsa aktif"
+      - name: "buf breaking: against main, owner-accepted changes listed"
         run: |
           set -euo pipefail
-          # Main'de buf.yaml yoksa against-resolve "file deleted" yanilgisina duser;
-          # The baseline is established by this push -> an honest SKIP marker.
+          # Without buf.yaml on main the against-resolve would fail with a
+          # misleading "file deleted" error, so that case is an honest SKIP.
           # On non-main branches there is no 'branch=main' ref -> Repo Lint goes red.
           # The correct form is 'origin/main' (GitHub docs: .git#branch=<remote>/<branch>).
           # `git cat-file -e` is a boolean question, so its stderr is the noise
@@ -2921,12 +2921,26 @@ jobs:
             echo "::error::origin/main is not in this checkout, so the buf breaking baseline cannot be resolved - this would SKIP as if main simply had no buf.yaml. Check the checkout depth/refs, not the protos."
             exit 1
           fi
-          if git cat-file -e origin/main:buf.yaml 2>/dev/null; then
-            buf breaking --against '.git#branch=origin/main'
-            echo "buf breaking: clean against main."
-          else
+          if ! git cat-file -e origin/main:buf.yaml 2>/dev/null; then
             echo "SKIP (honest marker): main has no buf.yaml yet - the baseline is established by this wave."
+            exit 0
           fi
+          # Every finding must be listed in .github/buf-breaking-accepted.txt
+          # exactly (position dropped); anything else fails the step.
+          rc=0
+          buf breaking --against '.git#branch=origin/main' > /tmp/buf-breaking.txt 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "buf breaking: clean against main."
+            exit 0
+          fi
+          sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/' /tmp/buf-breaking.txt > /tmp/buf-breaking-found.txt
+          grep -v '^#' .github/buf-breaking-accepted.txt | grep -v '^$' > /tmp/buf-breaking-accepted.txt || true
+          if grep -vxFf /tmp/buf-breaking-accepted.txt /tmp/buf-breaking-found.txt > /tmp/buf-breaking-new.txt; then
+            echo "::error::buf breaking found changes nobody accepted:"
+            cat /tmp/buf-breaking-new.txt
+            exit 1
+          fi
+          echo "buf breaking: $(wc -l < /tmp/buf-breaking-found.txt) change(s) against main, every one owner-accepted."
       # The scheduling keys (chain_id, epochs_per_year, slot_duration_secs,
       # epoch_length_slots) must be strictly positive; the python version
       # declared that set and never applied it, so a zero-slot epoch passed.
