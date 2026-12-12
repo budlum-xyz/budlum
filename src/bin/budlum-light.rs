@@ -689,6 +689,9 @@ fn main() -> ExitCode {
         trusted.height, trusted.block_hash, trusted.set_hash
     );
     println!("TRUST MODE {}", client.trust_mode().describe());
+    if let Some(digest) = client.accepted_certificate_digest() {
+        println!("FINALITY CERTIFICATE HEAD 0x{}", hex::encode(digest));
+    }
     ExitCode::SUCCESS
 }
 
