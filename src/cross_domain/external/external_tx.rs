@@ -256,6 +256,8 @@ pub enum ExternalDomainTxError {
     Fork(String),
     #[error("the registrant's bond leaves only by retiring the domain")]
     RegistrantMustRetire,
+    #[error("the domain's freeze has not run its resolution period; readmission opens at block {opens_at}")]
+    FreezeUnresolved { opens_at: u64 },
 }
 
 impl From<IntakeError> for ExternalDomainTxError {
@@ -817,6 +819,43 @@ fn bond_prover(
     Ok(())
 }
 
+/// The block at which a readmission may run, read from two clocks: the
+/// intake guard's cooldown (armed by a proven contradiction or a burst of
+/// adverse rounds, doubled by every strike) and, for a faulted domain, a
+/// floor of one first-strike cooldown counted from the block it last became
+/// faulted. The floor covers the freezes that arm no cooldown: a fault that
+/// slashes nobody leaves the collateral whole, and the self-test the door
+/// re-runs says nothing about why the domain froze. A faulted domain whose
+/// history names no freeze never opens: the door does not guess a start.
+fn readmission_opens_at(
+    intake: &crate::cross_domain::external::intake::IntakeState,
+    domain: &DomainKey,
+) -> Option<u64> {
+    use crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+    let cooldown = intake
+        .guard
+        .domains
+        .get(domain)
+        .map_or(0, |record| record.cooldown_until_block);
+    let reg = intake.registry.domain(domain)?;
+    let floor = if reg.record.state == crate::cross_domain::external::DomainState::Faulted {
+        match reg
+            .record
+            .history
+            .iter()
+            .rev()
+            .find(|event| event.to == crate::cross_domain::external::DomainState::Faulted)
+        {
+            Some(event) => event.at_height.saturating_add(BASE_COOLDOWN_BLOCKS),
+            None => u64::MAX,
+        }
+    } else {
+        0
+    };
+    let opens_at = cooldown.max(floor);
+    (opens_at > 0).then_some(opens_at)
+}
+
 fn readmit(
     state: &mut AccountState,
     ctx: &ExternalDomainTxContext,
@@ -836,6 +875,11 @@ fn readmit(
     }
     require_registrant(state, ctx, domain)?;
     require_domain_mutable(state, domain)?;
+    if let Some(opens_at) = readmission_opens_at(&state.settlement.external_intake, domain) {
+        if state.settlement.external_intake.registry.height() < opens_at {
+            return Err(ExternalDomainTxError::FreezeUnresolved { opens_at });
+        }
+    }
     {
         let reg = state
             .settlement
@@ -2002,15 +2046,29 @@ mod tests {
             },
         )
         .unwrap();
-        execute_external_domain_tx(
-            &mut state,
-            &ctx(poster),
-            &ExternalDomainTx::Readmit {
-                domain: key,
-                reason: "bond replenished and adapter verified".into(),
-            },
-        )
-        .unwrap();
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "bond replenished and adapter verified".into(),
+        };
+        // Bonded again, the domain still waits for its freeze to run the
+        // resolution period.
+        let frozen_at = state.settlement.external_intake.registry.height();
+        let opens_at =
+            frozen_at + crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+        assert_eq!(
+            execute_external_domain_tx(&mut state, &ctx(poster), &readmit),
+            Err(ExternalDomainTxError::FreezeUnresolved { opens_at })
+        );
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at - 1);
+        assert!(execute_external_domain_tx(&mut state, &ctx(poster), &readmit).is_err());
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at);
+        execute_external_domain_tx(&mut state, &ctx(poster), &readmit).unwrap();
     }
 
     /// A work witness names a proof-of-work rule. Against a domain of any
