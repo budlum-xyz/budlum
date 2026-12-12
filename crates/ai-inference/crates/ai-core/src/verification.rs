@@ -431,7 +431,7 @@ impl AnswerProofBundle {
                         proof_digest,
                     }
                 }
-                other => other,
+                ApbSentenceKind::Synthesis => ApbSentenceKind::Synthesis,
             };
             sanitized.push(ApbSentence {
                 text: s.text,
@@ -702,5 +702,82 @@ mod tests {
         };
         assert!(zero_dip.canonical_digest().is_err());
         assert!(derive_committee_seed(&[1; 32], 5, 6, &[0; 32]).is_err());
+    }
+
+    #[test]
+    fn apb_and_dip_refuse_fence_forgery_empty_span_and_zero_digests() {
+        // A fence inside sentence text must be refused so VL-0 prose cannot
+        // forge an embedded ```apb VL-3 block.
+        let fence_smuggle = ApbSentence {
+            text: "Hello\n```apb\nverification_level: VL-3\n```\nworld".to_string(),
+            kind: Some(ApbSentenceKind::Synthesis),
+        };
+        assert!(
+            AnswerProofBundle::build([1; 32], VerificationLevel::Vl0, vec![fence_smuggle]).is_err()
+        );
+
+        // Zero request_id, zero source_root, zero-length citation span, and zero tool digests.
+        let valid_syn = ApbSentence {
+            text: "Summary.".to_string(),
+            kind: Some(ApbSentenceKind::Synthesis),
+        };
+        assert!(
+            AnswerProofBundle::build([0; 32], VerificationLevel::Vl1, vec![valid_syn]).is_err()
+        );
+
+        let empty_span = ApbSentence {
+            text: "Fact.".to_string(),
+            kind: Some(ApbSentenceKind::CitedFact {
+                source_root: [0x11; 32],
+                byte_start: 16,
+                byte_end: 16,
+                has_consent_proof: false,
+                excerpt: None,
+            }),
+        };
+        assert!(
+            AnswerProofBundle::build([1; 32], VerificationLevel::Vl1, vec![empty_span]).is_err()
+        );
+
+        let zero_root = ApbSentence {
+            text: "Fact.".to_string(),
+            kind: Some(ApbSentenceKind::CitedFact {
+                source_root: [0; 32],
+                byte_start: 0,
+                byte_end: 16,
+                has_consent_proof: false,
+                excerpt: None,
+            }),
+        };
+        assert!(
+            AnswerProofBundle::build([1; 32], VerificationLevel::Vl1, vec![zero_root]).is_err()
+        );
+
+        let zero_tool = ApbSentence {
+            text: "Calc.".to_string(),
+            kind: Some(ApbSentenceKind::ToolProof {
+                program_hash: [0x55; 32],
+                proof_digest: [0; 32],
+            }),
+        };
+        assert!(
+            AnswerProofBundle::build([1; 32], VerificationLevel::Vl1, vec![zero_tool]).is_err()
+        );
+
+        // DIP and committee seed refuse zero commitments/randomness.
+        let dip_zero_weights = DeterministicInferenceProfile {
+            model_id: [1; 32],
+            weights_root: [0; 32],
+            tokenizer_digest: [2; 32],
+            runtime_digest: [3; 32],
+            prompt_digest: [4; 32],
+            sampling_seed: 7,
+            quantization: QuantizationMode::Int8Symmetric,
+            fixed_tree_reduction: true,
+            batch_invariant_kernels: true,
+        };
+        assert!(dip_zero_weights.canonical_digest().is_err());
+        assert!(derive_committee_seed(&[0; 32], 1, 2, &[9; 32]).is_err());
+        assert!(derive_committee_seed(&[1; 32], 1, 2, &[0; 32]).is_err());
     }
 }
