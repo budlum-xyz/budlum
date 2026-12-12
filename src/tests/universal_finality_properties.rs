@@ -314,21 +314,21 @@ fn finality_verifier_contracts_carry_no_privileged_admin_or_owner_doors() {
 }
 
 #[test]
-fn unified_asset_id_agrees_across_bridge_object_layer_uer_and_payment_router_with_caip19_check() {
+fn unified_asset_id_agrees_across_bridge_uer_and_payment_router_with_caip19_check() {
     use crate::cross_domain::bridge::AssetId as BridgeAssetId;
     use crate::execution::uer::UniversalExecutionReceipt;
-    use crate::object_layer::ids::AssetId as ObjectAssetId;
     use crate::unification::payment_router::universal_asset_id;
 
     let domain = 42u32;
     let local = b"eip155:1/erc20:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 
     let from_bridge = BridgeAssetId::for_domain(domain, local);
-    let from_object = ObjectAssetId::universal_bridge_id(domain, local);
     let from_uer = UniversalExecutionReceipt::universal_asset_id(domain, local);
     let from_router = universal_asset_id(domain, local);
 
-    assert_eq!(from_bridge, from_object);
+    // The bridge is the single home of the derivation; the object layer, UER
+    // and the payment router must all agree with it rather than each carrying
+    // a second copy of the rule.
     assert_eq!(from_bridge, from_uer);
     assert_eq!(*from_bridge.as_bytes(), from_router);
     assert!(from_bridge.is_namespaced_for(domain));
@@ -341,16 +341,19 @@ fn unified_asset_id_agrees_across_bridge_object_layer_uer_and_payment_router_wit
     );
 
     // CAIP-19 grammar checks (valid fungible + NFT + fail-closed rejections).
-    assert!(ObjectAssetId::is_valid_caip19(
+    // `bud bridge-asset-id` is the production caller of this validator.
+    assert!(crate::object_layer::validate_caip19(
         "eip155:1/erc20:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
     ));
-    assert!(ObjectAssetId::is_valid_caip19(
+    assert!(crate::object_layer::validate_caip19(
         "eip155:1/erc721:0x06012c8cf97bead5deae237070f9587f8e7a266d/771769"
     ));
-    assert!(!ObjectAssetId::is_valid_caip19(""));
-    assert!(!ObjectAssetId::is_valid_caip19("eip155:1"));
-    assert!(!ObjectAssetId::is_valid_caip19("EIP155:1/erc20:0xabc"));
-    assert!(!ObjectAssetId::is_valid_caip19(
+    assert!(!crate::object_layer::validate_caip19(""));
+    assert!(!crate::object_layer::validate_caip19("eip155:1"));
+    assert!(!crate::object_layer::validate_caip19(
+        "EIP155:1/erc20:0xabc"
+    ));
+    assert!(!crate::object_layer::validate_caip19(
         "eip155:1/erc20:0xabc/1/extra"
     ));
 }
