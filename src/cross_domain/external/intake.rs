@@ -8108,6 +8108,150 @@ mod tests {
         assert_eq!(unbound, ["HoneyBadgerBft"]);
     }
 
+    /// Every canonical verifier family has exactly one registration door.
+    ///
+    /// The match below is exhaustive over `ExternalVerifierFamily`, so a
+    /// family added without a row stops compiling. Each row names the
+    /// `AdapterSpec` variant that admits the family; the test then checks
+    /// that this variant is declared, that it binds back to the same family,
+    /// and that no two families share a door. A family with a verifier and a
+    /// profile but no variant would be unreachable from any transaction.
+    #[test]
+    fn every_verifier_family_has_exactly_one_registration_door() {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+
+        // One row per family. The macro writes the rows into an exhaustive
+        // match and into the family list, so the list cannot miss a family.
+        macro_rules! doors {
+            ($($family:ident => $door:literal,)*) => {
+                const fn door_of(family: Family) -> &'static str {
+                    match family {
+                        $(Family::$family => $door,)*
+                    }
+                }
+                const EVERY_FAMILY: &[Family] = &[$(Family::$family,)*];
+            };
+        }
+        doors! {
+            EthereumGasperSync => "EthereumSync",
+            BudZkVmExecution => "ZkVm",
+            BitcoinNakamotoPow => "BitcoinSpv",
+            TendermintBft => "TendermintCommit",
+            CelestiaDas => "DataAvailability",
+            HotStuffChainedBft => "HotStuffQc",
+            BullsharkDagBft => "DagCertificate",
+            CasperFfg => "CasperFfg",
+            MysticetiDag => "MysticetiDag",
+            BitVmCovenant => "BitVmCovenant",
+            SolanaTowerBft => "SolanaTowerBft",
+            PoSpaceVdf => "PoSpaceVdf",
+            AptosJolteonBft => "AptosJolteonBft",
+            NearDoomslugBft => "NearDoomslugBft",
+            ChainKeyNiDkg => "ChainKeyNiDkg",
+            BabylonEots => "BabylonEots",
+            NipopowSuperblock => "NipopowSuperblock",
+            GhostdagPow => "Ghostdag",
+            HoneyBadgerBft => "HoneyBadgerBft",
+            HeterogeneousMultiProver => "HeterogeneousMultiProver",
+            StarkValidityRollup => "StarkValidityRollup",
+            AuxPowPop => "AuxPowPop",
+            BasedPreconf => "BasedPreconf",
+            MinaSuccinctRecursive => "MinaSuccinctRecursive",
+            OuroborosMithril => "OuroborosMithril",
+            RestakingAvs => "RestakingAvs",
+            SimplexBft => "SimplexBft",
+            StellarScp => "StellarScp",
+            TonCatchainBft => "TonCatchainBft",
+        }
+
+        let specs = variant_table::every_variant_unpinned();
+        let mut families = std::collections::BTreeSet::new();
+        for spec in &specs {
+            let name = variant_table::variant_name(spec);
+            let family = spec.verifier_family();
+            assert_eq!(
+                Family::from_consensus_kind(family.consensus_kind()),
+                Some(family),
+                "{name}: its family kind does not resolve back to the family"
+            );
+            assert_eq!(
+                door_of(family),
+                name,
+                "{name} admits {family:?}, whose door is listed as another variant"
+            );
+            assert!(
+                families.insert(family),
+                "{name}: {family:?} has two registration doors"
+            );
+        }
+        // Every family, read from the exhaustive table, is reached by the
+        // variant its row names: a family with no declared variant has no door.
+        for family in EVERY_FAMILY {
+            let door = door_of(*family);
+            let Some(index) = variant_table::VARIANT_NAMES.iter().position(|v| *v == door) else {
+                panic!("{family:?} names {door}, which is not a declared variant");
+            };
+            assert_eq!(specs[index].verifier_family(), *family, "{door}");
+        }
+        assert_eq!(families.len(), EVERY_FAMILY.len());
+        assert_eq!(families.len(), variant_table::VARIANT_NAMES.len());
+    }
+
+    /// A door that admits a family the bridge then refuses is worse than no
+    /// door: the registrant pays a bond for a domain whose every proof is
+    /// rejected. `ExternalVerifierFamily::verify_descriptor` is the bridge's
+    /// check, so every pinned spec the door accepts must build an adapter
+    /// that reports its trust anchor and passes its own family profile.
+    #[test]
+    fn every_pinned_family_spec_passes_its_own_verifier_profile() {
+        use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
+        use crate::domain::finality_proof_model::ExternalVerifierFamily;
+
+        let mut pinned_specs = variant_table::inline_pinned_family_specs();
+        pinned_specs.push(AdapterSpec::BabylonEots {
+            network: babylon_ts::NETWORK.to_string(),
+            pinned: Some(babylon_ts::pinned()),
+        });
+        let (nipopow_pin, _, nipopow_golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::NipopowSuperblock {
+            network: nipopow_golden.network,
+            genesis: Some(nipopow_pin),
+        });
+        let (ghostdag_pin, _, ghostdag_golden) =
+            crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::Ghostdag {
+            network: ghostdag_golden.network,
+            anchor: Some(ghostdag_pin),
+        });
+
+        let mut refused = Vec::new();
+        for spec in &pinned_specs {
+            let name = variant_table::variant_name(spec);
+            let adapter = spec.build(Some(Box::new(StrictTestBls)), None);
+            let descriptor = adapter.descriptor();
+            let Some(family) =
+                ExternalVerifierFamily::from_consensus_kind(&descriptor.consensus_kind)
+            else {
+                refused.push(format!("{name}: advertises no canonical family"));
+                continue;
+            };
+            assert_eq!(family, spec.verifier_family(), "{name}");
+            if !adapter.has_pinned_trust_anchor() {
+                refused.push(format!("{name}: a pinned spec reports no trust anchor"));
+                continue;
+            }
+            if let Err(err) = family.verify_descriptor(&descriptor, true) {
+                refused.push(format!("{name}: {err}"));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "the door admits families their own profile refuses: {refused:?}"
+        );
+        assert_eq!(pinned_specs.len(), 18);
+    }
+
     /// A descriptor that names another family, or no family at all, is
     /// refused against the family the spec was registered as.
     #[test]
