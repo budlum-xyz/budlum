@@ -890,7 +890,7 @@
           }
         ]
       },
-      "name": "three_rows_odd_tail"
+      "name": "odd_tail_of_three_rows"
     },
     {
       "expected": {
