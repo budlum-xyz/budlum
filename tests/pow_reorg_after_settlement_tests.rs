@@ -164,7 +164,7 @@ fn domain_status(state: &AccountState, id: u32) -> (DomainStatus, u64, [u8; 32])
 #[test]
 fn six_confirmations_admit_cross_domain_value_and_five_do_not() {
     let deep = pow_domain(POW_DOMAIN_ID, POW_CHAIN_ID, VALUE_SAFE_CONFIRMATIONS);
-    let deep_guarantee = FinalityGuarantee::for_domain(&deep, false);
+    let deep_guarantee = FinalityGuarantee::for_domain(&deep);
     assert_eq!(
         deep_guarantee.reversibility,
         FinalityReversibility::ProbabilisticWork {
@@ -176,7 +176,7 @@ fn six_confirmations_admit_cross_domain_value_and_five_do_not() {
 
     let shallow = pow_domain(POW_DOMAIN_ID, POW_CHAIN_ID, VALUE_SAFE_CONFIRMATIONS - 1);
     assert!(
-        !FinalityGuarantee::for_domain(&shallow, false).admits_cross_domain_value(),
+        !FinalityGuarantee::for_domain(&shallow).admits_cross_domain_value(),
         "one confirmation below the threshold must not open the value path"
     );
 }

@@ -6677,7 +6677,7 @@ impl AccountState {
                 let family = domain.finality_adapter.clone();
                 let observed_pq = matches!(
                     self.settlement.domains.observed(domain.id).quantum_class(),
-                    Some(QuantumClass::Lattice | QuantumClass::Hash)
+                    Some(QuantumClass::Hash)
                 );
                 let posture = match domain.kind {
                     ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,

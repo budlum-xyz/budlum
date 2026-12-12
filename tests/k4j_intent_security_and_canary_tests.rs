@@ -398,9 +398,9 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
     );
     commit_tip(&mut state, pq_domain);
     let mut pq_facts = CryptoFacts::new();
-    // ML-DSA-87: a lattice scheme of the table. The burned 0x0102 row is a
-    // tombstone with no assumption and earns no post-quantum credit.
-    pq_facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_87));
+    // LMS over SHA-256: a hash-based scheme of the table. A lattice scheme
+    // earns no post-quantum credit.
+    pq_facts.record(ObservedScheme::Scheme(SchemeId::LMS_SHA256));
     pq_facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
     state
         .settlement
@@ -416,9 +416,6 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
     assert!(
         check_quantum_leg_posture(state.settlement.quantum.alarm(), QuantumClass::Classical)
             .is_err()
-    );
-    assert!(
-        check_quantum_leg_posture(state.settlement.quantum.alarm(), QuantumClass::Lattice).is_ok()
     );
     assert!(
         check_quantum_leg_posture(state.settlement.quantum.alarm(), QuantumClass::Hash).is_ok()

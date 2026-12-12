@@ -671,8 +671,8 @@ pub struct SolverConcentrationReport {
 /// Enforce K4-J O-J.5 quantum canary posture on a payment/intent leg.
 ///
 /// Classical-signature legs close fail-closed at `AlarmLevel::Restrict`
-/// and `AlarmLevel::Isolate`, while post-quantum legs (`Lattice`,
-/// `Hash`) remain open unless their own cryptographic family breaks.
+/// and `AlarmLevel::Isolate`, while hash-based legs remain open unless
+/// their own hash family breaks.
 ///
 /// # Errors
 ///
@@ -688,14 +688,6 @@ pub fn check_quantum_leg_posture(
                     "RelayerPolicyRegistry classical payment leg closed by quantum canary alarm ({:?})",
                     alarm.level()
                 ));
-            }
-        }
-        QuantumClass::Lattice => {
-            if alarm.has(AlarmKind::LatticeBreak) {
-                return Err(
-                    "RelayerPolicyRegistry lattice payment leg closed by quantum canary alarm"
-                        .into(),
-                );
             }
         }
         QuantumClass::Hash => {

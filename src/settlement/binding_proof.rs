@@ -199,7 +199,7 @@ impl BindingProof {
     /// # Errors
     ///
     /// Why the envelope does not bind the fact.
-    pub fn verify(&self, state: &AccountState, chain_id: u64) -> Result<Fact, String> {
+    pub fn verify(&self, state: &AccountState) -> Result<Fact, String> {
         if self.opening.bytes.len() > MAX_OPENING_BYTES {
             return Err(format!(
                 "the opening is {} bytes; at most {MAX_OPENING_BYTES} travel inline",
@@ -210,7 +210,7 @@ impl BindingProof {
         let (finality_ref, guarantee) = if self.kind == FactKind::HubCheckpoint {
             self.verify_hub_checkpoint(state)?
         } else {
-            self.verify_domain_fact(state, chain_id)?
+            self.verify_domain_fact(state)?
         };
         Ok(Fact {
             domain: self.domain,
@@ -271,7 +271,6 @@ impl BindingProof {
     fn verify_domain_fact(
         &self,
         state: &AccountState,
-        chain_id: u64,
     ) -> Result<([u8; 32], FinalityGuarantee), String> {
         let domain = state
             .settlement
@@ -354,16 +353,12 @@ impl BindingProof {
                 return Err(format!("a {kind:?} fact cannot be opened with {scheme:?}"));
             }
         }
-        let pq = chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value();
         Ok((
             commitment.leaf_hash(),
             state.settlement.domain_guarantee(
                 self.domain,
                 self.height,
-                FinalityGuarantee::for_domain(domain, pq),
+                FinalityGuarantee::for_domain(domain),
             ),
         ))
     }
@@ -435,7 +430,7 @@ pub fn apply_attachments(
     for attachment in &tx.proofs {
         match attachment {
             ProofAttachment::Binding(proof) => {
-                let fact = proof.verify(state, tx.chain_id)?;
+                let fact = proof.verify(state)?;
                 let id = fact.id();
                 state
                     .settlement
@@ -615,7 +610,7 @@ mod tests {
     #[test]
     fn an_event_and_a_state_root_bind_to_the_commitment() {
         let (state, tree, commitment) = hub();
-        let fact = event_proof(&tree, 1).verify(&state, DEV).unwrap();
+        let fact = event_proof(&tree, 1).verify(&state).unwrap();
         assert_eq!(fact.finality_ref, commitment.leaf_hash());
         assert_eq!(fact.id(), lock_event_fact_id(DOMAIN, 3, 1));
 
@@ -629,7 +624,7 @@ mod tests {
             },
             ..event_proof(&tree, 0)
         };
-        assert!(root.verify(&state, DEV).is_ok());
+        assert!(root.verify(&state).is_ok());
     }
 
     #[test]
@@ -637,23 +632,23 @@ mod tests {
         let (state, tree, _) = hub();
         let mut wrong_value = event_proof(&tree, 1);
         wrong_value.value_hash = [0; 32];
-        assert!(wrong_value.verify(&state, DEV).is_err());
+        assert!(wrong_value.verify(&state).is_err());
 
         let mut wrong_block = event_proof(&tree, 1);
         wrong_block.commitment.block_hash = [1; 32];
-        assert!(wrong_block.verify(&state, DEV).is_err());
+        assert!(wrong_block.verify(&state).is_err());
 
         let mut wrong_scheme = event_proof(&tree, 1);
         wrong_scheme.opening.scheme = OpeningScheme::Ics23;
-        assert!(wrong_scheme.verify(&state, DEV).is_err());
+        assert!(wrong_scheme.verify(&state).is_err());
 
         let mut ahead = event_proof(&tree, 1);
         ahead.height = 4;
-        assert!(ahead.verify(&state, DEV).is_err());
+        assert!(ahead.verify(&state).is_err());
 
         let mut archived = event_proof(&tree, 1);
         archived.archive = Some([3; 32]);
-        assert!(archived.verify(&state, DEV).is_err());
+        assert!(archived.verify(&state).is_err());
     }
 
     #[test]
@@ -704,7 +699,7 @@ mod tests {
     #[test]
     fn a_contradicting_value_for_a_live_fact_is_refused() {
         let (mut state, tree, _) = hub();
-        let fact = event_proof(&tree, 1).verify(&state, DEV).unwrap();
+        let fact = event_proof(&tree, 1).verify(&state).unwrap();
         let who = Address::from([1; 32]);
         assert_eq!(
             state.settlement.facts.record(fact.clone(), who, 50, None),

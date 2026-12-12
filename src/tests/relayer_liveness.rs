@@ -63,7 +63,7 @@ fn relayed_message(sender: Address, nonce: u64) -> CrossDomainMessage {
         kind: MessageKind::BridgeLock,
         expiry_height: 100,
     })
-    .with_source_quantum_class(Some(crate::crypto::facts::QuantumClass::Lattice))
+    .with_source_quantum_class(Some(crate::crypto::facts::QuantumClass::Classical))
 }
 
 /// The message `keypair` relays: the sender is the keypair's own address, so
@@ -217,7 +217,7 @@ fn a_relayed_message_must_carry_the_class_derived_for_its_source_domain() {
             .expect("source domain registers");
     }
 
-    // Nothing observed on PoS domain 1: fallback derives Lattice, so None is refused.
+    // Nothing observed on PoS domain 1: fallback derives Classical, so None is refused.
     let lie = relayed_message(relayer, 1).with_source_quantum_class(None);
     let err = bc
         .state
@@ -225,12 +225,12 @@ fn a_relayed_message_must_carry_the_class_derived_for_its_source_domain() {
         .unwrap_err();
     assert!(err.contains("derives"), "{err}");
 
-    // A BLS-only domain is classical; a message labelled lattice is refused,
+    // A BLS-only domain is classical; a message labelled hash is refused,
     // the one labelled classical is accepted.
     let mut facts = CryptoFacts::new();
     facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
     bc.state.settlement.domains.record_observed(1, &facts);
-    let hidden = relayed_message(relayer, 2).with_source_quantum_class(Some(QuantumClass::Lattice));
+    let hidden = relayed_message(relayer, 2).with_source_quantum_class(Some(QuantumClass::Hash));
     assert!(bc
         .state
         .register_relayed_cross_domain_message(&relayer, &hidden)

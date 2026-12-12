@@ -628,10 +628,6 @@ fn lock_fact(
     else {
         return Ok(None);
     };
-    let pq = ctx.chain_id
-        == crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
     let fact = crate::settlement::registries::Fact {
         domain: proven.domain,
         height: proven.height,
@@ -642,7 +638,7 @@ fn lock_fact(
         guarantee: state.settlement.domain_guarantee(
             proven.domain,
             proven.height,
-            crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain, pq),
+            crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain),
         ),
     };
     if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {

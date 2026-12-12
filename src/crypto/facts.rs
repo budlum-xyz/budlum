@@ -20,21 +20,19 @@ use crate::crypto::scheme::{SchemeFamily, SchemeId};
 pub enum QuantumClass {
     /// Elliptic curve or pairing based. Broken by Shor's algorithm.
     Classical,
-    /// Lattice based.
-    Lattice,
     /// Hash based. Only the hash function has to hold.
     Hash,
 }
 
 /// The quantum class of one domain by its consensus kind: the signed blocks
-/// of `PoS`, BFT and `PoA` domains are lattice based, proof of work and zk
-/// proofs are hash based, and a kind the node cannot assess counts as
-/// classical (the weakest reading, never the strongest).
+/// of `PoS`, BFT and `PoA` domains rest on elliptic-curve or pairing keys and
+/// are classical, proof of work and zk proofs are hash based, and a kind the
+/// node cannot assess counts as classical (the weakest reading, never the
+/// strongest).
 #[must_use]
 pub const fn domain_quantum_class(kind: &crate::domain::types::ConsensusKind) -> QuantumClass {
     use crate::domain::types::ConsensusKind;
     match kind {
-        ConsensusKind::PoS | ConsensusKind::Bft | ConsensusKind::PoA => QuantumClass::Lattice,
         ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
         _ => QuantumClass::Classical,
     }
@@ -46,7 +44,6 @@ impl QuantumClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Classical => "classical",
-            Self::Lattice => "lattice",
             Self::Hash => "hash",
         }
     }
@@ -97,10 +94,12 @@ impl ObservedScheme {
             Self::Proof(class) => class.quantum_class(),
             Self::Scheme(id) => match id.info() {
                 Some(info) => match info.family {
-                    SchemeFamily::Classical => QuantumClass::Classical,
-                    SchemeFamily::Lattice | SchemeFamily::LatticeKem | SchemeFamily::HybridKem => {
-                        QuantumClass::Lattice
-                    }
+                    // Lattice signatures and key exchange earn no post-quantum
+                    // credit: the post-quantum classes are hash-based only.
+                    SchemeFamily::Classical
+                    | SchemeFamily::Lattice
+                    | SchemeFamily::LatticeKem
+                    | SchemeFamily::HybridKem => QuantumClass::Classical,
                     SchemeFamily::Hash | SchemeFamily::Stark => QuantumClass::Hash,
                     // A rule over both lanes has no assumption of its own;
                     // as an observed scheme it earns no post-quantum credit.
@@ -294,9 +293,10 @@ mod tests {
                 QuantumClass::Classical,
             ),
             (ObservedScheme::Secp256k1, QuantumClass::Classical),
+            // A lattice signature earns no post-quantum credit.
             (
                 ObservedScheme::Scheme(SchemeId::ML_DSA_87),
-                QuantumClass::Lattice,
+                QuantumClass::Classical,
             ),
             // A burned identifier has no row in the table: it earns no credit.
             (
@@ -332,8 +332,8 @@ mod tests {
     fn counts_accumulate_and_the_class_is_the_weakest() {
         let mut facts = CryptoFacts::new();
         assert_eq!(facts.quantum_class(), None);
-        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_87));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        facts.record(ObservedScheme::Scheme(SchemeId::LMS_SHA256));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Hash));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));

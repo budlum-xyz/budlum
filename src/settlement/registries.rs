@@ -504,7 +504,6 @@ impl SettlementRegistries {
             compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
             FinalityVerdict, FINALITY_TRUST_PERIOD_BLOCKS,
         };
-        use crate::crypto::facts::QuantumClass;
         use crate::domain::types::DomainStatus;
 
         if self.domains.is_empty() {
@@ -518,11 +517,7 @@ impl SettlementRegistries {
             .commitments_accepted_at_or_before(checkpoint_height);
         let mut entries = Vec::new();
         for domain in self.domains.domains() {
-            let pq_attested = matches!(
-                self.domains.observed(domain.id).quantum_class(),
-                Some(QuantumClass::Lattice | QuantumClass::Hash)
-            );
-            let base_guarantee = FinalityGuarantee::for_domain(&domain, pq_attested);
+            let base_guarantee = FinalityGuarantee::for_domain(&domain);
             let latest_commitment =
                 if domain.last_committed_height > 0 && domain.last_committed_hash != [0u8; 32] {
                     all_commitments.iter().find(|c| {
@@ -697,7 +692,7 @@ impl SettlementRegistries {
             }
             let pq_attested = matches!(
                 self.domains.observed(domain.id).quantum_class(),
-                Some(QuantumClass::Lattice | QuantumClass::Hash)
+                Some(QuantumClass::Hash)
             );
             let snapshot = UlpDomainSnapshot {
                 domain_id: domain.id,

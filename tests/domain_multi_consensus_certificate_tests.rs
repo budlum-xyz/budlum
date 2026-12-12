@@ -432,7 +432,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     ];
     let mut proof_entries = Vec::with_capacity(proof_pairs.len());
     for (id, dom, verified) in proof_pairs {
-        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof, true);
+        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof);
         let verdict =
             // The rule the registry applies: every commitment field bound and
             // a non-zero fault tolerance. The hub echo bit is an addition a
@@ -644,8 +644,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     .is_err());
 
     // Economic security & weakest-link route composition across heterogeneous families.
-    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof, true);
-    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof, true);
+    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof);
+    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof);
     let hub_guarantee = FinalityGuarantee::settlement_hub();
 
     let route = compose_cross_domain_route(&pow_guarantee, &hub_guarantee, &dag_guarantee);
@@ -653,7 +653,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         route.bottleneck_reversibility,
         FinalityReversibility::ProbabilisticWork { confirmations: 2 }
     ));
-    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Lattice);
+    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Classical);
     assert!(!route.end_to_end_slashable);
     assert!(!route.source_admits_value_transfer);
 

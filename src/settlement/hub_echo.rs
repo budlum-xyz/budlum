@@ -199,7 +199,7 @@ pub fn record_commitment_echo(
         commitment_digest: commitment.leaf_hash(),
         domain_finality_digest: finality_digest,
         confirmations: confirmations(proof),
-        guarantee: FinalityGuarantee::for_proof(&domain, proof, chain_id_requires_pq(chain_id)),
+        guarantee: FinalityGuarantee::for_proof(&domain, proof),
     };
     if let Err(refusal) = check_echo(&att, &candidate, &ctx) {
         return EchoOutcome::NotCounted(format!("{refusal:?}"));
@@ -408,14 +408,6 @@ fn op_return_data(tx: &[u8]) -> Result<Vec<&[u8]>, String> {
         return Err("the transaction has trailing bytes".into());
     }
     Ok(data)
-}
-
-/// Whether the hub requires post-quantum quorum signatures (mainnet).
-fn chain_id_requires_pq(chain_id: u64) -> bool {
-    chain_id
-        == crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value()
 }
 
 /// The domain-side rule (in-tree domains): a domain block that echoes a
