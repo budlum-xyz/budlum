@@ -243,9 +243,14 @@ impl DataMarketRegistry {
             return Err(DataMarketError::PriceOrDurationOutOfRange);
         }
         let (content_id, object_commitment, nft_id) = target;
-        let obj = bud
-            .object(&object_commitment)
+        // Only a live object can be sold: a tombstoned or replaced key is
+        // not what a buyer would receive.
+        let (live_commitment, obj) = bud
+            .resolve_live_object(&object_commitment)
             .ok_or(DataMarketError::UnknownObject)?;
+        if live_commitment != object_commitment {
+            return Err(DataMarketError::UnknownObject);
+        }
         if obj.record.content_id != content_id {
             return Err(DataMarketError::ContentIdMismatch);
         }
@@ -727,6 +732,36 @@ mod tests {
                 3,
             ),
             Err(DataMarketError::InactiveListing)
+        );
+    }
+
+    #[test]
+    fn a_tombstoned_object_cannot_be_listed() {
+        let seller = Address([0x41; 32]);
+        let mut bud = BudRegistry::default();
+        let dataset = b"tombstoned listing check".repeat(8);
+        let up = prepare_public_upload(
+            &dataset,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .expect("upload");
+        let cid = up.record.content_id;
+        let obj_key = up.record.commitment;
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
+        let nft_id = [0x99u8; 32];
+        bud.bind_nft(nft_id, seller.0, Some(seller.0), &obj_key)
+            .expect("bind nft");
+        assert!(bud
+            .burn_reference(&nft_id, &seller.0, 2)
+            .expect("burn last reference"));
+
+        let mut market = DataMarketRegistry::new();
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft_id), 25, 10),
+            Err(DataMarketError::UnknownObject)
         );
     }
 

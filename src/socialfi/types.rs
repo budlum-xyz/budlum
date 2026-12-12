@@ -214,4 +214,7 @@ pub enum NftError {
     SealedMetadata,
     #[error("The lineage chain refuses this link")]
     LineageRefused,
+    /// A zero owner, recipient, object or content digest names nothing.
+    #[error("A zero owner, recipient, object or content digest names nothing")]
+    ZeroField,
 }

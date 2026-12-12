@@ -35,6 +35,9 @@ pub const MAX_NFTS_PER_FOLDER: usize = 4_096;
 /// Maximum UTF-8 byte length of a folder title.
 pub const MAX_FOLDER_NAME_BYTES: usize = 64;
 
+/// Global ceiling on NFT folders across all owners.
+pub const MAX_TOTAL_NFT_FOLDERS: usize = 1_000_000;
+
 /// Derive the canonical 32-byte [`NftId`] for a `SocialFi` `u64` NFT id.
 #[must_use]
 pub fn derive_bud_nft_id(socialfi_id: u64) -> NftId {
@@ -242,10 +245,12 @@ impl NftFolderRegistry {
         if let Some(meta) = self.commitments.get_mut(&id) {
             meta.owner = to;
         }
-        if let Some(fids) = self.owner_folders.get(caller).cloned() {
-            for fid in fids {
-                if let Some(folder) = self.folders.get_mut(&fid) {
-                    folder.nft_ids.retain(|&x| x != id);
+        if caller != &to {
+            if let Some(fids) = self.owner_folders.get(caller).cloned() {
+                for fid in fids {
+                    if let Some(folder) = self.folders.get_mut(&fid) {
+                        folder.nft_ids.retain(|&x| x != id);
+                    }
                 }
             }
         }
@@ -318,14 +323,21 @@ impl NftFolderRegistry {
     ///
     /// Returns [`SocialFiBudError`] if the name or folder count is out of bounds.
     pub fn create_folder(&mut self, caller: Address, name: &str) -> Result<u64, SocialFiBudError> {
+        if caller == Address::zero() {
+            return Err(SocialFiBudError::Nft(NftError::NotOwner.to_string()));
+        }
         let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_FOLDER_NAME_BYTES {
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_FOLDER_NAME_BYTES
+            || trimmed.chars().any(super::is_disallowed_metadata_char)
+        {
             return Err(SocialFiBudError::InvalidFolderName);
         }
-        if self
-            .owner_folders
-            .get(&caller)
-            .is_some_and(|list| list.len() >= MAX_FOLDERS_PER_OWNER)
+        if self.folders.len() >= MAX_TOTAL_NFT_FOLDERS
+            || self
+                .owner_folders
+                .get(&caller)
+                .is_some_and(|list| list.len() >= MAX_FOLDERS_PER_OWNER)
         {
             return Err(SocialFiBudError::FolderLimitExceeded);
         }

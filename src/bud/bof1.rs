@@ -614,6 +614,22 @@ impl Object {
     /// object, and [`Bof1Error::UnknownCodec`] for a codec that is not
     /// admitted at launch.
     pub const fn validate_testnet(&self) -> Result<(), Bof1Error> {
+        // A constructed object is held to what decoding a stored one checks.
+        if self.header.profile().is_none() {
+            return Err(Bof1Error::UnknownProfile(self.header.profile as u64));
+        }
+        if !dictionary_is_registered(self.header.dictionary) {
+            return Err(Bof1Error::UnknownDictionary(self.header.dictionary as u64));
+        }
+        if self.header.flags.has(Flags::SEALED) && self.header.content_len != 0 {
+            return Err(Bof1Error::SealedContentLen);
+        }
+        if self.header.flags.has(Flags::HAS_BASE) && self.header.base.is_none() {
+            return Err(Bof1Error::Truncated("base"));
+        }
+        if self.header.payload_len != self.payload.len() as u64 {
+            return Err(Bof1Error::Inconsistent("payload_len"));
+        }
         if self.header.flags.has(Flags::LIVE) && self.header.prev_object.is_none() {
             return Err(Bof1Error::Truncated("prev_object"));
         }
@@ -846,5 +862,32 @@ mod tests {
         );
         obj.header.prev_object = Some([4u8; 32]);
         assert_eq!(obj.validate_testnet(), Ok(()));
+    }
+
+    #[test]
+    fn testnet_validation_refuses_what_decoding_would_refuse() {
+        let ok = Object::raw_public(b"hello");
+        assert_eq!(ok.validate_testnet(), Ok(()));
+
+        let mut bad_profile = ok.clone();
+        bad_profile.header.profile = 1;
+        assert_eq!(
+            bad_profile.validate_testnet(),
+            Err(Bof1Error::UnknownProfile(1))
+        );
+
+        let mut bad_dictionary = ok.clone();
+        bad_dictionary.header.dictionary = 1;
+        assert_eq!(
+            bad_dictionary.validate_testnet(),
+            Err(Bof1Error::UnknownDictionary(1))
+        );
+
+        let mut short_payload = ok;
+        short_payload.payload.pop();
+        assert_eq!(
+            short_payload.validate_testnet(),
+            Err(Bof1Error::Inconsistent("payload_len"))
+        );
     }
 }
