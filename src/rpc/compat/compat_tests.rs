@@ -463,3 +463,22 @@ fn solana_unimplemented_methods_never_return_invented_success() {
         -32602
     );
 }
+
+/// A response goes out as its own JSON, and the text used when one does not
+/// encode is itself a well-formed JSON-RPC internal error, never an empty body.
+#[test]
+fn a_response_that_does_not_encode_goes_out_as_an_internal_error() {
+    let ok = crate::rpc::compat::JsonRpcResponse::ok(serde_json::json!(7), serde_json::json!("x"));
+    let wire: serde_json::Value = serde_json::from_str(&ok.to_wire()).expect("json");
+    assert_eq!(wire["result"], "x");
+    assert_eq!(wire["id"], 7);
+
+    let fallback: serde_json::Value =
+        serde_json::from_str(super::UNENCODABLE_RESPONSE).expect("the fallback is JSON");
+    assert_eq!(fallback["jsonrpc"], "2.0");
+    assert_eq!(
+        fallback["error"]["code"],
+        crate::rpc::compat::JSONRPC_INTERNAL_ERROR
+    );
+    assert!(fallback.get("result").is_none());
+}

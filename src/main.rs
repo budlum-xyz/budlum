@@ -654,7 +654,13 @@ async fn async_main() {
 
     let mut config = NodeConfig::parse();
     if config.print_openrpc {
-        print!("{}", budlum_core::rpc::openrpc::document_text());
+        match budlum_core::rpc::openrpc::document_text() {
+            Ok(text) => print!("{text}"),
+            Err(e) => {
+                eprintln!("the OpenRPC document does not encode: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     config.load_with_file();

@@ -330,11 +330,15 @@ pub fn document() -> Value {
 
 /// The document as the committed file holds it: pretty JSON, one trailing
 /// newline.
-#[must_use]
-pub fn document_text() -> String {
-    let mut text = serde_json::to_string_pretty(&document()).unwrap_or_default();
+///
+/// # Errors
+///
+/// When the document does not encode. A lone newline in its place would read
+/// as a document that describes no method.
+pub fn document_text() -> Result<String, serde_json::Error> {
+    let mut text = serde_json::to_string_pretty(&document())?;
     text.push('\n');
-    text
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -431,7 +435,7 @@ mod tests {
         let committed = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} must exist: {e}", path.display()));
         assert!(
-            committed == document_text(),
+            committed == document_text().expect("the document encodes"),
             "{COMMITTED_PATH} is stale: run `budlum-core --print-openrpc > {COMMITTED_PATH}`"
         );
     }
