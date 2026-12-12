@@ -19,4 +19,6 @@ public RPC; no tool needs a secret.
 | `ethereum_next_committee_fetch.py OUT [PERIOD...]` | no | writes next-period committee SSZ and prints the Rust constants |
 
 `cometbft_common.py`, `ethereum_common.py` and the helpers in
-`near_light_client_reference.py` are shared by the scripts above.
+`near_light_client_reference.py` are shared by the scripts above. Every
+online fetch goes through `https_json.py`, whose opener has an HTTPS handler
+only: a plain-http, file or other URL is refused before it is opened.

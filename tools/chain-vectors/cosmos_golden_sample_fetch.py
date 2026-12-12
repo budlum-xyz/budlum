@@ -13,14 +13,14 @@ import datetime as dt
 import json
 import os
 import sys
-import urllib.request
+
+from https_json import https_json
 
 RPC = "https://cosmos-rpc.publicnode.com:443"
 
 
 def get(path):
-    with urllib.request.urlopen(RPC + path, timeout=40) as r:
-        d = json.load(r)
+    d = https_json(RPC + path, timeout=40)
     if "error" in d:
         raise SystemExit(f"{path}: {d['error']}")
     return d["result"]

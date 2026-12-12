@@ -1,9 +1,9 @@
 """Shared Ethereum light-client helpers: the beacon API fetch, the SSZ
 `hash_tree_root(SyncCommittee)` and a generalized-index branch fold."""
 import hashlib
-import json
 import os
-import urllib.request
+
+from https_json import https_json
 
 BEACON = os.environ.get("BEACON", "https://lodestar-mainnet.chainsafe.io")
 
@@ -39,11 +39,9 @@ def fold(leaf, branch, gindex):
 
 
 def fetch_update(period):
-    req = urllib.request.Request(
+    data = https_json(
         f"{BEACON}/eth/v1/beacon/light_client/updates?start_period={period}&count=1",
-        headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        data = json.load(r)
+        headers={"Accept": "application/json"}, timeout=60)
     if not data:
         raise SystemExit(f"period {period}: the node returned no update (it may not keep that period)")
     return data[0]

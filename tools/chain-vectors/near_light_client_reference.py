@@ -18,7 +18,8 @@ import hashlib
 import json
 import struct
 import sys
-import urllib.request
+
+from https_json import https_json
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -37,9 +38,7 @@ def b58d(s):
 
 def rpc(method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": "x", "method": method, "params": params}).encode()
-    req = urllib.request.Request(RPC, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        d = json.load(r)
+    d = https_json(RPC, body=body, headers={"Content-Type": "application/json"}, timeout=40)
     if "error" in d:
         raise SystemExit(f"{method}: {d['error']}")
     return d["result"]

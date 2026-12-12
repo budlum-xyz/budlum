@@ -4,10 +4,10 @@
 Usage: cosmos_validator_set_churn.py [BLOCKS=600]
   Starts 50 blocks below the tip (fresh, not pruned); prints the result.
 """
-import json
 import sys
 import time
-import urllib.request
+
+from https_json import https_json
 
 RPC = "https://cosmos-rpc.publicnode.com:443"
 
@@ -16,8 +16,7 @@ def get(path):
     last = None
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(RPC + path, timeout=25) as r:
-                return json.load(r)["result"]
+            return https_json(RPC + path, timeout=25)["result"]
         except Exception as e:  # noqa: BLE001 - retried, then reported
             last = e
             time.sleep(1.5 * (attempt + 1))
