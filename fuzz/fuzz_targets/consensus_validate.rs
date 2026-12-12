@@ -6,6 +6,7 @@
 // chain_id/nonce/epoch/slot and the election fields were added.)
 
 use budlum_core::chain::blockchain::Blockchain;
+use budlum_core::consensus::ldf::lock::LaneFlags;
 use budlum_core::consensus::pow::PoWEngine;
 use budlum_core::core::address::Address;
 use budlum_core::core::block::{Block, BlockHeader};
@@ -53,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
     } else {
         None
     };
-    let storage_root = if flag & 2 == 2 {
+    let shards_root = if flag & 2 == 2 {
         Some(take_32(data, 273))
     } else {
         None
@@ -63,8 +64,12 @@ fuzz_target!(|data: &[u8]| {
     } else {
         None
     };
+    // The lock fields (LDF lane B): the bytes after the fixed header, with a
+    // second flag byte for the optional ones.
+    let lock_flag = data.get(602).copied().unwrap_or_default();
+    let optional = |bit: u8, offset: usize| (lock_flag & bit == bit).then(|| take_32(data, offset));
     let producer_public_key = if flag & 32 == 32 {
-        data.get(369..).unwrap_or_default().to_vec()
+        data.get(603..).unwrap_or_default().to_vec()
     } else {
         Vec::new()
     };
@@ -85,10 +90,18 @@ fuzz_target!(|data: &[u8]| {
         domain_witness: data.get(241..273).unwrap_or_default().to_vec(),
         hcle_reveal: take_32(data, 273),
         validator_set_hash: hex32(take_32(data, 305)),
+        proposal_commit: take_32(data, 369),
+        parent_lock_hash: take_32(data, 401),
+        ladder_index: take_u64(data, 433),
+        ladder_value: take_32(data, 441),
+        lane_flags: LaneFlags(data.get(473).copied().unwrap_or_default()),
+        hub_echo: optional(1, 474),
+        next_validator_set_hash: optional(2, 506),
+        next_lane_set_root: optional(4, 538),
+        ldf_certificate_digest: optional(8, 570),
         slashing_evidence: None,
         slashing_reports: None,
-        storage_root,
-        shards_root: None,
+        shards_root,
         producer_public_key,
         witness_root,
         seat_participation: None,
@@ -133,7 +146,16 @@ fuzz_target!(|data: &[u8]| {
     block.domain_witness = header.domain_witness.clone();
     block.hcle_reveal = header.hcle_reveal;
     block.validator_set_hash = header.validator_set_hash.clone();
-    block.storage_root = header.storage_root;
+    block.proposal_commit = header.proposal_commit;
+    block.parent_lock_hash = header.parent_lock_hash;
+    block.ladder_index = header.ladder_index;
+    block.ladder_value = header.ladder_value;
+    block.lane_flags = header.lane_flags;
+    block.hub_echo = header.hub_echo;
+    block.next_validator_set_hash = header.next_validator_set_hash;
+    block.next_lane_set_root = header.next_lane_set_root;
+    block.ldf_certificate_digest = header.ldf_certificate_digest;
+    block.shards_root = header.shards_root;
     block.witness_root = header.witness_root;
     block.producer_public_key = header.producer_public_key.clone();
     block.tx_root = block.calculate_tx_root();

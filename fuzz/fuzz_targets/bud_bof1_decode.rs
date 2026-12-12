@@ -14,7 +14,13 @@ fuzz_target!(|data: &[u8]| {
     let mut meter = Meter::for_object(1 << 20);
     if let Ok(obj) = Object::decode(data, &mut meter) {
         assert!(obj.payload.len() <= 1 << 20);
-        assert_eq!(obj.encode(), data, "canonical: one object, one encoding");
+        // An object the parser accepted always re-encodes, and to the same
+        // bytes.
+        assert_eq!(
+            obj.encode().ok().as_deref(),
+            Some(data),
+            "canonical: one object, one encoding"
+        );
         let _ = obj.raw_public_content();
     }
 });
