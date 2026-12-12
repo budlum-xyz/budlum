@@ -157,6 +157,9 @@ pub trait BudlumApi {
     /// settlement height it was accepted at, and its Merkle inclusion proof
     /// against the commitment registry root a global header commits. A
     /// reader checks the commitment without trusting this node.
+    /// `latestHeader` names the newest global header and whether it already
+    /// commits the registry root; a commitment accepted after it is proven
+    /// against the root the next header will carry.
     #[method(name = "bud_getDomainCommitment")]
     async fn get_domain_commitment(
         &self,

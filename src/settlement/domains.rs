@@ -511,6 +511,18 @@ fn seed_sentry_for_registered_domain(state: &mut AccountState, domain: &Consensu
 /// refusal (duplicate id, bond, lifecycle, ceiling).
 pub fn register_domain(state: &mut AccountState, domain: ConsensusDomain) -> Result<(), String> {
     validate_domain_registration(&domain)?;
+    // Under the quantum alarm at Isolate a classical-class domain would be
+    // frozen by the sweep the moment it entered; it does not enter.
+    if state.settlement.quantum.alarm().level()
+        >= crate::security::quantum_canary::AlarmLevel::Isolate
+        && crate::crypto::facts::domain_quantum_class(&domain.kind)
+            == crate::crypto::facts::QuantumClass::Classical
+    {
+        return Err(format!(
+            "the quantum alarm at Isolate refuses the registration of classical-class domain {}",
+            domain.id
+        ));
+    }
     // The other half of the admission gate in `AccountState::execute_proposal`:
     // a domain that already carries PoA admins must be a PoA domain.
     if state.poa_is_permissioned(domain.id) && domain.kind != ConsensusKind::PoA {

@@ -258,6 +258,8 @@ pub enum ExternalDomainTxError {
     RegistrantMustRetire,
     #[error("the domain's freeze has not run its resolution period; readmission opens at block {opens_at}")]
     FreezeUnresolved { opens_at: u64 },
+    #[error("the quantum alarm stands at Isolate and the domain has shown no post-quantum scheme")]
+    ClassicalUnderQuantumAlarm,
 }
 
 impl From<IntakeError> for ExternalDomainTxError {
@@ -563,6 +565,17 @@ fn require_domain_mutable(
     Ok(())
 }
 
+/// Whether the quantum alarm stands at Isolate.
+fn quantum_alarm_isolates(state: &AccountState) -> bool {
+    state.settlement.quantum.alarm().level() >= crate::security::quantum_canary::AlarmLevel::Isolate
+}
+
+/// Whether the schemes a domain has shown are all hash based: the one kind
+/// of record the isolation sweep leaves serving.
+fn shows_post_quantum(facts: &crate::crypto::facts::CryptoFacts) -> bool {
+    facts.quantum_class() == Some(crate::crypto::facts::QuantumClass::Hash)
+}
+
 fn register(
     state: &mut AccountState,
     ctx: &ExternalDomainTxContext,
@@ -581,6 +594,12 @@ fn register(
         .build(bls_for(&request.spec, ctx), Some(request.golden.clone()));
     let (_, observed_crypto) =
         crate::cross_domain::external::admit_observed(observer_adapter.as_ref(), &request.policy);
+    // Under the alarm at Isolate only a domain that has shown a hash-based
+    // scheme may enter service: the question the isolation sweep asks.
+    // Refused before the bond moves, so the refusal writes nothing.
+    if quantum_alarm_isolates(state) && !shows_post_quantum(&observed_crypto) {
+        return Err(ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+    }
     // The bond is locked first, from a balance already checked to hold it
     // and the fee, and handed back if the intake refuses: a registration
     // never stands without the bond behind it.
@@ -875,6 +894,18 @@ fn readmit(
     }
     require_registrant(state, ctx, domain)?;
     require_domain_mutable(state, domain)?;
+    // No wait ends this refusal, so it comes ahead of the resolution period.
+    if quantum_alarm_isolates(state) {
+        let shown = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(domain)
+            .is_some_and(|reg| shows_post_quantum(&reg.record.crypto_facts));
+        if !shown {
+            return Err(ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        }
+    }
     if let Some(opens_at) = readmission_opens_at(&state.settlement.external_intake, domain) {
         if state.settlement.external_intake.registry.height() < opens_at {
             return Err(ExternalDomainTxError::FreezeUnresolved { opens_at });
@@ -1947,6 +1978,82 @@ mod tests {
             "a refusal writes nothing"
         );
         assert_eq!(state.external_bond_escrow.get(&poster).copied(), pre_escrow);
+    }
+
+    fn raise_isolate(state: &mut AccountState) {
+        state.settlement.quantum.force_solved(
+            crate::security::quantum_canary::CanaryId::EccK1,
+            crate::security::quantum_canary::CanaryClaim {
+                commit_height: 1,
+                claimer: addr(77),
+                accepted_height: 2,
+            },
+        );
+    }
+
+    #[test]
+    fn a_classical_domain_registering_under_the_alarm_is_refused_and_locks_no_bond() {
+        let mut state = AccountState::new();
+        let poster = addr(9);
+        state.add_balance(&poster, bond() * 4);
+        if let AdapterSpec::EthereumSync {
+            network,
+            committee: Some(committee),
+        } = spec()
+        {
+            state
+                .settlement
+                .external_intake
+                .pin_ethereum_committee(network, committee);
+        }
+        raise_isolate(&mut state);
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Register(Box::new(request(poster))),
+        )
+        .expect_err("the alarm refuses a domain with no post-quantum scheme");
+        assert_eq!(err, ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        assert_eq!(state.get_balance(&poster), bond() * 4);
+        assert!(state.external_bond_escrow.get(&poster).is_none());
+        assert!(state.settlement.external_intake.entries.is_empty());
+    }
+
+    #[test]
+    fn a_classical_domain_frozen_before_the_alarm_is_not_readmitted_under_it() {
+        let (mut state, key, poster) = registered();
+        state
+            .settlement
+            .external_intake
+            .registry
+            .mark_faulted(&key, "contradicted before the alarm")
+            .unwrap();
+        raise_isolate(&mut state);
+        let before = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .map(|r| r.record.state);
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Readmit {
+                domain: key,
+                reason: "operator audited".into(),
+            },
+        )
+        .expect_err("no wait ends this refusal");
+        assert_eq!(err, ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .registry
+                .domain(&key)
+                .map(|r| r.record.state),
+            before
+        );
     }
 
     #[test]

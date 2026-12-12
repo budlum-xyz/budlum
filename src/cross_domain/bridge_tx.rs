@@ -318,6 +318,7 @@ pub fn lock(
         if !domain.is_active() || !domain.bridge_enabled {
             return Err(format!("Domain {domain_id} is not bridge-enabled"));
         }
+        ensure_classical_bridge_not_stopped(state, domain_id)?;
     }
     if params.source_domain == params.target_domain {
         return Err("Bridge source and target domains must differ".into());
@@ -498,6 +499,9 @@ pub fn mint_from_verified_event(
         .ok_or_else(|| "Verified bridge lock event is missing message".to_string())?;
     if message.kind != MessageKind::BridgeLock {
         return Err("Verified event message is not a bridge lock message".into());
+    }
+    if !message.verify_id() {
+        return Err("Verified bridge lock message id is invalid".into());
     }
     if verified.event.payload_hash != message.payload_hash {
         return Err("Verified bridge event payload hash mismatch".into());
@@ -697,6 +701,7 @@ pub fn burn_with_event(
                 request.domain
             ));
         }
+        ensure_classical_bridge_not_stopped(state, request.domain)?;
     }
     let message_id = request.message_id;
     // Burn is the debit half of mint. The recipient
@@ -1184,6 +1189,36 @@ fn ensure_relay_credits_fit(
             .get_balance(&second.0)
             .checked_add(second.1)
             .ok_or_else(overflow)?;
+    }
+    Ok(())
+}
+
+/// Refuse a new lock or burn that involves a classical-class domain once the
+/// quantum alarm has stopped classical intake (Restrict and above). Value
+/// started now could only arrive through a door the alarm already shut, so
+/// it is not started. The class is read as [`ensure_domain_class_intake`]
+/// reads it.
+fn ensure_classical_bridge_not_stopped(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<(), String> {
+    use crate::crypto::facts::QuantumClass;
+    use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
+    let Some(domain) = state.settlement.domains.get(domain_id) else {
+        return Ok(());
+    };
+    let class = state
+        .settlement
+        .domains
+        .observed(domain_id)
+        .quantum_class()
+        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
+    if class == QuantumClass::Classical
+        && classical_intake(state.settlement.quantum.alarm()) == ClassicalIntake::Stopped
+    {
+        return Err(format!(
+            "the quantum alarm has stopped classical-class bridge operations on domain {domain_id}"
+        ));
     }
     Ok(())
 }
@@ -1895,6 +1930,87 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_event_whose_message_id_does_not_derive_mints_nothing() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&carrier, FEE);
+        let (_, mut lock_event) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        // The committed event carries a message whose fields no longer
+        // derive its id: the transfer it names is the real one.
+        lock_event.message.as_mut().unwrap().nonce ^= 1;
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        install_test_ceiling(&mut state, 10);
+        let err = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+                domain: 10,
+                height: 1,
+                sequence: 0,
+                expected_block_hash: hash,
+                event: lock_event,
+                proof: tree.proof(0).unwrap(),
+            })),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("message id is invalid"), "{err}");
+        assert_eq!(state.get_balance(&recipient), 0);
+    }
+
+    #[test]
     fn bridge_e2e_lock_mint_burn_unlock() {
         use crate::cross_domain::event_tree::DomainEventTree;
         use crate::domain::types::DomainCommitment;
@@ -2129,6 +2245,64 @@ mod tests {
         );
         let stopped = ensure_domain_class_intake(&state, 7, 10).unwrap_err();
         assert!(stopped.contains("stopped the intake"), "{stopped}");
+    }
+
+    #[test]
+    fn a_stopped_alarm_refuses_new_bridge_value_on_a_classical_domain() {
+        use crate::security::quantum_canary::{CanaryClaim, CanaryId};
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 10_000 + FEE);
+        let mut facts = crate::crypto::facts::CryptoFacts::new();
+        facts.record(crate::crypto::facts::ObservedScheme::Secp256k1);
+        state.settlement.domains.record_observed(2, &facts);
+        // Watch: a lock still starts (its value waits at the intake).
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc192,
+            CanaryClaim {
+                commit_height: 1,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: 2,
+            },
+        );
+        let mut watched = state.clone();
+        if let Err(err) = lock(&mut watched, owner, &lock_request(100), FEE, 5) {
+            assert!(!err.contains("quantum alarm"), "{err}");
+        }
+        // Restrict: no new lock involves the classical domain.
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc224,
+            CanaryClaim {
+                commit_height: 3,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: 4,
+            },
+        );
+        let balance = state.get_balance(&owner);
+        let err = lock(&mut state, owner, &lock_request(100), FEE, 5).unwrap_err();
+        assert!(
+            err.contains("stopped classical-class bridge operations on domain 2"),
+            "{err}"
+        );
+        assert_eq!(state.get_balance(&owner), balance);
+        let burn = burn_with_event(
+            &mut state,
+            &BurnRequest {
+                message_id: [7; 32],
+                domain: 2,
+                domain_height: 1,
+                event_index: 0,
+                expiry_height: 600,
+                recipient_eth: [0xAB; 20],
+            },
+            FEE,
+            6,
+        )
+        .unwrap_err();
+        assert!(
+            burn.contains("stopped classical-class bridge operations"),
+            "{burn}"
+        );
     }
 
     #[test]

@@ -3218,6 +3218,13 @@ impl Blockchain {
             root: registry.root(),
             commitment,
             proof,
+            latest_header: self.global_headers.last().map(|header| {
+                (
+                    header.global_height,
+                    header.calculate_hash_bytes(),
+                    header.domain_commitment_root,
+                )
+            }),
         })
     }
 
@@ -15769,4 +15776,8 @@ pub struct DomainCommitmentView {
     /// The registry root the proof rebuilds: the `domain_commitment_root`
     /// of the next global header.
     pub root: [u8; 32],
+    /// `(global_height, header hash, domain_commitment_root)` of the newest
+    /// global header, so the reader can tell whether a committed header
+    /// already carries `root`. `None` before the first header.
+    pub latest_header: Option<(u64, [u8; 32], [u8; 32])>,
 }

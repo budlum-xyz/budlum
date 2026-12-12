@@ -16,7 +16,7 @@ GT-1|0|0
 Gonca|0|0
 Graft|2|5
 Gövde|0|0
-Kiragi|5|15
+Kiragi|0|0
 Liquid storage|0|0
 Living Threshold|0|0
 Mikoriza|0|0

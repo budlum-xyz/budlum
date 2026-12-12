@@ -943,6 +943,25 @@ impl Codegen {
                 res_reg
             }
             Expr::Call(name, args) => {
+                // A builtin called with the wrong number of arguments is a
+                // compile error, never an index past the argument list.
+                let builtin_arity = match name.as_str() {
+                    "poseidon" => Some(2),
+                    "msg::sender" | "msg::nonce" | "block::number" => Some(0),
+                    "verify_merkle_proof" => Some(1),
+                    _ => None,
+                };
+                if let Some(expected) = builtin_arity {
+                    if args.len() != expected {
+                        if self.error.is_none() {
+                            self.error = Some(CompileError::CodegenError(format!(
+                                "{name} expects {expected} argument(s), got {}",
+                                args.len()
+                            )));
+                        }
+                        return 0;
+                    }
+                }
                 if name == "poseidon" {
                     let saved1 = self.next_reg;
                     let r1 = self.generate_expr(&args[0], scope, storage);

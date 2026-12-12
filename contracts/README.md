@@ -30,6 +30,18 @@ awarded origin account recorded by that permit.
 | `shared_security/BudlumRegistrar.sol` | The shared security AVS: binds a Budlum validator and BLS key to an EigenLayer operator, reports allocations | `SharedSecurityTx::Observe`, `allocation_payload_hash` |
 | `shared_security/BudlumSlasher.sol` | Slashes an operator for a Budlum finality double vote, verified with EIP-2537 | `checkpoint_signing_message` |
 
+## Under the quantum alarm
+
+The verifier has no alarm switch of its own. It records a height only when
+both lanes verified: lane A's BLS12-381 aggregate and an LMS signature from
+every counted work-lane member. `ClassicalOnly` is never recorded, so no
+receiver can settle on the classical half alone, whatever it overrides. A
+broken curve lets an attacker forge lane A's aggregate, but not the work
+lane's hash-based quorum, so the verifier can still only record a root the
+work lane signed. On Budlum the alarm at Isolate takes the BLS certificate
+out of finality (`bls_required_for_finality`); a deployment that wants to stop
+reading new heights at that point stops submitting to the verifier.
+
 ## Speaking to Budlum
 
 Every contract that sends Budlum a message emits one log shape

@@ -760,7 +760,8 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
             // 10..=13 fail-closed rather than folding them into `unknown_syscall`.
             if matches!(
                 decoded,
-                Some(d) if d.opcode == bud_isa::Opcode::Syscall && (10..=13).contains(&d.imm)
+                Some(d) if d.opcode == bud_isa::Opcode::Syscall
+                    && bud_isa::is_sender_word_syscall(d.imm)
             ) {
                 return None;
             }
@@ -3565,5 +3566,35 @@ mod base_air_boundary_tests {
         })
         .expect("empty program trace");
         assert_eq!(empty_trace.values[2], Goldilocks::ZERO);
+    }
+
+    #[test]
+    fn the_air_refuses_exactly_the_shared_sender_word_range() {
+        let program_with = |imm: i32| {
+            vec![
+                Instruction {
+                    opcode: Opcode::Syscall,
+                    rd: 1,
+                    rs1: 0,
+                    rs2: 0,
+                    imm,
+                }
+                .encode(),
+                Opcode::Halt as u64,
+            ]
+        };
+        for imm in [9, 10, 11, 12, 13, 14] {
+            let air = BudAir {
+                num_steps: 2,
+                program: program_with(imm),
+            };
+            let trace: Option<p3_matrix::dense::RowMajorMatrix<Goldilocks>> =
+                air.preprocessed_trace();
+            assert_eq!(
+                trace.is_none(),
+                bud_isa::is_sender_word_syscall(imm),
+                "imm {imm}"
+            );
+        }
     }
 }

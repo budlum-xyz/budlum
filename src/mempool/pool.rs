@@ -180,6 +180,14 @@ struct PendingTx {
     duty: Option<DutyBatch>,
 }
 
+/// How long a pending transaction may wait before block selection puts it
+/// ahead of the fee order: four slots.
+pub const OVERDUE_INCLUSION_MS: u64 = 4 * crate::core::chain_config::SLOT_MS;
+
+/// Overdue transactions take at most `1 / OVERDUE_RESERVE_DIVISOR` of a
+/// block, by count and by bytes, so the rest stays a fee market.
+pub const OVERDUE_RESERVE_DIVISOR: usize = 4;
+
 #[derive(Clone)]
 pub struct Mempool {
     config: MempoolConfig,
@@ -837,26 +845,78 @@ impl Mempool {
     /// The measure is [`duty_lane::block_bytes`], the one the block validator
     /// uses, so the share is a fraction of the quantity that is actually
     /// bounded.
+    ///
+    /// Overdue transactions go first. A transaction that has waited
+    /// [`OVERDUE_INCLUSION_MS`] or longer is put ahead of the fee order,
+    /// oldest first, within a quarter of the block (by count and by bytes):
+    /// a stream of higher bids can delay a transaction, but it cannot keep it
+    /// out of every block while the producer follows this order. The rest of
+    /// the block stays a fee market.
     #[must_use]
     pub fn get_sorted_transactions(&self, limit: usize) -> Vec<Transaction> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        self.sorted_transactions_at(limit, now_ms)
+    }
+
+    fn sorted_transactions_at(&self, limit: usize, now_ms: u128) -> Vec<Transaction> {
         let mut result = Vec::with_capacity(limit);
+        let mut taken = std::collections::HashSet::new();
         let duty_cap = self.config.duty_block_bytes;
         let mut duty_bytes: usize = 0;
+        let admit = |pending: &PendingTx, duty_bytes: &mut usize| -> bool {
+            if let Some(batch) = pending.duty {
+                let next = duty_bytes.saturating_add(batch.block_bytes);
+                if next > duty_cap {
+                    return false;
+                }
+                *duty_bytes = next;
+            }
+            true
+        };
+
+        let mut overdue: Vec<&PendingTx> = self
+            .transactions
+            .values()
+            .filter(|pending| {
+                now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
+            })
+            .collect();
+        overdue.sort_by(|a, b| {
+            a.added_at
+                .cmp(&b.added_at)
+                .then_with(|| a.tx.hash.cmp(&b.tx.hash))
+        });
+        let count_reserve = limit / OVERDUE_RESERVE_DIVISOR;
+        let byte_reserve = crate::consensus::MAX_BLOCK_SIZE / OVERDUE_RESERVE_DIVISOR;
+        let mut reserve_bytes: usize = 0;
+        for pending in overdue {
+            if result.len() >= count_reserve {
+                break;
+            }
+            let next = reserve_bytes.saturating_add(pending.charged);
+            if next > byte_reserve || !admit(pending, &mut duty_bytes) {
+                continue;
+            }
+            reserve_bytes = next;
+            taken.insert(pending.tx.hash.as_str());
+            result.push(pending.tx.clone());
+        }
 
         for (_, hashes) in self.by_fee.iter().rev() {
             for hash in hashes {
                 if result.len() >= limit {
                     return result;
                 }
+                if taken.contains(hash.as_str()) {
+                    continue;
+                }
                 let Some(pending) = self.transactions.get(hash) else {
                     continue;
                 };
-                if let Some(batch) = pending.duty {
-                    let next = duty_bytes.saturating_add(batch.block_bytes);
-                    if next > duty_cap {
-                        continue;
-                    }
-                    duty_bytes = next;
+                if !admit(pending, &mut duty_bytes) {
+                    continue;
                 }
                 result.push(pending.tx.clone());
             }
@@ -1337,6 +1397,51 @@ mod tests {
         tx.hash = tx.calculate_hash();
         tx.sign(&keypair);
         tx
+    }
+
+    /// A low-fee transaction outbid in every block still lands once it is
+    /// overdue, ahead of higher bids, and the overdue share is bounded.
+    #[test]
+    fn an_overdue_transaction_is_selected_ahead_of_higher_bids() {
+        let mut pool = Mempool::new(MempoolConfig::default());
+        let starved = create_test_tx_from_seed(1, 0, 1);
+        pool.add_transaction(starved.clone()).expect("admit");
+        for seed in 2..12u8 {
+            pool.add_transaction(create_test_tx_from_seed(seed, 0, 1_000))
+                .expect("admit");
+        }
+        let start = pool.transactions[&starved.hash].added_at;
+        // The bids arrived a slot after the low one.
+        for pending in pool.transactions.values_mut() {
+            if pending.tx.hash != starved.hash {
+                pending.added_at = start + u128::from(crate::core::chain_config::SLOT_MS);
+            }
+        }
+        // Fresh: the fee order leaves the low bid out of a four-slot block.
+        let fresh = pool.sorted_transactions_at(4, start);
+        assert!(fresh.iter().all(|tx| tx.hash != starved.hash));
+        // Overdue: it goes first.
+        let late = start + u128::from(OVERDUE_INCLUSION_MS);
+        let overdue = pool.sorted_transactions_at(4, late);
+        assert_eq!(
+            overdue.first().map(|tx| tx.hash.as_str()),
+            Some(starved.hash.as_str())
+        );
+        assert_eq!(overdue.len(), 4);
+        // Everything overdue: still a quarter at most comes from the reserve,
+        // and nothing is selected twice.
+        for pending in pool.transactions.values_mut() {
+            pending.added_at = start;
+        }
+        let all = pool.sorted_transactions_at(8, late);
+        let unique: std::collections::HashSet<_> = all.iter().map(|tx| &tx.hash).collect();
+        assert_eq!(unique.len(), all.len());
+        assert_eq!(all.len(), 8);
+        let reserve = 8 / OVERDUE_RESERVE_DIVISOR;
+        assert!(
+            all[reserve..].iter().all(|tx| tx.fee == 1_000),
+            "past the reserve the block is in fee order"
+        );
     }
 
     /// A bundle refused at its last member leaves the pool exactly as it was.

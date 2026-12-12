@@ -42,6 +42,25 @@ does.
 - **Promises keep their bond.** Relayer intent bids and AppBinding bids are
   promises to act on another chain; they still need an active RELAYER bond.
 
+These plain variants are the permissionless doors. There is no second,
+"direct" family of variants beside them: a twin door with the same rules
+would be one more path to keep in step, and the RELAYER role never gates
+any of them. Each one checks finality and the Merkle path itself, and each
+refuses a domain that is frozen or behind a tripped sentry before it reads
+the carried proof.
+
+A carrier reads what it carries from the hub without trusting the node:
+`bud_getDomainCommitment(domain_id, domain_height)` returns the accepted
+commitment with its inclusion path into the commitment registry root, which
+the settlement block header commits (`domain_commitment_root`).
+The read is content-addressed: the row is named by its key
+`(domain_id, domain_height)` and the answer proves itself, so any node,
+mirror or cache may serve it and a reader trusts none of them. A full node
+never needs the channel: every row reaches it inside the block that carries
+it, and a block whose rows it cannot rebuild is invalid, not queued. A peer
+answer checked only against the requested key would let the answering peer
+fabricate the row, so no retrieval path accepts a row without its proof.
+
 ### Mandatory inclusion (in-tree domains)
 
 A hub message for a registered domain enters the delivery queue

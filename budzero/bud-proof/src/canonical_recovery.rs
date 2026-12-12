@@ -51,8 +51,9 @@ pub fn reconcile(pins: &[[u8; 32]]) -> Reconciliation {
     counts.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     let (top, top_count) = counts[0];
     let n = pins.len();
-    // Strict majority only: with four sources, 2-of-4 is not enough.
-    if top_count * 2 <= n {
+    // Strict majority only: with four sources, 2-of-4 is not enough. An
+    // all-zero digest is an unset pin, never a canonical set.
+    if top == [0u8; 32] || top_count * 2 <= n {
         return Reconciliation::Split;
     }
     let torn: Vec<usize> = pins
@@ -116,6 +117,16 @@ mod tests {
         let a = pin(1);
         let b = pin(2);
         assert_eq!(reconcile(&[a, a, b, b]), Reconciliation::Split);
+    }
+
+    #[test]
+    fn an_all_zero_majority_is_never_elected() {
+        let zero = [0u8; 32];
+        assert_eq!(
+            reconcile(&[zero, zero, zero, pin(1)]),
+            Reconciliation::Split,
+            "unset pins must not outvote a real one"
+        );
     }
 
     #[test]

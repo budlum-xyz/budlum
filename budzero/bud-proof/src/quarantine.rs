@@ -121,11 +121,15 @@ impl QuarantineLedger {
         hasher.finalize().into()
     }
 
-    /// Ban a program and return its rule id. Idempotent: banning an already
-    /// banned hash returns the existing rule id and changes nothing.
+    /// Ban a program and return its rule id. Idempotent for repeated bans of
+    /// the same weight; a severe offence upgrades an existing non-severe entry,
+    /// so a later flood of non-severe bans cannot evict it.
     pub fn ban(&mut self, program_hash: [u8; 32], reason: QuarantineReason) -> [u8; 32] {
         let rule_id = Self::derive_rule_id(&program_hash);
-        if let Some(entry) = self.entries.get(&program_hash) {
+        if let Some(entry) = self.entries.get_mut(&program_hash) {
+            if !entry.reason.is_severe() && reason.is_severe() {
+                entry.reason = reason;
+            }
             return entry.rule_id;
         }
         if !self.evict_for_reason(reason) {
@@ -316,6 +320,31 @@ mod tests {
         assert_eq!(
             ledger.entry(&h).map(|e| e.reason),
             Some(QuarantineReason::InvalidProof)
+        );
+    }
+
+    #[test]
+    fn a_severe_offence_upgrades_a_non_severe_ban() {
+        let mut ledger = QuarantineLedger::new();
+        let h = hash_of(11);
+        ledger.ban(h, QuarantineReason::NonCanonicalProgram);
+        ledger.ban(h, QuarantineReason::TransferViolation);
+        assert_eq!(
+            ledger.entry(&h).map(|e| e.reason),
+            Some(QuarantineReason::TransferViolation)
+        );
+        // A non-severe flood can no longer evict it.
+        for seed in 0..(MAX_QUARANTINE_ENTRIES as u32 + 8) {
+            let mut other = [0xEEu8; 32];
+            other[..4].copy_from_slice(&seed.to_le_bytes());
+            ledger.ban(other, QuarantineReason::NonCanonicalProgram);
+        }
+        assert!(ledger.is_banned(&h), "the upgraded ban survives the flood");
+        // A later non-severe ban does not downgrade it.
+        ledger.ban(h, QuarantineReason::NonCanonicalProgram);
+        assert_eq!(
+            ledger.entry(&h).map(|e| e.reason),
+            Some(QuarantineReason::TransferViolation)
         );
     }
 

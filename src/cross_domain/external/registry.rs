@@ -529,6 +529,30 @@ impl ExternalDomainRegistry {
         moved
     }
 
+    /// Move every quantum-isolated domain to `Faulted`: the protocol decided
+    /// the alarm is lifted. Nothing is put back in service; a `Faulted`
+    /// domain serves again only once its operator readmits it. Returns how
+    /// many moved.
+    pub fn release_quantum_isolation(&mut self) -> usize {
+        let height = self.height;
+        let mut moved = 0;
+        for reg in self.domains.values_mut() {
+            if reg.record.state != DomainState::QuantumIsolated {
+                continue;
+            }
+            reg.record.state = DomainState::Faulted;
+            reg.record.history.push(StateEvent {
+                at_height: height,
+                from: DomainState::QuantumIsolated,
+                to: DomainState::Faulted,
+                reason: "quantum alarm lifted by protocol decision; readmission required"
+                    .to_string(),
+            });
+            moved += 1;
+        }
+        moved
+    }
+
     /// The intake path. Runs the version gate, the adapter, the policy, the
     /// prover's bond and the duplicate check - in that order, because the
     /// cheapest and most structural refusals come first.
@@ -1847,6 +1871,17 @@ mod tests {
             registry.readmit(&key, &admission, "bypass the alarm"),
             Err(RegistryError::NotServing { .. })
         ));
+        // The decision that lifts the alarm moves the domain to Faulted, and
+        // only its operator's readmission brings it back.
+        assert_eq!(registry.release_quantum_isolation(), 1);
+        assert_eq!(registry.release_quantum_isolation(), 0);
+        assert_eq!(
+            registry.domain(&key).map(|r| r.record.state),
+            Some(DomainState::Faulted)
+        );
+        registry
+            .readmit(&key, &admission, "the alarm was lifted")
+            .expect("readmitted after the lift");
     }
 
     #[test]

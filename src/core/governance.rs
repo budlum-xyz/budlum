@@ -77,6 +77,7 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
         | ProposalType::PinExternalAnchor { .. }
         | ProposalType::InstallBridgeCeiling { .. }
         | ProposalType::SchemeStep { .. }
+        | ProposalType::LiftQuantumAlarm { .. }
         | ProposalType::BnsSetPrimarySellers { .. } => GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS,
 
         // Actions aimed at one account.
@@ -404,6 +405,14 @@ pub enum ProposalType {
         scheme: u16,
         to: u8,
         cutoff_epoch: Option<u64>,
+    },
+    /// Lower the quantum curve alarm to `to_level` (the byte of
+    /// [`crate::security::quantum_canary::AlarmLevel::code`]). Only a
+    /// decision both lanes adopted lowers the alarm; nothing else does. A
+    /// domain the alarm isolated does not come back with it: its operator
+    /// readmits it through the ordinary door.
+    LiftQuantumAlarm {
+        to_level: u8,
     },
 }
 
@@ -999,6 +1008,17 @@ impl GovernanceState {
                 to,
                 cutoff_epoch,
             } => validate_scheme_step(*scheme, *to, *cutoff_epoch, current_epoch)?,
+            ProposalType::LiftQuantumAlarm { to_level } => {
+                match crate::security::quantum_canary::AlarmLevel::from_code(*to_level) {
+                    Some(level) if level < crate::security::quantum_canary::AlarmLevel::Isolate => {
+                    }
+                    _ => {
+                        return Err(format!(
+                            "LiftQuantumAlarm: level byte {to_level} names no level below Isolate"
+                        ))
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -1252,6 +1272,7 @@ impl GovernanceState {
                 | ProposalType::RecommitSegment { .. }
                 | ProposalType::TakedownContent { .. }
                 | ProposalType::SchemeStep { .. }
+                | ProposalType::LiftQuantumAlarm { .. }
                 | ProposalType::UnfreezePoaAccount { .. } => None,
             };
             if let Some(a) = action {
