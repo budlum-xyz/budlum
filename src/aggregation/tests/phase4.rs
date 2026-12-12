@@ -366,3 +366,56 @@ fn phase4_domain_tags_are_unique_and_prefix_free() {
         }
     }
 }
+
+/// The claimed-program adapter refuses a commitment that disagrees with its
+/// domain, or whose predecessor sits below what the domain already committed,
+/// before it looks for any claim; and a recorded tip never moves back.
+#[test]
+fn claimed_finality_refuses_a_mismatched_commitment_and_keeps_its_tip() {
+    let registry = SchemeStatusRegistry::genesis();
+    let program_hash = [0x5A; 32];
+    let domain = test_domain(program_hash);
+    let mut adapter = ClaimedDomainFinalityAdapter::new(DOMAIN);
+    adapter.register_domain_program(domain.id, program_hash);
+    let proof = |prev_height: u64, prev_state_root: Hash32| FinalityProof::AggregatedProg {
+        program_hash,
+        prev_height,
+        prev_state_root,
+        claim_digest: [0x01; 32],
+    };
+    let refusal = |domain: &ConsensusDomain, c: &DomainCommitment, p: &FinalityProof| match adapter
+        .verify_finality_in(&registry, domain, c, p)
+        .expect("a refusal, not an error")
+    {
+        FinalityStatus::Rejected(reason) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let honest = test_commitment(11, [0x77; 32]);
+
+    let mut other_set = honest.clone();
+    other_set.validator_set_hash = [0x67; 32];
+    assert!(refusal(&domain, &other_set, &proof(10, [0x11; 32])).contains("validator_set_hash"));
+
+    let mut self_parent = honest.clone();
+    self_parent.parent_domain_block_hash = self_parent.domain_block_hash;
+    assert!(refusal(&domain, &self_parent, &proof(10, [0x11; 32])).contains("block hash"));
+
+    let mut frozen = domain.clone();
+    frozen.status = DomainStatus::Frozen;
+    assert!(refusal(&frozen, &honest, &proof(10, [0x11; 32])).contains("not Active"));
+
+    assert!(refusal(&domain, &honest, &proof(5, [0x11; 32])).contains("below"));
+
+    let mut tips = ClaimedDomainFinalityAdapter::new(DOMAIN);
+    tips.register_domain_program(domain.id, program_hash);
+    tips.record_finalized_tip(domain.id, 10, [0x11; 32]);
+    tips.record_finalized_tip(domain.id, 9, [0x99; 32]);
+    let still_at_ten = match tips
+        .verify_finality_in(&registry, &domain, &honest, &proof(9, [0x99; 32]))
+        .expect("a refusal, not an error")
+    {
+        FinalityStatus::Rejected(reason) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(still_at_ten.contains("does not connect"), "{still_at_ten}");
+}

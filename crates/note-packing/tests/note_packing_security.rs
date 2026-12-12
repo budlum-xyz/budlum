@@ -40,3 +40,29 @@ fn v1_64bit_zero_padded_commitments_are_rejected_for_sha3_and_blake3() {
         );
     }
 }
+
+#[test]
+fn a_64bit_commitment_in_any_lane_is_refused_under_every_hash() {
+    for lane in 0..4usize {
+        let mut limbs = [0u64; 4];
+        limbs[lane] = 0xDEAD_BEEF_CAFE_0001;
+        let d4 = Digest4::try_new(limbs).expect("canonical field limbs");
+        assert!(d4.is_single_limb_truncated(), "lane {lane}");
+        assert_eq!(HashTaggedCommitment::from_poseidon_digest4(d4), None);
+        for hash in [
+            CommitmentHash::PoseidonG12V1,
+            CommitmentHash::Sha3_256V1,
+            CommitmentHash::Blake3_256V1,
+        ] {
+            let mut raw = [0u8; 33];
+            raw[0] = hash.as_byte();
+            let start = 1 + lane * 8;
+            raw[start..start + 8].copy_from_slice(&0xDEAD_BEEF_CAFE_0001u64.to_le_bytes());
+            assert_eq!(
+                HashTaggedCommitment::decode(&raw),
+                None,
+                "lane {lane} under {hash:?}"
+            );
+        }
+    }
+}
