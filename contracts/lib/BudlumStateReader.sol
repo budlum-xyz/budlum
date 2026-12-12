@@ -12,7 +12,7 @@ import {FinalityMode, IBudlumFinality} from "../external-domain/BudlumFinalityVe
 ///         cross-domain message) against any `IBudlumFinality` verifier.
 library BudlumStateReader {
     /// Fail-closed check: returns true only when `finality` carries contract
-    /// code, `height` is finalized in `Hybrid` mode, and the Merkle proof
+    /// code, `height` is non-zero and finalized in `Hybrid` mode, and the Merkle proof
     /// matches the non-zero finalized state root.
     function verifyLeafAtHeight(
         IBudlumFinality finality,
@@ -21,7 +21,7 @@ library BudlumStateReader {
         uint256 index,
         bytes32[] memory siblings
     ) internal view returns (bool) {
-        if (address(finality) == address(0) || address(finality).code.length == 0) {
+        if (address(finality) == address(0) || address(finality).code.length == 0 || height == 0) {
             return false;
         }
         if (!finality.heightFinal(height)) {
