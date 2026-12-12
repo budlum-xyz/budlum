@@ -1037,7 +1037,13 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
             let consumers = u128::from(policy.shared_consumer_count.max(1));
             let dedicated_stake = total_weight / consumers;
             let stake_cap = mul_bps_floor(dedicated_stake, policy.stake_haircut_bps);
-            bond_cap.map_or(stake_cap, |bc| stake_cap.min(bc))
+            // `total_weight` is the external protocol's own unit: a sync
+            // committee counts signers, a Tendermint set sums voting power,
+            // a Solana set sums lamports, and nothing here converts it to
+            // atoms. Until a unit is pinned for it, stake credit is admitted
+            // only through a bond and never above the bond's haircut; with
+            // no bond the set earns what an unslashable set earns: nothing.
+            bond_cap.map_or(0, |bc| stake_cap.min(bc))
         }
         SecurityBacking::Work { difficulty_bits } => {
             let work_cap = if *difficulty_bits >= policy.min_work_difficulty_bits {
@@ -2775,7 +2781,18 @@ mod tests {
             window_blocks: 100,
             ..DomainCeilingPolicy::default()
         };
-        guard.configure_domain(12, slashable, None).unwrap();
+        // Bondless, the set earns nothing: its weight is not in atoms.
+        guard.configure_domain(12, slashable.clone(), None).unwrap();
+        assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 0);
+        // With a bond whose haircut (20_000 * 90% = 18_000) clears the stake
+        // cap, the stake cap is the window.
+        guard
+            .configure_domain(
+                12,
+                slashable,
+                Some(make_bond(Address::from([0xB2; 32]), 20_000)),
+            )
+            .unwrap();
         assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 9_999);
 
         guard.check_and_record_flow(12, 6_000, 10).unwrap();
@@ -3799,7 +3816,7 @@ mod tests {
                     window_blocks: 100,
                     ..DomainCeilingPolicy::default()
                 },
-                None,
+                Some(make_bond(Address::from([0xB4; 32]), 200_000)),
             )
             .expect("configure domain");
 
@@ -4107,10 +4124,10 @@ mod tests {
     fn the_window_breach_sweep_names_only_the_domains_whose_last_flow_was_refused() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(21, signature_set_policy(3_000, 100), None)
+            .configure_domain(21, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid policy for the breached domain");
         guard
-            .configure_domain(22, signature_set_policy(3_000, 100), None)
+            .configure_domain(22, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid policy for the quiet domain");
 
         assert!(
@@ -4128,6 +4145,12 @@ mod tests {
         assert_eq!(breaches[0].0, 21);
         assert_eq!(breaches[0].1.requested_atoms, 2_000);
         assert_eq!(breaches[0].1.ceiling_atoms, 999);
+    }
+
+    /// A bond whose 90% haircut (1_800) clears the 999-atom stake cap these
+    /// tests use, so the stake cap stays the window they measure.
+    fn stake_bond() -> ProverBond {
+        make_bond(Address::from([0xB3; 32]), 2_000)
     }
 
     fn signature_set_policy(total_weight: u128, window_blocks: u64) -> DomainCeilingPolicy {
@@ -4150,7 +4173,7 @@ mod tests {
         let mut guard = BridgeEconomicGuard::new();
         // 3_000 weight at the 33.33% stake haircut -> 999 atoms per window.
         guard
-            .configure_domain(11, signature_set_policy(3_000, 100), None)
+            .configure_domain(11, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
 
         // A flow that fits leaves no breach behind: ordinary traffic is not an
@@ -4221,7 +4244,7 @@ mod tests {
     ) {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(12, signature_set_policy(3_000, 100), None)
+            .configure_domain(12, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
 
         guard
@@ -4255,7 +4278,7 @@ mod tests {
     fn a_certificate_row_that_refuses_a_flow_also_witnesses_the_breach() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(13, signature_set_policy(3_000, 100), None)
+            .configure_domain(13, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
         // A Pending row holds the domain's effective ceiling at strictly zero
         // for the block, so any non-zero flow is refused there. The row is
@@ -4389,7 +4412,7 @@ mod tests {
     fn a_window_breach_reads_as_blocks_elapsed() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(77, signature_set_policy(3_000, 100), None)
+            .configure_domain(77, signature_set_policy(3_000, 100), Some(stake_bond()))
             .unwrap();
         assert_eq!(guard.window_breach_block_lag(77, 25), None);
         let ceiling = effective_ceiling_atoms(guard.record(77).unwrap());
