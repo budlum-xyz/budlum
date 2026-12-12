@@ -4752,6 +4752,36 @@ impl AccountState {
                 to,
                 cutoff_epoch,
             } => self.execute_scheme_step(proposal.id, *scheme, *to, *cutoff_epoch),
+            ProposalType::LiftQuantumAlarm { to_level } => self.lift_quantum_alarm(*to_level),
+        }
+    }
+
+    /// Carry out a passed decision to lower the quantum curve alarm. Below
+    /// Isolate the external domains the alarm isolated move to `Faulted`, so
+    /// their operators may readmit them through the ordinary door; nothing is
+    /// reopened by the lift itself.
+    fn lift_quantum_alarm(&mut self, to_level: u8) {
+        let Some(level) = crate::security::quantum_canary::AlarmLevel::from_code(to_level) else {
+            tracing::warn!("Rejecting LiftQuantumAlarm: level byte {to_level} names no level");
+            return;
+        };
+        let height = self.current_block_height;
+        match self.settlement.quantum.lift(level, height) {
+            Ok(()) => {
+                let released = if level < crate::security::quantum_canary::AlarmLevel::Isolate {
+                    self.settlement
+                        .external_intake
+                        .registry
+                        .release_quantum_isolation()
+                } else {
+                    0
+                };
+                tracing::info!(
+                    "Executing Governance: quantum alarm lowered to {}; {released} isolated domain(s) await readmission",
+                    level.name()
+                );
+            }
+            Err(e) => tracing::warn!("Rejecting LiftQuantumAlarm: {e}"),
         }
     }
 
@@ -7969,6 +7999,43 @@ mod tests {
     /// action does get emitted, the same vote would be applied twice: once
     /// here and once in the executor. This test fails at that moment, which
     /// is the point at which the second writer has to be removed.
+    #[test]
+    fn a_lift_decision_lowers_the_alarm_and_releases_isolation_to_readmission() {
+        use crate::core::governance::{Proposal, ProposalType};
+        use crate::security::quantum_canary::{AlarmLevel, CanaryClaim, CanaryId};
+        let mut state = AccountState::new();
+        state.settlement.quantum.force_solved(
+            CanaryId::EccK1,
+            CanaryClaim {
+                commit_height: 1,
+                claimer: Address::from([1; 32]),
+                accepted_height: 2,
+            },
+        );
+        let proposer = Address::from([2; 32]);
+        state.execute_proposal(&Proposal::new(
+            1,
+            proposer,
+            ProposalType::LiftQuantumAlarm { to_level: 3 },
+            0,
+            10,
+        ));
+        assert_eq!(
+            state.settlement.quantum.alarm().level(),
+            AlarmLevel::Isolate,
+            "a lift to the same level does nothing"
+        );
+        state.execute_proposal(&Proposal::new(
+            2,
+            proposer,
+            ProposalType::LiftQuantumAlarm { to_level: 0 },
+            0,
+            10,
+        ));
+        assert_eq!(state.settlement.quantum.alarm().level(), AlarmLevel::Clear);
+        assert_eq!(state.settlement.quantum.alarm().lifts().len(), 1);
+    }
+
     #[test]
     fn a_passed_hub_verification_does_not_also_become_a_governance_action() {
         use crate::core::governance::{Proposal, ProposalStatus, ProposalType};

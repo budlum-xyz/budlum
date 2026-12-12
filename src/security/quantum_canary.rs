@@ -93,7 +93,7 @@ pub enum CanaryId {
 /// How far the chain reacts to a solved canary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmLevel {
-    /// No classical curve has fallen.
+    /// No classical curve has fallen, or a protocol decision lifted the alarm.
     Clear,
     /// A 192-bit curve fell. Profiles warn; classical messages wait.
     Watch,
@@ -553,6 +553,29 @@ pub enum CanaryError {
 }
 
 impl AlarmLevel {
+    /// The byte a lift decision names the level by.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Clear => 0,
+            Self::Watch => 1,
+            Self::Restrict => 2,
+            Self::Isolate => 3,
+        }
+    }
+
+    /// The level a byte names, `None` for an unknown byte.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Clear),
+            1 => Some(Self::Watch),
+            2 => Some(Self::Restrict),
+            3 => Some(Self::Isolate),
+            _ => None,
+        }
+    }
+
     /// The wire name of the level.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -601,10 +624,14 @@ pub struct QuantumAlarmState {
     level: Option<AlarmLevel>,
     kinds: BTreeSet<AlarmKind>,
     solved: BTreeMap<CanaryId, CanaryClaim>,
+    /// `(level, height)` of every protocol decision that lowered the curve
+    /// level, in the order they were adopted.
+    lifts: Vec<(AlarmLevel, u64)>,
 }
 
 impl QuantumAlarmState {
-    /// The curve alarm level. It never falls on its own.
+    /// The curve alarm level. It never falls on its own: only a protocol
+    /// decision both lanes adopted lowers it ([`CanaryBook::lift`]).
     #[must_use]
     pub fn level(&self) -> AlarmLevel {
         self.level.unwrap_or(AlarmLevel::Clear)
@@ -637,6 +664,12 @@ impl QuantumAlarmState {
     #[cfg(test)]
     pub(crate) fn is_alarmed(&self) -> bool {
         !self.solved.is_empty()
+    }
+
+    /// The lifts the protocol decided, oldest first.
+    #[must_use]
+    pub fn lifts(&self) -> &[(AlarmLevel, u64)] {
+        &self.lifts
     }
 
     fn apply(&mut self, id: CanaryId, claim: CanaryClaim) {
@@ -813,6 +846,28 @@ impl CanaryBook {
         self.alarm.apply(id, claim);
     }
 
+    /// Lower the curve alarm to `to` by a decision both lanes adopted, at
+    /// `height`. The broken families (`kinds`) are not lifted: a scheme a
+    /// break disabled comes back only along its own ladder. A canary solved
+    /// later raises the level again.
+    ///
+    /// # Errors
+    ///
+    /// A message when `to` is not below the level the chain is in.
+    pub fn lift(&mut self, to: AlarmLevel, height: u64) -> Result<(), String> {
+        let current = self.alarm.level();
+        if to >= current {
+            return Err(format!(
+                "the alarm is at {}; a lift must name a lower level, not {}",
+                current.name(),
+                to.name()
+            ));
+        }
+        self.alarm.level = (to != AlarmLevel::Clear).then_some(to);
+        self.alarm.lifts.push((to, height));
+        Ok(())
+    }
+
     /// Drops commits older than the reveal window.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub fn prune(&mut self, height: u64) {
@@ -891,7 +946,7 @@ impl CanaryBook {
     /// canary transaction keeps its pinned roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.alarm.solved.is_empty()
+        self.pending.is_empty() && self.alarm.solved.is_empty() && self.alarm.lifts.is_empty()
     }
 
     /// The digest of the book: every pending commit and every solved canary in
@@ -912,12 +967,30 @@ impl CanaryBook {
             solved.extend_from_slice(claim.claimer.as_bytes());
             solved.extend_from_slice(&claim.accepted_height.to_le_bytes());
         }
+        if self.alarm.lifts.is_empty() {
+            return hash_fields_bytes(&[
+                b"BDLM_CANARY_STATE_V1",
+                &(self.pending.len() as u64).to_le_bytes(),
+                &pending,
+                &(self.alarm.solved.len() as u64).to_le_bytes(),
+                &solved,
+            ]);
+        }
+        // A lifted book commits its lifts too. A book that was never lifted
+        // keeps the digest it always had.
+        let mut lifts = Vec::with_capacity(self.alarm.lifts.len() * 9);
+        for (level, height) in &self.alarm.lifts {
+            lifts.push(level.code());
+            lifts.extend_from_slice(&height.to_le_bytes());
+        }
         hash_fields_bytes(&[
             b"BDLM_CANARY_STATE_V1",
             &(self.pending.len() as u64).to_le_bytes(),
             &pending,
             &(self.alarm.solved.len() as u64).to_le_bytes(),
             &solved,
+            &(self.alarm.lifts.len() as u64).to_le_bytes(),
+            &lifts,
         ])
     }
 }
@@ -931,6 +1004,9 @@ struct CanaryBookWire {
     pending: Vec<([u8; 32], [u8; 32], u64)>,
     /// `(canary code, commit height, claimer, accepted height)`.
     solved: Vec<(u8, u64, [u8; 32], u64)>,
+    /// `(level code, height)` of every lift, in adoption order.
+    #[serde(default)]
+    lifts: Vec<(u8, u64)>,
 }
 
 impl Serialize for CanaryBook {
@@ -954,6 +1030,12 @@ impl Serialize for CanaryBook {
                     )
                 })
                 .collect(),
+            lifts: self
+                .alarm
+                .lifts
+                .iter()
+                .map(|(level, height)| (level.code(), *height))
+                .collect(),
         }
         .serialize(serializer)
     }
@@ -971,17 +1053,34 @@ impl<'de> Deserialize<'de> for CanaryBook {
         for (claimer, commitment, height) in wire.pending {
             book.pending.insert((claimer, commitment), height);
         }
+        // Replay solves and lifts in height order; a lift adopted at the
+        // height a canary was solved comes after it. The solved map keeps
+        // its key order whatever the replay order is.
+        let mut events: Vec<(u64, u8, Option<(CanaryId, CanaryClaim)>, Option<AlarmLevel>)> =
+            Vec::with_capacity(wire.solved.len() + wire.lifts.len());
         for (code, commit_height, claimer, accepted_height) in wire.solved {
             let id = CanaryId::from_code(code)
                 .ok_or_else(|| serde::de::Error::custom("unknown canary code"))?;
-            book.alarm.apply(
-                id,
-                CanaryClaim {
-                    commit_height,
-                    claimer: Address(claimer),
-                    accepted_height,
-                },
-            );
+            let claim = CanaryClaim {
+                commit_height,
+                claimer: Address(claimer),
+                accepted_height,
+            };
+            events.push((accepted_height, 0, Some((id, claim)), None));
+        }
+        for (code, height) in wire.lifts {
+            let level = AlarmLevel::from_code(code)
+                .ok_or_else(|| serde::de::Error::custom("unknown alarm level code"))?;
+            events.push((height, 1, None, Some(level)));
+        }
+        events.sort_by_key(|(height, order, _, _)| (*height, *order));
+        for (height, _, solved, lift) in events {
+            if let Some((id, claim)) = solved {
+                book.alarm.apply(id, claim);
+            }
+            if let Some(level) = lift {
+                book.lift(level, height).map_err(serde::de::Error::custom)?;
+            }
         }
         Ok(book)
     }
@@ -993,6 +1092,45 @@ mod tests {
 
     fn addr(n: u8) -> Address {
         Address([n; 32])
+    }
+
+    #[test]
+    fn only_a_lift_to_a_lower_level_lowers_the_alarm_and_it_survives_a_restart() {
+        let mut book = CanaryBook::new();
+        let claim = |at: u64| CanaryClaim {
+            commit_height: at,
+            claimer: addr(1),
+            accepted_height: at + 1,
+        };
+        book.force_solved(CanaryId::EccK1, claim(10));
+        let unlifted = book.state_root();
+        assert!(book.lift(AlarmLevel::Isolate, 20).is_err());
+        assert_eq!(book.state_root(), unlifted, "a refused lift writes nothing");
+        book.lift(AlarmLevel::Watch, 20).expect("a lower level");
+        assert_eq!(book.alarm().level(), AlarmLevel::Watch);
+        assert!(book.lift(AlarmLevel::Restrict, 21).is_err());
+        assert_ne!(book.state_root(), unlifted, "the lift is committed");
+
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Watch);
+        assert_eq!(restored.state_root(), book.state_root());
+
+        // A canary solved after the lift raises the alarm again.
+        book.force_solved(CanaryId::EccR1, claim(30));
+        assert_eq!(book.alarm().level(), AlarmLevel::Isolate);
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Isolate);
+
+        // A book that never lifted keeps its old wire form and digest.
+        let mut plain = CanaryBook::new();
+        plain.force_solved(CanaryId::EccK1, claim(10));
+        let wire = serde_json::to_string(&plain).unwrap();
+        let without_lifts = wire.replace(",\"lifts\":[]", "");
+        assert_ne!(wire, without_lifts);
+        let old: CanaryBook = serde_json::from_str(&without_lifts).unwrap();
+        assert_eq!(old.state_root(), unlifted);
     }
 
     #[test]
