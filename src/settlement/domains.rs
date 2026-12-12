@@ -1223,6 +1223,17 @@ impl CommitmentAttestation {
     /// finality profile derivation without loosening [`Self::for_domain`].
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &FinalityProof) -> Self {
+        // Raw bytes are refused by every adapter and bind no commitment
+        // field, whatever the domain's kind would otherwise attest.
+        if matches!(proof, FinalityProof::Raw(_)) {
+            return Self {
+                state_root: false,
+                tx_root: false,
+                event_root: false,
+                parent: false,
+                hub_echo: false,
+            };
+        }
         match (&domain.kind, proof) {
             (ConsensusKind::Dag, FinalityProof::Dag { .. } | FinalityProof::DagPq { .. })
             | (ConsensusKind::Poh, FinalityProof::Poh { .. } | FinalityProof::PohPq { .. })
@@ -6541,6 +6552,17 @@ mod tests {
     /// different blocks at one height freeze the domain whichever lands
     /// first, the same commitment twice is idempotent, and a passed height
     /// cannot be rewritten.
+    #[test]
+    fn a_raw_proof_attests_nothing_whatever_the_domain_kind() {
+        let mut domain = default_domain(777, ConsensusKind::Dag, 7777, "dag-v1", 1);
+        for kind in [ConsensusKind::Dag, ConsensusKind::PoW, ConsensusKind::PoA] {
+            domain.kind = kind;
+            let att = CommitmentAttestation::for_proof(&domain, &FinalityProof::Raw(vec![1, 2, 3]));
+            assert!(!att.state_root && !att.tx_root && !att.event_root && !att.parent);
+            assert!(!att.hub_echo);
+        }
+    }
+
     #[test]
     fn accept_commitment_answers_the_same_in_both_arrival_orders() {
         #[derive(Debug, PartialEq)]

@@ -192,6 +192,11 @@ impl FinalityGuarantee {
         proof: &crate::domain::FinalityProof,
         pq_enforced: bool,
     ) -> Self {
+        // Raw bytes are refused by every adapter and bind nothing: the
+        // guarantee is the empty one, whatever the domain's kind.
+        if matches!(proof, crate::domain::FinalityProof::Raw(_)) {
+            return Self::no_observed_backing();
+        }
         if matches!(proof, crate::domain::FinalityProof::AggregatedProg { .. }) {
             let allowlisted = !domain.zk_program_allowlist.is_empty();
             return Self {
@@ -3501,6 +3506,28 @@ mod external_backing_tests {
     /// The rule that makes the two halves one: the observed backing may only
     /// ever REDUCE the promised bound. A backing stronger than the
     /// registration promised must not inflate it.
+    #[test]
+    fn a_raw_finality_proof_carries_no_guarantee() {
+        let mut domain = crate::domain::plugin::default_domain(
+            99,
+            crate::domain::types::ConsensusKind::PoS,
+            9_999,
+            "native-pos-v1",
+            1,
+        );
+        domain.validator_set_hash = [0xAA; 32];
+        let g = FinalityGuarantee::for_proof(
+            &domain,
+            &crate::domain::FinalityProof::Raw(vec![1, 2, 3]),
+            true,
+        );
+        assert_eq!(g.fault_tolerance_bps, 0);
+        assert!(!g.slashable_backing);
+        assert!(!g.attestation.binds_every_commitment());
+        assert!(!g.attestation.state_root);
+        assert!(!g.admits_cross_domain_value());
+    }
+
     #[test]
     fn a_validity_proof_does_not_bind_roots_the_registration_never_declared() {
         // A header-chain registration declares the transaction root and the
