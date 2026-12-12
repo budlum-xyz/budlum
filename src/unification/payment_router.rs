@@ -682,8 +682,14 @@ impl UniversalPaymentRouter {
         verify_receipt_settles_intent(&receipt, intent)?;
         // Pre-validate cumulative debits per balance index AND cumulative quote
         // liquidity draws before mutating any state (atomic rollback guarantee).
-        let quotes_by_id: BTreeMap<Hash32, &LiquidityQuote> =
-            quotes.iter().map(|q| (q.quote_id, q)).collect();
+        let mut quotes_by_id: BTreeMap<Hash32, &LiquidityQuote> = BTreeMap::new();
+        for q in quotes {
+            if quotes_by_id.insert(q.quote_id, q).is_some() {
+                return Err(PaymentError::InvalidIntent(String::from(
+                    "duplicate quote_id in settlement quote set",
+                )));
+            }
+        }
         let mut provisional_quotes: BTreeMap<Hash32, u128> = BTreeMap::new();
         let mut new_quote_entries = 0usize;
         let mut cumulative_debits: BTreeMap<usize, u128> = BTreeMap::new();
@@ -1462,13 +1468,57 @@ pub fn verify_split_tender_supply_conservation(
     delivered_total_value: u128,
     total_fees: u128,
 ) -> Result<(), PaymentError> {
-    let legs_delivered = receipt.legs.iter().try_fold(0u128, |acc, leg| {
-        acc.checked_add(leg.target_delivered)
-            .ok_or(PaymentError::ArithmeticOverflow)
-    })?;
+    if receipt.legs.is_empty() || receipt.legs.len() > MAX_SPLIT_TENDER_LEGS {
+        return Err(PaymentError::InvalidIntent(format!(
+            "split-tender receipt leg count ({}) must be within 1..={MAX_SPLIT_TENDER_LEGS}",
+            receipt.legs.len()
+        )));
+    }
+    if receipt.target_amount_delivered == 0 {
+        return Err(PaymentError::InvalidIntent(String::from(
+            "split-tender receipt target_amount_delivered must be non-zero",
+        )));
+    }
+    let mut legs_delivered = 0u128;
+    for leg in &receipt.legs {
+        if leg.source_debited == 0 || leg.target_delivered == 0 {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "split-tender leg source_debited and target_delivered must be non-zero",
+            )));
+        }
+        if leg.fee_bps > MAX_SLIPPAGE_BPS {
+            return Err(PaymentError::InvalidIntent(format!(
+                "split-tender leg fee_bps ({}) exceeds MAX_SLIPPAGE_BPS ({MAX_SLIPPAGE_BPS})",
+                leg.fee_bps
+            )));
+        }
+        let shape_ok = if leg.direct_same_domain {
+            leg.quote_id.is_none()
+                && leg.fee_bps == 0
+                && leg.source_domain == receipt.target_domain
+                && leg.source_asset_id == receipt.target_asset_id
+                && leg.source_debited == leg.target_delivered
+        } else {
+            matches!(leg.quote_id, Some(qid) if qid != [0u8; 32])
+        };
+        if !shape_ok {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "a direct leg moves the target asset one to one with no quote or fee; a quoted leg names a non-zero quote",
+            )));
+        }
+        legs_delivered = legs_delivered
+            .checked_add(leg.target_delivered)
+            .ok_or(PaymentError::ArithmeticOverflow)?;
+    }
     if legs_delivered != receipt.target_amount_delivered {
         return Err(PaymentError::InvalidIntent(format!(
             "split-tender leg sum ({legs_delivered}) disagrees with receipt target_amount_delivered ({})",
+            receipt.target_amount_delivered
+        )));
+    }
+    if delivered_total_value != receipt.target_amount_delivered {
+        return Err(PaymentError::InvalidIntent(format!(
+            "delivered_total_value ({delivered_total_value}) disagrees with receipt target_amount_delivered ({})",
             receipt.target_amount_delivered
         )));
     }
@@ -2929,6 +2979,29 @@ mod tests {
         assert!(
             verify_leg_against_target(&feeless, Some(&quote), 1, [0x01; 32], 100, 1_500).is_err()
         );
+
+        // The predicate also refuses receipts whose shape cannot be a real
+        // settlement: no legs, a zero amount, a direct leg that charges a fee,
+        // a quoted leg without a quote, or a delivered total that is not the
+        // receipt's.
+        let mut empty = receipt.clone();
+        empty.legs.clear();
+        assert!(verify_split_tender_supply_conservation(&empty, 0, 0, 0).is_err());
+        let mut zero_leg = receipt.clone();
+        zero_leg.legs[0].source_debited = 0;
+        assert!(verify_split_tender_supply_conservation(&zero_leg, 400, 400, 0).is_err());
+        let mut unquoted = receipt.clone();
+        unquoted.legs[0].quote_id = None;
+        assert!(verify_split_tender_supply_conservation(&unquoted, 400, 400, 0).is_err());
+        let mut zero_quote = receipt.clone();
+        zero_quote.legs[0].quote_id = Some([0u8; 32]);
+        assert!(verify_split_tender_supply_conservation(&zero_quote, 400, 400, 0).is_err());
+        let mut direct_with_fee = receipt.clone();
+        direct_with_fee.legs[0].direct_same_domain = true;
+        direct_with_fee.legs[0].quote_id = None;
+        direct_with_fee.legs[0].fee_bps = 10;
+        assert!(verify_split_tender_supply_conservation(&direct_with_fee, 400, 400, 0).is_err());
+        assert!(verify_split_tender_supply_conservation(&receipt, 401, 401, 0).is_err());
 
         // A fee, source identity, or target identity that differs from the
         // quote is refused as well.
