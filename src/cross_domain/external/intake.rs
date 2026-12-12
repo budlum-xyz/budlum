@@ -5299,7 +5299,7 @@ pub(crate) mod variant_table {
                         vote_account: h(1),
                         stake_lamports: 10,
                         ed25519_pubkey: h(2),
-                        pq_pubkey: vec![0x01],
+                        pq_pubkey: Vec::new(),
                     }],
                 }),
             },
@@ -7132,7 +7132,7 @@ mod tests {
                 10,
                 [0x31; 32],
                 std::slice::from_ref(&v1),
-                &[v2],
+                std::slice::from_ref(&v2),
             ),
             declared_height: 9,
             declared_root: [0x21; 32],
@@ -7161,12 +7161,15 @@ mod tests {
                 .submit_evidence(&ffg_raw, None)
                 .expect("submit")
                 .height,
-            10
+            // The source checkpoint is the one the two links finalise.
+            9
         );
-        let outer_v = sign_ffg(7, [0x17; 32], 10, [0x98; 32]);
+        // Both votes fall in the committee's own epochs (pinned for 10):
+        // 7 -> 11 surrounds 9 -> 10.
+        let outer_v = sign_ffg(7, [0x17; 32], 11, [0x98; 32]);
         let casper_proof = FfgEquivocationProof {
             vote_a: outer_v,
-            vote_b: v1,
+            vote_b: v2,
         };
         intake
             .adjudicate_casper_ffg_equivocation(&ffg_key, &casper_proof)

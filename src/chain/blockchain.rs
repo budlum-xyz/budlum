@@ -13624,7 +13624,14 @@ mod tests {
             v.bls_public_key = bls.public_key.clone();
             v.pop_signature =
                 bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &voter_id);
+            // A lane key makes the voter consensus-ready, so the round's
+            // snapshot holds it and a replayed vote reaches the aggregator.
+            v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test(voter_id.0, 5)
+                .expect("lane signer")
+                .key()
+                .to_bytes();
             v.active = true;
+            assert!(v.is_consensus_ready());
         }
         bls
     }

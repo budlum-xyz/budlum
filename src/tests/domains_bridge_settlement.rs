@@ -533,8 +533,10 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             ))
             .expect("insert committed tip");
     }
-    // Lock-and-mint opens for the source once its ceiling is installed.
+    // Lock-and-mint opens once both ends carry a ceiling: a strict guard
+    // refuses value into a target domain it holds no record for.
     crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, SOURCE);
+    crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, TARGET);
 
     let asset = AssetId::for_domain(SOURCE, &[0x77; 32]);
     let relayer = addr(0x43);
@@ -823,8 +825,24 @@ fn relay_proof_rolls_back_ledger_on_supply_ceiling_refusal() {
         );
         d.operator = Some(op);
         d.bridge_enabled = true;
+        // The claimed tip carries its commitment, so the finality
+        // certificate binds it and the refusal comes from the credit.
+        let tip_hash = [0xC0 | u8::try_from(id).unwrap_or(0x0F); 32];
         d.last_committed_height = 50;
+        d.last_committed_hash = tip_hash;
         state.settlement.domains.register(d).expect("register");
+        state
+            .settlement
+            .commitments
+            .insert(make_commitment(
+                id,
+                50,
+                1,
+                tip_hash,
+                [0xC5; 32],
+                ConsensusKind::PoW,
+            ))
+            .expect("insert committed tip");
     }
     let asset = AssetId([0x62; 32]);
     register_asset(&mut state, asset, 1).expect("asset");

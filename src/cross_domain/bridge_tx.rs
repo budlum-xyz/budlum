@@ -2002,7 +2002,8 @@ mod tests {
             })),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("message id is invalid"), "{err}");
+        // The message door refuses it before the bridge looks at the id.
+        assert!(err.to_string().contains("does not match its id"), "{err}");
         assert_eq!(state.get_balance(&recipient), 0);
     }
 

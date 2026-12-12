@@ -6775,22 +6775,23 @@ mod redelegation_and_claim_tests {
         state.add_validator(addr(2), 1_000);
         state.add_balance(&addr(9), 500);
         state
-            .delegate_to_validator(&addr(9), &addr(1), 200)
+            .delegate_to_validator(&addr(9), &addr(1), 300)
             .unwrap();
 
         state
             .redelegate_to_validator(&addr(9), &addr(1), &addr(2), 150)
             .unwrap();
 
-        assert_eq!(state.registry.delegated_amount(addr(9), addr(1)), 50);
+        // The 150 left behind clears the delegation floor of 100.
+        assert_eq!(state.registry.delegated_amount(addr(9), addr(1)), 150);
         assert_eq!(state.registry.delegated_amount(addr(9), addr(2)), 150);
         // Delegated weight counts inside the validator's stake - see the
-        // target below - so the source keeps the 50 still delegated to it:
-        // 1_000 of its own plus 200 delegated, less the 150 that moved.
-        assert_eq!(state.get_validator(&addr(1)).unwrap().stake, 1_050);
+        // target below - so the source keeps the 150 still delegated to it:
+        // 1_000 of its own plus 300 delegated, less the 150 that moved.
+        assert_eq!(state.get_validator(&addr(1)).unwrap().stake, 1_150);
         assert_eq!(state.get_validator(&addr(2)).unwrap().stake, 1_150);
         // no liquid balance moves: redelegation is a position move
-        assert_eq!(state.get_balance(&addr(9)), 300);
+        assert_eq!(state.get_balance(&addr(9)), 200);
     }
 
     #[test]

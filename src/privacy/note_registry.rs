@@ -934,11 +934,19 @@ mod h3_tests {
         let mut r = L1NoteRegistry::new();
         let reserve_line = MAX_LIVE_COMMITMENTS - NEWCOMER_RESERVED_COMMITMENTS;
         let reserve = NEWCOMER_RESERVED_COMMITMENTS;
-        let repeat = Address::from([0x01; 32]);
+        // Repeat accounts each hold half their quota, so the per-owner cap
+        // never fires and the only line in play is the reserve line.
+        let rows_per_owner = (MAX_LIVE_COMMITMENTS_PER_OWNER / 2) as u64;
+        let owner_of = |i: u64| {
+            let mut bytes = [0x01u8; 32];
+            bytes[..8].copy_from_slice(&(i / rows_per_owner).to_be_bytes());
+            Address::from(bytes)
+        };
+        let repeat = owner_of(0);
         for i in 0..reserve_line as u64 {
             let c = budlum_note_packing::hash_from_field(i + 1);
             r.live_commitments.insert(c);
-            r.note_owners.insert(hex::encode(c), repeat);
+            r.note_owners.insert(hex::encode(c), owner_of(i));
         }
         assert_eq!(r.live_count(), reserve_line);
         // The line holds: a repeat account already at its cap is refused by
