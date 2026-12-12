@@ -190,18 +190,20 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
                 "external adapter has no pinned trust anchor".to_string(),
             ));
         }
-        let evidence = decode_external_evidence(proof)?;
-        if known_family.is_none() {
-            if matches!(
+        // The trust model is the adapter's own declaration too: refused
+        // before a single peer-supplied byte is decoded.
+        if known_family.is_none()
+            && matches!(
                 descriptor.trust_model,
                 crate::cross_domain::external::spec::TrustModel::TrustedParty
-            ) {
-                return Ok(FinalityStatus::Rejected(
-                    "external adapter declares TrustModel::TrustedParty, which cannot finalize a domain commitment"
-                        .to_string(),
-                ));
-            }
+            )
+        {
+            return Ok(FinalityStatus::Rejected(
+                "external adapter declares TrustModel::TrustedParty, which cannot finalize a domain commitment"
+                    .to_string(),
+            ));
         }
+        let evidence = decode_external_evidence(proof)?;
         let mut seen = CryptoFacts::new();
         let attestation = self
             .adapter
@@ -520,6 +522,40 @@ mod tests {
             domain,
             commitment,
         )
+    }
+
+    /// A refusal the adapter's own declarations decide comes before the
+    /// peer-supplied carrier is decoded: undecodable bytes still read as
+    /// that refusal, not as a decoding error.
+    fn assert_refused_before_carrier_decode(
+        adapter: Box<dyn ExternalFinalityAdapter>,
+        expected_reason: &str,
+    ) {
+        let (_, domain, mut commitment) = fixture();
+        let proof = FinalityProof::Raw(vec![0xde, 0xad, 0xbe, 0xef]);
+        commitment.finality_proof_hash = crate::domain::hash_finality_proof(&proof).unwrap();
+        let bridge = ExternalDomainFinalityBridge::new(adapter, VerificationPolicy::proven(100));
+        let result = bridge.verify_finality(&domain, &commitment, &proof);
+        assert!(
+            matches!(&result, Ok(FinalityStatus::Rejected(reason)) if reason.contains(expected_reason)),
+            "a declaration-only refusal must precede carrier decoding: {result:?}"
+        );
+    }
+
+    #[test]
+    fn an_unpinned_custom_adapter_is_refused_before_carrier_decode() {
+        let (adapter, _, _) = fixture();
+        assert_refused_before_carrier_decode(
+            Box::new(ImplicitAnchorAdapter(adapter)),
+            "no pinned trust anchor",
+        );
+    }
+
+    #[test]
+    fn a_trusted_party_adapter_is_refused_before_carrier_decode() {
+        let (mut adapter, _, _) = fixture();
+        adapter.descriptor.trust_model = TrustModel::TrustedParty;
+        assert_refused_before_carrier_decode(Box::new(adapter), "TrustModel::TrustedParty");
     }
 
     #[test]
