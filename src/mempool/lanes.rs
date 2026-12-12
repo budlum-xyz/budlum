@@ -408,8 +408,10 @@ impl MultiLaneMempool {
         block_bgu_budget: u64,
         now_unix_s: Option<u64>,
     ) -> Vec<LaneEntry> {
-        let mut ordered_queues: BTreeMap<(LaneKind, [u8; 32], u64), Vec<(u64, LaneEntry)>> =
-            BTreeMap::new();
+        // Keyed by `(lane, sender, isolator)`; each queue holds its entries
+        // with their nonce or sequence.
+        type QueueKey = (LaneKind, [u8; 32], u64);
+        let mut ordered_queues: BTreeMap<QueueKey, Vec<(u64, LaneEntry)>> = BTreeMap::new();
         let mut ready_queues: Vec<VecDeque<LaneEntry>> = Vec::new();
         for lane in self.lanes.values() {
             for entry in lane.entries.values() {
@@ -499,10 +501,16 @@ impl MultiLaneMempool {
             let Some((best_idx, _, _)) = best else {
                 break;
             };
-            if let Some(entry) = ready_queues[best_idx].pop_front() {
-                used_bgu = used_bgu.saturating_add(entry.gas_limit_bgu);
-                picked.push(entry);
-            }
+            // The frontier walk found a head at `best_idx`; an absent queue
+            // or head ends the selection instead of looping on it.
+            let Some(entry) = ready_queues
+                .get_mut(best_idx)
+                .and_then(std::collections::VecDeque::pop_front)
+            else {
+                break;
+            };
+            used_bgu = used_bgu.saturating_add(entry.gas_limit_bgu);
+            picked.push(entry);
         }
         picked
     }

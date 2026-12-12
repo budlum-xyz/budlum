@@ -353,7 +353,7 @@ impl DomainCommitmentRegistry {
             crate::settlement::commitment_tree::merkle_odd_promote_hash,
         )?;
         Some(CommitmentInclusionProof {
-            leaf: leaves[index],
+            leaf: *leaves.get(index)?,
             index: u64::try_from(index).ok()?,
             siblings,
         })
