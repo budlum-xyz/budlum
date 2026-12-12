@@ -2013,6 +2013,10 @@ pub(crate) fn spv_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::finality_proof_model::{
+        DepthClass, ExternalShapeError, FinalityProofShape, QuorumClass, TrustAnchor,
+        BINDS_BLOCK_HASH, BINDS_HEIGHT, BINDS_STATE_ROOT, BINDS_TIMESTAMP, BINDS_TX_ROOT,
+    };
 
     /// Real Bitcoin mainnet headers 0..=6, fetched from a public block
     /// explorer and pinned here as hex so the suite stays offline and
@@ -2175,6 +2179,33 @@ mod tests {
         );
         assert_eq!(attestation.time_unit, TimeUnit::UnixSeconds);
         assert_eq!(attestation.evidence_digest, evidence.digest());
+
+        // The verified SPV output exposes its canonical proof shape: a
+        // work-weighted chain from a pinned checkpoint, counted in
+        // confirmations, binding the header's height, roots, time and hash.
+        let shape =
+            FinalityProofShape::from_external_attestation(&adapter.descriptor(), &attestation)
+                .expect("a verified SPV attestation has a canonical proof shape");
+        assert_eq!(
+            shape,
+            FinalityProofShape {
+                binds: BINDS_HEIGHT
+                    | BINDS_STATE_ROOT
+                    | BINDS_TIMESTAMP
+                    | BINDS_BLOCK_HASH
+                    | BINDS_TX_ROOT,
+                quorum: QuorumClass::WorkWeighted,
+                trust_anchor: TrustAnchor::TrustedCheckpoint,
+                depth: DepthClass::Confirmations,
+            }
+        );
+        // Authority backing contradicts a proof-of-work family.
+        let mut wrong_backing = attestation.clone();
+        wrong_backing.security = SecurityBacking::Authority { count: 1 };
+        assert!(matches!(
+            FinalityProofShape::from_external_attestation(&adapter.descriptor(), &wrong_backing),
+            Err(ExternalShapeError::SecurityBackingMismatch { .. })
+        ));
     }
 
     /// STRX consistency gate: a caller that demands slashable backing is

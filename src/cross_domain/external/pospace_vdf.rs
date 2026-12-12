@@ -1088,6 +1088,11 @@ mod tests {
         );
 
         let att = adapter.verify(&raw, &policy).unwrap();
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.height, 101);
         assert_eq!(att.finalized_at, 104);
         assert!(matches!(att.security, SecurityBacking::Work { .. }));
