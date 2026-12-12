@@ -185,8 +185,8 @@ pub struct DeviceProbe {
 impl DeviceProbe {
     /// A device whose probe came back empty is not a usable staging device.
     #[must_use]
-    pub const fn is_usable(&self) -> bool {
-        self.measured_kib_s > 0
+    pub fn is_usable(&self) -> bool {
+        self.measured_kib_s > 0 && self.device.id != [0u8; 32]
     }
 
     /// The weight a stripe plan should use for this device: the measured
@@ -359,6 +359,22 @@ mod staging_tests {
         assert_eq!(
             stripe_plan(1000, &[dev(0, 100), dev(1, 100)]),
             Err(StripeError::ZeroDeviceId)
+        );
+    }
+
+    #[test]
+    fn all_zero_device_id_is_refused_in_stripe_plan_and_probe() {
+        assert!(
+            stripe_plan(1024, &[dev(0, 100), dev(1, 100)]).is_err(),
+            "all-zero StorageDevice id must be refused"
+        );
+        let zero_probe = DeviceProbe {
+            device: dev(0, 100),
+            measured_kib_s: 6400,
+        };
+        assert!(
+            !zero_probe.is_usable(),
+            "probe for all-zero device id must not be usable"
         );
     }
 }

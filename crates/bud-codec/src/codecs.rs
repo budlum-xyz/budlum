@@ -300,6 +300,13 @@ mod range_coder {
             out.push(val);
             prev = val;
         }
+        // The decoder has now read every byte the encoder wrote, its final
+        // flush included; anything after it is a second encoding.
+        if pos != payload.len() {
+            return Err(CodecError::Malformed(String::from(
+                "trailing bytes after the Codec 8 stream",
+            )));
+        }
         Ok(out)
     }
 }
@@ -957,6 +964,21 @@ mod tests {
         ));
         assert!(matches!(
             columnar_lines_decode(&[1, 0], b'\n', 2),
+            Err(CodecError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_context_mix_stream_refuses_trailing_bytes() {
+        let text = b"alpha beta gamma\ndelta epsilon zeta\nalpha beta gamma\n";
+        let mut encoded = encode_codec(CONTEXT_MIX, text).unwrap();
+        assert_eq!(
+            decode_codec(CONTEXT_MIX, &encoded, text.len() as u64).unwrap(),
+            text.to_vec()
+        );
+        encoded.push(0xAA);
+        assert!(matches!(
+            decode_codec(CONTEXT_MIX, &encoded, text.len() as u64),
             Err(CodecError::Malformed(_))
         ));
     }
