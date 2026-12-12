@@ -264,7 +264,8 @@ pub use nipopow::{
 pub use ouroboros_mithril::{
     mithril_certificate_message, mithril_threshold, praos_vote_message, proof_of_equivocation,
     EpochSigner, EpochStake, MithrilEvidence, MithrilSignature, OuroborosMithrilAdapter,
-    PraosEquivocationProof, PraosSlotProof, EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
+    PinnedPraosEpochs, PraosEquivocationProof, PraosSlotProof,
+    EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
 };
 pub use pospace_vdf::{
     verify_double_signage_equivocation, PinnedPoSpaceAnchor, PoSpaceEquivocationProof,

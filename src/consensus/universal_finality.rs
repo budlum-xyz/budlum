@@ -888,6 +888,239 @@ impl FinalityGuarantee {
                     },
                 }
             }
+            // Tags 21..28: families whose verifier existed before a
+            // registration could reach it. Each profile is read off that
+            // family's own verifier, and every one collapses to zero
+            // tolerance, no bound root and no slashable backing without its
+            // pin: an unpinned spec is refused at the door, and the declared
+            // ceiling must not promise more than the refusal allows. None of
+            // them binds an event root: their proofs commit to a block or a
+            // state, never to an event.
+            AdapterSpec::AuxPowPop { pinned, .. } => {
+                // Merged mining: the work is the parent chain's, so the
+                // reversibility is probabilistic and the depth is the pinned
+                // confirmation count.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.aux_chain_id >= 1
+                        && p.trusted_parent_hash != [0u8; 32]
+                        && p.min_confirmations >= 1
+                        && p.max_target_bits != 0
+                });
+                let confirmations = pinned
+                    .as_ref()
+                    .filter(|_| sealed)
+                    .map_or(0, |p| p.min_confirmations);
+                Self {
+                    reversibility: FinalityReversibility::ProbabilisticWork { confirmations },
+                    quantum_posture: if sealed {
+                        QuantumClass::Hash
+                    } else {
+                        QuantumClass::Classical
+                    },
+                    attestation: CommitmentAttestation {
+                        state_root: false,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    // Budlum cannot slash a parent chain's miners.
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { POW_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::BasedPreconf { pinned, .. } => {
+                // A preconfirmation is a promise backed by the proposer's
+                // bond: economic, and slashable only when the FOCIL inclusion
+                // list is required, because that is what makes a dropped
+                // promise attributable.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.l1_chain_id != 0
+                        && p.require_focil
+                        && committee_is_sound(
+                            p.members
+                                .iter()
+                                .map(|m| (&m.ed25519_pubkey, m.voting_weight)),
+                        )
+                });
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: false,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: sealed,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::MinaSuccinctRecursive { pinned, .. } => {
+                // A recursive proof carries its own validity: the ceiling is
+                // the validity-proof bound and the posture is hash-based.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.genesis_state_hash != [0u8; 32]
+                        && p.step_program_hash != [0u8; 32]
+                        && p.aggregator_ed25519_pubkey != [0u8; 32]
+                        && p.slots_per_epoch > 0
+                });
+                Self {
+                    reversibility: if sealed {
+                        FinalityReversibility::CryptographicValidity
+                    } else {
+                        FinalityReversibility::ProbabilisticWork { confirmations: 0 }
+                    },
+                    quantum_posture: if sealed {
+                        QuantumClass::Hash
+                    } else {
+                        QuantumClass::Classical
+                    },
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: false,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed {
+                        VALIDITY_PROOF_FAULT_TOLERANCE_BPS
+                    } else {
+                        0
+                    },
+                }
+            }
+            AdapterSpec::OuroborosMithril { pinned, .. } => {
+                // Praos decides the leader, Mithril certifies the stake
+                // distribution: the backing is stake, and Cardano slashes
+                // nothing, so the guarantee is a stake quorum without a bond.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.chain_id != 0
+                        && p.epochs.iter().any(|e| {
+                            !e.signers.is_empty()
+                                && e.signers.iter().all(|s| s.stake > 0)
+                                && e.total().is_ok()
+                        })
+                });
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: false,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::RestakingAvs { pinned, .. } => {
+                // Restaked collateral is slashable by construction. The pin
+                // must carry an effective stake floor and operators, or there
+                // is no bond to lose.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.min_effective_restaked_stake > 0
+                        && !p.restaked_operators.is_empty()
+                        && committee_is_sound(
+                            p.native_validators
+                                .iter()
+                                .map(|m| (&m.ed25519_pubkey, m.stake_weight)),
+                        )
+                });
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: false,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: sealed,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::SimplexBft { pinned, .. } => {
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    committee_is_sound(
+                        p.validators
+                            .iter()
+                            .map(|v| (&v.ed25519_pubkey, v.stake_weight)),
+                    )
+                });
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    // A foreign committee Budlum holds no bond over.
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::StellarScp { pinned, .. } => {
+                // Federated agreement has no global stake: safety comes from
+                // overlapping quorum slices. A bonded slash escrow is the one
+                // thing that makes an SCP tier economically backed.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    !p.nodes.is_empty() && !p.network_passphrase.trim().is_empty()
+                });
+                let bonded = sealed && pinned.as_ref().is_some_and(|p| p.has_bonded_slash_escrow);
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: false,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: bonded,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
+            AdapterSpec::TonCatchainBft { pinned, .. } => {
+                // A masterchain key block pins the validator set for a window
+                // of unix time; an inverted or empty window is not a pin.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.utime_until > p.utime_since
+                        && committee_is_sound(
+                            p.validators.iter().map(|v| (&v.ed25519_pubkey, v.weight)),
+                        )
+                });
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
         }
     }
 
@@ -1115,6 +1348,27 @@ impl FinalityGuarantee {
             self.fault_tolerance_bps
         )
     }
+}
+
+/// Whether a pinned classical committee can carry a quorum at all.
+///
+/// Sound means non-empty, every key non-zero and distinct, every weight
+/// non-zero, and a total that does not overflow. A committee that fails any
+/// of these has no quorum to tolerate faults with, so the declared ceiling
+/// built on it collapses to zero.
+fn committee_is_sound<'a>(members: impl Iterator<Item = (&'a [u8; 32], u64)>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u128;
+    for (key, weight) in members {
+        if *key == [0u8; 32] || weight == 0 || !seen.insert(*key) {
+            return false;
+        }
+        let Some(next) = total.checked_add(u128::from(weight)) else {
+            return false;
+        };
+        total = next;
+    }
+    !seen.is_empty() && total > 0
 }
 
 /// Validate a pinned external quorum committee: non-empty, bounded non-zero
@@ -3971,5 +4225,199 @@ mod external_backing_tests {
             row(Some(0)).row_digest(),
             "no registered set is not group zero"
         );
+    }
+
+    /// No variant declares fault tolerance, slashable backing or value
+    /// authority without its pin: an unpinned spec is refused at the door,
+    /// and the declared ceiling must not promise more than that refusal.
+    #[test]
+    fn every_unpinned_variant_declares_no_fault_tolerance() {
+        use crate::cross_domain::external::intake::variant_table;
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let guarantee = FinalityGuarantee::for_external_spec_declared(&spec);
+            assert_eq!(
+                guarantee.fault_tolerance_bps, 0,
+                "{name}: tolerance without a pin"
+            );
+            assert!(
+                !guarantee.slashable_backing,
+                "{name}: backing without a pin"
+            );
+            assert!(
+                !guarantee.attestation.event_root,
+                "{name}: event root without a pin"
+            );
+            assert!(
+                !guarantee.admits_cross_domain_value(),
+                "{name}: value authority without a pin"
+            );
+        }
+    }
+
+    /// The families appended after the original twenty-one each declare a
+    /// ceiling read off their own pin, and lose it when the pin degenerates.
+    #[test]
+    fn a_newly_reachable_family_declares_its_ceiling_from_its_pin() {
+        use crate::cross_domain::external::intake::variant_table;
+        use crate::cross_domain::external::AdapterSpec;
+
+        let appended: Vec<AdapterSpec> = variant_table::inline_pinned_family_specs()
+            .into_iter()
+            .filter(|spec| variant_table::declared_index(spec) >= 21)
+            .collect();
+        assert_eq!(appended.len(), 8, "one pinned fixture per appended family");
+        for spec in &appended {
+            let name = variant_table::variant_name(spec);
+            let guarantee = FinalityGuarantee::for_external_spec_declared(spec);
+            assert!(
+                guarantee.fault_tolerance_bps > 0,
+                "{name}: a sound pin declares no tolerance"
+            );
+            assert!(
+                !guarantee.attestation.event_root,
+                "{name}: binds an event root"
+            );
+            assert!(
+                matches!(
+                    guarantee.quantum_posture,
+                    QuantumClass::Classical | QuantumClass::Hash
+                ),
+                "{name}: a classical pin cannot claim a post-quantum signature posture"
+            );
+        }
+
+        // A zero-weight member leaves no quorum to tolerate faults with.
+        let mut degenerate = appended.clone();
+        for spec in &mut degenerate {
+            match spec {
+                AdapterSpec::BasedPreconf {
+                    pinned: Some(p), ..
+                } => p.members[0].voting_weight = 0,
+                AdapterSpec::RestakingAvs {
+                    pinned: Some(p), ..
+                } => {
+                    p.native_validators[0].stake_weight = 0;
+                }
+                AdapterSpec::SimplexBft {
+                    pinned: Some(p), ..
+                } => p.validators[0].stake_weight = 0,
+                AdapterSpec::TonCatchainBft {
+                    pinned: Some(p), ..
+                } => {
+                    p.utime_until = p.utime_since;
+                }
+                AdapterSpec::AuxPowPop {
+                    pinned: Some(p), ..
+                } => p.min_confirmations = 0,
+                AdapterSpec::MinaSuccinctRecursive {
+                    pinned: Some(p), ..
+                } => {
+                    p.step_program_hash = [0u8; 32];
+                }
+                AdapterSpec::OuroborosMithril {
+                    pinned: Some(p), ..
+                } => {
+                    p.epochs[0].signers[0].stake = 0;
+                }
+                AdapterSpec::StellarScp {
+                    pinned: Some(p), ..
+                } => p.nodes.clear(),
+                other => panic!("unexpected fixture {other:?}"),
+            }
+        }
+        for spec in &degenerate {
+            let name = variant_table::variant_name(spec);
+            let guarantee = FinalityGuarantee::for_external_spec_declared(spec);
+            assert_eq!(
+                guarantee.fault_tolerance_bps, 0,
+                "{name}: a degenerate pin keeps tolerance"
+            );
+            assert!(
+                !guarantee.slashable_backing,
+                "{name}: a degenerate pin keeps backing"
+            );
+        }
+
+        // A federated tier is economically backed only with a bonded escrow.
+        let stellar = appended
+            .iter()
+            .find(|s| matches!(s, AdapterSpec::StellarScp { .. }))
+            .expect("stellar fixture")
+            .clone();
+        assert!(!FinalityGuarantee::for_external_spec_declared(&stellar).slashable_backing);
+        let AdapterSpec::StellarScp {
+            network,
+            pinned: Some(mut tier),
+        } = stellar
+        else {
+            panic!("stellar fixture is pinned");
+        };
+        tier.has_bonded_slash_escrow = true;
+        let bonded = AdapterSpec::StellarScp {
+            network,
+            pinned: Some(tier),
+        };
+        assert!(FinalityGuarantee::for_external_spec_declared(&bonded).slashable_backing);
+    }
+
+    /// Which families may bind an event root, and therefore may reach
+    /// `admits_cross_domain_value`, is a value-authority boundary. Five
+    /// families sign a commitment that covers events: a chained-HotStuff QC,
+    /// a Bullshark certificate, a Mysticeti commitment, a BitVM2 disproof of
+    /// the executed program's outputs and a HoneyBadger ACS output. Every
+    /// other family commits to a block or a state, never to an event.
+    #[test]
+    fn only_named_families_bind_an_event_root() {
+        use crate::cross_domain::external::intake::variant_table;
+        use crate::cross_domain::external::AdapterSpec;
+        const EVENT_ROOT_BEARERS: [&str; 5] = [
+            "HotStuffQc",
+            "DagCertificate",
+            "MysticetiDag",
+            "BitVmCovenant",
+            "HoneyBadgerBft",
+        ];
+
+        let mut specs = variant_table::every_variant_unpinned();
+        specs.extend(variant_table::inline_pinned_family_specs());
+        specs.push(AdapterSpec::DagCertificate {
+            network: "dag".into(),
+            committee: Some(crate::cross_domain::external::PinnedDagCommittee {
+                epoch: 1,
+                members: vec![crate::cross_domain::external::DagBftValidator {
+                    ed25519_pubkey: [0x21; 32],
+                    voting_weight: 100,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+        });
+        specs.push(AdapterSpec::HotStuffQc {
+            network: "hotstuff".into(),
+            committee: Some(crate::cross_domain::external::PinnedHotStuffCommittee {
+                epoch: 1,
+                members: vec![crate::cross_domain::external::HotStuffValidator {
+                    ed25519_pubkey: [0x31; 32],
+                    voting_weight: 100,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+        });
+        let mut bearers = std::collections::BTreeSet::new();
+        for spec in &specs {
+            if FinalityGuarantee::for_external_spec_declared(spec)
+                .attestation
+                .event_root
+            {
+                bearers.insert(variant_table::variant_name(spec));
+            }
+        }
+        for bearer in &bearers {
+            assert!(
+                EVENT_ROOT_BEARERS.contains(bearer),
+                "{bearer} binds an event root without being named"
+            );
+        }
+        assert!(bearers.contains("HotStuffQc") && bearers.contains("DagCertificate"));
     }
 }

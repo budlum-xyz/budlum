@@ -2,11 +2,9 @@
 //! finality is a stake lottery plus a threshold certificate, and whose
 //! certificate is what a light client can actually check.
 //!
-//! WIRING: closed - this adapter is admitted by `super::selftest::admit` and
-//!   reached through `super::registry::ExternalDomainRegistry` once a
-//!   registration names `ouroboros_mithril::praos_adapter_id`; the dispatch
-//!   table that maps an incoming envelope to an adapter is `super::intake`'s,
-//!   and the entry there lands with the registry's Cardano domain record.
+//! WIRING: live - `super::intake::AdapterSpec::OuroborosMithril` carries a
+//!   [`PinnedPraosEpochs`] and builds this adapter from it; the intake admits
+//!   it through `super::selftest::admit` and the registry records the domain.
 //!
 //! # The two layers, and why both are here
 //!
@@ -217,6 +215,31 @@ impl EpochStake {
             .iter()
             .find(|signer| &signer.public_key == public_key)
             .map(|signer| signer.stake)
+    }
+}
+
+/// The governance pin of a Cardano domain: the chain it names and the stake
+/// distribution of every epoch it may certify.
+///
+/// This is what `AdapterSpec::OuroborosMithril` carries. The adapter reads
+/// stake only from here, never from the evidence, and an epoch that is not
+/// listed has no threshold to certify against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPraosEpochs {
+    /// The Cardano network magic the certificates are bound to.
+    pub chain_id: u64,
+    /// One pinned stake distribution per epoch.
+    pub epochs: Vec<EpochStake>,
+}
+
+impl PinnedPraosEpochs {
+    /// Build the adapter this pin describes for `network`.
+    #[must_use]
+    pub fn build_adapter(&self, network: &str) -> OuroborosMithrilAdapter {
+        self.epochs.iter().cloned().fold(
+            OuroborosMithrilAdapter::new(network, self.chain_id),
+            OuroborosMithrilAdapter::with_epoch_stake,
+        )
     }
 }
 
@@ -574,8 +597,8 @@ impl OuroborosMithrilAdapter {
 
     /// Pin one epoch's stake distribution.
     ///
-    /// WIRING: the registration reads the epoch table from the domain record it
-    /// pins; no production line builds an `EpochStake` yet.
+    /// WIRING: [`PinnedPraosEpochs::build_adapter`] calls this for every epoch
+    /// an `AdapterSpec::OuroborosMithril` registration pins.
     #[must_use]
     pub fn with_epoch_stake(mut self, epoch: EpochStake) -> Self {
         self.epochs.push(epoch);
@@ -1186,6 +1209,30 @@ mod tests {
         );
     }
 
+    /// The governance pin a registration carries builds the same adapter
+    /// as pinning each epoch by hand: the golden certificate verifies, and a
+    /// pin that names no epoch certifies nothing.
+    #[test]
+    fn a_registration_pin_builds_an_adapter_that_verifies_its_epoch() {
+        let evidence = golden_evidence();
+        let pin = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH)],
+        };
+        let adapter = pin.build_adapter(NETWORK);
+        assert!(adapter.has_pinned_trust_anchor());
+        assert!(adapter.epoch_stake(EPOCH).is_some());
+        assert!(adapter.verify(&evidence, &policy()).is_ok());
+
+        let empty = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: Vec::new(),
+        }
+        .build_adapter(NETWORK);
+        assert!(!empty.has_pinned_trust_anchor());
+        assert!(empty.verify(&evidence, &policy()).is_err());
+    }
+
     #[test]
     fn a_golden_certificate_attests_the_stake_that_signed_it() {
         let evidence = golden_evidence();
@@ -1194,6 +1241,11 @@ mod tests {
             .verify(&evidence, &policy())
             .expect("golden verifies");
         assert_eq!(attestation.height, HEIGHT);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &attestation,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(attestation.state_root, STATE_ROOT);
         assert_eq!(attestation.finalized_at, EPOCH);
         assert_eq!(attestation.time_unit, TimeUnit::Epoch);

@@ -348,6 +348,62 @@ pub enum AdapterSpec {
         pinned:
             Option<crate::cross_domain::external::stark_validity_rollup::PinnedStarkRollupConfig>,
     },
+    /// Merged-mining `AuxPoW` with a proof-of-participation signer set, bound
+    /// to a governance-pinned parent anchor (`encode_adapter_spec` tag `21`).
+    AuxPowPop {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::auxpow_pop::PinnedAuxPowAnchor>,
+    },
+    /// Based preconfirmation with `FOCIL` inclusion lists, bound to a pinned
+    /// L1 proposer committee (`encode_adapter_spec` tag `22`).
+    BasedPreconf {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::based_preconf::PinnedBasedPreconfCommittee>,
+    },
+    /// Mina-style succinct recursive finality, bound to a pinned genesis and
+    /// step program (`encode_adapter_spec` tag `23`).
+    MinaSuccinctRecursive {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::mina_recursive::PinnedSuccinctGenesis>,
+    },
+    /// Cardano Ouroboros Praos with Mithril stake certificates, bound to a
+    /// pinned per-epoch stake table (`encode_adapter_spec` tag `24`).
+    OuroborosMithril {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs>,
+    },
+    /// Restaking AVS with EOTS attribution, bound to a pinned operator and
+    /// quorum set (`encode_adapter_spec` tag `25`).
+    RestakingAvs {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::restaking_avs::PinnedRestakingAvsSet>,
+    },
+    /// Simplex two-round BFT finality, bound to a pinned epoch committee
+    /// (`encode_adapter_spec` tag `26`).
+    SimplexBft {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::simplex_bft::PinnedSimplexCommittee>,
+    },
+    /// Stellar federated Byzantine agreement (SCP), bound to a pinned quorum
+    /// tier (`encode_adapter_spec` tag `27`).
+    StellarScp {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::stellar_fba::PinnedScpTier>,
+    },
+    /// TON masterchain Catchain BFT finality, bound to a pinned key-block
+    /// validator set (`encode_adapter_spec` tag `28`).
+    TonCatchainBft {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::ton_catchain::PinnedTonMasterchainAnchor>,
+    },
 }
 
 impl AdapterSpec {
@@ -376,7 +432,15 @@ impl AdapterSpec {
             | Self::NearDoomslugBft { network, .. }
             | Self::ChainKeyNiDkg { network, .. }
             | Self::HeterogeneousMultiProver { network, .. }
-            | Self::StarkValidityRollup { network, .. } => network,
+            | Self::StarkValidityRollup { network, .. }
+            | Self::AuxPowPop { network, .. }
+            | Self::BasedPreconf { network, .. }
+            | Self::MinaSuccinctRecursive { network, .. }
+            | Self::OuroborosMithril { network, .. }
+            | Self::RestakingAvs { network, .. }
+            | Self::SimplexBft { network, .. }
+            | Self::StellarScp { network, .. }
+            | Self::TonCatchainBft { network, .. } => network,
         }
     }
 
@@ -568,6 +632,56 @@ impl AdapterSpec {
                 },
                 golden,
                 crate::cross_domain::external::stark_validity_rollup::StarkValidityRollupAdapter::with_golden,
+            ),
+            Self::AuxPowPop { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::auxpow_pop::AuxPowPopAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::auxpow_pop::AuxPowPopAdapter::with_golden,
+            ),
+            Self::BasedPreconf { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::based_preconf::BasedPreconfAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::based_preconf::BasedPreconfAdapter::with_golden,
+            ),
+            Self::MinaSuccinctRecursive { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::with_golden,
+            ),
+            Self::OuroborosMithril { network, pinned } => box_with_golden(
+                || match pinned {
+                    Some(pinned) => pinned.build_adapter(network),
+                    // `None` is the closed admission state: `register_domain`
+                    // refuses it, and an adapter built from it holds no epoch
+                    // stake, so it certifies nothing.
+                    None => {
+                        crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
+                            network, 0,
+                        )
+                    }
+                },
+                golden,
+                crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::with_golden,
+            ),
+            Self::RestakingAvs { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::restaking_avs::RestakingAvsAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::restaking_avs::RestakingAvsAdapter::with_golden,
+            ),
+            Self::SimplexBft { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::simplex_bft::SimplexBftAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::simplex_bft::SimplexBftAdapter::with_golden,
+            ),
+            Self::StellarScp { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::stellar_fba::StellarScpAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::stellar_fba::StellarScpAdapter::with_golden,
+            ),
+            Self::TonCatchainBft { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::ton_catchain::TonCatchainAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::ton_catchain::TonCatchainAdapter::with_golden,
             ),
         }
     }
@@ -2096,6 +2210,14 @@ impl IntakeState {
                 | AdapterSpec::ChainKeyNiDkg { pinned: None, .. }
                 | AdapterSpec::HeterogeneousMultiProver { pinned: None, .. }
                 | AdapterSpec::StarkValidityRollup { pinned: None, .. }
+                | AdapterSpec::AuxPowPop { pinned: None, .. }
+                | AdapterSpec::BasedPreconf { pinned: None, .. }
+                | AdapterSpec::MinaSuccinctRecursive { pinned: None, .. }
+                | AdapterSpec::OuroborosMithril { pinned: None, .. }
+                | AdapterSpec::RestakingAvs { pinned: None, .. }
+                | AdapterSpec::SimplexBft { pinned: None, .. }
+                | AdapterSpec::StellarScp { pinned: None, .. }
+                | AdapterSpec::TonCatchainBft { pinned: None, .. }
         ) {
             return Err(IntakeError::CommitteeNotPinned);
         }
@@ -3473,6 +3595,454 @@ impl IntakeState {
             )
             .map_err(IntakeError::Registry)?;
         Ok(verdict)
+    }
+}
+
+/// Test-only tables over every [`AdapterSpec`] variant.
+///
+/// The declared position of a variant is its bincode index in persisted
+/// consensus state and its first byte in the signed registration preimage.
+/// [`variant_table::declared_index`] matches without a wildcard, so a variant
+/// appended to the enum does not compile until it has a row here, and
+/// [`variant_table::every_variant_unpinned`] is checked against it, so the
+/// list cannot silently skip one.
+#[cfg(test)]
+pub(crate) mod variant_table {
+    use super::AdapterSpec;
+
+    /// Every variant name, in declaration order.
+    pub(crate) const VARIANT_NAMES: [&str; 29] = [
+        "EthereumSync",
+        "ZkVm",
+        "BitcoinSpv",
+        "TendermintCommit",
+        "DataAvailability",
+        "HotStuffQc",
+        "DagCertificate",
+        "CasperFfg",
+        "MysticetiDag",
+        "BitVmCovenant",
+        "SolanaTowerBft",
+        "PoSpaceVdf",
+        "AptosJolteonBft",
+        "NearDoomslugBft",
+        "ChainKeyNiDkg",
+        "BabylonEots",
+        "NipopowSuperblock",
+        "Ghostdag",
+        "HoneyBadgerBft",
+        "HeterogeneousMultiProver",
+        "StarkValidityRollup",
+        "AuxPowPop",
+        "BasedPreconf",
+        "MinaSuccinctRecursive",
+        "OuroborosMithril",
+        "RestakingAvs",
+        "SimplexBft",
+        "StellarScp",
+        "TonCatchainBft",
+    ];
+
+    /// The declared position of `spec`'s variant.
+    pub(crate) fn declared_index(spec: &AdapterSpec) -> usize {
+        match spec {
+            AdapterSpec::EthereumSync { .. } => 0,
+            AdapterSpec::ZkVm { .. } => 1,
+            AdapterSpec::BitcoinSpv { .. } => 2,
+            AdapterSpec::TendermintCommit { .. } => 3,
+            AdapterSpec::DataAvailability { .. } => 4,
+            AdapterSpec::HotStuffQc { .. } => 5,
+            AdapterSpec::DagCertificate { .. } => 6,
+            AdapterSpec::CasperFfg { .. } => 7,
+            AdapterSpec::MysticetiDag { .. } => 8,
+            AdapterSpec::BitVmCovenant { .. } => 9,
+            AdapterSpec::SolanaTowerBft { .. } => 10,
+            AdapterSpec::PoSpaceVdf { .. } => 11,
+            AdapterSpec::AptosJolteonBft { .. } => 12,
+            AdapterSpec::NearDoomslugBft { .. } => 13,
+            AdapterSpec::ChainKeyNiDkg { .. } => 14,
+            AdapterSpec::BabylonEots { .. } => 15,
+            AdapterSpec::NipopowSuperblock { .. } => 16,
+            AdapterSpec::Ghostdag { .. } => 17,
+            AdapterSpec::HoneyBadgerBft { .. } => 18,
+            AdapterSpec::HeterogeneousMultiProver { .. } => 19,
+            AdapterSpec::StarkValidityRollup { .. } => 20,
+            AdapterSpec::AuxPowPop { .. } => 21,
+            AdapterSpec::BasedPreconf { .. } => 22,
+            AdapterSpec::MinaSuccinctRecursive { .. } => 23,
+            AdapterSpec::OuroborosMithril { .. } => 24,
+            AdapterSpec::RestakingAvs { .. } => 25,
+            AdapterSpec::SimplexBft { .. } => 26,
+            AdapterSpec::StellarScp { .. } => 27,
+            AdapterSpec::TonCatchainBft { .. } => 28,
+        }
+    }
+
+    /// The variant name of `spec`.
+    pub(crate) fn variant_name(spec: &AdapterSpec) -> &'static str {
+        VARIANT_NAMES[declared_index(spec)]
+    }
+
+    /// One spec of every variant with its pin left out, in declaration order.
+    pub(crate) fn every_variant_unpinned() -> Vec<AdapterSpec> {
+        let n = |s: &str| s.to_string();
+        vec![
+            AdapterSpec::EthereumSync {
+                network: n("ethereumsync"),
+                committee: None,
+            },
+            AdapterSpec::ZkVm {
+                network: n("zkvm"),
+                program_hash: None,
+                chain_id: None,
+            },
+            AdapterSpec::BitcoinSpv {
+                network: n("bitcoinspv"),
+                anchor: None,
+            },
+            AdapterSpec::TendermintCommit {
+                network: n("tendermint"),
+                chain_id: n("chain"),
+                validator_set_hash: None,
+            },
+            AdapterSpec::DataAvailability {
+                network: n("dataavailability"),
+                committee: None,
+            },
+            AdapterSpec::HotStuffQc {
+                network: n("hotstuffqc"),
+                committee: None,
+            },
+            AdapterSpec::DagCertificate {
+                network: n("dagcertificate"),
+                committee: None,
+            },
+            AdapterSpec::CasperFfg {
+                network: n("casperffg"),
+                committee: None,
+            },
+            AdapterSpec::MysticetiDag {
+                network: n("mysticetidag"),
+                committee: None,
+            },
+            AdapterSpec::BitVmCovenant {
+                network: n("bitvmcovenant"),
+                anchor: None,
+            },
+            AdapterSpec::SolanaTowerBft {
+                network: n("solanatowerbft"),
+                pinned: None,
+            },
+            AdapterSpec::PoSpaceVdf {
+                network: n("pospacevdf"),
+                pinned: None,
+            },
+            AdapterSpec::AptosJolteonBft {
+                network: n("aptosjolteonbft"),
+                pinned: None,
+            },
+            AdapterSpec::NearDoomslugBft {
+                network: n("neardoomslugbft"),
+                pinned: None,
+            },
+            AdapterSpec::ChainKeyNiDkg {
+                network: n("chainkeynidkg"),
+                pinned: None,
+            },
+            AdapterSpec::BabylonEots {
+                network: n("babyloneots"),
+                pinned: None,
+            },
+            AdapterSpec::NipopowSuperblock {
+                network: n("nipopowsuperblock"),
+                genesis: None,
+            },
+            AdapterSpec::Ghostdag {
+                network: n("ghostdag"),
+                anchor: None,
+            },
+            AdapterSpec::HoneyBadgerBft {
+                network: n("honeybadgerbft"),
+                committee: None,
+            },
+            AdapterSpec::HeterogeneousMultiProver {
+                network: n("heterogeneousmultiprover"),
+                pinned: None,
+            },
+            AdapterSpec::StarkValidityRollup {
+                network: n("starkvalidityrollup"),
+                pinned: None,
+            },
+            AdapterSpec::AuxPowPop {
+                network: n("auxpowpop"),
+                pinned: None,
+            },
+            AdapterSpec::BasedPreconf {
+                network: n("basedpreconf"),
+                pinned: None,
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: n("minasuccinctrecursive"),
+                pinned: None,
+            },
+            AdapterSpec::OuroborosMithril {
+                network: n("ouroborosmithril"),
+                pinned: None,
+            },
+            AdapterSpec::RestakingAvs {
+                network: n("restakingavs"),
+                pinned: None,
+            },
+            AdapterSpec::SimplexBft {
+                network: n("simplexbft"),
+                pinned: None,
+            },
+            AdapterSpec::StellarScp {
+                network: n("stellarscp"),
+                pinned: None,
+            },
+            AdapterSpec::TonCatchainBft {
+                network: n("toncatchainbft"),
+                pinned: None,
+            },
+        ]
+    }
+
+    /// One pinned spec of every family whose pin travels inline in the spec,
+    /// each pin non-degenerate so the built adapter reports a trust anchor.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn inline_pinned_family_specs() -> Vec<AdapterSpec> {
+        use crate::cross_domain::external::{
+            aptos_jolteon_bft::{JolteonValidator, PinnedJolteonEpochState},
+            auxpow_pop::PinnedAuxPowAnchor,
+            based_preconf::{BasedPreconfValidator, PinnedBasedPreconfCommittee},
+            chain_key_ni_dkg::PinnedChainKeyRoot,
+            heterogeneous_multiprover::{
+                MultiProverCommitteeMember, PinnedFaultProposer, PinnedMultiProverConfig,
+            },
+            mina_recursive::PinnedSuccinctGenesis,
+            near_doomslug::{NearBlockProducer, PinnedNearEpoch},
+            ouroboros_mithril::{EpochSigner, EpochStake, PinnedPraosEpochs},
+            pospace_vdf::PinnedPoSpaceAnchor,
+            restaking_avs::{AvsQuorumMember, PinnedRestakingAvsSet, RestakedOperator},
+            simplex_bft::{PinnedSimplexCommittee, SimplexValidator},
+            solana_tower_bft::{PinnedSolEpoch, SolanaValidator},
+            stark_validity_rollup::PinnedStarkRollupConfig,
+            stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode},
+            ton_catchain::{PinnedTonMasterchainAnchor, TonValidator},
+        };
+        let h = |b: u8| [b; 32];
+        vec![
+            AdapterSpec::SolanaTowerBft {
+                network: "solana-mainnet".to_string(),
+                pinned: Some(PinnedSolEpoch {
+                    genesis_hash_hex: "4w4".repeat(20),
+                    epoch: 1,
+                    first_slot: 0,
+                    last_slot: 432_000,
+                    has_bonded_slash_escrow: true,
+                    validators: vec![SolanaValidator {
+                        vote_account: h(1),
+                        stake_lamports: 10,
+                        ed25519_pubkey: h(2),
+                        pq_pubkey: vec![0x01],
+                    }],
+                }),
+            },
+            AdapterSpec::PoSpaceVdf {
+                network: "chia-mainnet".to_string(),
+                pinned: Some(PinnedPoSpaceAnchor {
+                    genesis_challenge: h(3),
+                    min_plot_k: 20,
+                    min_iterations_per_block: 1,
+                    max_iterations_per_block: 1_000_000,
+                    required_depth: 2000,
+                    min_cumulative_weight: 2_000,
+                    require_pq_attestation: false,
+                    pq_attestor_pubkey: None,
+                }),
+            },
+            AdapterSpec::AptosJolteonBft {
+                network: "aptos-mainnet".to_string(),
+                pinned: Some(PinnedJolteonEpochState {
+                    epoch: 5,
+                    validators: vec![JolteonValidator {
+                        ed25519_pubkey: h(4),
+                        voting_power: 1,
+                        pq_pubkey: vec![0x02],
+                    }],
+                }),
+            },
+            AdapterSpec::NearDoomslugBft {
+                network: "near-mainnet".to_string(),
+                pinned: Some(PinnedNearEpoch {
+                    epoch_id: h(5),
+                    next_epoch_id: h(6),
+                    next_bp_hash: h(7),
+                    block_producers: vec![NearBlockProducer {
+                        account_id: "prod.near".to_string(),
+                        ed25519_pubkey: h(8),
+                        stake: 100,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::ChainKeyNiDkg {
+                network: "ic-mainnet".to_string(),
+                pinned: Some(PinnedChainKeyRoot {
+                    subnet_id: h(9),
+                    root_bls_pubkey: vec![0x0a],
+                    root_pq_pubkey: vec![0x0b],
+                    dkg_interval_length: 100,
+                    min_registry_version: 1,
+                }),
+            },
+            AdapterSpec::HeterogeneousMultiProver {
+                network: "multiprover-mainnet".to_string(),
+                pinned: Some(PinnedMultiProverConfig {
+                    stark_program_hash: h(0x0d),
+                    chain_id: 1,
+                    challenge_window_secs: 3600,
+                    min_fault_bond_atoms: 100,
+                    fault_proposers: vec![PinnedFaultProposer {
+                        ed25519_pk: h(0x0e),
+                        pq_pk: vec![0x0f],
+                    }],
+                    expected_measurement: h(0x10),
+                    committee: vec![MultiProverCommitteeMember {
+                        ed25519_pk: h(0x11),
+                        pq_pk: vec![0x12],
+                        weight: 1,
+                    }],
+                    require_canonical_stark_set: true,
+                    require_pq_leg: false,
+                }),
+            },
+            AdapterSpec::StarkValidityRollup {
+                network: "starknet-mainnet".to_string(),
+                pinned: Some(PinnedStarkRollupConfig {
+                    network_id: "starknet-mainnet".to_string(),
+                    chain_id: 534_352,
+                    pinned_program_hash: h(0x16),
+                    trusted_batch_number: 100,
+                    trusted_state_root: h(0x17),
+                    expected_forced_queue_head: h(0x18),
+                    max_forced_inclusion_lag_batches: 128,
+                    require_canonical_program: true,
+                }),
+            },
+            AdapterSpec::AuxPowPop {
+                network: "auxpow-mainnet".to_string(),
+                pinned: Some(PinnedAuxPowAnchor {
+                    aux_chain_id: 1,
+                    trusted_parent_hash: h(0x21),
+                    max_target_bits: 0x1d00_ffff,
+                    min_cumulative_work: h(0x01),
+                    min_confirmations: 6,
+                    pop_signers: Vec::new(),
+                }),
+            },
+            AdapterSpec::BasedPreconf {
+                network: "based-mainnet".to_string(),
+                pinned: Some(PinnedBasedPreconfCommittee {
+                    epoch: 1,
+                    l1_chain_id: 1,
+                    require_focil: true,
+                    members: vec![BasedPreconfValidator {
+                        ed25519_pubkey: h(0x22),
+                        voting_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: "mina-mainnet".to_string(),
+                pinned: Some(PinnedSuccinctGenesis {
+                    genesis_state_hash: h(0x23),
+                    genesis_staking_ledger_root: h(0x24),
+                    step_program_hash: h(0x25),
+                    slots_per_sub_window: 7,
+                    slots_per_epoch: 7_140,
+                    min_window_density_slots: 33,
+                    aggregator_ed25519_pubkey: h(0x26),
+                }),
+            },
+            AdapterSpec::OuroborosMithril {
+                network: "cardano-mainnet".to_string(),
+                pinned: Some(PinnedPraosEpochs {
+                    chain_id: 764_824_073,
+                    epochs: vec![EpochStake {
+                        epoch: 500,
+                        signers: vec![EpochSigner {
+                            public_key: h(0x27),
+                            stake: 1_000,
+                        }],
+                    }],
+                }),
+            },
+            AdapterSpec::RestakingAvs {
+                network: "avs-mainnet".to_string(),
+                pinned: Some(PinnedRestakingAvsSet {
+                    epoch: 1,
+                    min_withdrawal_delay: 100,
+                    max_shared_avs_per_operator: 3,
+                    min_effective_restaked_stake: 1_000,
+                    native_validators: vec![AvsQuorumMember {
+                        ed25519_pubkey: h(0x28),
+                        stake_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                    restaked_operators: vec![RestakedOperator {
+                        ed25519_pubkey: h(0x29),
+                        raw_stake: 5_000,
+                        shared_avs_count: 1,
+                        pq_pubkey: Vec::new(),
+                    }],
+                    eots_providers: Vec::new(),
+                }),
+            },
+            AdapterSpec::SimplexBft {
+                network: "simplex-mainnet".to_string(),
+                pinned: Some(PinnedSimplexCommittee {
+                    epoch: 1,
+                    validators: vec![SimplexValidator {
+                        ed25519_pubkey: h(0x2a),
+                        stake_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::StellarScp {
+                network: "stellar-pubnet".to_string(),
+                pinned: Some(PinnedScpTier {
+                    network_passphrase: "Public Global Stellar Network ; September 2015"
+                        .to_string(),
+                    has_bonded_slash_escrow: false,
+                    nodes: vec![ScpValidatorNode {
+                        ed25519_pubkey: h(0x2b),
+                        quorum_set: ScpQuorumSet {
+                            threshold: 1,
+                            validators: vec![h(0x2b)],
+                            inner_sets: Vec::new(),
+                        },
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::TonCatchainBft {
+                network: "ton-mainnet".to_string(),
+                pinned: Some(PinnedTonMasterchainAnchor {
+                    key_block_seqno: 1,
+                    utime_since: 1_000,
+                    utime_until: 2_000,
+                    validators: vec![TonValidator {
+                        ed25519_pubkey: h(0x2c),
+                        weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+        ]
     }
 }
 
@@ -6347,124 +6917,9 @@ mod tests {
         );
     }
 
-    fn additional_family_specs_with_pins() -> Vec<AdapterSpec> {
-        use crate::cross_domain::external::{
-            aptos_jolteon_bft::{JolteonValidator, PinnedJolteonEpochState},
-            chain_key_ni_dkg::PinnedChainKeyRoot,
-            heterogeneous_multiprover::{
-                MultiProverCommitteeMember, PinnedFaultProposer, PinnedMultiProverConfig,
-            },
-            near_doomslug::{NearBlockProducer, PinnedNearEpoch},
-            pospace_vdf::PinnedPoSpaceAnchor,
-            solana_tower_bft::{PinnedSolEpoch, SolanaValidator},
-            stark_validity_rollup::PinnedStarkRollupConfig,
-        };
-        let h = |b: u8| [b; 32];
-        vec![
-            AdapterSpec::SolanaTowerBft {
-                network: "solana-mainnet".to_string(),
-                pinned: Some(PinnedSolEpoch {
-                    genesis_hash_hex: "4w4".repeat(20),
-                    epoch: 1,
-                    first_slot: 0,
-                    last_slot: 432_000,
-                    has_bonded_slash_escrow: true,
-                    validators: vec![SolanaValidator {
-                        vote_account: h(1),
-                        stake_lamports: 10,
-                        ed25519_pubkey: h(2),
-                        pq_pubkey: vec![0x01],
-                    }],
-                }),
-            },
-            AdapterSpec::PoSpaceVdf {
-                network: "chia-mainnet".to_string(),
-                pinned: Some(PinnedPoSpaceAnchor {
-                    genesis_challenge: h(3),
-                    min_plot_k: 20,
-                    min_iterations_per_block: 1,
-                    max_iterations_per_block: 1_000_000,
-                    required_depth: 2000,
-                    min_cumulative_weight: 2_000,
-                    require_pq_attestation: false,
-                    pq_attestor_pubkey: None,
-                }),
-            },
-            AdapterSpec::AptosJolteonBft {
-                network: "aptos-mainnet".to_string(),
-                pinned: Some(PinnedJolteonEpochState {
-                    epoch: 5,
-                    validators: vec![JolteonValidator {
-                        ed25519_pubkey: h(4),
-                        voting_power: 1,
-                        pq_pubkey: vec![0x02],
-                    }],
-                }),
-            },
-            AdapterSpec::NearDoomslugBft {
-                network: "near-mainnet".to_string(),
-                pinned: Some(PinnedNearEpoch {
-                    epoch_id: h(5),
-                    next_epoch_id: h(6),
-                    next_bp_hash: h(7),
-                    block_producers: vec![NearBlockProducer {
-                        account_id: "prod.near".to_string(),
-                        ed25519_pubkey: h(8),
-                        stake: 100,
-                        pq_pubkey: Vec::new(),
-                    }],
-                }),
-            },
-            AdapterSpec::ChainKeyNiDkg {
-                network: "ic-mainnet".to_string(),
-                pinned: Some(PinnedChainKeyRoot {
-                    subnet_id: h(9),
-                    root_bls_pubkey: vec![0x0a],
-                    root_pq_pubkey: vec![0x0b],
-                    dkg_interval_length: 100,
-                    min_registry_version: 1,
-                }),
-            },
-            AdapterSpec::HeterogeneousMultiProver {
-                network: "multiprover-mainnet".to_string(),
-                pinned: Some(PinnedMultiProverConfig {
-                    stark_program_hash: h(0x0d),
-                    chain_id: 1,
-                    challenge_window_secs: 3600,
-                    min_fault_bond_atoms: 100,
-                    fault_proposers: vec![PinnedFaultProposer {
-                        ed25519_pk: h(0x0e),
-                        pq_pk: vec![0x0f],
-                    }],
-                    expected_measurement: h(0x10),
-                    committee: vec![MultiProverCommitteeMember {
-                        ed25519_pk: h(0x11),
-                        pq_pk: vec![0x12],
-                        weight: 1,
-                    }],
-                    require_canonical_stark_set: true,
-                    require_pq_leg: false,
-                }),
-            },
-            AdapterSpec::StarkValidityRollup {
-                network: "starknet-mainnet".to_string(),
-                pinned: Some(PinnedStarkRollupConfig {
-                    network_id: "starknet-mainnet".to_string(),
-                    chain_id: 534_352,
-                    pinned_program_hash: h(0x16),
-                    trusted_batch_number: 100,
-                    trusted_state_root: h(0x17),
-                    expected_forced_queue_head: h(0x18),
-                    max_forced_inclusion_lag_batches: 128,
-                    require_canonical_program: true,
-                }),
-            },
-        ]
-    }
-
     #[test]
     fn additional_family_specs_build_report_their_network_and_roundtrip() {
-        for spec in additional_family_specs_with_pins() {
+        for spec in variant_table::inline_pinned_family_specs() {
             let expected_network = spec.network().to_string();
             let desc = spec.build(None, None).descriptor().id;
             let adapter = spec.build(None, None);
@@ -6537,10 +6992,10 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_new_adapters_report_pinned_trust_anchor_honestly() {
+    fn every_pinned_family_adapter_reports_its_trust_anchor_honestly() {
         use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
 
-        let mut pinned_specs = additional_family_specs_with_pins();
+        let mut pinned_specs = variant_table::inline_pinned_family_specs();
         pinned_specs.push(AdapterSpec::BabylonEots {
             network: babylon_ts::NETWORK.to_string(),
             pinned: Some(babylon_ts::pinned()),
@@ -6557,7 +7012,14 @@ mod tests {
             network: ghostdag_golden.network,
             anchor: Some(ghostdag_pin),
         });
-        assert_eq!(pinned_specs.len(), 10);
+        // Every spec the door builds a pin for: the inline-pinned families plus
+        // the three whose pins come from their own modules' fixtures.
+        assert_eq!(
+            pinned_specs.len(),
+            variant_table::inline_pinned_family_specs().len() + 3,
+            "every pinned family spec must be enumerated"
+        );
+        assert_eq!(pinned_specs.len(), 18);
         for spec in &pinned_specs {
             assert!(
                 spec.build(None, None).has_pinned_trust_anchor(),
@@ -6607,6 +7069,38 @@ mod tests {
                 network: "starknet-mainnet".to_string(),
                 pinned: None,
             },
+            AdapterSpec::AuxPowPop {
+                network: "auxpowpop-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::BasedPreconf {
+                network: "basedpreconf-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: "minasuccinctrecursive-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::OuroborosMithril {
+                network: "ouroborosmithril-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::RestakingAvs {
+                network: "restakingavs-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::SimplexBft {
+                network: "simplexbft-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::StellarScp {
+                network: "stellarscp-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::TonCatchainBft {
+                network: "toncatchainbft-mainnet".to_string(),
+                pinned: None,
+            },
         ];
         for spec in &unpinned_specs {
             assert!(
@@ -6626,6 +7120,166 @@ mod tests {
             .build(None, None)
             .has_pinned_trust_anchor(),
             "BabylonEots without epoch keys must remain fail-closed"
+        );
+    }
+
+    /// A spec's bincode index is its declared position, and every variant
+    /// round-trips on its own.
+    ///
+    /// `AdapterSpec` is persisted in consensus state with bincode, which
+    /// writes a variant as its declaration index. Inserting or reordering a
+    /// variant would reinterpret every registration already stored, so the
+    /// order is pinned here: index `i` is the `i`-th declared variant, with
+    /// no gap and no repeat.
+    #[test]
+    fn adapter_spec_bincode_index_is_its_declared_position() {
+        let specs = variant_table::every_variant_unpinned();
+        assert_eq!(specs.len(), variant_table::VARIANT_NAMES.len());
+        for (position, spec) in specs.iter().enumerate() {
+            assert_eq!(
+                variant_table::declared_index(spec),
+                position,
+                "{} is listed out of declaration order",
+                variant_table::variant_name(spec)
+            );
+            let bytes = bincode::serialize(spec).expect("a stored spec serializes");
+            let index = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(
+                usize::try_from(index).expect("index fits"),
+                position,
+                "{} moved to bincode index {index}: stored registrations would be reinterpreted",
+                variant_table::variant_name(spec)
+            );
+            let back: AdapterSpec =
+                bincode::deserialize(&bytes).expect("the same bytes deserialize");
+            assert_eq!(
+                &back,
+                spec,
+                "{} must round-trip on its own",
+                variant_table::variant_name(spec)
+            );
+        }
+        for spec in variant_table::inline_pinned_family_specs() {
+            let back: AdapterSpec =
+                bincode::deserialize(&bincode::serialize(&spec).expect("a pinned spec serializes"))
+                    .expect("a pinned spec deserializes");
+            assert_eq!(back, spec);
+        }
+    }
+
+    /// Every variant without its pin is refused at the door with exactly
+    /// `CommitteeNotPinned`, collected over the whole table before failing.
+    #[test]
+    fn every_variant_refuses_registration_without_its_pin() {
+        let mut leaks = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let mut state = IntakeState::new();
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let versions = versions_for(&spec);
+            let golden = golden_for(&spec);
+            let outcome = state.register_domain(
+                RegistrationRequest {
+                    spec,
+                    policy: VerificationPolicy::strict(1_000),
+                    economics,
+                    versions,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                Some(Box::new(StrictTestBls)),
+            );
+            match outcome {
+                Err(IntakeError::CommitteeNotPinned) => {}
+                other => leaks.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "unpinned specs not refused closed: {leaks:?}"
+        );
+    }
+
+    /// A pinned spec is not refused for a missing pin: the canary above is
+    /// not red for everything.
+    #[test]
+    fn a_pinned_inline_spec_is_not_refused_for_a_missing_pin() {
+        for spec in variant_table::inline_pinned_family_specs() {
+            let name = spec.network().to_string();
+            let mut state = IntakeState::new();
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let versions = versions_for(&spec);
+            let golden = golden_for(&spec);
+            let outcome = state.register_domain(
+                RegistrationRequest {
+                    spec,
+                    policy: VerificationPolicy::strict(1_000),
+                    economics,
+                    versions,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                None,
+            );
+            assert_ne!(
+                outcome.err(),
+                Some(IntakeError::CommitteeNotPinned),
+                "{name}: a pinned spec was refused as unpinned"
+            );
+        }
+    }
+
+    /// Every live variant resolves to exactly one built-in verifier family,
+    /// the mapping is one-to-one, and an adapter built without its pin is
+    /// refused by that family before a byte of evidence is read. The one
+    /// variant whose signature profile is disabled advertises a kind no
+    /// family resolves, so the bridge refuses it on its other branch, and it
+    /// never claims a trust anchor, pinned or not.
+    #[test]
+    fn every_unpinned_adapter_is_refused_by_its_verifier_family() {
+        use crate::domain::finality_proof_model::{ExternalShapeError, ExternalVerifierFamily};
+
+        const DISABLED_PROFILES: [&str; 1] = ["HoneyBadgerBft"];
+        let mut families = std::collections::BTreeSet::new();
+        let mut disabled = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let adapter = spec.build(None, None);
+            let descriptor = adapter.descriptor();
+            assert!(
+                !adapter.has_pinned_trust_anchor(),
+                "{name}: an unpinned adapter claims a trust anchor"
+            );
+            let Some(family) =
+                ExternalVerifierFamily::from_consensus_kind(&descriptor.consensus_kind)
+            else {
+                disabled.push(name);
+                continue;
+            };
+            assert_eq!(family.consensus_kind(), descriptor.consensus_kind, "{name}");
+            assert!(
+                families.insert(family),
+                "{name}: two variants resolve to {family:?}"
+            );
+            assert!(
+                !adapter.has_pinned_trust_anchor(),
+                "{name}: an unpinned adapter claims a trust anchor"
+            );
+            assert_eq!(
+                family.verify_descriptor(&descriptor, adapter.has_pinned_trust_anchor()),
+                Err(ExternalShapeError::MissingTrustAnchor { family }),
+                "{name}: refused for the wrong reason"
+            );
+        }
+        assert_eq!(
+            disabled, DISABLED_PROFILES,
+            "a live variant names no family"
+        );
+        assert_eq!(
+            families.len() + disabled.len(),
+            variant_table::VARIANT_NAMES.len()
         );
     }
 }
