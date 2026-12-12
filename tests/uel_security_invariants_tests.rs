@@ -43,7 +43,7 @@ use budlum_core::execution::coordinator::stateful_contract::{
 };
 use budlum_core::execution::coordinator::worker::WorkerEndpoint;
 use budlum_core::execution::coordinator::{
-    CoordinatorError, ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx, UelTxAuth,
+    ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx, UelTxAuth,
 };
 use budlum_uel_abi::{
     panic_digest, BlockContext, CodeInfo, EeCall, EeFault, EeId, EeOutcome, EeQuery, EeRefusal,
@@ -526,6 +526,7 @@ fn deterministic_panic_becomes_a_fault_receipt_and_the_block_continues() {
     assert_eq!(receipts[1].status, UelReceiptStatus::Success);
 }
 
+#[cfg(unix)]
 #[test]
 fn nondeterministic_worker_death_rejects_the_whole_block() {
     let seed = [0x71u8; 32];
@@ -554,7 +555,9 @@ fn nondeterministic_worker_death_rejects_the_whole_block() {
         .execute_uel_block(&mut coord, ctx(1), proposer, &[tx])
         .expect_err("worker death across all retries must reject the block");
     match err {
-        CoordinatorError::WorkerHalt { attempts, .. } => assert_eq!(attempts, 3),
+        budlum_core::execution::coordinator::CoordinatorError::WorkerHalt { attempts, .. } => {
+            assert_eq!(attempts, 3)
+        }
         other => panic!("expected WorkerHalt after 3 attempts, got {other:?}"),
     }
     assert_eq!(
