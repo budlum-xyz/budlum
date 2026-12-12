@@ -665,7 +665,15 @@ impl ExternalFinalityAdapter for NipopowAdapter {
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
-        self.pinned.is_some()
+        // A pin with a zero field is refused by every verification, so it is
+        // no anchor: the bridge must refuse before it reads a byte.
+        self.pinned.as_ref().is_some_and(|p| {
+            p.genesis_id != [0u8; 32]
+                && p.pow_target != [0u8; 32]
+                && p.min_superblocks_m != 0
+                && p.min_superblock_level != 0
+                && p.min_suffix_k != 0
+        })
     }
 
     fn verify(

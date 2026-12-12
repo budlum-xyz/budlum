@@ -7341,6 +7341,48 @@ mod tests {
         }
     }
 
+    /// A pinned NIPoPoW domain takes a bonded prover's proof through the
+    /// intake door: the attestation lands in the registry at the proof's
+    /// finalized height, and the intake state digest moves with it.
+    #[test]
+    fn a_pinned_nipopow_domain_takes_evidence_and_moves_the_intake() {
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        let (pinned, bundle, golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        intake.pin_nipopow_genesis(golden.network.clone(), pinned.clone());
+        let economics = IntakeState::conservative_economics(1_000);
+        let key = intake
+            .register_domain(nipopow_request(Some(pinned), economics, addr(9)), None)
+            .expect("the governance genesis pin admits the NIPoPoW domain");
+        let before = intake.state_digest().expect("digest");
+        assert!(intake
+            .registry
+            .domain(&key)
+            .expect("domain")
+            .latest_attestation()
+            .is_none());
+
+        intake
+            .bond_prover(&key, golden.submitter, economics.required_bond_atoms())
+            .expect("bond the carrier");
+        let attestation = intake
+            .submit_evidence(&golden, None)
+            .expect("a bonded prover's NIPoPoW proof is accepted");
+        assert_eq!(attestation.height, bundle.suffix[0].height);
+        assert_eq!(attestation.state_root, bundle.suffix[0].state_root);
+        assert_eq!(
+            intake
+                .registry
+                .domain(&key)
+                .expect("domain")
+                .latest_attestation()
+                .map(|a| a.height),
+            Some(bundle.suffix[0].height)
+        );
+        assert_ne!(intake.state_digest().expect("digest"), before);
+    }
+
     #[test]
     fn nipopow_admission_requires_the_governance_genesis_pin() {
         let mut intake = IntakeState::new();
