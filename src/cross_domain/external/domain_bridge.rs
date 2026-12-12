@@ -203,6 +203,36 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
                     .to_string(),
             ));
         }
+        // The commitment-only refusals read nothing the peer's carrier
+        // holds, so they too run before it is decoded.
+        // The remaining free fields: no external evidence carries
+        // them, so a commitment that claims them is claiming data nobody
+        // looked at. `parent_domain_block_hash` is the exception - it is
+        // chain-linked to the previous ATTACHED hash at the blockchain seam
+        // (blockchain.rs), and `sequence` keys the registry rather than
+        // attesting anything.
+        if commitment.validator_set_hash != [0u8; 32]
+            || commitment.timestamp_ms != 0
+            || commitment.producer.is_some()
+            || !commitment.state_updates.is_empty()
+        {
+            return Ok(FinalityStatus::Rejected(
+                "the commitment claims validator set, timestamp, producer or state updates \
+                 that no external evidence attests"
+                    .to_string(),
+            ));
+        }
+
+        // The commitment hash is checked here as well as by the surrounding
+        // blockchain path. Keeping this invariant at the translation seam
+        // prevents a future direct caller from finalizing with a proof whose
+        // bytes were not the ones the commitment recorded.
+        let proof_hash = crate::domain::hash_finality_proof(proof)?;
+        if proof_hash != commitment.finality_proof_hash {
+            return Ok(FinalityStatus::Rejected(
+                "external finality proof hash does not match the commitment".to_string(),
+            ));
+        }
         let evidence = decode_external_evidence(proof)?;
         let mut seen = CryptoFacts::new();
         let attestation = self
@@ -310,33 +340,6 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
                     )));
                 }
             }
-        }
-        // The remaining free fields: no external evidence carries
-        // them, so a commitment that claims them is claiming data nobody
-        // looked at. `parent_domain_block_hash` is the exception - it is
-        // chain-linked to the previous ATTACHED hash at the blockchain seam
-        // (blockchain.rs), and `sequence` keys the registry rather than
-        // attesting anything.
-        if commitment.validator_set_hash != [0u8; 32]
-            || commitment.timestamp_ms != 0
-            || commitment.producer.is_some()
-            || !commitment.state_updates.is_empty()
-        {
-            return Ok(FinalityStatus::Rejected(
-                "the commitment claims validator set, timestamp, producer or state updates                  that no external evidence attests"
-                    .to_string(),
-            ));
-        }
-
-        // The commitment hash is checked here as well as by the surrounding
-        // blockchain path. Keeping this invariant at the translation seam
-        // prevents a future direct caller from finalizing with a proof whose
-        // bytes were not the ones the commitment recorded.
-        let proof_hash = crate::domain::hash_finality_proof(proof)?;
-        if proof_hash != commitment.finality_proof_hash {
-            return Ok(FinalityStatus::Rejected(
-                "external finality proof hash does not match the commitment".to_string(),
-            ));
         }
         // Only a commitment that finalizes reports what the adapter checked.
         for row in seen.observed() {
@@ -556,6 +559,29 @@ mod tests {
         let (mut adapter, _, _) = fixture();
         adapter.descriptor.trust_model = TrustModel::TrustedParty;
         assert_refused_before_carrier_decode(Box::new(adapter), "TrustModel::TrustedParty");
+    }
+
+    #[test]
+    fn commitment_only_refusals_come_before_carrier_decode() {
+        let garbage = FinalityProof::Raw(vec![0xde, 0xad, 0xbe, 0xef]);
+        let (adapter, domain, mut commitment) = fixture();
+        let bridge =
+            ExternalDomainFinalityBridge::new(Box::new(adapter), VerificationPolicy::proven(100));
+        // A proof whose hash the commitment did not record.
+        commitment.finality_proof_hash = [0x77; 32];
+        let result = bridge.verify_finality(&domain, &commitment, &garbage);
+        assert!(
+            matches!(&result, Ok(FinalityStatus::Rejected(reason)) if reason.contains("proof hash")),
+            "{result:?}"
+        );
+        // A commitment claiming a field no external evidence attests.
+        commitment.finality_proof_hash = crate::domain::hash_finality_proof(&garbage).unwrap();
+        commitment.timestamp_ms = 1;
+        let result = bridge.verify_finality(&domain, &commitment, &garbage);
+        assert!(
+            matches!(&result, Ok(FinalityStatus::Rejected(reason)) if reason.contains("no external evidence attests")),
+            "{result:?}"
+        );
     }
 
     #[test]
