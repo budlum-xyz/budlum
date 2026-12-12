@@ -139,6 +139,7 @@ pub(crate) enum ExternalVerifierFamily {
     TendermintBft = 29,
     TonCatchainBft = 30,
     BudZkVmExecution = 31,
+    PolkadotGrandpa = 32,
 }
 
 /// Refusal reasons when translating an external finality attestation into
@@ -268,6 +269,7 @@ impl ExternalVerifierFamily {
             "tendermint-bft" => Some(Self::TendermintBft),
             "ton-masterchain-catchain-bft" => Some(Self::TonCatchainBft),
             "zkvm-execution" => Some(Self::BudZkVmExecution),
+            "polkadot-grandpa-bft" => Some(Self::PolkadotGrandpa),
             _ => None,
         }
     }
@@ -331,6 +333,7 @@ impl ExternalVerifierFamily {
             Self::TendermintBft => "tendermint-bft",
             Self::TonCatchainBft => "ton-masterchain-catchain-bft",
             Self::BudZkVmExecution => "zkvm-execution",
+            Self::PolkadotGrandpa => "polkadot-grandpa-bft",
         }
     }
 
@@ -392,7 +395,7 @@ impl ExternalVerifierFamily {
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && matches!(descriptor.time_unit, TimeUnit::Slot | TimeUnit::Epoch)
             }
-            Self::MysticetiDag => {
+            Self::MysticetiDag | Self::PolkadotGrandpa => {
                 descriptor.finality_kind == FinalityKind::ProtocolFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Round
@@ -555,7 +558,8 @@ impl FinalityProofShape {
                 | ExternalVerifierFamily::SolanaTowerBft
                 | ExternalVerifierFamily::StellarScp
                 | ExternalVerifierFamily::TendermintBft
-                | ExternalVerifierFamily::TonCatchainBft => {
+                | ExternalVerifierFamily::TonCatchainBft
+                | ExternalVerifierFamily::PolkadotGrandpa => {
                     matches!(attestation.security, SecurityBacking::SignatureSet { .. })
                 }
             };
@@ -1017,6 +1021,13 @@ mod tests {
                 TrustModel::Trustless,
                 TimeUnit::Height,
             ),
+            (
+                ExternalVerifierFamily::PolkadotGrandpa,
+                "polkadot-grandpa-bft",
+                FinalityKind::ProtocolFinality,
+                majority,
+                TimeUnit::Round,
+            ),
         ];
 
         assert_eq!(canonical_profiles.len(), 29);
@@ -1252,7 +1263,7 @@ mod tests {
         }
     }
 
-    fn all_families() -> [ExternalVerifierFamily; 29] {
+    fn all_families() -> [ExternalVerifierFamily; 30] {
         use ExternalVerifierFamily as F;
         [
             F::AptosJolteonBft,
@@ -1284,6 +1295,7 @@ mod tests {
             F::TendermintBft,
             F::TonCatchainBft,
             F::BudZkVmExecution,
+            F::PolkadotGrandpa,
         ]
     }
 

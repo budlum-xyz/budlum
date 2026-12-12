@@ -1126,6 +1126,35 @@ impl FinalityGuarantee {
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
+            AdapterSpec::PolkadotGrandpa { pinned, .. } => {
+                // A GRANDPA justification finalizes a header prefix under a
+                // weighted authority set; the pin is that set. It signs the
+                // header, so the state root, the extrinsics root and the
+                // parent are bound. Slashing is real only when the pin says a
+                // bond escrow backs the set.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.authorities.len()
+                        <= crate::cross_domain::external::polkadot_grandpa::MAX_GRANDPA_AUTHORITIES
+                        && committee_is_sound(
+                            p.authorities.iter().map(|a| (&a.ed25519_pubkey, a.weight)),
+                        )
+                });
+                let bonded = sealed && pinned.as_ref().is_some_and(|p| p.has_slashable_bond_escrow);
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: bonded,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
         }
     }
 
@@ -3620,6 +3649,10 @@ mod external_backing_tests {
                 network: "net".into(),
                 pinned: None,
             },
+            AdapterSpec::PolkadotGrandpa {
+                network: "net".into(),
+                pinned: None,
+            },
             AdapterSpec::ZkVm {
                 network: "net".into(),
                 program_hash: None,
@@ -4493,7 +4526,7 @@ mod external_backing_tests {
             .into_iter()
             .filter(|spec| variant_table::declared_index(spec) >= 21)
             .collect();
-        assert_eq!(appended.len(), 8, "one pinned fixture per appended family");
+        assert_eq!(appended.len(), 9, "one pinned fixture per appended family");
         for spec in &appended {
             let name = variant_table::variant_name(spec);
             let guarantee = FinalityGuarantee::for_external_spec_declared(spec);
@@ -4550,6 +4583,9 @@ mod external_backing_tests {
                 AdapterSpec::StellarScp {
                     pinned: Some(p), ..
                 } => p.nodes.clear(),
+                AdapterSpec::PolkadotGrandpa {
+                    pinned: Some(p), ..
+                } => p.authorities[0].weight = 0,
                 other => panic!("unexpected fixture {other:?}"),
             }
         }

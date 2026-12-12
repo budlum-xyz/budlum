@@ -146,6 +146,7 @@ pub mod near_doomslug;
 pub mod nipopow;
 pub mod ouroboros_mithril;
 pub mod phase_a_dual;
+pub mod polkadot_grandpa;
 pub mod pospace_vdf;
 pub mod profile;
 pub mod prover;

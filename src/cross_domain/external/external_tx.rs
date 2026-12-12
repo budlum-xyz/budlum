@@ -150,6 +150,16 @@ pub enum CommitteeRotationProof {
         light_params: crate::cross_domain::external::tendermint::TendermintLightParams,
         steps: Vec<crate::cross_domain::external::tendermint::TendermintCommitEvidence>,
     },
+    /// GRANDPA scheduled authority-set change: a justification by the pinned
+    /// set finalizing a header that commits to `next_authorities`, plus a
+    /// justification by the new set that becomes each registered domain's
+    /// golden sample (`IntakeState::rotate_grandpa_authority_set`).
+    /// APPENDED (tag `3`).
+    GrandpaScheduledChange {
+        handoff: Vec<u8>,
+        next_authorities: Vec<crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority>,
+        next_golden: Box<RawConsensusEvidence>,
+    },
 }
 
 /// Objective protocol-level cryptographic equivocation or single-step fraud
@@ -213,6 +223,12 @@ pub enum ObjectiveFaultProof {
     /// depth more work. Withdraws the out-worked attestation and freezes the
     /// domain; no bond is charged. APPENDED (tag `10`).
     WorkReorg(Box<crate::cross_domain::external::work_reorg::WorkReorgProof>),
+    /// Objective GRANDPA double-precommit equivocation (one authority signing
+    /// two different targets in the same `(set_id, round)`) for an
+    /// `AdapterSpec::PolkadotGrandpa` domain. APPENDED (tag `11`).
+    GrandpaEquivocation(
+        Box<crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof>,
+    ),
 }
 
 /// What the executor hands the door: the signer, the chain, the fee the
@@ -1088,6 +1104,22 @@ fn rotate_committee(
             )?;
             Ok(())
         }
+        (
+            AdapterSpec::PolkadotGrandpa { network, .. },
+            CommitteeRotationProof::GrandpaScheduledChange {
+                handoff,
+                next_authorities,
+                next_golden,
+            },
+        ) => {
+            intake.rotate_grandpa_authority_set(
+                network,
+                handoff,
+                next_authorities.clone(),
+                next_golden,
+            )?;
+            Ok(())
+        }
         _ => Err(ExternalDomainTxError::Intake(
             IntakeError::CommitteeNotPinned.to_string(),
         )),
@@ -1138,6 +1170,9 @@ fn submit_fault_proof(
             .map(|_| ()),
         ObjectiveFaultProof::WorkReorg(reorg) => intake
             .adjudicate_work_reorg(domain, reorg, now_secs)
+            .map(|_| ()),
+        ObjectiveFaultProof::GrandpaEquivocation(proof) => intake
+            .adjudicate_grandpa_equivocation(domain, proof)
             .map(|_| ()),
     }
     .map_err(ExternalDomainTxError::from)

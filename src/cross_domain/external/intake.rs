@@ -404,6 +404,13 @@ pub enum AdapterSpec {
         #[serde(default)]
         pinned: Option<crate::cross_domain::external::ton_catchain::PinnedTonMasterchainAnchor>,
     },
+    /// Polkadot / Substrate GRANDPA prefix finality, bound to a pinned
+    /// weighted authority set (`encode_adapter_spec` tag `29`).
+    PolkadotGrandpa {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet>,
+    },
 }
 
 impl AdapterSpec {
@@ -449,6 +456,7 @@ impl AdapterSpec {
             Self::SimplexBft { .. } => Family::SimplexBft,
             Self::StellarScp { .. } => Family::StellarScp,
             Self::TonCatchainBft { .. } => Family::TonCatchainBft,
+            Self::PolkadotGrandpa { .. } => Family::PolkadotGrandpa,
         }
     }
 
@@ -503,7 +511,8 @@ impl AdapterSpec {
             | Self::RestakingAvs { network, .. }
             | Self::SimplexBft { network, .. }
             | Self::StellarScp { network, .. }
-            | Self::TonCatchainBft { network, .. } => network,
+            | Self::TonCatchainBft { network, .. }
+            | Self::PolkadotGrandpa { network, .. } => network,
         }
     }
 
@@ -789,6 +798,11 @@ impl AdapterSpec {
                 golden,
                 crate::cross_domain::external::ton_catchain::TonCatchainAdapter::with_golden,
             ),
+            Self::PolkadotGrandpa { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::polkadot_grandpa::PolkadotGrandpaAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::polkadot_grandpa::PolkadotGrandpaAdapter::with_golden,
+            ),
         }
     }
 }
@@ -984,6 +998,15 @@ pub struct IntakeState {
             crate::cross_domain::external::ouroboros_mithril::EpochStake,
         >,
     >,
+    /// Governance-pinned GRANDPA authority sets keyed by external network.
+    /// Registration admits a `PolkadotGrandpa` spec only when its inline set
+    /// equals the one installed here: a registrant that brought its own
+    /// authorities would be certifying its own finality.
+    #[serde(default)]
+    pub pinned_grandpa_sets: std::collections::BTreeMap<
+        String,
+        crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet,
+    >,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -1025,6 +1048,8 @@ pub enum AnchorFamily {
     /// One epoch's registered stake distribution (`Ouroboros Praos` with
     /// `Mithril` certificates).
     OuroborosEpoch,
+    /// Weighted GRANDPA authority set for a Polkadot / Substrate domain.
+    Grandpa,
 }
 
 impl AnchorFamily {
@@ -1046,6 +1071,7 @@ impl AnchorFamily {
             Self::Mysticeti => "mysticeti",
             Self::BitVm => "bitvm",
             Self::OuroborosEpoch => "ouroboros-epoch",
+            Self::Grandpa => "polkadot-grandpa",
         }
     }
 }
@@ -1089,6 +1115,8 @@ pub enum PinnedExternalAnchor {
     /// domain. Keyed by network and epoch: a late certificate of an earlier
     /// epoch is checked against that epoch's signers, not the newest ones.
     OuroborosEpoch(crate::cross_domain::external::ouroboros_mithril::EpochStake),
+    /// Weighted authority set (`set_id` and voters) for a GRANDPA domain.
+    Grandpa(crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet),
 }
 
 impl PinnedExternalAnchor {
@@ -1110,6 +1138,7 @@ impl PinnedExternalAnchor {
             Self::Mysticeti(_) => AnchorFamily::Mysticeti,
             Self::BitVm(_) => AnchorFamily::BitVm,
             Self::OuroborosEpoch(_) => AnchorFamily::OuroborosEpoch,
+            Self::Grandpa(_) => AnchorFamily::Grandpa,
         }
     }
 
@@ -1241,6 +1270,9 @@ impl PinnedExternalAnchor {
                 // An epoch with no signers, or whose stake sums to zero, has
                 // no threshold a certificate could clear.
                 stake.validate().map_err(|e| e.to_string())?;
+            }
+            Self::Grandpa(set) => {
+                set.validate().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1873,6 +1905,99 @@ impl IntakeState {
         Ok((*key, new_spec, new_golden, new_policy, new_admission))
     }
 
+    /// Rotate the pinned GRANDPA authority set for `network` to the set a
+    /// finalized scheduled change commits to, and move every registered
+    /// domain of that network onto it.
+    ///
+    /// `handoff` must be a justification by the currently pinned set whose
+    /// target header carries a scheduled change to `set_id + 1` with exactly
+    /// `next_authorities`. `next_golden` must be a justification by the new
+    /// set: it replaces each domain's golden sample, so readmission and probe
+    /// replay keep working after the rotation. The slashable-escrow flag is
+    /// inherited; a rotation cannot grant itself backing. Every domain is
+    /// staged before any write, so a refusal leaves the state as it was.
+    ///
+    /// WIRING: production door of `polkadot_grandpa::advance_grandpa_authority_set`
+    /// (wired via `ExternalDomainTx::RotateCommittee`).
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::CommitteeNotPinned`] when no set is installed for
+    /// `network`; the adapter's refusal of the handoff; an admission refusal
+    /// when `next_golden` does not verify under the new set.
+    pub fn rotate_grandpa_authority_set(
+        &mut self,
+        network: &str,
+        handoff: &[u8],
+        next_authorities: Vec<crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority>,
+        next_golden: &RawConsensusEvidence,
+    ) -> Result<crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet, IntakeError>
+    {
+        let Some(current) = self.pinned_grandpa_sets.get(network).cloned() else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let next = crate::cross_domain::external::polkadot_grandpa::advance_grandpa_authority_set(
+            network,
+            &current,
+            handoff,
+            next_authorities,
+            current.has_slashable_bond_escrow,
+        )
+        .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let mut staged = Vec::new();
+        for (key, entry) in &self.entries {
+            let AdapterSpec::PolkadotGrandpa {
+                network: entry_net, ..
+            } = &entry.spec
+            else {
+                continue;
+            };
+            if entry_net != network {
+                continue;
+            }
+            if next_golden.adapter != entry.golden.adapter || next_golden.network != network {
+                return Err(IntakeError::Registry(RegistryError::Adapter(
+                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
+                        rule: "GRANDPA rotation golden names another adapter or network".into(),
+                    },
+                )));
+            }
+            let new_spec = AdapterSpec::PolkadotGrandpa {
+                network: network.to_string(),
+                pinned: Some(next.clone()),
+            };
+            let rebuilt = new_spec.build(None, Some(next_golden.clone()));
+            let mut new_policy = entry.policy.clone();
+            new_policy.now = new_policy.now.max(
+                crate::cross_domain::external::polkadot_grandpa::justification_round(
+                    &next_golden.payload,
+                )
+                .unwrap_or(0),
+            );
+            let new_admission = admit(rebuilt.as_ref(), &new_policy);
+            if !new_admission.admitted {
+                return Err(IntakeError::AdmissionRefused {
+                    golden_verified: new_admission.golden_verified,
+                    passed: new_admission.passed(),
+                    total: new_admission.total(),
+                    failing: new_admission.failing_probe_names(),
+                });
+            }
+            staged.push((*key, new_spec, new_policy, new_admission));
+        }
+        for (key, new_spec, new_policy, new_admission) in staged {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.spec = new_spec;
+                entry.golden = next_golden.clone();
+                entry.policy = new_policy;
+                entry.admission = new_admission;
+            }
+        }
+        self.pinned_grandpa_sets
+            .insert(network.to_string(), next.clone());
+        Ok(next)
+    }
+
     fn commit_rotated_tendermint_anchor(
         &mut self,
         network: &str,
@@ -2210,6 +2335,17 @@ impl IntakeState {
                     );
                 }
             }
+            PinnedExternalAnchor::Grandpa(set) => {
+                if let Err(err) = set.validate() {
+                    tracing::error!(
+                        network,
+                        %err,
+                        "refused to install malformed GRANDPA authority set pin"
+                    );
+                    return;
+                }
+                self.pinned_grandpa_sets.insert(network.to_string(), set);
+            }
             PinnedExternalAnchor::HoneyBadger(committee) => {
                 if let Err(err) = self.install_honeybadger_committee(network, committee) {
                     tracing::error!(
@@ -2347,6 +2483,11 @@ impl IntakeState {
                 .and_then(|epochs| epochs.values().next_back())
                 .cloned()
                 .map(PinnedExternalAnchor::OuroborosEpoch),
+            AnchorFamily::Grandpa => self
+                .pinned_grandpa_sets
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::Grandpa),
         }
     }
 
@@ -2592,6 +2733,17 @@ impl IntakeState {
                 return Err(IntakeError::CommitteeNotPinned);
             }
         }
+        // A GRANDPA spec carries its authority set inline, and it must be the
+        // set governance installed for that network.
+        if let AdapterSpec::PolkadotGrandpa {
+            network,
+            pinned: Some(pin),
+        } = &spec
+        {
+            if self.pinned_grandpa_sets.get(network) != Some(pin) {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
+        }
         // Fail-closed admission for inline-pinned adapter families: each of
         // these variants carries its governance anchor in the spec itself, and
         // an omitted anchor is the closed admission state refused at the door.
@@ -2612,6 +2764,7 @@ impl IntakeState {
                 | AdapterSpec::SimplexBft { pinned: None, .. }
                 | AdapterSpec::StellarScp { pinned: None, .. }
                 | AdapterSpec::TonCatchainBft { pinned: None, .. }
+                | AdapterSpec::PolkadotGrandpa { pinned: None, .. }
         ) {
             return Err(IntakeError::CommitteeNotPinned);
         }
@@ -4075,6 +4228,55 @@ impl IntakeState {
         Ok((account_id, stake))
     }
 
+    /// Verify an objective GRANDPA double-precommit equivocation against the
+    /// domain's pinned authority set and freeze the domain.
+    ///
+    /// WIRING: objective GRANDPA equivocation door freezing
+    /// `AdapterSpec::PolkadotGrandpa` domains (wired via
+    /// `ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not a
+    /// `PolkadotGrandpa` domain, unpinned, or `proof` fails verification.
+    pub fn adjudicate_grandpa_equivocation(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof,
+    ) -> Result<crate::cross_domain::external::polkadot_grandpa::GrandpaSlashedAuthority, IntakeError>
+    {
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::PolkadotGrandpa { network, pinned } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: crate::cross_domain::external::polkadot_grandpa::ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = pinned else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let slashed =
+            crate::cross_domain::external::polkadot_grandpa::adjudicate_grandpa_equivocation(
+                network, pinned, proof,
+            )
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let local_height = self.registry.height();
+        let _ = self.guard.record_adverse_round(*key, local_height);
+        self.registry
+            .mark_faulted(
+                key,
+                &format!(
+                    "GRANDPA authority {} double-precommitted at set_id {} round {} (weight={})",
+                    hex::encode(slashed.authority_pubkey),
+                    slashed.set_id,
+                    slashed.round,
+                    slashed.slashed_weight
+                ),
+            )
+            .map_err(IntakeError::Registry)?;
+        Ok(slashed)
+    }
+
     /// Verify an objective `PoSpace+VDF` double-signage equivocation proof
     /// against the domain's network and optional pinned attestor key, then
     /// freeze the domain.
@@ -4233,7 +4435,7 @@ pub(crate) mod variant_table {
     use super::AdapterSpec;
 
     /// Every variant name, in declaration order.
-    pub(crate) const VARIANT_NAMES: [&str; 29] = [
+    pub(crate) const VARIANT_NAMES: [&str; 30] = [
         "EthereumSync",
         "ZkVm",
         "BitcoinSpv",
@@ -4263,6 +4465,7 @@ pub(crate) mod variant_table {
         "SimplexBft",
         "StellarScp",
         "TonCatchainBft",
+        "PolkadotGrandpa",
     ];
 
     /// The declared position of `spec`'s variant.
@@ -4297,6 +4500,7 @@ pub(crate) mod variant_table {
             AdapterSpec::SimplexBft { .. } => 26,
             AdapterSpec::StellarScp { .. } => 27,
             AdapterSpec::TonCatchainBft { .. } => 28,
+            AdapterSpec::PolkadotGrandpa { .. } => 29,
         }
     }
 
@@ -4427,6 +4631,10 @@ pub(crate) mod variant_table {
                 network: n("toncatchainbft"),
                 pinned: None,
             },
+            AdapterSpec::PolkadotGrandpa {
+                network: n("polkadotgrandpa"),
+                pinned: None,
+            },
         ]
     }
 
@@ -4445,6 +4653,7 @@ pub(crate) mod variant_table {
             mina_recursive::PinnedSuccinctGenesis,
             near_doomslug::{NearBlockProducer, PinnedNearEpoch},
             ouroboros_mithril::{EpochSigner, EpochStake, PinnedPraosEpochs},
+            polkadot_grandpa::{GrandpaAuthority, PinnedGrandpaSet},
             pospace_vdf::PinnedPoSpaceAnchor,
             restaking_avs::{AvsQuorumMember, PinnedRestakingAvsSet, RestakedOperator},
             simplex_bft::{PinnedSimplexCommittee, SimplexValidator},
@@ -4662,6 +4871,18 @@ pub(crate) mod variant_table {
                         weight: 10,
                         pq_pubkey: Vec::new(),
                     }],
+                }),
+            },
+            AdapterSpec::PolkadotGrandpa {
+                network: "polkadot-mainnet".to_string(),
+                pinned: Some(PinnedGrandpaSet {
+                    set_id: 1,
+                    authorities: vec![GrandpaAuthority {
+                        authority_id: "grandpa-0".to_string(),
+                        ed25519_pubkey: h(0x2d),
+                        weight: 10,
+                    }],
+                    has_slashable_bond_escrow: false,
                 }),
             },
         ]
@@ -6056,6 +6277,8 @@ mod tests {
             (AnchorFamily::CasperFfg, 10),
             (AnchorFamily::Mysticeti, 11),
             (AnchorFamily::BitVm, 12),
+            (AnchorFamily::OuroborosEpoch, 13),
+            (AnchorFamily::Grandpa, 14),
         ];
         for (family, index) in families {
             let bytes = bincode::serialize(&family).expect("encode family");
@@ -6094,6 +6317,17 @@ mod tests {
         );
         let bytes = bincode::serialize(&cardano).expect("encode anchor");
         assert_eq!(bytes[..4], 13u32.to_le_bytes());
+
+        let grandpa = PinnedExternalAnchor::Grandpa(
+            crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet {
+                set_id: 1,
+                authorities: Vec::new(),
+                has_slashable_bond_escrow: false,
+            },
+        );
+        let bytes = bincode::serialize(&grandpa).expect("encode anchor");
+        assert_eq!(bytes[..4], 14u32.to_le_bytes(), "GRANDPA is appended last");
+        assert!(grandpa.validate().is_err(), "an empty set is not an anchor");
     }
 
     #[test]
@@ -7856,7 +8090,7 @@ mod tests {
             variant_table::inline_pinned_family_specs().len() + 3,
             "every pinned family spec must be enumerated"
         );
-        assert_eq!(pinned_specs.len(), 18);
+        assert_eq!(pinned_specs.len(), 19);
         for spec in &pinned_specs {
             assert!(
                 spec.build(None, None).has_pinned_trust_anchor(),
@@ -7936,6 +8170,10 @@ mod tests {
             },
             AdapterSpec::TonCatchainBft {
                 network: "toncatchainbft-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::PolkadotGrandpa {
+                network: "polkadotgrandpa-mainnet".to_string(),
                 pinned: None,
             },
         ];
@@ -8055,6 +8293,13 @@ mod tests {
                 for stake in &pin.epochs {
                     state.pin_ouroboros_epoch(network.clone(), stake.clone());
                 }
+            }
+            if let AdapterSpec::PolkadotGrandpa {
+                network,
+                pinned: Some(pin),
+            } = &spec
+            {
+                state.install_pinned_anchor(network, PinnedExternalAnchor::Grandpa(pin.clone()));
             }
             let economics = IntakeState::conservative_economics(1_000_000);
             let versions = versions_for(&spec);
@@ -8212,6 +8457,7 @@ mod tests {
             SimplexBft => "SimplexBft",
             StellarScp => "StellarScp",
             TonCatchainBft => "TonCatchainBft",
+            PolkadotGrandpa => "PolkadotGrandpa",
         }
 
         let specs = variant_table::every_variant_unpinned();
@@ -8299,7 +8545,7 @@ mod tests {
             refused.is_empty(),
             "the door admits families their own profile refuses: {refused:?}"
         );
-        assert_eq!(pinned_specs.len(), 18);
+        assert_eq!(pinned_specs.len(), 19);
     }
 
     /// A descriptor that names another family, or no family at all, is

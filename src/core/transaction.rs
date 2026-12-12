@@ -4744,6 +4744,26 @@ fn encode_committee_rotation_proof(
                 encode_tendermint_commit_evidence(step, out);
             }
         }
+        CommitteeRotationProof::GrandpaScheduledChange {
+            handoff,
+            next_authorities,
+            next_golden,
+        } => {
+            put_u8(out, 3);
+            put_bytes(out, handoff);
+            put_u64(out, next_authorities.len() as u64);
+            for authority in next_authorities {
+                let crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority {
+                    authority_id,
+                    ed25519_pubkey,
+                    weight,
+                } = authority;
+                put_string(out, authority_id);
+                put_fixed(out, ed25519_pubkey);
+                put_u64(out, *weight);
+            }
+            encode_raw_evidence(next_golden, out);
+        }
     }
 }
 
@@ -4972,7 +4992,36 @@ fn encode_objective_fault_proof(
             put_bytes(out, &reorg.attested_tail);
             put_bytes(out, &reorg.witness_tail);
         }
+        ObjectiveFaultProof::GrandpaEquivocation(proof) => {
+            let crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof {
+                set_id,
+                round,
+                first,
+                second,
+            } = proof.as_ref();
+            put_u8(out, 11);
+            put_u64(out, *set_id);
+            put_u64(out, *round);
+            encode_grandpa_signed_precommit(first, out);
+            encode_grandpa_signed_precommit(second, out);
+        }
     }
+}
+
+fn encode_grandpa_signed_precommit(
+    precommit: &crate::cross_domain::external::polkadot_grandpa::GrandpaSignedPrecommit,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::polkadot_grandpa::GrandpaSignedPrecommit {
+        target_hash,
+        target_number,
+        authority_pubkey,
+        ed25519_sig,
+    } = precommit;
+    put_fixed(out, target_hash);
+    put_u64(out, *target_number);
+    put_fixed(out, authority_pubkey);
+    put_bytes(out, ed25519_sig);
 }
 
 fn encode_near_approval_inner(
@@ -5689,6 +5738,17 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 None => put_u8(out, 0),
             }
         }
+        AdapterSpec::PolkadotGrandpa { network, pinned } => {
+            put_u8(out, 29);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_polkadot_grandpa_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
     }
 }
 
@@ -5904,6 +5964,31 @@ fn encode_ton_catchain_bft_pin(
         put_fixed(out, ed25519_pubkey);
         put_u64(out, *weight);
         put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::PolkadotGrandpa` pin.
+fn encode_polkadot_grandpa_pin(
+    pin: &crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet {
+        set_id,
+        authorities,
+        has_slashable_bond_escrow,
+    } = pin;
+    put_u64(out, *set_id);
+    put_u8(out, u8::from(*has_slashable_bond_escrow));
+    put_u64(out, authorities.len() as u64);
+    for authority in authorities {
+        let crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority {
+            authority_id,
+            ed25519_pubkey,
+            weight,
+        } = authority;
+        put_string(out, authority_id);
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *weight);
     }
 }
 
