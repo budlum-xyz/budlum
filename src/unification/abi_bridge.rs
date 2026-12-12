@@ -344,13 +344,13 @@ fn validate_args(args: &[CanonicalCallArg]) -> Result<(), AbiBridgeError> {
                     )));
                 }
             }
-            CanonicalValue::AssetAmount { asset_id, amount } => {
-                if *asset_id == [0u8; 32] || *amount == 0 {
-                    return Err(AbiBridgeError::InvalidArg(format!(
-                        "argument '{}' AssetAmount requires non-zero asset_id and positive amount",
-                        arg.name
-                    )));
-                }
+            CanonicalValue::AssetAmount { asset_id, amount }
+                if *asset_id == [0u8; 32] || *amount == 0 =>
+            {
+                return Err(AbiBridgeError::InvalidArg(format!(
+                    "argument '{}' AssetAmount requires non-zero asset_id and positive amount",
+                    arg.name
+                )));
             }
             _ => {}
         }

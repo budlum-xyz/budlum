@@ -852,7 +852,8 @@ pub(crate) mod tests {
             ]));
         }
         let mut branches: Vec<Item> = (0..16).map(|_| Item::String(Vec::new())).collect();
-        let mut buckets: BTreeMap<u8, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
+        type Pair = (Vec<u8>, Vec<u8>);
+        let mut buckets: BTreeMap<u8, Vec<Pair>> = BTreeMap::new();
         for (n, v) in items {
             buckets
                 .entry(n[0])
@@ -883,13 +884,16 @@ pub(crate) mod tests {
         w
     }
 
-    /// An L1 state with one contract holding `slots`: the state root, the
-    /// code hash, the account proof and the storage proof.
+    /// The state root, the code hash, the account proof and the storage
+    /// proof of an L1 fixture.
+    pub(crate) type L1Fixture = ([u8; 32], [u8; 32], Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+    /// An L1 state with one contract holding `slots`.
     pub(crate) fn l1_fixture(
         contract: [u8; 20],
         code: &[u8],
         slots: &[([u8; 32], [u8; 32])],
-    ) -> ([u8; 32], [u8; 32], Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    ) -> L1Fixture {
         let storage: Vec<([u8; 32], Vec<u8>)> = slots
             .iter()
             .map(|(slot, word)| {

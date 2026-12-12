@@ -37,7 +37,7 @@ impl WarpVoter {
     fn classical(seed: u8, weight: u64) -> Self {
         Self {
             node_id: [seed; 20],
-            bls: BlsKeypair::from_seed(&[seed; 64]).expect("BLS keygen"),
+            bls: BlsKeypair::from_seed(&[seed; 64]).unwrap_or_else(|e| panic!("BLS keygen: {e}")),
             weight,
         }
     }
@@ -72,9 +72,7 @@ fn make_header(
     p_chain_height: u64,
     height: u64,
     parent_hash: [u8; 32],
-    state_tag: u8,
-    tx_tag: u8,
-    outbox_tag: u8,
+    [state_tag, tx_tag, outbox_tag]: [u8; 3],
     timestamp_secs: u64,
     next_validator_set_hash: Option<(u64, [u8; 32])>,
 ) -> AvalancheWarpHeader {
@@ -126,9 +124,7 @@ fn avalanche_warp_verifies_pchain_weighted_bls_quorum_discloses_unslashable_and_
         500,
         1_200,
         [0x44; 32],
-        0x55,
-        0x66,
-        0x77,
+        [0x55, 0x66, 0x77],
         1_750_000_000,
         None,
     );
@@ -211,7 +207,7 @@ fn avalanche_warp_refuses_a_two_thirds_quorum_and_a_forged_signature_and_observe
         validators: voters.iter().map(WarpVoter::to_validator).collect(),
     };
     assert!(weak_pinned.validate().is_err());
-    let hdr = make_header(500, 10, [0x11; 32], 0x22, 0x33, 0x44, 1_750_000_100, None);
+    let hdr = make_header(500, 10, [0x11; 32], [0x22, 0x33, 0x44], 1_750_000_100, None);
     let payload_ok = encode_avalanche_warp_evidence(
         hdr.clone(),
         vec![
@@ -350,9 +346,7 @@ fn avalanche_warp_rotates_pchain_validators_and_adjudicates_contradiction() {
         1_000,
         55,
         [0x88; 32],
-        0x91,
-        0x92,
-        0x93,
+        [0x91, 0x92, 0x93],
         1_750_000_500,
         Some((1_050, next_hash)),
     );
@@ -374,9 +368,7 @@ fn avalanche_warp_rotates_pchain_validators_and_adjudicates_contradiction() {
         1_050,
         56,
         rot_hdr.block_hash,
-        0xA1,
-        0xA2,
-        0xA3,
+        [0xA1, 0xA2, 0xA3],
         1_750_000_600,
         None,
     );
@@ -384,9 +376,7 @@ fn avalanche_warp_rotates_pchain_validators_and_adjudicates_contradiction() {
         1_050,
         56,
         rot_hdr.block_hash,
-        0xB1,
-        0xB2,
-        0xB3,
+        [0xB1, 0xB2, 0xB3],
         1_750_000_600,
         None,
     );
@@ -428,7 +418,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         validators: voters.iter().map(WarpVoter::to_validator).collect(),
     };
 
-    let h1 = make_header(700, 10, [0x01; 32], 0x11, 0x22, 0x33, 1_750_010_000, None);
+    let h1 = make_header(700, 10, [0x01; 32], [0x11, 0x22, 0x33], 1_750_010_000, None);
     let prover = Address::from([0x66; 32]);
     let adapter_id = AvalancheWarpAdapter::new(NET, None).descriptor().id;
     let golden = RawConsensusEvidence {
@@ -500,9 +490,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         700,
         11,
         h1.block_hash,
-        0x12,
-        0x23,
-        0x34,
+        [0x12, 0x23, 0x34],
         1_750_010_010,
         Some((750, next_hash)),
     );
@@ -518,9 +506,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         750,
         12,
         h2.block_hash,
-        0x13,
-        0x24,
-        0x35,
+        [0x13, 0x24, 0x35],
         1_750_010_020,
         None,
     );
@@ -573,9 +559,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         750,
         13,
         h3.block_hash,
-        0x41,
-        0x42,
-        0x43,
+        [0x41, 0x42, 0x43],
         1_750_010_030,
         None,
     );
@@ -583,9 +567,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         750,
         13,
         h3.block_hash,
-        0x51,
-        0x52,
-        0x53,
+        [0x51, 0x52, 0x53],
         1_750_010_030,
         None,
     );

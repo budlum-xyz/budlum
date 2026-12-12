@@ -932,9 +932,9 @@ mod tests {
     fn a_zero_program_or_zero_tip_root_is_never_recorded() {
         let mut adapter = ClaimedDomainFinalityAdapter::new(45_262);
         adapter.register_domain_program(7, [0u8; 32]);
-        assert!(adapter.registered_programs.get(&7).is_none());
+        assert!(!adapter.registered_programs.contains_key(&7));
         adapter.record_finalized_tip(7, 3, [0u8; 32]);
-        assert!(adapter.finalized_tips.get(&7).is_none());
+        assert!(!adapter.finalized_tips.contains_key(&7));
         adapter.record_finalized_tip(7, 3, [0x11; 32]);
         adapter.record_finalized_tip(7, 4, [0u8; 32]);
         assert_eq!(adapter.finalized_tips.get(&7), Some(&(3, [0x11; 32])));

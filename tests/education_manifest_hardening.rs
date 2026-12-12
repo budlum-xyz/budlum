@@ -35,7 +35,7 @@ fn education_artifact_refuses_zero_commitment_and_binds_content_kind_in_id() {
     // 1. All-zero object_commitment must fail validate().
     let zero_commit = EducationArtifact {
         contributor: Address::from([0x01; 32]),
-        content_ref: cref_pub.clone(),
+        content_ref: cref_pub,
         object_commitment: [0u8; 32],
         artifact_kind: EducationArtifactKind::Research,
         visibility: EducationVisibility::Public,
