@@ -278,3 +278,21 @@ export function detectConfusableBudName(candidate, knownNames) {
 
   return null;
 }
+
+// The resolver's refusal rule for a parsed host: a lookalike of a name the
+// user trusts (skeleton or one edit away), or of a reserved protocol name
+// (skeleton only: reserved labels are short and common, so an edit-distance
+// match would refuse honest names). Returns the reason to refuse, or null.
+export function confusableRefusal(name, apex, trustedNames) {
+  const known = Array.isArray(trustedNames) ? trustedNames : [];
+  const confusable = detectConfusableBudName(name, known);
+  if (confusable) {
+    return confusable;
+  }
+  const apexSkeleton = bnsVisualSkeleton(apex);
+  const reserved = RESERVED_LABELS.find((label) => bnsVisualSkeleton(label) === apexSkeleton);
+  if (reserved) {
+    return { candidate: name, similarTo: reserved + ".bud", reason: "visual_skeleton_match" };
+  }
+  return null;
+}

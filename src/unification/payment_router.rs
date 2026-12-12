@@ -2221,6 +2221,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_intent_with_a_zero_identity_or_past_its_deadline_is_refused() {
+        let honest = UniversalPaymentIntent {
+            payer_id: [0xA1; 32],
+            merchant_id: [0xB2; 32],
+            nonce: 1,
+            target_domain: 3,
+            target_asset_id: [0x01; 32],
+            target_amount: 10,
+            max_slippage_bps: 100,
+            deadline_unix_secs: 2_000,
+            invoice_hash: [0xCC; 32],
+            rail: PaymentRail::PosTerminal {
+                terminal_id: String::from("POS-TERM-0042"),
+                merchant_code: String::from("MCC5411"),
+                iso_currency_code: String::from("USD"),
+            },
+        };
+        assert_eq!(honest.validate(1_000), Ok(()));
+        assert!(matches!(
+            honest.validate(2_001),
+            Err(PaymentError::Expired {
+                deadline: 2_000,
+                ..
+            })
+        ));
+        for zeroed in [
+            UniversalPaymentIntent {
+                payer_id: [0u8; 32],
+                ..honest.clone()
+            },
+            UniversalPaymentIntent {
+                merchant_id: [0u8; 32],
+                ..honest.clone()
+            },
+            UniversalPaymentIntent {
+                target_asset_id: [0u8; 32],
+                ..honest.clone()
+            },
+        ] {
+            assert!(matches!(
+                zeroed.validate(1_000),
+                Err(PaymentError::InvalidIntent(_))
+            ));
+        }
+    }
+
+    #[test]
     fn pos_dollar_payment_settles_atomically_across_three_chains_and_blocks_replay() {
         let usdc_eth = [0x01; 32];
         let bud_asset = [0x02; 32];

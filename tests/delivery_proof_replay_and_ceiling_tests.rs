@@ -176,7 +176,7 @@ fn make_domain(
 }
 
 #[test]
-fn k4c_oc7_same_external_transfer_cannot_close_two_separate_intents() {
+fn same_external_transfer_cannot_close_two_separate_intents() {
     let mut state = AccountState::new();
     state.current_block_height = 10;
     let owner = addr(0xA1);
@@ -297,7 +297,7 @@ fn k4c_oc7_same_external_transfer_cannot_close_two_separate_intents() {
 }
 
 #[test]
-fn k4c_oc10_refuses_pending_domain_leg_and_enforces_certificate_outflow_ceiling() {
+fn refuses_pending_domain_leg_and_enforces_certificate_outflow_ceiling() {
     let owner = addr(0xA2);
     let emitter = addr(0xC4);
     let eth_domain_id = ExternalChain::Ethereum.domain_id();

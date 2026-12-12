@@ -45,6 +45,11 @@ services:
       # The faucet key is created straight into the faucet's own volume: it
       # holds the device's leaf counter, so exactly one copy may exist.
       - faucet_data:/home/budlum/data
+      # The scenario wallets are created straight into the RPC container's
+      # volume for the same reason: a send advances the leaf counter in the
+      # key file, so the file must be writable where `bud` signs, while the
+      # ceremony volume stays read-only on every node.
+      - rpc_data:/home/budlum/rpc-data
     environment:
       - RUST_LOG=info
       # The ceremony seals the rehearsal wallets, so it needs the password the
@@ -58,7 +63,8 @@ services:
         umask 077
         dir=/home/budlum/ceremony
         [ -f "$$dir/genesis.json" ] && exit 0
-        mkdir -p "$$dir/operators" "$$dir/work"
+        wallets=/home/budlum/rpc-data/wallets
+        mkdir -p "$$dir/operators" "$$dir/work" "$$wallets"
         # Eight full-validator records go into the ceremony.
         for i in 1 2 3 4 5 6 7 8; do
           bud validator init --chain-id 45261 --moniker "validator$$i" \
@@ -85,8 +91,8 @@ services:
         # `.bud` name is created by a primary seller settling a Primary offer,
         # and the seller list is a hashed genesis field: an address created
         # after the ceremony could never be one.
-        alice=$$(bud wallet create --key-file "$$dir/alice.key" | sed -n 's/^address: 0x//p')
-        bud wallet create --key-file "$$dir/bob.key" > /dev/null
+        alice=$$(bud wallet create --key-file "$$wallets/alice.key" | sed -n 's/^address: 0x//p')
+        bud wallet create --key-file "$$wallets/bob.key" > /dev/null
         # The testnet template has a 2025 timestamp. Use the wall clock just
         # like the devnet ceremony, or the slot ladder starts years behind.
         stamp_ms=$$(date +%s%3N)

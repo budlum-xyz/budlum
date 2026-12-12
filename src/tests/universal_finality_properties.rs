@@ -862,6 +862,99 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
 }
 
 #[test]
+fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refused() {
+    use crate::crypto::auth_policy::DeviceRow;
+    use crate::crypto::key_derivation::RootSecret;
+    use crate::unification::payment_router::{
+        PaymentError, PreauthorizedSpendAccount, SignedOfflineVoucher, OFFLINE_VOUCHER_CTX,
+    };
+    use std::collections::BTreeSet;
+
+    let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+    let payer = RootSecret::derive(&[0x32; 32], "")
+        .expect("root")
+        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .expect("policy account");
+    let mut payer_signer = payer.signer;
+    let account = PreauthorizedSpendAccount {
+        account_id: [0xaa; 32],
+        payer_policy_keys: payer_signer.keys().encode(),
+        asset_id: [0xbb; 32],
+        spend_cap_atoms: 1_000,
+        spent_atoms: 0,
+        valid_until_unix_secs: 2_000,
+        used_nonces: BTreeSet::new(),
+    };
+    let mut sign = |mut voucher: SignedOfflineVoucher, leaf: u32| {
+        let digest = voucher.signing_payload();
+        voucher.signature = payer_signer
+            .sign(OFFLINE_VOUCHER_CTX, &digest, leaf, &[0x56; 32])
+            .expect("the offline voucher context is registered")
+            .encode();
+        voucher
+    };
+    let honest = sign(
+        SignedOfflineVoucher {
+            account_id: account.account_id,
+            voucher_nonce: 1,
+            merchant_id: [0xcc; 32],
+            amount_atoms: 400,
+            valid_until_unix_secs: 1_900,
+            signature: Vec::new(),
+        },
+        0,
+    );
+
+    // The control: the same voucher verifies inside its window.
+    assert_eq!(honest.verify_offline(&account, &registry, 1_500), Ok(()));
+
+    // Past the voucher's own deadline, and past the account's.
+    assert!(matches!(
+        honest.verify_offline(&account, &registry, 1_901),
+        Err(PaymentError::Expired {
+            deadline: 1_900,
+            ..
+        })
+    ));
+    let mut short_account = account.clone();
+    short_account.valid_until_unix_secs = 1_400;
+    assert!(honest
+        .verify_offline(&short_account, &registry, 1_500)
+        .is_err());
+
+    // A zero merchant, signed honestly, is still refused.
+    let zero_merchant = sign(
+        SignedOfflineVoucher {
+            merchant_id: [0u8; 32],
+            voucher_nonce: 2,
+            ..honest.clone()
+        },
+        1,
+    );
+    assert!(matches!(
+        zero_merchant.verify_offline(&account, &registry, 1_500),
+        Err(PaymentError::InvalidIntent(_))
+    ));
+
+    // A zero account or asset id is refused before any signature is read.
+    for zeroed in [
+        PreauthorizedSpendAccount {
+            account_id: [0u8; 32],
+            ..account.clone()
+        },
+        PreauthorizedSpendAccount {
+            asset_id: [0u8; 32],
+            ..account.clone()
+        },
+    ] {
+        assert!(matches!(
+            honest.verify_offline(&zeroed, &registry, 1_500),
+            Err(PaymentError::InvalidIntent(_))
+        ));
+    }
+}
+
+#[test]
 fn canonical_payment_request_uri_roundtrips_and_refund_registry_blocks_double_refund() {
     use crate::unification::payment_router::{
         universal_asset_id, DomainTokenBalance, PaymentRail, RefundIntent, RefundRegistry,

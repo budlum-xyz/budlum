@@ -525,6 +525,7 @@ mod tests {
         assert!(blocker.is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn require_owner_only_refuses_symlinks_and_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -546,6 +547,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_atomic_owner_only_refuses_symlink_and_directory_targets() {
         let dir = tempfile::tempdir().expect("tempdir");
