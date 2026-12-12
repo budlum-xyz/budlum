@@ -5482,15 +5482,15 @@ impl AccountState {
                 "bond of {amount} exceeds the poster's spendable balance of {spendable}"
             ));
         }
-        let new_balance = balance
-            .checked_sub(amount)
-            .ok_or_else(|| format!("bond of {amount} exceeds the poster's balance of {balance}"))?;
         let held = self.external_bond_escrow.get(poster).copied().unwrap_or(0);
         let new_escrow = held.checked_add(amount).ok_or_else(|| {
             format!("escrowing {amount} overflows the poster's external bond balance of {held}")
         })?;
         let account = self.get_or_create(poster);
-        account.balance = new_balance;
+        account.balance = account
+            .balance
+            .checked_sub(amount)
+            .ok_or_else(|| format!("bond of {amount} exceeds the poster's balance of {balance}"))?;
         self.dirty_accounts.insert(*poster);
         self.external_bond_escrow.insert(*poster, new_escrow);
         Ok(())

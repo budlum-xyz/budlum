@@ -117,7 +117,13 @@ pub fn run(root: &Path) -> Result<String, String> {
             sender.trim()
         ));
     }
-    let sorted = body_of(&src, "get_sorted_transactions").unwrap_or_default();
+    // `get_sorted_transactions` may only read the clock and hand the work to
+    // `sorted_transactions_at`, so a test can pin the time; the fee walk is
+    // then checked in that body.
+    let mut sorted = body_of(&src, "get_sorted_transactions").unwrap_or_default();
+    if sorted.contains("self.sorted_transactions_at(") {
+        sorted = body_of(&src, "sorted_transactions_at").unwrap_or_default();
+    }
     if sorted.contains("by_fee.iter().rev()") {
         checked += 1;
     } else {

@@ -117,9 +117,18 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          putting back the pre-execution snapshot on revert.",
     ),
     (
+        "src/consensus/ldf/lane_tx.rs",
+        1,
+        "one in `WithdrawWork`: the matured work-lane bond returns to the \
+         member that posted it. `RegisterWork` debited the same amount with \
+         `checked_sub`, the exit row is removed before the credit, and \
+         evidence against the member removes the row, so a slashed bond is \
+         never withdrawn. No new supply.",
+    ),
+    (
         "src/execution/executor.rs",
-        12,
-        "twelve `checked_add` transfer/escrow settlements inside transaction \
+        15,
+        "fifteen `checked_add` transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -127,7 +136,11 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          refunds on timeout/cancel, immediate AI agent payment recipient \
          credit, escrowed AI agent payment release and expiry reclaim, and \
          storage custody endowment/gateway split credits (carved out of \
-         `charged_storage_fee`). None creates new supply.",
+         `charged_storage_fee`), the data-market sale escrow deposit and its \
+         payouts (the deposit is part of the sender's `final_debit`, each \
+         payout is a `checked_sub` from the sale escrow first), and a board \
+         grant escrow deposit and release payout (the same shape over the \
+         grant's own escrow account). None creates new supply.",
     ),
     (
         "src/settlement/domains.rs",
