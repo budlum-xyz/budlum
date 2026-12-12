@@ -117,6 +117,12 @@ pub struct DomainRegistration {
     #[serde(default, with = "crate::core::map_keys")]
     pub attestation_provers: BTreeMap<[u8; 32], Address>,
     pub provers: BTreeMap<Address, ProverBond>,
+    /// The parent block each accepted attestation's verified evidence binds,
+    /// keyed like `attestations`; absent where the adapter binds none. Read
+    /// by [`Self::slot_status`] to tell a live slot from one its own
+    /// successor contradicts.
+    #[serde(default, with = "crate::core::map_keys")]
+    pub attested_parents: BTreeMap<(u64, u32), [u8; 32]>,
 }
 
 impl DomainRegistration {
@@ -135,6 +141,46 @@ impl DomainRegistration {
             .keys()
             .max()
             .and_then(|k| self.attestations.get(k))
+    }
+
+    /// Whether the accepted slot `(height, version)` still reads as true:
+    /// [`SlotStatus::Superseded`] when the accepted successor of the same
+    /// version descends from another block, held when successors disagree.
+    /// A slot that is not in the book reads live; there is nothing to read.
+    ///
+    /// [`SlotStatus::Superseded`]: crate::cross_domain::external::slot_validity::SlotStatus::Superseded
+    #[must_use]
+    pub fn slot_status(
+        &self,
+        height: u64,
+        version: u32,
+    ) -> crate::cross_domain::external::slot_validity::SlotStatus {
+        let block = self
+            .attestations
+            .get(&(height, version))
+            .and_then(|att| att.attested_block_hash);
+        let successors = height.checked_add(1).and_then(|next| {
+            self.attested_parents
+                .get(&(next, version))
+                .map(|parent| (next, *parent))
+        });
+        crate::cross_domain::external::slot_validity::status_of(height, block, successors)
+    }
+
+    /// Accepted slots that no longer read live: superseded by, or held
+    /// against, an accepted successor of the same evidence version.
+    #[must_use]
+    pub fn contradicted_slots(
+        &self,
+    ) -> Vec<(
+        (u64, u32),
+        crate::cross_domain::external::slot_validity::SlotStatus,
+    )> {
+        self.attestations
+            .keys()
+            .map(|(height, version)| ((*height, *version), self.slot_status(*height, *version)))
+            .filter(|(_, status)| !status.is_live())
+            .collect()
     }
 }
 
@@ -320,6 +366,7 @@ impl ExternalDomainRegistry {
                 attestations: BTreeMap::new(),
                 attestation_provers: BTreeMap::new(),
                 provers,
+                attested_parents: BTreeMap::new(),
             },
         );
         Ok(domain)
@@ -1218,6 +1265,7 @@ impl ExternalDomainRegistry {
         };
         let mut withdrawn = 0usize;
         for slot in slots {
+            reg.attested_parents.remove(slot);
             if let Some(attestation) = reg.attestations.remove(slot) {
                 reg.attestation_provers.insert(
                     slashed_claim_tombstone(
@@ -1875,6 +1923,55 @@ mod tests {
             bincode::deserialize(&bytes).expect("the current shape decodes");
         assert_eq!(state, back, "the consensus state must round trip");
         assert!(back.registry.domain(&key).is_some());
+    }
+
+    /// A slot whose accepted successor of the same version descends from
+    /// another block reads superseded; a successor built on it keeps it live;
+    /// withdrawing the successor drops its parent with it.
+    #[test]
+    fn a_slot_contradicted_by_its_successor_reads_superseded() {
+        use crate::cross_domain::external::slot_validity::SlotStatus;
+        let (mut registry, key, att) = registered();
+        let slot = (att.height, att.evidence_version);
+        let next_slot = (att.height + 1, att.evidence_version);
+        {
+            let reg = registry.domain_mut(&key).expect("domain");
+            reg.attestations
+                .get_mut(&slot)
+                .expect("slot")
+                .attested_block_hash = Some([0xA1; 32]);
+            let mut next = att.clone();
+            next.height += 1;
+            next.attested_block_hash = Some([0xB2; 32]);
+            reg.attestations.insert(next_slot, next);
+            reg.attested_parents.insert(next_slot, [0xA1; 32]);
+        }
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.slot_status(slot.0, slot.1), SlotStatus::Live);
+        assert!(reg.contradicted_slots().is_empty());
+
+        registry
+            .domain_mut(&key)
+            .expect("domain")
+            .attested_parents
+            .insert(next_slot, [0xEE; 32]);
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(
+            reg.slot_status(slot.0, slot.1),
+            SlotStatus::Superseded {
+                at_height: next_slot.0,
+                parent: [0xEE; 32]
+            }
+        );
+        assert_eq!(reg.contradicted_slots().len(), 1);
+        assert_eq!(reg.slot_status(next_slot.0, next_slot.1), SlotStatus::Live);
+
+        registry
+            .withdraw_outworked(&key, &[next_slot])
+            .expect("withdraw");
+        let reg = registry.domain(&key).expect("domain");
+        assert!(!reg.attested_parents.contains_key(&next_slot));
+        assert_eq!(reg.slot_status(slot.0, slot.1), SlotStatus::Live);
     }
 
     #[test]

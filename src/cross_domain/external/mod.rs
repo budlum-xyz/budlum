@@ -155,6 +155,7 @@ pub mod restaking_avs;
 pub mod selftest;
 pub mod sentry;
 pub mod simplex_bft;
+pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
 pub mod stark_validity_rollup;

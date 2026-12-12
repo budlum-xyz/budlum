@@ -2737,7 +2737,16 @@ impl IntakeState {
                 )?;
             }
         }
-        Ok(self.registry.submit(adapter.as_ref(), evidence, &policy)?)
+        let attestation = self.registry.submit(adapter.as_ref(), evidence, &policy)?;
+        // The parent this evidence binds is what tells a later reader whether
+        // the slot below it is still true (`DomainRegistration::slot_status`).
+        if let Some(parent) = adapter.attested_parent(evidence) {
+            if let Some(reg) = self.registry.domain_mut(&key) {
+                reg.attested_parents
+                    .insert((attestation.height, attestation.evidence_version), parent);
+            }
+        }
+        Ok(attestation)
     }
 
     /// Cryptographically verify a contradicting finality proof against the same

@@ -4003,6 +4003,17 @@ impl BudlumApiServer for RpcServer {
                    },
                    "provers": provers,
                    "latestAttestation": to_val("Attestation", serde_json::to_value(latest))?,
+                   "latestSlotStatus": latest
+                       .map(|att| registration.slot_status(att.height, att.evidence_version).as_str()),
+                   "contradictedSlots": registration
+                       .contradicted_slots()
+                       .into_iter()
+                       .map(|((height, version), status)| serde_json::json!({
+                           "height": height,
+                           "evidenceVersion": version,
+                           "status": status.as_str(),
+                       }))
+                       .collect::<Vec<_>>(),
                    "lastBacking": to_val("Backing", serde_json::to_value(last_backing))?,
                    "attestationsHeld": registration.attestations.len(),
                    "admissionDigest": format!("0x{}", hex::encode(registration.admission_digest)),
