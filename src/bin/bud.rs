@@ -5238,7 +5238,9 @@ fn run_node_identity(
 /// place a malformed asset reference can be caught is before it is bound.
 fn local_asset_bytes(local_asset: &str) -> Result<Vec<u8>, String> {
     let trimmed = local_asset.trim();
-    if trimmed.contains(':') {
+    // An empty reference names no asset: it goes to the CAIP-19 check, which
+    // refuses it, instead of hashing to the id of the empty byte string.
+    if trimmed.is_empty() || trimmed.contains(':') {
         if !budlum_core::object_layer::validate_caip19(trimmed) {
             return Err(format!(
                 "--local-asset `{trimmed}` is not a valid CAIP-19 asset reference \
