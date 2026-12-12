@@ -12,6 +12,7 @@ pub mod keccak;
 pub mod merkle_path;
 pub mod mldsa_ntt;
 pub mod sha256;
+pub mod transcript;
 
 /// Re-exported so sibling proof crates (`bud-pul`) implement `Air` under the
 /// exact pinned Plonky3 version without duplicating manifest edges.
