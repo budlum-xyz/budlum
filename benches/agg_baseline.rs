@@ -6,9 +6,10 @@
 //! against a measured number and not against an estimate:
 //!
 //! 1. Per scheme: the canonical name, the public key bytes, the signature
-//!    bytes and the time one verification takes. The schemes are the ones a
-//!    transaction witness can carry: ML-DSA-87 (the lattice third of the
-//!    account policy, V9) and SLH-DSA-SHAKE-256s (the policy root key).
+//!    bytes and the time one verification takes, for the scheme a witness
+//!    carries on its own: SLH-DSA-SHAKE-256s (the policy root key).
+//!    ML-DSA-87 signs only as the lattice third of an account policy (V9),
+//!    so it is measured inside the V9 block rows below, never alone.
 //! 2. Per block of 100 and of 1000 transfers in the V9 form: the
 //!    protobuf size of the block with and without witnesses, the share of the
 //!    witness section, and the time to verify every transaction.
@@ -45,8 +46,6 @@ use prost::Message;
 const SIGNERS: u32 = 8;
 /// Block sizes the directive asks for.
 const BLOCK_SIZES: [usize; 2] = [100, 1000];
-/// Messages signed per lattice scheme, each verified `VERIFY_ROUNDS` times.
-const LATTICE_SAMPLES: usize = 16;
 /// Messages signed for the hash-based scheme: one signature costs seconds
 /// there, and the verification time is what is measured.
 const HASH_SAMPLES: usize = 2;
@@ -154,21 +153,6 @@ fn measure_scheme(
 
 fn message(index: usize) -> Vec<u8> {
     format!("budlum aggregation baseline message {index}").into_bytes()
-}
-
-fn lattice_row(scheme: SchemeId) -> SchemeRow {
-    let seed = [0x5A_u8; pq::ML_DSA_SEED_LEN];
-    let public_key = pq::ml_dsa_public_key(scheme, &seed)
-        .unwrap_or_else(|_| fail("ML-DSA key generation failed"));
-    let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..LATTICE_SAMPLES)
-        .map(|i| {
-            let msg = message(i);
-            let sig = pq::ml_dsa_sign(scheme, &seed, &msg, ctx::TX_V9, &[0x11_u8; 32])
-                .unwrap_or_else(|_| fail("ML-DSA signing failed"));
-            (msg, sig)
-        })
-        .collect();
-    measure_scheme(scheme, ctx::TX_V9, &public_key, &signed)
 }
 
 fn hash_row(scheme: SchemeId) -> SchemeRow {
@@ -375,10 +359,7 @@ fn print_blocks(rows: &[BlockRow]) {
 }
 
 fn main() {
-    let schemes = [
-        lattice_row(SchemeId::ML_DSA_87),
-        hash_row(SchemeId::SLH_DSA_SHAKE_256S),
-    ];
+    let schemes = [hash_row(SchemeId::SLH_DSA_SHAKE_256S)];
     print_schemes(&schemes);
 
     let mut blocks = Vec::new();
