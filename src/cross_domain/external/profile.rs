@@ -155,6 +155,20 @@ pub struct DomainProfile {
 }
 
 impl DomainProfile {
+    /// The part of [`Self::last_backing`] a reader can still hold the domain
+    /// to: the last accepted backing while the domain serves, none once it is
+    /// faulted, isolated or retired. `last_backing` stays the record of what
+    /// was once checked; a frozen domain's last attestation may be the very
+    /// claim its freeze withdrew.
+    #[must_use]
+    pub const fn backing_in_force(&self) -> Option<&SecurityBacking> {
+        if self.state.serves() {
+            self.last_backing.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// The ratio of refusals to attempts, as a pair rather than a percentage:
     /// a percentage invites a threshold, and any threshold we chose would be
     /// a score with extra steps.
@@ -266,6 +280,55 @@ pub const BOND_UNIT: &str = "atoms";
 mod tests {
     use super::*;
     use crate::cross_domain::external::spec::AdapterId;
+
+    /// Only a serving domain keeps a backing a reader can hold it to; a
+    /// faulted, isolated or retired one reads as backed by nothing, while its
+    /// last checked backing stays on record.
+    #[test]
+    fn only_a_serving_domain_keeps_a_backing_in_force() {
+        let mut profile = sample_profile();
+        profile.last_backing = Some(SecurityBacking::None);
+        for state in [
+            DomainState::Registered,
+            DomainState::Admitted,
+            DomainState::Active,
+            DomainState::Retired,
+            DomainState::Faulted,
+            DomainState::QuantumIsolated,
+        ] {
+            profile.state = state;
+            assert_eq!(
+                profile.backing_in_force().is_some(),
+                state.serves(),
+                "{state:?}"
+            );
+            assert!(profile.last_backing.is_some());
+        }
+    }
+
+    fn sample_profile() -> DomainProfile {
+        DomainProfile {
+            domain: DomainKey::from_parts(&AdapterId::from_name("eth"), "mainnet"),
+            state: DomainState::Active,
+            consensus_kind: String::from("gasper-pos"),
+            finality_kind: FinalityKind::Probabilistic,
+            required_depth: 2,
+            trust_model: TrustModel::Trustless,
+            accepted_evidence_versions: vec![1],
+            evidence_forks: 0,
+            bond_atoms: 500,
+            bond_unit: BOND_UNIT,
+            bond_posters: 2,
+            attestations_accepted: 4,
+            attestations_refused: 0,
+            last_accepted_height: Some(12),
+            last_verified_at: Some(8),
+            last_backing: None,
+            history: Vec::new(),
+            crypto_facts: CryptoFacts::new(),
+            quantum_class: None,
+        }
+    }
 
     #[test]
     fn domain_profile_deserializes_from_non_static_json() {

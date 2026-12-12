@@ -1058,6 +1058,94 @@ mod tests {
         .expect("composed certificate must pass the derivation gate");
     }
 
+    #[test]
+    fn a_row_edited_after_compose_cannot_move_value() {
+        // Inflating the bond of an established row after compose leaves the
+        // bucket root and digest behind: the certificate no longer re-derives.
+        let mut inflated = single_domain_cert(14);
+        inflated.established[0].bond_atoms = u128::MAX;
+        assert_eq!(
+            check_certificate_value_gate(
+                &inflated,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                14,
+                None,
+                FinalityBinds::NONE,
+            ),
+            Err(ValueGateRefusal::CertificateNotDerived)
+        );
+
+        // Moving a pending row into the established bucket, counts and all,
+        // is refused the same way: compose would put it back.
+        let mut promoted = compose(&[
+            entry(
+                15,
+                FinalityReversibility::CryptographicValidity,
+                true,
+                5_000,
+                FinalityVerdict::Established,
+            ),
+            entry(
+                16,
+                FinalityReversibility::CryptographicValidity,
+                true,
+                5_000,
+                FinalityVerdict::Pending {
+                    reason: FinalityPendingReason::EvidenceMissing,
+                },
+            ),
+        ])
+        .expect("compose two rows");
+        let row = promoted.pending.remove(0);
+        promoted.established.push(row);
+        promoted.pending_count = 0;
+        promoted.established_count = 2;
+        assert_eq!(
+            check_certificate_value_gate(
+                &promoted,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                16,
+                None,
+                FinalityBinds::NONE,
+            ),
+            Err(ValueGateRefusal::CertificateNotDerived)
+        );
+    }
+
+    #[test]
+    fn the_gate_verdict_does_not_depend_on_row_order() {
+        let a = entry(
+            21,
+            FinalityReversibility::CryptographicValidity,
+            true,
+            5_000,
+            FinalityVerdict::Established,
+        );
+        let b = entry(
+            22,
+            FinalityReversibility::DeterministicQuorum,
+            true,
+            3_333,
+            FinalityVerdict::Established,
+        );
+        let forward = compose(&[a.clone(), b.clone()]).expect("compose forward");
+        let backward = compose(&[b, a]).expect("compose backward");
+        assert_eq!(forward, backward);
+        let gate = |cert: &GlobalFinalityCertificate| {
+            check_certificate_value_gate(
+                cert,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                21,
+                Some(22),
+                FinalityBinds::NONE,
+            )
+        };
+        assert_eq!(gate(&forward), gate(&backward));
+    }
+
     // -- Gate 2: quantum posture ------------------------------------------
     #[test]
     fn crqc_alarm_stops_value_on_classical_domain() {

@@ -109,6 +109,18 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    --amount-bud <amount>` signs from that wallet; `bud undelegate` starts the
    exit and `bud withdraw-delegation` pays it out after the unbonding period
    (see the [delegation guide](DELEGATION.md)).
+9. **Back a bridged domain.** On the public testnet a bridge flow from an
+   external domain is refused until governance installs a ceiling for it.
+   A prover backs that ceiling with `bud --rpc-url http://127.0.0.1:18545
+   --signing-chain-id 45261 bridge post-bond --key-file
+   ./secrets/wallet.json --domain <id> --bond-bud <amount>` and pins the
+   key its state statements are signed with by `bud ... bridge pin-prover
+   --domain <id> --prover-ed25519-pubkey 0x<32 bytes>`. Anyone holding two
+   of that key's signatures over different roots for one height sends
+   `bud ... bridge report-double-root --domain <id> --domain-height <h>
+   --state-root-a 0x<32> --ed25519-sig-a <hex> --state-root-b 0x<32>
+   --ed25519-sig-b <hex>`: the node checks both signatures, slashes the
+   bond, pays the sender the finder's share and freezes the domain.
 
 ## What is open
 

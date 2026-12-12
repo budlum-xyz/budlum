@@ -639,6 +639,25 @@ pub enum EconomicGuardError {
     UnknownQueuedWithdrawal(Hash32),
     /// Contradiction or external adapter proof failed verification.
     InvalidEvidence(String),
+    /// A flow named a height whose window precedes the domain's active
+    /// window: a stale height must not reset the window's spent atoms.
+    WindowRegressed {
+        domain_id: DomainId,
+        window: u64,
+        active_window: u64,
+    },
+    /// The finality certificate is not the one derived for the height being
+    /// settled, or its rows do not recompose to its digest.
+    CertificateNotDerived {
+        checkpoint_height: u64,
+        current_height: u64,
+    },
+    /// The challenger address is zero: no one can be paid the finder share.
+    ZeroChallenger,
+    /// Evidence against a domain that is already frozen and holds no live
+    /// bond names no fresh offender: it would slash nothing and only take a
+    /// slot in the replay ledger every other domain shares.
+    RedundantEvidence(Hash32),
 }
 
 impl std::fmt::Display for EconomicGuardError {
@@ -717,6 +736,27 @@ impl std::fmt::Display for EconomicGuardError {
                 f,
                 "queued withdrawal {} does not exist",
                 hex::encode(id)
+            ),
+            Self::WindowRegressed {
+                domain_id,
+                window,
+                active_window,
+            } => write!(
+                f,
+                "domain {domain_id} bridge flow names window {window}, before its active window {active_window}"
+            ),
+            Self::CertificateNotDerived {
+                checkpoint_height,
+                current_height,
+            } => write!(
+                f,
+                "finality certificate at checkpoint {checkpoint_height} is not the one derived for height {current_height}"
+            ),
+            Self::ZeroChallenger => write!(f, "a contradiction names a zero challenger"),
+            Self::RedundantEvidence(digest) => write!(
+                f,
+                "evidence {} against a frozen domain with no live bond slashes no one",
+                hex::encode(digest)
             ),
             Self::InvalidEvidence(msg) => write!(f, "invalid contradiction evidence: {msg}"),
         }
@@ -997,7 +1037,13 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
             let consumers = u128::from(policy.shared_consumer_count.max(1));
             let dedicated_stake = total_weight / consumers;
             let stake_cap = mul_bps_floor(dedicated_stake, policy.stake_haircut_bps);
-            bond_cap.map_or(stake_cap, |bc| stake_cap.min(bc))
+            // `total_weight` is the external protocol's own unit: a sync
+            // committee counts signers, a Tendermint set sums voting power,
+            // a Solana set sums lamports, and nothing here converts it to
+            // atoms. Until a unit is pinned for it, stake credit is admitted
+            // only through a bond and never above the bond's haircut; with
+            // no bond the set earns what an unslashable set earns: nothing.
+            bond_cap.map_or(0, |bc| stake_cap.min(bc))
         }
         SecurityBacking::Work { difficulty_bits } => {
             let work_cap = if *difficulty_bits >= policy.min_work_difficulty_bits {
@@ -1051,11 +1097,9 @@ pub fn effective_ceiling_from_certificate_row(
         entry.bond_atoms,
         entry.bond_atoms,
     );
-    if cert_bound.safe_value_outflow_ceiling_atoms > 0 {
-        policy_cap.min(cert_bound.safe_value_outflow_ceiling_atoms)
-    } else {
-        policy_cap
-    }
+    // Weakest link: a row whose bond derives a zero outflow ceiling admits
+    // nothing, rather than falling back to the looser policy cap.
+    policy_cap.min(cert_bound.safe_value_outflow_ceiling_atoms)
 }
 
 /// Consensus-deterministic adaptive escrow ceiling and contradiction slashing
@@ -1342,6 +1386,18 @@ impl BridgeEconomicGuard {
         self.domains.get(&domain_id)
     }
 
+    /// Blocks elapsed since `domain`'s recorded window breach, at
+    /// `now_height`: the detection delay a monitor reads, `None` when the
+    /// domain has no breach on record.
+    #[must_use]
+    pub fn window_breach_block_lag(&self, domain: DomainId, now_height: u64) -> Option<u64> {
+        self.domains
+            .get(&domain)?
+            .window_breach
+            .as_ref()
+            .map(|breach| now_height.saturating_sub(breach.height))
+    }
+
     /// Every domain whose last refused flow exceeded its window ceiling,
     /// paired with the witness of that refusal.
     ///
@@ -1384,6 +1440,19 @@ impl BridgeEconomicGuard {
     ) -> Result<(), EconomicGuardError> {
         validate_policy(&policy)?;
         if let Some(existing) = self.domains.get_mut(&domain_id) {
+            // A frozen domain's bond and its slashing trail are evidence:
+            // nothing reconfigures them away.
+            if let DomainGuardStatus::FrozenByContradiction {
+                evidence_digest, ..
+            } = existing.status
+            {
+                if prover_bond != existing.prover_bond {
+                    return Err(EconomicGuardError::DomainFrozen {
+                        domain_id,
+                        evidence_digest,
+                    });
+                }
+            }
             existing.policy = policy;
             existing.prover_bond = prover_bond;
             return Ok(());
@@ -1400,6 +1469,58 @@ impl BridgeEconomicGuard {
             },
         );
         Ok(())
+    }
+
+    /// Take the backing the external-domain intake just verified for
+    /// `domain_id`. The intake is the one place evidence is verified; the
+    /// guard reads what it accepted rather than verifying a second time. A
+    /// domain with no ceiling policy has nothing to update and routes nothing
+    /// anyway; a frozen domain keeps its freeze, because a fresh backing is
+    /// no verdict on the contradiction that froze it.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::DomainFrozen`] when the domain is frozen.
+    pub fn adopt_intake_backing(
+        &mut self,
+        domain_id: DomainId,
+        backing: SecurityBacking,
+    ) -> Result<(), EconomicGuardError> {
+        let Some(record) = self.domains.get_mut(&domain_id) else {
+            return Ok(());
+        };
+        if let DomainGuardStatus::FrozenByContradiction {
+            evidence_digest, ..
+        } = record.status
+        {
+            return Err(EconomicGuardError::DomainFrozen {
+                domain_id,
+                evidence_digest,
+            });
+        }
+        record.policy.backing = backing;
+        Ok(())
+    }
+
+    /// Freeze `domain_id` on a contradiction the external-domain intake
+    /// proved and slashed. The intake verified the conflicting proofs and
+    /// took the carrier's bond; the guard's part is to stop the window, so no
+    /// value routes on a finality shown false. A second freeze keeps the
+    /// first, and a domain with no ceiling policy has no window to stop.
+    pub fn freeze_from_intake_contradiction(
+        &mut self,
+        domain_id: DomainId,
+        evidence_digest: Hash32,
+        height: u64,
+    ) {
+        if let Some(record) = self.domains.get_mut(&domain_id) {
+            if matches!(record.status, DomainGuardStatus::Active) {
+                record.status = DomainGuardStatus::FrozenByContradiction {
+                    frozen_at_height: height,
+                    evidence_digest,
+                };
+            }
+        }
     }
 
     /// Verify a raw external consensus evidence bundle through one of the
@@ -1559,6 +1680,13 @@ impl BridgeEconomicGuard {
         }
         let win_len = rec.policy.window_blocks.max(1);
         let window_idx = current_height / win_len;
+        if window_idx < rec.active_window {
+            return Err(EconomicGuardError::WindowRegressed {
+                domain_id,
+                window: window_idx,
+                active_window: rec.active_window,
+            });
+        }
         let used = if window_idx == rec.active_window {
             rec.window_used_atoms
         } else {
@@ -1648,6 +1776,17 @@ impl BridgeEconomicGuard {
         certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), EconomicGuardError> {
         self.ensure_not_paused(domain_id)?;
+        // The ceiling is read from the certificate derived for this very
+        // height, and only after its rows recompose to its digest: a stale or
+        // hand-built row with a larger bond would otherwise loosen it.
+        if certificate.checkpoint_height != current_height
+            || certificate.verify_integrity().is_err()
+        {
+            return Err(EconomicGuardError::CertificateNotDerived {
+                checkpoint_height: certificate.checkpoint_height,
+                current_height,
+            });
+        }
         let Some(rec) = self.domains.get(&domain_id) else {
             if self.require_configured_domains {
                 return Err(EconomicGuardError::UnknownDomain(domain_id));
@@ -1665,6 +1804,13 @@ impl BridgeEconomicGuard {
         }
         let win_len = rec.policy.window_blocks.max(1);
         let window_idx = current_height / win_len;
+        if window_idx < rec.active_window {
+            return Err(EconomicGuardError::WindowRegressed {
+                domain_id,
+                window: window_idx,
+                active_window: rec.active_window,
+            });
+        }
         let used = if window_idx == rec.active_window {
             rec.window_used_atoms
         } else {
@@ -1974,6 +2120,9 @@ impl BridgeEconomicGuard {
         challenger: Address,
         at_height: u64,
     ) -> Result<ContradictionOutcome, EconomicGuardError> {
+        if challenger == Address::zero() {
+            return Err(EconomicGuardError::ZeroChallenger);
+        }
         let Some(rec) = self.domains.get(&domain_id) else {
             return Err(EconomicGuardError::UnknownDomain(domain_id));
         };
@@ -2316,6 +2465,26 @@ impl BridgeEconomicGuard {
         if self.consumed_evidence.contains(&evidence_digest) {
             return Err(EconomicGuardError::DuplicateEvidence(evidence_digest));
         }
+        if let Some(existing) = self.domains.get(&domain_id) {
+            if let DomainGuardStatus::FrozenByContradiction {
+                evidence_digest: frozen_digest,
+                ..
+            } = existing.status
+            {
+                // The freezing evidence stays refused after the replay
+                // horizon prunes it.
+                if bool::from(frozen_digest.ct_eq(&evidence_digest)) {
+                    return Err(EconomicGuardError::DuplicateEvidence(evidence_digest));
+                }
+                let bond_live = existing
+                    .prover_bond
+                    .as_ref()
+                    .is_some_and(|b| b.live_atoms() > 0);
+                if !bond_live && new_offender_keys.is_empty() {
+                    return Err(EconomicGuardError::RedundantEvidence(evidence_digest));
+                }
+            }
+        }
         if self.consumed_evidence.len().saturating_add(1) > MAX_GUARD_REPLAY_ENTRIES
             || self
                 .slashed_offenders
@@ -2612,7 +2781,18 @@ mod tests {
             window_blocks: 100,
             ..DomainCeilingPolicy::default()
         };
-        guard.configure_domain(12, slashable, None).unwrap();
+        // Bondless, the set earns nothing: its weight is not in atoms.
+        guard.configure_domain(12, slashable.clone(), None).unwrap();
+        assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 0);
+        // With a bond whose haircut (20_000 * 90% = 18_000) clears the stake
+        // cap, the stake cap is the window.
+        guard
+            .configure_domain(
+                12,
+                slashable,
+                Some(make_bond(Address::from([0xB2; 32]), 20_000)),
+            )
+            .unwrap();
         assert_eq!(effective_ceiling_atoms(guard.record(12).unwrap()), 9_999);
 
         guard.check_and_record_flow(12, 6_000, 10).unwrap();
@@ -3636,7 +3816,7 @@ mod tests {
                     window_blocks: 100,
                     ..DomainCeilingPolicy::default()
                 },
-                None,
+                Some(make_bond(Address::from([0xB4; 32]), 200_000)),
             )
             .expect("configure domain");
 
@@ -3944,10 +4124,10 @@ mod tests {
     fn the_window_breach_sweep_names_only_the_domains_whose_last_flow_was_refused() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(21, signature_set_policy(3_000, 100), None)
+            .configure_domain(21, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid policy for the breached domain");
         guard
-            .configure_domain(22, signature_set_policy(3_000, 100), None)
+            .configure_domain(22, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid policy for the quiet domain");
 
         assert!(
@@ -3965,6 +4145,12 @@ mod tests {
         assert_eq!(breaches[0].0, 21);
         assert_eq!(breaches[0].1.requested_atoms, 2_000);
         assert_eq!(breaches[0].1.ceiling_atoms, 999);
+    }
+
+    /// A bond whose 90% haircut (1_800) clears the 999-atom stake cap these
+    /// tests use, so the stake cap stays the window they measure.
+    fn stake_bond() -> ProverBond {
+        make_bond(Address::from([0xB3; 32]), 2_000)
     }
 
     fn signature_set_policy(total_weight: u128, window_blocks: u64) -> DomainCeilingPolicy {
@@ -3987,7 +4173,7 @@ mod tests {
         let mut guard = BridgeEconomicGuard::new();
         // 3_000 weight at the 33.33% stake haircut -> 999 atoms per window.
         guard
-            .configure_domain(11, signature_set_policy(3_000, 100), None)
+            .configure_domain(11, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
 
         // A flow that fits leaves no breach behind: ordinary traffic is not an
@@ -4058,7 +4244,7 @@ mod tests {
     ) {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(12, signature_set_policy(3_000, 100), None)
+            .configure_domain(12, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
 
         guard
@@ -4092,7 +4278,7 @@ mod tests {
     fn a_certificate_row_that_refuses_a_flow_also_witnesses_the_breach() {
         let mut guard = BridgeEconomicGuard::new();
         guard
-            .configure_domain(13, signature_set_policy(3_000, 100), None)
+            .configure_domain(13, signature_set_policy(3_000, 100), Some(stake_bond()))
             .expect("valid signature-set policy");
         // A Pending row holds the domain's effective ceiling at strictly zero
         // for the block, so any non-zero flow is refused there. The row is
@@ -4103,7 +4289,7 @@ mod tests {
             crate::consensus::universal_finality::compose(&[pending_certificate_entry(13)])
                 .expect("a single pending row seals");
         let err = guard
-            .check_and_record_flow_with_certificate(13, 1, 1_050, &certificate)
+            .check_and_record_flow_with_certificate(13, 1, 1_000, &certificate)
             .expect_err("a Pending row holds the ceiling at zero");
         assert!(matches!(
             err,
@@ -4121,6 +4307,123 @@ mod tests {
         assert_eq!(breach.ceiling_atoms, 0);
         assert_eq!(breach.requested_atoms, 1);
         assert!(breach.single_attempt_over_ceiling);
+    }
+
+    /// A certificate is read only at the height it was derived for and only
+    /// when its rows recompose to its digest; a flow at a height whose
+    /// window precedes the active one is refused rather than resetting the
+    /// window's spent atoms.
+    #[test]
+    fn a_stale_certificate_or_a_regressed_window_moves_nothing() {
+        let mut guard = BridgeEconomicGuard::production();
+        guard
+            .configure_domain(
+                999,
+                DomainCeilingPolicy {
+                    window_blocks: 10,
+                    ..signature_set_policy(3_000, 10)
+                },
+                None,
+            )
+            .unwrap();
+        let before = guard.root();
+        let cert = refusal_test_certificate(10);
+        assert_eq!(
+            guard.check_and_record_flow_with_certificate(999, 1, 11, &cert),
+            Err(EconomicGuardError::CertificateNotDerived {
+                checkpoint_height: 10,
+                current_height: 11,
+            })
+        );
+        let mut tampered = cert.clone();
+        tampered.established[0].bond_atoms = u128::MAX;
+        assert!(matches!(
+            guard.check_and_record_flow_with_certificate(999, 1, 10, &tampered),
+            Err(EconomicGuardError::CertificateNotDerived { .. })
+        ));
+        assert_eq!(guard.root(), before);
+
+        guard.domains.get_mut(&999).unwrap().active_window = 5;
+        guard.domains.get_mut(&999).unwrap().window_used_atoms = 7;
+        let before = guard.root();
+        assert_eq!(
+            guard.check_and_record_flow(999, 1, 20),
+            Err(EconomicGuardError::WindowRegressed {
+                domain_id: 999,
+                window: 2,
+                active_window: 5,
+            })
+        );
+        assert_eq!(guard.root(), before);
+    }
+
+    /// A zero challenger is refused, a frozen domain's bond is not
+    /// reconfigured away, and once the bond is swept, evidence naming no
+    /// fresh offender cannot take a slot in the shared replay ledger.
+    #[test]
+    fn a_frozen_domain_keeps_its_bond_and_refuses_redundant_evidence() {
+        let prover_ed = KeyPair::from_seed(&[0x74; 32]).unwrap();
+        let prover = Address::from([0x74; 32]);
+        let challenger = Address::from([0xC4; 32]);
+        let mut guard = BridgeEconomicGuard::new();
+        let policy = DomainCeilingPolicy {
+            prover_ed25519_pubkey: Some(prover_ed.public_key_bytes()),
+            ..signature_set_policy(3_000, 100)
+        };
+        guard
+            .configure_domain(22, policy.clone(), Some(make_bond(prover, 10_000)))
+            .unwrap();
+        let report = |height: u64, a: u8, b: u8| {
+            let (root_a, root_b) = ([a; 32], [b; 32]);
+            ContradictionEvidence::SignedProverDoubleRoot {
+                domain_height: height,
+                state_root_a: root_a,
+                ed25519_sig_a: prover_ed
+                    .sign(&contradiction_statement_bytes(22, height, &root_a))
+                    .to_vec(),
+                state_root_b: root_b,
+                ed25519_sig_b: prover_ed
+                    .sign(&contradiction_statement_bytes(22, height, &root_b))
+                    .to_vec(),
+            }
+        };
+        assert_eq!(
+            guard.submit_contradiction(22, &report(5, 1, 2), Address::zero(), 10),
+            Err(EconomicGuardError::ZeroChallenger)
+        );
+        guard
+            .submit_contradiction(22, &report(5, 1, 2), challenger, 10)
+            .expect("the first double root freezes and slashes");
+        assert!(matches!(
+            guard.configure_domain(22, policy, None),
+            Err(EconomicGuardError::DomainFrozen { .. })
+        ));
+        let before = guard.root();
+        assert!(matches!(
+            guard.submit_contradiction(22, &report(6, 3, 4), challenger, 11),
+            Err(EconomicGuardError::RedundantEvidence(_))
+        ));
+        assert_eq!(guard.root(), before);
+    }
+
+    /// A breach leaves a lag a monitor reads in blocks: the detection
+    /// delay, not only the fact that a ceiling exists.
+    #[test]
+    fn a_window_breach_reads_as_blocks_elapsed() {
+        let mut guard = BridgeEconomicGuard::new();
+        guard
+            .configure_domain(77, signature_set_policy(3_000, 100), Some(stake_bond()))
+            .unwrap();
+        assert_eq!(guard.window_breach_block_lag(77, 25), None);
+        let ceiling = effective_ceiling_atoms(guard.record(77).unwrap());
+        assert!(ceiling > 0);
+        guard.check_and_record_flow(77, ceiling, 10).unwrap();
+        assert!(matches!(
+            guard.check_and_record_flow(77, 1, 20),
+            Err(EconomicGuardError::CeilingExceeded { .. })
+        ));
+        assert_eq!(guard.window_breach_block_lag(77, 25), Some(5));
+        assert_eq!(guard.window_breach_block_lag(78, 25), None);
     }
 
     fn refusal_test_certificate(

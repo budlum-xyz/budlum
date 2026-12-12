@@ -107,6 +107,28 @@ pub enum BridgeTx {
         source_domain: DomainId,
         proof: MerkleProof,
     },
+    /// Post the sender's bond as the slashable prover bond behind `domain`'s
+    /// bridge ceiling. The ceiling must already be installed; a live bond
+    /// of another prover is not displaced.
+    PostProverBond { domain: DomainId, bond_atoms: u64 },
+    /// Pin the Ed25519 key whose state statements for `domain` the bonded
+    /// prover answers for. Only the prover whose bond is live may pin.
+    PinProver {
+        domain: DomainId,
+        prover_ed25519_pubkey: [u8; 32],
+    },
+    /// Report two statements the pinned prover key signed for the same
+    /// `domain` height with different state roots: the domain's bridge flows
+    /// freeze, its prover bond is slashed and the sender is paid the bounded
+    /// finder reward.
+    ReportDoubleRoot {
+        domain: DomainId,
+        domain_height: u64,
+        state_root_a: [u8; 32],
+        ed25519_sig_a: Vec<u8>,
+        state_root_b: [u8; 32],
+        ed25519_sig_b: Vec<u8>,
+    },
 }
 
 /// Equality by wire encoding: the payloads carry event and proof types that
@@ -1280,31 +1302,6 @@ pub fn configure_domain_economic_guard(
     Ok(())
 }
 
-/// Refresh a guarded external domain's verified `SecurityBacking` from a
-/// cryptographic consensus proof (`restaking-avs-v1`, `auxpow-pop-v1`, or
-/// `simplex-bft-v1`).
-///
-/// WIRING: production bridge adapter-backing refresh entry point updating the
-/// consensus-committed [`crate::cross_domain::bridge::BridgeState::economic_guard`].
-///
-/// # Errors
-///
-/// Returns an error string when the domain is unknown, frozen, or the adapter
-/// rejects `evidence` under `verification_policy`.
-pub fn refresh_domain_economic_backing(
-    state: &mut AccountState,
-    domain_id: DomainId,
-    adapter_cfg: &crate::cross_domain::economic_guard::GuardedExternalAdapter,
-    evidence: &crate::cross_domain::external::spec::RawConsensusEvidence,
-    verification_policy: &crate::cross_domain::external::spec::VerificationPolicy,
-) -> Result<crate::cross_domain::external::spec::FinalityAttestation, String> {
-    state
-        .bridge_state
-        .economic_guard
-        .refresh_backing_from_adapter(domain_id, adapter_cfg, evidence, verification_policy)
-        .map_err(|e| e.to_string())
-}
-
 /// Verify permissionless contradiction or equivocation evidence against a
 /// guarded bridge domain, freeze its bridge flows without any admin key, slash
 /// its attached prover bond, and credit the challenger's bounded reward.
@@ -1494,7 +1491,133 @@ pub fn execute_bridge_tx(
             state.note_useful_carriage();
             Ok(())
         }
+        BridgeTx::PostProverBond { domain, bond_atoms } => {
+            post_prover_bond(state, &ctx.sender, *domain, *bond_atoms).map_err(refused)
+        }
+        BridgeTx::PinProver {
+            domain,
+            prover_ed25519_pubkey,
+        } => pin_prover(state, &ctx.sender, *domain, *prover_ed25519_pubkey).map_err(refused),
+        BridgeTx::ReportDoubleRoot {
+            domain,
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+        } => {
+            if ed25519_sig_a.len() != 64 || ed25519_sig_b.len() != 64 {
+                return Err(refused(
+                    "a double-root report carries two 64-byte signatures",
+                ));
+            }
+            let evidence = crate::cross_domain::economic_guard::ContradictionEvidence::SignedProverDoubleRoot {
+                domain_height: *domain_height,
+                state_root_a: *state_root_a,
+                ed25519_sig_a: ed25519_sig_a.clone(),
+                state_root_b: *state_root_b,
+                ed25519_sig_b: ed25519_sig_b.clone(),
+            };
+            report_bridge_contradiction(state, *domain, &evidence, ctx.sender, ctx.height)
+                .map(|_| ())
+                .map_err(refused)
+        }
     }
+}
+
+/// The body of `BridgeTx::PostProverBond`: escrow `bond_atoms` of `prover`'s
+/// balance as the slashable bond behind the ceiling governance installed for
+/// `domain`. The installed policy is kept as it is.
+fn post_prover_bond(
+    state: &mut AccountState,
+    prover: &Address,
+    domain: DomainId,
+    bond_atoms: u64,
+) -> Result<(), String> {
+    if bond_atoms == 0 {
+        return Err("a zero prover bond backs nothing".into());
+    }
+    let record = state
+        .bridge_state
+        .economic_guard
+        .record(domain)
+        .ok_or_else(|| format!("domain {domain} has no bridge ceiling to back"))?;
+    let mut policy = record.policy.clone();
+    // A pinned key answers for the prover that pinned it. When a different
+    // prover takes the domain over, the old pin no longer names anyone who
+    // can be slashed, and the new prover pins its own.
+    if record.prover_bond.as_ref().map(|b| b.prover) != Some(*prover) {
+        policy.prover_ed25519_pubkey = None;
+    }
+    let ceiling_atoms = crate::cross_domain::economic_guard::effective_ceiling_atoms(record);
+    // The prover's own standing bond is only ever topped up here. Posting a
+    // smaller one, or reposting over a bond that has begun to leave, would
+    // release escrow at once and skip the unbonding window the evidence
+    // window rests on; a reduction leaves through that window.
+    let own_prior = record
+        .prover_bond
+        .as_ref()
+        .filter(|b| b.prover == *prover && b.live_atoms() > 0);
+    if let Some(prior) = own_prior {
+        if prior.unbonding_epoch.is_some() {
+            return Err("a bond that has begun to leave cannot be reposted".into());
+        }
+        if u128::from(bond_atoms) < prior.live_atoms() {
+            return Err("a posted bond only tops up the standing bond".into());
+        }
+    }
+    let bond = crate::cross_domain::external::prover::ProverBond {
+        prover: *prover,
+        bond_atoms: u128::from(bond_atoms),
+        ceiling_atoms,
+        slashed_atoms: own_prior.map_or(0, |b| b.slashed_atoms),
+        slashings: own_prior.map(|b| b.slashings.clone()).unwrap_or_default(),
+        accepted: own_prior.map_or(0, |b| b.accepted),
+        refused: own_prior.map_or(0, |b| b.refused),
+        unbonding_epoch: None,
+    };
+    configure_domain_economic_guard(state, prover, domain, policy, Some(bond))
+}
+
+/// The body of `BridgeTx::PinProver`: the prover whose bond is live behind
+/// `domain` names the key its state statements are signed with.
+fn pin_prover(
+    state: &mut AccountState,
+    prover: &Address,
+    domain: DomainId,
+    key: [u8; 32],
+) -> Result<(), String> {
+    if key == [0u8; 32] {
+        return Err("a zero prover key pins nothing".into());
+    }
+    if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() {
+        return Err("the prover key is not an Ed25519 point".into());
+    }
+    let record = state
+        .bridge_state
+        .economic_guard
+        .record(domain)
+        .ok_or_else(|| format!("domain {domain} has no bridge ceiling"))?;
+    let owns_live_bond = record
+        .prover_bond
+        .as_ref()
+        .is_some_and(|b| b.prover == *prover && b.live_atoms() > 0);
+    if !owns_live_bond {
+        return Err("only the prover whose bond is live behind the domain may pin its key".into());
+    }
+    // A pin is written once per bond. A prover free to re-pin could sign two
+    // roots under one key and move the pin before the report lands.
+    if record.policy.prover_ed25519_pubkey.is_some() {
+        return Err("the domain's prover key is already pinned".into());
+    }
+    let mut policy = record.policy.clone();
+    policy.prover_ed25519_pubkey = Some(key);
+    let bond = record.prover_bond.clone();
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(domain, policy, bond)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -2265,5 +2388,239 @@ mod tests {
             err.contains("conflicting") || err.contains("ambiguous"),
             "got: {err}"
         );
+    }
+
+    /// The prover bond, the key pin and the double-root report are three
+    /// signed doors: a prover backs a governed ceiling with its own balance,
+    /// pins its key once, and any sender who holds two roots that key signed
+    /// for one height freezes the domain, slashes the bond and is paid.
+    #[test]
+    fn a_bonded_prover_pins_once_and_a_double_root_report_slashes_it() {
+        use crate::crypto::primitives::KeyPair;
+        let (mut state, _) = bridged();
+        install_test_ceiling(&mut state, 1);
+        let prover = Address::from([0x71; 32]);
+        let stranger = Address::from([0x72; 32]);
+        let reporter = Address::from([0x73; 32]);
+        state.add_balance(&prover, 10_000);
+        state.add_balance(&stranger, 10_000);
+        let key = KeyPair::from_seed(&[0x71; 32]).unwrap();
+        let stranger_key = KeyPair::from_seed(&[0x72; 32]).unwrap();
+
+        let pin = |k: &KeyPair| BridgeTx::PinProver {
+            domain: 1,
+            prover_ed25519_pubkey: k.public_key_bytes(),
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &pin(&key)).is_err());
+        let post = |atoms| BridgeTx::PostProverBond {
+            domain: 1,
+            bond_atoms: atoms,
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &post(0)).is_err());
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::PostProverBond {
+                domain: 9,
+                bond_atoms: 1
+            }
+        )
+        .is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &post(4_000)).unwrap();
+        assert_eq!(state.get_balance(&prover), 6_000);
+        // A live bond is neither displaced by a stranger nor shrunk by its owner.
+        assert!(execute_bridge_tx(&mut state, &ctx(stranger), &post(5_000)).is_err());
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &post(3_000)).is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &post(5_000)).unwrap();
+        assert_eq!(state.get_balance(&prover), 5_000);
+
+        assert!(execute_bridge_tx(&mut state, &ctx(stranger), &pin(&stranger_key)).is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &pin(&key)).unwrap();
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &pin(&stranger_key)).is_err());
+
+        let root_a = [0xAA; 32];
+        let root_b = [0xBB; 32];
+        let stmt_a =
+            crate::cross_domain::economic_guard::contradiction_statement_bytes(1, 77, &root_a);
+        let stmt_b =
+            crate::cross_domain::economic_guard::contradiction_statement_bytes(1, 77, &root_b);
+        let report = |sig_a: Vec<u8>| BridgeTx::ReportDoubleRoot {
+            domain: 1,
+            domain_height: 77,
+            state_root_a: root_a,
+            ed25519_sig_a: sig_a,
+            state_root_b: root_b,
+            ed25519_sig_b: key.sign(&stmt_b).to_vec(),
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(reporter), &report(vec![0; 63])).is_err());
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(stranger_key.sign(&stmt_a).to_vec())
+        )
+        .is_err());
+        execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(key.sign(&stmt_a).to_vec()),
+        )
+        .unwrap();
+        assert!(state.get_balance(&reporter) > 0);
+        let record = state.bridge_state.economic_guard.record(1).unwrap();
+        assert!(matches!(
+            record.status,
+            crate::cross_domain::economic_guard::DomainGuardStatus::FrozenByContradiction { .. }
+        ));
+        assert_eq!(record.prover_bond.as_ref().map(|b| b.live_atoms()), Some(0));
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(key.sign(&stmt_a).to_vec())
+        )
+        .is_err());
+    }
+
+    /// A relay mint credits the recipient and then the relayer with no
+    /// rollback between, so the pre-check is what keeps a mint from landing
+    /// half: when both credits go to one account, each fits alone and only
+    /// their sum overflows, and the sum is what is refused.
+    #[test]
+    fn the_relay_credit_pre_check_catches_the_sum() {
+        let mut state = AccountState::new();
+        let both = Address::from([0x31; 32]);
+        let other = Address::from([0x32; 32]);
+        state.add_balance(&both, u64::MAX - 10);
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (other, 6)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 4)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 6)).is_err());
+        assert!(ensure_relay_credits_fit(&state, (both, 11), (other, 0)).is_err());
+    }
+
+    /// A lock-and-mint opens only when the domain is priced, backed and
+    /// bonded: with no ceiling the mint is refused, with a ceiling but no
+    /// verified backing it reads zero, a backing with no bond earns nothing,
+    /// and once a prover bond stands behind the verified backing the same
+    /// mint lands within the bond's haircut.
+    #[test]
+    fn a_mint_lands_only_once_the_domain_is_priced_backed_and_bonded() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+        use crate::domain::types::DomainCommitment;
+        use crate::registry::role::roles::RELAYER;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        let prover = Address::from([0x71; 32]);
+        let min_stake = state.registry.params().min_stake;
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&recipient, FEE);
+        state.add_balance(&prover, 10_000);
+        state.add_balance(&carrier, min_stake.saturating_add(1_000));
+        state
+            .registry
+            .register(carrier, RELAYER, min_stake, 0)
+            .unwrap();
+
+        let lock_req = LockRequest {
+            source_domain: 10,
+            target_domain: 11,
+            source_height: 1,
+            event_index: 0,
+            asset_id: ASSET,
+            recipient,
+            amount: 500,
+            expiry_height: 500,
+        };
+        let (_, lock_event) = lock(&mut state, owner, &lock_req, FEE, 1).unwrap();
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let proof = tree.proof(0).unwrap();
+        let block_hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: block_hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mint = BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+            domain: 10,
+            height: 1,
+            sequence: 0,
+            expected_block_hash: block_hash,
+            event: lock_event,
+            proof,
+        }));
+
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                10,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .adopt_intake_backing(
+                10,
+                SecurityBacking::SignatureSet {
+                    scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+                    signers: 4,
+                    required: 3,
+                    total_weight: 1_000_000,
+                    slashable: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err(),
+            "a backing with no bond earns nothing"
+        );
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::PostProverBond {
+                domain: 10,
+                bond_atoms: 2_000,
+            },
+        )
+        .unwrap();
+        execute_bridge_tx(&mut state, &ctx(carrier), &mint).unwrap();
+        assert!(state.get_balance(&recipient) > FEE);
     }
 }

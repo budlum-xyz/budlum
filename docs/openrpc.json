@@ -184,7 +184,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Admit several transactions of one sender, all or none.\n\nA bundle carries up to [`crate::rpc::server::MAX_BUNDLE_TXS`]\ntransactions of one sender, nonces rising by one, each signed on its\nown. The node verifies every member before it admits anything, so a\nbundle the pool refuses leaves no member behind. Returns the hash of\neach member in execution order.",
+      "description": "Admit several transactions of one sender, all or none.\n\nA bundle carries up to `crate::rpc::server::MAX_BUNDLE_TXS`\ntransactions of one sender, nonces rising by one, each signed on its\nown. The node verifies every member before it admits anything, so a\nbundle the pool refuses leaves no member behind. Returns the hash of\neach member in execution order.",
       "name": "bud_sendTxBundle",
       "paramStructure": "by-position",
       "params": [
@@ -895,6 +895,28 @@
         "schema": {}
       },
       "summary": "Lists every registered external domain's profile, each with the one-line summary the profile module renders.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Reads the bridge economic guard for one settlement domain: its\nstatus, the ceiling in force, the window spent, the prover bond and\npinned key, and the last window breach with the blocks elapsed since.",
+      "name": "bud_getBridgeGuard",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Reads the bridge economic guard for one settlement domain: its status, the ceiling in force, the window spent, the prover bond and pinned key, and the last window breach with the blocks elapsed since.",
       "x-effect": "read",
       "x-listener": "public"
     },

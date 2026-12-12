@@ -256,6 +256,8 @@ pub enum ExternalDomainTxError {
     Fork(String),
     #[error("the registrant's bond leaves only by retiring the domain")]
     RegistrantMustRetire,
+    #[error("the domain's freeze has not run its resolution period; readmission opens at block {opens_at}")]
+    FreezeUnresolved { opens_at: u64 },
 }
 
 impl From<IntakeError> for ExternalDomainTxError {
@@ -624,13 +626,57 @@ fn submit_evidence(
     }
     let bls = bls_for(&entry.spec, ctx);
     let before = intake.clone();
-    match intake.submit_evidence(evidence, bls) {
-        // Accepted, or entered a quorum round that has not decided yet: both
-        // are recorded states.
-        Ok(_) | Err(IntakeError::RoundPending) => Ok(()),
+    let verdict = intake.submit_evidence(evidence, bls);
+    let recorded_refusal = verdict.is_err() && *intake != before;
+    match verdict {
+        Ok(attestation) => {
+            // The intake accepted; the bridge guard reads the backing it
+            // verified for every settlement domain bound to this key. A
+            // domain the guard does not price is left alone, and a frozen
+            // one keeps its freeze.
+            for domain_id in settlement_domains_bound_to(state, &key) {
+                let _ = state
+                    .bridge_state
+                    .economic_guard
+                    .adopt_intake_backing(domain_id, attestation.security);
+            }
+            Ok(())
+        }
+        // Entered a quorum round that has not decided yet: a recorded state.
+        Err(IntakeError::RoundPending) => Ok(()),
         // The registry recorded the refusal: an accepted transaction.
-        Err(_) if *intake != before => Ok(()),
+        Err(_) if recorded_refusal => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The settlement domains whose finality the external framework under
+/// `key` supplies: a domain bound to the external adapter carries the key as
+/// its `config_hash`, the binding the in-block verifier checks.
+fn settlement_domains_bound_to(state: &AccountState, key: &DomainKey) -> Vec<u32> {
+    state
+        .settlement
+        .domains
+        .active_domains()
+        .filter(|domain| {
+            domain.finality_adapter
+                == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER
+                && domain.config_hash == *key.as_bytes()
+        })
+        .map(|domain| domain.id)
+        .collect()
+}
+
+/// The intake proved a contradiction under `key` and slashed its carrier:
+/// the bridge guard stops the window of every settlement domain bound to the
+/// key, so no value routes on a finality shown false.
+fn freeze_bound_domains(state: &mut AccountState, key: &DomainKey, digest: [u8; 32]) {
+    let height = state.current_block_height;
+    for domain_id in settlement_domains_bound_to(state, key) {
+        state
+            .bridge_state
+            .economic_guard
+            .freeze_from_intake_contradiction(domain_id, digest, height);
     }
 }
 
@@ -685,6 +731,7 @@ fn challenge_contradiction(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, outcome.contradicted_digest);
     Ok(())
 }
 
@@ -745,6 +792,7 @@ fn challenge_ancestry(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, refuted.contradicted_digest);
     Ok(())
 }
 
@@ -771,6 +819,43 @@ fn bond_prover(
     Ok(())
 }
 
+/// The block at which a readmission may run, read from two clocks: the
+/// intake guard's cooldown (armed by a proven contradiction or a burst of
+/// adverse rounds, doubled by every strike) and, for a faulted domain, a
+/// floor of one first-strike cooldown counted from the block it last became
+/// faulted. The floor covers the freezes that arm no cooldown: a fault that
+/// slashes nobody leaves the collateral whole, and the self-test the door
+/// re-runs says nothing about why the domain froze. A faulted domain whose
+/// history names no freeze never opens: the door does not guess a start.
+fn readmission_opens_at(
+    intake: &crate::cross_domain::external::intake::IntakeState,
+    domain: &DomainKey,
+) -> Option<u64> {
+    use crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+    let cooldown = intake
+        .guard
+        .domains
+        .get(domain)
+        .map_or(0, |record| record.cooldown_until_block);
+    let reg = intake.registry.domain(domain)?;
+    let floor = if reg.record.state == crate::cross_domain::external::DomainState::Faulted {
+        match reg
+            .record
+            .history
+            .iter()
+            .rev()
+            .find(|event| event.to == crate::cross_domain::external::DomainState::Faulted)
+        {
+            Some(event) => event.at_height.saturating_add(BASE_COOLDOWN_BLOCKS),
+            None => u64::MAX,
+        }
+    } else {
+        0
+    };
+    let opens_at = cooldown.max(floor);
+    (opens_at > 0).then_some(opens_at)
+}
+
 fn readmit(
     state: &mut AccountState,
     ctx: &ExternalDomainTxContext,
@@ -790,6 +875,11 @@ fn readmit(
     }
     require_registrant(state, ctx, domain)?;
     require_domain_mutable(state, domain)?;
+    if let Some(opens_at) = readmission_opens_at(&state.settlement.external_intake, domain) {
+        if state.settlement.external_intake.registry.height() < opens_at {
+            return Err(ExternalDomainTxError::FreezeUnresolved { opens_at });
+        }
+    }
     {
         let reg = state
             .settlement
@@ -1633,6 +1723,93 @@ mod tests {
         assert_eq!(state.settlement.root(), before);
     }
 
+    /// The intake is the one place evidence is verified and contradictions
+    /// are slashed; the bridge guard reads it. A settlement domain bound to
+    /// the external key and priced by a ceiling sees the accepted
+    /// attestation's backing arrive in its policy, and sees its window stop
+    /// when the intake proves the attestation false.
+    #[test]
+    fn the_bridge_guard_reads_the_intake_backing_and_freezes_on_its_contradiction() {
+        use crate::cross_domain::economic_guard::{
+            effective_ceiling_atoms, DomainCeilingPolicy, DomainGuardStatus,
+        };
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::domain::ConsensusKind;
+
+        let (mut state, key, poster) = registered();
+        let mut domain = crate::domain::plugin::default_domain(
+            91,
+            ConsensusKind::Custom("external".into()),
+            9_191,
+            crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+            1,
+        );
+        domain.plugin_code_hash = Some([7; 32]);
+        domain.config_hash = *key.as_bytes();
+        state
+            .settlement
+            .domains
+            .register(domain)
+            .expect("the bound domain registers");
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                91,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .expect("a valid policy");
+        let record = |state: &AccountState| {
+            state
+                .bridge_state
+                .economic_guard
+                .record(91)
+                .cloned()
+                .expect("the priced domain keeps its record")
+        };
+        assert_eq!(record(&state).policy.backing, SecurityBacking::None);
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 200, [0xAA; 32]))),
+        )
+        .expect("the evidence is accepted");
+        assert!(
+            matches!(
+                record(&state).policy.backing,
+                SecurityBacking::SignatureSet { .. }
+            ),
+            "the guard reads the backing the intake verified, got {:?}",
+            record(&state).policy.backing
+        );
+        assert!(matches!(record(&state).status, DomainGuardStatus::Active));
+
+        let challenger = addr(42);
+        state.add_balance(&challenger, 10_000);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(challenger),
+            &ExternalDomainTx::ChallengeContradiction(Box::new(evidence(
+                challenger, 200, [0xBB; 32],
+            ))),
+        )
+        .expect("the contradiction is proven");
+        assert!(
+            matches!(
+                record(&state).status,
+                DomainGuardStatus::FrozenByContradiction { .. }
+            ),
+            "got {:?}",
+            record(&state).status
+        );
+        assert_eq!(effective_ceiling_atoms(&record(&state)), 0);
+    }
+
     #[test]
     fn challenge_contradiction_slashes_carrier_freezes_domain_and_refuses_self_or_forged() {
         use crate::cross_domain::external::profile::DomainState;
@@ -1869,15 +2046,29 @@ mod tests {
             },
         )
         .unwrap();
-        execute_external_domain_tx(
-            &mut state,
-            &ctx(poster),
-            &ExternalDomainTx::Readmit {
-                domain: key,
-                reason: "bond replenished and adapter verified".into(),
-            },
-        )
-        .unwrap();
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "bond replenished and adapter verified".into(),
+        };
+        // Bonded again, the domain still waits for its freeze to run the
+        // resolution period.
+        let frozen_at = state.settlement.external_intake.registry.height();
+        let opens_at =
+            frozen_at + crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+        assert_eq!(
+            execute_external_domain_tx(&mut state, &ctx(poster), &readmit),
+            Err(ExternalDomainTxError::FreezeUnresolved { opens_at })
+        );
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at - 1);
+        assert!(execute_external_domain_tx(&mut state, &ctx(poster), &readmit).is_err());
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at);
+        execute_external_domain_tx(&mut state, &ctx(poster), &readmit).unwrap();
     }
 
     /// A work witness names a proof-of-work rule. Against a domain of any

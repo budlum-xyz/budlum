@@ -3547,14 +3547,15 @@ impl BudlumApiServer for RpcServer {
         let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
         // The guarantee is bound to the backing the domain's LAST ACCEPTED
         // attestation actually carried, not to the registration spec alone.
-        // `profile.last_backing` is that backing (`None` until the domain has
-        // produced its first accepted attestation), so a domain that has never
-        // been attested reports zero fault tolerance instead of the
-        // registration's promise.
+        // `profile.backing_in_force()` is that backing while the domain serves
+        // (`None` until its first accepted attestation, and `None` again once
+        // it is faulted, isolated or retired), so a domain that has never been
+        // attested, or whose attestation a freeze withdrew, reports zero fault
+        // tolerance instead of the registration's promise.
         let finality_guarantee =
             crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &entry.spec,
-                profile.last_backing.as_ref(),
+                profile.backing_in_force(),
             );
         let economic_security = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &finality_guarantee,
@@ -3593,6 +3594,61 @@ impl BudlumApiServer for RpcServer {
                 &descriptor.consensus_kind,
             )
             .as_str(),
+        }))
+    }
+
+    async fn get_bridge_guard(&self, domain: u32) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::cross_domain::economic_guard::DomainGuardStatus;
+        let Some((record, ceiling, lag)) = self.chain.get_bridge_guard(domain).await else {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "No bridge ceiling is installed for this domain",
+                None::<()>,
+            ));
+        };
+        let status = match record.status {
+            DomainGuardStatus::Active => serde_json::json!({ "state": "active" }),
+            DomainGuardStatus::FrozenByContradiction {
+                frozen_at_height,
+                evidence_digest,
+            } => serde_json::json!({
+                "state": "frozen",
+                "frozenAtHeight": frozen_at_height,
+                "evidenceDigest": format!("0x{}", hex::encode(evidence_digest)),
+            }),
+        };
+        let bond = record.prover_bond.as_ref().map(|b| {
+            serde_json::json!({
+                "prover": b.prover.to_hex(),
+                "liveAtoms": b.live_atoms().to_string(),
+                "slashedAtoms": b.slashed_atoms.to_string(),
+                "unbondingEpoch": b.unbonding_epoch,
+            })
+        });
+        let breach = record.window_breach.as_ref().map(|w| {
+            serde_json::json!({
+                "height": w.height,
+                "window": w.window,
+                "requestedAtoms": w.requested_atoms.to_string(),
+                "usedAtoms": w.used_atoms.to_string(),
+                "ceilingAtoms": w.ceiling_atoms.to_string(),
+                "singleAttemptOverCeiling": w.single_attempt_over_ceiling,
+            })
+        });
+        Ok(serde_json::json!({
+            "domain": domain,
+            "status": status,
+            "ceilingAtoms": ceiling.to_string(),
+            "windowBlocks": record.policy.window_blocks,
+            "activeWindow": record.active_window,
+            "windowUsedAtoms": record.window_used_atoms.to_string(),
+            "proverBond": bond,
+            "pinnedProverKey": record
+                .policy
+                .prover_ed25519_pubkey
+                .map(|k| format!("0x{}", hex::encode(k))),
+            "windowBreach": breach,
+            "breachLagBlocks": lag,
         }))
     }
 
@@ -3901,7 +3957,8 @@ impl BudlumApiServer for RpcServer {
         domain_key_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         use crate::cross_domain::external::{
-            honesty_is_cheaper, profile_of, BOND_RATIO_DEN, BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
+            honesty_is_cheaper, honesty_is_cheaper_across_the_range, profile_of, BOND_RATIO_DEN,
+            BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
         };
         let key = Self::parse_external_domain_key(&domain_key_hex)?;
         let Some((registration, clock_height)) = self.chain.external_domain_registration(key).await
@@ -3991,9 +4048,11 @@ impl BudlumApiServer for RpcServer {
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
                        "unbondingHeights": economics.unbonding_heights,
-        // The registration-time inequality, re-evaluated live: lying
-        // at the ceiling must cost more than honest fees earn.
+        // The registration-time inequality, re-evaluated live: lying must
+        // cost more, net of the challenger's share, than honest fees earn, at
+        // the ceiling and across the whole routed range.
                        "honestyIsCheaperAtCeiling": honesty_is_cheaper(&economics, ceiling),
+                       "honestyIsCheaperAcrossRange": honesty_is_cheaper_across_the_range(&economics),
                    },
                    "versionPolicy": {
                        "windows": windows,

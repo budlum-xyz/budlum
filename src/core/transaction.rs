@@ -2221,6 +2221,11 @@ impl Transaction {
                 | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
                 | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
             ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
+            // A double-root report checks two prover signatures before it
+            // freezes the domain and slashes the bond.
+            TransactionType::Bridge(
+                crate::cross_domain::bridge_tx::BridgeTx::ReportDoubleRoot { .. },
+            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 2,
             TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
         };
         let signature_gas = if self.signature.is_some() {
@@ -3746,6 +3751,35 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, message_id);
             put_u32(out, *source_domain);
             encode_merkle_proof(proof, out);
+        }
+        BridgeTx::PostProverBond { domain, bond_atoms } => {
+            put_u8(out, 6);
+            put_u32(out, *domain);
+            put_u64(out, *bond_atoms);
+        }
+        BridgeTx::PinProver {
+            domain,
+            prover_ed25519_pubkey,
+        } => {
+            put_u8(out, 7);
+            put_u32(out, *domain);
+            put_fixed(out, prover_ed25519_pubkey);
+        }
+        BridgeTx::ReportDoubleRoot {
+            domain,
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+        } => {
+            put_u8(out, 8);
+            put_u32(out, *domain);
+            put_u64(out, *domain_height);
+            put_fixed(out, state_root_a);
+            put_bytes(out, ed25519_sig_a);
+            put_fixed(out, state_root_b);
+            put_bytes(out, ed25519_sig_b);
         }
     }
 }
@@ -7160,6 +7194,57 @@ mod v29_signing_tests {
                     leaf: [9u8; 32],
                     ..proof
                 },
+            }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 1,
+                bond_atoms: 5,
+            }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 2,
+                bond_atoms: 5,
+            }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 1,
+                bond_atoms: 6,
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 1,
+                prover_ed25519_pubkey: [5u8; 32],
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 1,
+                prover_ed25519_pubkey: [6u8; 32],
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 2,
+                prover_ed25519_pubkey: [5u8; 32],
+            }),
+        ]);
+
+        let report = |domain_height: u64, root_a: u8, sig_a: u8, root_b: u8, sig_b: u8| {
+            hash_of(BridgeTx::ReportDoubleRoot {
+                domain: 1,
+                domain_height,
+                state_root_a: [root_a; 32],
+                ed25519_sig_a: vec![sig_a; 64],
+                state_root_b: [root_b; 32],
+                ed25519_sig_b: vec![sig_b; 64],
+            })
+        };
+        distinct(vec![
+            report(7, 1, 2, 3, 4),
+            report(8, 1, 2, 3, 4),
+            report(7, 9, 2, 3, 4),
+            report(7, 1, 9, 3, 4),
+            report(7, 1, 2, 9, 4),
+            report(7, 1, 2, 3, 9),
+            hash_of(BridgeTx::ReportDoubleRoot {
+                domain: 2,
+                domain_height: 7,
+                state_root_a: [1; 32],
+                ed25519_sig_a: vec![2; 64],
+                state_root_b: [3; 32],
+                ed25519_sig_b: vec![4; 64],
             }),
         ]);
     }

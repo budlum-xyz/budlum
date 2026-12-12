@@ -311,6 +311,141 @@ enum Command {
         #[arg(long, default_value_t = budlum_core::settlement::liquidation_proof::DEFAULT_QUOTE_DEVIATION_WARN_BPS)]
         warn_bps: u64,
     },
+    /// The bridge economic-guard doors: back a domain's ceiling with a
+    /// prover bond, pin the prover key, or report a prover that signed two
+    /// roots for one height.
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BridgeAction {
+    /// Escrow your own bond behind a domain's installed ceiling
+    /// (`BridgeTx::PostProverBond`). A standing bond of yours is only topped
+    /// up; a live bond of another prover is not displaced.
+    PostBond {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The domain whose ceiling the bond backs.
+        #[arg(long, required = true)]
+        domain: u32,
+        /// Bond to escrow, in whole BUD.
+        #[arg(long, required = true)]
+        bond_bud: u64,
+    },
+    /// Pin the Ed25519 key your state statements for a domain are signed
+    /// with (`BridgeTx::PinProver`). Only the prover whose bond is live may
+    /// pin, and a pin is written once per bond.
+    PinProver {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The domain whose prover key is pinned.
+        #[arg(long, required = true)]
+        domain: u32,
+        /// The prover's Ed25519 public key (32 bytes, hex).
+        #[arg(long, required = true)]
+        prover_ed25519_pubkey: String,
+    },
+    /// Report that a domain's pinned prover signed two different state roots
+    /// for one height (`BridgeTx::ReportDoubleRoot`). Anyone may send it; the
+    /// finder's share of the slashed bond goes to the sender.
+    ReportDoubleRoot {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The domain whose prover contradicted itself.
+        #[arg(long, required = true)]
+        domain: u32,
+        /// The domain height both roots were signed for.
+        #[arg(long, required = true)]
+        domain_height: u64,
+        /// First signed state root (32 bytes, hex).
+        #[arg(long, required = true)]
+        state_root_a: String,
+        /// Ed25519 signature over the first statement (64 bytes, hex).
+        #[arg(long, required = true)]
+        ed25519_sig_a: String,
+        /// Second signed state root (32 bytes, hex).
+        #[arg(long, required = true)]
+        state_root_b: String,
+        /// Ed25519 signature over the second statement (64 bytes, hex).
+        #[arg(long, required = true)]
+        ed25519_sig_b: String,
+    },
+}
+
+impl BridgeAction {
+    const fn signer(&self) -> &V5Signer {
+        match self {
+            Self::PostBond { signer, .. }
+            | Self::PinProver { signer, .. }
+            | Self::ReportDoubleRoot { signer, .. } => signer,
+        }
+    }
+}
+
+/// The bridge write a `bud bridge` command sends, built from its arguments
+/// alone so a malformed field is refused before a wallet is opened.
+fn bridge_door_tx(action: &BridgeAction) -> Result<TransactionType, String> {
+    use budlum_core::cross_domain::bridge_tx::BridgeTx;
+    let sig64 = |text: &str, what: &str| -> Result<Vec<u8>, String> {
+        let bytes = hex_bytes(text, what)?;
+        if bytes.len() == 64 {
+            Ok(bytes)
+        } else {
+            Err(format!("{what} must be 64 bytes of hex"))
+        }
+    };
+    let write = match action {
+        BridgeAction::PostBond {
+            domain, bond_bud, ..
+        } => {
+            if *bond_bud == 0 {
+                return Err("a zero bond backs nothing".into());
+            }
+            BridgeTx::PostProverBond {
+                domain: *domain,
+                bond_atoms: bond_bud
+                    .checked_mul(budlum_core::tokenomics::BUD_UNIT)
+                    .ok_or("the bond overflows the base unit")?,
+            }
+        }
+        BridgeAction::PinProver {
+            domain,
+            prover_ed25519_pubkey,
+            ..
+        } => BridgeTx::PinProver {
+            domain: *domain,
+            prover_ed25519_pubkey: hex32(prover_ed25519_pubkey, "prover_ed25519_pubkey")?,
+        },
+        BridgeAction::ReportDoubleRoot {
+            domain,
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+            ..
+        } => BridgeTx::ReportDoubleRoot {
+            domain: *domain,
+            domain_height: *domain_height,
+            state_root_a: hex32(state_root_a, "state_root_a")?,
+            ed25519_sig_a: sig64(ed25519_sig_a, "ed25519_sig_a")?,
+            state_root_b: hex32(state_root_b, "state_root_b")?,
+            ed25519_sig_b: sig64(ed25519_sig_b, "ed25519_sig_b")?,
+        },
+    };
+    Ok(TransactionType::Bridge(write))
+}
+
+/// `bud bridge ...`: build the bridge write, sign it with the wallet and
+/// send it. A bridge transaction carries no amount; the write is the payload.
+fn run_bridge_door(rpc_url: &str, action: &BridgeAction) -> Result<(), String> {
+    let tx_type = bridge_door_tx(action)?;
+    let signer = action.signer();
+    let key = open_wallet(signer)?;
+    send_v5(rpc_url, &key, v5_template(tx_type, 0, signer.fee), None)
 }
 
 #[derive(Subcommand)]
@@ -5561,6 +5696,7 @@ fn main() {
         } => run_bridge_asset_id(*domain, local_asset),
         Command::RewardPool { epoch } => run_reward_pool(*epoch),
         Command::Notary { action } => run_notary(action),
+        Command::Bridge { action } => run_bridge_door(&cli.rpc_url, action),
         Command::EventBus { action } => run_event_bus(action),
         Command::QuoteCheck {
             observations,
@@ -5906,6 +6042,52 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// `bud bridge` builds its write from the arguments alone: keys and
+    /// roots are 32-byte hex, signatures 64-byte hex, the bond whole BUD,
+    /// and a malformed field is refused before a wallet is opened.
+    #[test]
+    fn bridge_doors_build_their_write_and_refuse_malformed_fields() {
+        use budlum_core::cross_domain::bridge_tx::BridgeTx;
+        let signer = || V5Signer {
+            key_file: std::path::PathBuf::from("unused"),
+            password_file: None,
+            fee: None,
+        };
+        let post = BridgeAction::PostBond {
+            signer: signer(),
+            domain: 3,
+            bond_bud: 2,
+        };
+        assert!(matches!(
+            bridge_door_tx(&post).unwrap(),
+            TransactionType::Bridge(BridgeTx::PostProverBond { domain: 3, bond_atoms })
+                if bond_atoms == 2 * budlum_core::tokenomics::BUD_UNIT
+        ));
+        let zero = BridgeAction::PostBond {
+            signer: signer(),
+            domain: 3,
+            bond_bud: 0,
+        };
+        assert!(bridge_door_tx(&zero).is_err());
+        let pin = |key: &str| BridgeAction::PinProver {
+            signer: signer(),
+            domain: 3,
+            prover_ed25519_pubkey: key.into(),
+        };
+        assert!(bridge_door_tx(&pin(&"11".repeat(32))).is_ok());
+        assert!(bridge_door_tx(&pin(&"11".repeat(31))).is_err());
+        let report = |sig: &str| BridgeAction::ReportDoubleRoot {
+            signer: signer(),
+            domain: 3,
+            domain_height: 9,
+            state_root_a: "aa".repeat(32),
+            ed25519_sig_a: sig.into(),
+            state_root_b: "bb".repeat(32),
+            ed25519_sig_b: "cc".repeat(64),
+        };
+        assert!(bridge_door_tx(&report(&"dd".repeat(64))).is_ok());
+        assert!(bridge_door_tx(&report(&"dd".repeat(63))).is_err());
+    }
     use super::*;
 
     /// The recipient of a `.bud` payment is read from the extras the proved

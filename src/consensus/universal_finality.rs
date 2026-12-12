@@ -1650,6 +1650,17 @@ pub enum FinalityVerdict {
 /// ceiling (`4_096`).
 const MAX_CERTIFICATE_DOMAINS: usize = crate::domain::registry::MAX_REGISTERED_DOMAINS;
 
+/// Settlement blocks a domain may stay silent before its last commitment
+/// stops carrying value: one hour of settlement slots at
+/// [`crate::core::chain_config::SLOT_MS`].
+///
+/// The state-derived certificate turns a row whose commitment was accepted
+/// more than this many blocks before the checkpoint into
+/// `Pending { EvidenceMissing }`. The bound counts settlement blocks, never
+/// wall-clock time, so every node that applied the same blocks reaches the
+/// same verdict.
+pub const FINALITY_TRUST_PERIOD_BLOCKS: u64 = 60 * 60 * 1_000 / crate::core::chain_config::SLOT_MS;
+
 /// Which of the three non-blocking certificate buckets holds a domain row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FinalityBucket {
