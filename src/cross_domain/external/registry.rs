@@ -89,6 +89,8 @@ pub enum RegistryError {
     RetireReasonEmpty,
     #[error("the retirement reason is {len} bytes; the limit is {max}")]
     RetireReasonTooLong { len: usize, max: usize },
+    #[error("the readmission reason cannot be empty or whitespace")]
+    ReadmitReasonEmpty,
 }
 
 /// A domain's full registration.
@@ -423,6 +425,20 @@ impl ExternalDomainRegistry {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
+        // A quantum-isolated domain leaves isolation only through the
+        // protocol decision that lifts the alarm, and a retired domain does
+        // not come back: neither is reopened by an operator's re-admission.
+        if matches!(
+            reg.record.state,
+            DomainState::QuantumIsolated | DomainState::Retired
+        ) {
+            return Err(RegistryError::NotServing {
+                state: reg.record.state.as_str().to_string(),
+            });
+        }
+        if reason.trim().is_empty() {
+            return Err(RegistryError::ReadmitReasonEmpty);
+        }
         if !admission.admitted
             || !admission.golden_verified
             || admission.total() == 0
@@ -479,17 +495,19 @@ impl ExternalDomainRegistry {
         Ok(())
     }
 
-    /// Isolate every domain whose observed schemes are classical: the
-    /// quantum alarm reached Zemheri. A domain with no observation is left
-    /// alone (nothing is known about it), one already outside the serving
+    /// Isolate every serving domain that has not shown a post-quantum
+    /// scheme: the quantum alarm stands. A domain is left in service only
+    /// when every scheme observed on it is hash based; a classical domain, a
+    /// lattice one, and a domain that has shown nothing yet all fail closed
+    /// into [`DomainState::QuantumIsolated`]. One already outside the serving
     /// states keeps its state. Returns how many moved.
     pub fn isolate_classical_domains(&mut self) -> usize {
         let height = self.height;
         let mut moved = 0;
         for reg in self.domains.values_mut() {
-            let classical = reg.record.crypto_facts.quantum_class()
-                == Some(crate::crypto::facts::QuantumClass::Classical);
-            if !classical
+            let post_quantum = reg.record.crypto_facts.quantum_class()
+                == Some(crate::crypto::facts::QuantumClass::Hash);
+            if post_quantum
                 || !matches!(
                     reg.record.state,
                     DomainState::Registered | DomainState::Admitted | DomainState::Active
@@ -503,7 +521,7 @@ impl ExternalDomainRegistry {
                 at_height: height,
                 from,
                 to: DomainState::QuantumIsolated,
-                reason: "quantum alarm Isolate: the domain's observed schemes are classical"
+                reason: "quantum alarm Isolate: the domain has shown no post-quantum scheme"
                     .to_string(),
             });
             moved += 1;
@@ -1797,6 +1815,38 @@ mod tests {
             matches!(err, RegistryError::AlreadySlashed { .. }),
             "the same evidence must not empty a bond twice, got: {err:?}"
         );
+    }
+
+    /// Re-admission refuses a blank reason, and never reopens a domain the
+    /// quantum alarm isolated or one that retired.
+    #[test]
+    fn readmit_refuses_a_blank_reason_and_an_isolated_domain() {
+        let (mut registry, key, _att) = registered();
+        let admission = admit(&Fix, &VerificationPolicy::strict(10));
+        registry
+            .mark_faulted(&key, "blank reason check")
+            .expect("faults");
+        assert_eq!(
+            registry.readmit(&key, &admission, "  \t\n"),
+            Err(RegistryError::ReadmitReasonEmpty)
+        );
+        assert_eq!(
+            registry.isolate_classical_domains(),
+            0,
+            "a faulted domain is not serving"
+        );
+        registry
+            .readmit(&key, &admission, "reopen")
+            .expect("a faulted domain reopens");
+        assert_eq!(
+            registry.isolate_classical_domains(),
+            1,
+            "a domain that has shown no post-quantum scheme is isolated"
+        );
+        assert!(matches!(
+            registry.readmit(&key, &admission, "bypass the alarm"),
+            Err(RegistryError::NotServing { .. })
+        ));
     }
 
     #[test]
