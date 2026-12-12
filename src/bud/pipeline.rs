@@ -427,6 +427,9 @@ pub fn prepare_volume_upload(
         limits
             .admit_content(object.bytes.len() as u64)
             .map_err(PipelineError::Limit)?;
+        if commit_object(&object.bytes, profile) != Some(object.commitment) {
+            return Err(PipelineError::CommitmentMismatch);
+        }
         volume.push_owned(
             &object.content_id,
             object.owner,
@@ -628,6 +631,9 @@ pub fn view_public<I>(record: &ObjectRecord, symbols: I) -> Result<Vec<u8>, Pipe
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
+    if record.content_id.kind != super::content_id::ContentIdKind::Public {
+        return Err(PipelineError::ContentMismatch);
+    }
     let object = decode_object(record, symbols)?;
     let mut parse_meter = Meter::for_object(record.object_len);
     let parsed = Object::decode(&object, &mut parse_meter)?;
@@ -742,7 +748,18 @@ pub fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
-    if record.members.is_empty() {
+    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: record.symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
+    // Every placed volume commits to its symbols; a record without a symbol
+    // root would skip the last binding between the bytes and the placement.
+    if record.symbol_root == [0u8; 32] {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    if record.members.is_empty() || record.bytes_len == 0 {
         return Err(PipelineError::Volume(VolumeError::EmptyVolume));
     }
     if record.members.len() > volume::MAX_MEMBERS {
@@ -783,31 +800,29 @@ where
     if volume::volume_id_of(&record.visibility, &bytes) != record.volume_id {
         return Err(PipelineError::Volume(VolumeError::IdMismatch));
     }
-    check_volume_layout(&record.members, &bytes)?;
+    check_volume_layout(
+        &record.visibility,
+        u64::from(record.profile.symbol_size),
+        &record.members,
+        &bytes,
+    )?;
     if volume::root_of(&record.members) != record.root {
         return Err(PipelineError::Volume(VolumeError::RootMismatch));
     }
-    if record.symbol_root != [0u8; 32] {
-        if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-            return Err(PipelineError::TooManySymbols {
-                want: record.symbols_per_segment,
-                max: MAX_SYMBOLS_PER_SEGMENT,
-            });
-        }
-        let enc = SegmentEncoder::new(0, &bytes, &record.profile)?;
-        let repair_count = record.symbols_per_segment.checked_sub(enc.k()).ok_or(
-            PipelineError::TooFewSymbols {
+    let enc = SegmentEncoder::new(0, &bytes, &record.profile)?;
+    let repair_count =
+        record
+            .symbols_per_segment
+            .checked_sub(enc.k())
+            .ok_or(PipelineError::TooFewSymbols {
                 want: record.symbols_per_segment,
                 k: enc.k(),
-            },
-        )?;
-        let mut syms = enc.source_symbols();
-        syms.extend(enc.repair_symbols(0, repair_count)?);
-        let leaves: Vec<(u32, [u8; 32])> =
-            syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-        if symbol_root(&leaves) != record.symbol_root {
-            return Err(PipelineError::CommitmentMismatch);
-        }
+            })?;
+    let mut syms = enc.source_symbols();
+    syms.extend(enc.repair_symbols(0, repair_count)?);
+    let leaves: Vec<(u32, [u8; 32])> = syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
+    if symbol_root(&leaves) != record.symbol_root {
+        return Err(PipelineError::CommitmentMismatch);
     }
     Ok(bytes)
 }
@@ -861,11 +876,37 @@ where
     Ok(out.to_vec())
 }
 
-/// The member table must tile the volume bytes. A slot freed by a deletion is
-/// zeroed, so a hole is all zero bytes.
-fn check_volume_layout(members: &[VolumeMember], bytes: &[u8]) -> Result<(), PipelineError> {
+/// The member table must tile the volume bytes, match the volume visibility,
+/// name each content id once and hold only non-empty members smaller than a
+/// symbol. A slot freed by a deletion is zeroed, so a hole is all zero bytes.
+fn check_volume_layout(
+    visibility: &Visibility,
+    symbol_size: u64,
+    members: &[VolumeMember],
+    bytes: &[u8],
+) -> Result<(), PipelineError> {
+    let expected_kind = match visibility {
+        Visibility::Public => super::content_id::ContentIdKind::Public,
+        Visibility::Sealed(_) => super::content_id::ContentIdKind::Sealed,
+    };
+    let mut seen_ids = std::collections::BTreeSet::new();
     let mut expect = 0usize;
     for member in members {
+        if member.content_id.kind != expected_kind {
+            return Err(PipelineError::Volume(VolumeError::MixedVisibility));
+        }
+        if !seen_ids.insert(member.content_id) {
+            return Err(PipelineError::Volume(VolumeError::DuplicateMember));
+        }
+        if member.len == 0 {
+            return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
+        }
+        if symbol_size == 0 || member.len >= symbol_size {
+            return Err(PipelineError::Volume(VolumeError::NotSmall {
+                len: member.len,
+                symbol_size,
+            }));
+        }
         let offset = usize::try_from(member.offset).map_err(|_| PipelineError::TooLarge)?;
         let len = usize::try_from(member.len).map_err(|_| PipelineError::TooLarge)?;
         let end = offset.checked_add(len).ok_or(PipelineError::TooLarge)?;
@@ -926,6 +967,9 @@ pub fn view_public_optical(
     record: &ObjectRecord,
     seconds: &[super::qr::OpticalSecond],
 ) -> Result<Vec<u8>, PipelineError> {
+    if record.content_id.kind != super::content_id::ContentIdKind::Public {
+        return Err(PipelineError::ContentMismatch);
+    }
     let mut meter = Meter::for_object(record.object_len.saturating_mul(8).saturating_add(1 << 20));
     let obj = super::two_path::extract_object_from_optical_seconds(
         seconds,
@@ -1702,6 +1746,73 @@ mod tests {
         assert_eq!(
             verify_volume_symbols(&tampered, prepared.symbols),
             Err(PipelineError::Unverified)
+        );
+    }
+
+    #[test]
+    fn volume_views_need_a_symbol_root_and_a_clean_member_table() {
+        use super::super::content_id::ContentKey;
+        use super::super::volume::VolumeMember;
+
+        let limits = BudLimits::default();
+        let prepared = prepare_volume_upload(
+            &[small_object(b"member-one"), small_object(b"member-two")],
+            Visibility::Public,
+            &SMALL,
+            &limits,
+            8,
+        )
+        .unwrap();
+        let symbols = checked_volume(&prepared.record, prepared.symbols.clone());
+
+        let mut zero_root = prepared.record.clone();
+        zero_root.symbol_root = [0u8; 32];
+        assert_eq!(
+            view_volume_bytes(&zero_root, symbols.clone()),
+            Err(PipelineError::CommitmentMismatch)
+        );
+
+        let mut mixed = prepared.record.clone();
+        mixed.members[0].content_id = ContentId::sealed(&ContentKey([0x42; 32]), b"member-one");
+        mixed.root = volume::root_of(&mixed.members);
+        assert_eq!(
+            view_volume_bytes(&mixed, symbols.clone()),
+            Err(PipelineError::Volume(VolumeError::MixedVisibility))
+        );
+
+        let mut dup = prepared.record.clone();
+        dup.members[1].content_id = dup.members[0].content_id;
+        dup.root = volume::root_of(&dup.members);
+        assert_eq!(
+            view_volume_bytes(&dup, symbols.clone()),
+            Err(PipelineError::Volume(VolumeError::DuplicateMember))
+        );
+
+        let mut phantom = prepared.record.clone();
+        phantom.members.insert(
+            0,
+            VolumeMember {
+                content_id: ContentId::public(b"phantom"),
+                offset: 0,
+                len: 0,
+                commitment: [0x11; 32],
+            },
+        );
+        phantom.root = volume::root_of(&phantom.members);
+        assert_eq!(
+            view_volume_bytes(&phantom, symbols),
+            Err(PipelineError::Volume(VolumeError::LayoutMismatch))
+        );
+    }
+
+    #[test]
+    fn a_volume_upload_refuses_a_member_whose_commitment_does_not_match() {
+        let mut bad = small_object(b"mismatched commitment");
+        bad.commitment[0] ^= 0xFF;
+        assert_eq!(
+            prepare_volume_upload(&[bad], Visibility::Public, &SMALL, &BudLimits::default(), 4)
+                .map(|_| ()),
+            Err(PipelineError::CommitmentMismatch)
         );
     }
 }
