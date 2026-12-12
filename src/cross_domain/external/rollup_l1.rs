@@ -159,10 +159,13 @@ impl RollupDomainSpec {
         }
     }
 
-    /// Digest over every field of the spec.
+    /// Digest over every field of the spec, in the encoding the signing
+    /// preimage of a registration uses. That encoding cannot fail, so no two
+    /// specs share a digest through a fallback.
     #[must_use]
     pub fn spec_digest(&self) -> [u8; 32] {
-        let bytes = bincode::serialize(self).unwrap_or_default();
+        let mut bytes = Vec::new();
+        crate::core::transaction::encode_rollup_domain_spec(self, &mut bytes);
         hash_fields_bytes(&[b"BDLM_ROLLUP_SPEC_V1", &bytes])
     }
 
