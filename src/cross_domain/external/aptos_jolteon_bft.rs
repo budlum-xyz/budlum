@@ -861,6 +861,17 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_jolteon_evidence(&evidence.payload).ok()?;
+        let parent = bundle.ordered_block.parent_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1161,6 +1172,17 @@ mod tests {
                 Err(AdapterError::UnslashableBacking)
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
+        );
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_ordered_blocks_parent() {
+        let (_, _, adapter, evidence) = sample_adapter_with_round_skip_tc();
+        let bundle = decode_jolteon_evidence(&evidence.payload).expect("fixture decodes");
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &evidence,
+            bundle.ordered_block.parent_hash,
         );
     }
 }

@@ -1030,6 +1030,17 @@ impl ExternalFinalityAdapter for StellarScpAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_scp_evidence(&evidence.payload).ok()?;
+        let parent = bundle.ledger.prev_ledger_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1466,5 +1477,21 @@ mod tests {
             adapter.verify(&ev, &policy),
             Err(AdapterError::Crypto { .. })
         ));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_ledgers_previous_ledger() {
+        let (pinned, _, bundle, golden) = build_hierarchical_scp_fixture(false);
+        let adapter = StellarScpAdapter::new("stellar-pubnet", Some(pinned));
+        if bundle.ledger.prev_ledger_hash == [0u8; 32] {
+            // The first ledger has no parent and binds none.
+            assert_eq!(adapter.attested_parent(&golden), None);
+            return;
+        }
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &golden,
+            bundle.ledger.prev_ledger_hash,
+        );
     }
 }

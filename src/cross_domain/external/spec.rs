@@ -519,6 +519,22 @@ impl VerificationPolicy {
         }
     }
 
+    /// The policy an adapter re-runs its own verification under before it
+    /// reads a field out of evidence it already accepted: every structural,
+    /// cryptographic and anchor rule applies, and none of the caller's depth,
+    /// freshness, declaration or slashability preferences does. A field is
+    /// read only from bytes this policy accepts.
+    #[must_use]
+    pub const fn reverification() -> Self {
+        Self {
+            min_depth: 0,
+            require_declared_match: false,
+            max_age: 0,
+            now: 0,
+            require_slashable: false,
+        }
+    }
+
     /// The policy for a **proven** domain: one whose finality is a validity
     /// proof rather than a vote.
     ///
@@ -703,6 +719,42 @@ pub trait ExternalFinalityAdapter: Send + Sync {
     /// unanchored evidence before evaluating untrusted bytes.
     fn has_pinned_trust_anchor(&self) -> bool {
         false
+    }
+}
+
+/// Checks the [`ExternalFinalityAdapter::attested_parent`] contract on one
+/// adapter: the verified golden binds `expected`, and the same evidence on
+/// another network or with one payload byte flipped binds nothing.
+#[cfg(test)]
+pub(crate) fn assert_parent_is_read_only_from_verified_evidence(
+    adapter: &dyn ExternalFinalityAdapter,
+    golden: &RawConsensusEvidence,
+    expected: [u8; 32],
+) {
+    assert_ne!(expected, [0u8; 32], "a fixture parent must be non-zero");
+    assert!(
+        adapter
+            .verify(golden, &VerificationPolicy::reverification())
+            .is_ok(),
+        "the golden must verify"
+    );
+    assert_eq!(adapter.attested_parent(golden), Some(expected));
+
+    let mut foreign = golden.clone();
+    foreign.network.push_str("-foreign");
+    assert_eq!(adapter.attested_parent(&foreign), None);
+
+    for at in [golden.payload.len() / 3, golden.payload.len() / 2] {
+        let mut flipped = golden.clone();
+        if let Some(byte) = flipped.payload.get_mut(at) {
+            *byte ^= 0x5A;
+        }
+        if adapter
+            .verify(&flipped, &VerificationPolicy::reverification())
+            .is_err()
+        {
+            assert_eq!(adapter.attested_parent(&flipped), None, "byte {at}");
+        }
     }
 }
 
