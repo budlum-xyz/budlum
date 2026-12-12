@@ -61,23 +61,23 @@ use super::spec::{
 
 /// Canonical adapter identifier for Polkadot / Substrate GRANDPA finality.
 ///
-/// Exposed for external domain registration and adapter descriptor derivation.
+/// Public: exposed for external domain registration and adapter descriptor derivation.
 pub const ADAPTER_NAME: &str = "polkadot-grandpa-v1";
 /// Adapter implementation version.
 ///
-/// Exposed for `AdapterDescriptor` and attestation version pinning.
+/// Public: exposed for `AdapterDescriptor` and attestation version pinning.
 pub const ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence format version.
 ///
-/// Exposed for `RawConsensusEvidence` construction and self-test probes.
+/// Public: exposed for `RawConsensusEvidence` construction and self-test probes.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// Maximum authorities allowed in a single pinned GRANDPA voter set.
 ///
-/// Exposed for caller-side authority-set sizing checks.
+/// Public: exposed for caller-side authority-set sizing checks.
 pub const MAX_GRANDPA_AUTHORITIES: usize = 1_024;
 /// Maximum descendant headers allowed in `votes_ancestries` per justification.
 ///
-/// Exposed for relayer justification builder bounds.
+/// Public: exposed for relayer justification builder bounds.
 const MAX_GRANDPA_ANCESTRY_HEADERS: usize = 512;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"DOTGRPV1";
@@ -218,10 +218,7 @@ struct GrandpaJustificationWire {
 
 /// Compute the canonical header hash for a [`GrandpaHeader`] bound to `network`.
 ///
-/// Exposed for relayers, justification builders, and header verification.
-///
-/// Exposed for relayers that build GRANDPA evidence; the integration test
-/// builds it the same way.
+/// Public: exposed for relayers, justification builders, and header verification.
 #[must_use]
 pub fn compute_grandpa_header_hash(
     network: &str,
@@ -260,10 +257,7 @@ pub fn compute_grandpa_header_hash(
 /// `(stage = 0x01 Precommit, target_hash, target_number, round, set_id)`
 /// domain-separated with `network`.
 ///
-/// Exposed for GRANDPA precommit signing and equivocation verification.
-///
-/// Exposed for relayers that build GRANDPA evidence; the integration test
-/// builds it the same way.
+/// Public: exposed for GRANDPA precommit signing and equivocation verification.
 #[must_use]
 pub fn grandpa_precommit_sign_bytes(
     network: &str,
@@ -328,15 +322,12 @@ fn parse_authority_table(
 
 /// Compute the deterministic commitment digest of a next GRANDPA authority set.
 ///
-/// Exposed for scheduled authority-set rotation digest construction.
+/// Public: exposed for scheduled authority-set rotation digest construction.
 ///
 /// # Errors
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `authorities` violates set bounds,
 /// uniqueness, or non-zero weight rules.
-///
-/// Exposed for relayers that build GRANDPA evidence; the integration test
-/// builds it the same way.
 pub fn compute_grandpa_authority_set_hash(
     set_id: u64,
     authorities: &[GrandpaAuthority],
@@ -367,15 +358,12 @@ pub fn compute_grandpa_authority_set_hash(
 /// - `24..32`: `target_header.number` (`u64` LE)
 /// - `32..`: `postcard`-serialized `GrandpaJustificationWire`
 ///
-/// Exposed for relayers and admission golden-sample construction.
+/// Public: exposed for relayers and admission golden-sample construction.
 ///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] if serialization fails or exceeds
 /// `MAX_GRANDPA_PAYLOAD_BYTES`.
-///
-/// Exposed for relayers that build GRANDPA evidence; the integration test
-/// builds it the same way.
 pub fn encode_grandpa_justification_evidence(
     set_id: u64,
     round: u64,
@@ -789,7 +777,7 @@ fn evaluate_grandpa_justification(
 /// GRANDPA justification whose `target_header` commits a matching
 /// [`GrandpaScheduledChange`].
 ///
-/// Exposed for permissionless authority-set rotation without governance votes.
+/// Public: exposed for permissionless authority-set rotation without governance votes.
 ///
 /// # Errors
 ///
@@ -847,7 +835,7 @@ pub fn advance_grandpa_authority_set(
 /// Adjudicate a non-interactive [`GrandpaEquivocationProof`] showing that one
 /// pinned authority signed two distinct precommit targets in the same `(set_id, round)`.
 ///
-/// Exposed for external domain equivocation challenge doors.
+/// Public: exposed for external domain equivocation challenge doors.
 ///
 /// # Errors
 ///

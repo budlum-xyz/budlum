@@ -386,9 +386,10 @@ impl CertifiedRollupRow {
         self.finality_verdict.is_established() && self.da_verdict.is_established()
     }
 
-    /// `finality=<..>|da=<..>`, for logs and RPC.
+    /// `finality=<..>|da=<..>`, for test assertions.
+    #[cfg(test)]
     #[must_use]
-    pub fn verdict_summary(&self) -> String {
+    pub(crate) fn verdict_summary(&self) -> String {
         let fin = match &self.finality_verdict {
             RollupFinalityVerdict::Established => "finality=established",
             RollupFinalityVerdict::PendingChallengeWindow { .. } => {

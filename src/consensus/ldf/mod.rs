@@ -154,7 +154,7 @@ pub struct LdfState {
 }
 
 /// One signer of a counted echo: its member id and the weight it carried.
-pub type EchoSigner = ([u8; 32], u128);
+type EchoSigner = ([u8; 32], u128);
 
 /// This type is exposed for readers of the `pending_deep_lock` field(s) that carry it.
 ///

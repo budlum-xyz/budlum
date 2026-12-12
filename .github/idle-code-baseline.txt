@@ -16,7 +16,6 @@ budzero/bud-isa/src/lib.rs	enum	DecodeError
 budzero/bud-isa/src/lib.rs	fn	decode_for_profile
 budzero/bud-proof/src/bud_stark/folder.rs	struct	AuxWindow
 budzero/bud-proof/src/bud_stark/prover.rs	fn	quotient_values
-budzero/bud-proof/src/bud_stark/sub_builder.rs	struct	SubAirBuilder
 budzero/bud-proof/src/bud_stark/sub_builder.rs	struct	SubSliced
 budzero/bud-proof/src/bud_stark/symbolic.rs	fn	get_log_quotient_degree_extension
 budzero/bud-proof/src/bud_stark/verifier.rs	enum	VerificationError
@@ -85,7 +84,6 @@ crates/budlum-explorer/src/light_client.rs	fn	strength_of
 crates/budlum-explorer/src/light_client.rs	struct	HeaderStore
 crates/budlum-explorer/src/light_client.rs	struct	TrackedHeader
 crates/budlum-explorer/src/light_client.rs	trait	FinalitySource
-crates/budlum-explorer/src/name_rule.rs	fn	check_resolvable
 crates/budlum-explorer/src/patchset.rs	enum	Verdict
 crates/budlum-explorer/src/patchset.rs	fn	check_no_foreign_brand
 crates/budlum-explorer/src/patchset.rs	fn	touched_files
@@ -394,7 +392,6 @@ src/core/account.rs	fn	with_storage
 src/core/chain_config.rs	const	EPOCH_LEN
 src/core/chain_config.rs	const	MAX_VOTES_PER_MSG
 src/core/chain_config.rs	const	PROTOCOL_VERSION
-src/core/chain_config.rs	const	SLOT_MS
 src/core/chain_config.rs	struct	ConsensusParams
 src/core/constitution.rs	enum	ConstitutionParameterKey
 src/core/constitution.rs	enum	ConstitutionValue
@@ -765,7 +762,6 @@ src/tokenomics/reward_pool.rs	fn	total_epoch_payout
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	const	GIB_PER_COLD_TOKEN
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	const	MTP_SPEEDUP
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	const	OWNED_DISK_GIB
-crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	compare
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	disk_band_tokens_per_second
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	disk_band_tokens_per_second_with_speculation
 crates/ai-inference/crates/ai-serve/src/cost_forecast.rs	fn	footprint_reduction_ratio

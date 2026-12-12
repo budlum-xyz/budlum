@@ -32,7 +32,7 @@ pub enum Preferred {
 /// challenger wins only with strictly more work after the last header both
 /// proofs carry, so a tie keeps what the verifier already holds.
 ///
-/// Exposed for light clients that hold a proof and are offered another;
+/// Public: exposed for light clients that hold a proof and are offered another;
 /// the node itself does not link this crate.
 #[must_use]
 pub fn prefer(

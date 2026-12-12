@@ -358,7 +358,7 @@ pub struct WindowBreach {
 /// Governance-pinned external adapter configuration enforced by
 /// [`BridgeEconomicGuard::submit_contradiction`].
 ///
-/// Exposed for `DomainCeilingPolicy::pinned_adapter`, which carries it in state.
+/// Public: exposed for `DomainCeilingPolicy::pinned_adapter`, which carries it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuardedExternalAdapter {
     /// Dual-quorum restaking AVS + Babylon-class EOTS adapter.

@@ -1269,7 +1269,7 @@ pub enum PinnedExternalAnchor {
 /// spec, family byte included, so a vote for one family's anchor cannot
 /// admit another family's spec on the same network.
 ///
-/// Exposed for `IntakeState::pinned_inline_specs` and the
+/// Public: exposed for `IntakeState::pinned_inline_specs` and the
 /// `PinnedExternalAnchor::InlineSpec` row, which carry it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedInlineSpec {
@@ -1590,7 +1590,7 @@ pub enum IntakeError {
 /// How many Budlum blocks a scheduled fork waits before it changes the
 /// domain's version policy. Inside the window anyone may refute it.
 ///
-/// Exposed for the fork-schedule tests in `external_tx`, which wait the
+/// Public: exposed for the fork-schedule tests in `external_tx`, which wait the
 /// window out before activation.
 pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
 
@@ -1604,7 +1604,7 @@ struct PinnedForkRule {
 /// An evidence-format fork queued by `ExternalDomainTx::ScheduleFork`,
 /// waiting out its challenge window before it reaches the version policy.
 ///
-/// Exposed for `IntakeState::pending_fork_schedules`, which carries it in state.
+/// Public: exposed for `IntakeState::pending_fork_schedules`, which carries it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingForkSchedule {
     pub proposer: Address,
