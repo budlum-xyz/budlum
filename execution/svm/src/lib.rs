@@ -259,6 +259,18 @@ fn handle_system_program(
             if ix.data.len() < 52 || ix.accounts.len() < 2 {
                 return Err((OutcomeStatus::Revert, String::from("bad CreateAccount")));
             }
+            let from_meta = ix.accounts.first().ok_or_else(|| {
+                (
+                    OutcomeStatus::Revert,
+                    String::from("missing Transfer source"),
+                )
+            })?;
+            if from_meta.pubkey != *caller || !from_meta.is_signer || !from_meta.is_writable {
+                return Err((
+                    OutcomeStatus::Revert,
+                    String::from("Transfer source must be the authenticated writable signer"),
+                ));
+            }
             let lamports = u64::from_le_bytes(
                 ix.data
                     .get(4..12)
@@ -786,13 +798,25 @@ impl SvmWorker {
                     gas_used: 0,
                 };
             };
+            if parsed.target.is_empty() {
+                return EeOutcome {
+                    status: OutcomeStatus::Revert,
+                    output: b"empty Borsh UniversalCall target identity".to_vec(),
+                    gas_used: 0,
+                };
+            }
+            let to_ee = EeId(parsed.target_ee);
+            let Ok(target_id) = EeIdentity::new(to_ee, parsed.target) else {
+                return EeOutcome {
+                    status: OutcomeStatus::Revert,
+                    output: b"invalid Borsh UniversalCall target identity".to_vec(),
+                    gas_used: 0,
+                };
+            };
             let ucall = UniversalCall {
                 from: call.caller.clone(),
-                to_ee: EeId(parsed.target_ee),
-                target: EeIdentity {
-                    ee: EeId(parsed.target_ee),
-                    id: parsed.target,
-                },
+                to_ee,
+                target: target_id,
                 value: BudAmount(parsed.value_attos),
                 input: parsed.input,
                 gas_limit: parsed.gas_limit_bgu.min(call.gas_limit),
@@ -2168,5 +2192,112 @@ mod tests {
             OutcomeStatus::OutOfGas,
             "HostError::OutOfGas while reading SVM program account must return OutOfGas"
         );
+    }
+
+    #[test]
+    fn system_transfer_rejects_mismatched_or_unsigned_source_account_and_invalid_ucall_identity() {
+        let mut worker = SvmWorker;
+        let ctx = test_ctx();
+        let mut host = MemoryHost::new(500_000);
+        let caller_id = EeIdentity {
+            ee: EeId::SVM,
+            id: vec![0x11u8; 32],
+        };
+        let recipient_pk = [0x22u8; 32];
+        host.balances
+            .insert(caller_id.clone(), 10 * ATTOS_PER_LAMPORT);
+
+        // Mismatched source account (`0xFE` != `0x11` caller) MUST be rejected without draining caller.
+        let mut transfer_data = 2u32.to_le_bytes().to_vec();
+        transfer_data.extend_from_slice(&5u64.to_le_bytes());
+        let bad_from_ix = SvmInstructionEnvelope {
+            accounts: vec![
+                crate::programs::SvmAccountMeta {
+                    pubkey: [0xFEu8; 32],
+                    is_signer: true,
+                    is_writable: true,
+                },
+                crate::programs::SvmAccountMeta {
+                    pubkey: recipient_pk,
+                    is_signer: false,
+                    is_writable: true,
+                },
+            ],
+            data: transfer_data.clone(),
+        };
+        let bad_call = EeCall {
+            kind: EeCallKind::Call,
+            caller: caller_id.clone(),
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: SYSTEM_PROGRAM_ID.to_vec(),
+            },
+            value: BudAmount(0),
+            input: serde_json::to_vec(&bad_from_ix).expect("serialize"),
+            gas_limit: 100_000,
+            depth: 0,
+            tx_hash: [0xB1; 32],
+        };
+        let bad_out = worker
+            .execute(&ctx, &bad_call, &mut host)
+            .expect("no fault");
+        assert_eq!(bad_out.status, OutcomeStatus::Revert);
+        assert_eq!(
+            host.bud_balance(&caller_id),
+            Ok(BudAmount(10 * ATTOS_PER_LAMPORT))
+        );
+
+        // Non-signer source account (`is_signer = false`) MUST also be rejected.
+        let unsigned_ix = SvmInstructionEnvelope {
+            accounts: vec![
+                crate::programs::SvmAccountMeta {
+                    pubkey: [0x11u8; 32],
+                    is_signer: false,
+                    is_writable: true,
+                },
+                crate::programs::SvmAccountMeta {
+                    pubkey: recipient_pk,
+                    is_signer: false,
+                    is_writable: true,
+                },
+            ],
+            data: transfer_data,
+        };
+        let unsigned_out = worker
+            .execute(
+                &ctx,
+                &EeCall {
+                    input: serde_json::to_vec(&unsigned_ix).expect("serialize"),
+                    ..bad_call.clone()
+                },
+                &mut host,
+            )
+            .expect("no fault");
+        assert_eq!(unsigned_out.status, OutcomeStatus::Revert);
+
+        // `UNIVERSAL_CALL_PROGRAM_ID` with oversized (> MAX_IDENTITY_BYTES = 64) target must be rejected before dispatch.
+        let mut raw_ucall = vec![EeId::EVM.0];
+        raw_ucall.extend_from_slice(&65u32.to_le_bytes());
+        raw_ucall.extend_from_slice(&[0xAAu8; 65]);
+        raw_ucall.extend_from_slice(&0u32.to_le_bytes());
+        raw_ucall.extend_from_slice(&0u128.to_le_bytes());
+        raw_ucall.extend_from_slice(&10_000u64.to_le_bytes());
+        raw_ucall.push(0);
+        let ucall_out = worker
+            .execute(
+                &ctx,
+                &EeCall {
+                    target: EeIdentity {
+                        ee: EeId::SVM,
+                        id: UNIVERSAL_CALL_PROGRAM_ID.to_vec(),
+                    },
+                    input: raw_ucall,
+                    ..bad_call
+                },
+                &mut host,
+            )
+            .expect("no fault");
+        assert_eq!(ucall_out.status, OutcomeStatus::Revert);
+        assert!(host.universal_calls.is_empty());
     }
 }

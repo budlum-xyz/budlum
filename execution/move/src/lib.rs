@@ -52,6 +52,8 @@ pub const ATTO_PER_OCTA: u128 = 10_000_000_000;
 
 /// Maximum published Move module size (`256 KiB`).
 pub const MAX_MOVE_MODULE_BYTES: usize = 256 * 1024;
+/// Maximum uncharged state reads allowed inside a gasless `MoveQuery::View` call.
+const MAX_VIEW_HOST_READS: usize = 64;
 
 const KEY_TAG_MODULE: u8 = 0x01;
 const KEY_TAG_RESOURCE: u8 = 0x02;
@@ -217,6 +219,9 @@ fn decode_bcs_bytes(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
         }
         len_u32 |= u32::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
+            if len_u32 > (u32::MAX >> 1) {
+                return Err(format!("{label}: BCS ULEB128 exceeds 2^31 - 1"));
+            }
             break;
         }
         shift += 7;
@@ -526,7 +531,10 @@ impl MoveWorker {
                     let to_ee = EeId(*target_ee);
                     let target_id = EeIdentity::new(to_ee, target.clone())
                         .map_err(|e| StepErr::Revert(e.to_string()))?;
-                    let value_attos = u128::from(*value_octas).saturating_mul(ATTO_PER_OCTA);
+                    let value_attos = u128::from(*value_octas)
+                        .checked_mul(ATTO_PER_OCTA)
+                        .ok_or_else(|| StepErr::Revert("value_octas overflow".to_string()))?;
+                    let sub_cap = (*gas_bgu).min(cap.saturating_sub(*gas_used));
                     let resp = host
                         .universal_call(UniversalCall {
                             from: move_identity(signer),
@@ -534,14 +542,11 @@ impl MoveWorker {
                             target: target_id,
                             value: BudAmount(value_attos),
                             input: input.clone(),
-                            gas_limit: *gas_bgu,
+                            gas_limit: sub_cap,
                             is_static: false,
                         })
                         .map_err(map_host_err)?;
-                    *gas_used = gas_used.saturating_add(resp.gas_used);
-                    if *gas_used > cap {
-                        return Err(StepErr::OutOfGas);
-                    }
+                    charge_bgu(host, gas_used, resp.gas_used, cap)?;
                     last_ret = bcs_encode_bool_and_bytes(resp.success, &resp.output);
                 }
                 MoveOp::EmitEvent {
@@ -969,12 +974,22 @@ impl ExecutionEnvironment for MoveWorker {
                         message: format!("view function {module_name}::{function_name} not found"),
                     })?;
                 let mut out = Vec::new();
+                let mut host_reads = 0usize;
                 for op in &func.code {
                     match op {
                         MoveOp::ReadResource {
                             owner,
                             resource_tag,
                         } => {
+                            host_reads = host_reads.saturating_add(1);
+                            if host_reads > MAX_VIEW_HOST_READS {
+                                return Err(EeRefusal {
+                                    code: RefusalCode::Denied,
+                                    message: format!(
+                                        "view function exceeds {MAX_VIEW_HOST_READS} host reads"
+                                    ),
+                                });
+                            }
                             let target_owner = owner.unwrap_or(module_address);
                             let rkey = resource_state_key(&target_owner, resource_tag);
                             out = host
@@ -1353,5 +1368,102 @@ mod tests {
                 .expect("execute");
             assert_eq!(res.status, OutcomeStatus::Revert);
         }
+    }
+
+    #[test]
+    fn script_universal_call_caps_sub_gas_and_charges_host_meter() {
+        let mut worker = MoveWorker::new();
+        let mut host = MemoryHost::new(5_000).with_universal_handler(Box::new(|ucall| {
+            // 5_000 total cap minus 100 BGU step cost leaves 4_900 BGU max for child call.
+            assert_eq!(ucall.gas_limit, 4_900);
+            Ok(UniversalResult {
+                success: true,
+                output: vec![0x42],
+                gas_used: 3_000,
+            })
+        }));
+        let Ok(input) = serde_json::to_vec(&MovePayload::Script {
+            ops: vec![MoveOp::UniversalCall {
+                target_ee: EeId::EVM.0,
+                target: vec![0xAA; 20],
+                input: Vec::new(),
+                value_octas: 0,
+                gas_bgu: 999_999,
+            }],
+            args: Vec::new(),
+        }) else {
+            panic!("serialize script");
+        };
+        let mut call = make_call([0x77u8; 32], [0x77u8; 32], input);
+        call.gas_limit = 5_000;
+        let Ok(res) = worker.execute(&sample_ctx(), &call, &mut host) else {
+            panic!("execute script");
+        };
+        assert_eq!(res.status, OutcomeStatus::Success);
+        assert_eq!(res.gas_used, 3_100);
+        assert_eq!(host.gas_charged, 3_100);
+    }
+
+    #[test]
+    fn view_query_and_bcs_decoder_reject_unbounded_steps_and_non_canonical_uleb128() {
+        assert!(
+            decode_bcs_bytes(&[0x80, 0x00], "vec").is_err(),
+            "non-canonical ULEB128 with trailing zero byte must be rejected"
+        );
+
+        let mut worker = MoveWorker::new();
+        let mut host = MemoryHost::new(20_000_000);
+        let ctx = sample_ctx();
+        let publisher = [0x88u8; 32];
+        let module = CompiledMoveModule {
+            address: publisher,
+            name: "runaway".to_string(),
+            functions: vec![MoveFunctionDef {
+                name: "spin".to_string(),
+                is_entry: false,
+                is_view: true,
+                code: vec![
+                    MoveOp::ReadResource {
+                        owner: Some(publisher),
+                        resource_tag: "0x88::runaway::R".to_string(),
+                    };
+                    MAX_VIEW_HOST_READS + 1
+                ],
+            }],
+        };
+        let Ok(raw_mod) = encode_move_module(&module) else {
+            panic!("encode");
+        };
+        let Ok(pub_input) = serde_json::to_vec(&MovePayload::PublishPackage {
+            metadata_serialized: Vec::new(),
+            modules: vec![raw_mod],
+        }) else {
+            panic!("serialize publish");
+        };
+        let mut pub_call = make_call(publisher, publisher, pub_input);
+        pub_call.gas_limit = 20_000_000;
+        let Ok(pub_res) = worker.execute(&ctx, &pub_call, &mut host) else {
+            panic!("publish");
+        };
+        assert_eq!(pub_res.status, OutcomeStatus::Success);
+
+        let Ok(q_bytes) = serde_json::to_vec(&MoveQuery::View {
+            module_address: publisher,
+            module_name: "runaway".to_string(),
+            function_name: "spin".to_string(),
+            ty_args: Vec::new(),
+            args: Vec::new(),
+        }) else {
+            panic!("serialize view");
+        };
+        let q_res = worker.query(
+            &ctx,
+            &EeQuery {
+                target: move_identity(publisher),
+                input: q_bytes,
+            },
+            &host,
+        );
+        assert!(q_res.is_err(), "oversized #[view] op list must be rejected");
     }
 }
