@@ -421,7 +421,11 @@ impl HcleRegistration {
 
     /// Schedule a new chain, including a replacement for an exhausted chain.
     /// A previous active chain remains usable until the new chain activates.
-    /// An unactivated replacement cannot itself be overwritten.
+    /// An unactivated replacement cannot itself be overwritten. A replacement
+    /// that has matured is the active chain already ([`Self::at_epoch`]), even
+    /// if no reveal of it was applied yet: it is promoted here, so a validator
+    /// that cannot reveal from it (a lost secret, a wrong commitment) is not
+    /// locked out of registering again.
     ///
     /// # Errors
     ///
@@ -436,13 +440,15 @@ impl HcleRegistration {
         length: u64,
         current_epoch: u64,
     ) -> Result<(), HcleError> {
-        if self.pending.is_some() {
-            return Err(HcleError::PendingRegistration);
-        }
+        let matured = match &self.pending {
+            Some(pending) if current_epoch >= pending.activation_epoch => true,
+            Some(_) => return Err(HcleError::PendingRegistration),
+            None => false,
+        };
+        // The chain in force at `current_epoch` is the owner check.
         if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.validator != validator)
+            .at_epoch(current_epoch)
+            .is_some_and(|in_force| in_force.validator != validator)
         {
             return Err(HcleError::WrongValidator);
         }
@@ -450,6 +456,12 @@ impl HcleRegistration {
             .checked_add(HCLE_ACTIVATION_DELAY_EPOCHS)
             .ok_or(HcleError::EpochOverflow)?;
         let chain = HcleCommitment::register(validator, commitment, length)?;
+        // Every check passed: only now is the registration changed.
+        if matured {
+            if let Some(pending) = self.pending.take() {
+                self.active = Some(pending.chain);
+            }
+        }
         self.pending = Some(PendingHcleCommitment {
             chain,
             activation_epoch,
@@ -863,6 +875,33 @@ mod tests {
     }
 
     #[test]
+    fn a_matured_rotation_that_was_never_revealed_does_not_lock_the_validator_out() {
+        let chain = short();
+        let mut registration = HcleRegistration::default();
+        registration.register(A, chain.commitment(), 16, 1).unwrap();
+        let matured = 1 + HCLE_ACTIVATION_DELAY_EPOCHS;
+        // No reveal of the scheduled chain was ever applied; the validator
+        // registers a replacement once it has matured.
+        registration.register(A, [9; 32], 16, matured).unwrap();
+        assert_eq!(
+            registration.at_epoch(matured).map(|c| c.commitment),
+            Some(chain.commitment()),
+            "the matured chain is the active one until the replacement matures"
+        );
+        assert_eq!(
+            registration
+                .at_epoch(matured + HCLE_ACTIVATION_DELAY_EPOCHS)
+                .map(|c| c.commitment),
+            Some([9; 32])
+        );
+        // Another validator still cannot take the seat.
+        assert_eq!(
+            registration.register(B, [7; 32], 16, matured + 2 * HCLE_ACTIVATION_DELAY_EPOCHS),
+            Err(HcleError::WrongValidator)
+        );
+    }
+
+    #[test]
     fn unactivated_rotation_cannot_be_replaced_or_spent() {
         let chain = short();
         let mut registration = HcleRegistration::default();
@@ -878,10 +917,13 @@ mod tests {
             Err(HcleError::NotActive)
         );
         assert_eq!(registration, before);
+        // At u64::MAX the rotation has matured, so the refusal is the
+        // overflowing activation epoch, and nothing changes.
         assert_eq!(
             registration.register(A, [9; 32], 16, u64::MAX),
-            Err(HcleError::PendingRegistration)
+            Err(HcleError::EpochOverflow)
         );
+        assert_eq!(registration, before);
         let mut fresh = HcleRegistration::default();
         assert_eq!(
             fresh.register(A, [9; 32], 16, u64::MAX),

@@ -813,9 +813,9 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     assert!(pool.admit_at(later, next_window).is_ok());
     assert_eq!(pool.len(), 2);
 
-    // The lane's pool ceiling is four blocks of its share. One byte of block
-    // budget is four bytes of ceiling, and no batch is that small, so the batch
-    // is refused rather than admitted and dropped later.
+    // One byte of block budget is smaller than any batch. The batch is refused
+    // for exceeding the per-block share before the lane ceiling is consulted,
+    // rather than admitted and dropped later.
     let mut tiny = Mempool::new(MempoolConfig {
         min_fee: 1,
         duty_block_bytes: 1,
@@ -827,7 +827,7 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     assert!(matches!(
         refused,
         Err(MempoolError::DutyLaneRefused(
-            DutyRefusal::LaneBytesFull { .. }
+            DutyRefusal::BatchExceedsBlockShare { .. }
         ))
     ));
     assert_eq!(tiny.len(), 0);

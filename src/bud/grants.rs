@@ -191,7 +191,7 @@ pub enum GrantBudError {
     InvalidGrantTag,
     /// The revealed secret does not open the row's lock.
     WrongRevokeSecret,
-    /// The row has an all-zero lock or capsule.
+    /// The row has an all-zero tag, lock or capsule.
     ZeroField,
     /// The reserved word is not zero.
     ReservedNotZero,
@@ -277,13 +277,14 @@ impl GrantRow {
     ///
     /// # Errors
     ///
-    /// Returns [`GrantBudError`] for an expired row, a zero lock or capsule,
+    /// Returns [`GrantBudError`] for an expired row, a zero tag, lock or capsule,
     /// a non-zero reserved word or a policy no release path knows.
     pub fn validate_for_issue(&self, current_epoch: u64) -> Result<(), GrantBudError> {
         if self.expires_at_epoch <= current_epoch {
             return Err(GrantBudError::ExpiredGrant);
         }
-        if self.revoke_lock == [0u8; 32] || self.capsule == [0u8; 32] {
+        if self.grant_tag == [0u8; 32] || self.revoke_lock == [0u8; 32] || self.capsule == [0u8; 32]
+        {
             return Err(GrantBudError::ZeroField);
         }
         if self.reserved != 0 {
@@ -598,6 +599,18 @@ mod tests {
         assert_eq!(
             GrantRow::from_bytes(&reserved),
             Err(GrantBudError::ReservedNotZero)
+        );
+    }
+
+    #[test]
+    fn a_grant_row_with_a_zero_tag_is_refused_at_issue() {
+        let (row, _, _, _) = direct_grant(3, GrantPolicy::DIRECT);
+        row.validate_for_issue(10).unwrap();
+        let mut zero_tag = row;
+        zero_tag.grant_tag = [0u8; 32];
+        assert_eq!(
+            zero_tag.validate_for_issue(10),
+            Err(GrantBudError::ZeroField)
         );
     }
 

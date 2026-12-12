@@ -67,6 +67,9 @@ pub const DATA_MARKET_RPC_METHODS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataMarketError {
     ZeroSellerOrPrice,
+    PriceOrDurationOutOfRange,
+    SellerListingLimitReached,
+    DuplicateActiveListing,
     SelfPurchase,
     ExpiryOverflow,
     CapacityExceeded,
@@ -86,6 +89,15 @@ pub enum DataMarketError {
 
 /// Maximum active and historical listings retained in `DataMarketRegistry`.
 pub const MAX_DATA_MARKET_LISTINGS: usize = 65_536;
+
+/// Maximum active listings one seller may hold concurrently so a
+/// single account cannot exhaust [`MAX_DATA_MARKET_LISTINGS`].
+const MAX_DATA_MARKET_LISTINGS_PER_SELLER: usize = 256;
+
+/// Longest grant window a Data Market listing may advertise,
+/// matching the registry duration ceiling so a seller cannot pin an unbuyable
+/// `ExpiryOverflow` listing.
+const MAX_DATA_MARKET_GRANT_DURATION_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
 
 /// Maximum settled receipts and replay keys retained in `DataMarketRegistry`.
 pub const MAX_DATA_MARKET_RECEIPTS: usize = 262_144;
@@ -225,6 +237,11 @@ impl DataMarketRegistry {
         if seller == Address::zero() || price_atoms == 0 || grant_duration_epochs == 0 {
             return Err(DataMarketError::ZeroSellerOrPrice);
         }
+        if price_atoms > crate::tokenomics::BUD_TOTAL_SUPPLY
+            || grant_duration_epochs > MAX_DATA_MARKET_GRANT_DURATION_EPOCHS
+        {
+            return Err(DataMarketError::PriceOrDurationOutOfRange);
+        }
         let (content_id, object_commitment, nft_id) = target;
         let obj = bud
             .object(&object_commitment)
@@ -245,10 +262,34 @@ impl DataMarketRegistry {
             &object_commitment,
             &nft_id,
         ]);
+        if self
+            .listings
+            .get(&listing_id)
+            .is_some_and(|existing| existing.active)
+        {
+            return Err(DataMarketError::DuplicateActiveListing);
+        }
+        let seller_active = self
+            .listings
+            .values()
+            .filter(|existing| existing.active && existing.seller == seller)
+            .count();
+        if seller_active >= MAX_DATA_MARKET_LISTINGS_PER_SELLER {
+            return Err(DataMarketError::SellerListingLimitReached);
+        }
         if !self.listings.contains_key(&listing_id)
             && self.listings.len() >= MAX_DATA_MARKET_LISTINGS
         {
-            return Err(DataMarketError::CapacityExceeded);
+            // Check whether sweeping inactive listings will free a slot before mutating.
+            let active_total = self
+                .listings
+                .values()
+                .filter(|existing| existing.active)
+                .count();
+            if active_total >= MAX_DATA_MARKET_LISTINGS {
+                return Err(DataMarketError::CapacityExceeded);
+            }
+            self.listings.retain(|_, existing| existing.active);
         }
         let listing = DataMarketListing {
             listing_id,
@@ -687,5 +728,94 @@ mod tests {
             ),
             Err(DataMarketError::InactiveListing)
         );
+    }
+
+    #[test]
+    fn create_listing_refuses_out_of_range_terms_a_live_duplicate_and_a_full_seller() {
+        let seller = Address([0x31; 32]);
+        let other = Address([0x32; 32]);
+        let mut bud = BudRegistry::default();
+        let upload = |payload: &[u8]| {
+            prepare_public_upload(
+                payload,
+                &P,
+                &BudLimits::default(),
+                crate::bud::pipeline::test_space(&P),
+            )
+            .expect("upload")
+        };
+        let up = upload(&b"bounded data market payload".repeat(8));
+        let cid = up.record.content_id;
+        let obj_key = up.record.commitment;
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
+        let other_up = upload(&b"another seller payload".repeat(8));
+        let other_cid = other_up.record.content_id;
+        let other_key = other_up.record.commitment;
+        bud.register_placed(other.0, other_up.record, 1, 40)
+            .expect("register other");
+
+        let nft0 = [0x80u8; 32];
+        bud.bind_nft(nft0, seller.0, Some(seller.0), &obj_key)
+            .expect("bind nft0");
+
+        let mut market = DataMarketRegistry::new();
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft0), u64::MAX, 10),
+            Err(DataMarketError::PriceOrDurationOutOfRange)
+        );
+        assert_eq!(
+            market.create_listing(
+                &bud,
+                seller,
+                (cid, obj_key, nft0),
+                100,
+                MAX_DATA_MARKET_GRANT_DURATION_EPOCHS + 1,
+            ),
+            Err(DataMarketError::PriceOrDurationOutOfRange)
+        );
+
+        let first = market
+            .create_listing(&bud, seller, (cid, obj_key, nft0), 100, 10)
+            .expect("first listing");
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft0), 200, 10),
+            Err(DataMarketError::DuplicateActiveListing),
+            "re-listing a live id must not rewrite its price"
+        );
+        assert_eq!(
+            market.listing(&first.listing_id).map(|l| l.price_atoms),
+            Some(100)
+        );
+        market
+            .deactivate_listing(&first.listing_id, &seller)
+            .expect("deactivate");
+        market
+            .create_listing(&bud, seller, (cid, obj_key, nft0), 200, 10)
+            .expect("relist after deactivate");
+
+        for idx in 1..MAX_DATA_MARKET_LISTINGS_PER_SELLER {
+            let mut nft = [0x90u8; 32];
+            nft[1..9].copy_from_slice(&(idx as u64).to_le_bytes());
+            bud.bind_nft(nft, seller.0, Some(seller.0), &obj_key)
+                .expect("bind seller nft");
+            market
+                .create_listing(&bud, seller, (cid, obj_key, nft), 10, 5)
+                .expect("within the per-seller cap");
+        }
+        let extra = [0xEEu8; 32];
+        bud.bind_nft(extra, seller.0, Some(seller.0), &obj_key)
+            .expect("bind extra nft");
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, extra), 10, 5),
+            Err(DataMarketError::SellerListingLimitReached)
+        );
+
+        let other_nft = [0xF1u8; 32];
+        bud.bind_nft(other_nft, other.0, Some(other.0), &other_key)
+            .expect("bind other nft");
+        market
+            .create_listing(&bud, other, (other_cid, other_key, other_nft), 10, 5)
+            .expect("another seller is not affected");
     }
 }

@@ -21,6 +21,8 @@ module budlum::settlement_endpoint {
 
     const FUNGIBLE: u8 = 0;
     const UNIQUE: u8 = 1;
+    /// FinalityMode discriminant matching Solidity `FinalityMode.Hybrid`.
+    const MODE_HYBRID: u8 = 3;
 
     const E_NOTHING_RECEIVED: u64 = 1;
     const E_BAD_RECIPIENT: u64 = 2;
@@ -28,6 +30,9 @@ module budlum::settlement_endpoint {
     const E_NOT_NEWER: u64 = 4;
     /// release and escape open with the object-layer root opening.
     const E_NOT_OPEN: u64 = 5;
+    /// Only a checkpoint final on both lanes restarts the silence clock,
+    /// as `BudlumSettlementEndpoint.acceptHeader` requires.
+    const E_HYBRID_FINALITY_REQUIRED: u64 = 6;
 
     /// Seconds without a newly accepted checkpoint before the exit opens.
     const SILENCE_WINDOW_SECS: u64 = 1209600;
@@ -147,6 +152,10 @@ module budlum::settlement_endpoint {
         assert!(budlum_verifier::height_final(height), E_NOT_FINAL);
         let header_hash = budlum_verifier::header_at(height);
         assert!(is_nonzero_header_hash(&header_hash), E_NOT_FINAL);
+        assert!(
+            budlum_verifier::finality_mode_at_height(height) == MODE_HYBRID,
+            E_HYBRID_FINALITY_REQUIRED
+        );
         e.last_accepted_height = height;
         e.last_accepted_header_hash = header_hash;
         e.last_accepted_at = timestamp::now_seconds();

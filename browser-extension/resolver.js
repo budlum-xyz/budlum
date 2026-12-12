@@ -9,7 +9,13 @@
 // Security invariant: unverified RPC responses are NEVER rendered, and
 // decryption keys for Sealed B.U.D. objects NEVER leave the browser.
 
-import { parseBnsHost } from "./bns_host.js";
+import {
+  RESERVED_LABELS,
+  bnsVisualSkeleton,
+  detectConfusableBudName,
+  parseBnsHost
+} from "./bns_host.js";
+import { formatPaymentPrompt, parsePaymentRequestUri } from "./payment_uri.js";
 
 const statusEl = document.getElementById("status");
 const detailEl = document.getElementById("detail");
@@ -70,7 +76,23 @@ async function run() {
   const params = new URLSearchParams(window.location.search);
   const rawTarget = params.get("target") || "";
   if (!rawTarget) {
-    showError("Missing target URL", "Open a .bud or *.budlum.xyz address to resolve it locally.");
+    showError("Missing target URL", "Open a .bud, *.budlum.xyz, or budlum:pay/v1 address to verify it locally.");
+    return;
+  }
+
+  if (rawTarget.startsWith("budlum:pay/")) {
+    const parsedPay = parsePaymentRequestUri(rawTarget);
+    if (!parsedPay.ok) {
+      showError("Fail-closed: invalid payment request URI", parsedPay.reason);
+      return;
+    }
+    const prompt = formatPaymentPrompt(parsedPay.value, "UNITS");
+    statusEl.textContent = "Verified payment request: " + prompt.headline;
+    statusEl.className = "status ok";
+    detailEl.textContent =
+      "Canonical budlum:pay/v1 URI validated locally. Confirm recipient and deadline in your wallet before signing.";
+    summaryEl.hidden = false;
+    summaryEl.textContent = JSON.stringify(prompt, null, 2);
     return;
   }
 
@@ -82,16 +104,48 @@ async function run() {
     return;
   }
 
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    showError("Refused URL scheme", "Only http:, https:, or canonical budlum:pay/v1 URIs are permitted.");
+    return;
+  }
+
   const hostResult = parseBnsHost(parsedUrl.host);
   if (!hostResult.ok) {
     showError("Refused host", hostResult.reason);
     return;
   }
 
-  const { rpcEndpoints = [], trustedHeaders = [] } = await chrome.storage.local.get([
+  const { rpcEndpoints = [], trustedHeaders = [], trustedNames = [] } = await chrome.storage.local.get([
     "rpcEndpoints",
-    "trustedHeaders"
+    "trustedHeaders",
+    "trustedNames"
   ]);
+
+  // A lookalike of a name the user trusts (skeleton or one edit away), or of
+  // a reserved protocol name (skeleton only: reserved labels are short and
+  // common, so an edit-distance match would refuse honest names).
+  let confusable = detectConfusableBudName(
+    hostResult.name,
+    Array.isArray(trustedNames) ? trustedNames : []
+  );
+  if (!confusable) {
+    const apexSkeleton = bnsVisualSkeleton(hostResult.apex);
+    const reserved = RESERVED_LABELS.find((label) => bnsVisualSkeleton(label) === apexSkeleton);
+    if (reserved) {
+      confusable = {
+        candidate: hostResult.name,
+        similarTo: reserved + ".bud",
+        reason: "visual_skeleton_match"
+      };
+    }
+  }
+  if (confusable) {
+    showError(
+      "Warning: confusable .bud name detected",
+      `${confusable.candidate} closely resembles your trusted name ${confusable.similarTo} (${confusable.reason}). Verify the exact recipient before continuing.`
+    );
+    return;
+  }
 
   if (!Array.isArray(rpcEndpoints) || rpcEndpoints.length === 0) {
     showError("No RPC endpoints configured", "Configure at least one Budlum RPC endpoint in the extension popup.");

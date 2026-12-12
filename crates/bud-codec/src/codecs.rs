@@ -379,8 +379,12 @@ fn columnar_lines_encode(content: &[u8], sep: u8) -> Vec<u8> {
 }
 
 fn columnar_lines_decode(encoded: &[u8], sep: u8, content_len: u64) -> Result<Vec<u8>, CodecError> {
+    // Mode 1 is only written for content with at least two lines, so its
+    // stream always starts with the line count.
     if encoded.len() < 4 {
-        return Ok(encoded.to_vec());
+        return Err(CodecError::Malformed(String::from(
+            "truncated columnar header",
+        )));
     }
     let mut pos = 0usize;
     let count = usize::try_from(read_u32_le(encoded, &mut pos)?)
@@ -404,6 +408,13 @@ fn columnar_lines_decode(encoded: &[u8], sep: u8, content_len: u64) -> Result<Ve
         }
         lens.push(l);
     }
+    // The decoded length is the line bytes plus one separator between lines.
+    let decoded_len = total_chars
+        .checked_add(count.saturating_sub(1))
+        .ok_or(CodecError::TooLong { max: content_len })?;
+    if u64::try_from(decoded_len).unwrap_or(u64::MAX) > content_len {
+        return Err(CodecError::TooLong { max: content_len });
+    }
     let body = encoded.get(pos..).unwrap_or(&[]);
     if body.len() != total_chars {
         return Err(CodecError::Malformed(String::from(
@@ -411,20 +422,29 @@ fn columnar_lines_decode(encoded: &[u8], sep: u8, content_len: u64) -> Result<Ve
         )));
     }
     let mut lines: Vec<Vec<u8>> = lens.iter().map(|&l| Vec::with_capacity(l)).collect();
-    let max_cols = lens.iter().copied().max().unwrap_or(0);
+    // Transpose in O(total_chars): each column visits only the lines still
+    // long enough to have a byte there. Walking every line for every column
+    // is O(count * longest line), quadratic for one long line among many
+    // empty ones.
+    let mut active: Vec<usize> = lens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &l)| (l > 0).then_some(idx))
+        .collect();
     let mut body_pos = 0usize;
-    for col in 0..max_cols {
-        for (idx, &l) in lens.iter().enumerate() {
-            if col < l {
-                let b = *body.get(body_pos).ok_or_else(|| {
-                    CodecError::Malformed(String::from("truncated columnar byte"))
-                })?;
-                if let Some(dst) = lines.get_mut(idx) {
-                    dst.push(b);
-                }
-                body_pos += 1;
+    let mut col = 0usize;
+    while !active.is_empty() {
+        for &idx in &active {
+            let b = *body
+                .get(body_pos)
+                .ok_or_else(|| CodecError::Malformed(String::from("truncated columnar byte")))?;
+            if let Some(dst) = lines.get_mut(idx) {
+                dst.push(b);
             }
+            body_pos += 1;
         }
+        col += 1;
+        active.retain(|&idx| lens.get(idx).is_some_and(|&l| col < l));
     }
     let cap = usize::try_from(content_len).unwrap_or(0);
     let mut out = Vec::with_capacity(cap.min(1 << 20));
@@ -863,15 +883,24 @@ pub fn decode_codec(
         DICT_ZSTD => dict_zstd_decode(payload, content_len),
         LINE_COLUMNAR => {
             let (mode, inner) = unwrap_tagged_zstd(LINE_COLUMNAR, payload, content_len)?;
-            if mode == 1 {
-                columnar_lines_decode(&inner, b'\n', content_len)
-            } else {
-                Ok(inner)
+            // The encoder writes 0 (stored) or 1 (columnar); any other mode
+            // byte would be a second encoding of the same content.
+            match mode {
+                0 => Ok(inner),
+                1 => columnar_lines_decode(&inner, b'\n', content_len),
+                _ => Err(CodecError::Malformed(format!(
+                    "unsupported line columnar mode {mode}"
+                ))),
             }
         }
         crate::JPEG => crate::jpeg::decode(payload, content_len),
         PCM_DELTA => {
-            let (_mode, inner) = unwrap_tagged_zstd(PCM_DELTA, payload, content_len)?;
+            let (mode, inner) = unwrap_tagged_zstd(PCM_DELTA, payload, content_len)?;
+            if mode != 1 {
+                return Err(CodecError::Malformed(format!(
+                    "unsupported pcm delta mode {mode}"
+                )));
+            }
             Ok(stride_delta_decode(&inner, 2))
         }
         CONTEXT_MIX => range_coder::decode(payload, content_len),
@@ -883,6 +912,54 @@ pub fn decode_codec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_codecs_refuse_a_mode_byte_their_encoder_never_writes() {
+        let text = b"line one of a text\nline two of a text\nline three of a text\n";
+        for codec in [LINE_COLUMNAR, PCM_DELTA] {
+            let mut encoded = encode_codec(codec, text).unwrap();
+            assert_eq!(
+                decode_codec(codec, &encoded, text.len() as u64).unwrap(),
+                text.to_vec()
+            );
+            encoded[1] = 0x7F;
+            assert!(
+                matches!(
+                    decode_codec(codec, &encoded, text.len() as u64),
+                    Err(CodecError::Malformed(_))
+                ),
+                "codec {codec} must refuse an unknown mode byte"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sparse_columnar_stream_decodes_in_linear_time_and_bounds_its_length() {
+        // One long line among many empty ones: the old transpose walked every
+        // line for every column.
+        let lines = 20_000usize;
+        let long = 20_000usize;
+        let mut content = vec![b'x'; long];
+        content.extend(std::iter::repeat_n(b'\n', lines));
+        let col = columnar_lines_encode(&content, b'\n');
+        let started = std::time::Instant::now();
+        let out = columnar_lines_decode(&col, b'\n', content.len() as u64).unwrap();
+        assert_eq!(out, content);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "decode took {:?}",
+            started.elapsed()
+        );
+        // The separators count against the declared length too.
+        assert!(matches!(
+            columnar_lines_decode(&col, b'\n', long as u64),
+            Err(CodecError::TooLong { .. })
+        ));
+        assert!(matches!(
+            columnar_lines_decode(&[1, 0], b'\n', 2),
+            Err(CodecError::Malformed(_))
+        ));
+    }
 
     #[test]
     fn the_class_dictionary_is_frozen() {
