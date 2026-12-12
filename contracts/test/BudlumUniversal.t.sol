@@ -172,4 +172,39 @@ contract BudlumUniversalTest is Harness {
         vm2.expectPartialRevert(BudlumUol.UolPrecompileFailed.selector);
         harness.uolHolderOf(bytes32("asset"));
     }
+
+    function test_uol_holder_of_refuses_a_malformed_reply() public {
+        bytes memory expected = abi.encodeCall(IBudlumUol.holderOf, (bytes32("asset")));
+        vm2.mockCall(UOL_PRECOMPILE, expected, hex"01");
+        (bool transportOk, bytes memory raw) = UOL_PRECOMPILE.staticcall(expected);
+        assertTrue(transportOk && raw.length == 1, "mock transport must succeed with malformed output");
+        (bool decoded, bytes memory reason) = address(harness).staticcall(
+            abi.encodeCall(harness.uolHolderOf, (bytes32("asset")))
+        );
+        assertTrue(!decoded && reason.length == 0, "malformed reply must fail at decode, not transport");
+    }
+
+    function test_uol_offer_refuses_a_malformed_reply() public {
+        bytes memory expected = abi.encodeCall(
+            IBudlumUol.offer, (bytes32("class"), bytes32("asset"), hex"01", hex"02", uint128(3), uint64(9))
+        );
+        vm2.mockCall(UOL_PRECOMPILE, expected, hex"0102");
+        (bool transportOk, bytes memory raw) = UOL_PRECOMPILE.call(expected);
+        assertTrue(transportOk && raw.length == 2, "mock transport must succeed with malformed output");
+        (bool decoded, bytes memory reason) = address(harness).call(
+            abi.encodeCall(harness.uolOffer, (bytes32("class"), bytes32("asset"), hex"01", hex"02", uint128(3), uint64(9)))
+        );
+        assertTrue(!decoded && reason.length == 0, "malformed reply must fail at decode, not transport");
+    }
+
+    function test_uol_accept_refuses_an_invalid_boolean_reply() public {
+        bytes memory expected = abi.encodeCall(IBudlumUol.accept, (bytes32("offer")));
+        vm2.mockCall(UOL_PRECOMPILE, expected, abi.encode(uint256(2)));
+        (bool transportOk, bytes memory raw) = UOL_PRECOMPILE.call(expected);
+        assertTrue(transportOk && raw.length == 32, "mock transport must succeed with malformed output");
+        (bool decoded, bytes memory reason) = address(harness).call(
+            abi.encodeCall(harness.uolAccept, (bytes32("offer")))
+        );
+        assertTrue(!decoded && reason.length == 0, "invalid boolean must fail at decode, not transport");
+    }
 }
