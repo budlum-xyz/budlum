@@ -184,6 +184,14 @@ pub fn field_inverse_goldilocks(val: u64) -> u64 {
 /// STARK AIR (`plonky3_air`) constrains execution over.
 pub const GOLDILOCKS_P: u64 = 18446744069414584321;
 
+/// The target of a relative jump, refused when it falls before the start of
+/// the program instead of wrapping to a huge address.
+fn jump_target(cur_pc: usize, imm: i32) -> Result<usize, VmError> {
+    cur_pc
+        .checked_add_signed(imm as isize)
+        .ok_or(VmError::InvalidPc)
+}
+
 /// The storage slot a **constant** `SRead`/`SWrite` immediate names, as the
 /// one field element the AIR, the VM and the prover must all agree on.
 ///
@@ -380,6 +388,12 @@ impl Vm {
         if end > self.memory.len() {
             return None;
         }
+        // Every word of the window enters the AIR as a field element (the
+        // word modulo P) while the walk below compares raw words: a word at or
+        // above P would make the VM and the AIR disagree, so it is no walk.
+        if (0..MERKLE_WINDOW_WORDS).any(|i| self.memory_word(path_addr + 8 * i) >= GOLDILOCKS_P) {
+            return None;
+        }
         let key = self.memory_word(path_addr);
         let mut rows = Vec::with_capacity(MERKLE_ROUNDS);
         let mut current = [0u64; 4];
@@ -433,6 +447,13 @@ impl Vm {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.gas_used = prev_gas;
+                // Every refusal halts. An arm that returned an error without
+                // setting these left a VM that could be stepped past a
+                // refused storage access as though it had not happened.
+                self.halted = true;
+                if self.error.is_none() {
+                    self.error = Some(err.clone());
+                }
                 Err(err)
             }
         }
@@ -599,13 +620,13 @@ impl Vm {
                 (0, cur_pc + 1)
             }
             Opcode::Jmp => {
-                let target = (cur_pc as i64 + inst.imm as i64) as usize;
+                let target = jump_target(cur_pc, inst.imm)?;
                 self.pc = target;
                 (0, target)
             }
             Opcode::Jnz => {
                 let target = if src1_val != 0 {
-                    (cur_pc as i64 + inst.imm as i64) as usize
+                    jump_target(cur_pc, inst.imm)?
                 } else {
                     cur_pc + 1
                 };
@@ -618,7 +639,7 @@ impl Vm {
                     self.error = Some(VmError::StackOverflow);
                     return Err(VmError::StackOverflow);
                 }
-                let target = (cur_pc as i64 + inst.imm as i64) as usize;
+                let target = jump_target(cur_pc, inst.imm)?;
                 self.stack.push((cur_pc + 1) as u64);
                 self.pc = target;
                 ((cur_pc + 1) as u64, target)
@@ -1710,6 +1731,37 @@ mod tests {
         assert_eq!(vm.pc, 0);
         assert_eq!(vm.trace.len(), 1);
         assert_eq!(vm.registers[1], 0);
+    }
+
+    /// A refused storage read halts the VM and records why: it cannot be
+    /// stepped past as though nothing happened.
+    #[test]
+    fn a_refused_storage_read_halts_the_vm() {
+        let program = vec![
+            inst(Opcode::SRead, 1, 0, 0, 5),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(64);
+        vm.storage.insert(5, GOLDILOCKS_P);
+        assert_eq!(vm.step(&program), Err(VmError::InvalidMemoryAccess));
+        assert!(vm.halted);
+        assert_eq!(vm.error, Some(VmError::InvalidMemoryAccess));
+        assert_eq!(vm.registers[1], 0);
+        let _ = vm.step(&program);
+        assert_eq!(vm.pc, 0, "a halted VM does not move on");
+    }
+
+    /// A jump before the start of the program is refused, not wrapped to a
+    /// huge address.
+    #[test]
+    fn a_jump_before_the_program_start_is_refused() {
+        for op in [Opcode::Jmp, Opcode::Call] {
+            let program = vec![inst(op, 0, 0, 0, -1), inst(Opcode::Halt, 0, 0, 0, 0)];
+            let mut vm = Vm::new(64);
+            assert_eq!(vm.step(&program), Err(VmError::InvalidPc));
+            assert!(vm.halted);
+            assert!(vm.stack.is_empty(), "a refused call pushes nothing");
+        }
     }
 
     /// A memory word at or above the Goldilocks modulus is not a field
