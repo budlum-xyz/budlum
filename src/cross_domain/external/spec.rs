@@ -446,6 +446,37 @@ pub enum TrustModel {
     TrustedParty,
 }
 
+/// Whether an adapter checks the bytes the external network itself signs, or
+/// a Budlum model of that family.
+///
+/// `Network` is earned, not declared: the family must hold at least
+/// [`WireClass::NETWORK_MIN_VECTORS`] real mainnet vectors in its vector
+/// directory, re-fetchable from a public source, and its adapter must accept
+/// them. Every other family is `FamilyModel`: its guarantee is labelled as a
+/// model of the family in RPC and docs and is never presented as the real
+/// network's finality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireClass {
+    /// The adapter verifies the external network's own signed bytes.
+    Network,
+    /// The adapter verifies Budlum's own encoding of the family.
+    FamilyModel,
+}
+
+impl WireClass {
+    /// Real mainnet vectors a family needs before it is classed `Network`.
+    pub const NETWORK_MIN_VECTORS: usize = 3;
+
+    /// The label RPC and docs carry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::FamilyModel => "family-model",
+        }
+    }
+}
+
 /// Rules the caller imposes on a verification. Separated from the adapter so
 /// that a domain can be read more strictly than its adapter requires - a
 /// bridge holding funds wants more depth than a display surface does - without
