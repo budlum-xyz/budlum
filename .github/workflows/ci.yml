@@ -2780,6 +2780,13 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- consensus-maps-are-ordered --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- consensus-maps-are-ordered
+      # A MAX_* ceiling on a table that transactions grow is a global pool:
+      # the first account to fill it locks everyone else out. Every such table
+      # also bounds one owner's share or prices its rows.
+      - name: do bounded state tables carry an owner share + canary
+        run: |
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share
       # The Dockerfile said it had been moved to 1.94.0 and was still on
       # 1.97.1 - tag *and* digest, verified against the registry. Codegen
       # differs between releases, so the shipped container was outside the

@@ -56,6 +56,7 @@ mod gates {
     pub mod bit_decompositions;
     pub mod bns_gate;
     pub mod bns_names_are_safe_in_an_address_bar;
+    pub mod bounded_state_tables_have_owner_share;
     pub mod bridge_dual_tree;
     pub mod bud_codec_and_replace;
     pub mod bud_custody_proofs;
@@ -427,6 +428,14 @@ const GATES: &[Gate] = &[
         run: gates::bns_names_are_safe_in_an_address_bar::run,
         run_args: None,
         self_test: gates::bns_names_are_safe_in_an_address_bar::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "bounded-state-tables-have-owner-share",
+        replaces: None,
+        run: gates::bounded_state_tables_have_owner_share::run,
+        run_args: None,
+        self_test: gates::bounded_state_tables_have_owner_share::self_test,
         run_log: None,
     },
     Gate {
