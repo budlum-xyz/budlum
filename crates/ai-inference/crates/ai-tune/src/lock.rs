@@ -34,6 +34,9 @@ pub fn verify_lock(lock: &OutputLock, manifest: &LoRaManifest) -> Result<(), Str
     if lock.manifest_digest == [0u8; 32] {
         return Err("the output lock manifest digest cannot be all zero".to_string());
     }
+    if lock.manifest_digest == [0u8; 32] {
+        return Err("the output lock manifest digest cannot be all zero".to_string());
+    }
     if lock.manifest_digest != manifest.digest() {
         return Err("the output lock does not match the manifest digest".to_string());
     }
@@ -79,6 +82,13 @@ mod tests {
         let mut other_dtype = m.clone();
         other_dtype.dtype = ai_core::manifest::AdapterDtype::Fp16;
         assert!(verify_lock(&lock, &other_dtype).is_err());
+
+        let mut zero_digest = lock.clone();
+        zero_digest.manifest_digest = [0u8; 32];
+        assert!(
+            verify_lock(&zero_digest, &m).is_err(),
+            "a lock with a zero manifest digest must be refused"
+        );
     }
 
     #[test]
