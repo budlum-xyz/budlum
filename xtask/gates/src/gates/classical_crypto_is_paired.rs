@@ -1,10 +1,9 @@
 //! Every classical cryptographic use in production code is on the list.
 //!
 //! no object is accepted on a classical signature alone. The
-//! only classical components allowed are (a) the Ed25519 half of a composite
-//! signature, (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
-//! (d) proofs of external networks, marked in the profile, (e) TEE
-//! attestation, which is not on a security path, and (f) the UEL foreign
+//! only classical components allowed are (a) the Ed25519 component of a
+//! paired signature (the account policy, the `PoA` authority pair), (b) the BLS12-381 finality peer, (c) X25519 inside a hybrid KEM,
+//! (d) proofs of external networks, marked in the profile, and (f) the UEL foreign
 //! Compatibility Lane (`src/execution/coordinator/foreign/`), where a
 //! classical foreign account is tagged `Classical`, may only move its own
 //! classical holdings (K-3), and closes under Quantum Alert Levels 2 and 3.
@@ -34,7 +33,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// Roots holding shipped code.
-const SCAN_ROOTS: &[&str] = &["src", "crates", "budzero", "bud/src"];
+const SCAN_ROOTS: &[&str] = super::scan_roots::SHIPPED_RUST;
 
 /// The allow list.
 const ALLOWLIST: &str = "docs/pq/classical_allowlist.toml";
@@ -51,8 +50,10 @@ const CLASSICAL_TOKENS: &[&str] = &[
     "noise::Config",
 ];
 
-/// The six permitted items (`f` is restricted to `src/execution/coordinator/foreign/`).
-const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "e", "f"];
+/// The five permitted items (`f` is restricted to
+/// `src/execution/coordinator/foreign/`). The letter `e` named enclosure
+/// attestation, which the tree no longer has; it is not reused.
+const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "f"];
 
 /// Path prefix within which category `f` (UEL Compatibility Lane, K-3) is allowed.
 const FOREIGN_LANE_PREFIX: &str = "src/execution/coordinator/foreign/";
@@ -329,7 +330,7 @@ pub fn self_test() -> Result<String, String> {
         return Err(format!("site extraction is off: {names:?}"));
     }
 
-    let list = "unregistered_baseline = 1\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"verify_it\"\npq_companion = \"ML-DSA-65\"\ncategory = \"a\"\n";
+    let list = "unregistered_baseline = 1\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"verify_it\"\npq_companion = \"disabled signature profile\"\ncategory = \"a\"\n";
     let (baseline, entries) = parse_allowlist(list)?;
     if evaluate(&sites, &entries, baseline).is_err() {
         return Err(String::from(
@@ -356,7 +357,7 @@ pub fn self_test() -> Result<String, String> {
     if evaluate(&sites, &stale, baseline).is_ok() {
         return Err(String::from("a stale entry passed"));
     }
-    let whole_file = "unregistered_baseline = 0\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"*\"\npq_companion = \"ML-DSA-65\"\ncategory = \"a\"\n";
+    let whole_file = "unregistered_baseline = 0\n[[entry]]\npath = \"src/x.rs\"\nfunction = \"*\"\npq_companion = \"disabled signature profile\"\ncategory = \"a\"\n";
     let (b0, e0) = parse_allowlist(whole_file)?;
     if evaluate(&sites, &e0, b0).is_err() {
         return Err(String::from("a whole-file entry did not cover its sites"));

@@ -35,8 +35,8 @@
 
 use budlum_tools::{
     ai_test_verifier, audit_deps, backup_drill, checked_repo_root, contracts, dep_snapshot, devnet,
-    docker_smoke, multinode_smoke, prepush, propagation, resource_sample, sarif, sbom, seed_corpus,
-    smoke_rpc, testnet_genesis, testnet_rehearsal,
+    docker_smoke, multinode_smoke, placement_table, prepush, propagation, resource_sample, sarif,
+    sbom, seed_corpus, smoke_rpc, testnet_genesis, testnet_rehearsal,
 };
 use budlum_tools::{
     audit_guard, clippy_extra_report, fsf_fit, merge_gate, pq_measure, stark_soundness,
@@ -70,6 +70,7 @@ fn usage() -> String {
      \x20 ai-test-verifier      answer open AI requests, attestation only\n\
      \x20 resource-sample       CPU, memory, disk, network of a running node\n\
      \x20 propagation-sim       p95 block propagation and the witness budget\n\
+     \x20 placement-table       B.U.D. fault base per Full-holder count, checked against the chain\n\
      \x20 sarif                 convert JSON/text scanner reports to SARIF 2.1.0\n\
      \x20 dependency-snapshot   build or submit Cargo.lock GitHub dependency snapshot\n\
      \x20 --self-test           run the tool canaries, including testnet-rehearsal\n\
@@ -91,6 +92,7 @@ fn run_self_tests() {
         ("testnet-rehearsal", testnet_rehearsal::self_test()),
         ("contracts", contracts::self_test()),
         ("propagation-sim", propagation::self_test()),
+        ("placement-table", placement_table::self_test()),
         ("resource-sample", resource_sample::self_test()),
         ("ai-test-verifier", ai_test_verifier::self_test()),
         ("sarif", sarif::self_test()),
@@ -174,6 +176,7 @@ fn main() {
                 "testnet-rehearsal",
                 "contracts",
                 "propagation-sim",
+                "placement-table",
                 "resource-sample",
                 "ai-test-verifier",
                 "sarif",
@@ -216,6 +219,7 @@ fn main() {
         }
         Some(&"resource-sample") => resource_sample::run(refs.get(1..).unwrap_or_default()),
         Some(&"propagation-sim") => propagation::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"placement-table") => placement_table::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"testnet-rehearsal") => {
             testnet_rehearsal::run(&root, refs.get(1..).unwrap_or_default())
         }

@@ -89,15 +89,24 @@ impl DagEngine {
     ///
     /// Returns an error if the parent list is invalid or the internal lock is poisoned.
     pub fn add_block(&self, block: &Block) -> Result<(), ConsensusError> {
+        if block.hash.is_empty() || block.hash != block.calculate_hash() {
+            return Err(ConsensusError(
+                "DAG block hash is empty or is not the block's own hash".into(),
+            ));
+        }
         let parent_hashes = self.validate_parent_list(block)?;
         let mut graph = self
             .graph
             .write()
             .map_err(|_| ConsensusError("DAG state lock poisoned".into()))?;
 
-        if !graph.parents.contains_key(&block.hash) {
-            graph.order.push_back(block.hash.clone());
+        // A block already recorded is recorded once. Replaying an ancestor
+        // that a child has since built on must not put it back among the
+        // tips, where it would push a live tip out of the bounded set.
+        if graph.parents.contains_key(&block.hash) {
+            return Ok(());
         }
+        graph.order.push_back(block.hash.clone());
         graph
             .parents
             .insert(block.hash.clone(), parent_hashes.clone());
@@ -110,9 +119,14 @@ impl DagEngine {
             }
         }
 
-        // Parents are no longer tips once built upon.
+        // Parents are no longer tips once built upon, and a block a recorded
+        // child already names as a parent never becomes one.
         graph.tips.retain(|tip| !parent_hashes.contains(&tip.hash));
-        if !graph.tips.iter().any(|tip| tip.hash == block.hash) {
+        let has_known_child = graph
+            .parents
+            .iter()
+            .any(|(child, parents)| child != &block.hash && parents.contains(&block.hash));
+        if !has_known_child && !graph.tips.iter().any(|tip| tip.hash == block.hash) {
             graph.tips.push(DagTip {
                 hash: block.hash.clone(),
                 height: block.index,
@@ -128,7 +142,15 @@ impl DagEngine {
 
     fn validate_parent_list(&self, block: &Block) -> Result<Vec<String>, ConsensusError> {
         let parent_hashes = parse_parent_hashes(&block.previous_hash);
-        if block.index > 0 && parent_hashes.is_empty() {
+        if block.index == 0 {
+            if !parent_hashes.is_empty() && parent_hashes.as_slice() != [GENESIS_ZERO_HASH] {
+                return Err(ConsensusError(
+                    "Genesis DAG block cannot reference parent hashes".into(),
+                ));
+            }
+            return Ok(parent_hashes);
+        }
+        if parent_hashes.is_empty() {
             return Err(ConsensusError(
                 "Non-genesis DAG block must reference at least one parent".into(),
             ));
@@ -196,6 +218,13 @@ impl ConsensusEngine for DagEngine {
         chain: &[Block],
         _state: &AccountState,
     ) -> Result<(), ConsensusError> {
+        // A domain block has no HCLE election; a reveal here would be
+        // unvalidated input to the hash preimage.
+        if block.hcle_reveal != [0u8; 32] {
+            return Err(ConsensusError(
+                "A domain block carries no HCLE reveal".into(),
+            ));
+        }
         let calculated_hash = block.calculate_hash();
         if block.hash != calculated_hash {
             return Err(ConsensusError(format!(
@@ -312,8 +341,35 @@ impl ConsensusEngine for DagEngine {
                         return 0;
                     }
                 }
-            } else if block.index > 1 && parents.iter().any(|p| p == GENESIS_ZERO_HASH) {
-                return 0;
+            } else if block.index > 0 {
+                // The first block of a candidate that is not genesis must hang
+                // off a block this node already holds, below it. Otherwise a
+                // lone block at any height, naming any parent, would score its
+                // own height.
+                let Ok(graph) = self.graph.read() else {
+                    return 0;
+                };
+                for parent in &parents {
+                    if parent == GENESIS_ZERO_HASH {
+                        if block.index != 1 {
+                            return 0;
+                        }
+                        continue;
+                    }
+                    let known_height = graph.heights.get(parent.as_str()).copied().or_else(|| {
+                        graph
+                            .tips
+                            .iter()
+                            .find(|tip| tip.hash == *parent)
+                            .map(|tip| tip.height)
+                    });
+                    let Some(parent_height) = known_height else {
+                        return 0;
+                    };
+                    if parent_height >= block.index {
+                        return 0;
+                    }
+                }
             }
             seen_heights.insert(block.hash.as_str(), block.index);
             max_valid_height = max_valid_height.max(u128::from(block.index));
@@ -487,5 +543,61 @@ mod tests {
         let candidate = vec![b1.clone(), unlinked_high];
         assert_eq!(engine.fork_choice_score(&candidate), 0);
         assert!(!engine.is_better_chain(&[b1, b2], &candidate));
+    }
+
+    #[test]
+    fn an_unanchored_orphan_cannot_hijack_fork_choice_and_a_replayed_ancestor_stays_spent() {
+        let engine = DagEngine::new(DAGConfig::default());
+        let b1 = make_block(1, GENESIS_ZERO_HASH);
+        let b2 = make_block(2, &b1.hash);
+        engine.add_block(&b1).expect("add b1");
+        engine.add_block(&b2).expect("add b2");
+
+        // One block at a great height naming a parent nobody holds.
+        let orphan = make_block(50_000, &"cd".repeat(32));
+        assert_eq!(engine.fork_choice_score(std::slice::from_ref(&orphan)), 0);
+        assert!(!engine.is_better_chain(&[b1.clone(), b2.clone()], &[orphan]));
+
+        // A candidate that hangs off a held block below it still scores.
+        let b3 = make_block(3, &b2.hash);
+        assert!(engine.fork_choice_score(std::slice::from_ref(&b3)) > 0);
+
+        // Replaying an ancestor a child already built on does not bring it
+        // back as a tip.
+        engine.add_block(&b1).expect("a replay is idempotent");
+        let tips = engine.tips();
+        assert_eq!(tips.len(), 1, "a replayed ancestor must not resurrect");
+        assert_eq!(tips[0].hash, b2.hash);
+
+        // A block whose stored hash is not its own is not recorded.
+        let mut renamed = make_block(3, &b2.hash);
+        renamed.hash = "ab".repeat(32);
+        assert!(engine.add_block(&renamed).is_err());
+
+        // Genesis names no parent but the zero hash.
+        let bad_genesis = make_block(0, "aa,bb");
+        assert!(engine
+            .validate_block(&bad_genesis, &[], &AccountState::new())
+            .is_err());
+    }
+
+    #[test]
+    fn replaying_many_spent_ancestors_never_evicts_the_live_tip() {
+        let engine = DagEngine::new(DAGConfig::default());
+        let mut blocks = Vec::new();
+        let mut parent = GENESIS_ZERO_HASH.to_string();
+        for height in 1..=(MAX_DAG_TIPS as u64 + 4) {
+            let block = make_block(height, &parent);
+            engine.add_block(&block).expect("add");
+            parent = block.hash.clone();
+            blocks.push(block);
+        }
+        let live = blocks.last().expect("tip").hash.clone();
+        for old in blocks.iter().take(MAX_DAG_TIPS) {
+            engine.add_block(old).expect("idempotent replay");
+        }
+        let tips = engine.tips();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].hash, live);
     }
 }

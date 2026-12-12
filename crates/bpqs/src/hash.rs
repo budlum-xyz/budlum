@@ -1,8 +1,6 @@
 //! Hash backend seam. The whole construction is written against `BpqsHash`;
-//! parameter rows never touch a concrete hash directly. The seam let the
-//! research line carry an algebraic backend next to the FIPS 202 members; the
-//! settled which one is canonical: a
-//! long-lived signature or commitment never rests on Poseidon2.
+//! parameter rows never touch a concrete hash directly. Both backends are
+//! FIPS 202 members; no algebraic hash sits behind the seam.
 //!
 //! ## Backends
 //!
@@ -12,11 +10,6 @@
 //!   [`super::CanonicalHash`].
 //! - Cross-check: [`Sha3_256Hash`] - NIST FIPS 202 fixed-output member,
 //!   present and vetted in-tree since M1.
-//! - Research only: [`super::poseidon2::Poseidon2GoldilocksHash`] -
-//!   Poseidon2-Goldilocks-16 with the BPQS-POSEIDON2-SPONGE-v0 byte binding
-//!   (see the poseidon2 module header for the full binding proof sketch). It
-//!   exists for in-VM verification research and is not used for long-lived
-//!   keys or commitments.
 //!
 //! Research-line usage note: parameter rows with N < 32 truncate the 32-byte
 //! digest under their own domain separation; the truncation argument remains
@@ -30,7 +23,7 @@
 //! frame = u16le(dom.len()) || dom || S_i [ u32le(parts[i].len()) || parts[i] ]
 //! ```
 //!
-//! so distinct input shapes can never collide into one preimage. All three
+//! so distinct input shapes can never collide into one preimage. Both
 //! backends digest this one frame, built once by [`frame_bytes`]; there is a
 //! single source for the framing contract and the battery asserts the
 //! property matrix per backend.
@@ -71,9 +64,8 @@ pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 /// SHA3-256 reference backend (NIST FIPS 202). M1's only backend; since M2
 /// this is cross-check 1 for the differential battery.
 ///
-/// WIRING: exposed for the differential audit battery and for whoever
-/// instantiates the scheme behind the `BpqsHash` seam; the canonical
-/// in-tree backend is Poseidon2 and this stays as its cross-check.
+/// This backend is exposed for the differential audit battery; the canonical backend is
+/// SHAKE-256 and this stays as its cross-check.
 pub struct Sha3_256Hash;
 
 impl BpqsHash for Sha3_256Hash {

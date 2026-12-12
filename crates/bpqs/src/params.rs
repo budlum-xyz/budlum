@@ -38,6 +38,10 @@ pub trait BpqsParams:
     /// Small-tree test and benchmark rows inherit `false` so production
     /// verifiers refuse them fail-closed.
     const IS_PRODUCTION: bool = false;
+    /// True on the account device row: a production row whose tree is a
+    /// device's working key, rotated through the account policy when spent,
+    /// rather than a committee key minted once per ceremony.
+    const IS_DEVICE: bool = false;
     /// Human name, for test vectors and error strings.
     const NAME: &'static str;
 }
@@ -74,9 +78,14 @@ pub(crate) fn ensure_valid_params<P: BpqsParams>() -> Result<(), crate::error::B
             "BPQS one-time quota requires Q_MAX == 1",
         ));
     }
-    if P::IS_PRODUCTION && P::T_LOG2 < 16 {
+    if P::IS_PRODUCTION && !P::IS_DEVICE && P::T_LOG2 < 16 {
         return Err(crate::error::BpqsError::Malformed(
             "production BPQS parameter rows require T_LOG2 == 16",
+        ));
+    }
+    if P::IS_DEVICE && (!P::IS_PRODUCTION || P::T_LOG2 < DEVICE_T_LOG2) {
+        return Err(crate::error::BpqsError::Malformed(
+            "the device BPQS row is a production row with T_LOG2 >= 10",
         ));
     }
     Ok(())
@@ -102,6 +111,29 @@ impl BpqsParams for ParamsL5 {
     const T_LOG2: usize = 16;
     const IS_PRODUCTION: bool = true;
     const NAME: &'static str = "bpqs-l5-research";
+}
+
+/// The smallest tree a device row may carry: 1024 leaves.
+const DEVICE_T_LOG2: usize = 10;
+
+/// The account device row: the level-5 Winternitz shape of [`ParamsL5`] on a
+/// 1024-leaf tree. A device signs one transaction per leaf, and a spent tree
+/// is handed over to a fresh device key through the account policy, so the
+/// key is minted in a second on the device instead of in a ceremony.
+/// Signature `4 + 16 + 67 * 32 + 10 * 32` = 2484 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsL5Device;
+
+impl BpqsParams for ParamsL5Device {
+    const N: usize = 32;
+    const WIN: u32 = 16;
+    const LEN1: usize = 64;
+    const LEN2: usize = 3;
+    const LEN: usize = 67;
+    const T_LOG2: usize = DEVICE_T_LOG2;
+    const IS_PRODUCTION: bool = true;
+    const IS_DEVICE: bool = true;
+    const NAME: &'static str = "bpqs-l5-device";
 }
 
 /// Carried set: NIST level-3 budget (2026-09-19 "dual-budget" decision:
@@ -186,5 +218,43 @@ mod params_tests {
         assert_eq!(ParamsL3::LEN2, formula_len2::<ParamsL3>());
         assert_eq!(ParamsL3::LEN, formula_len1::<ParamsL3>() + ParamsL3::LEN2);
         assert_eq!(ParamsTestFast::LEN, 67);
+        assert_eq!(ParamsL5Device::LEN, ParamsL5::LEN);
+        assert_eq!(ParamsL5Device::N, ParamsL5::N);
+    }
+
+    #[test]
+    fn only_the_device_row_is_a_short_production_tree() {
+        assert!(ensure_valid_params::<ParamsL5Device>().is_ok());
+        assert!(ensure_valid_params::<ParamsL5>().is_ok());
+        assert!(ensure_valid_params::<ParamsTestFast>().is_ok());
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct ShortCommittee;
+        impl BpqsParams for ShortCommittee {
+            const N: usize = 32;
+            const WIN: u32 = 16;
+            const LEN1: usize = 64;
+            const LEN2: usize = 3;
+            const LEN: usize = 67;
+            const T_LOG2: usize = 10;
+            const IS_PRODUCTION: bool = true;
+            const NAME: &'static str = "short-committee";
+        }
+        assert!(ensure_valid_params::<ShortCommittee>().is_err());
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct TinyDevice;
+        impl BpqsParams for TinyDevice {
+            const N: usize = 32;
+            const WIN: u32 = 16;
+            const LEN1: usize = 64;
+            const LEN2: usize = 3;
+            const LEN: usize = 67;
+            const T_LOG2: usize = 4;
+            const IS_PRODUCTION: bool = true;
+            const IS_DEVICE: bool = true;
+            const NAME: &'static str = "tiny-device";
+        }
+        assert!(ensure_valid_params::<TinyDevice>().is_err());
     }
 }

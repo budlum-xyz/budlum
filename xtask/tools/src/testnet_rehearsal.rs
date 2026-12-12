@@ -45,6 +45,12 @@ const LOCAL_VAL_METRICS_BASE: u16 = 29100;
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
+/// Rounds of [`PAUSE`] a native validator has to derive its keys and open
+/// its metrics listener. A debug build spends about 64 s on the lane A
+/// tree and 116 s on the LMS H20 tree of the work lane, on one core each;
+/// eight seats side by side on a four-core runner took about 7.5 minutes.
+/// The budget is twice that.
+const VALIDATOR_READY_TRIES: u32 = 450;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -452,6 +458,11 @@ impl LocalStack {
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
         }
+        // A validator derives its lane A and work-lane trees before it
+        // starts; the chain cannot be live before the seats are, so the
+        // liveness clock starts once every seat serves its metrics.
+        let all: Vec<usize> = (1..=seats).collect();
+        stack.wait_until_ready(&all)?;
         stack.spawn_rpc_node(root)?;
         stack.spawn_faucet_and_indexer(root)?;
         Ok(stack)
@@ -462,6 +473,9 @@ impl LocalStack {
         let out = Command::new(&exe)
             .args(args)
             .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            // The validator and work-lane key files are sealed with the node
+            // key password; the testnet node refuses an unsealed one.
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
             .current_dir(root)
             .output()
             .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
@@ -478,12 +492,14 @@ impl LocalStack {
         }
     }
 
+    /// One seat's ceremony output: its validator key and record, its p2p
+    /// identity and its work-lane member. Returns the seat's bootnode.
     fn init_validator_seat(
-        &mut self,
+        &self,
         root: &Path,
         operators_dir: &Path,
         seat: usize,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
         let rec_file = operators_dir.join(format!("validator{seat}.json"));
         let moniker = format!("validator{seat}");
@@ -524,21 +540,81 @@ impl LocalStack {
         let boot = line_value(&id_out, "bootnode (config [p2p] bootnodes): ")
             .map(|raw| raw.trim_matches('"').to_string())
             .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))?;
-        self.bootnodes.push(boot);
+        self.init_work_member(root, seat)?;
+        Ok(boot)
+    }
+
+    /// The seat's work-lane member (lane B): a wallet for the member account
+    /// and the LMS key the seat locks and attests with, recorded for the
+    /// ceremony.
+    fn init_work_member(&self, root: &Path, seat: usize) -> Result<(), String> {
+        let work_dir = self.ceremony_dir.join("work");
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("cannot create {}: {e}", work_dir.display()))?;
+        let wallet = self.ceremony_dir.join(format!("work{seat}.wallet"));
+        let wallet_out = self.run_bin(
+            root,
+            "bud",
+            &["wallet", "create", "--key-file", &wallet.to_string_lossy()],
+        )?;
+        let member = line_value(&wallet_out, "address: 0x")
+            .ok_or_else(|| format!("bud wallet create printed no address for work{seat}"))?;
+        let key_file = self.ceremony_dir.join(format!("work{seat}.key"));
+        let record = work_dir.join(format!("work{seat}.json"));
+        let moniker = format!("work{seat}");
+        self.run_bin(
+            root,
+            "bud",
+            &[
+                "work",
+                "init",
+                "--member",
+                &member,
+                "--moniker",
+                &moniker,
+                "--key-file",
+                &key_file.to_string_lossy(),
+                "--record-out",
+                &record.to_string_lossy(),
+            ],
+        )?;
         Ok(())
     }
 
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
-        for seat in 1..=self.seats {
-            self.init_validator_seat(root, &operators_dir, seat)?;
+        // Each seat's keys are minutes of one core (a hash-based validator
+        // tree and a work-lane LMS tree) and no seat reads another's, so the
+        // seats are made side by side: one after another, eight seats took
+        // most of the native job's time limit before a node had started.
+        let this = &*self;
+        let seats: Vec<Result<String, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=this.seats)
+                .map(|seat| {
+                    let operators_dir = &operators_dir;
+                    scope.spawn(move || this.init_validator_seat(root, operators_dir, seat))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(1..)
+                .map(|(handle, seat)| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(format!("validator{seat} ceremony panicked")))
+                })
+                .collect()
+        });
+        // Bootnodes keep seat order: the chordal ring is drawn over it.
+        for boot in seats {
+            self.bootnodes.push(boot?);
         }
 
-        let faucet_seed = self.ceremony_dir.join("faucet.seed");
+        let faucet_key = self.ceremony_dir.join("faucet.key");
         let faucet_out = self.run_bin(
             root,
             "budlum-faucet",
-            &["keygen", "--out", &faucet_seed.to_string_lossy()],
+            &["keygen", "--out", &faucet_key.to_string_lossy()],
         )?;
         let faucet_addr = line_value(&faucet_out, "faucet address: 0x")
             .ok_or("budlum-faucet keygen printed no address")?;
@@ -592,6 +668,26 @@ impl LocalStack {
                 "5454545454545454545454545454545454545454545454545454545454545454",
                 "--bns-primary-seller",
                 &alice_addr,
+                "--work-members",
+                &self.ceremony_dir.join("work").to_string_lossy(),
+                // Stand-in sets of the PoA and BFT echo domains: the
+                // rehearsal runs the hub, not the domains' producers.
+                "--poa-authority",
+                "6161616161616161616161616161616161616161616161616161616161616161",
+                "--poa-authority",
+                "6262626262626262626262626262626262626262626262626262626262626262",
+                "--poa-authority",
+                "6363636363636363636363636363636363636363636363636363636363636363",
+                "--poa-authority",
+                "6464646464646464646464646464646464646464646464646464646464646464",
+                "--bft-validator",
+                "7171717171717171717171717171717171717171717171717171717171717171",
+                "--bft-validator",
+                "7272727272727272727272727272727272727272727272727272727272727272",
+                "--bft-validator",
+                "7373737373737373737373737373737373737373737373737373737373737373",
+                "--bft-validator",
+                "7474747474747474747474747474747474747474747474747474747474747474",
                 "--out",
                 &genesis_out.to_string_lossy(),
             ],
@@ -670,6 +766,12 @@ impl LocalStack {
             ))
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
+            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
+            // The seat also runs its lane B member.
+            .env(
+                "BUDLUM_WORK_LANE_KEY_FILE",
+                self.ceremony_dir.join(format!("work{seat}.key")),
+            )
             .current_dir(root)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
@@ -680,6 +782,66 @@ impl LocalStack {
             *slot = Some(child);
         }
         Ok(())
+    }
+
+    fn validator_log(&self, seat: usize) -> PathBuf {
+        self.work_dir
+            .join("logs")
+            .join(format!("validator{seat}.log"))
+    }
+
+    /// Wait until every seat in `seats` serves its metrics listener, which a
+    /// validator opens only once its keys are derived. A seat whose process
+    /// ended is reported at once; either failure carries the end of the
+    /// seat's log, since a timeout alone does not say why.
+    fn wait_until_ready(&mut self, seats: &[usize]) -> Result<(), String> {
+        let validators = &mut self.validators;
+        let waited = wait_for_seats(
+            seats,
+            VALIDATOR_READY_TRIES,
+            |seat| match validators.get_mut(seat - 1) {
+                Some(Some(child)) => match child.try_wait() {
+                    Ok(Some(exit)) => Some(exit.to_string()),
+                    Ok(None) | Err(_) => None,
+                },
+                _ => Some(String::from("not running")),
+            },
+            |seat| {
+                u16::try_from(seat).is_ok_and(|seat| {
+                    rpc::request(
+                        "GET",
+                        LOCAL_VAL_METRICS_BASE + seat,
+                        "/metrics",
+                        None,
+                        Duration::from_secs(2),
+                    )
+                    .is_ok_and(|reply| reply.is_success())
+                })
+            },
+        );
+        match waited {
+            Ok(()) => Ok(()),
+            Err(SeatWait::Exited { seat, how }) => Err(format!(
+                "validator{seat} ended ({how}) before it served its metrics; its log ends:\n{}",
+                log_tail(&self.validator_log(seat), 20)
+            )),
+            Err(SeatWait::NotReady(pending)) => {
+                let tails: Vec<String> = pending
+                    .iter()
+                    .map(|&seat| {
+                        format!(
+                            "validator{seat}.log ends:\n{}",
+                            log_tail(&self.validator_log(seat), 10)
+                        )
+                    })
+                    .collect();
+                Err(format!(
+                    "validators {pending:?} did not serve their metrics within {} s;\n{}",
+                    u64::from(VALIDATOR_READY_TRIES) * PAUSE.as_secs(),
+                    tails.join("\n")
+                ))
+            }
+        }
     }
 
     fn spawn_rpc_node(&mut self, root: &Path) -> Result<(), String> {
@@ -772,22 +934,7 @@ impl LocalStack {
         let faucet_err = faucet_log
             .try_clone()
             .map_err(|e| format!("cannot clone faucet.log: {e}"))?;
-        let mut faucet_cmd = Command::new(self.bin_dir.join("budlum-faucet"));
-        faucet_cmd
-            .arg("serve")
-            .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
-            .arg(format!(
-                "--key-file={}",
-                self.ceremony_dir.join("faucet.seed").display()
-            ))
-            .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
-            .arg("--allow-direct");
-        if self.eight_seat {
-            faucet_cmd.arg(format!(
-                "--state-file={}",
-                self.work_dir.join("faucet-state.json").display()
-            ));
-        }
+        let mut faucet_cmd = faucet_command(&self.bin_dir, &self.ceremony_dir, &self.work_dir);
         let faucet_child = faucet_cmd
             .current_dir(root)
             .stdout(Stdio::from(faucet_log))
@@ -818,13 +965,23 @@ impl LocalStack {
                 .ok()
                 .filter(rpc::Reply::is_success)
         })
-        .ok_or("local budlum-faucet /health did not come up within 40 s")?;
+        .ok_or_else(|| {
+            format!(
+                "local budlum-faucet /health did not come up within 40 s; faucet.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/faucet.log"), 20)
+            )
+        })?;
         wait_for(20, || {
             rpc::request("GET", INDEXER_PORT, "/health", None, Duration::from_secs(3))
                 .ok()
                 .filter(rpc::Reply::is_success)
         })
-        .ok_or("local budlum-indexer /health did not come up within 40 s")?;
+        .ok_or_else(|| {
+            format!(
+                "local budlum-indexer /health did not come up within 40 s; indexer.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/indexer.log"), 20)
+            )
+        })?;
         Ok(())
     }
 
@@ -1037,6 +1194,151 @@ fn wait_for<T>(tries: u32, mut check: impl FnMut() -> Option<T>) -> Option<T> {
         std::thread::sleep(PAUSE);
     }
     None
+}
+
+/// Why [`wait_for_seats`] gave up.
+#[derive(Debug, PartialEq, Eq)]
+enum SeatWait {
+    /// The seat's process ended before it was ready.
+    Exited { seat: usize, how: String },
+    /// These seats were still not ready after the last round.
+    NotReady(Vec<usize>),
+}
+
+/// Poll every seat in `seats` until `ready` holds for all of them, every
+/// [`PAUSE`] for up to `tries` rounds. `exited` names a seat whose process
+/// has ended, which no amount of waiting brings up, so it ends the wait at
+/// once.
+fn wait_for_seats(
+    seats: &[usize],
+    tries: u32,
+    mut exited: impl FnMut(usize) -> Option<String>,
+    mut ready: impl FnMut(usize) -> bool,
+) -> Result<(), SeatWait> {
+    let mut pending = seats.to_vec();
+    for round in 0..tries {
+        let mut still = Vec::with_capacity(pending.len());
+        for &seat in &pending {
+            if let Some(how) = exited(seat) {
+                return Err(SeatWait::Exited { seat, how });
+            }
+            if !ready(seat) {
+                still.push(seat);
+            }
+        }
+        pending = still;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if round + 1 < tries {
+            std::thread::sleep(PAUSE);
+        }
+    }
+    Err(SeatWait::NotReady(pending))
+}
+
+/// The state and health of compose service `service`, as
+/// `docker compose ps` prints them: `running healthy`, `running starting`,
+/// `exited`, or empty when the service has no container.
+fn compose_service_state(root: &Path, service: &str) -> String {
+    compose(
+        root,
+        &["ps", "-a", "--format", "{{.State}} {{.Health}}", service],
+    )
+    .map(|out| out.trim().to_string())
+    .unwrap_or_default()
+}
+
+/// Whether a `docker compose ps` state line names a container that ended.
+fn compose_state_ended(state: &str) -> bool {
+    matches!(state.split_whitespace().next(), Some("exited" | "dead"))
+}
+
+/// Whether a `docker compose ps` state line names a healthy container.
+fn compose_state_healthy(state: &str) -> bool {
+    state.split_whitespace().nth(1) == Some("healthy")
+}
+
+/// Wait until the validator containers `validator{n}` for every `n` in
+/// `containers` are healthy: a validator container passes its health check
+/// only once both of its seats derived their keys and listen. A container
+/// that ended, or one still unhealthy when the budget runs out, is reported
+/// with the end of its log.
+fn compose_wait_until_ready(root: &Path, containers: &[usize]) -> Result<(), String> {
+    let logs = |n: usize| {
+        compose(
+            root,
+            &["logs", "--no-color", "--tail=20", &format!("validator{n}")],
+        )
+        .unwrap_or_else(|e| format!("(no log: {e})"))
+    };
+    match wait_for_seats(
+        containers,
+        VALIDATOR_READY_TRIES,
+        |n| {
+            let state = compose_service_state(root, &format!("validator{n}"));
+            compose_state_ended(&state).then_some(state)
+        },
+        |n| compose_state_healthy(&compose_service_state(root, &format!("validator{n}"))),
+    ) {
+        Ok(()) => Ok(()),
+        Err(SeatWait::Exited { seat, how }) => Err(format!(
+            "container validator{seat} ended ({how}) before it was healthy; its log ends:\n{}",
+            logs(seat)
+        )),
+        Err(SeatWait::NotReady(pending)) => Err(format!(
+            "validator containers {pending:?} were not healthy within {} s;\n{}",
+            u64::from(VALIDATOR_READY_TRIES) * PAUSE.as_secs(),
+            pending
+                .iter()
+                .map(|&n| format!("validator{n} log ends:\n{}", logs(n)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )),
+    }
+}
+
+/// The native faucet's command line: the ceremony's sealed faucet key, its
+/// allowance ledger in the work directory, and the wallet password the key
+/// was sealed with.
+fn faucet_command(bin_dir: &Path, ceremony_dir: &Path, work_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin_dir.join("budlum-faucet"));
+    cmd.arg("serve")
+        .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
+        .arg(format!(
+            "--key-file={}",
+            ceremony_dir.join("faucet.key").display()
+        ))
+        .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
+        // The faucet refuses to start without its allowance ledger: a
+        // restart must not forget who was already paid.
+        .arg(format!(
+            "--state-file={}",
+            work_dir.join("faucet-state.json").display()
+        ))
+        .arg("--allow-direct")
+        // The faucet key file is a password-sealed policy key, sealed in
+        // the ceremony with the rehearsal wallet password (the compose
+        // stack passes the same variable).
+        .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD);
+    cmd
+}
+
+/// The last `lines` lines of the log at `path`, for a service that did not
+/// come up: its own words say why, where a timeout alone does not.
+fn log_tail(path: &Path, lines: usize) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let all: Vec<&str> = text.lines().collect();
+            let from = all.len().saturating_sub(lines);
+            if all.is_empty() {
+                "(empty)".to_string()
+            } else {
+                all[from..].join("\n")
+            }
+        }
+        Err(e) => format!("(cannot read {}: {e})", path.display()),
+    }
 }
 
 /// The text after `prefix` on the first line that starts with it.
@@ -1665,6 +1967,15 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     // produced as soon as the restart command returns must not be skipped.
     let rejoined_from = observed_tip;
     restart?;
+    // The restarted seat derives its keys again before it can produce; the
+    // rejoin window opens once it serves its metrics.
+    match backend {
+        Backend::Local { stack, .. } => {
+            let seat = stack.seats;
+            stack.wait_until_ready(&[seat])?;
+        }
+        Backend::Compose { root, .. } => compose_wait_until_ready(root, &[4])?,
+    }
     let mut scanned = rejoined_from;
     let mut last_probe_error = None;
     let mut observed_tip = rejoined_from;
@@ -1742,6 +2053,77 @@ fn report_text(verdicts: &[Verdict]) -> String {
     text
 }
 
+/// The compose run: build and start the stack, wait for every validator
+/// container, run the scenarios, and take the stack down unless asked to
+/// keep it.
+fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
+    if !has_program("docker") {
+        return Err("--compose requires docker on PATH".into());
+    }
+    run_checked(
+        "docker",
+        &["compose", "-f", COMPOSE_FILE, "config", "--quiet"],
+        root,
+    )?;
+    let (code, tail) = run_tee(
+        "docker",
+        &["compose", "-f", COMPOSE_FILE, "up", "-d", "--build"],
+        root,
+        IMAGE_PHASE_TAIL_LINES,
+    )?;
+    if code != 0 {
+        if !options.keep_running {
+            let _ = run_checked(
+                "docker",
+                &["compose", "-f", COMPOSE_FILE, "down", "-v"],
+                root,
+            );
+        }
+        let phase = classify_image_phase(&tail);
+        return Err(match &phase {
+            ImagePhase::Upstream { detail } => format!(
+                "[{}] the image phase failed upstream, not in this tree: {detail} \
+                     (`docker compose up -d --build` exited {code}; the rehearsal \
+                      never ran and any partially started services were torn down)",
+                phase.label()
+            ),
+            ImagePhase::Repository => format!(
+                "[{}] `docker compose -f {COMPOSE_FILE} up -d --build` exited {code} \
+                     and no upstream outage was proven; read it as this tree's defect \
+                     until the build output says otherwise",
+                phase.label()
+            ),
+        });
+    }
+    // `up` returns once validator1 is healthy; the other validator
+    // containers are still deriving their keys. The chain cannot be
+    // live before its seats are, so the scenarios start once every
+    // validator container is healthy.
+    if let Err(e) = compose_wait_until_ready(root, &[1, 2, 3, 4]) {
+        if !options.keep_running {
+            let _ = run_checked(
+                "docker",
+                &["compose", "-f", COMPOSE_FILE, "down", "-v"],
+                root,
+            );
+        }
+        return Err(e);
+    }
+    let mut backend = Backend::Compose {
+        root,
+        eight_seat: is_eight_seat_repo(root),
+    };
+    let out = run_scenarios(&mut backend);
+    if !options.keep_running {
+        let _ = run_checked(
+            "docker",
+            &["compose", "-f", COMPOSE_FILE, "down", "-v"],
+            root,
+        );
+    }
+    Ok(out)
+}
+
 /// Run the preflight, or with `--compose` / `--local` the live rehearsal.
 ///
 /// # Errors
@@ -1760,59 +2142,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
 
     let verdicts = match options.mode {
         Mode::Preflight => Vec::new(),
-        Mode::Compose => {
-            if !has_program("docker") {
-                return Err("--compose requires docker on PATH".into());
-            }
-            run_checked(
-                "docker",
-                &["compose", "-f", COMPOSE_FILE, "config", "--quiet"],
-                root,
-            )?;
-            let (code, tail) = run_tee(
-                "docker",
-                &["compose", "-f", COMPOSE_FILE, "up", "-d", "--build"],
-                root,
-                IMAGE_PHASE_TAIL_LINES,
-            )?;
-            if code != 0 {
-                if !options.keep_running {
-                    let _ = run_checked(
-                        "docker",
-                        &["compose", "-f", COMPOSE_FILE, "down", "-v"],
-                        root,
-                    );
-                }
-                let phase = classify_image_phase(&tail);
-                return Err(match &phase {
-                    ImagePhase::Upstream { detail } => format!(
-                        "[{}] the image phase failed upstream, not in this tree: {detail} \
-                         (`docker compose up -d --build` exited {code}; the rehearsal \
-                          never ran and any partially started services were torn down)",
-                        phase.label()
-                    ),
-                    ImagePhase::Repository => format!(
-                        "[{}] `docker compose -f {COMPOSE_FILE} up -d --build` exited {code} \
-                         and no upstream outage was proven; read it as this tree's defect \
-                         until the build output says otherwise",
-                        phase.label()
-                    ),
-                });
-            }
-            let mut backend = Backend::Compose {
-                root,
-                eight_seat: is_eight_seat_repo(root),
-            };
-            let out = run_scenarios(&mut backend);
-            if !options.keep_running {
-                let _ = run_checked(
-                    "docker",
-                    &["compose", "-f", COMPOSE_FILE, "down", "-v"],
-                    root,
-                );
-            }
-            out
-        }
+        Mode::Compose => run_compose(root, &options)?,
         Mode::Local => {
             let bin_dir = options
                 .bin_dir
@@ -1920,6 +2250,10 @@ const UPSTREAM_MARKERS: &[&str] = &[
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
+    // The Docker client gave up waiting for the registry or its token
+    // service to answer: a network timeout, never a statement about the
+    // image a compose file names.
+    "client.timeout exceeded while awaiting headers",
     // Deliberately absent: generic HEAD/status failures, a bare 404 or
     // `manifest unknown`, and generic pull-access denial. A registry outage,
     // a private image and a misspelled or nonexistent image can produce the
@@ -2346,6 +2680,96 @@ mod tests {
     }
 
     #[test]
+    fn the_native_faucet_opens_its_sealed_key_with_the_wallet_password() {
+        let dir = Path::new("/rehearsal");
+        let cmd = faucet_command(dir, &dir.join("ceremony"), dir);
+        let password = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "BUD_WALLET_PASSWORD")
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            password,
+            Some(std::ffi::OsStr::new(WALLET_PASSWORD)),
+            "the faucet key is sealed in the ceremony with the wallet password"
+        );
+        assert!(cmd
+            .get_args()
+            .any(|a| a == "--key-file=/rehearsal/ceremony/faucet.key"));
+    }
+
+    #[test]
+    fn the_seats_are_waited_for_until_each_is_ready() {
+        let mut polls = [0u32; 3];
+        let waited = wait_for_seats(
+            &[1, 2],
+            3,
+            |_| None,
+            |seat| {
+                polls[seat] += 1;
+                seat == 1 || polls[seat] == 2
+            },
+        );
+        assert_eq!(waited, Ok(()));
+        assert_eq!(polls, [0, 1, 2], "a ready seat is not asked again");
+    }
+
+    #[test]
+    fn compose_states_read_as_docker_prints_them() {
+        assert!(compose_state_healthy("running healthy"));
+        assert!(!compose_state_healthy("running starting"));
+        assert!(!compose_state_healthy("running unhealthy"));
+        assert!(!compose_state_healthy(""));
+        assert!(compose_state_ended("exited"));
+        assert!(compose_state_ended("dead"));
+        assert!(!compose_state_ended("running starting"));
+        assert!(!compose_state_ended(""));
+    }
+
+    #[test]
+    fn a_seat_that_never_comes_up_is_named() {
+        let waited = wait_for_seats(&[1, 2, 3], 1, |_| None, |seat| seat == 2);
+        assert_eq!(waited, Err(SeatWait::NotReady(vec![1, 3])));
+    }
+
+    #[test]
+    fn a_seat_whose_process_ended_stops_the_wait_at_once() {
+        let mut rounds = 0;
+        let waited = wait_for_seats(
+            &[1, 2],
+            VALIDATOR_READY_TRIES,
+            |seat| {
+                rounds += 1;
+                (seat == 2).then(|| String::from("exit status: 1"))
+            },
+            |_| false,
+        );
+        assert_eq!(
+            waited,
+            Err(SeatWait::Exited {
+                seat: 2,
+                how: String::from("exit status: 1")
+            })
+        );
+        assert_eq!(rounds, 2, "the ended seat is reported in the first round");
+    }
+
+    #[test]
+    fn a_service_that_did_not_come_up_reports_the_end_of_its_log() {
+        let dir = std::env::temp_dir().join(format!("rehearsal-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("faucet.log");
+        let text: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        fs::write(&log, text.join("\n")).unwrap();
+        let tail = log_tail(&log, 20);
+        assert!(tail.starts_with("line 11\n"));
+        assert!(tail.ends_with("line 30"));
+        fs::write(&log, "").unwrap();
+        assert_eq!(log_tail(&log, 20), "(empty)");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(log_tail(&log, 20).starts_with("(cannot read"));
+    }
+
+    #[test]
     fn every_bud_call_names_the_chain_it_signs_for() {
         let args = bud_args(&["tx", "send", "--to", "0xab", "--amount", "1"]);
         let flag = args
@@ -2600,6 +3024,24 @@ Error response from daemon: pull access denied for budlum/validatr, \
 repository does not exist or may require 'docker login': denied: requested \
 access to the resource is denied
 ";
+
+    #[test]
+    fn a_registry_token_timeout_is_upstream() {
+        // Measured on a hosted runner: the pull of a pinned digest timed out
+        // at the registry's token service.
+        let output = " grafana Error Get \"https://registry-1.docker.io/v2/grafana/grafana/\
+manifests/sha256:408afb97\": Get \"https://auth.docker.io/token?scope=repository\
+%3Agrafana%2Fgrafana%3Apull&service=registry.docker.io\": context deadline exceeded \
+(Client.Timeout exceeded while awaiting headers)
+";
+        assert!(matches!(
+            classify_image_phase(output),
+            ImagePhase::Upstream { .. }
+        ));
+        // The same timeout next to a broken pin in this tree is still drift.
+        let both = format!("{output}ERROR: manifest unknown\n");
+        assert_eq!(classify_image_phase(&both), ImagePhase::Repository);
+    }
 
     #[test]
     fn generic_unexpected_status_code_is_ambiguous_and_drift() {

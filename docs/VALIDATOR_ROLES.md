@@ -1,19 +1,24 @@
 # Validator roles: what a node signs up for
 
-A Budlum validator has one duty and two optional ones. The registry
-(`budzero/verifier-registry`) already models each as a separate `RoleId` with
-its own stake, so a node opts in per role and is slashed per role.
+A Budlum validator has one duty, a storage duty that comes with the Full
+class, and one optional role. The registry (`budzero/verifier-registry`)
+models each bonded role as a separate `RoleId` with its own stake, so a node
+opts in per role and is slashed per role.
 
 ## 1. Consensus: the duty
 
 `roles::VALIDATOR` (RoleId 1). Producing and voting on blocks. This is what
 "being a validator" means; the other two do not substitute for it.
 
-## 2. B.U.D. storage: optional
+## 2. B.U.D. storage: part of the Full class
 
-`roles::STORAGE_OPERATOR` (RoleId 5). Holding content shards and answering
-retrieval challenges. A validator may take this on; a non-validator may take it
-on without ever producing a block. Neither direction is forced.
+There is no separate storage role. B.U.D. places each object's segments on
+the Full validators of the custody directory; a holder acknowledges its share,
+and a holder that stays silent past the acknowledgement deadline is marked
+lost and its share is renewed on another Full custodian. RoleId 5, the
+storage role this replaced, is retired (`roles::RETIRED`): it is refused for
+new bonds and never reissued, and a bond recorded under it before the
+removal stays withdrawable.
 
 ## 3. AI inference layer compute: optional
 
@@ -23,26 +28,25 @@ is under no obligation to.
 
 ## Why they are separate stakes
 
-Failing at storage should not cost a node its consensus stake, and vice versa.
-The registry keeps `(account, role)` pairs independent, so:
+Failing at inference should not cost a node its consensus stake, and vice
+versa. The registry keeps `(account, role)` pairs independent, so:
 
-- a hardware fault that makes an operator miss retrieval challenges slashes the
-  storage bond only;
 - equivocating on an inference result touches the AI inference layer bond only;
 - consensus faults (double-signing) remain governed by the consensus slashing
   path.
 
 ## Choosing freely
 
-Nothing in the protocol ties the three together. A node can run:
+Nothing in the protocol ties consensus and compute together. A node can run:
 
 | Configuration | Registered roles |
 |---|---|
 | consensus only | VALIDATOR |
-| consensus + storage | VALIDATOR, STORAGE_OPERATOR |
-| consensus + storage + compute | VALIDATOR, STORAGE_OPERATOR, AI_OPERATOR |
-| storage only (no block production) | STORAGE_OPERATOR |
+| consensus + compute | VALIDATOR, AI_OPERATOR |
 | compute only | AI_OPERATOR |
+
+Storage follows the validator class, not a role: a Full validator is a B.U.D.
+custodian.
 
 The registry never checks role membership against a fixed list, `RoleId` is an
 open `u32` newtype precisely so this stays extensible.

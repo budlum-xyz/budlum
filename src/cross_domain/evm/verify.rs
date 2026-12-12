@@ -1,4 +1,5 @@
-//! WIRING: unwired - `verify_evm_receipt`'s production caller is adapter.rs, which declares itself unwired in this tree; the observed relayer path that wires it is not in this tree yet.
+//! WIRING: library - `verify_evm_receipt` is called by the relayer binary; the
+//! in-node EVM adapter leg is closed.
 //! EVM receipt verification core: `verify_evm_receipt`, the deterministic orchestrator.
 //!
 //! Combines the steps of RFC section 4.1 (the ETH -> Budlum mint flow) into a
@@ -268,6 +269,21 @@ pub fn verify_evm_receipt(
     // doing expensive header/MPT work.
     if proof.tx_hash.is_empty() {
         return Err(VerifyError::EmptyTransactionHash);
+    }
+    if proof.receipt_key.is_empty() || proof.receipt_key.len() > 9 {
+        return Err(VerifyError::Receipt(ReceiptError::InvalidEnvelope));
+    }
+    let key_item =
+        crate::cross_domain::evm::rlp::decode(proof.receipt_key).map_err(ReceiptError::Rlp)?;
+    let _tx_index =
+        crate::cross_domain::evm::rlp::decode_uint(&key_item).map_err(ReceiptError::Rlp)?;
+    if proof.emitter_address.len() != 20 || proof.emitter_address == [0u8; 20] {
+        return Err(VerifyError::LogNotFound);
+    }
+    if proof.confirmation_headers.len() > 4_096 {
+        return Err(VerifyError::Header(
+            "confirmation_headers length exceeds 4096 ceiling".into(),
+        ));
     }
 
     // 1. Header decode + N-confirmation finality.

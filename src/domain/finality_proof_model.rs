@@ -110,9 +110,7 @@ pub struct FinalityProofShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(crate) enum ExternalVerifierFamily {
-    AlgorandStateProof = 0,
     AptosJolteonBft = 1,
-    ArweaveSpOra = 2,
     AuxPowPop = 3,
     BabylonEots = 4,
     BasedPreconf = 5,
@@ -138,10 +136,11 @@ pub(crate) enum ExternalVerifierFamily {
     SolanaTowerBft = 25,
     StarkValidityRollup = 26,
     StellarScp = 27,
-    SymbioticVault = 28,
     TendermintBft = 29,
     TonCatchainBft = 30,
     BudZkVmExecution = 31,
+    PolkadotGrandpa = 32,
+    AvalancheWarp = 33,
 }
 
 /// Refusal reasons when translating an external finality attestation into
@@ -242,9 +241,7 @@ impl ExternalVerifierFamily {
     #[must_use]
     pub(crate) fn from_consensus_kind(kind: &str) -> Option<Self> {
         match kind {
-            "algorand-pure-pos-stateproof-pq" => Some(Self::AlgorandStateProof),
             "aptos-jolteon-2chain-bft" => Some(Self::AptosJolteonBft),
-            "arweave-spora-recall" => Some(Self::ArweaveSpOra),
             "auxpow-pop-merged-mining" => Some(Self::AuxPowPop),
             "babylon-btc-restaking-eots" => Some(Self::BabylonEots),
             "based-preconf-focil" => Some(Self::BasedPreconf),
@@ -270,21 +267,46 @@ impl ExternalVerifierFamily {
             "solana-tower-bft" => Some(Self::SolanaTowerBft),
             "stark-state-diff-validity-rollup" => Some(Self::StarkValidityRollup),
             "federated-bft-scp" => Some(Self::StellarScp),
-            "symbiotic-curated-vault" => Some(Self::SymbioticVault),
             "tendermint-bft" => Some(Self::TendermintBft),
             "ton-masterchain-catchain-bft" => Some(Self::TonCatchainBft),
             "zkvm-execution" => Some(Self::BudZkVmExecution),
+            "polkadot-grandpa-bft" => Some(Self::PolkadotGrandpa),
+            "avalanche-snowman-warp" => Some(Self::AvalancheWarp),
             _ => None,
         }
+    }
+
+    /// The wire class this family has earned (see [`WireClass`]).
+    ///
+    /// Only Ethereum's sync-committee adapter verifies real mainnet bytes
+    /// with enough vectors in the tree to be classed `Network`; the vector
+    /// count is pinned by a test.
+    ///
+    /// [`WireClass`]: crate::cross_domain::external::spec::WireClass
+    #[must_use]
+    pub(crate) const fn wire_class(self) -> crate::cross_domain::external::spec::WireClass {
+        use crate::cross_domain::external::spec::WireClass;
+        match self {
+            Self::EthereumGasperSync => WireClass::Network,
+            _ => WireClass::FamilyModel,
+        }
+    }
+
+    /// The wire class label for a descriptor's `consensus_kind`; a kind that
+    /// names no built-in family is a family model.
+    #[must_use]
+    pub(crate) fn wire_class_of_kind(kind: &str) -> crate::cross_domain::external::spec::WireClass {
+        Self::from_consensus_kind(kind).map_or(
+            crate::cross_domain::external::spec::WireClass::FamilyModel,
+            Self::wire_class,
+        )
     }
 
     /// Canonical `consensus_kind` string declared by this family's adapter.
     #[must_use]
     pub(crate) const fn consensus_kind(self) -> &'static str {
         match self {
-            Self::AlgorandStateProof => "algorand-pure-pos-stateproof-pq",
             Self::AptosJolteonBft => "aptos-jolteon-2chain-bft",
-            Self::ArweaveSpOra => "arweave-spora-recall",
             Self::AuxPowPop => "auxpow-pop-merged-mining",
             Self::BabylonEots => "babylon-btc-restaking-eots",
             Self::BasedPreconf => "based-preconf-focil",
@@ -310,10 +332,11 @@ impl ExternalVerifierFamily {
             Self::SolanaTowerBft => "solana-tower-bft",
             Self::StarkValidityRollup => "stark-state-diff-validity-rollup",
             Self::StellarScp => "federated-bft-scp",
-            Self::SymbioticVault => "symbiotic-curated-vault",
             Self::TendermintBft => "tendermint-bft",
             Self::TonCatchainBft => "ton-masterchain-catchain-bft",
             Self::BudZkVmExecution => "zkvm-execution",
+            Self::PolkadotGrandpa => "polkadot-grandpa-bft",
+            Self::AvalancheWarp => "avalanche-snowman-warp",
         }
     }
 
@@ -375,7 +398,7 @@ impl ExternalVerifierFamily {
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && matches!(descriptor.time_unit, TimeUnit::Slot | TimeUnit::Epoch)
             }
-            Self::AlgorandStateProof | Self::MysticetiDag => {
+            Self::MysticetiDag | Self::PolkadotGrandpa => {
                 descriptor.finality_kind == FinalityKind::ProtocolFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Round
@@ -385,7 +408,7 @@ impl ExternalVerifierFamily {
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Epoch
             }
-            Self::TendermintBft => {
+            Self::TendermintBft | Self::AvalancheWarp => {
                 descriptor.finality_kind == FinalityKind::ProtocolFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::UnixSeconds
@@ -408,12 +431,12 @@ impl ExternalVerifierFamily {
                 ) && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Height
             }
-            Self::ArweaveSpOra | Self::BasedPreconf | Self::CelestiaDas | Self::RestakingAvs => {
+            Self::BasedPreconf | Self::CelestiaDas | Self::RestakingAvs => {
                 descriptor.finality_kind == FinalityKind::EconomicFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Height
             }
-            Self::BabylonEots | Self::CasperFfg | Self::OuroborosMithril | Self::SymbioticVault => {
+            Self::BabylonEots | Self::CasperFfg | Self::OuroborosMithril => {
                 descriptor.finality_kind == FinalityKind::EconomicFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Epoch
@@ -520,9 +543,7 @@ impl FinalityProofShape {
                     attestation.security,
                     SecurityBacking::Work { .. } | SecurityBacking::SignatureSet { .. }
                 ),
-                ExternalVerifierFamily::AlgorandStateProof
-                | ExternalVerifierFamily::AptosJolteonBft
-                | ExternalVerifierFamily::ArweaveSpOra
+                ExternalVerifierFamily::AptosJolteonBft
                 | ExternalVerifierFamily::BabylonEots
                 | ExternalVerifierFamily::BasedPreconf
                 | ExternalVerifierFamily::CasperFfg
@@ -539,9 +560,10 @@ impl FinalityProofShape {
                 | ExternalVerifierFamily::SimplexBft
                 | ExternalVerifierFamily::SolanaTowerBft
                 | ExternalVerifierFamily::StellarScp
-                | ExternalVerifierFamily::SymbioticVault
                 | ExternalVerifierFamily::TendermintBft
-                | ExternalVerifierFamily::TonCatchainBft => {
+                | ExternalVerifierFamily::TonCatchainBft
+                | ExternalVerifierFamily::PolkadotGrandpa
+                | ExternalVerifierFamily::AvalancheWarp => {
                     matches!(attestation.security, SecurityBacking::SignatureSet { .. })
                 }
             };
@@ -632,7 +654,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }],
             set_hash: hex::encode([2u8; 32]),
             total_stake: 1,
@@ -801,23 +823,9 @@ mod tests {
         let majority = TrustModel::HonestMajority { set_size: 4 };
         let canonical_profiles = [
             (
-                ExternalVerifierFamily::AlgorandStateProof,
-                "algorand-pure-pos-stateproof-pq",
-                FinalityKind::ProtocolFinality,
-                majority,
-                TimeUnit::Round,
-            ),
-            (
                 ExternalVerifierFamily::AptosJolteonBft,
                 "aptos-jolteon-2chain-bft",
                 FinalityKind::ProtocolFinality,
-                majority,
-                TimeUnit::Height,
-            ),
-            (
-                ExternalVerifierFamily::ArweaveSpOra,
-                "arweave-spora-recall",
-                FinalityKind::EconomicFinality,
                 majority,
                 TimeUnit::Height,
             ),
@@ -997,13 +1005,6 @@ mod tests {
                 TimeUnit::Height,
             ),
             (
-                ExternalVerifierFamily::SymbioticVault,
-                "symbiotic-curated-vault",
-                FinalityKind::EconomicFinality,
-                majority,
-                TimeUnit::Epoch,
-            ),
-            (
                 ExternalVerifierFamily::TendermintBft,
                 "tendermint-bft",
                 FinalityKind::ProtocolFinality,
@@ -1024,9 +1025,23 @@ mod tests {
                 TrustModel::Trustless,
                 TimeUnit::Height,
             ),
+            (
+                ExternalVerifierFamily::PolkadotGrandpa,
+                "polkadot-grandpa-bft",
+                FinalityKind::ProtocolFinality,
+                majority,
+                TimeUnit::Round,
+            ),
+            (
+                ExternalVerifierFamily::AvalancheWarp,
+                "avalanche-snowman-warp",
+                FinalityKind::ProtocolFinality,
+                majority,
+                TimeUnit::UnixSeconds,
+            ),
         ];
 
-        assert_eq!(canonical_profiles.len(), 32);
+        assert_eq!(canonical_profiles.len(), 31);
         let mut tags = BTreeSet::new();
         for (family, kind, finality_kind, trust_model, time_unit) in canonical_profiles {
             assert!(tags.insert(family as u8), "duplicate tag for {kind}");
@@ -1246,5 +1261,118 @@ mod tests {
             ),
             Err(ExternalShapeError::SecurityBackingMismatch { .. })
         ));
+    }
+
+    /// Where a `Network` family's real mainnet vectors live, relative to the
+    /// repository root, and the file-name fragment that marks one vector.
+    fn network_vectors(family: ExternalVerifierFamily) -> Option<(&'static str, &'static str)> {
+        match family {
+            ExternalVerifierFamily::EthereumGasperSync => {
+                Some(("tests/vectors/ethereum", "finality-update"))
+            }
+            _ => None,
+        }
+    }
+
+    fn all_families() -> [ExternalVerifierFamily; 31] {
+        use ExternalVerifierFamily as F;
+        [
+            F::AptosJolteonBft,
+            F::AuxPowPop,
+            F::BabylonEots,
+            F::BasedPreconf,
+            F::BitcoinNakamotoPow,
+            F::BitVmCovenant,
+            F::CasperFfg,
+            F::ChainKeyNiDkg,
+            F::CelestiaDas,
+            F::BullsharkDagBft,
+            F::EthereumGasperSync,
+            F::GhostdagPow,
+            F::HeterogeneousMultiProver,
+            F::HoneyBadgerBft,
+            F::HotStuffChainedBft,
+            F::MinaSuccinctRecursive,
+            F::MysticetiDag,
+            F::NearDoomslugBft,
+            F::NipopowSuperblock,
+            F::OuroborosMithril,
+            F::PoSpaceVdf,
+            F::RestakingAvs,
+            F::SimplexBft,
+            F::SolanaTowerBft,
+            F::StarkValidityRollup,
+            F::StellarScp,
+            F::TendermintBft,
+            F::TonCatchainBft,
+            F::BudZkVmExecution,
+            F::PolkadotGrandpa,
+            F::AvalancheWarp,
+        ]
+    }
+
+    /// The two hand-written matches between a family and its `consensus_kind`
+    /// must stay one bijection: a family added in one direction only would
+    /// make `from_consensus_kind(consensus_kind())` return `None`, and the
+    /// bridge would silently refuse every attestation of that family.
+    #[test]
+    fn consensus_kinds_and_families_are_one_bijection() {
+        use ExternalVerifierFamily as F;
+        let families = all_families();
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut discriminants = std::collections::BTreeSet::new();
+        for family in families {
+            let kind = family.consensus_kind();
+            assert_eq!(F::from_consensus_kind(kind), Some(family), "{kind}");
+            assert!(kinds.insert(kind), "{kind} names two families");
+            assert!(discriminants.insert(family as u8), "{kind}");
+        }
+        assert_eq!(F::from_consensus_kind("not-a-family"), None);
+    }
+
+    /// A family is classed `Network` only with at least three real mainnet
+    /// vectors in its vector directory; every other family is a family model,
+    /// and an unknown kind is never `Network`.
+    #[test]
+    fn network_wire_class_requires_three_mainnet_vectors() {
+        use crate::cross_domain::external::spec::WireClass;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut network = 0usize;
+        for family in all_families() {
+            match (family.wire_class(), network_vectors(family)) {
+                (WireClass::Network, Some((dir, marker))) => {
+                    network += 1;
+                    let count = std::fs::read_dir(root.join(dir))
+                        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_name().to_string_lossy().contains(marker))
+                        .count();
+                    assert!(
+                        count >= WireClass::NETWORK_MIN_VECTORS,
+                        "{} is classed network with {count} vectors",
+                        family.consensus_kind()
+                    );
+                }
+                (WireClass::FamilyModel, None) => {}
+                (class, vectors) => panic!(
+                    "{}: wire class {class:?} disagrees with vectors {vectors:?}",
+                    family.consensus_kind()
+                ),
+            }
+            assert_eq!(
+                ExternalVerifierFamily::wire_class_of_kind(family.consensus_kind()),
+                family.wire_class()
+            );
+        }
+        assert_eq!(
+            network, 1,
+            "only Ethereum holds three mainnet vectors today"
+        );
+        assert_eq!(
+            ExternalVerifierFamily::wire_class_of_kind("not-a-family"),
+            WireClass::FamilyModel
+        );
+        assert_eq!(WireClass::Network.as_str(), "network");
+        assert_eq!(WireClass::FamilyModel.as_str(), "family-model");
     }
 }

@@ -363,18 +363,44 @@ fn without_comments(body: &str) -> String {
     out
 }
 
-/// Every capitalised word in the enum body: the carried struct types.
+/// Every capitalised word in the enum body that names a type: the carried
+/// struct types.
+///
+/// A word followed by `(` or `{` opens a variant: it is the variant's name,
+/// not a type it carries. Without this, a variant `Swap(Box<SwapTx>)` read as
+/// carrying the unrelated state struct `Swap` and reported its fields.
 fn carried_types(enum_body: &str) -> BTreeSet<String> {
     let bytes = enum_body.as_bytes();
     let mut out = BTreeSet::new();
+    // Depth 1 is the enum's own braces: only variant names stand there. A
+    // unit variant (`NftMint,`) carries nothing, even when a struct of the
+    // same name exists; its payload, if any, rides in the transaction's
+    // signed data bytes. Types are carried only inside a variant's own
+    // parentheses or braces, at depth 2 and below.
+    let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_uppercase() {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' | b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if bytes[i].is_ascii_uppercase() && (i == 0 || !is_ident_byte(bytes[i - 1])) {
             let start = i;
             while i < bytes.len() && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            if i > start {
+            let next = enum_body[i..].trim_start().as_bytes().first().copied();
+            let at_variant_level = depth <= 1 && enum_body.starts_with('{');
+            if i > start && !matches!(next, Some(b'(' | b'{')) && !at_variant_level {
                 out.insert(enum_body[start..i].to_string());
             }
             continue;
@@ -654,8 +680,11 @@ fn measure(root: &Path) -> Result<Outcome, String> {
     };
     let carried = carried_types(&without_comments(&enum_body));
     if carried.is_empty() {
+        // Unit variants carry nothing: an enum of only those leaves the gate
+        // nothing to measure, which is a measured-nothing verdict, not a pass.
         return Err(String::from(
-            "TransactionType carries no named types - wrong parse?",
+            "no struct carried by `TransactionType`: every variant is a unit \
+             variant, or the parse found none - wrong parse?",
         ));
     }
     walk_carried(&carried, &structs, &enums, &committed, &mut out);

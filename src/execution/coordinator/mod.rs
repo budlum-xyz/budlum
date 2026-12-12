@@ -73,12 +73,15 @@ pub enum UelAction {
     Call { target: Vec<u8>, input: Vec<u8> },
 }
 
-/// ML-DSA-87 sender authentication bound to a [`UelTx`].
+/// The sender's account-policy authentication of a [`UelTx`]: one signature
+/// in each of the Ed25519, ML-DSA-87 and device hash domains, all required.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UelTxAuth {
-    /// Sender's NIST FIPS 204 ML-DSA-87 public key deriving `UelTx::sender`.
-    pub public_key: Vec<u8>,
-    /// ML-DSA-87 signature over [`UelTx::signing_message`] under `BDLM/UEL_TX/V1`.
+    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of the signing
+    /// device; they open or belong to the policy of `UelTx::sender`.
+    pub policy_keys: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// [`UelTx::signing_message`] under `BDLM/UEL_TX/V1`.
     pub signature: Vec<u8>,
 }
 
@@ -154,8 +157,9 @@ impl UelTx {
             u128::from_le_bytes(take(&mut cur, 16)?.try_into().map_err(|_| "mf")?);
         let max_priority_fee_per_bgu_attos =
             u128::from_le_bytes(take(&mut cur, 16)?.try_into().map_err(|_| "mpf")?);
-        let pk_len = u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "pk")?) as usize;
-        let public_key = take(&mut cur, pk_len)?;
+        let keys_len =
+            u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "keys")?) as usize;
+        let policy_keys = take(&mut cur, keys_len)?;
         let sig_len =
             u32::from_le_bytes(take(&mut cur, 4)?.try_into().map_err(|_| "sig")?) as usize;
         let signature = take(&mut cur, sig_len)?;
@@ -173,7 +177,7 @@ impl UelTx {
             max_fee_per_bgu_attos,
             max_priority_fee_per_bgu_attos,
             auth: UelTxAuth {
-                public_key,
+                policy_keys,
                 signature,
             },
         })
@@ -211,118 +215,202 @@ impl UelTx {
         h.finalize().into()
     }
 
-    /// Sign this UEL transaction envelope with the sender's ML-DSA-87 seed and
-    /// derive `self.sender` from the resulting public key.
+    /// The account a wallet seed opens: device 0 of account 0, index 0 of the
+    /// root secret the 32-byte seed derives (empty password).
     ///
     /// # Errors
     ///
-    /// Returns an error if key derivation or ML-DSA-87 signing fails.
-    pub fn sign_with_ml_dsa_87_seed(
-        &mut self,
-        chain_id: u64,
-        seed: &[u8; 32],
-    ) -> Result<(), String> {
-        let public_key =
-            crate::crypto::pq::ml_dsa_public_key(crate::crypto::scheme::SchemeId::ML_DSA_87, seed)
-                .map_err(|e| format!("UEL ML-DSA-87 public key derivation failed: {e}"))?;
-        let derived =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&public_key)
-                .map_err(|e| format!("UEL sender address derivation failed: {e}"))?;
-        self.sender = derived;
+    /// Returns an error when a key cannot be derived.
+    pub fn signer_address_from_seed(seed: &[u8; 32]) -> Result<Address, String> {
+        let account = seed_policy_account(seed, 0)?;
+        Ok(Address::from(account.address))
+    }
+
+    /// Consume `self`, sign it with device 0 of the account `seed` opens, and
+    /// return the authenticated envelope. The device leaf is the envelope's
+    /// nonce: a wallet that sends nothing else from this device never signs
+    /// one leaf twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the nonce is past the device's leaves or signing
+    /// fails.
+    pub fn signed_with_seed(mut self, chain_id: u64, seed: &[u8; 32]) -> Result<Self, String> {
+        let leaf = u32::try_from(self.nonce).map_err(|_| String::from("nonce past the device"))?;
         let digest = self.signing_message(chain_id);
-        let signature = crate::crypto::pq::ml_dsa_sign(
-            crate::crypto::scheme::SchemeId::ML_DSA_87,
-            seed,
-            &digest,
-            crate::crypto::ctx::UEL_TX_V1,
-            &[0u8; 32],
-        )
-        .map_err(|e| format!("UEL ML-DSA-87 signing failed: {e}"))?;
+        let (keys, signature) =
+            seed_policy_sign(seed, crate::crypto::ctx::UEL_TX_V1, Some(leaf), &digest)?;
         self.auth = UelTxAuth {
-            public_key,
+            policy_keys: keys,
             signature,
         };
-        Ok(())
-    }
-
-    /// Derive the ML-DSA-87 sender address for `seed`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if key derivation fails.
-    pub fn signer_address_from_seed(seed: &[u8; 32]) -> Result<Address, String> {
-        let public_key =
-            crate::crypto::pq::ml_dsa_public_key(crate::crypto::scheme::SchemeId::ML_DSA_87, seed)
-                .map_err(|e| format!("UEL ML-DSA-87 public key derivation failed: {e}"))?;
-        crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&public_key)
-            .map_err(|e| format!("UEL sender address derivation failed: {e}"))
-    }
-
-    /// Consume `self`, sign it with `seed` for `chain_id`, and return the
-    /// authenticated envelope.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if key derivation or ML-DSA-87 signing fails.
-    pub fn signed_with_seed(mut self, chain_id: u64, seed: &[u8; 32]) -> Result<Self, String> {
-        self.sign_with_ml_dsa_87_seed(chain_id, seed)?;
         Ok(self)
     }
 
-    /// Verify that `self.auth` carries a valid ML-DSA-87 signature whose public
-    /// key derives `self.sender` and binds every transaction field plus `chain_id`.
+    /// The policy keys and the device leaf of this envelope, `None` for a
+    /// malformed witness.
+    #[must_use]
+    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
+        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
+        let keys = PolicyKeys::decode(&self.auth.policy_keys).ok()?;
+        let signature = PolicySignature::decode(&self.auth.signature).ok()?;
+        Some((keys, signature.leaf))
+    }
+
+    /// Verify that `self.auth` is a policy signature of `self.sender` over
+    /// every transaction field plus `chain_id`, whose leaf the account has
+    /// not spent. Nothing is spent here; [`Self::spend_sender_leaf`] does it.
     ///
     /// # Errors
     ///
-    /// Returns a deterministic rejection reason when authentication is missing,
-    /// belongs to another address, or fails ML-DSA-87 verification.
+    /// Returns a deterministic rejection reason when authentication is
+    /// missing, belongs to another account, reuses a spent leaf, or fails
+    /// verification in any domain.
     pub fn verify_sender_auth(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
         chain_id: u64,
     ) -> Result<(), String> {
-        if self.auth.public_key.is_empty() || self.auth.signature.is_empty() {
+        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
+        if self.auth.policy_keys.is_empty() || self.auth.signature.is_empty() {
             return Err(String::from("UEL transaction missing sender signature"));
         }
-        let derived = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-            &self.auth.public_key,
-        )
-        .map_err(|e| format!("invalid UEL sender public key: {e}"))?;
-        if derived != self.sender {
-            return Err(String::from(
-                "UEL sender public key does not match transaction sender",
-            ));
-        }
-        let digest = self.signing_message(chain_id);
-        crate::crypto::pq::verify_in(
+        let keys = PolicyKeys::decode(&self.auth.policy_keys)
+            .map_err(|e| format!("invalid UEL sender policy keys: {e}"))?;
+        let signature = PolicySignature::decode(&self.auth.signature)
+            .map_err(|e| format!("invalid UEL sender signature: {e}"))?;
+        policies
+            .check(&self.sender, &keys, signature.leaf, chain_id)
+            .map_err(|e| format!("UEL sender policy refused: {e}"))?;
+        verify_in(
             registry,
-            crate::crypto::scheme::SchemeId::ML_DSA_87,
-            &self.auth.public_key,
-            &digest,
+            &keys,
             crate::crypto::ctx::UEL_TX_V1,
-            &self.auth.signature,
+            &self.signing_message(chain_id),
+            &signature,
         )
         .map_err(|e| format!("invalid UEL sender signature: {e}"))
     }
+
+    /// Spend the device leaf of a verified envelope: the policy opens on the
+    /// account's first signature and the device counter moves past the leaf.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic rejection reason for a malformed witness or a
+    /// leaf the account already spent.
+    pub fn spend_sender_leaf(
+        &self,
+        policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+        chain_id: u64,
+    ) -> Result<(), String> {
+        let (keys, leaf) = self
+            .policy_witness()
+            .ok_or_else(|| String::from("UEL transaction missing sender signature"))?;
+        policies
+            .authorize(&self.sender, &keys, leaf, chain_id)
+            .map_err(|e| format!("UEL sender policy refused: {e}"))
+    }
+}
+
+/// Device 0 of account 0, index 0 of the root secret `seed` derives, resumed
+/// at `next_leaf`.
+fn seed_policy_account(
+    seed: &[u8; 32],
+    next_leaf: u32,
+) -> Result<crate::crypto::key_derivation::PolicyAccount, String> {
+    crate::crypto::key_derivation::RootSecret::derive(seed, "")
+        .and_then(|root| {
+            root.policy_account(
+                0,
+                0,
+                0,
+                crate::crypto::auth_policy::DeviceRow::L5,
+                next_leaf,
+            )
+        })
+        .map_err(|e| format!("UEL policy key derivation failed: {e}"))
+}
+
+/// Sign `digest` under `ctx` with leaf `leaf` of the account `seed` opens,
+/// returning the encoded keys and signature.
+#[cfg(not(test))]
+fn seed_policy_sign(
+    seed: &[u8; 32],
+    ctx: &[u8],
+    leaf: Option<u32>,
+    digest: &[u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let leaf = leaf.unwrap_or(0);
+    let mut account = seed_policy_account(seed, leaf)?;
+    let signature = account
+        .signer
+        .sign(ctx, digest, leaf, &[0u8; 32])
+        .map_err(|e| format!("policy signing failed: {e}"))?;
+    Ok((account.signer.keys().encode(), signature.encode()))
+}
+
+/// The test build keeps one signer per seed: deriving a production device
+/// key costs a full tree, and the suites sign hundreds of envelopes. A leaf
+/// below the cached signer's position rebuilds it there; no leaf takes the
+/// next unspent one.
+#[cfg(test)]
+fn seed_policy_sign(
+    seed: &[u8; 32],
+    ctx: &[u8],
+    leaf: Option<u32>,
+    digest: &[u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use std::collections::BTreeMap;
+    type SeedSigner = (u32, crate::crypto::key_derivation::PolicyAccount);
+    thread_local! {
+        static SIGNERS: std::cell::RefCell<BTreeMap<[u8; 32], SeedSigner>> =
+            const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+    SIGNERS.with(|cell| {
+        let mut signers = cell.borrow_mut();
+        let leaf = leaf.unwrap_or_else(|| signers.get(seed).map_or(0, |(next, _)| *next));
+        let stale = signers.get(seed).is_none_or(|(next, _)| leaf < *next);
+        if stale {
+            signers.insert(*seed, (leaf, seed_policy_account(seed, leaf)?));
+        }
+        let (next, account) = signers
+            .get_mut(seed)
+            .ok_or_else(|| String::from("UEL test signer missing"))?;
+        let signature = account
+            .signer
+            .sign(ctx, digest, leaf, &[0u8; 32])
+            .map_err(|e| format!("policy signing failed: {e}"))?;
+        *next = leaf.saturating_add(1);
+        Ok((account.signer.keys().encode(), signature.encode()))
+    })
+}
+
+/// A test account's policy statement: `digest` signed under `ctx` with the
+/// next unspent leaf of the account `seed` opens. Returns the encoded keys
+/// and signature.
+#[cfg(test)]
+pub(crate) fn test_policy_statement(
+    seed: &[u8; 32],
+    ctx: &[u8],
+    digest: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    seed_policy_sign(seed, ctx, None, digest).expect("test policy statement")
 }
 
 #[cfg(test)]
 pub(crate) fn test_uel_signer(tag: u8) -> ([u8; 32], Address) {
     let seed = [tag; 32];
-    let pk =
-        crate::crypto::pq::ml_dsa_public_key(crate::crypto::scheme::SchemeId::ML_DSA_87, &seed)
-            .expect("test ML-DSA-87 pk");
-    let addr = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&pk)
-        .expect("test ML-DSA-87 addr");
+    let addr = UelTx::signer_address_from_seed(&seed).expect("test UEL signer address");
     (seed, addr)
 }
 
 #[cfg(test)]
 impl UelTx {
-    pub(crate) fn signed(mut self, chain_id: u64, seed: &[u8; 32]) -> Self {
-        self.sign_with_ml_dsa_87_seed(chain_id, seed)
-            .expect("sign test UelTx");
-        self
+    pub(crate) fn signed(self, chain_id: u64, seed: &[u8; 32]) -> Self {
+        self.signed_with_seed(chain_id, seed)
+            .expect("sign test UelTx")
     }
 }
 
@@ -980,7 +1068,9 @@ impl ExecutionCoordinator {
         let mut receipts = Vec::with_capacity(txs.len());
 
         for tx in txs {
-            tx.verify_sender_auth(&state.scheme_registry, ctx.chain_id)
+            tx.verify_sender_auth(&state.scheme_registry, &state.auth_policies, ctx.chain_id)
+                .map_err(AttemptError::Deterministic)?;
+            tx.spend_sender_leaf(&mut state.auth_policies, ctx.chain_id)
                 .map_err(AttemptError::Deterministic)?;
             if tx.gas_limit_bgu == 0 {
                 return Err(AttemptError::Deterministic(String::from(
@@ -1179,14 +1269,30 @@ impl ExecutionCoordinator {
                         .min(tx.gas_limit_bgu);
                     let (status, logs, created) = match outcome.status {
                         OutcomeStatus::Success => {
-                            let logs = overlay
-                                .commit_root(&mut state.execution_state, &cache)
-                                .map_err(AttemptError::Deterministic)?;
-                            let created = match tx.action {
-                                UelAction::Deploy { .. } => target_addr,
-                                UelAction::Call { .. } => None,
-                            };
-                            (UelReceiptStatus::Success, logs, created)
+                            // State growth is priced per namespace byte.
+                            // A net deposit the sender cannot fund reverts the
+                            // transaction (writes never commit); the vault
+                            // settles refunds on deletion.
+                            let deposit = overlay.storage_deposit_quote(&state.execution_state);
+                            if deposit.net_charge_attos > 0
+                                && state.spendable_attos(&tx.sender) < deposit.net_charge_attos
+                            {
+                                overlay.rollback_root(state);
+                                registration.rollback(state);
+                                (UelReceiptStatus::Revert, Vec::new(), None)
+                            } else {
+                                let logs = overlay
+                                    .commit_root(&mut state.execution_state, &cache)
+                                    .map_err(AttemptError::Deterministic)?;
+                                deposit
+                                    .settle(state, &tx.sender)
+                                    .map_err(AttemptError::Deterministic)?;
+                                let created = match tx.action {
+                                    UelAction::Deploy { .. } => target_addr,
+                                    UelAction::Call { .. } => None,
+                                };
+                                (UelReceiptStatus::Success, logs, created)
+                            }
                         }
                         OutcomeStatus::Revert => {
                             overlay.rollback_root(state);

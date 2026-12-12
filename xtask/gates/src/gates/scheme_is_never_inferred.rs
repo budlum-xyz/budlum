@@ -41,8 +41,16 @@ const INFERENCE_NAMES: &[&str] = &[
 ];
 
 /// Suffixes of the constants that hold a scheme's key or signature length.
-const LENGTH_CONSTANT_SUFFIXES: &[&str] =
-    &["_SIGNATURE_LEN", "_SIG_LEN", "_PUBLIC_KEY_LEN", "_PK_LEN"];
+const LENGTH_CONSTANT_SUFFIXES: &[&str] = &[
+    "_SIGNATURE_LEN",
+    "_SIGNATURE_LENGTH",
+    "_SIG_LEN",
+    "_SIG_LENGTH",
+    "_PUBLIC_KEY_LEN",
+    "_PUBLIC_KEY_LENGTH",
+    "_PK_LEN",
+    "_PK_LENGTH",
+];
 
 /// How far below a `match` or an `if` the gate looks for the other arms.
 const WINDOW: usize = 10;
@@ -163,7 +171,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let bad = [
         "fn f() { classify_pq_signature_len(sig.len()) }",
-        "match sig.len() {\n    ML_DSA_65_SIGNATURE_LEN => A,\n    _ => B,\n}",
+        "match sig.len() {\n    LEGACY_SIGNATURE_LENGTH => A,\n    _ => B,\n}",
         "if sig.len() == FOO_SIGNATURE_LEN {\n} else if sig.len() == BAR_SIGNATURE_LEN {\n}",
         "enum PqSignatureClass { A }",
     ];

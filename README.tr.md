@@ -1,549 +1,219 @@
-![Budlum](assets/budlum-konsensuslerin-konsensusu.png)
+# Budlum
 
-Budlum, veri egemenliğine ve toplumsal yeşermeye odaklanmış, internetin bir sonraki katmanıdır.
-
-Budlum, konsensüslerin konsensüsüdür.
-
-Her ağ kendi kurallarını korur. Budlum, bu ağların kesinliğini tek bir kanıtta birleştirir.
-
-PoW, PoS, PoA, BFT ve ZK alanlarının her biri kendi konsensüsünü korur; Budlum bu alanların
-kesinlik kanıtlarını doğrular ve alanlar arası değer transferini tek bir `GlobalBlockHeader`
-üzerinde kriptografik bir olgu olarak kaydeder. Veri, anahtar ve hesaplama egemenliği
-katılımcılarda kalır: katman, bir olguyu hangi konsensüsün ürettiğini değil, o olgu için
-hangi kesinlik kanıtının geçerli olduğunu sorar. Böylece değer, bir aracıya güvenmeden
-alanlar arasında hareket eder.
+**Budlum, konsensüslerin konsensüsüdür.** Her blok birbirini denetleyen iki
+yerel konsensüs şeridiyle kurulur, her kontrol noktası ancak iki şerit de
+imzaladığında kesinleşir ve başka zincirlerin kesinliği bunun üstüne ek ve
+bağımsız onay olarak yankılanır. Bütün Web3 ekosistemleri tek bir ortak yapıda
+buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız taşınır.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6803%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-5821%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
-[Mimari](docs/ARCHITECTURE.md) · [Belirtim](docs/SPECIFICATION.md) · [Güvenlik](docs/SECURITY.md) · [Katkı](docs/CONTRIBUTING.md) · [Web sitesi](https://github.com/budlum-xyz/budlum.com) · [English](README.md)
+[Mimari](docs/ARCHITECTURE.md) · [Tanım](docs/SPECIFICATION.md) · [Güvenlik](docs/SECURITY.md) · [Katkı](docs/CONTRIBUTING.md) · [English](README.md)
 
----
+> **Durum: Testnet (zincir kimliği `45261`).** Ana ağ yoktur. Kod bağımsız
+> denetimden geçmemiştir. Testnet durumu sıfırlanabilir. Buradaki hiçbir şey
+> yatırım tavsiyesi veya gelecekteki bir değerin sözü değildir.
 
-> [!WARNING]
-> **Herkese açık testnet veya ana ağ açılışı için kanıt yoktur; dış denetim
-> yapılmadı.** Bu yazılım geliştirme aşamasındadır. Gerçek değer taşıyan trafik
-> için kullanmayın. Testnet açılış kapısı kaydı (operatör çalışma deposunda tutulur, bu ağaçta değildir),
-> depodaki kodu ve benzetimli testleri doğrulanmış dağıtımdan ayırır.
+## Farkı ne
 
----
+- **Kilitli Çift Finalite (LDF).** Merkez iki yerel şeritle çalışır. A şeridi
+  pay ispatıdır: blok önerir, kontrol noktasına oy verir. B şeridi zaman
+  ispatı tabanlı iş şerididir: sıralı bir gecikme merdiveni yürütür, her
+  bloğu kilitler, her kontrol noktasını tasdik eder. B şeridi kilitlemeden
+  hiçbir bloğun üstüne blok kurulamaz; iki şeridin ayrı ayrı üçte ikisi
+  imzalamadan hiçbir kontrol noktası kesinleşmez. Kesin bir kontrol noktasını
+  geri almak için saldırganın **iki şeritte de** en az üçte birlik kesimi çift
+  imzaya sürüklemesi gerekir.
+- **Bağımlılık değil, yankı.** Ağaç içi PoW, BFT ve PoA alanları ve isteyen
+  her dış zincir, merkez kontrol noktasını kendi bloğuna yazar ve kendi
+  kurallarıyla kesinleştirir. Her yankı kontrol noktasının kesinlik derecesini
+  yükseltir. Kesinlik hiçbir yankıyı beklemez.
+- **Aracısız bağlama.** Önerici alanların kesinlik kanıtlarını bloğa taşır,
+  kullanıcı kanıtı kendi işlemine ekleyebilir, hedef zincir merkezi kendisi
+  doğrular. Teminatlı aktarıcı isteğe bağlı bir hizmettir, zorunluluk değildir.
+  Köprü basımı bir şey yatırmadan önce `bridge_payload_hash(asset_id, amount)`
+  özetini yeniden türetir.
+- **Broad Universal Database (B.U.D.).** Her veri kendi kendini tanımlayan bir
+  nesneye, nesne düz metne, metin QR videoya, QR video yeniden özgün içeriğe
+  dönüşür. İçerik varsayılan olarak cihazınızda mühürlenir ve yalnızca sizin
+  seçtiğiniz kişilere açılır.
+- **Emanet yok.** Budlum hiçbir varlığı kasada tutmaz. Değer; doğrulanabilir
+  kilit, atomik takas veya uzak hesapla bağlanır.
+- **Kesinlikte hash imzaları.** A şeridi SHAKE-256 üzerinde durumlu bir hash
+  imzası olan BPQS-2 ile, B şeridi SHA-256 üzerinde LMS ile imzalar; kesinlik
+  iki ayrı hash ailesine dayanır. BLS toplamı ek bileşendir; kesinlikte kafes
+  imzası yoktur. <!-- claim:L-FINALITY-01 --> Hesaplar Ed25519 **ve**
+  ML-DSA-87 **ve** cihaz başına bir hash imzasıyla imzalar. <!-- claim:L-WALLET-01 -->
+  Bkz. `docs/pq/`.
 
-## İçindekiler
+## Bir blok nasıl kesinleşir
 
-- [Budlum neden var](#budlum-neden-var)
-- [Uzlaşma nasıl çalışır](#uzlaşma-nasıl-çalışır)
-- [Operatör senaryoları](#operatör-senaryoları-kod-örnekleri-ve-geçmiş-ölçüm)
-- [Depo yerleşimi](#depo-yerleşimi)
-- [Başlarken](#başlarken)
-- [Düğüm çalıştırma](#düğüm-çalıştırma)
-- [JSON-RPC](#json-rpc)
-- [Mühendislik standartları](#mühendislik-standartları)
-- [Güvenlik](#güvenlik)
-- [Proje durumu](#proje-durumu)
-- [Belgeler](#belgeler)
-- [Katkı](#katkı)
-- [Lisans](#lisans)
+| Durum | Anlam | Testnette olağan süre |
+|---|---|---|
+| `in_block` (blokta) | A şeridi önerdi, B şeridi kilitledi | 3 sn |
+| `final` (kesin) | İki şerit de kontrol noktasını imzaladı (LDF sertifikası) | yaklaşık 15 ile 30 sn |
+| derece | O kontrol noktasını kaç bağımsız konsensüsün yankıladığı: `dual` (LDF), `dual_family` (başka aileden bir yankıyla), `triple`, `triple_family` | BFT ve PoA yankısı yaklaşık 15 ile 30 sn daha; PoW onay derinliğinden sonra |
 
----
+Tek şeritli "kesin" yoktur. B şeridi kilitleyemezse bloklar `provisional`
+(geçici) işaretlenir: işlemler sürer, kesinlik durur, kesinlik isteyen
+işlemler bekler. Şerit dönünce bir yakalama kilidi geçici kesiti kapatır;
+sessiz kalan şeridin ağırlığı nisap dönene kadar erir.
 
-## Budlum neden var
+Değer doğuran veya bırakan, veri silen, anahtar bırakan işlemler ancak
+`final` durumunda yürürlüğe girer. Başka zincirlere yüksek tutarlı değer
+bırakmak ayrıca farklı bir konsensüs ailesinden yankı ister.
 
-| Sorun | Budlum'un yanıtı |
-| --- | --- |
-| **Parçalanma.** Binlerce yalıtılmış zincir; her birinin kendi kesinliği var, hiçbiri diğerininkini doğrulayamıyor. | *Herhangi* bir alanın kesinlik kanıtını doğrulayan ve sonucu tek bir küresel başlığa kaydeden bir uzlaşma katmanı. |
-| **Köprü riski.** Emanetçi ve çoklu imza köprüleri milyarlarca dolar kaybettirdi; arızalar neredeyse her zaman eksik doğrulamadan kaynaklandı, kırık kriptografiden değil. | Her mint işleminin sınırlı bir kanıtı yeniden hesapladığı ve alacak yazmadan önce yük özetini `(asset_id, amount)` değerlerinden yeniden türettiği bir `lock -> mint -> burn -> unlock` yaşam döngüsü. |
-| **Kuantum ufku.** Ed25519 ve ECDSA'nın, bugün başlatılan bir zincirin ömrü içinde kırılabilir olması bekleniyor. | Melez kesinlik: BLS12-381 toplu imzaların yanında kuantum sonrası bir şema (varsayılan ML-DSA-65 - FIPS 204 NIST nihai; eski Dilithium5 yalnızca göç için mevcut). <!-- claim:L-FINALITY-01 --> |
-| **Kullanıcı verisinin operatör emanetinde olması.** Depolaması, RPC'si ve çıkarımı tek bir şirkette sonlanan "merkeziyetsiz" ağlar. | Yönetici anahtarı yok, duraklatma kancası yok, beyaz liste yok. Depolama, RPC ve yapay zeka uç noktaları herhangi bir düğümde çalışır; katılım izinle değil, teminatla kapılanır. |
-| **Doğrulanamayan zincir dışı hesaplama.** Arkasında hiçbir şey olmadan olgu diye sunulan yapay zeka çıktısı. | Kayıtlı `require_execution_proof` modelleri için zincir, model mimarisi, ağırlık özeti ve gönderici bağlamına bağlı Plonky3 STARK yürütme kanıtları üreten ve doğrulayan ağaç içi zkVM (BudZero) ([durum ayrıntıları](docs/AI_VERIFICATION_STATUS.md)). |
+Her saatte bir (testnette 1.200 blok) **derin kilit** iki şeridin hash
+imzalarını kalıcı olarak saklar; her derin kilidi bir öncekinin kurulunun
+üçte birinden fazlası da imzalamak zorundadır. Hafif istemciler derin
+kilitleri izler, aradaki kontrol noktalarını istek üzerine doğrular. Sabit
+çapa anahtarı ve soğuk kurul yoktur: şeritlerin dışındaki hiçbir anahtar
+kesinlik veremez ya da geçmişi yeniden yazamaz. <!-- claim:L-FINALITY-01 -->
 
-**Veri egemenliği değişmezi.** Ağdaki hiçbir kritik işlev, Budlum ekibinin işlettiği bir
-servise bağlı değildir. Bu bir değer beyanı değil, test paketinin ve CI kapılarının
-zorladığı bir özelliktir; yönetici yolu ekleyen bir pull request bu kapılardan geçemez.
+## Mimari
 
----
+| Katman | İşi | Kod |
+|---|---|---|
+| Konsensüs Çekirdeği | İki şerit, kilitli blok, LDF sertifikası, derin kilit | `src/consensus/`, `src/chain/`, `src/core/`, `src/registry/`, `crates/bpqs/` |
+| Bağlama | Alanlar, kesinlik uyarlayıcıları, yankı, olgular, taşıma | `src/domain/`, `src/cross_domain/`, `src/object_layer/`, `src/unification/`, `src/settlement/` |
+| Yürütme | UEL, BudZero zkVM | `src/execution/`, `budzero/` |
+| Veri | Broad Universal Database | `src/bud/`, `crates/bud-codec/` |
+| Uygulama | BNS, SocialFi, Polen, yapay zekâ | `src/bns/`, `src/socialfi/`, `src/data_market/`, `src/ai/`, `src/ai_inference/` |
+| Erişim | RPC, geçit, CLI, SDK, cüzdan | `src/rpc/`, `src/bin/`, `crates/wallet-core/` |
 
-## Uzlaşma nasıl çalışır
+Her blok, modül kökü bütün modüllerin durumunu bağlayan tek bir
+`GlobalBlockHeader` (V12) taşır. Doğrulayıcı anahtarları bir PKCS#11
+imzalayıcısının arkasında durabilir. Şema için İngilizce README'ye bakın.
 
-```mermaid
-flowchart TB
-  subgraph Domains["Egemen alanlar, her biri kendi konsensüsünü korur"]
-    PoW["PoW alanı"]
-    PoS["PoS alanı"]
-    BFT["BFT alanı"]
-    ZKD["ZK alanı"]
-    PoA["Yalıtılmış PoA / KYC alanı"]
-  end
+## Broad Universal Database
 
-  subgraph Adapters["Kesinlik adaptörleri, kanıt doğrulama, güven yok"]
-    FA["Alan kesinlik adaptörleri<br/><code>src/domain/</code>"]
-    PA["PoA adaptörü<br/>(yalıtılmış, izinsiz kümeye sahtecilik yapamaz)"]
-  end
-
-  subgraph USL["Evrensel Uzlaşma Katmanı"]
-    CONS["Heterojen konsensüs motorları<br/><code>src/consensus/</code>"]
-    FIN["BLS + PQ kesinlik, kontrol noktaları<br/><code>src/chain/</code>"]
-    EXEC["Yürütücü + BudZKVM ana makinesi<br/><code>src/execution/</code>"]
-    REG["İzinsiz kayıt defteri<br/>teminat · kesinti · çözülme"]
-  end
-
-  PoW --> FA
-  PoS --> FA
-  BFT --> FA
-  ZKD --> FA
-  PoA --> PA
-  FA --> CONS
-  PA --> CONS
-  CONS --> FIN
-  FIN --> EXEC
-  EXEC --> REG
-
-  FIN --> GBH["GlobalBlockHeader<br/>tek uzlaşma kaydı"]
-  GBH --> BR["Alanlar arası köprü<br/>lock · mint · burn · unlock"]
-  GBH --> ST["B.U.D. depolama<br/>içerik adresleme · anlaşmalar · meydan okumalar"]
-  GBH --> ZK["BudZero zkVM<br/>STARK yürütme kanıtları"]
-  GBH --> AI["AI inference layer yapay zeka katmanı<br/>model kaydı · hesaplama teminatı"]
+```text
+içerik ⇄ nesne (BOF-1) ⇄ metin ⇄ kareler ⇄ QR video ⇄ içerik
 ```
 
-Bir alan kesinlik kanıtı sunar. Eşleşen adaptör bu kanıtı o alanın kendi kurallarına göre
-doğrular; bir PoA alanının kanıtının izinsiz kümede geçerli olması yapısal olarak
-engellenmiştir ve KYC'li bir alanı açık bir alanın yanında barındırmayı güvenli kılan
-sınır tam olarak budur. Doğrulandıktan sonra taahhüt `GlobalBlockHeader` içine girer ve
-alt sistemlerin her biri (köprü, depolama, zkVM, yapay zeka) uzlaşmayı bir alana doğrudan
-güvenerek değil, o tek kayıttan okur.
-
-### Diyagramlar nerede
-
-[**ARCHITECTURE.md**](docs/ARCHITECTURE.md) bu ağacın başvuru atlasıdır: yürütücü boru
-hattını, köprü doğrulamasını, EVM makbuz ve MPT yolunu, anlık görüntü güven sınırını, STARK
-kanıt yaşam döngüsünü, yönetişim ve tokenomi durum makinelerini kapsayan 80 Mermaid
-diyagramı içerir. [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) ise BudZKVM ISA'sını,
-sanal makinesini, kanıtlayıcısını ve doğrulayıcısını ayrıca ele alır, çünkü BudZero kendi
-çalışma alanıdır.
-
-İkisi de önce kod haritası, sonra tasarım belgesidir. Bir diyagram ile kod çelişirse
-olgu koddur, diyagram ise hatadır.
-
----
-
-## Operatör senaryoları (kod örnekleri ve geçmiş ölçüm)
-
-Aşağıdaki yollar depodaki kodu anlatır; herkese açık ağ provası değildir.
-Depolama karşılaştırması geçmiş bir CI işine atıfta bulunur; B.U.D. 3.0'ın
-güncel ölçümü veya açılış kapısı kanıtı değildir. Diğer örnekler yeni bir
-performans ölçümü içermez.
-
-1. **Kanonik kanıt rölesi.** `bud-cli relay` önce iki kanonik kontrol programını
-   (private-transfer, syscall-context) sabitlenmiş işlenen değerlerden satır
-   satır yeniden türetir ve hesaplanan Keccak-256'yı pin tablosuyla
-   karşılaştırır: kaymış bir derleyici, kanıta dokunmadan önce koşumu reddeder.
-   İmzalı `relay_report.json` sonra diskten okunarak doğrulanır: JSON'un
-   biçimli hâli ayrıştırılmış kopyadan yeniden üretilip bayt bayt
-   karşılaştırılır, kanıt parmak izi yüklenen zarftan yeniden türetilir ve
-   `--payload-out` imzanın kapsadığı baytların tamını yazar; izleyici düzeni
-   yeniden yazmadan onları yeniden hash'leyebilir. `--verified-at <unix>` saati
-   sabitler ve yeniden koşum imzayı bayt-bayt üretir.
-2. **AI inference layer derecelendirme döngüsü.** `ai-ops tune data.jsonl` veri seti
-   etiketini (hedef model, örnek sayısı) doğrular, müfredatın derecelendirme
-   seti özetini plana iliştirip bağı kontrol eder; `ai-ops eval data.jsonl
-   responses.jsonl [MIN_SCORE]` altın kuralları boş yanıtta geçen bir
-   müfredatı reddeder, üretilen yanıtları altın kurallarla derecelendirir ve
-   rapor eşiği geçmezse sıfır olmayan çıkışla döner. Cihaz tarafında
-   `ai-serve`, yerleşim planı operatörün `disk_budget_bytes` payından
-   fazlasını diskten akıtan köprüyü, akış politikası bir şeye karar
-   vermeden önce reddeder.
-3. **Depolama verimi.** `cargo bench --bench ratio_rayon`, QR yük paketleyicisini
-   96 x 65536 B'lik bir gövde üzerinde ölçer (6291456 B giriş, 7 tekrar, en
-   hızlısı bildirilir): seri 39.7 MB/s (158352 us), rayon havuzu 97.5 MB/s
-   (64539 us), hızlanma 2.45x. İki yolun paketli çıktıları bayt bayt
-   karşılaştırılır; uyuşmazlık sıfır olmayan çıkışla biter. CI'da
-   `usl@967acce4c` head'inde ölçüldü (`Timing-Safe Regression` işi,
-   `Ratio rayon vs serial throughput` adımı, 2026-08-30T06:18:49Z).
-
-## Depo yerleşimi
-
-Bu depo yığının tamamıdır. Aşağıdaki katmanlar ayrı bağımlılıklar değil, **ağaç içidir**;
-dolayısıyla sistemin tamamı tek bir ağaç olarak derlenir, test edilir ve dağıtılır.
-
-### Evrensel Uzlaşma Katmanı çekirdeği: [`src/`](src)
-
-| Yol | Rol |
-| --- | --- |
-| [`src/consensus/`](src/consensus) | PoW · PoS · PoA · BFT motorları, blok boyutu ve reorg derinliği sınırları |
-| [`src/chain/`](src/chain) | Blok zinciri, BLS/QC kesinliği, kontrol noktaları, anlık görüntüler |
-| [`src/domain/`](src/domain) | Alan kayıt defteri ve alan başına kesinlik adaptörleri |
-| [`src/cross_domain/`](src/cross_domain) | Köprü yaşam döngüsü, alanlar arası mesajlar, tekrar koruması |
-| [`src/execution/`](src/execution) | İşlem yürütücüsü ve BudZKVM ana makinesi |
-| [`src/registry/`](src/registry) | İzinsiz teminat kayıt defteri (doğrulayıcı · denetleyici · aktarıcı · depolama) ve kesinti |
-| [`src/core/`](src/core) | Hesaplar, bloklar, işlemler, zincir yapılandırması, genesis |
-| [`src/mempool/`](src/mempool) | Kabul denetimi ve imza öncesi ucuz reddetme |
-| [`src/network/`](src/network) | libp2p yığını, tel protokolü, eş puanlama ve yasaklar |
-| [`src/crypto/`](src/crypto) | Ed25519, BLS12-381, Dilithium / ML-DSA, PKCS#11 |
-| [`src/rpc/`](src/rpc) | JSON-RPC: ayrık genel/operatör dinleyicileri, kimlik doğrulama, IP başına kota, CORS |
-| [`src/tokenomics/`](src/tokenomics) | `$BUD` arzı, yakım takvimi, hak ediş, doğrulayıcı ödülleri |
-
-### Birleştirilebilir katmanlar
-
-| Katman | Bu depoda | Ne olduğu |
-| --- | --- | --- |
-| **BudZero** | [`budzero/`](budzero), [README](budzero/README.md) | ZK yerlisi sanal makine: belirlenimli ISA, gaz ölçümlü VM, derleyici ve bir Plonky3 STARK kanıtlayıcı/doğrulayıcı |
-| **B.U.D. 3.0** | [`src/storage/bud3/`](src/storage/bud3) · [`src/storage/`](src/storage) | Broad Universal Database 3.0: kendi kendini doğrulayan BOF-1 nesne deposu, RaptorQ çeşme parçaları, belirlenimli sıkıştırma, Merkle saklama kanıtları ve erişim kademeli şifreleme |
-| **AI inference layer** | [`src/ai_inference/`](src/ai_inference) | Kapalı devre yapay zeka katmanı: model kayıt defteri, operatör hesaplama teminatı, çaba kademeleri, Pollen ile kapılanan veri erişimi, algı beyanları (V3), SocialFi çıktı köprüsü. Zincir dışı çalışma alanı: [`crates/ai-inference/`](crates/ai-inference) |
-| **Pollen** | [`src/pollen/`](src/pollen) | Rıza ile kapılanan veri pazarı, izinler, şifreleme ve yapay zeka katmanının geçmek zorunda olduğu kapı |
-| **BNS** | [`src/bns/`](src/bns) | `.bud` adlandırması: kayıt, alt alanlar, içerik ve depolama kayıtları |
-| **Wallet Core** | [`crates/wallet-core/`](crates/wallet-core), [README](crates/wallet-core/README.md) | BIP39 + SLIP-0010 Ed25519 türetimi ve işlem imzalama. Bir cüzdandır, aktarıcı değildir |
-
-### Destek ağaçları
-
-| Yol | İçerik |
-| --- | --- |
-| [`crates/`](crates) | Bağımsız çalışma alanları: wallet-core, budlum-explorer, ai_inference, note-packing |
-| [`docs/`](docs) | Başvuru belgeleri: ARCHITECTURE, SPECIFICATION, SECURITY, CONTRIBUTING, NOTICE |
-| [`config/`](config) | Devnet / testnet / mainnet profilleri ve genesis şablonları |
-| [`xtask/gates/`](xtask/gates) | CI kapıları; her biri kendi kendini sınar ([Mühendislik standartları](#mühendislik-standartları)) |
-| [`kani/`](kani) · [`fuzz/`](fuzz) | Model denetleme koşum takımları ve fuzz hedefleri ([fuzz README](fuzz/README.md)) |
-| [`benches/`](benches) | İmza doğrulama, Merkle ve tek düğüm verim ölçümleri |
-| [`ops/`](ops) | systemd birimi, Prometheus yapılandırması, yedekleme/geri yükleme tatbikatı |
-| [`proto/`](proto) | Protobuf tel şemaları |
-| [`supply-chain/`](supply-chain) | `cargo-vet` denetim kayıtları |
-
-### Kökte kalan dosyalar
-
-| Dosya | Neden kökte kalıyor |
-| --- | --- |
-| `Cargo.toml` · `Cargo.lock` · `build.rs` | Cargo paket kökü: çekirdek crate, ölçümleri ve yol bağımlılıkları (`budzero/*`, `crates/*`) buradan çözülür |
-| `rust-toolchain.toml` | rustup çalışma dizininden yukarı yürür ve dosyayı burada bulmak zorundadır |
-| `buf.yaml` | Protobuf çalışma alanı kökü, `proto/` ile eşleşir (Repo Lint kapısı `buf`u kökten çalıştırır) |
-| `flake.nix` · `flake.lock` | Nix flake keşfi yalnızca kökte olur |
-| `README.md` | GitHub depo ana sayfasını kökteki README'den oluşturur |
-| `LICENSE.md` | GitHub lisans tespiti, `cargo-deny` ve `license-consistency` kapısı dosyayı kökten okur |
-| `.gitignore` · `.gitleaks.toml` | Git ve gitleaks yapılandırmaları kökten çözer |
-
-Konteyner ve lisans bildirim dosyaları ağaç içine taşındı: `ops/Dockerfile`,
-`ops/docker-compose*.yml` (derleme bağlamı kökte kalır), `docs/NOTICE`.
-
-### İlgili depolar
-
-| Depo | Amaç |
-| --- | --- |
-| [budlum-xyz/budlum.com](https://github.com/budlum-xyz/budlum.com) | Proje web sitesi |
-| [budlum-xyz/budlum.xyz](https://github.com/budlum-xyz/budlum.xyz) | Marka ve tasarım sistemi |
-
----
+- **Metin bir tarif değildir.** Verinin kendisidir, düz metin olarak yazılmış
+  hâlidir. İçeriğe dönmek için yalnızca açık ve belirlenimci algoritmalar
+  gerekir.
+- **Saklanan şey** nesnenin simgeleridir; doğrulayıcılara öyle dağıtılır ki
+  tutucuların üçte birinden azı kaybolsa da veri kaybolmaz. Metin ve QR video
+  istek anında türetilir, hiçbir yerde saklanmaz.
+- **Varsayılan mühürlüdür.** Zincir yalnızca şifreli nesnenin özetini görür.
+  Bir kişiyle, bir bağlantıyla, bir grupla, tek seferlik, Polen'de satışla
+  paylaşabilir veya herkese açabilirsiniz.
+- **Silme gerçektir.** NFT yakılınca veri silinir. Başka içerik ona göre fark
+  olarak saklanıyorsa önce bir halef seçilir; eski hâl yalnızca zkVM soy
+  kanıtı olarak kalır.
 
 ## Başlarken
 
-### Ön koşullar
-
-- **Rust 1.97.1**: [`rust-toolchain.toml`](rust-toolchain.toml) içinde sabitlenmiştir; `rustup` bunu kendiliğinden seçer
-- **protoc** (Protocol Buffers derleyicisi): `apt install protobuf-compiler` veya `brew install protobuf`
-- İsteğe bağlı: [Nix](https://nixos.org), `nix develop` tüm araç zincirini [`flake.nix`](flake.nix) dosyasından kurar
-
-### Derleme ve test
+Önkoşullar: Rust (`rust-toolchain.toml` içinde sabit), `protoc`.
 
 ```bash
 git clone https://github.com/budlum-xyz/budlum.git
 cd budlum
-
-cargo build --release              # cekirdek dugum
-cargo test --lib                   # cekirdek test paketi
-
-# BudZero / BudZKVM kendi çalışma alanıdır
+cargo build --release
+cargo test --lib
 cargo test --manifest-path budzero/Cargo.toml --workspace
 ```
 
-Bir pull request açmadan önce CI'ın çalıştırdığı denetimlerin aynısını çalıştırın:
+### Testnete katıl
 
 ```bash
-cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push   # fmt + clippy, sabitlenmis arac zinciri
+budlum-core --config config/testnet.toml
 ```
 
-### Derleme özellikleri
+| Hizmet | Adres |
+|---|---|
+| P2P tohum | `/dns4/seed1.<TESTNET_DOMAIN>/tcp/5001/p2p/<peer id>` |
+| JSON-RPC | `https://rpc.<TESTNET_DOMAIN>` |
+| Musluk | `https://faucet.<TESTNET_DOMAIN>` |
+| Gezgin API | `https://explorer-api.<TESTNET_DOMAIN>` |
 
-| Özellik | Varsayılan | Etki |
-| --- | --- | --- |
-| `pq-ml-dsa` | Açık | FIPS 204 ML-DSA (NIST nihai) - ML-DSA-65 doğrulayıcı imzaları (`ml-dsa`). Şema genesis içine yazılır; derlemesi zincirle çelişen bir düğüm başlamayı reddeder |
-| `p2p-mdns` | - | Yalnızca devnet için yerel eş keşfi. mDNS uyarıları erişilemez kalsın diye sürüm derlemelerinden bilerek çıkarılmıştır |
+`<TESTNET_DOMAIN>` lansmanda işletmecilerce yayımlanır. Testnet çok cihazlı
+bir ağdır: her şeritte en az sekiz doğrulayıcı ve yankı alanlarının kendi
+işletmecileri. Tek cihaz kipi yoktur; Garden da birden çok cihaz ister.
 
-`cargo build --all-features` komutunun **başarılması beklenir**: pq-dilithium, birbirini
-dışlayan ikiliyle birlikte çıktı (304cfe8); kalan arka uçlar birlikte yaşar. CI'nın özellik
-kanaryası (`cargo check --all-features`) bir özellik kombinasyonu bozulduğunda derlemeyi
-düşürür; böylece koruma sessizce çürüyemez.
-
----
-
-## Düğüm çalıştırma
-
-### Devnet, tek düğüm
+### Cüzdan, bakiye, ilk işlem
 
 ```bash
-cargo run --release -- --network devnet
+bud wallet create --key-file ./secrets/wallet.json
+bud faucet request --url https://faucet.<TESTNET_DOMAIN> --address <adresiniz>
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 tx send \
+  --key-file ./secrets/wallet.json --to <alıcı> --amount 1000000
 ```
 
-### Devnet, dört düğüm + Prometheus
+Yeni cüzdan bir hesap politikası kurar: Ed25519, ML-DSA-87 ve bu cihaza ait
+bir hash imzası anahtarı; politikayı yalnızca SLH-DSA kök anahtarı değiştirir.
+Her yeni cihaz (`bud wallet device add`) kendi hash imzası anahtarını ekler.
+24 sözcük, kök anahtar dahil hesabın bütün anahtarlarını türetir: onları
+çevrimdışı ve her cihazdan ayrı tutun. <!-- claim:L-WALLET-01 -->
+
+`--signing-chain-id` her imzalama komutunda zorunludur: `45260` ana ağ,
+`45261` testnet, `45262` geliştirme ağı. 1 BUD = 1.000.000 birim.
+
+### İçerik sakla ve aç
 
 ```bash
-docker compose -f ops/docker-compose.yml up   # bkz. ops/docker-compose.yml
-cargo run --manifest-path xtask/tools/Cargo.toml -- devnet-multinode-smoke
+K="--key-file ./secrets/wallet.json"
+bud storage put $K ./foto.jpg                   # varsayılan mühürlü
+bud storage put $K ./yazi.txt --public --mint   # açık, NFT olarak basılır
+bud storage text $K <taahhüt> --bof             # nesnenin düz metni
+bud storage qr $K <taahhüt> --out-dir ./qr      # QR video, kare başına bir PNG
+bud storage qr $K <taahhüt> --play ./qr --out ./foto.jpg
+bud storage get $K <taahhüt> --out ./foto.jpg
+bud storage grant $K <taahhüt> --to <alma anahtarı> --once
+bud storage delete $K <taahhüt>
 ```
 
-### Profilden çalıştırma
+## Roller
 
-```bash
-cargo run --release -- --config config/devnet.toml
-```
+| Rol | İşi | Asgari teminat |
+|---|---|---|
+| Doğrulayıcı (A şeridi) | Merkez bloğu önerir, kontrol noktasına oy verir, B.U.D. paylarını emanette tutar | 1.000 BUD |
+| İş şeridi doğrulayıcısı (B şeridi) | Gecikme merdivenini yürütür, merkez bloklarını kilitler, kontrol noktalarını tasdik eder, ispat işi üretir | 1.000 BUD |
+| Alan üreticisi | Ağaç içi alanın bloklarını üretir, merkez yankısını yazar (`budlum-domain-producer`) | alana göre |
+| Anahtar Bırakma Kurulu üyesi | Tek kullanımlık, çevrimdışı satış ve zaman kilitli izinler için anahtar payı tutar; iki şeritten seçilir | doğrulayıcı teminatı |
+| Kanıtlayıcı | BudZero kanıtı üretir | `docs/` |
+| Aktarıcı | Kullanıcılar ve niyetler için isteğe bağlı kolaylık hizmeti | teminatlı |
 
-Profiller [`config/`](config) altında yaşar: [`devnet.toml`](config/devnet.toml),
-[`testnet.toml`](config/testnet.toml), [`archive.toml`](config/archive.toml) ve
-[`mainnet.toml`](config/mainnet.toml) tören şablonu. Ana ağ genesis'i
-**başlatılamaz bir şablondur**: önyükleme eşleri, DNS tohumları ve tahsisler yer
-tutucudur ve kapalı biçimde başarısız olan bir koruma bunları reddeder. Böylece kimse
-bir tören dosyasına karşı yanlışlıkla "ana ağ" başlatamaz.
-
-### Testnet
-
-Testnet profilinin zincir kimliği `45261`, ağ imzası `BDLT`'dir. Bu yapılandırma,
-herkese açık bir ağın açıldığının **kanıtı değildir**. İşletmecilerin önce
-açılış kapısını (kanıt kaydı operatör çalışma deposunda tutulur), genesis törenini ve uç nokta
-kurulumunu tamamlaması gerekir. Yerel prova için:
-
-- **Cüzdan oluşturun:** `bud wallet create --key-file ./secrets/wallet.json`
-  (ML-DSA-87, 24 kelime; bir parola seçin).
-- **BUD istemeden önce musluk istemcisini derleyip çalışan düğümde sınayın:**
-  yapılandırılmış aktarım 100 BUD'dur. Kaynak kodda yer alan yerel komut:
-  `budlum-faucet request --url http://127.0.0.1:28600 --address
-  0x<64-onaltılık-karakter-adres>`. İstemci önce hesap işi sorgusunu alıp
-  çözmelidir; yalnız adres içeren POST geçerli bir katılım yöntemi değildir.
-  Yayımlanmış genel musluk adresi yoktur; bkz. [ön koşullar](docs/TESTNET.md#use-the-testnet).
-- **Doğrulayıcı olun:** Önce anahtar oluşturun, sonra yeterli teminat ve ücret
-  ile `bud --rpc-url http://127.0.0.1:28545 --signing-chain-id 45261 validator
-  join --key-file ./secrets/testnet-validator.key --stake-bud 1000` çalıştırın;
-  bkz. [doğrulayıcı kılavuzu](docs/VALIDATOR_GUIDE.md).
-- **Delegasyon:** `bud delegate --key-file ./secrets/wallet.json --validator
-  0x<doğrulayıcı-adresi> --amount-bud <tutar>` komutuna imza zinciri kimliğini
-  ekleyin; bkz. [delegasyon kılavuzu](docs/DELEGATION.md).
-- **Düğüm:** `budlum-core --config config/testnet.toml` komutundan önce anahtar,
-  eş ve genesis dosyalarını [işletmeci notlarına](docs/TESTNET.md) göre kurun.
-
-İmza atan her komut, tekrar alanını `--signing-chain-id 45261` ile adlandırır (`45260` ana
-ağ, `45262` devnet). Bu bayrağın varsayılanı yoktur ve düğümün `bud_chainId` yanıtı yalnızca
-onunla karşılaştırılır: bir tohum her ağda aynı adresi kontrol ettiği için zincir kimliğini
-düğüm seçseydi imzanızın hangi ağda geçerli olacağını da düğüm seçmiş olurdu.
-
-Uç noktalar, parametreler ve yerel prova için [docs/TESTNET.md](docs/TESTNET.md); ana ağ öncesi
-kapılar için [docs/MAINNET_READINESS.md](docs/MAINNET_READINESS.md).
-
-### Düğüm rolleri
-
-`--role` bir düğümün hangi profille çalışacağını seçer: `validator`, `sentry`, `seed`,
-`rpc`, `archive` veya `relayer`. Her birinin maruz kalma yüzeyi ve gerekli garanti kümesi
-farklıdır; bkz. [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md). `relayer` düğüm içi
-zincirler arası aktarım işçisini çalıştırır (doğrulayıcılar da çalıştırır), tam depolama
-tutar ve hiçbir açık dinleyici açmaz.
-
-> [!IMPORTANT]
-> **Ana ağ doğrulayıcıları PKCS#11 üzerinden imzalamak zorundadır.** Diske dayalı
-> `ValidatorKeys`, yani bir dosyada duran BLS ve ML-DSA anahtar malzemesi, ana ağ
-> profilinde reddedilir. Bu bir tavsiye değildir; düğüm başlamayı reddeder.
-
-### İşletme
-
-Ölçümler Prometheus biçiminde sunulur (varsayılan `:9090`; toplama yapılandırması
-[`ops/prometheus.yml`](ops/prometheus.yml) içinde). Bir systemd birimi
-[`ops/budlum-core.service`](ops/budlum-core.service) altında verilmiştir ve
-`cargo run --manifest-path xtask/tools/Cargo.toml -- backup-drill` anlık görüntü
-yedekleme/geri yükleme yolunu uçtan uca çalıştırır (`SOURCE_DB` ve `BACKUP_DIR`
-değişkenlerini ayarlayın): ihtiyacınız olmadan önce çalıştırın.
-
----
+Bir adres tek şeritte çalışır; şeridini yalnız dönem sınırında değiştirir.
+Bkz. `docs/TESTNET.md`, `docs/VALIDATOR_GUIDE.md`, `docs/BUD.md`.
 
 ## JSON-RPC
 
-Düğüm, `bud_` ad alanlı bir JSON-RPC API'sini **iki ayrı dinleyici** üzerinden sunar:
-genel olan (zincir okumaları, işlem gönderimi) ve geri döngüye bağlı operatör olanı
-(düğüm denetimi, anahtar işlemleri, eş yönetimi). Bunları ayırmak, açığa çıkmış bir
-genel portun, işleyicinin nasıl yazıldığından bağımsız olarak bir operatör metoduna
-ulaşamaması demektir.
-
 ```bash
-curl -s -X POST http://127.0.0.1:8545 \
+curl -s -X POST http://127.0.0.1:18545 \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"bud_getStatus","params":[]}'
 ```
 
-API; zincir ve hesap durumunu, blokları, işlemleri ve makbuzları, doğrulayıcı kümesini ve
-kesinti geçmişini, alan taahhütlerini ve uzlaşma bilgisini, köprü yaşam döngüsünü, BNS
-çözümlemesini, Pollen pazarını, yapay zeka çıkarım yaşam döngüsünü ve düğüm sağlığını
-kapsar. Dinleyici başına kimlik doğrulama gereksinimleriyle birlikte tam metot listesi
-[SPECIFICATION.md bölüm 3.3](docs/SPECIFICATION.md) içindedir.
+Yöntem aileleri ve Ethereum, Solana, Aptos karşılıkları `docs/RPC_COMPAT.md`
+içindedir. İşlem makbuzu (`bud_getTransactionReceipt`) `finality` alanında
+`in_block` (B şeridi bloğu henüz kilitlemediyse `provisional` ile) ya da
+`final` bildirir; kesinleşince `grade` alanı dolar. Makinece okunur arayüz
+`docs/openrpc.json` dosyasıdır (OpenRPC, yöntem bildirimlerinden üretilir);
+düğüm `rpc.discover` çağrısına aynı belgeyle yanıt verir.
 
-Aynı ağaçta asgari bir CLI istemcisi de bulunur:
+## Mühendislik ölçütleri
+
+Bu dosyadaki her iddianın arkasında `xtask/gates/` içinde bir geçit ve bir CI
+koşusu vardır. Bir yetenek cümlesi, geçidi yeşil olmadan bu dosyaya girmez.
 
 ```bash
-cargo run --bin bud -- query balance <adres>
-cargo run --bin bud -- query block latest
-cargo run --bin bud -- --signing-chain-id 45261 tx send --to <adres> --amount <n> --priv-key <hex-tohum>
+cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push
 ```
-
-Imza atan her komut `--signing-chain-id` alir (`45260` mainnet, `45261` testnet, `45262`
-devnet). Imzanin tasidigi tekrar-oynatma alaninin tek kaynagi budur: dugumun
-`bud_chainId` yaniti bu degerle karsilastirilir ve uyusmazlik imza harcanmadan once
-reddedilir; cunku bir tohum her agda ayni adresi kontrol eder ve zincir kimligini secen
-bir dugum, isleminizin nerede gecerli olacagini secmis olur.
-
----
-
-## Mühendislik standartları
-
-Budlum'un CI'ı bir formalite değildir; projenin güven yerine kullandığı mekanizmadır.
-Her pull request; çekirdek derleme, BudZero, belirlenimlilik, güvenlik denetimi, tedarik
-zinciri, fuzzing, Miri, semver ve daha fazlası için ayrılmış iş akışlarında tüm kapı
-kümesini çalıştırır.
-
-**Kapıların olağanın ötesinde zorladıkları:**
-
-- **`fmt` ve `-D warnings` ile `clippy`**, sabitlenmiş 1.97.1 araç zincirine karşı; ayrıca
-  ayrı bir pedantic/nursery **cırcırı**: uyarı sayısının depoda kayıtlı bir taban çizgisi
-  vardır ve yalnızca azalabilir. Bir koşuyu geçirmek için taban çizgisini yükseltmek
-  düzeltme değil, kusur sayılır.
-- **Belirlenimlilik.** Durum kökleri ve blok özetleri yeniden üretilebilir olmak
-  zorundadır. Ayrı bir kapı, hiçbir özet fonksiyonunun sırasız bir koleksiyonu
-  gezmediğini kanıtlar; durum kökü yolundaki bir `HashMap`, iki düğümün anlaşmazlığa
-  düşmesini bekleyen bir zincir durmasıdır ve kapı bunu inceleme anında yakalar.
-- **Rozet denetimi.** CI'da rozet kapısı test sayısını o koşunun çıktısıyla,
-  Rust sürümünü `rust-toolchain.toml` ile, lisansı `Cargo.toml` ile ve CI
-  rozetini dal ve olay filtresiyle karşılaştırır. Bu sayfadaki sabit sayı,
-  güncel testnet CI sonucunun veya açılış onayının kanıtı değildir.
-- **Testler gerçekten test olmalıdır.** Bir kapının zorunlu ilan ettiği her ad, gerçekten
-  `#[test]` taşıyıp taşımadığına karşı denetlenir; aksi halde sessizce var olmayı bırakmış
-  zorunlu bir test sonsuza dek geçerdi.
-- **Biçimsel yöntemler.** [Kani](kani) aritmetik değişmezleri model denetler; `cargo fuzz`
-  hedefleri tel serisizleştirmesini kapsar; Miri paketi tanımsız davranış tespiti altında
-  çalıştırır.
-- **Tedarik zinciri.** `cargo-deny`, `cargo-audit`, `cargo-vet`, `osv-scanner`, Grype, SBOM
-  üretimi, iş akışlarının kendisi üzerinde `zizmor` ve `actionlint`. Eylemler SHA ile
-  sabitlenmiştir; tek git bağımlılığı tam revizyonla sabitlenmiş, gerekçesi ağaç içine
-  kaydedilmiş ve **yamanın kendisi vendor edilmiş kaynakta doğrulanmıştır**, çünkü bir git
-  bağımlılığındaki sürüm numarası bir addır, kanıt değil.
-
-**Geri kalanı anlamlı kılan iki kural:**
-
-1. **Hiçbir kapı boş olamaz.** Her kapı bir `--self-test` uygular: gerçek bir ihlal
-   enjekte eder ve kapı bunu yakalamazsa başarısız olur. Başarısız olabildiğini
-   kanıtlayamayan bir kapı, kapı değildir; CI kanaryayı denetimin yanında çalıştırır.
-2. **Hiçbir kapı öksüz olamaz.** Hiçbir iş akışının çağırmadığı bir kapı derlemeyi adıyla
-   düşürür. Ya bağlanır ya silinir; sayı şişirerek ağaçta oturmasına izin verilmez.
-
-Bastırmalar iş akışının parçası değildir. `#[allow(...)]`, `#[ignore]`, `|| true` ve taban
-çizgisi şişirme, yeşil bir derlemenin anlamını yitirmesinin yollarıdır ve burada hiçbiri
-düzeltme olarak kabul edilmez.
-
----
 
 ## Güvenlik
 
-Güvenlik açıklarını **özel olarak** bildirin: bkz. [SECURITY.md](docs/SECURITY.md).
-Konsensüs güvenliğini, yürütme belirlenimliliğini, ağı, depolama bütünlüğünü, kriptografiyi
-veya doğrulayıcı anahtar işlemesini etkileyen hiçbir şey için lütfen herkese açık bir konu
-açmayın.
-
-Sertleştirme süreklidir ve düşmancadır. Bugün kodda zorlanan şeylerden bir örnek:
-
-- **Köprü.** Bir mint işlemi `bridge_payload_hash(asset_id, amount)` değerini yeniden
-  türetir ve eşleşen bir `Locked` durumu ile sınırlı, yeniden hesaplanmış bir kanıt ister.
-  Sekiz haneli birkaç köprü kaybının arkasındaki sınıf olan kaynak tutarı karışıklığı,
-  gelenekle değil yapısal olarak reddedilir.
-- **Konsensüs sınırları.** Reorg derinliği, blok boyutu ve kesinleşmiş kontrol noktası
-  çakışmasının her biri, katmanları birbirine bağlayan derleme zamanı bir doğrulamayla
-  tek bir sabit tarafından zorlanır; böylece çatal seçimi ile durum makinesi farklı
-  sınırlar uygulayamaz.
-- **Canlılık ve kesinti.** Hapsedilmiş bir doğrulayıcı, imzalaması yasak olan bloklar için
-  kesinti süresi biriktirmeyi durdurur ve her canlılık yolunun aynı doğrulayıcı kümesini
-  gördüğü doğrulanır.
-- **Anahtarlar.** BLS anahtar çifti yüklemesi G2 kodlamasını ve `pk = g·sk` eşitliğini
-  doğrular. Ana ağ doğrulayıcı imzalaması yalnızca PKCS#11 iledir. İmza doğrulama
-  fonksiyonları gerçek çağrı yerleri için denetlenir, çünkü doğru ama çağrılmayan bir
-  `verify_*` hiçbir şey zorlamaz.
-- **RPC.** Genel kimlik doğrulama, sabit zamanlı bir API anahtarı karşılaştırması, IP
-  başına kotalar ve açık bir CORS izin listesiyle kapalı biçimde başarısız olur.
-- **Varsayılan olarak kapalı başarısızlık.** Bir garantinin henüz kanıtlanamadığı yerde,
-  yani çıkarım kanıtı doğrulaması ve üretim derinliğinde BudZKVM `VerifyMerkle`: yol
-  iyimser biçimde açık bırakılmaz, **devre dışı bırakılır**. Bunların listesi örtük
-  bırakılmak yerine [docs/](docs) altındadır.
-
-**Hiçbir harici denetim yapılmamıştır.** Yukarıdakilerin hiçbiri bunun yerine geçmez ve bu
-depoda hiçbir yerde "denetlenmiş" iddiası yapılmaz.
-
----
-
-## Proje durumu
-
-**Kuantum güvenliği, güncel basamak (İ-0):** Budlum kuantum tehdidine eksiksiz bir planla yaklaşır. Her katmanın tanımlı bir çözümü, ölçütü ve tamamlanma kapısı vardır. Budlum cüzdan çekirdeği bugün NIST FIPS 204 ML-DSA-87 ile imza atar. <!-- claim:S-I0 -->
-İddiaların kaydı, her birinin kanıtı ve hangi basamağı gerektirdiği [`docs/pq/CLAIMS.md`](docs/pq/CLAIMS.md) dosyasındadır; yalnızca ulaşılan basamağın cümlesi kullanılır.
-
-**Depoda bulunan uygulamalar ve testler, herkese açık testnet onayı değil:**
-PoW/PoS/PoA/BFT motorları, melez kesinlik <!-- claim:L-FINALITY-01 -->, domain
-bağdaştırıcıları, köprü kodu, teminat kaydı, BudZero kanıtlayıcısı, B.U.D.
-depolama modülleri, BNS, pazar ve SocialFi modülleri, EVM zincir bağdaştırıcısı,
-tokenomi ve anlık görüntüler depoda bulunur. Kodun varlığı; köprünün, birleşik
-B.U.D. 3.0 üretim yolunun, ortamlar arası yürütmenin veya fiziksel cihazlarla
-testnet provasının geçtiği anlamına **gelmez**. Gereken kanıtlar için
-açılış kapısı kaydına (operatör çalışma deposunda tutulur) bakın.
-
-**Bilerek etkinleştirilmemiş ve bu durum değişirse kırılan testlerle sabitlenmiş:** zincir
-üstü yapay zeka çıkarım kanıtı *doğrulaması* ([durum](docs/AI_VERIFICATION_STATUS.md)) ·
-üretim derinliğinde BudZKVM `VerifyMerkle` · BNS yenileme ve transferi (hiçbir işlem türü
-bunlara ulaşmıyor) · çözücü ekonomisi modülü.
-
-**İddia edilmeyen:** protokolün TLA+ ile biçimsel doğrulaması · eksiksiz bir ZK gizlilik
-katmanı · tam zincir üstü yapay zeka yürütmesi · Ed25519 PKCS#11 ötesinde satıcı yerlisi
-BLS/PQ HSM desteği · harici bir güvenlik denetimi · başlatılmış bir ana ağ.
-
-Ayrım önemlidir: ikinci grup, var olan ve bilerek kapatılmış, kapının başında bekleyen
-başarısız bir testi olan koddur. Üçüncü grup ise yapılmamış iştir ve bu sayfa aksini ima
-etmeyecektir.
-
----
-
-## Belgeler
-
-| Belge | Kapsamı |
-| --- | --- |
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Başvuru atlası: sistem, güven sınırı, köprü, EVM doğrulama, anlık görüntü, STARK, yönetişim ve tokenomiyi kapsayan 80 diyagram |
-| [SPECIFICATION.md](docs/SPECIFICATION.md) | Protokol belirtimi: konsensüs, doğrulayıcı ekonomisi, ağ protokolü, BLS kesinliği, JSON-RPC yüzeyi, anlık görüntü biçimi |
-| [SECURITY.md](docs/SECURITY.md) | Açıklama politikası, desteklenen sürümler, bir raporda nelerin bulunması gerektiği |
-| [CONTRIBUTING.md](docs/CONTRIBUTING.md) | Geliştirme kurulumu, PR beklentileri, konsensüs ve yürütme değişiklikleri için kurallar |
-| [CODE_OF_CONDUCT.md](docs/CODE_OF_CONDUCT.md) | Topluluk beklentileri |
-| [docs/VALIDATOR_ROLES.md](docs/VALIDATOR_ROLES.md) | Düğüm rolleri ve işletme gereksinimleri |
-| [docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md) | Yapay zeka katmanının tam olarak neyi doğrulayıp neyi doğrulamadığı |
-| [docs/STORAGE.md](docs/STORAGE.md) | Tek depolama sistemi (B.U.D. 3.0), yapım aşamasında |
-| [budzero/ARCHITECTURE.md](budzero/ARCHITECTURE.md) | BudZKVM ISA, VM, kanıtlayıcı ve doğrulayıcı tasarımı |
-
----
-
-## Katkı
-
-Katkılar hoş karşılanır. Önce [CONTRIBUTING.md](docs/CONTRIBUTING.md) dosyasını okuyun;
-konsensüs ve yürütme değişiklikleri için araçlardan daha yüksek bir çıta koyar ve nedenini
-açıklar.
-
-Kısa hâli:
-
-1. İtmeden önce `cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push` çalıştırın.
-   Biçimlendirme elle tahmin edilmez. `-- install-hook` bunu `git push` akışına bağlar.
-2. Yeni davranış, düzeltmeden önce başarısız olduğu gözlenmiş bir testle gelir.
-3. Değişikliğiniz bir CI kapısını kırmızıya çevirirse bulgu kapıdır. Nedeni düzeltin,
-   sinyali susturmayın.
-
----
+Açıkları `docs/SECURITY.md` içinde anlatıldığı gibi özel olarak bildirin.
+Henüz kamuya açık testnet ya da ana ağ kanıtı ve dış denetim yoktur; Kilitli
+Çift Finalite yenidir ve denetlenmemiştir. Bu projenin kullanmadığı sözcükler:
+`kırılamaz`, `kuantum geçirmez`, `yüzde yüz kuantum güvenli` ve katman adı
+verilmeden `kuantuma dayanıklı`.
 
 ## Lisans
 
-**PolyForm Shield License 1.0.0** ile lisanslanmıştır: bkz. [LICENSE.md](LICENSE.md).
-
-PolyForm Shield, Budlum ile ya da lisans verenin Budlum'u kullanarak sunduğu herhangi bir
-ürünle **rekabet eden bir ürün sunmak dışında** her kullanıma izin verir. Kaynak okunabilir,
-değiştirilebilir ve yeniden dağıtılabilir kalır; yalnızca rakip ürünler dışlanmıştır.
-
-> Zorunlu Bildirim: Copyright budlum-xyz (https://github.com/budlum-xyz)
+PolyForm Shield License 1.0.0. Bkz. `LICENSE.md`.

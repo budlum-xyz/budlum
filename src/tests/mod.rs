@@ -11,6 +11,8 @@ pub mod bridge_lifecycle;
 #[cfg(test)]
 pub mod conformance_locks;
 #[cfg(test)]
+pub mod finality_write_path;
+#[cfg(test)]
 pub mod global_header_sequence;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
@@ -26,7 +28,8 @@ pub mod ai_inference_runtime;
 #[cfg(test)]
 pub mod ai_verification_status_locks;
 #[cfg(test)]
-pub mod anchor_window_honesty;
+pub mod auth_policy_door;
+#[cfg(test)]
 #[cfg(test)]
 pub mod block_clock;
 pub mod blockchair_fixture_locks;
@@ -37,7 +40,7 @@ pub mod bns_expanded;
 #[cfg(test)]
 pub mod bridge_negatives;
 #[cfg(test)]
-pub mod bud_e2e;
+pub mod bud_custody_acceptance;
 #[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]
@@ -59,18 +62,18 @@ pub mod consensus_safety;
 #[cfg(test)]
 pub mod constitution_engine;
 #[cfg(test)]
-pub mod deed;
-#[cfg(test)]
 pub mod disaster_recovery;
 #[cfg(test)]
 pub mod distributed_settlement;
 pub mod domain_edge_cases;
 #[cfg(test)]
+pub mod education_roles;
+#[cfg(test)]
 pub mod encryption_dao;
 #[cfg(test)]
 pub mod ethereum_real_finality;
 #[cfg(test)]
-pub mod evm_finality_contract;
+pub mod evm_ldf_fixture;
 #[cfg(test)]
 pub mod finality_adversarial;
 #[cfg(test)]
@@ -79,8 +82,6 @@ pub mod finality_live_path;
 pub mod fork_choice_locks;
 #[cfg(test)]
 pub mod genesis_repro;
-#[cfg(test)]
-pub mod hard_prune;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
@@ -104,13 +105,11 @@ pub mod liveness_consensus;
 #[cfg(test)]
 pub mod load_test;
 #[cfg(test)]
-pub mod manifest_commitment_locks;
 pub mod mempool_dos_locks;
 pub mod migration_v2;
 #[cfg(test)]
 pub mod multi_consensus_locks;
 pub mod network_hardening_locks;
-pub mod operator_kill_chaos;
 #[cfg(test)]
 pub mod permissionless;
 #[cfg(test)]
@@ -136,9 +135,9 @@ pub mod protocol_guardrails;
 #[cfg(test)]
 pub mod prover;
 #[cfg(test)]
-pub mod qcblob_quorum;
 #[cfg(test)]
 pub mod real_chain_fixtures;
+pub mod real_chain_vectors;
 #[cfg(test)]
 pub mod regression_lock;
 #[cfg(test)]
@@ -162,17 +161,15 @@ pub mod slashing_matrix;
 #[cfg(test)]
 pub mod snapshot_chaos;
 #[cfg(test)]
-pub mod socialfi;
-#[cfg(test)]
 pub mod state_recovery;
-#[cfg(test)]
-pub mod storage_tx_door;
 #[cfg(test)]
 pub mod target_700;
 #[cfg(test)]
 pub mod tendermint_bisection_door;
 #[cfg(test)]
 pub mod testnet_closed_features;
+#[cfg(test)]
+pub mod testnet_open_features;
 #[cfg(test)]
 pub mod tokenomics;
 pub mod tokenomics_proptest;
@@ -200,9 +197,34 @@ pub mod regression_ops_crypto;
 #[cfg(test)]
 pub mod validator_classes;
 
-// The B.U.D. 3.0 storage door end to end.
+// The B.U.D. storage door end to end.
 #[cfg(test)]
-pub mod bud3_door;
+pub mod bud_door;
+
+// B.U.D. content facts, mirrors and deletion notices.
+#[cfg(test)]
+pub mod content_facts;
+
+// Atomic bundles across domains, decided under LDF finality.
+#[cfg(test)]
+pub mod atomic_bundle;
+
+// Accounts on other chains bound through the identity door.
+#[cfg(test)]
+pub mod account_binding_door;
+
+// Placement and the lock order draw from the HCLE epoch seed, not block content.
+#[cfg(test)]
+pub mod grind_resistant_selection;
+
+// A frozen domain leaves every grade and its facts are quarantined.
+#[cfg(test)]
+pub mod quarantine;
+
+// Sealed content and its sharing: what the chain sees, a new device, publish
+// and reseal.
+#[cfg(test)]
+pub mod sealed_sharing_acceptance;
 
 // Prometheus alert rules may only name metrics the node exports.
 #[cfg(test)]
@@ -252,7 +274,7 @@ pub mod security_review;
 // Object replacement: the second representation of one content id
 // (section 6.14).
 #[cfg(test)]
-pub mod bud3_replace;
+pub mod bud_replace;
 
 // Lane-D configuration, backup-drill and vote-domain regression locks.
 #[cfg(test)]
@@ -297,4 +319,12 @@ pub mod rpc_admin_wallet_identity_coverage;
 
 // Property, invariant, and refutation coverage for Universal Finality certificates and bounds.
 #[cfg(test)]
+pub mod header_v12_module_tree;
+#[cfg(test)]
 pub mod universal_finality_properties;
+
+// Locked blocks end to end: the lock leader, the carried lock, the follower.
+#[cfg(test)]
+pub mod block_lock_chain;
+#[cfg(test)]
+pub mod ldf_scenarios;

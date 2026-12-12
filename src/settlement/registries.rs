@@ -14,6 +14,7 @@
 //! Each registry joins in the change that gives it a transaction door.
 
 use crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter;
+use crate::consensus::global_block::GlobalHeaderWindow;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::event_bus::UniversalEventBus;
 use crate::cross_domain::external::IntakeState;
@@ -22,7 +23,6 @@ use crate::domain::{ConsensusDomainRegistry, DomainCommitmentRegistry, Sovereign
 use crate::object_layer::ObjectLayerRegistry;
 use crate::prover::ProofClaimRegistry;
 use crate::security::quantum_canary::CanaryBook;
-use crate::settlement::global_block::GlobalHeaderWindow;
 use serde::{Deserialize, Serialize};
 
 /// The digest folded in place of a registry that cannot be encoded.
@@ -67,7 +67,22 @@ pub struct SettlementRegistries {
     /// The finality checkpoint headers: built by the transition of
     /// every checkpoint block from the state at its end.
     pub global_headers: GlobalHeaderWindow,
-    /// Mikoriza: registrar contracts, restaked validators and the
+    /// LDF: the dual-lane finality state (certificates, `final_height`,
+    /// deep lock, echoes, lane sets). Snapshotted with the registries; its
+    /// root is its own `ldf_v1` leaf of the Module Root Tree, not part of
+    /// [`Self::root`].
+    #[serde(default)]
+    pub ldf: crate::consensus::ldf::LdfState,
+    /// The work lane (lane B): `WORK_VALIDATOR` members, their bonds, LMS
+    /// leaf counters and work credit. Its root is the `work_lane_v1` leaf of
+    /// the Module Root Tree, not part of [`Self::root`].
+    #[serde(default)]
+    pub work_lane: crate::consensus::ldf::lanes::WorkLaneState,
+    /// Anchored notary batch roots. Its root is the `notary_v1` leaf of the
+    /// Module Root Tree, not part of [`Self::root`].
+    #[serde(default)]
+    pub notary: crate::consensus::notary::NotaryRegistry,
+    /// Shared security: registrar contracts, restaked validators and the
     /// allocation events already used. Written only by
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
     /// anything.
@@ -96,6 +111,53 @@ pub struct SettlementRegistries {
         skip_serializing_if = "ClaimedDomainFinalityAdapter::is_empty"
     )]
     pub claimed_domain_finality: ClaimedDomainFinalityAdapter,
+    /// Hub messages waiting for their in-tree target domain (mandatory
+    /// inclusion). Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::delivery::DeliveryQueue::is_empty"
+    )]
+    pub delivery: crate::settlement::delivery::DeliveryQueue,
+    /// The Fact Ledger: facts verified once, used by id. Empty: absent from
+    /// the serialization and from the root.
+    #[serde(default, skip_serializing_if = "FactLedger::is_empty")]
+    pub facts: FactLedger,
+    /// Hash-locked and fact-closed swaps with chains that cannot verify the
+    /// hub. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::swap::SwapBook::is_empty"
+    )]
+    pub swaps: crate::settlement::swap::SwapBook,
+    /// Messages in flight to external domains, settled by delivery or
+    /// absence facts. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::outbox::ExternalOutbox::is_empty"
+    )]
+    pub outbox: crate::settlement::outbox::ExternalOutbox,
+    /// Mirrors of B.U.D. objects on other chains and the deletion notices
+    /// waiting for them. Empty: absent from the serialization and from the
+    /// root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::content_facts::MirrorRegistry::is_empty"
+    )]
+    pub mirrors: crate::settlement::content_facts::MirrorRegistry,
+    /// Atomic bundles across domains, open and decided. Empty: absent from
+    /// the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::bundle::BundleBook::is_empty"
+    )]
+    pub bundles: crate::settlement::bundle::BundleBook,
+    /// The objects that hold domains' block data and the custody proofs
+    /// behind them. Empty: absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::content_facts::DomainDataRegistry::is_empty"
+    )]
+    pub domain_data: crate::settlement::content_facts::DomainDataRegistry,
 }
 
 impl SettlementRegistries {
@@ -132,7 +194,7 @@ impl SettlementRegistries {
     /// registers. The block clock does not count, for the reason given at
     /// [`Self::is_empty`].
     #[must_use]
-    pub fn has_external_intake(&self) -> bool {
+    fn has_external_intake(&self) -> bool {
         let intake = &self.external_intake;
         !(intake.entries.is_empty()
             && intake.registry.is_empty()
@@ -155,6 +217,116 @@ impl SettlementRegistries {
     pub fn on_block_end(&mut self, height: u64) {
         self.external_intake.on_block_committed(height);
         self.relayer.sweep_retired(height);
+        // Facts whose time ran out leave the ledger; the proof archive
+        // proves them again.
+        self.facts.expire(height);
+        self.bundles.prune(height);
+    }
+
+    /// Whether `domain` is quarantined: frozen. The hub is never.
+    #[must_use]
+    pub fn domain_frozen(&self, domain: u32) -> bool {
+        domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
+            && self
+                .domains
+                .get(domain)
+                .is_some_and(|d| d.status == crate::domain::DomainStatus::Frozen)
+    }
+
+    /// Whether hub height `height` is LDF-final: always on a chain whose
+    /// work lane seats no committee (no LDF runs there).
+    #[must_use]
+    pub fn hub_final(&self, height: u64) -> bool {
+        !self.ldf.locks_active() || height <= self.ldf.final_height
+    }
+
+    /// `guarantee`, the base guarantee of a fact of `domain` at domain
+    /// height `height`, with `data_availability` set when the domain's block
+    /// data at that height sits in B.U.D. under a custody a proof found
+    /// standing.
+    #[must_use]
+    pub fn domain_guarantee(
+        &self,
+        domain: u32,
+        height: u64,
+        guarantee: crate::consensus::universal_finality::FinalityGuarantee,
+    ) -> crate::consensus::universal_finality::FinalityGuarantee {
+        crate::consensus::universal_finality::FinalityGuarantee {
+            data_availability: self.domain_data.available(domain, height),
+            ..guarantee
+        }
+    }
+
+    /// The live record of `id` at `height`, refused while its domain is
+    /// frozen: a quarantined domain's facts are neither named nor consumed,
+    /// and nothing that rests on them leaves the hub, until the dual-lane
+    /// vote thaws the domain. The freeze takes effect at once, without
+    /// waiting for an epoch boundary. A B.U.D. content fact of the hub
+    /// (`ContentRecord`, `ContentCustody`, `Deletion`) is refused as well
+    /// until the checkpoint that recorded it is LDF-final: those facts leave
+    /// the hub only from final checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// [`FactError::Unknown`] for no live fact, [`FactError::Frozen`] for a
+    /// fact of a frozen domain, [`FactError::NotFinal`] for a content fact
+    /// whose checkpoint is not final yet.
+    pub fn usable_fact(&self, id: &FactId, height: u64) -> Result<&FactRecord, FactError> {
+        let record = self
+            .facts
+            .live(id, height)
+            .ok_or_else(|| FactError::Unknown(hex::encode(id)))?;
+        if self.domain_frozen(record.fact.domain) {
+            return Err(FactError::Frozen {
+                id: hex::encode(id),
+                domain: record.fact.domain,
+            });
+        }
+        if !self.fact_final(record) {
+            return Err(FactError::NotFinal(hex::encode(id)));
+        }
+        Ok(record)
+    }
+
+    /// Whether `record` may leave the hub as far as finality goes: a hub
+    /// content fact once its checkpoint is LDF-final, every other fact at
+    /// once (its own domain's finality stands behind it).
+    #[must_use]
+    pub fn fact_final(&self, record: &FactRecord) -> bool {
+        record.fact.domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
+            || !record.fact.kind.is_content()
+            || self.hub_final(record.verified_at)
+    }
+
+    /// Consume the single-use fact `id`, unless its domain is frozen.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::usable_fact`], or [`FactError::Consumed`].
+    pub fn consume_fact(&mut self, id: &FactId, height: u64) -> Result<(), FactError> {
+        self.usable_fact(id, height)?;
+        self.facts.consume(id, height)
+    }
+
+    /// The co-finality record of `checkpoint` as the hub reads it: every
+    /// frozen echo domain is dropped and the grade recomputed, whichever
+    /// path froze it.
+    #[must_use]
+    pub fn co_finality(
+        &self,
+        checkpoint: u64,
+    ) -> Option<crate::consensus::universal_finality::CoFinality> {
+        let mut record = self.ldf.co_finality(checkpoint)?;
+        let frozen: Vec<u32> = record
+            .legs
+            .iter()
+            .map(|l| l.domain)
+            .filter(|d| self.domain_frozen(*d))
+            .collect();
+        for domain in frozen {
+            record.freeze(domain);
+        }
+        Some(record)
     }
 
     /// The external intake's digest, for the RPC surface and the root below.
@@ -176,12 +348,26 @@ impl SettlementRegistries {
     /// [`Self::root`] folds, because two markers for one meaning would let a
     /// node disagree with itself.
     ///
-    /// The empty intake is decided by the caller ([`Self::has_external_intake`]):
+    /// The empty intake is decided by the caller (`Self::has_external_intake`):
     /// this function only answers what to put in the field once the intake is
     /// known to hold a record.
+    ///
+    /// This function is exposed for the tests in `src/tests/intake_root_honesty.rs`.
     #[must_use]
     pub fn intake_root_for_header(digest: Result<[u8; 32], String>) -> Option<[u8; 32]> {
         Some(digest.unwrap_or_else(|_| unencodable_marker()))
+    }
+
+    /// The external-intake root the global header carries: `None` with no
+    /// intake, otherwise the ordered keyed Merkle root of the intake
+    /// ([`IntakeState::keyed_root`]), or the unencodable marker when the
+    /// intake cannot be encoded.
+    #[must_use]
+    pub fn external_intake_header_root(&self) -> Option<[u8; 32]> {
+        if !self.has_external_intake() {
+            return None;
+        }
+        Self::intake_root_for_header(self.external_intake.keyed_root())
     }
 
     /// The fold of every registry's own root under one tag. A registry whose
@@ -215,7 +401,7 @@ impl SettlementRegistries {
             &app_binding,
             &headers,
         ];
-        // Mikoriza joins only once it holds something, like the canary book.
+        // Shared security joins only once it holds something, like the canary book.
         let shared_security = self.shared_security.root();
         if !self.shared_security.is_empty() {
             fields.push(b"BDLM_SHARED_SECURITY_V1");
@@ -246,6 +432,41 @@ impl SettlementRegistries {
             fields.push(b"BDLM_CLAIMED_DOMAIN_FINALITY_V1");
             fields.push(&claimed_domain_finality);
         }
+        let delivery = self.delivery.root();
+        if !self.delivery.is_empty() {
+            fields.push(b"BDLM_DELIVERY_V1");
+            fields.push(&delivery);
+        }
+        let facts = self.facts.root();
+        if !self.facts.is_empty() {
+            fields.push(b"BDLM_FACTS_V1");
+            fields.push(&facts);
+        }
+        let swaps = self.swaps.root();
+        if !self.swaps.is_empty() {
+            fields.push(b"BDLM_SWAPS_V1");
+            fields.push(&swaps);
+        }
+        let outbox = self.outbox.root();
+        if !self.outbox.is_empty() {
+            fields.push(b"BDLM_OUTBOX_V1");
+            fields.push(&outbox);
+        }
+        let mirrors = self.mirrors.root();
+        if !self.mirrors.is_empty() {
+            fields.push(b"BDLM_MIRRORS_V1");
+            fields.push(&mirrors);
+        }
+        let bundles = self.bundles.root();
+        if !self.bundles.is_empty() {
+            fields.push(b"BDLM_BUNDLES_V1");
+            fields.push(&bundles);
+        }
+        let domain_data = self.domain_data.root();
+        if !self.domain_data.is_empty() {
+            fields.push(b"BDLM_DOMAIN_DATA_V1");
+            fields.push(&domain_data);
+        }
         hash_fields_bytes(&fields)
     }
 
@@ -255,7 +476,7 @@ impl SettlementRegistries {
     ///
     /// Returns `None` when no active external domain holds a finalized
     /// commitment, matching the empty-gate convention of the other optional
-    /// roots in [`crate::settlement::GlobalBlockHeader`].
+    /// roots in [`crate::consensus::global_block::GlobalBlockHeader`].
     #[must_use]
     pub fn ulp_domains_root(&self) -> Option<[u8; 32]> {
         let snapshots = self.ulp_domain_snapshots();
@@ -268,7 +489,7 @@ impl SettlementRegistries {
         }
     }
 
-    /// Derive the canonical three-bucket [`crate::settlement::GlobalFinalityCertificate`]
+    /// Derive the canonical three-bucket [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// for `checkpoint_height` strictly from on-chain settlement state.
     ///
     /// Guarantees are always re-derived from registered consensus domains and
@@ -278,25 +499,25 @@ impl SettlementRegistries {
     pub fn universal_finality_certificate(
         &self,
         checkpoint_height: u64,
-    ) -> Option<crate::settlement::GlobalFinalityCertificate> {
-        use crate::crypto::facts::QuantumClass;
-        use crate::domain::types::DomainStatus;
-        use crate::settlement::universal_finality::{
+    ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
+        use crate::consensus::universal_finality::{
             compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
-            FinalityVerdict, FINALITY_BINDS_ALL,
+            FinalityVerdict, FINALITY_TRUST_PERIOD_BLOCKS,
         };
+        use crate::domain::types::DomainStatus;
 
         if self.domains.is_empty() {
             return None;
         }
-        let all_commitments = self.commitments.commitments_for_global_block();
+        // Only evidence that already existed at this checkpoint may finalise
+        // it: reading the whole map let a later commitment settle an earlier
+        // height, so one checkpoint could carry different certificates.
+        let all_commitments = self
+            .commitments
+            .commitments_accepted_at_or_before(checkpoint_height);
         let mut entries = Vec::new();
         for domain in self.domains.domains() {
-            let pq_attested = matches!(
-                self.domains.observed(domain.id).quantum_class(),
-                Some(QuantumClass::Lattice | QuantumClass::Hash)
-            );
-            let base_guarantee = FinalityGuarantee::for_domain(&domain, pq_attested);
+            let base_guarantee = FinalityGuarantee::for_domain(&domain);
             let latest_commitment =
                 if domain.last_committed_height > 0 && domain.last_committed_hash != [0u8; 32] {
                     all_commitments.iter().find(|c| {
@@ -316,6 +537,17 @@ impl SettlementRegistries {
                 .map_or(([0u8; 32], [0u8; 32]), |c| {
                     (c.state_root, c.finality_proof_hash)
                 });
+            // Settlement blocks since the commitment this row stands on was
+            // accepted. A commitment the registry cannot date is as old as
+            // the chain, so it falls past the trust period instead of passing
+            // as fresh. Counted in blocks, never wall-clock time.
+            let staleness = latest_commitment.map_or(checkpoint_height, |c| {
+                self.commitments
+                    .accepted_height(c.domain_id, c.domain_height, c.sequence)
+                    .map_or(checkpoint_height, |accepted| {
+                        checkpoint_height.saturating_sub(accepted)
+                    })
+            });
             let verdict = match domain.status {
                 DomainStatus::Frozen => FinalityVerdict::Refuted { code: 1 },
                 DomainStatus::Retired => FinalityVerdict::Pending {
@@ -323,13 +555,19 @@ impl SettlementRegistries {
                 },
                 DomainStatus::Active => match latest_commitment {
                     Some(c) if c.state_root != [0u8; 32] => {
-                        if guarantee.attestation != FINALITY_BINDS_ALL {
+                        if !guarantee.attestation.binds_every_commitment() {
                             FinalityVerdict::Pending {
                                 reason: FinalityPendingReason::AttestationUnbound,
                             }
                         } else if guarantee.fault_tolerance_bps == 0 {
                             FinalityVerdict::Pending {
                                 reason: FinalityPendingReason::RuleNotSatisfied,
+                            }
+                        } else if staleness > FINALITY_TRUST_PERIOD_BLOCKS {
+                            // The domain stopped bringing evidence: its last
+                            // commitment no longer carries value.
+                            FinalityVerdict::Pending {
+                                reason: FinalityPendingReason::EvidenceMissing,
                             }
                         } else {
                             FinalityVerdict::Established
@@ -358,10 +596,15 @@ impl SettlementRegistries {
                 // Bindings this row actually carries: derived from the adapter's
                 // attestation, not asserted. A row can therefore never claim a
                 // binding it did not compute.
-                binds: crate::settlement::universal_finality::attestation_bits(
+                binds: crate::consensus::universal_finality::attestation_bits(
                     guarantee.attestation,
                 ),
                 guarantee,
+                // Derived from the registered validator set, never declared:
+                // two domains with the same set share a group.
+                independence_group_id: crate::consensus::universal_finality::independence_group_of(
+                    &domain.validator_set_hash,
+                ),
                 verdict,
             });
         }
@@ -385,7 +628,7 @@ impl SettlementRegistries {
     }
 
     /// Canonical Keccak-256 digest of the checkpoint
-    /// [`crate::settlement::GlobalFinalityCertificate`], or `None` when no
+    /// [`crate::consensus::universal_finality::GlobalFinalityCertificate`], or `None` when no
     /// consensus domain is registered.
     #[must_use]
     pub fn finality_certificate_root(&self, checkpoint_height: u64) -> Option<[u8; 32]> {
@@ -449,7 +692,7 @@ impl SettlementRegistries {
             }
             let pq_attested = matches!(
                 self.domains.observed(domain.id).quantum_class(),
-                Some(QuantumClass::Lattice | QuantumClass::Hash)
+                Some(QuantumClass::Hash)
             );
             let snapshot = UlpDomainSnapshot {
                 domain_id: domain.id,
@@ -500,7 +743,6 @@ fn ulp_domain_kind_for(
             "restaking-avs" => Some(UlpDomainKind::RestakingAvs),
             "auxpow-pop" => Some(UlpDomainKind::AuxPowPop),
             "simplex-bft" => Some(UlpDomainKind::SimplexBft),
-            "algorand-stateproof" => Some(UlpDomainKind::AlgorandStateProof),
             "tendermint" | "cometbft" => Some(UlpDomainKind::TendermintBft),
             "ethereum-sync" => Some(UlpDomainKind::EthereumSync),
             "bitcoin-spv" => Some(UlpDomainKind::BitcoinSpv),
@@ -509,8 +751,322 @@ fn ulp_domain_kind_for(
             "zk-validity-rollup" | "zkvm" => Some(UlpDomainKind::ZkValidityRollup),
             _ => None,
         },
-        ConsensusKind::StorageAttestation(_) | ConsensusKind::AiInference => None,
+        ConsensusKind::AiInference => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fact Ledger
+// ---------------------------------------------------------------------------
+//
+// A fact is one thing a domain's finality established: a state root, a
+// storage slot, an event, a hub checkpoint. Whoever proves it first with a
+// `BindingProof` (`crate::settlement::binding_proof`) pays for the
+// verification; the fact then lives here under its 32-byte id, and every
+// later transaction names the id instead of sending the proof again. The
+// ledger is a part of the settlement registries, not a ledger of its own:
+// its root enters the settlement root, and through it the Module Root Tree.
+
+/// A fact's 32-byte id.
+pub type FactId = [u8; 32];
+
+/// Blocks a fact stays usable after it was verified. The state stays
+/// bounded: an expired fact is dropped, and its proof, kept in the proof
+/// archive, proves it again.
+pub const FACT_TTL_BLOCKS: u64 = 100_800;
+
+/// The share of a fact's usage fee that goes to its first prover, in basis
+/// points; the rest is burned. There is no pool: the protocol owes no one.
+const FACT_PROVER_SHARE_BPS: u64 = 5_000;
+
+/// What a fact is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FactKind {
+    /// A committed state root.
+    StateRoot,
+    /// One storage slot under a committed state root.
+    StorageSlot,
+    /// A transaction under a committed transaction root.
+    Transaction,
+    /// An event under a committed event root.
+    Event,
+    /// A cross-domain message.
+    Message,
+    /// A B.U.D. content record.
+    ContentRecord,
+    /// A custody confirmation of B.U.D. content.
+    ContentCustody,
+    /// A deletion of B.U.D. content.
+    Deletion,
+    /// An identity binding.
+    Identity,
+    /// A hub checkpoint and its LDF certificate.
+    HubCheckpoint,
+    /// The hub's decision on an atomic bundle.
+    BundleDecision,
+}
+
+impl FactKind {
+    /// Whether the kind is a B.U.D. content fact the hub writes from its own
+    /// state.
+    #[must_use]
+    const fn is_content(self) -> bool {
+        matches!(
+            self,
+            Self::ContentRecord | Self::ContentCustody | Self::Deletion
+        )
+    }
+
+    /// The kind's one-byte tag in a fact id.
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::StateRoot => 1,
+            Self::StorageSlot => 2,
+            Self::Transaction => 3,
+            Self::Event => 4,
+            Self::Message => 5,
+            Self::ContentRecord => 6,
+            Self::ContentCustody => 7,
+            Self::Deletion => 8,
+            Self::Identity => 9,
+            Self::HubCheckpoint => 10,
+            Self::BundleDecision => 11,
+        }
+    }
+}
+
+/// `fact_id = H(tag ‖ domain ‖ kind ‖ subject ‖ height)`.
+#[must_use]
+pub fn fact_id(
+    domain: crate::domain::types::DomainId,
+    kind: FactKind,
+    subject: &[u8; 32],
+    height: u64,
+) -> FactId {
+    hash_fields_bytes(&[
+        b"BDLM_FACT_ID_V1",
+        &domain.to_le_bytes(),
+        &[kind.tag()],
+        subject,
+        &height.to_le_bytes(),
+    ])
+}
+
+/// A fact: where, what, its value, and the finality it stands on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fact {
+    /// The domain (0: the hub).
+    pub domain: crate::domain::types::DomainId,
+    /// The height it was established at.
+    pub height: u64,
+    /// What it is about.
+    pub kind: FactKind,
+    /// The subject (a slot key, an event position, a checkpoint hash).
+    pub subject: [u8; 32],
+    /// The value's hash.
+    pub value_hash: [u8; 32],
+    /// The established commitment it rests on (the commitment digest, or the
+    /// LDF certificate digest of a hub checkpoint).
+    pub finality_ref: [u8; 32],
+    /// The guarantee of that finality.
+    pub guarantee: crate::consensus::universal_finality::FinalityGuarantee,
+}
+
+impl Fact {
+    /// The fact's id.
+    #[must_use]
+    pub fn id(&self) -> FactId {
+        fact_id(self.domain, self.kind, &self.subject, self.height)
+    }
+}
+
+/// A verified fact as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactRecord {
+    /// The fact.
+    pub fact: Fact,
+    /// Who proved it first: the usage fee share goes here.
+    pub first_prover: crate::core::address::Address,
+    /// The hub height it was verified at.
+    pub verified_at: u64,
+    /// Whether a single-use fact was used.
+    pub consumed: bool,
+    /// The public B.U.D. object that archives the proof, if the prover
+    /// archived it (its content id is the opening's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<[u8; 32]>,
+}
+
+impl FactRecord {
+    /// Whether the record is still usable at `height`.
+    #[must_use]
+    pub const fn live_at(&self, height: u64) -> bool {
+        height < self.verified_at.saturating_add(FACT_TTL_BLOCKS)
+    }
+
+    fn row(&self, id: &FactId) -> [u8; 32] {
+        let guarantee = bincode::serialize(&self.fact.guarantee)
+            .unwrap_or_else(|_| b"budlum/serialize-failed/guarantee".to_vec());
+        let archive = self.archive.map_or([0u8; 33], |a| {
+            let mut tagged = [1u8; 33];
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(a) {
+                *slot = byte;
+            }
+            tagged
+        });
+        hash_fields_bytes(&[
+            b"BDLM_FACT_ROW_V1",
+            id,
+            &self.fact.value_hash,
+            &self.fact.finality_ref,
+            &guarantee,
+            self.first_prover.as_bytes(),
+            &self.verified_at.to_le_bytes(),
+            &[u8::from(self.consumed)],
+            &archive,
+        ])
+    }
+}
+
+/// This type is exposed for the tests in `src/tests/content_facts.rs`, `src/tests/quarantine.rs`.
+///
+/// Why the ledger refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FactError {
+    /// The id names no live fact.
+    #[error("no live fact {0}")]
+    Unknown(String),
+    /// The same subject was proven with another value: one of the two
+    /// finalities is contradicted.
+    #[error("fact {0} is already recorded with another value")]
+    Contradicted(String),
+    /// A single-use fact was used already.
+    #[error("fact {0} was already consumed")]
+    Consumed(String),
+    /// The fact's domain is frozen: the fact is quarantined.
+    #[error("fact {id} is quarantined: domain {domain} is frozen")]
+    Frozen { id: String, domain: u32 },
+    /// A hub content fact whose checkpoint is not LDF-final yet.
+    #[error("fact {0} waits for the hub checkpoint that recorded it to be LDF-final")]
+    NotFinal(String),
+}
+
+/// This type is exposed for readers of the `facts` field(s) that carry it.
+///
+/// The Fact Ledger: verified facts by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactLedger {
+    #[serde(with = "crate::core::map_keys")]
+    facts: std::collections::BTreeMap<FactId, FactRecord>,
+}
+
+impl FactLedger {
+    /// Whether no fact is recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
+
+    /// The number of recorded facts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    /// The record of `id`, live or not.
+    #[must_use]
+    pub fn get(&self, id: &FactId) -> Option<&FactRecord> {
+        self.facts.get(id)
+    }
+
+    /// The record of `id` if it is live at `height`.
+    #[must_use]
+    pub fn live(&self, id: &FactId, height: u64) -> Option<&FactRecord> {
+        self.facts.get(id).filter(|r| r.live_at(height))
+    }
+
+    /// Record a verified fact. `Ok(true)` when it is new; `Ok(false)` when
+    /// the same fact is live already (the first prover keeps the record). An
+    /// expired record is replaced, and the new prover becomes the first.
+    ///
+    /// # Errors
+    ///
+    /// [`FactError::Contradicted`]: the id is live with another value.
+    pub fn record(
+        &mut self,
+        fact: Fact,
+        prover: crate::core::address::Address,
+        height: u64,
+        archive: Option<[u8; 32]>,
+    ) -> Result<bool, FactError> {
+        let id = fact.id();
+        if let Some(existing) = self.facts.get(&id) {
+            if existing.live_at(height) {
+                if existing.fact.value_hash != fact.value_hash
+                    || existing.fact.finality_ref != fact.finality_ref
+                {
+                    return Err(FactError::Contradicted(hex::encode(id)));
+                }
+                return Ok(false);
+            }
+        }
+        self.facts.insert(
+            id,
+            FactRecord {
+                fact,
+                first_prover: prover,
+                verified_at: height,
+                consumed: false,
+                archive,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Mark the single-use fact `id` consumed.
+    ///
+    /// # Errors
+    ///
+    /// Unknown (or expired) fact, or one consumed already.
+    pub fn consume(&mut self, id: &FactId, height: u64) -> Result<(), FactError> {
+        let record = self
+            .facts
+            .get_mut(id)
+            .filter(|r| r.live_at(height))
+            .ok_or_else(|| FactError::Unknown(hex::encode(id)))?;
+        if record.consumed {
+            return Err(FactError::Consumed(hex::encode(id)));
+        }
+        record.consumed = true;
+        Ok(())
+    }
+
+    /// Drop the facts whose time ran out at `height`. Returns how many.
+    pub fn expire(&mut self, height: u64) -> usize {
+        let before = self.facts.len();
+        self.facts.retain(|_, r| r.live_at(height));
+        before - self.facts.len()
+    }
+
+    /// The ledger's commitment.
+    #[must_use]
+    pub fn root(&self) -> [u8; 32] {
+        let rows: Vec<[u8; 32]> = self.facts.iter().map(|(id, r)| r.row(id)).collect();
+        let mut fields: Vec<&[u8]> = Vec::with_capacity(rows.len() + 1);
+        fields.push(b"BDLM_FACT_LEDGER_V1");
+        for row in &rows {
+            fields.push(row);
+        }
+        hash_fields_bytes(&fields)
+    }
+}
+
+/// The split of a fact's usage fee: `(first prover, burned)`.
+#[must_use]
+pub const fn fact_usage_split(fee: u64) -> (u64, u64) {
+    let prover = fee.saturating_mul(FACT_PROVER_SHARE_BPS) / 10_000;
+    (prover, fee - prover)
 }
 
 #[cfg(test)]
@@ -666,6 +1222,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let c15 = DomainCommitment {
             domain_height: 15,
@@ -704,12 +1263,14 @@ mod tests {
 
     #[test]
     fn universal_finality_certificate_derives_three_buckets_from_consensus_state() {
+        use crate::consensus::universal_finality::{
+            FinalityBucket, FinalityPendingReason, FinalityVerdict,
+        };
         use crate::core::address::Address;
         use crate::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme};
         use crate::domain::types::{
             ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
         };
-        use crate::settlement::{FinalityBucket, FinalityPendingReason, FinalityVerdict};
 
         let mut registries = SettlementRegistries::new();
         assert_eq!(registries.finality_certificate_root(100), None);
@@ -772,6 +1333,9 @@ mod tests {
                 sequence: 1,
                 producer: None,
                 state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
             })
             .expect("insert commitment for domain 1");
 
@@ -816,5 +1380,122 @@ mod tests {
         assert_eq!(p3.bucket, FinalityBucket::Refuted);
         assert_eq!(p3.entry.verdict, FinalityVerdict::Refuted { code: 1 });
         assert!(p3.verify(&cert.refuted_root));
+    }
+
+    #[test]
+    fn a_domain_silent_past_the_trust_period_stops_carrying_value() {
+        use crate::consensus::universal_finality::{
+            FinalityBucket, FinalityPendingReason, FinalityVerdict, FINALITY_TRUST_PERIOD_BLOCKS,
+        };
+        use crate::core::address::Address;
+        use crate::crypto::facts::{AssumptionClass, CryptoFacts, ObservedScheme};
+        use crate::domain::types::{
+            ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
+        };
+        use crate::settlement::finality_gate::{
+            enforce_domain_not_refuted, ValueGate, ValueGateRefusal,
+        };
+
+        let accepted_at: u64 = 1_000;
+        let mut registries = SettlementRegistries::new();
+        registries
+            .domains
+            .restore_persisted(ConsensusDomain {
+                id: 9,
+                kind: ConsensusKind::AiInference,
+                status: DomainStatus::Active,
+                domain_chain_id: 7_009,
+                operator: Some(Address::from([1u8; 32])),
+                operator_bond: crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
+                config_hash: [0xAA; 32],
+                validator_set_hash: [0xBB; 32],
+                finality_adapter: "tendermint-v1".into(),
+                min_confirmations: 1,
+                bridge_enabled: true,
+                block_hash_scheme: RootScheme::Sha256,
+                state_root_scheme: RootScheme::Sha256,
+                tx_root_scheme: RootScheme::Sha256,
+                last_committed_height: 15,
+                last_committed_hash: [0x15; 32],
+                pow_parameters: None,
+                zk_program_allowlist: Vec::new(),
+                plugin_code_hash: None,
+                genesis_state_root: [0u8; 32],
+            })
+            .expect("register domain 9");
+        let mut facts = CryptoFacts::new();
+        facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
+        registries.domains.record_observed(9, &facts);
+        registries
+            .commitments
+            .insert_at_height(
+                DomainCommitment {
+                    domain_id: 9,
+                    domain_height: 15,
+                    domain_block_hash: [0x15; 32],
+                    parent_domain_block_hash: [0x14; 32],
+                    state_root: [0x30; 32],
+                    tx_root: [0x31; 32],
+                    event_root: [0x32; 32],
+                    finality_proof_hash: [0x33; 32],
+                    consensus_kind: ConsensusKind::AiInference,
+                    validator_set_hash: [0xBB; 32],
+                    timestamp_ms: 1_000,
+                    sequence: 1,
+                    producer: None,
+                    state_updates: std::collections::BTreeMap::new(),
+                    hub_echo: None,
+                    echo_opening: None,
+                    delivered: Vec::new(),
+                },
+                accepted_at,
+            )
+            .expect("accept the commitment at settlement height 1000");
+
+        // At the bound the row still stands and the mint door is open.
+        let at_bound = accepted_at + FINALITY_TRUST_PERIOD_BLOCKS;
+        let fresh = registries
+            .universal_finality_certificate(at_bound)
+            .expect("certificate");
+        let row = fresh.prove_domain(9).expect("row");
+        assert_eq!(row.bucket, FinalityBucket::Established);
+        assert_eq!(
+            enforce_domain_not_refuted(&registries, at_bound, ValueGate::BridgeMint, 9),
+            Ok(())
+        );
+
+        // One block later the domain has been silent past its trust period:
+        // the row falls back to evidence-missing and moves no value.
+        let stale = at_bound + 1;
+        let cert = registries
+            .universal_finality_certificate(stale)
+            .expect("a stale domain still yields a certificate");
+        assert_eq!(cert.verify_integrity(), Ok(()));
+        let row = cert.prove_domain(9).expect("row");
+        assert_eq!(row.bucket, FinalityBucket::Pending);
+        assert_eq!(
+            row.entry.verdict,
+            FinalityVerdict::Pending {
+                reason: FinalityPendingReason::EvidenceMissing,
+            }
+        );
+        assert_eq!(cert.established_count, 0);
+        assert_eq!(
+            enforce_domain_not_refuted(&registries, stale, ValueGate::BridgeMint, 9),
+            Err(ValueGateRefusal::DomainPending {
+                domain_id: 9,
+                reason: FinalityPendingReason::EvidenceMissing,
+            })
+        );
+        assert_ne!(fresh.certificate_digest, cert.certificate_digest);
+    }
+
+    #[test]
+    fn the_trust_period_is_one_hour_of_settlement_slots() {
+        assert_eq!(
+            crate::consensus::universal_finality::FINALITY_TRUST_PERIOD_BLOCKS
+                * crate::core::chain_config::SLOT_MS,
+            60 * 60 * 1_000
+        );
     }
 }

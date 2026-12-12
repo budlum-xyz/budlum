@@ -14,6 +14,33 @@ fn production_part(src: &str) -> &str {
     src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(src)
 }
 
+/// The whole body of the function whose signature starts at `anchor`, by
+/// brace matching from its first `{`. A fixed byte window measures a distance
+/// rather than a function: it silently stops short of a body that grew.
+fn fn_body<'a>(src: &'a str, anchor: &str) -> &'a str {
+    let start = src
+        .find(anchor)
+        .unwrap_or_else(|| panic!("anchor `{anchor}` not found"));
+    let open = start
+        + src[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("`{anchor}` has no body"));
+    let mut depth = 0usize;
+    for (offset, ch) in src[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{anchor}` body is not closed")
+}
+
 /// Return the text of the first `{ ... }`-free window of `len` bytes that
 /// starts at `anchor`, so a source lock can stay inside one function.
 fn window<'a>(src: &'a str, anchor: &str, len: usize) -> &'a str {
@@ -139,7 +166,7 @@ fn state_update_is_retired_for_every_sender() {
 #[test]
 fn producer_executes_on_a_disposable_candidate_state() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn collect_block_transactions(", 5600);
+    let body = fn_body(src, "fn collect_block_transactions(");
     let clone_at = body
         .find("let mut candidate_state = temp_state.clone();")
         .expect("candidate copy");
@@ -223,7 +250,13 @@ fn closed_proposals_are_pruned_and_slots_are_capped() {
 
     let mut gov = GovernanceState::default();
     let first = gov.create_proposal(proposer, param(), 0, 10).unwrap();
-    gov.find_proposal_mut(first).unwrap().finalize(100, 67, 10);
+    gov.find_proposal_mut(first).unwrap().finalize(
+        crate::core::governance::LaneTotals {
+            lane_a: 100,
+            lane_b: 0,
+        },
+        10,
+    );
     assert_eq!(
         gov.proposals.len(),
         1,
@@ -287,44 +320,6 @@ fn invalid_signature_spam_proof_is_authenticated_and_bound() {
     }
 }
 
-/// A coding-audit answer is checked against the
-/// column the registry drew (`audit.column`) and the manifest's column
-/// commitment, never against a column the answerer names. The replay half:
-/// reload derives the end-of-block roots and compares the whole state root.
-#[test]
-fn coding_audit_column_is_bound_and_replay_derives_end_roots() {
-    let storage = production_part(include_str!("../domain/storage_deal.rs"));
-    let body = window(storage, "pub fn verify_coding_audit(", 4500);
-    assert!(body.contains("verify_column_proof("));
-    assert!(body.contains("audit.column"));
-    assert!(body.contains("CodingAuditColumnProofRejected"));
-    let chain = production_part(include_str!("../chain/blockchain.rs"));
-    let at = chain
-        .find("Reorg persistence state root mismatch")
-        .expect("reorg persistence compares the whole state root");
-    let derive = chain[..at]
-        .rfind("apply_block_end_roots(")
-        .expect("end roots derived before the comparison");
-    assert!(
-        at - derive < 900,
-        "the end roots are derived right before the root comparison"
-    );
-}
-
-/// The `NftBoost` share distribution runs in u128, reports overflow as
-/// an error instead of aborting, and hands the rounding dust to an operator so
-/// no part of the share is lost.
-#[test]
-fn boost_share_math_is_u128_and_dust_is_not_burned() {
-    let src = production_part(include_str!("../chain/blockchain.rs"));
-    let body = window(src, "fn distribute_bud_boost_share_in_state(", 4800);
-    assert!(body.contains("let total_weight: u128"));
-    assert!(body.contains("checked_mul(u128::from(*weight))"));
-    assert!(body.contains("let dust = boost_share.saturating_sub(distributed)"));
-    assert!(body.contains("try_add_balance(&first_operator, dust)"));
-    assert!(!body.contains(".sum::<u64>()"), "no unchecked u64 sum");
-}
-
 /// Gossipsub holds a message until the application verdict, so an
 /// honest validator's relay is never banned on a pre-validation guess.
 #[test]
@@ -362,57 +357,28 @@ fn jail_slash_and_unbonding_are_enforced() {
     );
 }
 
-/// No actor command writes state-root-bearing
-/// storage state between blocks; each is refused with a pointer to the signed
-/// transaction door.
+/// No actor command writes state-root-bearing storage state between blocks:
+/// grants, revocations and social deletes exist only as signed B.U.D.
+/// transactions, so the actor has no command for them at all.
 #[test]
 fn actor_commands_do_not_mutate_state_between_blocks() {
     let src = production_part(include_str!("../chain/chain_actor.rs"));
-    for (arm, refusal) in [
-        (
-            "ChainCommand::IssueViewGrant { response, .. }",
-            "view_grant_rpc_mutation_error()",
-        ),
-        (
-            "ChainCommand::RevokeViewGrant { response, .. }",
-            "view_grant_rpc_mutation_error()",
-        ),
-        (
-            "ChainCommand::SocialDelete { response, .. }",
-            "social_delete_rpc_mutation_error()",
-        ),
+    for removed in [
+        "IssueViewGrant",
+        "RevokeViewGrant",
+        "SocialDelete",
+        "RegisterConfidentialCommit",
     ] {
-        let w = window(src, arm, 700);
-        assert!(w.contains(refusal), "{arm} must refuse with {refusal}");
-        assert!(w.contains("continue;"));
+        assert!(
+            !src.contains(&format!("ChainCommand::{removed}")),
+            "the chain actor must not offer `{removed}` between blocks"
+        );
     }
-    assert!(src.contains("Out-of-block confidential commit registration is disabled"));
     // The remaining direct credit path is devnet-only.
     let chain = production_part(include_str!("../chain/blockchain.rs"));
     let credit = window(chain, "pub fn credit_development_account(", 1600);
     assert!(credit.contains("self.mainnet_chain_id()"));
     assert!(credit.contains("self.devnet_chain_id()"));
-}
-
-/// A missed storage challenge settles through
-/// the one `apply_bond_slash` path, and the replayable-signature domain tag the
-/// ledger names is no longer in the tree.
-#[test]
-fn missed_challenge_settles_through_one_slash_path() {
-    let m = production_part(include_str!("../chain/storage_maintenance.rs"));
-    let body = window(m, "pub(crate) fn finalize_missed_challenges(", 6000);
-    assert_eq!(
-        body.matches("apply_bond_slash(").count(),
-        1,
-        "missed challenges must settle through exactly one bond-slash call site"
-    );
-    for file in [
-        include_str!("../domain/storage_deal.rs"),
-        include_str!("../chain/storage_maintenance.rs"),
-        include_str!("../execution/executor.rs"),
-    ] {
-        assert!(!file.contains("BUD_OPEN_DEAL_V1"));
-    }
 }
 
 /// Every node derives the same
@@ -487,7 +453,7 @@ fn default_secret_and_data_dirs_are_git_ignored() {
 fn reward_pool_is_paid_from_the_epoch_transition() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
     let at = src
-        .find("crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch)")
+        .find("crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch, block.chain_id)")
         .expect("pay_epoch must be called from the production epoch transition");
     assert!(
         src[..at]
@@ -533,8 +499,10 @@ fn archive_profile_compose_and_dockerfile_are_consistent() {
 /// serve a proof for state that no longer exists.
 #[test]
 fn qc_import_is_weighted_and_proof_cache_is_content_keyed() {
-    let chain = production_part(include_str!("../chain/blockchain.rs"));
-    assert!(chain.contains("if covered < committee.quorum_seats()"));
+    // The seat-quorum check lives with the certificate verifier the chain
+    // imports through.
+    let finality = production_part(include_str!("../chain/finality.rs"));
+    assert!(finality.contains("if covered < committee.quorum_seats()"));
     let actor = production_part(include_str!("../chain/chain_actor.rs"));
     let proof = window(actor, "fn account_proof(&mut self", 1200);
     assert!(proof.contains("state.get_account_proof(addr)"));

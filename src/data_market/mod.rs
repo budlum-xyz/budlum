@@ -1,30 +1,54 @@
-//! B.U.D. 3.0 Data Market (Section 5.6).
+//! Polen, the B.U.D. data market: one module for listings, sales, data
+//! rights and the read gate.
 //!
-//! Sales bind a B.U.D. 3.0 [`ContentId`] and [`ContentRef`], verify post-quantum
-//! ML-DSA-87 buyer authorization bound to `(chain_id, listing_id, content_id, price_atoms)`,
-//! settle payment atomically, and issue unlinkable access through `bud3::grants`.
+//! * [`sale`]: the optimistic sale an online seller answers and the sale the
+//!   Key Release Board releases for an offline one, with the sale lock.
+//! * [`DataMarketRegistry`] (this file): a signed purchase that binds a
+//!   B.U.D. [`ContentId`] and [`ContentRef`], verifies an ML-DSA-87 buyer
+//!   authorization bound to `(chain_id, listing_id, content_id,
+//!   price_atoms)`, settles payment and issues an unlinkable `bud::grants`
+//!   row.
+//! * [`data_rights`], [`offers`], [`content_gate`]: data assets, access
+//!   grants and sale authorizations, the registry the chain state holds,
+//!   and the gate between a data asset and its bytes.
 //!
 //! exposed for: Data Market `bud_dataMarket*` RPC handlers and block execution.
+
+mod assets;
+/// The read gate that keeps paid content behind the payment that bought it.
+pub mod content_gate;
+/// Data assets, access grants, sale authorizations and AI input references.
+pub mod data_rights;
+/// The seller-offer economy and the registry the chain state holds.
+pub mod offers;
+/// The optimistic sale and the board-released sale.
+pub mod sale;
+
+pub use assets::{AssetId, GrantId, Signature64};
+pub use content_gate::{ContentGateError, ProtectedContent};
+pub use data_rights::{
+    AccessGrant, AccessGrantStatus, AiDataInputRef, DataAsset, DataAssetStatus, EncryptionPolicy,
+    SaleAuthorization, SaleAuthorizationId, POLLEN_AI_INPUT_REF_PREFIX,
+};
+pub use offers::{DataOffer, MarketplaceRegistry, PollenPurchaseReceipt};
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bud::content_id::{ContentId, ContentKey};
+use crate::bud::content_ref::{ContentRef, ContentRefError};
+use crate::bud::grants::{
+    capsule_commitment, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
+};
+use crate::bud::registry::{BudRegistry, NftId, ObjectKey, RegistryError};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::ctx::STORAGE_V2;
-use crate::crypto::pq::{validate_public_key, verify};
-use crate::crypto::scheme::SchemeId;
-use crate::storage::bud3::content_id::{ContentId, ContentKey};
-use crate::storage::bud3::content_ref::{ContentRef, ContentRefError};
-use crate::storage::bud3::grants::{
-    build_grant_row, compute_grant_tag, seal_grant_key_package, GrantBud3Error, GrantRow,
-};
-use crate::storage::bud3::registry::{Bud3Registry, NftId, ObjectKey, RegistryError};
+use crate::crypto::ctx::DATA_PURCHASE_V1;
 
 /// Domain tag binding a Data Market purchase authorization.
-pub const DOMAIN_DATA_MARKET_PURCHASE: &[u8] = b"BDLM_BUD3_DATA_MARKET_PURCHASE_V1";
+pub const DOMAIN_DATA_MARKET_PURCHASE: &[u8] = b"BDLM_BUD_DATA_MARKET_PURCHASE_V1";
 
 /// Canonical `bud_dataMarket*` JSON-RPC method names ( item 3).
 pub const DATA_MARKET_RPC_METHODS: &[&str] = &[
@@ -39,10 +63,13 @@ pub const DATA_MARKET_RPC_METHODS: &[&str] = &[
     "bud_dataMarketPurchase",
 ];
 
-/// Errors refused by the B.U.D. 3.0 Data Market.
+/// Errors refused by the B.U.D. Data Market.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataMarketError {
     ZeroSellerOrPrice,
+    PriceOrDurationOutOfRange,
+    SellerListingLimitReached,
+    DuplicateActiveListing,
     SelfPurchase,
     ExpiryOverflow,
     CapacityExceeded,
@@ -56,17 +83,26 @@ pub enum DataMarketError {
     InvalidBuyerSignature,
     PaymentFailed(String),
     ReplayedPurchase,
-    Grant(GrantBud3Error),
+    Grant(GrantBudError),
     Registry(RegistryError),
 }
 
 /// Maximum active and historical listings retained in `DataMarketRegistry`.
 pub const MAX_DATA_MARKET_LISTINGS: usize = 65_536;
 
+/// Maximum active listings one seller may hold concurrently so a
+/// single account cannot exhaust [`MAX_DATA_MARKET_LISTINGS`].
+const MAX_DATA_MARKET_LISTINGS_PER_SELLER: usize = 256;
+
+/// Longest grant window a Data Market listing may advertise,
+/// matching the registry duration ceiling so a seller cannot pin an unbuyable
+/// `ExpiryOverflow` listing.
+const MAX_DATA_MARKET_GRANT_DURATION_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
+
 /// Maximum settled receipts and replay keys retained in `DataMarketRegistry`.
 pub const MAX_DATA_MARKET_RECEIPTS: usize = 262_144;
 
-/// On-chain listing of a B.U.D. 3.0 data object in the Data Market.
+/// On-chain listing of a B.U.D. data object in the Data Market.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataMarketListing {
     pub listing_id: [u8; 32],
@@ -78,20 +114,25 @@ pub struct DataMarketListing {
     pub active: bool,
 }
 
-/// Post-quantum V5 (ML-DSA-87) buyer purchase authorization.
+/// A buyer's purchase authorization, signed by the buyer's account policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PurchaseAuthorizationV5 {
+pub struct PurchaseAuthorization {
     pub chain_id: u64,
     pub listing_id: [u8; 32],
     pub content_id: ContentId,
     pub price_atoms: u64,
     pub buyer: Address,
-    pub buyer_ml_dsa_87_pk: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of the
+    /// buyer's policy.
+    pub buyer_policy_keys: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// [`PurchaseAuthorization::signing_digest`] under
+    /// `BDLM/DATA_PURCHASE/V1`.
     pub buyer_signature: Vec<u8>,
     pub buyer_hpke_pk: Vec<u8>,
 }
 
-impl PurchaseAuthorizationV5 {
+impl PurchaseAuthorization {
     /// Domain-separated digest binding `chain_id`, `listing_id`, `content_id`, and `price_atoms`.
     ///
     /// exposed for: wallet/CLI `bud_dataMarketPreparePurchase` signing.
@@ -110,32 +151,35 @@ impl PurchaseAuthorizationV5 {
         ])
     }
 
-    /// Verify the ML-DSA-87 signature and chain/price bindings.
+    /// Verify the buyer's policy signature and the chain binding.
     ///
     /// exposed for: `DataMarketRegistry::settle_purchase_with_grant`.
-    pub fn verify_pq(&self, expected_chain_id: u64) -> Result<(), DataMarketError> {
+    pub fn verify_buyer(
+        &self,
+        accounts: &AccountState,
+        expected_chain_id: u64,
+    ) -> Result<(), DataMarketError> {
+        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
         if self.chain_id != expected_chain_id {
             return Err(DataMarketError::ChainIdMismatch {
                 signed: self.chain_id,
                 expected: expected_chain_id,
             });
         }
-        validate_public_key(SchemeId::ML_DSA_87, &self.buyer_ml_dsa_87_pk)
+        let keys = PolicyKeys::decode(&self.buyer_policy_keys)
             .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        let derived = crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-            &self.buyer_ml_dsa_87_pk,
-        )
-        .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        if derived != self.buyer {
-            return Err(DataMarketError::InvalidBuyerSignature);
-        }
-        let digest = self.signing_digest();
-        verify(
-            SchemeId::ML_DSA_87,
-            &self.buyer_ml_dsa_87_pk,
-            &digest,
-            STORAGE_V2,
-            &self.buyer_signature,
+        let signature = PolicySignature::decode(&self.buyer_signature)
+            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
+        accounts
+            .auth_policies
+            .check_keys(&self.buyer, &keys, expected_chain_id)
+            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
+        verify_in(
+            &accounts.scheme_registry,
+            &keys,
+            DATA_PURCHASE_V1,
+            &self.signing_digest(),
+            &signature,
         )
         .map_err(|_| DataMarketError::InvalidBuyerSignature)
     }
@@ -145,11 +189,12 @@ impl PurchaseAuthorizationV5 {
 #[derive(Debug, Clone)]
 pub struct SellerGrantBundle {
     pub grant_nonce: [u8; 32],
-    pub one_time_ml_dsa_65_pk: Vec<u8>,
+    /// `revoke_lock(grant_tag, secret)` for a secret only the seller keeps.
+    pub revoke_lock: [u8; 32],
     pub content_key: ContentKey,
 }
 
-/// Receipt emitted after settling payment and issuing a `bud3::grants` access grant.
+/// Receipt emitted after settling payment and issuing a `bud::grants` access grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataMarketPurchaseReceipt {
     pub listing_id: [u8; 32],
@@ -159,7 +204,7 @@ pub struct DataMarketPurchaseReceipt {
     pub expires_at_epoch: u64,
 }
 
-/// B.U.D. 3.0 Data Market registry.
+/// B.U.D. Data Market registry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DataMarketRegistry {
     #[serde(with = "crate::core::map_keys")]
@@ -178,12 +223,12 @@ impl DataMarketRegistry {
         Self::default()
     }
 
-    /// Register a B.U.D. 3.0 object listing in the Data Market.
+    /// Register a B.U.D. object listing in the Data Market.
     ///
     /// exposed for: Data Market listing creation.
     pub fn create_listing(
         &mut self,
-        bud3: &Bud3Registry,
+        bud: &BudRegistry,
         seller: Address,
         target: (ContentId, ObjectKey, NftId),
         price_atoms: u64,
@@ -192,10 +237,20 @@ impl DataMarketRegistry {
         if seller == Address::zero() || price_atoms == 0 || grant_duration_epochs == 0 {
             return Err(DataMarketError::ZeroSellerOrPrice);
         }
+        if price_atoms > crate::tokenomics::BUD_TOTAL_SUPPLY
+            || grant_duration_epochs > MAX_DATA_MARKET_GRANT_DURATION_EPOCHS
+        {
+            return Err(DataMarketError::PriceOrDurationOutOfRange);
+        }
         let (content_id, object_commitment, nft_id) = target;
-        let obj = bud3
-            .object(&object_commitment)
+        // Only a live object can be sold: a tombstoned or replaced key is
+        // not what a buyer would receive.
+        let (live_commitment, obj) = bud
+            .resolve_live_object(&object_commitment)
             .ok_or(DataMarketError::UnknownObject)?;
+        if live_commitment != object_commitment {
+            return Err(DataMarketError::UnknownObject);
+        }
         if obj.record.content_id != content_id {
             return Err(DataMarketError::ContentIdMismatch);
         }
@@ -212,10 +267,34 @@ impl DataMarketRegistry {
             &object_commitment,
             &nft_id,
         ]);
+        if self
+            .listings
+            .get(&listing_id)
+            .is_some_and(|existing| existing.active)
+        {
+            return Err(DataMarketError::DuplicateActiveListing);
+        }
+        let seller_active = self
+            .listings
+            .values()
+            .filter(|existing| existing.active && existing.seller == seller)
+            .count();
+        if seller_active >= MAX_DATA_MARKET_LISTINGS_PER_SELLER {
+            return Err(DataMarketError::SellerListingLimitReached);
+        }
         if !self.listings.contains_key(&listing_id)
             && self.listings.len() >= MAX_DATA_MARKET_LISTINGS
         {
-            return Err(DataMarketError::CapacityExceeded);
+            // Check whether sweeping inactive listings will free a slot before mutating.
+            let active_total = self
+                .listings
+                .values()
+                .filter(|existing| existing.active)
+                .count();
+            if active_total >= MAX_DATA_MARKET_LISTINGS {
+                return Err(DataMarketError::CapacityExceeded);
+            }
+            self.listings.retain(|_, existing| existing.active);
         }
         let listing = DataMarketListing {
             listing_id,
@@ -258,20 +337,21 @@ impl DataMarketRegistry {
     }
 
     /// Atomically verify V5 PQ authorization, transfer `price_atoms` from buyer to seller,
-    /// and issue an unlinkable `bud3::grants` [`GrantRow`] ( item 3, `G-4`).
+    /// and issue an unlinkable `bud::grants` [`GrantRow`] with the `SALE` policy.
+    /// Returns the receipt, the row and the capsule bytes sealed to the buyer.
     ///
     /// exposed for: `bud_dataMarketPurchase` settlement.
     pub fn settle_purchase_with_grant(
         &mut self,
         accounts: &mut AccountState,
-        bud3: &mut Bud3Registry,
+        bud: &mut BudRegistry,
         expected_chain_id: u64,
-        auth: &PurchaseAuthorizationV5,
+        auth: &PurchaseAuthorization,
         seller_grant: &SellerGrantBundle,
         current_epoch: u64,
-    ) -> Result<(DataMarketPurchaseReceipt, GrantRow), DataMarketError> {
+    ) -> Result<(DataMarketPurchaseReceipt, GrantRow, Vec<u8>), DataMarketError> {
         let _ = DATA_MARKET_RPC_METHODS;
-        auth.verify_pq(expected_chain_id)?;
+        auth.verify_buyer(accounts, expected_chain_id)?;
         let listing = self
             .listings
             .get(&auth.listing_id)
@@ -286,7 +366,7 @@ impl DataMarketRegistry {
         if self.receipts.len() >= MAX_DATA_MARKET_RECEIPTS {
             return Err(DataMarketError::CapacityExceeded);
         }
-        let (live_commitment, live_obj) = bud3
+        let (live_commitment, live_obj) = bud
             .resolve_live_object(&listing.content_ref.object_commitment)
             .ok_or(DataMarketError::UnknownObject)?;
         if live_obj.owner != *listing.seller.as_bytes()
@@ -309,32 +389,33 @@ impl DataMarketRegistry {
         }
 
         let grant_tag = compute_grant_tag(&listing.nft_id, &seller_grant.grant_nonce);
-        let sealed_pkg = seal_grant_key_package(
+        let capsule = Capsule::direct(
             &auth.buyer_hpke_pk,
             &grant_tag,
             &live_commitment,
             &seller_grant.content_key,
         )
-        .map_err(DataMarketError::Grant)?;
+        .map_err(DataMarketError::Grant)?
+        .to_bytes();
         let expires_at_epoch = current_epoch
             .checked_add(listing.grant_duration_epochs)
             .ok_or(DataMarketError::ExpiryOverflow)?;
-        let row = build_grant_row(
-            &listing.nft_id,
-            &seller_grant.grant_nonce,
-            seller_grant.one_time_ml_dsa_65_pk.clone(),
-            sealed_pkg,
+        let row = GrantRow {
+            grant_tag,
+            revoke_lock: seller_grant.revoke_lock,
+            capsule: capsule_commitment(&capsule)
+                .ok_or(DataMarketError::Grant(GrantBudError::InvalidCapsule))?,
             expires_at_epoch,
-            current_epoch,
-        )
-        .map_err(DataMarketError::Grant)?;
+            policy: GrantPolicy::SALE,
+            reserved: 0,
+        };
 
         // Validate every grant-issuance condition BEFORE debiting the buyer.
-        bud3.validate_view_grant(
+        bud.validate_view_grant(
             &listing.nft_id,
             &seller_grant.grant_nonce,
             listing.seller.as_bytes(),
-            &row,
+            (&row, &capsule),
             current_epoch,
         )
         .map_err(DataMarketError::Registry)?;
@@ -350,11 +431,11 @@ impl DataMarketRegistry {
                 crate::core::account::BudEnvUnit::BudZeroAtom,
             )
             .map_err(DataMarketError::PaymentFailed)?;
-        if let Err(reg_err) = bud3.issue_grant(
+        if let Err(reg_err) = bud.issue_view_grant(
             &listing.nft_id,
             &seller_grant.grant_nonce,
             listing.seller.as_bytes(),
-            row.clone(),
+            (row, &capsule),
             current_epoch,
         ) {
             // Roll back buyer payment atomically so buyer never pays without a grant.
@@ -376,19 +457,17 @@ impl DataMarketRegistry {
             expires_at_epoch,
         };
         self.receipts.push(receipt.clone());
-        Ok((receipt, row))
+        Ok((receipt, row, capsule))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bud::grants::{check_capsule, revoke_lock};
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::pipeline::prepare_public_upload;
     use crate::crypto::hpke::HpkeKeyPair;
-    use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign};
-    use crate::storage::bud3::grants::open_grant_key_package;
-    use crate::storage::bud3::limits::{Bud3Limits, Profile};
-    use crate::storage::bud3::pipeline::prepare_public_upload;
-    use crate::storage::bud3::placement::{Class, Share};
 
     const P: Profile = Profile {
         id: 0,
@@ -401,108 +480,83 @@ mod tests {
     #[test]
     fn data_market_sale_uses_grant() {
         let seller = Address([0x41; 32]);
-        let buyer_pq_seed = [0x51u8; 32];
-        let buyer_pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &buyer_pq_seed).expect("pk87");
-        let buyer =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&buyer_pq_pk)
-                .expect("derived buyer address");
+        let (buyer_pq_seed, buyer) = crate::execution::coordinator::test_uel_signer(0x51);
         let mut accounts = AccountState::new();
         accounts.credit_account(&buyer, 500);
 
-        let mut bud3 = Bud3Registry::default();
+        let mut bud = BudRegistry::default();
         let dataset = b"curated medical sensor telemetry v3".repeat(8);
-        let up = prepare_public_upload(&dataset, &P, &Bud3Limits::default(), 8).expect("upload");
+        let up = prepare_public_upload(
+            &dataset,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .expect("upload");
         let cid = up.record.content_id;
         let obj_key = up.record.commitment;
-        bud3.register_object(
-            seller.0,
-            up.record,
-            vec![
-                (
-                    0,
-                    Share {
-                        validator: [3u8; 32],
-                        class: Class::Full,
-                        first_esi: 0,
-                        symbols: 4,
-                    },
-                ),
-                (
-                    0,
-                    Share {
-                        validator: [4u8; 32],
-                        class: Class::Full,
-                        first_esi: 4,
-                        symbols: 4,
-                    },
-                ),
-            ],
-            1,
-            40,
-        )
-        .expect("register");
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
         let nft_id = [0x99u8; 32];
-        bud3.bind_nft(nft_id, seller.0, Some(seller.0), &obj_key)
+        bud.bind_nft(nft_id, seller.0, Some(seller.0), &obj_key)
             .expect("bind nft");
 
         let mut market = DataMarketRegistry::new();
         assert_eq!(
-            market.create_listing(&bud3, Address([0x42; 32]), (cid, obj_key, nft_id), 25, 10),
+            market.create_listing(&bud, Address([0x42; 32]), (cid, obj_key, nft_id), 25, 10),
             Err(DataMarketError::NotObjectOwner),
             "a different account cannot list the object"
         );
         assert_eq!(
-            market.create_listing(&bud3, seller, (cid, obj_key, [0x98; 32]), 25, 10),
+            market.create_listing(&bud, seller, (cid, obj_key, [0x98; 32]), 25, 10),
             Err(DataMarketError::NotObjectOwner),
             "the seller cannot list an NFT not bound to this object"
         );
         assert!(market.listings.is_empty(), "rejections leave no listing");
         let listing = market
-            .create_listing(&bud3, seller, (cid, obj_key, nft_id), 25, 10)
+            .create_listing(&bud, seller, (cid, obj_key, nft_id), 25, 10)
             .expect("listing");
 
         let buyer_hpke = HpkeKeyPair::from_seed(&[0x52u8; 32]).expect("hpke");
 
-        let mut auth = PurchaseAuthorizationV5 {
+        let mut auth = PurchaseAuthorization {
             chain_id: 45_261,
             listing_id: listing.listing_id,
             content_id: cid,
             price_atoms: 25,
             buyer,
-            buyer_ml_dsa_87_pk: buyer_pq_pk,
+            buyer_policy_keys: Vec::new(),
             buyer_signature: Vec::new(),
             buyer_hpke_pk: buyer_hpke.public_key().to_vec(),
         };
-        auth.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer_pq_seed,
-            &auth.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .expect("sign87");
+        (auth.buyer_policy_keys, auth.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer_pq_seed,
+                DATA_PURCHASE_V1,
+                &auth.signing_digest(),
+            );
 
         // A listing cannot remain purchasable after its NFT reference is
         // burned, even while the object survives under a different NFT.
-        let mut stale_bud3 = bud3.clone();
-        stale_bud3
+        let mut stale_bud = bud.clone();
+        stale_bud
             .bind_nft([0x98; 32], seller.0, Some(seller.0), &obj_key)
             .expect("keep object alive under another NFT");
-        assert!(!stale_bud3
+        assert!(!stale_bud
             .burn_reference(&nft_id, &seller.0, 2)
             .expect("burn listed NFT only"));
         let mut stale_accounts = accounts.clone();
         let mut stale_market = market.clone();
-        let before_stale_object = stale_bud3.state_root();
+        let before_stale_object = stale_bud.state_root();
         assert_eq!(
             stale_market.settle_purchase_with_grant(
                 &mut stale_accounts,
-                &mut stale_bud3,
+                &mut stale_bud,
                 45_261,
                 &auth,
                 &SellerGrantBundle {
                     grant_nonce: [0x71; 32],
-                    one_time_ml_dsa_65_pk: Vec::new(),
+                    revoke_lock: [0x72; 32],
                     content_key: ContentKey([0x77; 32]),
                 },
                 2,
@@ -510,36 +564,33 @@ mod tests {
             Err(DataMarketError::NotObjectOwner)
         );
         assert_eq!(stale_accounts.get_balance(&buyer), 500);
-        assert_eq!(stale_bud3.state_root(), before_stale_object);
+        assert_eq!(stale_bud.state_root(), before_stale_object);
         assert!(stale_market.receipts.is_empty());
 
         // An attacker must not sign a valid digest naming somebody else's
         // funded buyer address: signature and payer must refer to the same
-        // ML-DSA-87 key before any debit or grant.
+        // account policy before any debit or grant.
         let victim = Address([0x43; 32]);
         accounts.credit_account(&victim, 500);
         let mut forged = auth.clone();
         forged.buyer = victim;
-        forged.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer_pq_seed,
-            &forged.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .expect("attacker signs forged payer");
+        (forged.buyer_policy_keys, forged.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer_pq_seed,
+                DATA_PURCHASE_V1,
+                &forged.signing_digest(),
+            );
         let before_accounts = accounts.calculate_state_root();
-        let before_bud3 = bud3.state_root();
+        let before_bud = bud.state_root();
         let before_receipts = market.receipts.len();
         let forged_result = market.settle_purchase_with_grant(
             &mut accounts,
-            &mut bud3,
+            &mut bud,
             45_261,
             &forged,
             &SellerGrantBundle {
                 grant_nonce: [0x71; 32],
-                one_time_ml_dsa_65_pk: ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x72; 32])
-                    .expect("one-time pk"),
+                revoke_lock: [0x72; 32],
                 content_key: ContentKey([0x77; 32]),
             },
             2,
@@ -549,7 +600,7 @@ mod tests {
             Err(DataMarketError::InvalidBuyerSignature)
         ));
         assert_eq!(accounts.calculate_state_root(), before_accounts);
-        assert_eq!(bud3.state_root(), before_bud3);
+        assert_eq!(bud.state_root(), before_bud);
         assert_eq!(market.receipts.len(), before_receipts);
 
         // Wrong chain_id must be refused with zero balance mutation (`G-4`).
@@ -558,12 +609,12 @@ mod tests {
         assert!(market
             .settle_purchase_with_grant(
                 &mut accounts,
-                &mut bud3,
+                &mut bud,
                 45_261,
                 &wrong_chain,
                 &SellerGrantBundle {
                     grant_nonce: [0x61; 32],
-                    one_time_ml_dsa_65_pk: Vec::new(),
+                    revoke_lock: [0x72; 32],
                     content_key: ContentKey([0x77; 32]),
                 },
                 2,
@@ -571,35 +622,36 @@ mod tests {
             .is_err());
         assert_eq!(accounts.get_balance(&buyer), 500);
 
-        let otk_seed = [0x62u8; 32];
-        let otk_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &otk_seed).expect("pk65");
+        let revoke_secret = [0x62u8; 32];
+        let lock = revoke_lock(&compute_grant_tag(&nft_id, &[0x61; 32]), &revoke_secret);
         let ck = ContentKey([0x77u8; 32]);
-        let (rcpt, row) = market
+        let (rcpt, row, capsule) = market
             .settle_purchase_with_grant(
                 &mut accounts,
-                &mut bud3,
+                &mut bud,
                 45_261,
                 &auth,
                 &SellerGrantBundle {
                     grant_nonce: [0x61; 32],
-                    one_time_ml_dsa_65_pk: otk_pk.clone(),
+                    revoke_lock: lock,
                     content_key: ck.clone(),
                 },
                 2,
             )
-            .expect("settle purchase with bud3::grants");
+            .expect("settle purchase with bud::grants");
 
         assert_eq!(accounts.get_balance(&buyer), 475);
         assert_eq!(accounts.get_balance(&seller), 25);
-        assert!(bud3.active_grant(&rcpt.grant_tag, 3).is_some());
+        assert!(bud.active_grant(&rcpt.grant_tag, 3).is_some());
 
-        let (opened_obj, opened_ck) =
-            open_grant_key_package(&buyer_hpke, &row.grant_tag, &row.sealed_key_package)
-                .expect("buyer opens HPKE grant package");
+        assert_eq!(row.policy, GrantPolicy::SALE);
+        let (opened_obj, opened_ck) = check_capsule(&row, &capsule)
+            .and_then(|c| c.open_direct(&buyer_hpke, &row.grant_tag))
+            .expect("buyer opens the capsule");
         assert_eq!(opened_obj, obj_key);
         assert_eq!(opened_ck, ck);
-        assert!(bud3.active_grant(&rcpt.grant_tag, 3).is_some());
-        assert!(bud3
+        assert!(bud.active_grant(&rcpt.grant_tag, 3).is_some());
+        assert!(bud
             .active_grant(&rcpt.grant_tag, rcpt.expires_at_epoch)
             .is_none());
 
@@ -607,12 +659,12 @@ mod tests {
         let seller_balance = accounts.get_balance(&seller);
         let replay = market.settle_purchase_with_grant(
             &mut accounts,
-            &mut bud3,
+            &mut bud,
             45_261,
             &auth,
             &SellerGrantBundle {
                 grant_nonce: [0x61; 32],
-                one_time_ml_dsa_65_pk: otk_pk,
+                revoke_lock: lock,
                 content_key: ck,
             },
             3,
@@ -622,40 +674,34 @@ mod tests {
         assert_eq!(accounts.get_balance(&seller), seller_balance);
 
         // Regression: expiry overflow, self-purchase wash-trade, and deactivated listing fail closed.
-        let buyer2_seed = [0x58u8; 32];
-        let buyer2_pk = ml_dsa_public_key(SchemeId::ML_DSA_87, &buyer2_seed).unwrap();
-        let buyer2 =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&buyer2_pk)
-                .unwrap();
+        let (buyer2_seed, buyer2) = crate::execution::coordinator::test_uel_signer(0x58);
         accounts.credit_account(&buyer2, 500);
-        let mut auth2 = PurchaseAuthorizationV5 {
+        let mut auth2 = PurchaseAuthorization {
             chain_id: 45_261,
             listing_id: listing.listing_id,
             content_id: listing.content_ref.content_id,
             price_atoms: listing.price_atoms,
             buyer: buyer2,
-            buyer_ml_dsa_87_pk: buyer2_pk,
+            buyer_policy_keys: Vec::new(),
             buyer_signature: Vec::new(),
             buyer_hpke_pk: buyer_hpke.public_key().to_vec(),
         };
-        auth2.buyer_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &buyer2_seed,
-            &auth2.signing_digest(),
-            STORAGE_V2,
-            &[0u8; 32],
-        )
-        .unwrap();
-        let otk2 = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x69; 32]).unwrap();
+        (auth2.buyer_policy_keys, auth2.buyer_signature) =
+            crate::execution::coordinator::test_policy_statement(
+                &buyer2_seed,
+                DATA_PURCHASE_V1,
+                &auth2.signing_digest(),
+            );
+        let lock2 = [0x69u8; 32];
         assert_eq!(
             market.settle_purchase_with_grant(
                 &mut accounts,
-                &mut bud3,
+                &mut bud,
                 45_261,
                 &auth2,
                 &SellerGrantBundle {
                     grant_nonce: [0x68; 32],
-                    one_time_ml_dsa_65_pk: otk2.clone(),
+                    revoke_lock: lock2,
                     content_key: ContentKey([0x77; 32]),
                 },
                 u64::MAX,
@@ -675,17 +721,136 @@ mod tests {
         assert_eq!(
             market.settle_purchase_with_grant(
                 &mut accounts,
-                &mut bud3,
+                &mut bud,
                 45_261,
                 &auth2,
                 &SellerGrantBundle {
                     grant_nonce: [0x68; 32],
-                    one_time_ml_dsa_65_pk: otk2,
+                    revoke_lock: lock2,
                     content_key: ContentKey([0x77; 32]),
                 },
                 3,
             ),
             Err(DataMarketError::InactiveListing)
         );
+    }
+
+    #[test]
+    fn a_tombstoned_object_cannot_be_listed() {
+        let seller = Address([0x41; 32]);
+        let mut bud = BudRegistry::default();
+        let dataset = b"tombstoned listing check".repeat(8);
+        let up = prepare_public_upload(
+            &dataset,
+            &P,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&P),
+        )
+        .expect("upload");
+        let cid = up.record.content_id;
+        let obj_key = up.record.commitment;
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
+        let nft_id = [0x99u8; 32];
+        bud.bind_nft(nft_id, seller.0, Some(seller.0), &obj_key)
+            .expect("bind nft");
+        assert!(bud
+            .burn_reference(&nft_id, &seller.0, 2)
+            .expect("burn last reference"));
+
+        let mut market = DataMarketRegistry::new();
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft_id), 25, 10),
+            Err(DataMarketError::UnknownObject)
+        );
+    }
+
+    #[test]
+    fn create_listing_refuses_out_of_range_terms_a_live_duplicate_and_a_full_seller() {
+        let seller = Address([0x31; 32]);
+        let other = Address([0x32; 32]);
+        let mut bud = BudRegistry::default();
+        let upload = |payload: &[u8]| {
+            prepare_public_upload(
+                payload,
+                &P,
+                &BudLimits::default(),
+                crate::bud::pipeline::test_space(&P),
+            )
+            .expect("upload")
+        };
+        let up = upload(&b"bounded data market payload".repeat(8));
+        let cid = up.record.content_id;
+        let obj_key = up.record.commitment;
+        bud.register_placed(seller.0, up.record, 1, 40)
+            .expect("register");
+        let other_up = upload(&b"another seller payload".repeat(8));
+        let other_cid = other_up.record.content_id;
+        let other_key = other_up.record.commitment;
+        bud.register_placed(other.0, other_up.record, 1, 40)
+            .expect("register other");
+
+        let nft0 = [0x80u8; 32];
+        bud.bind_nft(nft0, seller.0, Some(seller.0), &obj_key)
+            .expect("bind nft0");
+
+        let mut market = DataMarketRegistry::new();
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft0), u64::MAX, 10),
+            Err(DataMarketError::PriceOrDurationOutOfRange)
+        );
+        assert_eq!(
+            market.create_listing(
+                &bud,
+                seller,
+                (cid, obj_key, nft0),
+                100,
+                MAX_DATA_MARKET_GRANT_DURATION_EPOCHS + 1,
+            ),
+            Err(DataMarketError::PriceOrDurationOutOfRange)
+        );
+
+        let first = market
+            .create_listing(&bud, seller, (cid, obj_key, nft0), 100, 10)
+            .expect("first listing");
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, nft0), 200, 10),
+            Err(DataMarketError::DuplicateActiveListing),
+            "re-listing a live id must not rewrite its price"
+        );
+        assert_eq!(
+            market.listing(&first.listing_id).map(|l| l.price_atoms),
+            Some(100)
+        );
+        market
+            .deactivate_listing(&first.listing_id, &seller)
+            .expect("deactivate");
+        market
+            .create_listing(&bud, seller, (cid, obj_key, nft0), 200, 10)
+            .expect("relist after deactivate");
+
+        for idx in 1..MAX_DATA_MARKET_LISTINGS_PER_SELLER {
+            let mut nft = [0x90u8; 32];
+            nft[1..9].copy_from_slice(&(idx as u64).to_le_bytes());
+            bud.bind_nft(nft, seller.0, Some(seller.0), &obj_key)
+                .expect("bind seller nft");
+            market
+                .create_listing(&bud, seller, (cid, obj_key, nft), 10, 5)
+                .expect("within the per-seller cap");
+        }
+        let extra = [0xEEu8; 32];
+        bud.bind_nft(extra, seller.0, Some(seller.0), &obj_key)
+            .expect("bind extra nft");
+        assert_eq!(
+            market.create_listing(&bud, seller, (cid, obj_key, extra), 10, 5),
+            Err(DataMarketError::SellerListingLimitReached)
+        );
+
+        let other_nft = [0xF1u8; 32];
+        bud.bind_nft(other_nft, other.0, Some(other.0), &other_key)
+            .expect("bind other nft");
+        market
+            .create_listing(&bud, other, (other_cid, other_key, other_nft), 10, 5)
+            .expect("another seller is not affected");
     }
 }

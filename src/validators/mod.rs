@@ -5,7 +5,7 @@
 //! operator key and raises its custody quota. The owner account (the stake
 //! owner, who also receives the rewards) is the only signer of the registration,
 //! class change and operator key rotation. The operator key, a separate
-//! ML-DSA-65 key that lives on the phone, signs only the custody quota update
+//! ML-DSA-87 key that lives on the phone, signs only the custody quota update
 //! and can do nothing else: it cannot move stake, change the class or change
 //! the reward address.
 //!
@@ -19,7 +19,6 @@ pub mod committee;
 pub mod handover;
 
 use crate::core::address::Address;
-use crate::crypto::scheme::SchemeId;
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
@@ -90,12 +89,8 @@ pub struct LeaderCommitment {
 /// The fields only a Full validator carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatFields {
-    /// The slot VRF key. The `PoS` engine still draws with it until the hash
-    /// chain election is the only election; it is refused for the
-    /// mobile classes.
-    pub vrf_key: Vec<u8>,
-    /// The ML-DSA-65 half of the finality vote.
-    pub pq_vote_key: Vec<u8>,
+    /// The lane A (BPQS) key of the finality vote.
+    pub lane_key: Vec<u8>,
     pub leader_commitment: LeaderCommitment,
 }
 
@@ -105,7 +100,8 @@ pub struct ValidatorRegistration {
     /// The stake owner. It must be the transaction sender.
     pub owner: Address,
     pub class: ValidatorClass,
-    /// ML-DSA-65 operator key.
+    /// SLH-DSA-SHAKE-256s operator service key
+    /// ([`crate::crypto::service_key`]).
     pub operator_key: Vec<u8>,
     pub bls_key: Vec<u8>,
     pub bls_pop: Vec<u8>,
@@ -148,32 +144,25 @@ pub enum ValidatorTx {
 }
 
 fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
-    crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, key).map_err(|e| {
+    crate::crypto::service_key::validate_public_key(key).map_err(|e| {
         ValidatorError::new(
             "validator_operator_key_invalid",
-            format!("the operator key must be an ML-DSA-65 public key: {e}"),
+            format!("the operator key must be an SLH-DSA-SHAKE-256s service key: {e}"),
         )
     })
 }
 
 impl SeatFields {
     fn check(&self) -> Result<(), ValidatorError> {
-        if self.vrf_key.len() != 32 {
+        if !crate::consensus::ldf::sig::LaneKey::is_lane_a(&self.lane_key) {
             return Err(ValidatorError::new(
-                "validator_seat_vrf_key",
-                "the VRF key must be 32 bytes",
+                "validator_seat_lane_key",
+                "the lane key must be a lane A (BPQS) key",
             ));
         }
-        crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &self.pq_vote_key).map_err(
-            |e| {
-                ValidatorError::new(
-                    "validator_seat_pq_vote_key",
-                    format!("the PQ vote key must be an ML-DSA-65 public key: {e}"),
-                )
-            },
-        )?;
         if self.leader_commitment.length == 0
-            || self.leader_commitment.length > crate::consensus::filiz::FILIZ_CHAIN_LENGTH
+            || self.leader_commitment.length
+                > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
         {
             return Err(ValidatorError::new(
                 "validator_seat_leader_commitment",
@@ -310,10 +299,9 @@ impl ValidatorTx {
                         "the custody quota must be positive",
                     ));
                 }
-                let expected =
-                    crate::crypto::pq::signature_len(SchemeId::ML_DSA_65).map_err(|e| {
-                        ValidatorError::new("validator_operator_key_invalid", e.to_string())
-                    })?;
+                let expected = crate::crypto::service_key::signature_len().map_err(|e| {
+                    ValidatorError::new("validator_operator_key_invalid", e.to_string())
+                })?;
                 if operator_signature.len() != expected {
                     return Err(ValidatorError::new(
                         "validator_operator_signature_length",
@@ -327,7 +315,33 @@ impl ValidatorTx {
     }
 }
 
-/// The bytes the operator key signs to raise a quota. The FIPS 204 context
+/// The label an operator derives its service key under
+/// ([`crate::crypto::service_key::ServiceKey::derive`]).
+pub const OPERATOR_KEY_LABEL: &[u8] = b"validator-operator";
+
+/// The operator service key of `operator_secret`.
+///
+/// # Errors
+///
+/// [`crate::crypto::pq::PqError`] when the key cannot be derived.
+pub fn operator_key(
+    operator_secret: &[u8; 32],
+) -> Result<crate::crypto::service_key::ServiceKey, crate::crypto::pq::PqError> {
+    crate::crypto::service_key::ServiceKey::derive(operator_secret, OPERATOR_KEY_LABEL)
+}
+
+/// The encoded operator public key of `operator_secret`.
+///
+/// # Errors
+///
+/// [`crate::crypto::pq::PqError`] when the key cannot be derived.
+pub fn operator_public_key(
+    operator_secret: &[u8; 32],
+) -> Result<Vec<u8>, crate::crypto::pq::PqError> {
+    operator_key(operator_secret).map(|k| k.public_key().to_vec())
+}
+
+/// The bytes the operator key signs to raise a quota. The FIPS 205 context
 /// (`ctx::VALIDATOR_V1`) separates it from every other signing surface; the
 /// chain id and the record sequence stop a replay.
 #[must_use]
@@ -397,6 +411,34 @@ impl ValidatorDirectory {
     #[must_use]
     pub fn get(&self, owner: &Address) -> Option<&ValidatorRecord> {
         self.records.get(&owner.0)
+    }
+
+    /// Seat `owner` as a Full validator whose storage attestations verify
+    /// under `operator_key`, without the registration transaction. Storage
+    /// tests need the key the executor reads attestations against; the
+    /// record declares no custody quota, so placement is unchanged.
+    #[cfg(test)]
+    pub(crate) fn seat_operator_for_test(&mut self, owner: Address, operator_key: Vec<u8>) {
+        self.records.insert(
+            owner.0,
+            ValidatorRecord {
+                owner,
+                class: ValidatorClass::Full,
+                stake: 0,
+                operator_key,
+                bls_key: Vec::new(),
+                bls_pop: Vec::new(),
+                peer_id: owner.0,
+                custody_quota_bytes: 0,
+                relay_offer: None,
+                gateway_offer: None,
+                registered_epoch: 0,
+                quota_seq: 0,
+                pending_class: None,
+                pending_operator_key: None,
+                pending_quota: None,
+            },
+        );
     }
 
     /// Every record, in owner order.
@@ -616,7 +658,7 @@ impl ValidatorDirectory {
     /// method checks the replay counter and the direction.
     ///
     /// A decrease is refused: a smaller quota is reached by releasing shares
-    /// (`StorageTx::ReleaseShares`), which carries no penalty.
+    /// (`BudTx::ReleaseShares`), which carries no penalty.
     ///
     /// # Errors
     ///

@@ -2,20 +2,19 @@
 //!
 //! WIRING: wired - the `CanaryReveal` arm of the executor
 //! (`src/execution/executor.rs`) calls [`apply_to_state`] in the block that
-//! accepts the proof; `Blockchain::handle_finality_cert`
+//! accepts the proof, and [`sweep_while_isolated`] behind every accepted
+//! settlement and external-domain transaction; `Blockchain::handle_finality_cert`
 //! (`src/chain/blockchain.rs`) reads [`bls_required_for_finality`];
 //! `AccountState::register_relayed_cross_domain_message` reads
-//! [`classical_intake`]; `TeeGates::kq_wallet_tee_shortcut`
-//! (`src/account_abstraction/tee_attestation.rs`) reads
-//! [`tee_shortcuts_open`]. Rules are pinned by this file's tests.
+//! [`classical_intake`]. Rules are pinned by this file's tests.
 //!
 //! The levels, from the alarm of `quantum_canary`:
 //!
 //! | Level | Effect |
 //! |---|---|
-//! | Watch (Kiragi) | TEE shortcuts close; a classical-class message waits seven days |
-//! | Restrict (Don) | a classical-class message is no longer taken at all |
-//! | Isolate (Zemheri) | classical native domains freeze, classical external domains isolate, the BLS half leaves finality |
+//! | Watch | a classical-class message waits seven days |
+//! | Restrict | a classical-class message is no longer taken at all |
+//! | Isolate | classical native domains freeze, classical external domains isolate, the BLS half leaves finality |
 //!
 //! A broken signature family is separate from the level: a lattice or hash
 //! signature break takes the scheme family along the status ladder to
@@ -24,7 +23,7 @@
 
 use super::quantum_canary::{AlarmKind, AlarmLevel, QuantumAlarmState};
 use crate::core::account::AccountState;
-use crate::crypto::scheme::{SchemeId, SchemeStatus, TransitionSource};
+use crate::crypto::scheme::{SchemeId, SchemeStatus};
 
 /// Blocks a classical-class message waits at Watch: seven days at the one
 /// second block time.
@@ -51,14 +50,9 @@ pub fn classical_intake(alarm: &QuantumAlarmState) -> ClassicalIntake {
     }
 }
 
-/// Whether TEE shortcuts stay open. They close at Watch.
-#[must_use]
-pub fn tee_shortcuts_open(alarm: &QuantumAlarmState) -> bool {
-    alarm.level() < AlarmLevel::Watch
-}
-
-/// Whether finality still needs the BLS certificate next to the ML-DSA QC.
-/// At Isolate the BLS half drops out and the QC alone suffices.
+/// Whether finality still needs the BLS aggregate next to the two lanes'
+/// hash signatures. At Isolate the BLS half drops out and the hash
+/// signatures of both lanes alone carry the LDF certificate.
 #[must_use]
 pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Isolate
@@ -69,14 +63,10 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
 pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
     if alarm.has(AlarmKind::LatticeBreak) {
-        schemes.extend([
-            SchemeId::ML_DSA_44,
-            SchemeId::ML_DSA_65,
-            SchemeId::ML_DSA_87,
-        ]);
+        schemes.push(SchemeId::ML_DSA_87);
     }
     if alarm.has(AlarmKind::HashSigBreak) {
-        schemes.extend([SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]);
+        schemes.push(SchemeId::SLH_DSA_SHAKE_256S);
     }
     schemes
 }
@@ -112,11 +102,7 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             let Some(next) = status.next() else {
                 break;
             };
-            if state
-                .scheme_registry
-                .transition_scheme(scheme, next, TransitionSource::CanaryAlarm)
-                .is_err()
-            {
+            if state.scheme_transition_from_alarm(scheme, next).is_err() {
                 break;
             }
             moved = true;
@@ -133,6 +119,29 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             .registry
             .isolate_classical_domains();
     }
+    report
+}
+
+/// Re-apply the Isolate sweep behind an accepted transaction.
+///
+/// [`apply_to_state`] runs once, in the block the alarm reaches Isolate. A
+/// domain can still come to deserve isolation afterwards: evidence accepted
+/// under the alarm shows a classical scheme, or a record changes. The
+/// executor calls this behind every accepted settlement and external-domain
+/// transaction while the alarm stands at Isolate. It moves nothing on a
+/// registry the sweep has already been applied to, and nothing at all below
+/// Isolate.
+pub fn sweep_while_isolated(state: &mut AccountState) -> AlarmEffectReport {
+    let mut report = AlarmEffectReport::default();
+    if state.settlement.quantum.alarm().level() < AlarmLevel::Isolate {
+        return report;
+    }
+    report.domains_frozen = state.settlement.domains.freeze_classical_domains();
+    report.external_isolated = state
+        .settlement
+        .external_intake
+        .registry
+        .isolate_classical_domains();
     report
 }
 
@@ -157,10 +166,9 @@ mod tests {
     }
 
     #[test]
-    fn the_levels_set_the_intake_tee_and_bls_rules() {
+    fn the_levels_set_the_intake_and_bls_rules() {
         let clear = alarm_with(&[]);
         assert_eq!(classical_intake(&clear), ClassicalIntake::Open);
-        assert!(tee_shortcuts_open(&clear));
         assert!(bls_required_for_finality(&clear));
 
         let watch = alarm_with(&[CanaryId::Ecc192]);
@@ -168,12 +176,10 @@ mod tests {
             classical_intake(&watch),
             ClassicalIntake::Wait(CLASSICAL_MESSAGE_WAIT_BLOCKS)
         );
-        assert!(!tee_shortcuts_open(&watch));
         assert!(bls_required_for_finality(&watch));
 
         let restrict = alarm_with(&[CanaryId::Ecc224]);
         assert_eq!(classical_intake(&restrict), ClassicalIntake::Stopped);
-        assert!(!tee_shortcuts_open(&restrict));
         assert!(bls_required_for_finality(&restrict));
 
         let isolate = alarm_with(&[CanaryId::EccK1]);
@@ -186,15 +192,11 @@ mod tests {
         assert!(dropped_schemes(&alarm_with(&[CanaryId::EccK1])).is_empty());
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
-            vec![
-                SchemeId::ML_DSA_44,
-                SchemeId::ML_DSA_65,
-                SchemeId::ML_DSA_87
-            ]
+            vec![SchemeId::ML_DSA_87]
         );
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Slh256s])),
-            vec![SchemeId::SLH_DSA_SHAKE_128S, SchemeId::SLH_DSA_SHAKE_256S]
+            vec![SchemeId::SLH_DSA_SHAKE_256S]
         );
         assert!(dropped_schemes(&alarm_with(&[CanaryId::HashSha3])).is_empty());
     }
@@ -232,7 +234,7 @@ mod tests {
         facts.record(ObservedScheme::Scheme(if bls {
             SchemeId::BLS12381_MINSIG
         } else {
-            SchemeId::ML_DSA_65
+            SchemeId::LMS_SHA256
         }));
         state.settlement.domains.record_observed(id, &facts);
     }
@@ -253,7 +255,7 @@ mod tests {
         }
     }
 
-    /// Isolate freezes the classical native domain and leaves the lattice one.
+    /// Isolate freezes the classical native domain and leaves the hash-signed one.
     #[test]
     fn isolate_freezes_classical_domains_only() {
         let mut state = state_with_alarm(&[CanaryId::EccK1]);
@@ -273,15 +275,66 @@ mod tests {
         assert_eq!(apply_to_state(&mut state), AlarmEffectReport::default());
     }
 
+    /// Under the alarm at Isolate a classical-class native domain is not
+    /// registered at all; below Isolate the same registration goes through.
+    #[test]
+    fn a_classical_domain_registration_is_refused_under_isolate() {
+        use crate::domain::types::ConsensusKind;
+        let classical =
+            || crate::domain::default_domain(9, ConsensusKind::PoS, 1338, "pos-qc-finality", 0);
+        let mut alarmed = state_with_alarm(&[CanaryId::EccK1]);
+        let err = crate::settlement::domains::register_domain(&mut alarmed, classical())
+            .expect_err("Isolate refuses a classical domain");
+        assert!(err.contains("quantum alarm at Isolate"), "{err}");
+        assert!(alarmed.settlement.domains.get(9).is_none());
+        let mut watched = state_with_alarm(&[CanaryId::Ecc192]);
+        if let Err(err) = crate::settlement::domains::register_domain(&mut watched, classical()) {
+            assert!(!err.contains("quantum alarm"), "{err}");
+        }
+    }
+
+    /// A domain shown to be classical after the alarm reached Isolate is
+    /// frozen by the transaction that showed it; below Isolate the sweep
+    /// moves nothing.
+    #[test]
+    fn the_sweep_catches_a_domain_shown_classical_after_the_alarm() {
+        use crate::crypto::facts::{CryptoFacts, ObservedScheme};
+        let mut state = state_with_alarm(&[CanaryId::EccK1]);
+        register_domain(&mut state, 2, false);
+        assert_eq!(apply_to_state(&mut state).domains_frozen, Vec::<u32>::new());
+        // Late evidence shows a classical scheme on domain 2.
+        let mut facts = CryptoFacts::new();
+        facts.record(ObservedScheme::Secp256k1);
+        state.settlement.domains.record_observed(2, &facts);
+        assert_eq!(sweep_while_isolated(&mut state).domains_frozen, vec![2]);
+        assert_eq!(
+            state.settlement.domains.get(2).map(|d| d.status),
+            Some(crate::domain::types::DomainStatus::Frozen)
+        );
+        assert_eq!(
+            sweep_while_isolated(&mut state),
+            AlarmEffectReport::default()
+        );
+
+        let mut watched = state_with_alarm(&[CanaryId::Ecc224]);
+        register_domain(&mut watched, 1, true);
+        assert_eq!(
+            sweep_while_isolated(&mut watched),
+            AlarmEffectReport::default()
+        );
+        assert_eq!(
+            watched.settlement.domains.get(1).map(|d| d.status),
+            Some(crate::domain::types::DomainStatus::Active)
+        );
+    }
+
     /// A lattice break takes the ML-DSA family to Disabled in the same pass.
     #[test]
-    fn a_lattice_break_disables_the_ml_dsa_family() {
-        let mut state = state_with_alarm(&[CanaryId::Lat65]);
-        assert!(state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_65));
+    fn lattice_canary_disables_the_account_policy_scheme() {
+        let mut state = state_with_alarm(&[CanaryId::Lat87]);
+        assert!(state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_87));
         let report = apply_to_state(&mut state);
-        assert!(report.schemes_disabled.contains(&SchemeId::ML_DSA_65));
         assert!(report.schemes_disabled.contains(&SchemeId::ML_DSA_87));
-        assert!(!state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_65));
         assert!(!state.scheme_registry.scheme_verifies(SchemeId::ML_DSA_87));
         assert_eq!(
             state.scheme_registry.scheme_status(SchemeId::ML_DSA_87),

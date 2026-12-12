@@ -6,7 +6,7 @@ use crate::execution::coordinator::foreign::ethereum::{
 use crate::execution::coordinator::state::NS_WASM_STORE;
 use crate::rpc::compat::aptos::{AptosCompatGateway, APTOS_REST_ROUTES};
 use crate::rpc::compat::cosmos::{CosmosCompatGateway, ABCI_QUERY_PATHS, COMETBFT_RPC_METHODS};
-use crate::rpc::compat::ethereum::{EthereumCompatGateway, ETH_METHOD_CLASSES};
+use crate::rpc::compat::ethereum::{EthereumCompatGateway, EE_UNAVAILABLE, ETH_METHOD_CLASSES};
 use crate::rpc::compat::solana::{SolanaCompatGateway, SOLANA_METHOD_CLASSES};
 use crate::rpc::compat::{
     AptosCompatConfig, CompatListener, CosmosCompatConfig, EthereumCompatConfig, JsonRpcRequest,
@@ -77,23 +77,56 @@ fn eth_rpc_method_table_is_complete() {
         assert_eq!(entry.listener, CompatListener::Operator);
     }
 
-    // Verify default listener port (`127.0.0.1:18547`) and stateRoot = execution_root.
+    // Verify the default listener port. A method that needs EVM execution
+    // answers a refusal naming the Budlum door, never an invented shape.
     let cfg = EthereumCompatConfig::default();
     assert_eq!(cfg.listen_addr, "127.0.0.1:18547");
     let mut gw = EthereumCompatGateway::new(cfg);
     let state = AccountState::new();
-    let expected_root = format!("0x{}", hex::encode(state.execution_state.execution_root()));
-    let blk = gw.handle_request(
-        CompatListener::Public,
-        "127.0.0.1",
-        100,
-        &rpc_req("eth_getBlockByNumber", serde_json::json!(["latest", false])),
-        &state,
-    );
-    assert_eq!(
-        blk.result.expect("block")["stateRoot"].as_str(),
-        Some(expected_root.as_str())
-    );
+    for (method, params, door) in [
+        (
+            "eth_getBlockByNumber",
+            serde_json::json!(["latest", false]),
+            "bud_getBlockByNumber",
+        ),
+        (
+            "eth_call",
+            serde_json::json!([{}, "latest"]),
+            "bud_txPrecheck",
+        ),
+        (
+            "eth_estimateGas",
+            serde_json::json!([{}]),
+            "bud_estimateGas",
+        ),
+        (
+            "eth_createAccessList",
+            serde_json::json!([{}]),
+            "bud_txPrecheck",
+        ),
+        (
+            "eth_getBlockReceipts",
+            serde_json::json!(["latest"]),
+            "bud_getBlockByNumber",
+        ),
+        (
+            "eth_feeHistory",
+            serde_json::json!(["0x1", "latest", []]),
+            "bud_gasPrice",
+        ),
+    ] {
+        let resp = gw.handle_request(
+            CompatListener::Public,
+            "127.0.0.1",
+            100,
+            &rpc_req(method, params),
+            &state,
+        );
+        assert!(resp.result.is_none(), "{method} must not invent an answer");
+        let err = resp.error.expect("a refusal");
+        assert_eq!(err.code, EE_UNAVAILABLE, "{method}");
+        assert!(err.message.contains(door), "{method} names {door}");
+    }
 
     // Operator methods must be refused on the Public listener.
     let denied = gw.handle_request(
@@ -429,4 +462,23 @@ fn solana_unimplemented_methods_never_return_invented_success() {
         configured.error.expect("unsupported commitment").code,
         -32602
     );
+}
+
+/// A response goes out as its own JSON, and the text used when one does not
+/// encode is itself a well-formed JSON-RPC internal error, never an empty body.
+#[test]
+fn a_response_that_does_not_encode_goes_out_as_an_internal_error() {
+    let ok = crate::rpc::compat::JsonRpcResponse::ok(serde_json::json!(7), serde_json::json!("x"));
+    let wire: serde_json::Value = serde_json::from_str(&ok.to_wire()).expect("json");
+    assert_eq!(wire["result"], "x");
+    assert_eq!(wire["id"], 7);
+
+    let fallback: serde_json::Value =
+        serde_json::from_str(super::UNENCODABLE_RESPONSE).expect("the fallback is JSON");
+    assert_eq!(fallback["jsonrpc"], "2.0");
+    assert_eq!(
+        fallback["error"]["code"],
+        crate::rpc::compat::JSONRPC_INTERNAL_ERROR
+    );
+    assert!(fallback.get("result").is_none());
 }

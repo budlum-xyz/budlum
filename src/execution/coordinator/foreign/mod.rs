@@ -14,9 +14,6 @@ mod foreign_tests;
 use crate::core::account::{AccountState, BudEnvUnit, ATTOS_PER_ATOM};
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::pq;
-use crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key;
-use crate::crypto::scheme::SchemeId;
 use crate::crypto::secp256k1_recover::recover_address;
 use crate::execution::coordinator::alias::{
     derive_evm_alias, derive_foreign_account, derive_foreign_cosmos_bech32, derive_move_alias,
@@ -135,13 +132,17 @@ pub struct AdoptForeignAccountTx {
     pub scheme: ForeignScheme,
     pub local_id: Vec<u8>,
     pub native_pq_target: Address,
-    pub pq_public_key: Vec<u8>,
-    pub pq_signature: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of
+    /// the target account's policy.
+    pub policy_keys: Vec<u8>,
+    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// [`adopt_signing_digest`] under `BDLM/ADOPT_FOREIGN/V1`.
+    pub policy_signature: Vec<u8>,
     pub classical_proof: ClassicalAdoptProof,
     pub chain_id: u64,
 }
 
-/// Canonical digest signed by both the foreign key and the native ML-DSA-87 key.
+/// Canonical digest signed by both the foreign key and the target account's policy.
 #[must_use]
 pub fn adopt_signing_digest(
     scheme: ForeignScheme,
@@ -1026,13 +1027,15 @@ impl ForeignLaneState {
             )));
         }
 
-        let derived_pq_addr = wallet_address_from_ml_dsa_87_public_key(&adopt.pq_public_key)
+        let keys = crate::crypto::auth_policy::PolicyKeys::decode(&adopt.policy_keys)
             .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-        if derived_pq_addr != adopt.native_pq_target {
-            return Err(ForeignAdmissionError::InvalidAdoptProof(String::from(
-                "ML-DSA-87 public key does not match native_pq_target",
-            )));
-        }
+        let signature =
+            crate::crypto::auth_policy::PolicySignature::decode(&adopt.policy_signature)
+                .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
+        account_state
+            .auth_policies
+            .check_keys(&adopt.native_pq_target, &keys, adopt.chain_id)
+            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
 
         let digest = adopt_signing_digest(
             adopt.scheme,
@@ -1040,12 +1043,12 @@ impl ForeignLaneState {
             &adopt.native_pq_target,
             adopt.chain_id,
         );
-        pq::verify(
-            SchemeId::ML_DSA_87,
-            &adopt.pq_public_key,
-            &digest,
+        crate::crypto::auth_policy::verify_in(
+            &account_state.scheme_registry,
+            &keys,
             crate::crypto::ctx::ADOPT_FOREIGN_V1,
-            &adopt.pq_signature,
+            &digest,
+            &signature,
         )
         .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
 

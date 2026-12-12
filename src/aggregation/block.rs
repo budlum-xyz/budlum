@@ -22,13 +22,14 @@ use crate::domain::types::{DomainId, Hash32};
 pub struct TxClaims<'a> {
     /// Whether the transaction is authorized by a claim, and by which.
     pub claimed: Option<Hash32>,
-    /// The digest of the claim the account rule asks for: for a scheme
-    /// account `Claim::Sig { scheme, signer: from, msg_hash: signing_hash }`
-    /// under the domain of the block. `None` when the account cannot be
-    /// authorized by a claim.
+    /// The digest of the claim the account rule asks for: for a program
+    /// account `Claim::Prog { program_hash, input_hash: signing_hash,
+    /// output_hash: AUTH_OK }` under the domain of the block. `None` when the
+    /// account cannot be authorized by a claim.
     pub account_claim: Option<Hash32>,
-    /// Whether the account signs with a quantum-safe scheme.
-    pub quantum_safe: bool,
+    /// Whether the account must travel claimed while the layer is on: a
+    /// program account, whose authority is its program's proof.
+    pub must_claim: bool,
     /// The digests of the other claims the transaction uses.
     pub claim_refs: &'a [Hash32],
 }
@@ -42,8 +43,9 @@ pub enum BlockClaimError {
     /// The mode is not `On` and the block carries a frame, a frame hash, a
     /// claimed transaction or a claim reference.
     AggregationOff,
-    /// A quantum-safe transaction carries its signature inline under `On`.
-    InlineQuantumSafe(usize),
+    /// A program-account transaction is not claimed under `On`: its
+    /// authority is the proof of its program, and nothing else stands for it.
+    Unclaimed(usize),
     /// The frame and the frame hash of the header are not both present or
     /// both absent.
     FramePresence,
@@ -67,11 +69,8 @@ impl std::fmt::Display for BlockClaimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AggregationOff => write!(f, "aggregation is not on and the block uses it"),
-            Self::InlineQuantumSafe(at) => {
-                write!(
-                    f,
-                    "transaction {at} carries a quantum-safe signature inline"
-                )
+            Self::Unclaimed(at) => {
+                write!(f, "transaction {at} of a program account is not claimed")
             }
             Self::FramePresence => write!(f, "frame and frame hash are not both present"),
             Self::FrameHashMismatch => write!(f, "frame hash of the header does not match"),
@@ -101,10 +100,10 @@ pub struct BlockClaims {
 
 /// Check the claims of a block.
 ///
-/// Under `Off` and `Shadow` a block must not use the aggregation layer at
-/// all: a claimed transaction there would be a transaction nobody verified.
-/// Under `On` the ten block rules hold and a quantum-safe transaction may
-/// only be authorized by a claim.
+/// Under `Off` a block must not use the aggregation layer at all: a claimed
+/// transaction there would be a transaction nobody verified. Under `On` the
+/// ten block rules hold and a program-account transaction may only be
+/// authorized by a claim.
 ///
 /// The cheap rules run first and the proof is checked last, so a block that
 /// is wrong on its face costs no proof verification.
@@ -135,9 +134,9 @@ pub fn check_block_claims<B: AggBackend + ?Sized>(
     }
     if let Some(at) = txs
         .iter()
-        .position(|tx| tx.quantum_safe && tx.claimed.is_none())
+        .position(|tx| tx.must_claim && tx.claimed.is_none())
     {
-        return Err(BlockClaimError::InlineQuantumSafe(at));
+        return Err(BlockClaimError::Unclaimed(at));
     }
     // Rule 6.
     if let Some(at) = txs

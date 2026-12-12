@@ -104,7 +104,7 @@ fn run_scenario() -> Vec<String> {
                 .add_transaction(tx)
                 .unwrap_or_else(|e| panic!("scenario tx admission failed: {e}"));
         }
-        let (block, _events) = chain
+        let block = chain
             .produce_block(miner)
             .expect("scenario block production must succeed");
         let tx_order: Vec<String> = block.transactions.iter().map(|t| t.hash.clone()).collect();

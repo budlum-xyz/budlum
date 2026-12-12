@@ -1,6 +1,6 @@
 //! NIPoPoW succinct proof-of-work finality verification adapter for Budlum.
 //!
-//! Budlum is a Universal Settlement Layer: it ingests the finality proofs of
+//! Budlum is the consensus of consensuses: it ingests the finality proofs of
 //! many external consensus domains and records them in a single
 //! `GlobalBlockHeader`. For Nakamoto/PoW-style chains the canonical succinct
 //! client is NIPoPoW (Non-Interactive Proofs of Proof-of-Work, Kiayias et al.
@@ -46,13 +46,14 @@
 //! honest-chain and majority-hash-power assumption. That assumption is an open
 //! research boundary for NIPoPoW-class proofs; it is stated, not claimed solved.
 //!
-//! WIRING: unwired - the crate is the verification half of the NIPoPoW family.
+//! WIRING: library - the crate is the verification half of the NIPoPoW family.
 //! It reaches the network through `src/cross_domain/external/nipopow.rs`, which
 //! is to call these types from an `ExternalFinalityAdapter` implementation.
 //! Until that adapter depends on the crate, every public item here is named
 //! only by this crate's own tests, and `EvidenceEnvelope` carries the family
 //! attestation across the boundary.
 
+pub mod compare;
 pub mod envelope;
 
 use sha2::{Digest, Sha256};
@@ -68,6 +69,9 @@ pub type Hash32 = [u8; 32];
 /// cannot demand a level no fixture and no caller can produce, and so that the
 /// level fits comfortably inside the interlink vector a header carries.
 pub const MAX_LEVEL: u8 = 32;
+
+/// Most headers one proof may carry, prefix and suffix together.
+pub const MAX_PROOF_HEADERS: usize = 16_384;
 
 /// The block a verifier already trusts, identified by digest *and* height.
 ///
@@ -192,11 +196,19 @@ impl NipopowProof {
     pub fn verify(&self, anchor: &TrustedAnchor, params: &SecurityParams) -> bool {
         // The head is what a settlement claim is about: a proof with no prefix
         // describes no head, and the junction logic below indexes prefix[0].
-        if self.prefix.is_empty() {
+        // The anchor the proof names is the anchor it is checked against: a
+        // proof carrying a foreign anchor says nothing about this chain.
+        if self.prefix.is_empty() || self.anchor != anchor.id {
+            return false;
+        }
+        let Some(total_headers) = self.prefix.len().checked_add(self.suffix.len()) else {
+            return false;
+        };
+        if total_headers > MAX_PROOF_HEADERS {
             return false;
         }
 
-        let mut all: Vec<&PowHeader> = Vec::with_capacity(self.prefix.len() + self.suffix.len());
+        let mut all: Vec<&PowHeader> = Vec::with_capacity(total_headers);
         all.extend(self.prefix.iter());
         all.extend(self.suffix.iter());
 
@@ -208,6 +220,10 @@ impl NipopowProof {
                 return false;
             }
             if h.interlink.len() != h.level as usize {
+                return false;
+            }
+            // A header cannot be its own parent or its own ancestor.
+            if h.parent == h.id || h.interlink.contains(&h.id) {
                 return false;
             }
             if leading_zero_bits(&h.id) < u32::from(h.level) {
@@ -258,7 +274,9 @@ impl NipopowProof {
             if down.height >= up.height {
                 return false;
             }
-            let contiguous = down.id == up.parent;
+            // A parent step moves exactly one height: a header that names its
+            // parent cannot also claim to sit many blocks above it.
+            let contiguous = down.id == up.parent && down.height.checked_add(1) == Some(up.height);
             let mut interlink_ok = false;
             if !contiguous {
                 for (k, ptr) in up.interlink.iter().enumerate() {

@@ -1,18 +1,16 @@
 //! The `BudZKVM` programs of the aggregation layer, run on the virtual
 //! machine and compared with what the node computes natively: the hashes,
-//! the transform, the signature verifier of a signature object, the claim
-//! tree and the tick frame of the native backend.
+//! the transform, the claim tree, and the library programs that check an
+//! ML-DSA-87 signature object and the tick over such objects. The chain
+//! claims no signature any more; the library programs stay for tests and
+//! benchmarks, and their reference is the raw FIPS 204 verifier of the test
+//! build.
 
 use bud_vm::{Vm, VmError};
 
-use crate::aggregation::backend::{AggBackend, TickCtx};
 use crate::aggregation::claim::Claim;
-use crate::aggregation::envelope::{Envelope, ObjectKind};
-use crate::aggregation::frame::{tick_pi, FrameLimits};
+use crate::aggregation::frame::tick_pi_of;
 use crate::aggregation::merkle::claims_root;
-use crate::aggregation::native::NativeBackend;
-use crate::aggregation::object::derive_claim;
-use crate::aggregation::pool::PoolItem;
 use crate::aggregation::programs::agg_tick::{agg_tick, AggTick, Tree};
 use crate::aggregation::programs::asm::{Asm, Program, R};
 use crate::aggregation::programs::bytes::{emit_constant, Bytes};
@@ -22,8 +20,8 @@ use crate::aggregation::programs::mldsa::{MlDsa, Q};
 use crate::aggregation::programs::object::OBJECT_CELLS;
 use crate::aggregation::programs::verify_sig::{verify_sig, VerifySig};
 use crate::core::address::Address;
-use crate::crypto::pq;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::pq::reference_ml_dsa_87;
+use crate::crypto::scheme::SchemeId;
 use crate::domain::types::Hash32;
 
 const DOMAIN: u32 = 45262;
@@ -487,15 +485,10 @@ impl Object {
     /// every run.
     fn signed(seed: u8, message: Hash32) -> Self {
         let seed = [seed; 32];
-        let public_key = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &seed).expect("key");
-        let signature = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &seed,
-            &message,
-            crate::crypto::ctx::TX_V5,
-            &[7u8; 32],
-        )
-        .expect("signature");
+        let public_key = reference_ml_dsa_87::public_key(&seed);
+        let signature =
+            reference_ml_dsa_87::sign(&seed, &message, crate::crypto::ctx::TX_V5, &[7u8; 32])
+                .expect("signature");
         let mut object = Self {
             signer: [0; 32],
             message,
@@ -506,25 +499,18 @@ impl Object {
         object
     }
 
-    fn envelope(&self) -> Envelope {
-        let mut payload = self.public_key.clone();
-        payload.extend_from_slice(&self.signature);
-        Envelope {
-            kind: ObjectKind::Signature,
-            scheme: SchemeId::ML_DSA_87,
-            payload,
-            tx_hash: self.message,
-            domain: DOMAIN,
-        }
-    }
-
-    /// What the node says about the object: the signer its claim names,
-    /// or `None` when the object is refused.
+    /// What the reference verifier says about the object: the address of
+    /// its key, or `None` when the signature is refused.
     fn native(&self) -> Option<[u8; 32]> {
-        match derive_claim(&SchemeStatusRegistry::genesis(), &self.envelope()) {
-            Ok(Claim::Sig { signer, .. }) => Some(*signer.as_bytes()),
-            _ => None,
+        if !reference_ml_dsa_87::verify(
+            &self.public_key,
+            &self.message,
+            crate::crypto::ctx::TX_V5,
+            &self.signature,
+        ) {
+            return None;
         }
+        Some(address_of(&self.public_key))
     }
 
     /// The node accepts the object as a claim of `self.signer`.
@@ -534,12 +520,20 @@ impl Object {
 
     /// Name the account the key controls, whatever the signature is.
     fn follow_the_key(&mut self) {
-        if let Ok(address) =
-            crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(&self.public_key)
-        {
-            self.signer = *address.as_bytes();
-        }
+        self.signer = address_of(&self.public_key);
     }
+}
+
+/// The address rule the programs are built for, computed here without the
+/// programs: `SHA3-256(address_tag || public key)`. Accounts no longer open
+/// under a bare ML-DSA-87 key, so the node keeps no wallet helper for this
+/// rule; the rule itself is what the programs and this oracle must agree on.
+fn address_of(public_key: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(chain_rules().object.address_tag);
+    hasher.update(public_key);
+    hasher.finalize().into()
 }
 
 fn run_object(built: &VerifySig, object: &Object) -> Run {
@@ -927,59 +921,42 @@ fn published(tick_pi: &Hash32) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// The tick of the native backend over `objects`: the public input of its
-/// one segment, and the objects in the order of its claims.
-fn native_tick(domain: u32, seed: [u8; 32], objects: &[Object]) -> (Hash32, Vec<Object>) {
-    let registry = SchemeStatusRegistry::genesis();
-    let items: Vec<PoolItem> = objects
+/// The tick the frame rules define over `objects`, attested by
+/// `aggregator`: the public input of its one segment, and the objects in
+/// the order of their claims.
+fn reference_tick(domain: u32, aggregator: &Address, objects: &[Object]) -> (Hash32, Vec<Object>) {
+    let mut keyed: Vec<(Hash32, Object)> = objects
         .iter()
         .map(|object| {
-            let mut envelope = object.envelope();
-            envelope.domain = domain;
-            let claim = derive_claim(&registry, &envelope).expect("a valid object");
-            PoolItem { envelope, claim }
-        })
-        .collect();
-    let limits = FrameLimits {
-        max_claims: 64,
-        max_proof_bytes: 1 << 20,
-    };
-    let ctx = TickCtx::from_seed(domain, zeroize::Zeroizing::new(seed)).expect("seed");
-    let frame = NativeBackend::new(registry, limits, 1)
-        .prove_tick(&ctx, &items)
-        .expect("tick");
-    assert_eq!(frame.segments.len(), 1);
-    let ordered = frame
-        .claims
-        .iter()
-        .map(|claim| {
-            let Claim::Sig {
-                signer, msg_hash, ..
-            } = claim
-            else {
-                panic!("a signature claim");
+            assert!(object.native_accepts(), "a valid object");
+            let claim = Claim::Sig {
+                scheme: SchemeId::ML_DSA_87,
+                signer: Address::from(object.signer),
+                msg_hash: object.message,
             };
-            objects
-                .iter()
-                .find(|o| o.signer == *signer.as_bytes() && o.message == *msg_hash)
-                .expect("the object of the claim")
-                .clone()
+            (claim.digest(domain), object.clone())
         })
         .collect();
-    (tick_pi(domain, &frame.segments[0]), ordered)
+    keyed.sort_by_key(|(digest, _)| *digest);
+    let digests: Vec<Hash32> = keyed.iter().map(|(digest, _)| *digest).collect();
+    let root = claims_root(&digests).expect("a claim root");
+    let count = u32::try_from(digests.len()).expect("a count");
+    (
+        tick_pi_of(domain, &root, count, aggregator),
+        keyed.into_iter().map(|(_, object)| object).collect(),
+    )
 }
 
 #[test]
-fn the_tick_program_publishes_the_tick_pi_of_the_native_backend() {
-    let aggregator = crate::aggregation::frame::aggregator_address_from_seed(&[0xA6; 32])
-        .expect("valid aggregator seed");
+fn the_tick_program_publishes_the_tick_pi_of_the_frame_rules() {
+    let aggregator = Address::from([0xA6; 32]);
     let built = agg_tick(&chain_rules(), 4).expect("assembles");
     let objects: Vec<Object> = (0..3u8)
         .map(|i| Object::signed(20 + i, [0x30 + i; 32]))
         .collect();
 
     for count in [1usize, 3] {
-        let (expected, ordered) = native_tick(DOMAIN, [0xA6; 32], &objects[..count]);
+        let (expected, ordered) = reference_tick(DOMAIN, &aggregator, &objects[..count]);
         let run = run_tick(&built, DOMAIN, &aggregator, count as u64, &ordered);
         assert_eq!(run.error, None, "{count} objects");
         assert_eq!(run.writes, published(&expected), "{count} objects");
@@ -991,15 +968,13 @@ fn the_tick_program_publishes_the_tick_pi_of_the_native_backend() {
     }
 
     // Another domain and another aggregator are other public inputs.
-    let (here, ordered) = native_tick(DOMAIN, [0xA6; 32], &objects[..1]);
-    let (elsewhere, _) = native_tick(DOMAIN + 1, [0xA6; 32], &objects[..1]);
+    let (here, ordered) = reference_tick(DOMAIN, &aggregator, &objects[..1]);
+    let (elsewhere, _) = reference_tick(DOMAIN + 1, &aggregator, &objects[..1]);
     let run = run_tick(&built, DOMAIN + 1, &aggregator, 1, &ordered);
     assert_eq!(run.writes, published(&elsewhere));
     assert_ne!(run.writes, published(&here));
-    let other_seed = [0xA7; 32];
-    let other = crate::aggregation::frame::aggregator_address_from_seed(&other_seed)
-        .expect("valid aggregator seed");
-    let (theirs, _) = native_tick(DOMAIN, other_seed, &objects[..1]);
+    let other = Address::from([0xA7; 32]);
+    let (theirs, _) = reference_tick(DOMAIN, &other, &objects[..1]);
     let run = run_tick(&built, DOMAIN, &other, 1, &ordered);
     assert_eq!(run.writes, published(&theirs));
     assert_ne!(run.writes, published(&here));
@@ -1055,11 +1030,10 @@ fn the_programs_read_nothing_they_were_not_given() {
     assert_eq!(dirty.error, None);
     assert_eq!(dirty.steps, clean.steps);
 
-    let aggregator = crate::aggregation::frame::aggregator_address_from_seed(&[0xA6; 32])
-        .expect("valid aggregator seed");
+    let aggregator = Address::from([0xA6; 32]);
     let tick = agg_tick(&chain_rules(), 2).expect("assembles");
     let objects = [Object::signed(5, [0x78; 32]), Object::signed(6, [0x79; 32])];
-    let (expected, ordered) = native_tick(DOMAIN, [0xA6; 32], &objects);
+    let (expected, ordered) = reference_tick(DOMAIN, &aggregator, &objects);
     let dirty = run_from(&tick.program, true, |memory| {
         write_bytes(memory, tick.domain, &DOMAIN.to_be_bytes());
         write_bytes(memory, tick.aggregator, aggregator.as_bytes());

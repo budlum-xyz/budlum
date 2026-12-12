@@ -334,7 +334,8 @@ impl CommitteeTable {
             .iter()
             .map(|v| (v.address, v.stake))
             .collect();
-        let randomness = crate::consensus::filiz::epoch_randomness(chain_id, snapshot.epoch, &[]);
+        let randomness =
+            crate::consensus::hash_chain_election::epoch_randomness(chain_id, snapshot.epoch, &[]);
         Self::derive(
             snapshot.epoch,
             version,

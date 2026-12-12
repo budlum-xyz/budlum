@@ -38,8 +38,6 @@ use budlum_core::aggregation::programs::object::OBJECT_CELLS;
 use budlum_core::aggregation::programs::verify_sig::verify_sig;
 use budlum_core::core::address::Address;
 use budlum_core::crypto::ctx;
-use budlum_core::crypto::pq;
-use budlum_core::crypto::primitives::wallet_address_from_ml_dsa_87_public_key;
 use budlum_core::crypto::scheme::SchemeId;
 
 const DOMAIN: u32 = 45262;
@@ -68,16 +66,17 @@ fn object(index: u64) -> Object {
     for (slot, byte) in message.iter_mut().zip(index.to_be_bytes()) {
         *slot = byte;
     }
-    let Ok(public_key) = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &seed) else {
-        fail("no public key");
-    };
-    let Ok(signature) =
-        pq::ml_dsa_sign(SchemeId::ML_DSA_87, &seed, &message, ctx::TX_V5, &[0u8; 32])
-    else {
-        fail("no signature");
-    };
-    let Ok(signer) = wallet_address_from_ml_dsa_87_public_key(&public_key) else {
-        fail("no address");
+    let (public_key, signature) = fips204_fixture(&seed, &message, ctx::TX_V5);
+    // The program's own address rule: SHA3-256 over the chain's object
+    // address tag and the key. The node has no standalone ML-DSA-87 wallet
+    // address any more, so the rule the program checks is the only one.
+    let signer = {
+        use sha3::{Digest, Sha3_256};
+        let mut hasher = Sha3_256::new();
+        hasher.update(chain_rules().object.address_tag);
+        hasher.update(&public_key);
+        let digest: [u8; 32] = hasher.finalize().into();
+        Address::from(digest)
     };
     Object {
         signer,
@@ -85,6 +84,36 @@ fn object(index: u64) -> Object {
         public_key,
         signature,
     }
+}
+
+/// A raw FIPS 204 ML-DSA-87 key and signature, the input the reference
+/// program verifies. The node signs ML-DSA-87 only as one half of an AND
+/// signature, so its public signer refuses; the fixture is made here with
+/// the same library and the same encoding (FIPS 204 Algorithm 2: the
+/// message is `0x00 || len(ctx) || ctx || M`, signed deterministically).
+fn fips204_fixture(seed: &[u8; 32], message: &[u8], context: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use ml_dsa::signature::Keypair as _;
+    let Ok(context_len) = u8::try_from(context.len()) else {
+        fail("a context longer than 255 bytes");
+    };
+    let key = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(seed.into());
+    let public_key = key.verifying_key().encode();
+    let header = [0u8, context_len];
+    let parts: [&[u8]; 3] = [header.as_slice(), context, message];
+    let signature = key
+        .expanded_key()
+        .sign_internal(&parts, (&[0u8; 32]).into());
+    // A fixture the library's own context verifier refuses is no fixture.
+    if !key
+        .verifying_key()
+        .verify_with_context(message, context, &signature)
+    {
+        fail("the reference signature does not verify");
+    }
+    let public_key: &[u8] = public_key.as_ref();
+    let signature = signature.encode();
+    let signature: &[u8] = signature.as_ref();
+    (public_key.to_vec(), signature.to_vec())
 }
 
 fn write_cell(memory: &mut [u8], cell: u64, value: u64) {

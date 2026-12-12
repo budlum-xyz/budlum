@@ -34,6 +34,56 @@ impl std::fmt::Display for ObjectError {
 
 impl std::error::Error for ObjectError {}
 
+/// Inflate a raw deflate stream that must be the whole of `body`, refusing
+/// every encoding a relay could alter without changing what it inflates to:
+/// bytes past the end of the stream, and set padding bits after the final
+/// end-of-block code. The padding rule is the RFC 1951 bit layout, not any one
+/// compressor's output, so every node judges an object the same way whatever
+/// version of the deflate library it links.
+///
+/// An object's id is the hash of its wire bytes, so an object whose padding a
+/// relay could set would travel under a second id that the pool has not
+/// seen.
+///
+/// # Errors
+///
+/// [`ObjectError::Invalid`] when the stream is malformed, inflates past
+/// `limit` bytes, leaves bytes unread or carries set padding bits.
+pub(crate) fn inflate_exact(body: &[u8], limit: usize) -> Result<Vec<u8>, ObjectError> {
+    let raw = inflate_all(body, limit)?;
+    // The padding sits above the last code bit of the final byte. Clearing the
+    // highest set bit of that byte leaves the inflated bytes unchanged exactly
+    // when that bit was padding: a code bit changes the decoded symbol, so the
+    // output changes or the stream no longer ends where the body does.
+    if let Some((&last, head)) = body.split_last() {
+        if last != 0 {
+            let top = 1u8 << (7 - last.leading_zeros());
+            let mut cleared = head.to_vec();
+            cleared.push(last & !top);
+            if inflate_all(&cleared, limit).is_ok_and(|other| other == raw) {
+                return Err(ObjectError::Invalid);
+            }
+        }
+    }
+    Ok(raw)
+}
+
+/// Inflate `body`, which must end exactly where the deflate stream ends.
+fn inflate_all(body: &[u8], limit: usize) -> Result<Vec<u8>, ObjectError> {
+    use std::io::Read;
+    let mut decoder = flate2::read::DeflateDecoder::new(body);
+    let mut raw = Vec::new();
+    decoder
+        .by_ref()
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| ObjectError::Invalid)?;
+    if raw.len() > limit || usize::try_from(decoder.total_in()).ok() != Some(body.len()) {
+        return Err(ObjectError::Invalid);
+    }
+    Ok(raw)
+}
+
 /// The largest payload an object of this kind may carry (admission rule 1).
 ///
 /// # Errors

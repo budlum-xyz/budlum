@@ -1,4 +1,4 @@
-//! Participation registries for Budlum's Universal Settlement Layer.
+//! Participation registries for Budlum, the consensus of consensuses.
 //!
 //! This module encodes the master-context split between two deliberately
 //! Separate membership models:
@@ -18,6 +18,7 @@
 //! Domains and vice-versa. The isolation is exercised by
 //! `tests::permissionless`.
 
+pub mod account_binding;
 pub mod d4_merge_tests;
 pub mod evidence;
 pub mod handover;
@@ -37,12 +38,14 @@ pub mod rehearsal;
 pub mod role;
 pub mod validator_profile;
 
+#[cfg(test)]
+pub use identity::execute_identity_tx;
 pub use identity::{
-    address_of_did, authorize_recovery, credential_id, did_of, disclosure_proof,
-    execute_identity_tx, field_commitment, merkle_root, recovery_digest, verify_disclosure,
+    address_of_did, authorize_recovery_in, credential_id, did_of, disclosure_proof,
+    execute_identity_tx_in, field_commitment, merkle_root, recovery_digest, verify_disclosure,
     CredentialCommitment, DisclosureProof, FieldCommitment, GuardianApproval, IdentityError,
-    IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, VerificationMethod,
-    DID_METHOD_NAME,
+    IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, StatementCheck,
+    SubjectConsent, VerificationMethod, DID_METHOD_NAME,
 };
 // The signing-digest helpers and the wallet-side fill
 // API have no production caller in this tree - test-only until a wallet
@@ -75,7 +78,7 @@ pub use handover::{
 pub use params::{ApplicationFeeSplit, RegistryParams};
 pub use permissionless::{
     MemberStatus, PermissionlessRegistry, Registration, RegistryError, SlashOutcome,
-    SlashingCondition, MIN_REGISTRATION_STAKE, UNBONDING_EPOCHS,
+    SlashingCondition, MIN_REGISTRATION_STAKE,
 };
 pub use poa_compliance::{
     ComplianceAction, ComplianceAuditEvent, ComplianceDomainKind, FreezeRecord, PoaComplianceError,

@@ -32,6 +32,41 @@ mod tests {
         ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
     ];
 
+    /// The lockfiles whose graph holds the libp2p network stack. `budzero`
+    /// links no network code at all: its graph is checked for the absence of
+    /// every crate the advisories name instead.
+    const NETWORK_LOCKFILES: [(&str, &str); 2] = [LOCKFILES[0], LOCKFILES[2]];
+
+    /// The crates of the network stack the advisories and floors here are about.
+    const NETWORK_CRATES: [&str; 6] = [
+        "libp2p",
+        "libp2p-gossipsub",
+        "yamux",
+        "hickory-proto",
+        "hickory-resolver",
+        "quinn-udp",
+    ];
+
+    /// The zero-knowledge workspace resolves without the network stack, so
+    /// none of the network advisories can reach it. A dependency change that
+    /// pulls libp2p in moves it to `NETWORK_LOCKFILES` and its floors.
+    #[test]
+    fn budzero_links_no_network_stack() {
+        let (name, lock) = LOCKFILES[1];
+        assert_eq!(name, "budzero/Cargo.lock");
+        for crate_name in NETWORK_CRATES {
+            assert!(
+                locked_versions_in(lock, crate_name).is_empty(),
+                "{name}: {crate_name} entered the graph; check it against the \
+                 network floors with the other lockfiles"
+            );
+        }
+        assert!(
+            lock.contains("source = \"registry+"),
+            "{name} names no registry source; the lockfile under test is empty"
+        );
+    }
+
     /// Versions of `crate_name` recorded in one lockfile.
     fn locked_versions_in(lock: &str, crate_name: &str) -> Vec<String> {
         let needle = format!("name = \"{crate_name}\"\n");
@@ -77,7 +112,7 @@ mod tests {
     /// entirely and moves to 0.14.
     #[test]
     fn yamux_is_patched_and_single_version() {
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             let versions = locked_versions_in(lock, "yamux");
             assert!(!versions.is_empty(), "{name}: yamux must be in the graph");
             assert_eq!(
@@ -101,7 +136,7 @@ mod tests {
     /// whole hickory family to 0.26.1.
     #[test]
     fn hickory_is_patched() {
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             for crate_name in ["hickory-proto", "hickory-resolver"] {
                 let versions = locked_versions_in(lock, crate_name);
                 assert!(
@@ -121,16 +156,12 @@ mod tests {
         }
     }
 
-    /// RUSTSEC-2026-0620 is carried as an exception on the curve25519 AVX-512
-    /// backend, and the exception is only honest while the backend stays off.
-    ///
-    /// The advisory is not fixed by a version this tree can reach: it affects
-    /// `curve25519-dalek` 4.1.3 and 5.0.0 - both are in the graph, 4.1.3 through
-    /// libp2p's identity tree and 5.0.0 pinned directly - and the crate's own
-    /// workaround table says the backend must not be selected. So the gate is
-    /// that nothing selects it: no `--cfg curve25519_dalek_backend="avx512"`,
-    /// no `unstable_avx512`, and no `-C target-cpu=native` (which is how a
-    /// build turns `+avx512ifma,+avx512vl` on without anybody asking).
+    /// RUSTSEC-2026-0620 (the curve25519 AVX-512 backend) is fixed by
+    /// `curve25519-dalek` 5.1.0, the only version any lockfile holds. The
+    /// backend stays off besides, as the crate's own workaround table asks:
+    /// no `--cfg curve25519_dalek_backend="avx512"`, no `unstable_avx512`,
+    /// and no `-C target-cpu=native` (which is how a build turns
+    /// `+avx512ifma,+avx512vl` on without anybody asking).
     ///
     /// `cargo-deny` cannot see this: it reads the lockfile, and the lockfile
     /// names no backend. This reads the build configuration instead.
@@ -173,11 +204,9 @@ mod tests {
         for (name, lock) in LOCKFILES {
             for v in locked_versions_in(lock, "curve25519-dalek") {
                 assert!(
-                    v.starts_with("4.1.3") || v.starts_with("5.1"),
+                    v.starts_with("5.1"),
                     "{name}: curve25519-dalek {v} appeared; RUSTSEC-2026-0620 lists \
-                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched, so a new version \
-                     means re-reading the advisory before trusting the backend-only \
-                     argument for the schnorrkel line"
+                     4.1.3 and 5.0.0 as affected and 5.1.0 as patched"
                 );
             }
         }
@@ -190,10 +219,6 @@ mod tests {
     fn every_libp2p_dependency_is_published_and_patched() {
         for (name, manifest) in [
             ("Cargo.toml", include_str!("../../Cargo.toml")),
-            (
-                "budzero/bud-node/Cargo.toml",
-                include_str!("../../budzero/bud-node/Cargo.toml"),
-            ),
             ("fuzz/Cargo.toml", include_str!("../../fuzz/Cargo.toml")),
         ] {
             let dep = manifest
@@ -210,7 +235,7 @@ mod tests {
             );
         }
 
-        for (name, lock) in LOCKFILES {
+        for (name, lock) in NETWORK_LOCKFILES {
             let libp2p_versions = locked_versions_in(lock, "libp2p");
             assert!(
                 !libp2p_versions.is_empty()
@@ -247,8 +272,6 @@ mod tests {
             ("Cargo.lock", "libp2p"),
             ("Cargo.lock", "quinn-udp"),
             ("Cargo.lock", "libp2p-gossipsub"),
-            ("budzero/Cargo.lock", "libp2p"),
-            ("budzero/Cargo.lock", "quinn-udp"),
             ("fuzz/Cargo.lock", "libp2p"),
             ("fuzz/Cargo.lock", "quinn-udp"),
             ("fuzz/Cargo.lock", "libp2p-gossipsub"),
@@ -373,11 +396,12 @@ mod tests {
                     "GHSA-q2qq-hmj6-3wpp",
                     "RUSTSEC-2026-0118",
                     "RUSTSEC-2026-0119",
+                    "RUSTSEC-2026-0620",
                 ] {
                     assert!(
                         !code.contains(advisory),
                         "{name} suppresses {advisory}, but it is patched \
-                         (yamux 0.14 / hickory 0.26.1). Remove the entry - an \
+                         (yamux 0.14 / hickory 0.26.1 / curve25519-dalek 5.1). Remove the entry - an \
                          ignore rule over a fixed finding hides the regression \
                          if the graph slides back.\nline: {code}"
                     );
@@ -618,9 +642,9 @@ mod tests {
                 include_str!("../ai/types.rs"),
             ),
             (
-                "pollen/data_rights.rs",
+                "data_market/data_rights.rs",
                 "signing_hash",
-                include_str!("../pollen/data_rights.rs"),
+                include_str!("../data_market/data_rights.rs"),
             ),
         ] {
             let definition = format!("fn {digest}");
@@ -659,14 +683,13 @@ mod tests {
     fn waiver_must_name_a_crate_that_is_still_locked() {
         // advisory id -> the crate the entry exists for. Update both the toml
         // and this table when a waiver is added or retired.
-        const WAIVERS: [(&str, &str); 7] = [
+        const WAIVERS: [(&str, &str); 6] = [
             ("RUSTSEC-2025-0141", "bincode"),
             ("RUSTSEC-2025-0057", "fxhash"),
             ("RUSTSEC-2024-0384", "instant"),
             ("RUSTSEC-2024-0436", "paste"),
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
-            ("RUSTSEC-2026-0620", "curve25519-dalek"),
         ];
         let locks: [(&str, &str); 18] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
@@ -770,14 +793,13 @@ mod tests {
                 include_str!("../../fuzz/osv-scanner.toml"),
             ),
         ];
-        const KNOWN: [&str; 7] = [
+        const KNOWN: [&str; 6] = [
             "RUSTSEC-2025-0141",
             "RUSTSEC-2025-0057",
             "RUSTSEC-2024-0384",
             "RUSTSEC-2024-0436",
             "RUSTSEC-2026-0173",
             "RUSTSEC-2026-0374",
-            "RUSTSEC-2026-0620",
         ];
         let mut ignored: Vec<String> = Vec::new();
         for (_, toml) in TOMLS {

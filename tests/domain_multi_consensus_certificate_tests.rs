@@ -15,14 +15,19 @@ use budlum_core::aggregation::universal_light_proof::{
 use budlum_core::chain::finality::{
     pop_signing_message, sign_bls_pop, ValidatorEntry, ValidatorSetSnapshot,
 };
+use budlum_core::consensus::ldf::sig::LaneSigner;
+use budlum_core::consensus::universal_finality::{
+    compose, compose_cross_domain_route, DomainFinalityEntry, EconomicSecurityBound,
+    FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
+};
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::external::IntakeState;
-use budlum_core::crypto::composite::{CompositeError, CompositeKeypair};
-use budlum_core::crypto::facts::{ObservedScheme, QuantumClass};
-use budlum_core::crypto::pq::{ml_dsa_public_key, ML_DSA_SEED_LEN};
-use budlum_core::crypto::primitives::{BlsKeypair, PqKeyPair};
-use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry, SuiteId};
+use budlum_core::crypto::authority::{AuthorityError, AuthorityKeypair};
+use budlum_core::crypto::facts::QuantumClass;
+use budlum_core::crypto::pq::ML_DSA_SEED_LEN;
+use budlum_core::crypto::primitives::BlsKeypair;
+use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::domain::finality_adapter::{poa_pq_authority_set_hash, PoAAuthorityKey};
 use budlum_core::domain::producer::{
     build_bft_commitment, build_dag_commitment, build_poh_commitment, build_pospace_commitment,
@@ -37,11 +42,6 @@ use budlum_core::domain::{
 use budlum_core::registry::role::roles::RELAYER;
 use budlum_core::settlement::domains::{
     execute_settlement_tx, SettlementTx, SettlementTxContext, SettlementTxError,
-};
-use budlum_core::settlement::universal_finality::{
-    compose, compose_cross_domain_route, DomainFinalityEntry, EconomicSecurityBound,
-    FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
-    FINALITY_BINDS_ALL,
 };
 
 const HUB_CHAIN_ID: u64 = 45_262;
@@ -58,28 +58,22 @@ fn tx_ctx(sender: Address) -> SettlementTxContext {
     }
 }
 
-fn composite_authorities(
+fn poa_authorities(
     count: u8,
-) -> Result<(Vec<CompositeKeypair>, Vec<PoAAuthorityKey>), CompositeError> {
+) -> Result<(Vec<AuthorityKeypair>, Vec<PoAAuthorityKey>), AuthorityError> {
     let keypairs = (0..count)
-        .map(|i| {
-            CompositeKeypair::from_seeds(
-                SuiteId::VALIDATOR,
-                &[i + 0x31; ML_DSA_SEED_LEN],
-                &[i + 0x71; 32],
-            )
-        })
+        .map(|i| AuthorityKeypair::from_seeds(&[i + 0x31; ML_DSA_SEED_LEN], &[i + 0x71; 32]))
         .collect::<Result<Vec<_>, _>>()?;
     let authorities = keypairs
         .iter()
         .map(|kp| {
-            let public = kp.public_key()?;
-            Ok(PoAAuthorityKey {
+            let public = kp.public_key();
+            PoAAuthorityKey {
                 authority: Address::from(public.ed),
                 public_key: public.encode(),
-            })
+            }
         })
-        .collect::<Result<Vec<_>, CompositeError>>()?;
+        .collect::<Vec<_>>();
     Ok((keypairs, authorities))
 }
 
@@ -141,25 +135,27 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
                 state_root: [0x21; 32],
                 tx_root: [0x22; 32],
                 event_root: [0x23; 32],
+                hub_echo: None,
+                delivered: Vec::new(),
             },
             PowBlockContent {
                 timestamp_ms: 1_700_000_002_000,
                 state_root: [0x24; 32],
                 tx_root: [0x25; 32],
                 event_root: [0x26; 32],
+                hub_echo: None,
+                delivered: Vec::new(),
             },
         ],
     })
     .unwrap();
 
-    // 2. Domain 102: Hybrid BLS12-381 + ML-DSA-65 BFT quorum (`bft-quorum-commit`)
+    // 2. Domain 102: BLS12-381 quorum with BPQS lane A keys (`bft-quorum-commit`)
     let bft_chain_id = 9_102u64;
-    let bft_members: Vec<BftMember> = (0..4u8)
+    let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
             let bls = BlsKeypair::from_seed(&[i + 0x10; 64]).unwrap();
-            let pq_seed = [i + 0x50; ML_DSA_SEED_LEN];
-            let pq_pub = ml_dsa_public_key(SchemeId::ML_DSA_65, &pq_seed).unwrap();
-            let pq = PqKeyPair::from_bytes(&pq_pub, &pq_seed).unwrap();
+            let lane = LaneSigner::bpqs_test([i + 0x50; 32], 1).unwrap();
             let address = Address::from([i + 0x80; 32]);
             let pop = sign_bls_pop(
                 &bls.secret_key,
@@ -170,12 +166,12 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
                 stake: 100,
                 bls_public_key: bls.public_key.clone(),
                 pop_signature: pop,
-                pq_public_key: pq_pub,
+                lane_key: lane.key().to_bytes(),
             };
             BftMember {
                 entry,
                 bls,
-                pq: Some(pq),
+                lane: Some(lane),
             }
         })
         .collect();
@@ -208,17 +204,20 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             state_root: [0x32; 32],
             tx_root: [0x33; 32],
             event_root: [0x34; 32],
+            hub_echo: None,
+            echo_header: None,
+            delivered: Vec::new(),
         },
         bft_chain_id,
         1,
         0,
-        &bft_members,
+        &mut bft_members,
         &[0, 1, 2],
     )
     .unwrap();
 
-    // Shared composite authority pool for DAG, PoH, and PoSpace structural families
-    let (comp_keys, comp_authorities) = composite_authorities(4).unwrap();
+    // Shared authority pool for DAG, PoH, and PoSpace structural families
+    let (comp_keys, comp_authorities) = poa_authorities(4).unwrap();
 
     // 3. Domain 103: Post-quantum causal DAG (`dag-tip-vote-v1`)
     let mut dag_domain = default_domain(103, ConsensusKind::Dag, 9_103, "dag-tip-vote-v1", 1);
@@ -239,6 +238,9 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             state_root: [0x42; 32],
             tx_root: [0x43; 32],
             event_root: [0x44; 32],
+            hub_echo: None,
+            echo_header: None,
+            delivered: Vec::new(),
         },
         7,
         &comp_authorities,
@@ -265,6 +267,9 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             state_root: [0x52; 32],
             tx_root: [0x53; 32],
             event_root: [0x54; 32],
+            hub_echo: None,
+            echo_header: None,
+            delivered: Vec::new(),
         },
         [0x50; 32],
         16,
@@ -292,6 +297,9 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         state_root: [0x62; 32],
         tx_root: [0x63; 32],
         event_root: [0x64; 32],
+        hub_echo: None,
+        echo_header: None,
+        delivered: Vec::new(),
     };
     mine_pospace_block_hash(&mut pospace_spec, &comp_authorities[0].authority).unwrap();
     let pospace_built =
@@ -368,13 +376,20 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     assert_eq!(state.settlement.domains.observed(101).quantum_class(), None);
     for id in 102u32..=105 {
         let facts = state.settlement.domains.observed(id);
+        // The BFT quorum names BPQS L5 beside its BLS aggregate when every
+        // signer binds a lane A key; the other families name ML-DSA-87 or the
+        // burned hybrid row. Whichever it is, a post-quantum scheme was seen.
         assert!(
-            facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)) > 0,
-            "domain {id} must record verified ML-DSA-65 post-quantum signatures"
+            facts
+                .observed()
+                .iter()
+                .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical),
+            "domain {id} must record a verified post-quantum signature: {}",
+            facts.summary()
         );
         // Flat multiset `CryptoFacts::quantum_class()` takes `min()` across observed
-        // schemes, so hybrid `BLS12-381 + ML-DSA-65` and `Ed25519 + ML-DSA-65` report
-        // `Classical` alongside positive `ML_DSA_65` counts while classical schemes remain active.
+        // schemes, so a classical scheme beside the post-quantum one (BLS12-381
+        // beside BPQS L5, Ed25519 beside ML-DSA-87) reports `Classical`.
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
     }
 
@@ -406,7 +421,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     }
 
     // Proof-level composition (`FinalityGuarantee::for_proof`): structural DagPq,
-    // PohPq, PospacePq, and PoW header-chain all satisfy FINALITY_BINDS_ALL -> Established,
+    // PohPq, PospacePq, and PoW header-chain all bind every commitment field -> Established,
     // while block-hash-only BftPq remains honestly classified as AttestationUnbound.
     let proof_pairs = [
         (101u32, &pow_registered, &pow_built),
@@ -417,9 +432,13 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     ];
     let mut proof_entries = Vec::with_capacity(proof_pairs.len());
     for (id, dom, verified) in proof_pairs {
-        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof, true);
+        let guarantee = FinalityGuarantee::for_proof(dom, &verified.proof);
         let verdict =
-            if guarantee.attestation == FINALITY_BINDS_ALL && guarantee.fault_tolerance_bps > 0 {
+            // The rule the registry applies: every commitment field bound and
+            // a non-zero fault tolerance. The hub echo bit is an addition a
+            // work or authority header may carry, not a missing binding.
+            if guarantee.attestation.binds_every_commitment() && guarantee.fault_tolerance_bps > 0
+            {
                 FinalityVerdict::Established
             } else {
                 FinalityVerdict::Pending {
@@ -441,10 +460,11 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             finality_proof_hash: verified.commitment.finality_proof_hash,
             guarantee_backing_hash: backing_hash,
             bond_atoms: u128::from(dom.operator_bond),
-            binds: budlum_core::settlement::universal_finality::attestation_bits(
+            binds: budlum_core::consensus::universal_finality::attestation_bits(
                 guarantee.attestation,
             ),
             guarantee,
+            independence_group_id: None,
             verdict,
         });
     }
@@ -544,7 +564,11 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let program = compile_ulp_program(HUB_DOMAIN_ID, snapshots.len()).unwrap();
     let settlement_epoch = ulp_expected_settlement_epoch(HUB_CHAIN_ID, CHECKPOINT_HEIGHT);
     let hub_checkpoint_root = state_cert.certificate_digest;
-    let aggregator_seed = [0x77; 32];
+    let aggregator = budlum_core::aggregation::backend::TickCtx::from_seed(
+        HUB_DOMAIN_ID,
+        &zeroize::Zeroizing::new([0x77; 32]),
+        budlum_bpqs::lms::LmsHeight::H5,
+    );
     let registry = SchemeStatusRegistry::genesis();
 
     let (bundle, sorted_snapshots, metrics) = prove_universal_light_proof(
@@ -552,7 +576,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         settlement_epoch,
         hub_checkpoint_root,
         &snapshots,
-        &aggregator_seed,
+        &aggregator,
         1,
         &registry,
     )
@@ -620,8 +644,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     .is_err());
 
     // Economic security & weakest-link route composition across heterogeneous families.
-    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof, true);
-    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof, true);
+    let pow_guarantee = FinalityGuarantee::for_proof(&pow_registered, &pow_built.proof);
+    let dag_guarantee = FinalityGuarantee::for_proof(&dag_registered, &dag_built.proof);
     let hub_guarantee = FinalityGuarantee::settlement_hub();
 
     let route = compose_cross_domain_route(&pow_guarantee, &hub_guarantee, &dag_guarantee);
@@ -629,7 +653,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         route.bottleneck_reversibility,
         FinalityReversibility::ProbabilisticWork { confirmations: 2 }
     ));
-    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Lattice);
+    assert_eq!(route.bottleneck_quantum_posture, QuantumClass::Classical);
     assert!(!route.end_to_end_slashable);
     assert!(!route.source_admits_value_transfer);
 

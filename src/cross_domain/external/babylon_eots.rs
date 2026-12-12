@@ -34,7 +34,7 @@
 //!    the anchored tip**. The anchor is the operator's statement of how much
 //!    Bitcoin work exists; a checkpoint inside the confirmation window is not
 //!    buried by it, and is refused rather than graded.
-//! 5. A post-quantum half (ML-DSA-65 over the same message, under the FIPS 204
+//! 5. A post-quantum half (disabled signature profile over the same message, under the FIPS 204
 //!    context [`crate::crypto::ctx::CROSS_DOMAIN_V1`]) is verified whenever it
 //!    is carried, and a caller that requires it
 //!    ([`VerificationPolicy::require_slashable`]) is refused evidence without
@@ -154,7 +154,7 @@ impl EotsPublicKey {
     }
 }
 
-/// The optional post-quantum half of an epoch vote: ML-DSA-65 over the same
+/// The optional post-quantum half of an epoch vote: disabled signature profile over the same
 /// message bytes the EOTS half signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostQuantumHalf {
@@ -182,7 +182,7 @@ pub struct EotsVote {
     pub eots_key: EotsPublicKey,
     /// The 64-byte BIP340 signature over [`epoch_vote_message`].
     pub signature: Vec<u8>,
-    /// The optional ML-DSA-65 half over the same message.
+    /// The optional disabled signature profile half over the same message.
     #[serde(default)]
     pub post_quantum: Option<PostQuantumHalf>,
 }
@@ -595,29 +595,13 @@ impl EotsEvidence {
                     "vote {index} names an EOTS key that is not a secp256k1 point"
                 )));
             }
-            if let Some(pq) = &vote.post_quantum {
-                let public_key_len =
-                    crate::crypto::pq::public_key_len(crate::crypto::scheme::SchemeId::ML_DSA_65)
-                        .map_err(|e| AdapterError::Unavailable {
-                        reason: format!("the ML-DSA-65 lengths are not available: {e}"),
-                    })?;
-                let signature_len =
-                    crate::crypto::pq::signature_len(crate::crypto::scheme::SchemeId::ML_DSA_65)
-                        .map_err(|e| AdapterError::Unavailable {
-                            reason: format!("the ML-DSA-65 lengths are not available: {e}"),
-                        })?;
-                if pq.public_key.len() != public_key_len {
-                    return Err(rule(format!(
-                        "vote {index} carries a {}-byte post-quantum public key, not the {public_key_len} bytes of ML-DSA-65",
-                        pq.public_key.len()
-                    )));
-                }
-                if pq.signature.len() != signature_len {
-                    return Err(rule(format!(
-                        "vote {index} carries a {}-byte post-quantum signature, not the {signature_len} bytes of ML-DSA-65",
-                        pq.signature.len()
-                    )));
-                }
+            if vote.post_quantum.is_some() {
+                // The post-quantum half named a signature profile that is
+                // retired: no signature in it verifies, so a vote carrying
+                // one is refused by its shape instead of read further.
+                return Err(rule(format!(
+                    "vote {index} carries a post-quantum half in the retired signature profile"
+                )));
             }
         }
         if self.votes.len() == 2 && self.votes[0].provider != self.votes[1].provider {
@@ -658,9 +642,6 @@ pub struct BabylonEotsAdapter {
     /// The EOTS key announced for each epoch, as the pinned registration
     /// recorded it. An epoch nobody announced a key for has no provider.
     epoch_keys: Vec<(u64, EotsPublicKey)>,
-    /// The post-quantum ML-DSA-65 public key announced for each epoch, when
-    /// the registration pins one.
-    epoch_pq_keys: Vec<(u64, Vec<u8>)>,
     /// The anchor, when the operator supplied one.
     anchor: Option<BtcWeakSubjectivityAnchor>,
     golden: Option<RawConsensusEvidence>,
@@ -687,7 +668,6 @@ impl BabylonEotsAdapter {
             network: network.to_string(),
             chain_id,
             epoch_keys: Vec::new(),
-            epoch_pq_keys: Vec::new(),
             anchor: None,
             golden: None,
         }
@@ -700,16 +680,6 @@ impl BabylonEotsAdapter {
     #[must_use]
     pub fn with_epoch_key(mut self, epoch: u64, key: EotsPublicKey) -> Self {
         self.epoch_keys.push((epoch, key));
-        self
-    }
-
-    /// Convenience: pin the post-quantum ML-DSA-65 public key announced for `epoch`.
-    ///
-    /// WIRING: the registration pins the post-quantum announcement table from
-    /// the domain record alongside `with_epoch_key`.
-    #[must_use]
-    pub fn with_epoch_pq_key(mut self, epoch: u64, pq_public_key: Vec<u8>) -> Self {
-        self.epoch_pq_keys.push((epoch, pq_public_key));
         self
     }
 
@@ -748,13 +718,6 @@ impl BabylonEotsAdapter {
             .iter()
             .find(|(announced, _)| *announced == epoch)
             .map(|(_, key)| *key)
-    }
-
-    fn announced_pq_key(&self, epoch: u64) -> Option<&[u8]> {
-        self.epoch_pq_keys
-            .iter()
-            .find(|(announced, _)| *announced == epoch)
-            .map(|(_, key)| key.as_slice())
     }
 
     /// Whether the caller's policy requires a post-quantum half.
@@ -845,7 +808,6 @@ impl BabylonEotsAdapter {
         }
 
         let requires_pq = Self::requires_post_quantum(policy);
-        let mut all_pq_pinned_and_verified = true;
         for (index, vote) in decoded.votes.iter().enumerate() {
             let announced = self.announced_key(vote.epoch).ok_or_else(|| {
                 rule(format!(
@@ -860,9 +822,9 @@ impl BabylonEotsAdapter {
                 )));
             }
             Self::check_buried(index, vote, anchor)?;
-            if requires_pq
-                && (vote.post_quantum.is_none() || self.announced_pq_key(vote.epoch).is_none())
-            {
+            if requires_pq {
+                // No vote carries a post-quantum half (its profile is
+                // retired), so a caller that requires one gets none.
                 return Err(AdapterError::UnslashableBacking);
             }
             let message = vote_message(vote);
@@ -871,34 +833,6 @@ impl BabylonEotsAdapter {
                     what: format!("vote {index}: {reason}"),
                 }
             })?;
-            if let Some(pq) = &vote.post_quantum {
-                let Some(pinned_pq) = self.announced_pq_key(vote.epoch) else {
-                    return Err(rule(format!(
-                        "vote {index} carries a post-quantum signature in epoch {}, which has no pinned ML-DSA-65 key",
-                        vote.epoch
-                    )));
-                };
-                if pq.public_key.as_slice() != pinned_pq {
-                    return Err(rule(format!(
-                        "vote {index} carries a post-quantum public key that does not match the pinned epoch {} ML-DSA-65 key",
-                        vote.epoch
-                    )));
-                }
-                crate::crypto::pq::verify(
-                    crate::crypto::scheme::SchemeId::ML_DSA_65,
-                    &pq.public_key,
-                    &message,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &pq.signature,
-                )
-                .map_err(|e| AdapterError::Crypto {
-                    what: format!(
-                        "vote {index}: the ML-DSA-65 half does not sign the same epoch-vote message as the EOTS half: {e}"
-                    ),
-                })?;
-            } else {
-                all_pq_pinned_and_verified = false;
-            }
         }
 
         if policy.require_declared_match {
@@ -934,7 +868,7 @@ impl BabylonEotsAdapter {
             }
         }
 
-        let attestation = self.attest(evidence, &decoded.votes[0], all_pq_pinned_and_verified);
+        let attestation = self.attest(evidence, &decoded.votes[0]);
         let proof = decoded
             .conflict()
             .map(|(first, second)| equivocation_proof(first, second));
@@ -970,43 +904,24 @@ impl BabylonEotsAdapter {
     }
 
     /// The attestation a verified vote produces.
-    fn attest(
-        &self,
-        evidence: &RawConsensusEvidence,
-        vote: &EotsVote,
-        pq_pinned_and_verified: bool,
-    ) -> FinalityAttestation {
+    fn attest(&self, evidence: &RawConsensusEvidence, vote: &EotsVote) -> FinalityAttestation {
         let total_weight = u128::from(
             self.anchor
                 .map_or(0, |anchor| anchor.required_confirmations),
         );
-        // SLASHABLE-DEPENDS-ON-SCHEME: this domain's slashing guarantee is key
-        // extraction - an equivocating finality provider reveals its EOTS secret
-        // and the Bitcoin stake is taken. The guarantee is therefore only as
-        // strong as the signature that would have to be forged to fake the
-        // equivocation, so a classical-only vote is reported as not slashable
-        // even though the remote protocol calls the stake slashable. Every
-        // other adapter in this tree decides the field from the remote
-        // protocol's economics alone; the gate
-        // `slashable-is-not-quietly-a-scheme-claim` keeps the list of
-        // exceptions to one line per site so a consumer comparing domains can
-        // find them.
-        let security = if pq_pinned_and_verified {
-            SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Secp256k1,
-                signers: 1,
-                required: 1,
-                total_weight,
-                slashable: true,
-            }
-        } else {
-            SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Secp256k1,
-                signers: 1,
-                required: 1,
-                total_weight,
-                slashable: false,
-            }
+        // This domain's slashing guarantee is key extraction: an equivocating
+        // finality provider reveals its EOTS secret and the Bitcoin stake is
+        // taken. The guarantee is only as strong as the BIP340 signature that
+        // would have to be forged to fake the equivocation, and no vote carries
+        // a post-quantum half (its profile is retired), so the attestation is
+        // never reported slashable here even though the remote protocol calls
+        // the stake slashable.
+        let security = SecurityBacking::SignatureSet {
+            scheme: ObservedScheme::Secp256k1,
+            signers: 1,
+            required: 1,
+            total_weight,
+            slashable: false,
         };
         FinalityAttestation {
             adapter: self.descriptor.id,
@@ -1204,9 +1119,10 @@ pub struct PinnedBabylonEots {
     pub anchor: BtcWeakSubjectivityAnchor,
     /// The `(epoch, EOTS key)` table the provider announced.
     pub epoch_keys: Vec<(u64, EotsPublicKey)>,
-    /// The `(epoch, ML-DSA-65 public key)` table, when the provider announced
-    /// post-quantum keys. An epoch may carry an EOTS key without a PQ key; the
-    /// reverse is rejected.
+    /// The `(epoch, post-quantum public key)` table. Its profile is retired,
+    /// so [`Self::validate`] refuses a pin whose table is not empty; the field
+    /// stays only so a registration that carries one still decodes and is
+    /// refused by name.
     #[serde(default)]
     pub epoch_pq_keys: Vec<(u64, Vec<u8>)>,
 }
@@ -1264,25 +1180,13 @@ impl PinnedBabylonEots {
             }
             previous = Some(*epoch);
         }
-        let mut previous_pq: Option<u64> = None;
-        for (epoch, key) in &self.epoch_pq_keys {
-            if *epoch == 0 {
-                return Err("a post-quantum epoch in the pinned table is zero".to_string());
-            }
-            if Some(*epoch) <= previous_pq {
-                return Err(format!(
-                    "the pinned post-quantum table is not strictly increasing at epoch {epoch}"
-                ));
-            }
-            if key.is_empty() {
-                return Err(format!("the post-quantum key for epoch {epoch} is empty"));
-            }
-            if !self.epoch_keys.iter().any(|(e, _)| *e == *epoch) {
-                return Err(format!(
-                    "a post-quantum key is pinned for epoch {epoch}, which has no EOTS key"
-                ));
-            }
-            previous_pq = Some(*epoch);
+        // The post-quantum table named keys in a signature profile that is
+        // retired: no vote half under one verifies, so a pin carrying one
+        // would let a consumer read a post-quantum posture nothing backs.
+        if let Some((epoch, _)) = self.epoch_pq_keys.first() {
+            return Err(format!(
+                "a post-quantum key is pinned for epoch {epoch}, in the retired signature profile"
+            ));
         }
         Ok(())
     }
@@ -1306,9 +1210,6 @@ impl PinnedBabylonEots {
         let mut adapter = BabylonEotsAdapter::new(network, self.chain_id).with_anchor(self.anchor);
         for (epoch, key) in &self.epoch_keys {
             adapter = adapter.with_epoch_key(*epoch, *key);
-        }
-        for (epoch, key) in &self.epoch_pq_keys {
-            adapter = adapter.with_epoch_pq_key(*epoch, key.clone());
         }
         adapter
     }
@@ -1500,8 +1401,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
-    use crate::crypto::pq::{ml_dsa_public_key, ml_dsa_sign};
-    use crate::crypto::scheme::SchemeId;
 
     const CHAIN_ID: u64 = 45_261;
     const NETWORK: &str = "babylon-mainnet";
@@ -1534,7 +1433,7 @@ mod tests {
         }
     }
 
-    /// A vote signed by both halves.
+    /// A vote signed by the epoch's EOTS key.
     fn signed_vote(
         provider: [u8; 32],
         eots_key: EotsPublicKey,
@@ -1550,16 +1449,6 @@ mod tests {
             use k256::schnorr::signature::Signer;
             signing.sign(&message)
         };
-        let seed = [0x7Bu8; 32];
-        let public_key = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).expect("ml-dsa-65 key");
-        let pq_signature = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
-            &seed,
-            &message,
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            &[0x11; 32],
-        )
-        .expect("ml-dsa-65 sign");
         EotsVote {
             provider,
             chain_id: CHAIN_ID,
@@ -1569,10 +1458,7 @@ mod tests {
             checkpoint,
             eots_key,
             signature: signature.to_bytes().to_vec(),
-            post_quantum: Some(PostQuantumHalf {
-                public_key,
-                signature: pq_signature,
-            }),
+            post_quantum: None,
         }
     }
 
@@ -1608,10 +1494,8 @@ mod tests {
     }
 
     fn adapter() -> BabylonEotsAdapter {
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
         BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
             .with_epoch_key(EPOCH, eots_public_key())
-            .with_epoch_pq_key(EPOCH, pq_pk)
             .with_anchor(BtcWeakSubjectivityAnchor {
                 tip_block_hash: [0xC4; 32],
                 tip_height: 870_010,
@@ -1656,6 +1540,11 @@ mod tests {
             .verify(&evidence, &policy())
             .expect("golden verifies");
         assert_eq!(attestation.height, HEIGHT);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &attestation,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(attestation.state_root, [0x91; 32]);
         assert_eq!(attestation.finalized_at, EPOCH);
         assert_eq!(
@@ -1669,7 +1558,9 @@ mod tests {
                 signers: 1,
                 required: 1,
                 total_weight: u128::from(DEFAULT_REQUIRED_BTC_CONFIRMATIONS),
-                slashable: true,
+                // BIP340 alone backs the vote, so the key-extraction slashing
+                // is not claimed.
+                slashable: false,
             }
         );
         // Admission runs the golden sample first, then every probe, so an
@@ -1766,50 +1657,31 @@ mod tests {
                 ..
             }
         ));
-        // An ephemeral unpinned ML-DSA-65 public key on the wire must also be refused.
-        let mut unpinned_pq_vote = golden_vote();
-        let rogue_seed = [0xFEu8; 32];
-        let rogue_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &rogue_seed).expect("rogue key");
-        let rogue_sig = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
-            &rogue_seed,
-            &vote_message(&unpinned_pq_vote),
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            &[0x11; 32],
-        )
-        .expect("rogue sign");
-        unpinned_pq_vote.post_quantum = Some(PostQuantumHalf {
-            public_key: rogue_pk,
-            signature: rogue_sig,
+        // A post-quantum half on the wire does not satisfy that caller
+        // either: its profile is retired, so the vote is refused by shape.
+        let mut pq_vote = golden_vote();
+        pq_vote.post_quantum = Some(PostQuantumHalf {
+            public_key: vec![0x42; 2_592],
+            signature: vec![0x24; 4_627],
         });
         assert!(matches!(
-            adapter().verify(&envelope(vec![unpinned_pq_vote]), &pq_policy),
+            adapter().verify(&envelope(vec![pq_vote]), &pq_policy),
             Err(AdapterError::ConsensusRule { .. })
         ));
     }
 
     #[test]
-    fn a_post_quantum_half_over_other_bytes_is_refused() {
+    fn a_vote_carrying_a_post_quantum_half_is_refused() {
         let mut vote = golden_vote();
-        let seed = [0x7Bu8; 32];
-        let public_key = ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).expect("key");
-        let other = ml_dsa_sign(
-            SchemeId::ML_DSA_65,
-            &seed,
-            b"a different finality claim",
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            &[0x11; 32],
-        )
-        .expect("sign");
         vote.post_quantum = Some(PostQuantumHalf {
-            public_key,
-            signature: other,
+            public_key: vec![0x42; 2_592],
+            signature: vec![0x24; 4_627],
         });
         let refused = adapter()
             .verify(&envelope(vec![vote]), &policy())
-            .expect_err("a PQ half over other bytes is not a second opinion");
+            .expect_err("a post-quantum half in the retired profile is not a second opinion");
         assert!(
-            matches!(refused, AdapterError::Crypto { .. }),
+            matches!(&refused, AdapterError::ConsensusRule { rule } if rule.contains("retired")),
             "{refused:?}"
         );
     }
@@ -1867,10 +1739,8 @@ mod tests {
     /// pinned, matching `BabylonEotsAdapter::new`'s documented starting state.
     #[test]
     fn an_unanchored_domain_reports_no_bitcoin_weight() {
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
-        let adapter = BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
-            .with_epoch_key(EPOCH, eots_public_key())
-            .with_epoch_pq_key(EPOCH, pq_pk);
+        let adapter =
+            BabylonEotsAdapter::new(NETWORK, CHAIN_ID).with_epoch_key(EPOCH, eots_public_key());
         let refused = adapter
             .verify(&envelope(vec![golden_vote()]), &policy())
             .expect_err("an unanchored domain must refuse votes rather than bypass check_buried");
@@ -1996,12 +1866,9 @@ mod tests {
         let mut moved = vote;
         moved.epoch = EPOCH + 1;
         let evidence = envelope(vec![moved]);
-        let pq_pk = ml_dsa_public_key(SchemeId::ML_DSA_65, &[0x7B; 32]).expect("ml-dsa-65 key");
         let refused = BabylonEotsAdapter::new(NETWORK, CHAIN_ID)
             .with_epoch_key(EPOCH, eots_public_key())
             .with_epoch_key(EPOCH + 1, eots_public_key())
-            .with_epoch_pq_key(EPOCH, pq_pk.clone())
-            .with_epoch_pq_key(EPOCH + 1, pq_pk)
             .with_anchor(BtcWeakSubjectivityAnchor {
                 tip_block_hash: [0xC4; 32],
                 tip_height: 870_010,

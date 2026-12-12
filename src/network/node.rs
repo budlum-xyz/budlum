@@ -118,45 +118,43 @@ fn select_sync_peer_resting_last(
         .or(preferred)
         .or_else(|| eligible_best.first().copied())
 }
-const MAX_PENDING_BITSWAP_FETCH_WAITERS: usize = 128;
-/// Maximum concurrent outbound B.U.D. 3.0 P2P symbol/custody requests tracked in memory.
-const MAX_INFLIGHT_BUD3_REQUESTS: usize = 256;
+/// Maximum concurrent outbound B.U.D. P2P symbol/custody requests tracked in memory.
+const MAX_INFLIGHT_BUD_REQUESTS: usize = 256;
 
-struct PendingBud3SymbolRequest {
+struct PendingBudSymbolRequest {
     peer_id: PeerId,
-    request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+    request: crate::network::bud_protocol::BudSymbolsRequest,
     symbol_size: u16,
-    roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    sender: oneshot::Sender<
-        Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String>,
-    >,
+    roots: crate::bud::registry::ObjectRoots,
+    sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
-struct PendingBud3CustodyRequest {
+struct PendingBudCustodyRequest {
     peer_id: PeerId,
-    request: crate::network::bud3_protocol::Bud3CustodyRequest,
+    request: crate::network::bud_protocol::BudCustodyRequest,
     sender: oneshot::Sender<Result<usize, String>>,
 }
-/// QC blobs assembled at once, across all peers.
-const MAX_QC_ASSEMBLIES: usize = 8;
+/// LDF certificates assembled at once, across all peers.
+const MAX_LDF_ASSEMBLIES: usize = 8;
 /// A slow or malicious peer cannot occupy every outbound fetch slot.
-const MAX_QC_FETCHES_PER_PEER: usize = 1;
+const MAX_LDF_FETCHES_PER_PEER: usize = 1;
 /// A single peer cannot occupy the entire global serve table.
-const MAX_QC_SERVES_PER_PEER: usize = 2;
+const MAX_LDF_SERVES_PER_PEER: usize = 2;
 /// Pending validated certificates retained for fetching when all slots are
 /// busy. The chain retains 100 pending certificates by default.
-const MAX_PENDING_QC_REQUESTS: usize = 128;
-const QC_RETRY_DELAY: Duration = Duration::from_secs(5);
-/// How long a partly received QC blob is kept.
-const QC_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
-/// Most validators a QC blob may name on the wire. The snapshot check at
-/// import is the exact bound; this one only limits what is buffered before it.
-const MAX_QC_WIRE_VALIDATORS: usize = 2048;
+const MAX_PENDING_LDF_REQUESTS: usize = 128;
+const LDF_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// How long a partly received LDF certificate is kept.
+const LDF_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
+/// Most attestations (both lanes) an LDF certificate may carry on the wire.
+/// The lane check at import is the exact bound; this one only limits what is
+/// buffered before it.
+const MAX_LDF_WIRE_MEMBERS: usize = 2048;
 
-/// A QC response is accepted only for a request we made to this peer. Each
+/// An LDF response is accepted only for a request we made to this peer. Each
 /// request asks for exactly one chunk; the next is requested after validation.
 #[derive(Clone)]
-struct QcFetch {
+struct LdfFetch {
     peer: PeerId,
     epoch: u64,
     height: u64,
@@ -166,7 +164,7 @@ struct QcFetch {
 }
 
 #[derive(Clone)]
-struct PendingQcFetch {
+struct PendingLdfFetch {
     epoch: u64,
     height: u64,
     checkpoint_hash: String,
@@ -175,7 +173,7 @@ struct PendingQcFetch {
     ready_at: std::time::Instant,
 }
 
-fn enqueue_qc_fetch(queue: &mut VecDeque<PendingQcFetch>, pending: PendingQcFetch) {
+fn enqueue_ldf_fetch(queue: &mut VecDeque<PendingLdfFetch>, pending: PendingLdfFetch) {
     if let Some(existing) = queue.iter_mut().find(|existing| {
         existing.epoch == pending.epoch
             && existing.height == pending.height
@@ -188,15 +186,15 @@ fn enqueue_qc_fetch(queue: &mut VecDeque<PendingQcFetch>, pending: PendingQcFetc
         }
         return;
     }
-    if queue.len() >= MAX_PENDING_QC_REQUESTS {
+    if queue.len() >= MAX_PENDING_LDF_REQUESTS {
         // The chain's own pending-cert book also evicts oldest entries.
         queue.pop_front();
-        warn!("QC retry queue full; dropped its oldest request");
+        warn!("LDF retry queue full; dropped its oldest request");
     }
     queue.push_back(pending);
 }
 
-fn select_qc_peer(
+fn select_ldf_peer(
     peers: &[PeerId],
     occupied: &HashMap<PeerId, usize>,
     preferred: Option<PeerId>,
@@ -205,7 +203,7 @@ fn select_qc_peer(
     let mut ordered: Vec<_> = peers
         .iter()
         .copied()
-        .filter(|peer| occupied.get(peer).copied().unwrap_or(0) < MAX_QC_FETCHES_PER_PEER)
+        .filter(|peer| occupied.get(peer).copied().unwrap_or(0) < MAX_LDF_FETCHES_PER_PEER)
         .collect();
     if let Some(peer) = preferred.filter(|p| Some(*p) != last_peer && ordered.contains(p)) {
         return Some(peer);
@@ -223,98 +221,96 @@ fn select_qc_peer(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QcServeAdmission {
+enum LdfServeAdmission {
     Start,
     Continue,
     Busy,
     Invalid,
 }
 
-type QcServeTable = HashMap<(PeerId, u64, u64), (std::time::Instant, u32)>;
+type LdfServeTable = HashMap<(PeerId, u64, u64), (std::time::Instant, u32)>;
 
-fn qc_serve_admission(
-    serves: &QcServeTable,
+fn ldf_serve_admission(
+    serves: &LdfServeTable,
     peer: PeerId,
     epoch: u64,
     height: u64,
     chunk_index: u32,
     max_chunks: usize,
-) -> QcServeAdmission {
+) -> LdfServeAdmission {
     if height == 0 || chunk_index as usize >= max_chunks {
-        return QcServeAdmission::Invalid;
+        return LdfServeAdmission::Invalid;
     }
     let key = (peer, epoch, height);
     if chunk_index == 0 {
         if serves.contains_key(&key)
-            || serves.len() >= MAX_QC_ASSEMBLIES
+            || serves.len() >= MAX_LDF_ASSEMBLIES
             || serves
                 .keys()
                 .filter(|(holder, _, _)| *holder == peer)
                 .count()
-                >= MAX_QC_SERVES_PER_PEER
+                >= MAX_LDF_SERVES_PER_PEER
         {
-            QcServeAdmission::Busy
+            LdfServeAdmission::Busy
         } else {
-            QcServeAdmission::Start
+            LdfServeAdmission::Start
         }
     } else {
         match serves.get(&key) {
-            Some((_, next)) if *next == chunk_index => QcServeAdmission::Continue,
-            Some(_) => QcServeAdmission::Invalid,
+            Some((_, next)) if *next == chunk_index => LdfServeAdmission::Continue,
+            Some(_) => LdfServeAdmission::Invalid,
             // A server may have released an old/expired transfer while the
             // client was in flight. Ask it to restart; do not blame the peer.
-            None => QcServeAdmission::Busy,
+            None => LdfServeAdmission::Busy,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QcResponseAction {
+enum LdfResponseAction {
     InProgress,
     Imported,
     Missing,
 }
 
 /// Build a single bounded peer-bound response, never a gossip broadcast.
-fn qc_chunk_response(
+fn ldf_chunk_response(
     epoch: u64,
     height: u64,
     index: u32,
-    blob: Option<crate::consensus::qc::QcBlob>,
+    cert: Option<crate::consensus::ldf::certificate::LdfCertificate>,
 ) -> Result<NetworkMessage, String> {
-    let missing = || NetworkMessage::QcBlobResponse {
+    let missing = || NetworkMessage::LdfCertificateResponse {
         epoch,
         checkpoint_height: height,
         checkpoint_hash: String::new(),
-        blob_data: Vec::new(),
+        certificate_data: Vec::new(),
         found: false,
         chunk_index: index,
         chunk_count: 0,
     };
-    let Some(blob) = blob else {
+    let Some(cert) = cert else {
         return Ok(missing());
     };
     if height == 0
-        || blob.epoch != epoch
-        || blob.checkpoint_height != height
-        || !blob.verify_merkle_root()
-        || blob.pq_signatures.len() > MAX_QC_WIRE_VALIDATORS
+        || cert.subject.height != height
+        || cert.lane_a.len() + cert.lane_b.len() > MAX_LDF_WIRE_MEMBERS
     {
         return Ok(missing());
     }
-    let payload = blob.to_bytes()?;
-    let chunk_bytes = crate::consensus::qc::QC_CHUNK_BYTES;
+    let payload = cert.to_wire()?;
+    let chunk_bytes = crate::consensus::ldf::wire::LDF_CHUNK_BYTES;
     let count =
-        u32::try_from(payload.len().div_ceil(chunk_bytes)).map_err(|_| "too many QC chunks")?;
+        u32::try_from(payload.len().div_ceil(chunk_bytes)).map_err(|_| "too many LDF chunks")?;
     if count == 0 || index >= count {
         return Ok(missing());
     }
     let start = index as usize * chunk_bytes;
-    Ok(NetworkMessage::QcBlobResponse {
+    Ok(NetworkMessage::LdfCertificateResponse {
         epoch,
         checkpoint_height: height,
-        checkpoint_hash: blob.checkpoint_hash,
-        blob_data: payload[start..payload.len().min(start + chunk_bytes)].to_vec(),
+        checkpoint_hash: cert.block_hash_hex(),
+        certificate_data: payload[start..payload.len().min(start + chunk_bytes)].to_vec(),
         found: true,
         chunk_index: index,
         chunk_count: count,
@@ -598,10 +594,11 @@ fn tx_refusal_is_pool_race(
     tx: &crate::core::transaction::Transaction,
     err: &str,
     expected_chain_id: u64,
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> bool {
     if tx.from == crate::core::address::Address::zero()
         || tx.chain_id != expected_chain_id
-        || !tx.verify()
+        || !tx.verify_in(registry)
     {
         return false;
     }
@@ -719,14 +716,13 @@ pub struct BudlumBehaviour {
     gossipsub: gossipsub::Behaviour,
     kad: Kademlia<MemoryStore>,
     sync: request_response::Behaviour<crate::network::sync_codec::SyncCodec>,
-    bitswap: request_response::Behaviour<bud_node::BitswapCodec>,
     /// `/budlum/witness/1.0.0`: witnesses of a block for a node that
     /// pruned them, checked against the block's `witness_root`.
     witness: request_response::Behaviour<crate::network::witness_protocol::WitnessCodec>,
-    /// `/budlum/bud3/symbols/1`: B.U.D. 3.0 bounded symbol range serving & Merkle verification.
-    bud3_symbols: request_response::Behaviour<crate::network::bud3_protocol::Bud3SymbolsCodec>,
-    /// `/budlum/bud3/custody/1`: B.U.D. 3.0 verified custody share delivery.
-    bud3_custody: request_response::Behaviour<crate::network::bud3_protocol::Bud3CustodyCodec>,
+    /// `/budlum/bud/symbols/1`: B.U.D. bounded symbol range serving & Merkle verification.
+    bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
+    /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
+    bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -758,20 +754,6 @@ pub enum NodeCommand {
     /// transaction as an object from here on.
     EnableAggregation,
     ListPeers,
-    /// Hard Pruning - physical deletion of B.U.D. content.
-    /// Triggered ONLY by local Executor after verified `NftBurn` (`SECURITY_AUDIT_HACKER`.md).
-    /// Payload is 32-byte `ContentId` (mirrors `budlum_core::storage::content_id::ContentId` and `bud_node::store::ContentId`).
-    StoragePrune {
-        cid: [u8; 32],
-    },
-    FetchLocalContent {
-        cid: [u8; 32],
-        response: oneshot::Sender<Result<Vec<u8>, String>>,
-    },
-    FetchRemoteContent {
-        cid: [u8; 32],
-        response: oneshot::Sender<Result<Vec<u8>, String>>,
-    },
     /// Operator RPC (`bud_adminBanPeer`): ban a peer through the same peer
     /// manager the gossip path consults; ban persistence stays on its
     /// existing cadence.
@@ -800,20 +782,19 @@ pub enum NodeCommand {
     AdminSentryStatus {
         response: oneshot::Sender<Result<crate::network::sentry::SentryStatus, String>>,
     },
-    /// Fetch and Merkle-verify B.U.D. 3.0 symbols from a specific custody peer over `/budlum/bud3/symbols/1`.
-    Bud3FetchSymbols {
+    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/1`.
+    BudFetchSymbols {
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+        request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-        response: oneshot::Sender<
-            Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String>,
-        >,
+        roots: crate::bud::registry::ObjectRoots,
+        response:
+            oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
     },
-    /// Push Merkle-verified B.U.D. 3.0 custody symbols to a validator peer over `/budlum/bud3/custody/1`.
-    Bud3PushCustody {
+    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/1`.
+    BudPushCustody {
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3CustodyRequest,
+        request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
 }
@@ -862,57 +843,8 @@ impl NodeClient {
     ) {
         let _ = self.sender.try_send(NodeCommand::Broadcast(
             "blocks".into(),
-            NetworkMessage::SlashingEvidence(evidence),
+            NetworkMessage::SlashingEvidence(Box::new(evidence)),
         ));
-    }
-
-    /// F1: Trigger local hard prune of B.U.D. content (only via local executor, not P2P).
-    pub fn storage_prune_sync(&self, cid: [u8; 32]) {
-        let _ = self.sender.try_send(NodeCommand::StoragePrune { cid });
-    }
-
-    /// Convenience: the backpressured twin of [`Self::storage_prune_sync`]
-    /// for async embedders of this client. The in-tree console keeps the
-    /// sync form on purpose: it fires just after block production, where a
-    /// saturated command channel must not stall production.
-    pub async fn storage_prune(&self, cid: [u8; 32]) {
-        let _ = self.sender.send(NodeCommand::StoragePrune { cid }).await;
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub async fn fetch_local_content(&self, cid: [u8; 32]) -> Result<Vec<u8>, String> {
-        const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(NodeCommand::FetchLocalContent { cid, response: tx })
-            .await
-            .map_err(|e| format!("failed to send local content request: {e}"))?;
-        tokio::time::timeout(LOCAL_FETCH_TIMEOUT, rx)
-            .await
-            .map_err(|_| "local content fetch timed out".to_string())?
-            .map_err(|e| format!("failed to receive local content response: {e}"))?
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub async fn fetch_remote_content(&self, cid: [u8; 32]) -> Result<Vec<u8>, String> {
-        const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(NodeCommand::FetchRemoteContent { cid, response: tx })
-            .await
-            .map_err(|e| format!("failed to send remote content request: {e}"))?;
-        tokio::time::timeout(REMOTE_FETCH_TIMEOUT, rx)
-            .await
-            .map_err(|_| "remote content fetch timed out".to_string())?
-            .map_err(|e| format!("failed to receive remote content response: {e}"))?
     }
 
     /// Bans a peer by id through the node loop (`bud_adminBanPeer`). The
@@ -1026,23 +958,23 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive sentry status response: {e}"))?
     }
 
-    /// Fetch and Merkle-verify B.U.D. 3.0 symbols from `peer_id` over `/budlum/bud3/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/1`.
     ///
     /// # Errors
     ///
     /// Returns an error if the request times out, the peer is banned or unavailable,
     /// or any returned symbol fails Merkle custody verification against `roots`.
-    pub async fn bud3_fetch_symbols(
+    pub async fn bud_fetch_symbols(
         &self,
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3SymbolsRequest,
+        request: crate::network::bud_protocol::BudSymbolsRequest,
         symbol_size: u16,
-        roots: Vec<crate::storage::bud3::registry::SymbolRoot>,
-    ) -> Result<Vec<crate::storage::bud3::symbol_protocol::VerifiedSymbolItem>, String> {
-        const BUD3_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+        roots: crate::bud::registry::ObjectRoots,
+    ) -> Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String> {
+        const BUD_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(NodeCommand::Bud3FetchSymbols {
+            .send(NodeCommand::BudFetchSymbols {
                 peer_id,
                 request,
                 symbol_size,
@@ -1050,38 +982,38 @@ impl NodeClient {
                 response: tx,
             })
             .await
-            .map_err(|e| format!("failed to queue B.U.D. 3.0 symbol fetch: {e}"))?;
-        tokio::time::timeout(BUD3_FETCH_TIMEOUT, rx)
+            .map_err(|e| format!("failed to queue B.U.D. symbol fetch: {e}"))?;
+        tokio::time::timeout(BUD_FETCH_TIMEOUT, rx)
             .await
-            .map_err(|_| "B.U.D. 3.0 symbol fetch timed out".to_string())?
-            .map_err(|e| format!("failed to receive B.U.D. 3.0 symbol response: {e}"))?
+            .map_err(|_| "B.U.D. symbol fetch timed out".to_string())?
+            .map_err(|e| format!("failed to receive B.U.D. symbol response: {e}"))?
     }
 
-    /// Push verified B.U.D. 3.0 custody symbols to `peer_id` over `/budlum/bud3/custody/1`.
+    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/1`.
     ///
     /// # Errors
     ///
     /// Returns an error if the request times out, the peer rejects the custody
     /// items, or the receipt digest fails verification.
-    pub async fn bud3_push_custody(
+    pub async fn bud_push_custody(
         &self,
         peer_id: PeerId,
-        request: crate::network::bud3_protocol::Bud3CustodyRequest,
+        request: crate::network::bud_protocol::BudCustodyRequest,
     ) -> Result<usize, String> {
-        const BUD3_PUSH_TIMEOUT: Duration = Duration::from_secs(15);
+        const BUD_PUSH_TIMEOUT: Duration = Duration::from_secs(15);
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(NodeCommand::Bud3PushCustody {
+            .send(NodeCommand::BudPushCustody {
                 peer_id,
                 request,
                 response: tx,
             })
             .await
-            .map_err(|e| format!("failed to queue B.U.D. 3.0 custody push: {e}"))?;
-        tokio::time::timeout(BUD3_PUSH_TIMEOUT, rx)
+            .map_err(|e| format!("failed to queue B.U.D. custody push: {e}"))?;
+        tokio::time::timeout(BUD_PUSH_TIMEOUT, rx)
             .await
-            .map_err(|_| "B.U.D. 3.0 custody push timed out".to_string())?
-            .map_err(|e| format!("failed to receive B.U.D. 3.0 custody receipt: {e}"))?
+            .map_err(|_| "B.U.D. custody push timed out".to_string())?
+            .map_err(|e| format!("failed to receive B.U.D. custody receipt: {e}"))?
     }
 }
 #[tokio::test]
@@ -1234,11 +1166,6 @@ pub fn resolve_dns_seeds(seeds: &[String], port: u16) -> Vec<String> {
     addrs
 }
 
-/// Bitswap content fetches awaiting a P2P response, keyed by content id.
-/// Multiple callers can await the same CID, so each entry holds a list of
-/// One-shot responders that are all completed when the block arrives.
-pub type PendingBitswapFetches = HashMap<[u8; 32], Vec<oneshot::Sender<Result<Vec<u8>, String>>>>;
-
 /// Multi-frame range-sync cursor for the active `/sync` round.
 struct SyncRangeCursor {
     peer: PeerId,
@@ -1253,12 +1180,12 @@ struct SyncRangeCursor {
 enum OutboundSyncKind {
     ActiveSync,
     CertFetch,
-    QcFetch,
+    LdfFetch,
     Handshake,
 }
 
 impl OutboundSyncKind {
-    /// Only an active chain-sync round or an explicit finality cert/QC fetch
+    /// Only an active chain-sync round or an explicit finality cert/LDF fetch
     /// that stalls on an open connection (`Timeout`), lacks `/sync` support
     /// (`UnsupportedProtocols`), or fails at transport I/O during an active
     /// sync round (`Io`) accrues unanswered-sync strikes. Handshakes share
@@ -1284,7 +1211,7 @@ impl OutboundSyncKind {
                     | request_response::OutboundFailure::UnsupportedProtocols
                     | request_response::OutboundFailure::Io(_)
             ),
-            Self::CertFetch | Self::QcFetch => matches!(
+            Self::CertFetch | Self::LdfFetch => matches!(
                 error,
                 request_response::OutboundFailure::Timeout
                     | request_response::OutboundFailure::UnsupportedProtocols
@@ -1363,17 +1290,22 @@ pub struct Node {
     pub chain: ChainHandle,
     pub peer_manager: Arc<Mutex<PeerManager>>,
     pub gossip_dedup: Arc<Mutex<GossipDedup>>,
-    /// QC blobs in flight, one assembly per `(peer, epoch, height)`. At most
-    /// [`MAX_QC_ASSEMBLIES`] at once, and each one expires after
-    /// [`QC_ASSEMBLY_TTL`].
-    qc_assemblies:
-        HashMap<(PeerId, u64, u64), (std::time::Instant, crate::consensus::qc::QcBlobAssembler)>,
-    qc_fetches: HashMap<request_response::OutboundRequestId, QcFetch>,
+    /// LDF certificates in flight, one assembly per `(peer, epoch, height)`. At most
+    /// [`MAX_LDF_ASSEMBLIES`] at once, and each one expires after
+    /// [`LDF_ASSEMBLY_TTL`].
+    ldf_assemblies: HashMap<
+        (PeerId, u64, u64),
+        (
+            std::time::Instant,
+            crate::consensus::ldf::wire::LdfCertificateAssembler,
+        ),
+    >,
+    ldf_fetches: HashMap<request_response::OutboundRequestId, LdfFetch>,
     /// Bounded work deferred by capacity, missing responses, or disconnects.
-    pending_qc_fetches: VecDeque<PendingQcFetch>,
+    pending_ldf_fetches: VecDeque<PendingLdfFetch>,
     /// Bounded in-progress deliveries: subsequent chunks spend the first
     /// chunk's blob rate token, never a new token per 256 KiB frame.
-    qc_serves: QcServeTable,
+    ldf_serves: LdfServeTable,
     /// Pending `/sync` finality certificate requests keyed by request id.
     cert_fetches: HashMap<request_response::OutboundRequestId, (PeerId, u64)>,
     sync_poll_cursor: usize,
@@ -1426,23 +1358,12 @@ pub struct Node {
     /// (`DeferredVotes`). They are replayed when the round opens,
     /// because a vote can never be retransmitted by its author.
     deferred_votes: crate::network::deferred_votes::DeferredVotes,
-    pub pending_bitswap_fetches: PendingBitswapFetches,
-    /// The content id each outbound Bitswap request asked for. A response is
-    /// checked against this, not against the cid the response claims.
-    bitswap_requests: HashMap<request_response::OutboundRequestId, bud_node::store::ContentId>,
-    /// Target peer for each in-flight Bitswap request so `ConnectionClosed`
-    /// retires only requests sent to the peer whose connection actually closed.
-    bitswap_request_peers: HashMap<request_response::OutboundRequestId, PeerId>,
-    /// Outstanding Bitswap answers per content id. A
-    /// waiters list used to be removed only when a response delivered data;
-    /// every `not_found`, every malformed response and every disconnected
-    /// peer left the entry - and the callers in it - in the map forever.
-    /// Each outbound request per peer is one attempt; when the last attempt
-    /// fails by any route, the waiters are answered with the failure and the
-    /// entry is dropped.
-    bitswap_pending_attempts: HashMap<[u8; 32], usize>,
     pub max_peers: usize,
     pub validator_address: Option<crate::core::address::Address>,
+    /// The last checkpoint height this node attested on lane B.
+    pub last_lane_b_height: u64,
+    /// The last block height this node published a lane B lock for.
+    pub last_block_lock_height: Option<u64>,
     pub last_precommit_height: u64,
     /// Highest checkpoint height this node has already prevoted for.
     ///
@@ -1485,25 +1406,6 @@ pub struct Node {
     /// Whether this node runs the aggregation side of its chain; set by
     /// `NodeCommand::EnableAggregation`.
     aggregation: bool,
-    pub storage_node: Option<Arc<bud_node::BudBitswap>>,
-    /// What this node is allowed to delete, and whether it may delete at all.
-    ///
-    /// The hard-prune worker used to call `store().delete()` the moment an
-    /// `NftBurn` produced a content id, without asking what kind of node it
-    /// was running on. `PruningPolicy::validate` refuses an archive node that
-    /// prunes, and refuses a pruning node with no finalized-snapshot
-    /// retention, but nothing consulted it: the policy existed, was tested,
-    /// and no deletion path read it.
-    ///
-    /// An archive node exists to be the copy of last resort. One misconfigured
-    /// into deleting is worse than one that never existed, because the network
-    /// counted on it.
-    ///
-    /// `None` keeps the previous behaviour for nodes that never set a policy,
-    /// which is every test and ephemeral devnet node. A node that stores
-    /// content in production should set one.
-    pub pruning_policy: Option<crate::persistence::PruningPolicy>,
-    pub shard_manager: Option<Arc<bud_node::ShardManager>>,
     pub mobile_mode: bool,
     /// What this device says it can spend on being a peer.
     ///
@@ -1546,12 +1448,12 @@ pub struct Node {
             PeerId,
         ),
     >,
-    /// B.U.D. 3.0 symbol fetch requests in flight on `/budlum/bud3/symbols/1`.
-    bud3_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBud3SymbolRequest>,
-    /// B.U.D. 3.0 custody push requests in flight on `/budlum/bud3/custody/1`.
-    bud3_custody_requests: HashMap<request_response::OutboundRequestId, PendingBud3CustodyRequest>,
-    /// Per-peer rate and custody stream limits for B.U.D. 3.0 protocols.
-    bud3_peer_limiter: crate::storage::bud3::symbol_protocol::SymbolPeerLimiter,
+    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/1`.
+    bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
+    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
+    bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
+    /// Per-peer rate and custody stream limits for B.U.D. protocols.
+    bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter,
     /// Single-flight guard ensuring peer-supplied fork batches can keep at
     /// most one `reorg_to_peer_suffix` task running at a time (CWE-407).
     reorg_in_flight: Arc<std::sync::atomic::AtomicBool>,
@@ -1723,19 +1625,19 @@ fn vote_would_equivocate(
 }
 
 impl Node {
-    /// Adds one chunk of a QC blob to its assembly. Returns the blob when the
+    /// Adds one chunk of an LDF certificate to its assembly. Returns the certificate when the
     /// last chunk arrives, `None` while chunks are missing.
     ///
     /// # Errors
     ///
     /// A message when the chunk is out of range, repeated, oversize, the
-    /// assembly table is full of other blobs, or the finished bytes do not
+    /// assembly table is full of other certificates, or the finished bytes do not
     /// decode.
     /// PARTIAL: allowed - a chunk that fails to push discards the whole
-    /// assembly on purpose: a half-assembled blob whose failed chunk
+    /// assembly on purpose: a half-assembled certificate whose failed chunk
     /// vanished could later complete from chunks the failure already
     /// rejected; the error tells the peer to restart the transfer.
-    fn assemble_qc_chunk(
+    fn assemble_ldf_chunk(
         &mut self,
         peer: PeerId,
         epoch: u64,
@@ -1743,37 +1645,38 @@ impl Node {
         chunk_index: u32,
         chunk_count: u32,
         chunk: Vec<u8>,
-    ) -> Result<Option<crate::consensus::qc::QcBlob>, String> {
-        use crate::consensus::qc::QcBlobAssembler;
+    ) -> Result<Option<crate::consensus::ldf::certificate::LdfCertificate>, String> {
+        use crate::consensus::ldf::wire::LdfCertificateAssembler;
         let now = std::time::Instant::now();
-        self.qc_assemblies
-            .retain(|_, (started, _)| now.duration_since(*started) < QC_ASSEMBLY_TTL);
+        self.ldf_assemblies
+            .retain(|_, (started, _)| now.duration_since(*started) < LDF_ASSEMBLY_TTL);
         let key = (peer, epoch, height);
-        if !self.qc_assemblies.contains_key(&key) {
-            if self.qc_assemblies.len() >= MAX_QC_ASSEMBLIES {
-                return Err("too many QC blobs are being assembled".into());
+        if !self.ldf_assemblies.contains_key(&key) {
+            if self.ldf_assemblies.len() >= MAX_LDF_ASSEMBLIES {
+                return Err("too many LDF certificates are being assembled".into());
             }
-            let assembler = QcBlobAssembler::new(MAX_QC_WIRE_VALIDATORS, chunk_count as usize)?;
-            self.qc_assemblies.insert(key, (now, assembler));
+            let assembler =
+                LdfCertificateAssembler::new(MAX_LDF_WIRE_MEMBERS, chunk_count as usize)?;
+            self.ldf_assemblies.insert(key, (now, assembler));
         }
-        let outcome = match self.qc_assemblies.get_mut(&key) {
+        let outcome = match self.ldf_assemblies.get_mut(&key) {
             Some((_, assembler)) => assembler.push(chunk_index as usize, chunk),
-            None => Err("QC assembly vanished".to_string()),
+            None => Err("LDF assembly vanished".to_string()),
         };
         if let Err(e) = outcome {
-            self.qc_assemblies.remove(&key);
+            self.ldf_assemblies.remove(&key);
             return Err(e);
         }
         let complete = self
-            .qc_assemblies
+            .ldf_assemblies
             .get(&key)
             .is_some_and(|(_, assembler)| assembler.is_complete());
         if !complete {
             return Ok(None);
         }
-        match self.qc_assemblies.remove(&key) {
+        match self.ldf_assemblies.remove(&key) {
             Some((_, assembler)) => assembler.finish().map(Some),
-            None => Err("QC assembly vanished".into()),
+            None => Err("LDF assembly vanished".into()),
         }
     }
 
@@ -1783,7 +1686,7 @@ impl Node {
     /// Two authenticated refusals belong here: the checkpoint block is not in
     /// this node's chain yet, and this node holds a different block at that
     /// height (a sibling fork). `Blockchain::handle_finality_cert` verifies the
-    /// active signature/QC before either string can be returned, so only a
+    /// active certificate before either string can be returned, so only a
     /// genuine certificate may buy sync work through this classification.
     fn finality_cert_names_a_block_we_lack(error: &str) -> bool {
         let block_missing = error.contains("We don't have block at height");
@@ -1970,7 +1873,7 @@ impl Node {
                     // stale, not useful work and not reputation credit.
                     return;
                 }
-                let qc_checkpoint_hash = checkpoint_hash.clone();
+                let ldf_checkpoint_hash = checkpoint_hash.clone();
                 let cert = crate::chain::finality::FinalityCert {
                     epoch,
                     checkpoint_height,
@@ -1996,8 +1899,13 @@ impl Node {
                             );
                         }
                     }
-                    Err(e) if e.contains("Missing verified QC blob") => {
-                        self.request_qc_blob(peer, epoch, checkpoint_height, qc_checkpoint_hash);
+                    Err(e) if e.contains("Missing verified LDF certificate") => {
+                        self.request_ldf_certificate(
+                            peer,
+                            epoch,
+                            checkpoint_height,
+                            ldf_checkpoint_hash,
+                        );
                     }
                     Err(e) if Self::finality_cert_names_a_block_we_lack(&e) => {
                         self.sync_if_behind(peer, checkpoint_height).await;
@@ -2105,20 +2013,20 @@ impl Node {
         }
     }
 
-    /// Queue a validated missing QC, even when all fetch slots are busy.
-    fn request_qc_blob(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
+    /// Queue a validated missing LDF certificate, even when all fetch slots are busy.
+    fn request_ldf_certificate(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
         if height == 0
             || hash.len() > 128
             || self
-                .qc_fetches
+                .ldf_fetches
                 .values()
                 .any(|f| f.epoch == epoch && f.height == height && f.checkpoint_hash == hash)
         {
             return;
         }
-        enqueue_qc_fetch(
-            &mut self.pending_qc_fetches,
-            PendingQcFetch {
+        enqueue_ldf_fetch(
+            &mut self.pending_ldf_fetches,
+            PendingLdfFetch {
                 epoch,
                 height,
                 checkpoint_hash: hash,
@@ -2127,19 +2035,19 @@ impl Node {
                 ready_at: std::time::Instant::now(),
             },
         );
-        self.drain_qc_fetches();
+        self.drain_ldf_fetches();
     }
 
-    fn retry_qc_fetch(&mut self, fetch: &QcFetch) {
-        enqueue_qc_fetch(
-            &mut self.pending_qc_fetches,
-            PendingQcFetch {
+    fn retry_ldf_fetch(&mut self, fetch: &LdfFetch) {
+        enqueue_ldf_fetch(
+            &mut self.pending_ldf_fetches,
+            PendingLdfFetch {
                 epoch: fetch.epoch,
                 height: fetch.height,
                 checkpoint_hash: fetch.checkpoint_hash.clone(),
                 preferred: None,
                 last_peer: Some(fetch.peer),
-                ready_at: std::time::Instant::now() + QC_RETRY_DELAY,
+                ready_at: std::time::Instant::now() + LDF_RETRY_DELAY,
             },
         );
     }
@@ -2147,21 +2055,21 @@ impl Node {
     /// Drain at most the queue's initial size: disconnected peers and retry
     /// delays cannot make the node loop spin. Each retry chooses a different
     /// eligible peer when available and starts again at chunk zero.
-    fn drain_qc_fetches(&mut self) {
-        let count = self.pending_qc_fetches.len();
+    fn drain_ldf_fetches(&mut self) {
+        let count = self.pending_ldf_fetches.len();
         for _ in 0..count {
-            if self.qc_fetches.len() >= MAX_QC_ASSEMBLIES {
+            if self.ldf_fetches.len() >= MAX_LDF_ASSEMBLIES {
                 break;
             }
-            let Some(pending) = self.pending_qc_fetches.pop_front() else {
+            let Some(pending) = self.pending_ldf_fetches.pop_front() else {
                 break;
             };
             if pending.ready_at > std::time::Instant::now() {
-                self.pending_qc_fetches.push_back(pending);
+                self.pending_ldf_fetches.push_back(pending);
                 continue;
             }
             let occupied: HashMap<PeerId, usize> =
-                self.qc_fetches
+                self.ldf_fetches
                     .values()
                     .fold(HashMap::new(), |mut counts, fetch| {
                         *counts.entry(fetch.peer).or_default() += 1;
@@ -2175,12 +2083,12 @@ impl Node {
                     .collect::<Vec<_>>()
             };
             let Some(peer) =
-                select_qc_peer(&peers, &occupied, pending.preferred, pending.last_peer)
+                select_ldf_peer(&peers, &occupied, pending.preferred, pending.last_peer)
             else {
-                self.pending_qc_fetches.push_back(pending);
+                self.pending_ldf_fetches.push_back(pending);
                 continue;
             };
-            let request = NetworkMessage::GetQcBlob {
+            let request = NetworkMessage::GetLdfCertificate {
                 epoch: pending.epoch,
                 checkpoint_height: pending.height,
                 chunk_index: 0,
@@ -2190,9 +2098,9 @@ impl Node {
                 .behaviour_mut()
                 .sync
                 .send_request(&peer, request.to_bytes());
-            self.qc_fetches.insert(
+            self.ldf_fetches.insert(
                 id,
-                QcFetch {
+                LdfFetch {
                     peer,
                     epoch: pending.epoch,
                     height: pending.height,
@@ -2204,46 +2112,48 @@ impl Node {
         }
     }
 
-    /// Continue a peer-bound fetch, importing only a complete, matching blob.
+    /// Continue a peer-bound fetch, importing only a complete, matching certificate.
     /// PARTIAL: allowed - the removes are branch-local: the missing-response
     /// path discards the assembly and returns before any later error, and
     /// the metadata errors below run only on the found path, where no remove
     /// has happened yet; text order after a remove is not control flow after
     /// it.
-    async fn accept_qc_response(
+    async fn accept_ldf_response(
         &mut self,
-        fetch: QcFetch,
+        fetch: LdfFetch,
         peer: PeerId,
         response: NetworkMessage,
-    ) -> Result<QcResponseAction, String> {
-        let NetworkMessage::QcBlobResponse {
+    ) -> Result<LdfResponseAction, String> {
+        let NetworkMessage::LdfCertificateResponse {
             epoch,
             checkpoint_height,
             checkpoint_hash,
-            blob_data,
+            certificate_data,
             found,
             chunk_index,
             chunk_count,
         } = response
         else {
-            return Err("unexpected QC response type".into());
+            return Err("unexpected LDF response type".into());
         };
         if peer != fetch.peer
             || epoch != fetch.epoch
             || checkpoint_height != fetch.height
             || chunk_index != fetch.chunk_index
         {
-            return Err("QC response does not match the outbound request".into());
+            return Err("LDF response does not match the outbound request".into());
         }
         if !found {
-            if chunk_count != 0 || !blob_data.is_empty() || !checkpoint_hash.is_empty() {
-                return Err("malformed missing QC response".into());
+            if chunk_count != 0 || !certificate_data.is_empty() || !checkpoint_hash.is_empty() {
+                return Err("malformed missing LDF response".into());
             }
-            self.qc_assemblies.remove(&(peer, epoch, checkpoint_height));
-            return Ok(QcResponseAction::Missing);
+            self.ldf_assemblies
+                .remove(&(peer, epoch, checkpoint_height));
+            return Ok(LdfResponseAction::Missing);
         }
-        let max_chunks = crate::consensus::qc::qc_blob_max_bytes(MAX_QC_WIRE_VALIDATORS)
-            .div_ceil(crate::consensus::qc::QC_CHUNK_BYTES);
+        let max_chunks =
+            crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_LDF_WIRE_MEMBERS)
+                .div_ceil(crate::consensus::ldf::wire::LDF_CHUNK_BYTES);
         if checkpoint_hash != fetch.checkpoint_hash
             || chunk_count == 0
             || chunk_count as usize > max_chunks
@@ -2251,35 +2161,34 @@ impl Node {
             || fetch
                 .chunk_count
                 .is_some_and(|previous| previous != chunk_count)
-            || blob_data.is_empty()
+            || certificate_data.is_empty()
         {
-            return Err("invalid QC response metadata".into());
+            return Err("invalid LDF response metadata".into());
         }
-        let blob = self.assemble_qc_chunk(
+        let cert = self.assemble_ldf_chunk(
             peer,
             epoch,
             checkpoint_height,
             chunk_index,
             chunk_count,
-            blob_data,
+            certificate_data,
         )?;
-        if let Some(blob) = blob {
+        if let Some(cert) = cert {
             if chunk_index + 1 != chunk_count
-                || blob.epoch != epoch
-                || blob.checkpoint_height != checkpoint_height
-                || blob.checkpoint_hash != fetch.checkpoint_hash
+                || cert.subject.height != checkpoint_height
+                || cert.block_hash_hex() != fetch.checkpoint_hash
             {
-                return Err("assembled QC blob does not match its request".into());
+                return Err("assembled LDF certificate does not match its request".into());
             }
-            self.chain.import_qc_blob(blob).await?;
+            self.chain.import_ldf_certificate(cert).await?;
             self.peer_manager_lock().report_good_behavior(&peer);
-            return Ok(QcResponseAction::Imported);
+            return Ok(LdfResponseAction::Imported);
         } else {
             let next = chunk_index + 1;
             if next >= chunk_count {
-                return Err("incomplete QC blob".into());
+                return Err("incomplete LDF certificate".into());
             }
-            let request = NetworkMessage::GetQcBlob {
+            let request = NetworkMessage::GetLdfCertificate {
                 epoch,
                 checkpoint_height,
                 chunk_index: next,
@@ -2289,16 +2198,16 @@ impl Node {
                 .behaviour_mut()
                 .sync
                 .send_request(&peer, request.to_bytes());
-            self.qc_fetches.insert(
+            self.ldf_fetches.insert(
                 id,
-                QcFetch {
+                LdfFetch {
                     chunk_index: next,
                     chunk_count: Some(chunk_count),
                     ..fetch
                 },
             );
         }
-        Ok(QcResponseAction::InProgress)
+        Ok(LdfResponseAction::InProgress)
     }
 
     /// Take the `PeerManager` lock, recovering if it was poisoned.
@@ -2440,7 +2349,8 @@ impl Node {
     /// One state recovery tick against the finalized checkpoints.
     ///
     /// The canonical commitment of each stage comes from the post-quantum
-    /// source (Root Seal, verified anchor, finality checkpoint with its QC);
+    /// source (deep lock, LDF certificate, finality checkpoint with its
+    /// certificate);
     /// the held one is this node's own. [`StateRecoveryTick::observe`] decides
     /// and moves the reversion ledger. This method gathers the view and acts on the
     /// outcome: repair and revert open a sync round, alarms are logged as
@@ -2530,25 +2440,6 @@ impl Node {
                 info!("State recovery: no sync round opened, one is open or no peer fits");
             }
         }
-    }
-
-    /// Ask `peer` for the witnesses of transactions of one block. The answer is
-    /// admitted only when it hashes to `witness_root` (the root the block
-    /// header commits); a peer that answers anything else is reported.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn request_witnesses(
-        &mut self,
-        peer: PeerId,
-        request: crate::network::witness_protocol::WitnessRequest,
-        witness_root: [u8; 32],
-    ) {
-        let id = self
-            .swarm
-            .behaviour_mut()
-            .witness
-            .send_request(&peer, request.encode());
-        self.witness_requests
-            .insert(id, (request, witness_root, peer));
     }
 
     /// The most blocks one reversion stashes transactions of.
@@ -2888,11 +2779,15 @@ impl Node {
         // missed one.
         let best_height = chain.get_height().await.saturating_add(1);
         let validator_set_hash = chain.get_validator_set_hash().await;
-        let supported_schemes = vec![
-            "ED25519".to_string(),
-            crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            "DILITHIUM".to_string(),
-        ];
+        // The BLS ciphersuite the vote lane requires, then the canonical name
+        // of every scheme row this build verifies at genesis.
+        let mut supported_schemes = vec![crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string()];
+        supported_schemes.extend(
+            crate::crypto::scheme::SCHEMES
+                .iter()
+                .filter(|row| row.genesis_status.verifies())
+                .map(|row| row.canonical.to_string()),
+        );
         if ack {
             NetworkMessage::HandshakeAck {
                 version_major,
@@ -3036,7 +2931,7 @@ impl Node {
     /// Returns an error if the operation fails.
     pub fn new(chain: ChainHandle) -> Result<Self, Box<dyn Error>> {
         let local_key = identity::Keypair::generate_ed25519();
-        Self::with_key(chain, local_key, true, None, None)
+        Self::with_key(chain, local_key, true, false)
     }
 
     /// Performs the requested operation.
@@ -3048,17 +2943,9 @@ impl Node {
         chain: ChainHandle,
         local_key: identity::Keypair,
         mdns_enabled: bool,
-        storage_node: Option<Arc<bud_node::BudBitswap>>,
-        sharding_config: Option<bud_node::ShardingConfig>,
+        mobile_mode: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::with_key_and_dns_probe(
-            chain,
-            local_key,
-            mdns_enabled,
-            storage_node,
-            sharding_config,
-            || Ok(()),
-        )
+        Self::with_key_and_dns_probe(chain, local_key, mdns_enabled, mobile_mode, || Ok(()))
     }
 
     fn multiaddr_uses_dns(addr: &Multiaddr) -> bool {
@@ -3214,8 +3101,6 @@ impl Node {
             mdns::tokio::Behaviour,
         >,
         mobile_mode: bool,
-        storage_node: Option<&Arc<bud_node::BudBitswap>>,
-        shard_manager: Option<&Arc<bud_node::ShardManager>>,
     ) -> BudlumBehaviour {
         let kad_store = MemoryStore::new(key.public().to_peer_id());
         // Lightweight Kademlia for mobile
@@ -3252,13 +3137,6 @@ impl Node {
             )],
             sync_cfg,
         );
-        let bitswap = request_response::Behaviour::new(
-            [(
-                StreamProtocol::new(bud_node::BITSWAP_PROTOCOL_NAME),
-                request_response::ProtocolSupport::Full,
-            )],
-            req_cfg.clone(),
-        );
         let witness = request_response::Behaviour::new(
             [(
                 StreamProtocol::new(crate::network::witness_protocol::WITNESS_PROTOCOL),
@@ -3266,22 +3144,20 @@ impl Node {
             )],
             req_cfg.clone(),
         );
-        let bud3_symbols = request_response::Behaviour::new(
+        let bud_symbols = request_response::Behaviour::new(
             [(
-                StreamProtocol::new(crate::storage::bud3::symbol_protocol::SYMBOLS_PROTOCOL_ID),
+                StreamProtocol::new(crate::bud::symbol_protocol::SYMBOLS_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
             req_cfg.clone(),
         );
-        let bud3_custody = request_response::Behaviour::new(
+        let bud_custody = request_response::Behaviour::new(
             [(
-                StreamProtocol::new(crate::storage::bud3::symbol_protocol::CUSTODY_PROTOCOL_ID),
+                StreamProtocol::new(crate::bud::symbol_protocol::CUSTODY_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
             req_cfg,
         );
-
-        let _ = (storage_node, shard_manager);
 
         BudlumBehaviour {
             sentry_gate: crate::network::sentry::SentryGateBehaviour::new(
@@ -3295,10 +3171,9 @@ impl Node {
             gossipsub,
             kad: kademlia,
             sync,
-            bitswap,
             witness,
-            bud3_symbols,
-            bud3_custody,
+            bud_symbols,
+            bud_custody,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3330,8 +3205,6 @@ impl Node {
         local_key: identity::Keypair,
         mdns_enabled: bool,
         mobile_mode: bool,
-        storage_node: Option<&Arc<bud_node::BudBitswap>>,
-        shard_manager: Option<&Arc<bud_node::ShardManager>>,
         try_system_dns: impl FnOnce() -> Result<(), std::io::Error>,
     ) -> Result<(Swarm<BudlumBehaviour>, bool), Box<dyn Error>> {
         // Yamux stream bound (hardening research #104): a remote peer can open
@@ -3374,8 +3247,6 @@ impl Node {
                                 #[cfg(feature = "p2p-mdns")]
                                 mdns,
                                 mobile_mode,
-                                storage_node,
-                                shard_manager,
                             ),
                         )
                     })?
@@ -3448,8 +3319,7 @@ impl Node {
         chain: ChainHandle,
         local_key: identity::Keypair,
         mdns_enabled: bool,
-        storage_node: Option<Arc<bud_node::BudBitswap>>,
-        sharding_config: Option<bud_node::ShardingConfig>,
+        mobile_mode: bool,
         try_system_dns: impl FnOnce() -> Result<(), std::io::Error>,
     ) -> Result<Self, Box<dyn Error>> {
         let peer_id = PeerId::from(local_key.public());
@@ -3460,19 +3330,9 @@ impl Node {
                 "mDNS was requested but this production/default build excludes the p2p-mdns feature; continuing with mDNS disabled"
             );
         }
-        let mobile_mode = sharding_config.as_ref().is_some_and(|c| c.mobile_mode);
-
-        let shard_manager =
-            sharding_config.map(|config| Arc::new(bud_node::ShardManager::new(peer_id, config)));
         info!("Node ID: {peer_id} (mDNS: {mdns_enabled}, Mobile: {mobile_mode})");
-        let (swarm, dns_transport_available) = Self::build_swarm(
-            local_key,
-            mdns_enabled,
-            mobile_mode,
-            storage_node.as_ref(),
-            shard_manager.as_ref(),
-            try_system_dns,
-        )?;
+        let (swarm, dns_transport_available) =
+            Self::build_swarm(local_key, mdns_enabled, mobile_mode, try_system_dns)?;
         let (command_tx, command_rx) = mpsc::channel(32);
         let peer_manager = Arc::new(Mutex::new(PeerManager::new()));
         let gossip_dedup = Arc::new(Mutex::new(GossipDedup::default()));
@@ -3488,10 +3348,10 @@ impl Node {
             chain,
             peer_manager,
             gossip_dedup,
-            qc_assemblies: HashMap::new(),
-            qc_fetches: HashMap::new(),
-            pending_qc_fetches: VecDeque::new(),
-            qc_serves: HashMap::new(),
+            ldf_assemblies: HashMap::new(),
+            ldf_fetches: HashMap::new(),
+            pending_ldf_fetches: VecDeque::new(),
+            ldf_serves: HashMap::new(),
             cert_fetches: HashMap::new(),
             sync_poll_cursor: 0,
             last_observed_tip: 0,
@@ -3513,16 +3373,14 @@ impl Node {
             sync_range_cursor: None,
             fork_rewalk: crate::network::fork_rewalk::ForkRewalkGate::new(),
             deferred_votes: crate::network::deferred_votes::DeferredVotes::new(),
-            pending_bitswap_fetches: HashMap::new(),
-            bitswap_pending_attempts: HashMap::new(),
-            bitswap_requests: HashMap::new(),
-            bitswap_request_peers: HashMap::new(),
             // The server budget. A battery-powered node lowers this through
             // `with_mobile_profile`, which derives it from the power mode
             // rather than from the boolean; deciding it twice is what let a
             // phone at 5% hold the same ten connections as one on mains.
             max_peers: MAX_PEERS,
             validator_address: None,
+            last_lane_b_height: 0,
+            last_block_lock_height: None,
             last_precommit_height: 0,
             last_prevote_height: 0,
             last_prevote_hash: None,
@@ -3538,9 +3396,6 @@ impl Node {
             sentry_policy: crate::network::sentry::SentryPolicy::default(),
             metrics: None,
             aggregation: false,
-            storage_node,
-            pruning_policy: None,
-            shard_manager,
             mobile_mode,
             mobile_profile: None,
             mobile_peer_ceiling: MAX_PEERS,
@@ -3548,9 +3403,9 @@ impl Node {
             recovery_mempool: crate::chain::state_recovery::RecoveryMempool::new(),
             recovery_stash_from: None,
             witness_requests: HashMap::new(),
-            bud3_symbol_requests: HashMap::new(),
-            bud3_custody_requests: HashMap::new(),
-            bud3_peer_limiter: crate::storage::bud3::symbol_protocol::SymbolPeerLimiter::default(),
+            bud_symbol_requests: HashMap::new(),
+            bud_custody_requests: HashMap::new(),
+            bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reorg_last_completed_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             reorg_strikes: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -3633,18 +3488,6 @@ impl Node {
         self.mobile_profile
             .as_ref()
             .is_none_or(|p| p.challenge_policy.storage_attestation && p.can_accept_tasks())
-    }
-
-    /// Set what this node is allowed to delete.
-    ///
-    /// Without this the hard-prune worker deletes whenever an `NftBurn`
-    /// names content it holds, which is right for a full node and wrong for
-    /// an archive node. `PruningPolicy::validate` should be called on the
-    /// policy before it reaches here; this only stores it.
-    #[must_use]
-    pub const fn with_pruning_policy(mut self, policy: crate::persistence::PruningPolicy) -> Self {
-        self.pruning_policy = Some(policy);
-        self
     }
 
     /// Performs the requested operation.
@@ -4370,22 +4213,12 @@ impl Node {
         // The health tick keeps its own, slower beat - it used to share the
         // finality beat, and at 250 ms it would fire four times a second.
         let mut finality_health_interval = tokio::time::interval(Duration::from_secs(30));
-        let mut qc_retry_interval = tokio::time::interval(QC_RETRY_DELAY);
+        let mut ldf_retry_interval = tokio::time::interval(LDF_RETRY_DELAY);
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
         let mut banning_interval = tokio::time::interval(Duration::from_secs(60));
         let mut ban_persist_interval = tokio::time::interval(Duration::from_secs(300));
-        let mut storage_announce_interval = tokio::time::interval(if self.mobile_mode {
-            Duration::from_secs(24 * 3600) // Daily on mobile
-        } else {
-            Duration::from_secs(3600) // Hourly on server
-        });
-        let mut storage_sharding_check_interval = tokio::time::interval(if self.mobile_mode {
-            Duration::from_secs(3600) // Hourly on mobile
-        } else {
-            Duration::from_secs(600) // 10 mins on server
-        });
         if let Some(ref profile) = self.mobile_profile {
             info!(
                 summary = %profile.summary(),
@@ -4409,21 +4242,17 @@ impl Node {
                     // what disconnects a connection that never handshaked.
                     {
                         const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
-                        let expired = {
-                            let pm = self.peer_manager.lock().unwrap_or_else(|poisoned| {
-                                tracing::error!(
-                                    "PeerManager lock was poisoned by an earlier panic; \
-                                     continuing with the recovered state"
-                                );
-                                poisoned.into_inner()
-                            });
-                            drain_expired_unhandshaked_peers(
-                                &mut self.peer_connected_at,
-                                &pm,
-                                std::time::Instant::now(),
-                                HANDSHAKE_DEADLINE,
-                            )
-                        };
+                        // The map is taken out for the call so the peer
+                        // manager is read through its recovering helper,
+                        // which borrows the whole node.
+                        let mut connected_at = std::mem::take(&mut self.peer_connected_at);
+                        let expired = drain_expired_unhandshaked_peers(
+                            &mut connected_at,
+                            &self.peer_manager_lock(),
+                            std::time::Instant::now(),
+                            HANDSHAKE_DEADLINE,
+                        );
+                        self.peer_connected_at = connected_at;
                         for peer in expired {
                             warn!(
                                 "Peer {peer} held a connection past its handshake or idle \
@@ -4476,12 +4305,12 @@ impl Node {
                         }
                     }
                 }
-                _ = qc_retry_interval.tick() => {
+                _ = ldf_retry_interval.tick() => {
                     self.expire_stuck_sync_round();
                     // Later finality makes older pending requests unnecessary.
                     let finalized = self.chain.get_finalized_height().await;
-                    self.pending_qc_fetches.retain(|pending| pending.height > finalized);
-                    self.drain_qc_fetches();
+                    self.pending_ldf_fetches.retain(|pending| pending.height > finalized);
+                    self.drain_ldf_fetches();
                 }
                 _ = sync_reconcile_interval.tick() => {
                     self.handle_sync_reconcile_tick().await;
@@ -4577,7 +4406,7 @@ impl Node {
                                 voter_id: vote.voter_id.to_hex(),
                                 sig_bls: vote.sig_bls.clone(),
                                 auth_sig: vote.auth_sig.clone(),
-                                pq_sig: vote.pq_sig.clone(),
+                                lane_sig: vote.lane_sig.clone(),
                             };
                             match self.chain.handle_precommit(vote.clone()).await {
                                 Ok(Some(cert)) => {
@@ -4771,7 +4600,7 @@ impl Node {
                                     voter_id: voter_addr.to_hex(),
                                     sig_bls: precommit.sig_bls,
                                     auth_sig: precommit.auth_sig,
-                                    pq_sig: precommit.pq_sig,
+                                    lane_sig: precommit.lane_sig,
                                 };
                                 let topic = gossipsub::IdentTopic::new("blocks");
                                 match self
@@ -4808,6 +4637,72 @@ impl Node {
                             }
                             Err(e) => {
                                 warn!("Failed to sign precommit: {e}");
+                            }
+                        }
+                    }
+                    // A ranked lock leader locks the tip once per height; the
+                    // next producer carries the lock (T0).
+                    if let Some(lock) = self.chain.produce_block_lock().await {
+                        if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
+                            let height = lock.height;
+                            let topic = gossipsub::IdentTopic::new("blocks");
+                            match self
+                                .swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
+                            {
+                                Ok(_) => self.last_block_lock_height = Some(height),
+                                Err(e) if publish_reached_the_mesh(&e) => {
+                                    self.last_block_lock_height = Some(height);
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "lane B lock for height {height} not gossiped yet: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // The work lane attests the same checkpoint subject in a
+                    // message of its own: once per checkpoint height, from a
+                    // node that sits on the work-lane committee.
+                    if agg_state.active && agg_state.checkpoint_height > self.last_lane_b_height {
+                        if let Some(att) = self
+                            .chain
+                            .produce_lane_b_attestation(agg_state.checkpoint_height)
+                            .await
+                        {
+                            self.last_lane_b_height = agg_state.checkpoint_height;
+                            let topic = gossipsub::IdentTopic::new("blocks");
+                            if let Err(e) = self
+                                .swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes())
+                            {
+                                if !publish_reached_the_mesh(&e) {
+                                    warn!(
+                                        "Failed to gossip the lane B attestation for height {}: {e}",
+                                        agg_state.checkpoint_height
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // A member of the previous deep lock's committee signs
+                    // the hand-over to the pending deep lock, once.
+                    if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
+                        let topic = gossipsub::IdentTopic::new("blocks");
+                        if let Err(e) = self
+                            .swarm
+                            .behaviour_mut()
+                            .gossipsub
+                            .publish(topic, NetworkMessage::LdfAttestation(bridge).to_bytes())
+                        {
+                            if !publish_reached_the_mesh(&e) {
+                                warn!("Failed to gossip the deep lock bridge signature: {e}");
                             }
                         }
                     }
@@ -4936,7 +4831,7 @@ impl Node {
                 _ = slashing_gossip_interval.tick() => {
                     for evidence in self.chain.drain_slashing_evidence().await {
                         let topic = gossipsub::IdentTopic::new("blocks");
-                        let msg = NetworkMessage::SlashingEvidence(evidence);
+                        let msg = NetworkMessage::SlashingEvidence(Box::new(evidence));
                         if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
                             warn!("Failed to gossip slashing evidence: {e}");
                         }
@@ -4948,41 +4843,6 @@ impl Node {
                     {
                         info!("Running periodic DHT bootstrapping...");
                         let _ = self.swarm.behaviour_mut().kad.bootstrap();
-                    }
-                }
-                _ = storage_announce_interval.tick() => {
-                    if !self.sentry_policy.is_discovery_disabled()
-                        && !self.sentry_shield.is_validator_shielded()
-                    {
-                        if let Some(ref bitswap) = self.storage_node {
-                            #[allow(clippy::single_match)]
-                            let cids = bitswap.store().list_cids();
-                            info!("Storage: Announcing {} local chunks to DHT...", cids.len());
-                            for cid in cids {
-                                let key = bud_node::ContentDiscovery::cid_to_key(&cid);
-                                let _ = self.swarm.behaviour_mut().kad.start_providing(key);
-                            }
-                        }
-                    }
-                }
-                _ = storage_sharding_check_interval.tick() => {
-                    // The profile decides, not this loop. A phone in
-                    // `PowerMode::Critical` sets `storage_attestation`
-                    // false and `max_proof_tasks` zero, and this sweep
-                    // ran anyway on the old two-way `mobile_mode`
-                    // split: the device declined the work and then
-                    // spent the radio looking for it.
-                    if !self.accepts_storage_work() {
-                        tracing::debug!(
-                            "Storage: sharding health check skipped, the device profile \
-                             declines storage work at this power level"
-                        );
-                    } else if let (Some(ref _bitswap), Some(ref _shard_manager)) = (&self.storage_node, &self.shard_manager) {
-                        // This logic is for User Decision 5: mandatory_sharding.
-                        // We check if there are deals near us that we aren't hosting.
-                        // For now, we log the health.
-                        info!("Storage: Running active sharding health check (XOR distance)...");
-                        // Future improvement: proactively query DHT for near-CIDs.
                     }
                 }
                 _ = banning_interval.tick() => {
@@ -5039,25 +4899,8 @@ impl Node {
                                 }
                             }
                             NodeCommand::BroadcastTx(tx) => {
-                                // With the aggregation side running, a signed
-                                // quantum-safe transaction travels as an object:
-                                // the envelope with its signature, and the
-                                // transaction without it.
-                                let object = self
-                                    .aggregation
-                                    .then(|| crate::aggregation::chain::claim_signature(&tx))
-                                    .flatten();
-                                let (topic, msg) = match object {
-                                    Some((transaction, envelope)) => (
-                                        crate::network::protocol::TOPIC_AGG_OBJECT,
-                                        NetworkMessage::AggObject {
-                                            envelope: envelope.encode(),
-                                            transaction,
-                                        },
-                                    ),
-                                    None => ("transactions", NetworkMessage::Transaction(tx)),
-                                };
-                                let topic = gossipsub::IdentTopic::new(topic);
+                                let topic = gossipsub::IdentTopic::new("transactions");
+                                let msg = NetworkMessage::Transaction(tx);
                                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
                                     warn!("Failed to gossip transaction: {e}");
                                 }
@@ -5072,75 +4915,6 @@ impl Node {
                                         info!("Subscribed to topic: {topic}");
                                     }
                                 }
-                            }
-                            NodeCommand::StoragePrune { cid } => {
-                                // Hard Pruning worker - physical deletion from local B.U.D. store.
-                                // Only triggered by local Executor (not via P2P gossip), per SECURITY_AUDIT_HACKER.md.
-                                //
-                                // Ask the policy first. An archive node exists to be the
-                                // copy of last resort, and `PruningPolicy::validate`
-                                // already refuses one that prunes. That refusal meant
-                                // nothing while no deletion path consulted it: the check
-                                // was written, tested, and unreachable.
-                                //
-                                // A node with no policy configured keeps the previous
-                                // behaviour, so this cannot quietly stop deletions that
-                                // were working. What it stops is an archive node deleting
-                                // the copy the network was counting on.
-                                // `continue` would target whichever loop the compiler
-                                // finds nearest, and this arm sits inside a `select!`
-                                // inside the event loop. A boolean read before the
-                                // deletion block keeps the control flow local and
-                                // obvious.
-                                let policy_permits = self
-                                    .pruning_policy
-                                    .as_ref()
-                                    .is_none_or(crate::persistence::PruningPolicy::should_prune_historical_state);
-                                if !policy_permits {
-                                    if let Some(ref policy) = self.pruning_policy {
-                                        info!(
-                                            cid = %hex::encode(cid),
-                                            mode = policy.mode.label(),
-                                            "B.U.D. hard prune refused: this node's pruning policy does not \
-                                             permit deleting stored content"
-                                        );
-                                    }
-                                } else if let Some(ref storage_node) = self.storage_node {
-                                    let content_id = bud_node::store::ContentId(cid);
-                                    match storage_node.store().delete(&content_id) {
-                                        Ok(()) => {
-                                            info!(
-                                                cid = %hex::encode(cid),
-                                                "B.U.D. hard prune executed: content physically deleted from local store (NftBurn)"
-                                            );
-                                        }
-                                        Err(e) => {
-                                            // Not found is not an error - content may have been pruned already or never stored locally
-                                            tracing::debug!(
-                                                cid = %hex::encode(cid),
-                                                error = %e,
-                                                "B.U.D. hard prune: content not found locally (already pruned or not stored)"
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    warn!(
-                                        cid = %hex::encode(cid),
-                                        "StoragePrune received but storage_node is None - no-op (node without B.U.D. storage)"
-                                    );
-                                }
-                            }
-                            NodeCommand::FetchLocalContent { cid, response } => {
-                                let result = if let Some(ref storage_node) = self.storage_node {
-                                    let content_id = bud_node::store::ContentId(cid);
-                                    storage_node
-                                        .store()
-                                        .get(&content_id)
-                                        .map_err(|e| format!("local B.U.D. content fetch failed: {e}"))
-                                } else {
-                                    Err("local B.U.D. storage node not configured".into())
-                                };
-                                let _ = response.send(result);
                             }
                             NodeCommand::AdminBanPeer { peer_id, response } => {
                                 let result = self
@@ -5231,34 +5005,34 @@ impl Node {
                                 let status = self.sentry_policy.status(&connected);
                                 let _ = response.send(Ok(status));
                             }
-                            NodeCommand::Bud3FetchSymbols {
+                            NodeCommand::BudFetchSymbols {
                                 peer_id,
                                 request,
                                 symbol_size,
                                 roots,
                                 response,
                             } => {
-                                self.bud3_symbol_requests
+                                self.bud_symbol_requests
                                     .retain(|_, pending| !pending.sender.is_closed());
                                 if self.peer_manager_lock().is_banned(&peer_id) {
                                     let _ = response.send(Err(format!(
-                                        "refused B.U.D. 3.0 symbol fetch to banned peer {peer_id}"
+                                        "refused B.U.D. symbol fetch to banned peer {peer_id}"
                                     )));
-                                } else if self.bud3_symbol_requests.len()
-                                    >= MAX_INFLIGHT_BUD3_REQUESTS
+                                } else if self.bud_symbol_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
                                 {
                                     let _ = response.send(Err(String::from(
-                                        "B.U.D. 3.0 outbound symbol request limit reached",
+                                        "B.U.D. outbound symbol request limit reached",
                                     )));
                                 } else {
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_symbols
+                                        .bud_symbols
                                         .send_request(&peer_id, request.clone());
-                                    self.bud3_symbol_requests.insert(
+                                    self.bud_symbol_requests.insert(
                                         req_id,
-                                        PendingBud3SymbolRequest {
+                                        PendingBudSymbolRequest {
                                             peer_id,
                                             request,
                                             symbol_size,
@@ -5268,96 +5042,37 @@ impl Node {
                                     );
                                 }
                             }
-                            NodeCommand::Bud3PushCustody {
+                            NodeCommand::BudPushCustody {
                                 peer_id,
                                 request,
                                 response,
                             } => {
-                                self.bud3_custody_requests
+                                self.bud_custody_requests
                                     .retain(|_, pending| !pending.sender.is_closed());
                                 if self.peer_manager_lock().is_banned(&peer_id) {
                                     let _ = response.send(Err(format!(
-                                        "refused B.U.D. 3.0 custody push to banned peer {peer_id}"
+                                        "refused B.U.D. custody push to banned peer {peer_id}"
                                     )));
-                                } else if self.bud3_custody_requests.len()
-                                    >= MAX_INFLIGHT_BUD3_REQUESTS
+                                } else if self.bud_custody_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
                                 {
                                     let _ = response.send(Err(String::from(
-                                        "B.U.D. 3.0 outbound custody request limit reached",
+                                        "B.U.D. outbound custody request limit reached",
                                     )));
                                 } else {
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_custody
+                                        .bud_custody
                                         .send_request(&peer_id, request.clone());
-                                    self.bud3_custody_requests.insert(
+                                    self.bud_custody_requests.insert(
                                         req_id,
-                                        PendingBud3CustodyRequest {
+                                        PendingBudCustodyRequest {
                                             peer_id,
                                             request,
                                             sender: response,
                                         },
                                     );
-                                }
-                            }
-                            NodeCommand::FetchRemoteContent { cid, response } => {
-                                // 1. Try local fetch first
-                                let local_result = if let Some(ref storage_node) = self.storage_node {
-                                    let content_id = bud_node::store::ContentId(cid);
-                                    storage_node.store().get(&content_id)
-                                } else {
-                                    Err(bud_node::store::StoreError::NotFound(bud_node::store::ContentId(cid)))
-                                };
-
-                                match local_result {
-                                    Ok(data) => {
-                                        let _ = response.send(Ok(data));
-                                    }
-                                    Err(_) => {
-                                        // 2. Fetch from remote P2P peers
-                                        // A poisoned PeerManager mutex must not
-                                        // take the node down over a content
-                                        // fetch. Every other lock site here
-                                        // either matches on the result or exits
-                                        // deliberately; this one used a bare
-                                        // unwrap, so one panic while the lock
-                                        // was held turned an optional Bitswap
-                                        // fetch into a node-wide crash.
-                                        let peers =
-                                            self.peer_manager_lock().connected_peers();
-                                        if peers.is_empty() {
-                                            let _ = response.send(Err("No connected peers for P2P fetch".into()));
-                                        } else {
-                                            let entry = self.pending_bitswap_fetches.entry(cid).or_default();
-                                            entry.retain(|sender| !sender.is_closed());
-                                            if entry.len() >= MAX_PENDING_BITSWAP_FETCH_WAITERS {
-                                                let _ = response.send(Err(format!(
-                                                    "too many pending remote content fetches for {}",
-                                                    hex::encode(cid)
-                                                )));
-                                                continue;
-                                            }
-                                            entry.push(response);
-                                            let want_cid = bud_node::store::ContentId(cid);
-                                            // One attempt per peer asked;
-                                            // the counter is what lets a failing route
-                                            // (not_found, bad response, disconnect)
-                                            // retire the waiters instead of parking them.
-                                            *self
-                                                .bitswap_pending_attempts
-                                                .entry(cid)
-                                                .or_insert(0) += peers.len();
-                                            for peer in &peers {
-                                                let request_id = self.swarm.behaviour_mut().bitswap.send_request(
-                                                    peer,
-                                                    bud_node::BitswapRequest { want_cid },
-                                                );
-                                                self.bitswap_requests.insert(request_id, want_cid);
-                                                self.bitswap_request_peers.insert(request_id, *peer);
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -5597,45 +5312,9 @@ impl Node {
                             if num_established > 0 {
                                 continue;
                             }
-                            // Retire ONLY Bitswap requests addressed to `peer_id` when its
-                            // last connection closes, and recompute remaining live asks per
-                            // cid from `bitswap_requests` so unrelated peer churn never
-                            // drains in-flight fetches (CWE-404).
                             if num_established == 0 {
                                 self.peer_connected_at.remove(&peer_id);
                                 self.cert_fetches.retain(|_, (p, _)| *p != peer_id);
-                                let retired_ids: Vec<_> = self
-                                    .bitswap_request_peers
-                                    .iter()
-                                    .filter_map(|(req_id, p)| (*p == peer_id).then_some(*req_id))
-                                    .collect();
-                                let mut affected_cids = std::collections::BTreeSet::new();
-                                for req_id in retired_ids {
-                                    self.bitswap_request_peers.remove(&req_id);
-                                    if let Some(want) = self.bitswap_requests.remove(&req_id) {
-                                        affected_cids.insert(want.0);
-                                    }
-                                }
-                                for cid in affected_cids {
-                                    let outstanding = self
-                                        .bitswap_requests
-                                        .values()
-                                        .filter(|want| want.0 == cid)
-                                        .count();
-                                    if outstanding == 0 {
-                                        self.bitswap_pending_attempts.remove(&cid);
-                                        if let Some(senders) = self.pending_bitswap_fetches.remove(&cid) {
-                                            for sender in senders {
-                                                let _ = sender.send(Err(format!(
-                                                    "no peer served content {} (peers disconnected)",
-                                                    hex::encode(cid)
-                                                )));
-                                            }
-                                        }
-                                    } else {
-                                        self.bitswap_pending_attempts.insert(cid, outstanding);
-                                    }
-                                }
                             }
                             // Same treatment: a poisoned lock used to
                             // report every close as a real disconnect,
@@ -5923,11 +5602,8 @@ impl Node {
                                                 }
                                             }
                                             match self.chain.validate_and_add_block(block.clone()).await {
-                                                Ok(pruned_cids) => {
+                                                Ok(()) => {
                                                     info!("Added block #{} to local chain", block.index);
-                                                    for cid in pruned_cids {
-                                                        let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                    }
                                                     {
                                                         let mut pm = self.peer_manager_lock();
                                                         pm.report_good_behavior(&peer_id);
@@ -6037,11 +5713,18 @@ impl Node {
                                             Err(e) => {
                                                 let expected_chain_id =
                                                     self.chain.get_chain_id().await;
-                                                let pool_race = tx_refusal_is_pool_race(
-                                                    &tx,
-                                                    &e,
-                                                    expected_chain_id,
-                                                );
+                                                // A chain that does not answer
+                                                // leaves the refusal unexplained,
+                                                // so it is not excused.
+                                                let pool_race = match self.chain.scheme_registry().await {
+                                                    Some(registry) => tx_refusal_is_pool_race(
+                                                        &tx,
+                                                        &e,
+                                                        expected_chain_id,
+                                                        &registry,
+                                                    ),
+                                                    None => false,
+                                                };
                                                 warn!(
                                                     peer = %peer_id,
                                                     pool_race,
@@ -6162,7 +5845,7 @@ impl Node {
                                         }
                                     }
                                     NetworkMessage::SlashingEvidence(evidence) => {
-                                        match self.chain.submit_slashing_evidence(evidence.clone()).await {
+                                        match self.chain.submit_slashing_evidence((*evidence).clone()).await {
                                             Ok(_) => {
                                                 info!("Accepted slashing evidence from {peer_id}");
                                                 {
@@ -6288,10 +5971,7 @@ impl Node {
                                                         let h = self.chain.get_height().await;
                                                         if block.index == h + 1 {
                                                             match self.chain.validate_and_add_block(block.clone()).await {
-                                                                Ok(pruned_cids) => {
-                                                                    for cid in pruned_cids {
-                                                                        let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                                    }
+                                                                Ok(()) => {
                                                                 }
                                                                 Err(e) => warn!(
                                                                     peer = %peer_id,
@@ -6308,10 +5988,7 @@ impl Node {
                                                     let h = self.chain.get_height().await;
                                                     if block.index == h + 1 {
                                                         match self.chain.validate_and_add_block(block.clone()).await {
-                                                            Ok(pruned_cids) => {
-                                                                for cid in pruned_cids {
-                                                                    let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                                }
+                                                            Ok(()) => {
                                                             }
                                                             Err(e) => warn!(
                                                                 peer = %peer_id,
@@ -6409,11 +6086,8 @@ impl Node {
                                             let h = self.chain.get_height().await;
                                             if block.index > h {
                                                 match self.chain.validate_and_add_block(block.clone()).await {
-                                                    Ok(pruned_cids) => {
+                                                    Ok(()) => {
                                                         info!("Snap-sync applied block #{}", block.index);
-                                                        for cid in pruned_cids {
-                                                            let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                        }
                                                     }
                                                     Err(e) => warn!("Snap-sync block #{} failed: {}", block.index, e),
                                                 }
@@ -6671,7 +6345,7 @@ impl Node {
                                         }
                                     }
 
-                                    NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, pq_sig } => {
+                                    NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, lane_sig } => {
                                         let authored = handshake_origin_matches_peer(peer_id, message.source);
                                         let rate_limit_ok = {
                                             let mut pm = self.peer_manager_lock();
@@ -6708,7 +6382,7 @@ impl Node {
                                             voter_id: voter_addr,
                                             sig_bls,
                                             auth_sig,
-                                            pq_sig,
+                                            lane_sig,
                                         };
                                         match self.chain.handle_precommit(precommit.clone()).await {
                                             Ok(Some(cert)) => {
@@ -6930,7 +6604,7 @@ impl Node {
                                             continue;
                                         }
 
-                                        let qc_checkpoint_hash = cert.checkpoint_hash.clone();
+                                        let ldf_checkpoint_hash = cert.checkpoint_hash.clone();
                                         match self.chain.handle_finality_cert(cert).await {
                                             Ok(_) => {
                                                 {
@@ -6940,11 +6614,11 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Failed to apply FinalityCert from {peer_id}: {e}");
-                                                if e.contains("Missing verified QC blob") {
+                                                if e.contains("Missing verified LDF certificate") {
                                                     warn!(
-                                                        "Missing verified QC blob for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
+                                                        "Missing verified LDF certificate for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
                                                     );
-                                                    self.request_qc_blob(peer_id, epoch, checkpoint_height, qc_checkpoint_hash);
+                                                    self.request_ldf_certificate(peer_id, epoch, checkpoint_height, ldf_checkpoint_hash);
                                                     self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 } else if Self::finality_cert_missing_validator_set(&e) {
                                                     warn!(
@@ -7015,19 +6689,19 @@ impl Node {
                                         continue;
                                     }
 
-                                    NetworkMessage::GetQcBlob { epoch, checkpoint_height, .. } => {
-                                        warn!("Ignoring gossip GetQcBlob from {peer_id}: QC blob fetch is point-to-point; refusing epoch={epoch}, height={checkpoint_height}");
+                                    NetworkMessage::GetLdfCertificate { epoch, checkpoint_height, .. } => {
+                                        warn!("Ignoring gossip GetLdfCertificate from {peer_id}: LDF certificate fetch is point-to-point; refusing epoch={epoch}, height={checkpoint_height}");
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
                                     }
-                                    NetworkMessage::QcBlobResponse { .. } => {
-                                        // No unsolicited or gossip-sourced QC blobs. Only a
+                                    NetworkMessage::LdfCertificateResponse { .. } => {
+                                        // No unsolicited or gossip-sourced certificates. Only a
                                         // matching /sync request ID may open an assembly.
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                         continue;
                                     }
 
-                                    NetworkMessage::QcFaultProof { proof_data } => {
+                                    NetworkMessage::BlockLock(lock) => {
                                         let authored = handshake_origin_matches_peer(peer_id, message.source);
                                         let rate_limit_ok = {
                                             let mut pm = self.peer_manager_lock();
@@ -7038,41 +6712,59 @@ impl Node {
                                             }
                                         };
                                         if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded blob rate limit or lock error. Ignoring QcFaultProof.");
+                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring BlockLock.");
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             continue;
                                         }
-
-                                        match crate::network::proto_conversions::decode_bounded_json::<
-                                            crate::consensus::qc::QcFaultProof,
-                                        >(
-                                            &proof_data, "qc fault proof"
-                                        ) {
-                                            Ok(proof) => {
-                                                match self.chain.handle_qc_fault_proof(proof).await {
-                                                    Ok(_) => {
-                                                        {
-                                                            let mut pm = self.peer_manager_lock();
-                                                            pm.report_good_behavior(&peer_id);
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        warn!("Failed to apply QcFaultProof from {peer_id}: {e}");
-                                                        {
-                                                            let mut pm = self.peer_manager_lock();
-                                                            pm.report_bad_behavior(&peer_id);
-                                                        }
-                                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        continue;
-                                                    }
-                                                }
+                                        match self.chain.handle_block_lock(lock).await {
+                                            Ok(true) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             }
                                             Err(e) => {
-                                                warn!("Failed to parse QcFaultProof from {peer_id}: {e}");
-                                                {
-                                                    let mut pm = self.peer_manager_lock();
-                                                    pm.report_bad_behavior(&peer_id);
-                                                }
+                                                tracing::debug!("block lock from {peer_id} refused: {e}");
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                            }
+                                        }
+                                        continue;
+                                    }
+
+                                    NetworkMessage::LdfAttestation(att) => {
+                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
+                                        let rate_limit_ok = {
+                                            let mut pm = self.peer_manager_lock();
+                                            if authored {
+                                                pm.check_blob_rate_limit(&peer_id)
+                                            } else {
+                                                pm.check_blob_rate_limit_from(&peer_id, false)
+                                            }
+                                        };
+                                        if !rate_limit_ok {
+                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring LdfAttestation.");
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
+                                        }
+                                        if att.checkpoint_height <= self.chain.get_finalized_height().await {
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
+                                        }
+                                        match self.chain.handle_ldf_attestation(att).await {
+                                            Ok(Some(cert)) => {
+                                                info!(height = cert.subject.height, "LDF certificate gathered from gossip");
+                                                self.peer_manager_lock().report_good_behavior(&peer_id);
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) if e.contains("No checkpoint subject") => {
+                                                // This node has not applied the checkpoint
+                                                // yet: information, not misbehaviour.
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                warn!("LdfAttestation from {peer_id} refused: {e}");
+                                                self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;
                                             }
@@ -7091,27 +6783,32 @@ impl Node {
                                         continue;
                                     }
                                     NetworkMessage::VerifiedDomainCommitment(payload) => {
-                                        // Consensus-state isolation, same rule as
-                                        // the raw `DomainCommitment` arm above:
-                                        // applying a commitment writes
-                                        // `external_roots`, which
-                                        // `AccountState::calculate_state_root`
-                                        // folds into the state root, and no
-                                        // block-execution path reproduces that
-                                        // write. A commitment enters through the
-                                        // `Settlement` transaction (its verified
-                                        // finality plus its in-block state
-                                        // update); the gossip form is refused
-                                        // here, reported, and not forwarded.
-                                        warn!(
-                                            "Ignoring gossiped VerifiedDomainCommitment from {} for domain {}; commitments travel as Settlement transactions",
-                                            peer_id, payload.commitment.domain_id
-                                        );
-                                        {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_bad_behavior(&peer_id);
+                                        // Built-in carriage. Gossip never applies
+                                        // a commitment (that would write state no
+                                        // block reproduces): the node checks the
+                                        // finality proof and gathers it, and its
+                                        // next block carries it as a signed
+                                        // Settlement transaction. No relayer and
+                                        // no bond: the proof decides.
+                                        let rate_limit_ok = self.peer_manager_lock().check_blob_rate_limit(&peer_id);
+                                        if !rate_limit_ok {
+                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            continue;
                                         }
-                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                        let domain = payload.commitment.domain_id;
+                                        match self.chain.gather_carriage(payload).await {
+                                            Ok(true) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
+                                            }
+                                            Ok(false) => {
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                            }
+                                            Err(e) => {
+                                                warn!("VerifiedDomainCommitment from {peer_id} for domain {domain} refused: {e}");
+                                                self.peer_manager_lock().report_bad_behavior(&peer_id);
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
+                                            }
+                                        }
                                         continue;
                                     }
                                     NetworkMessage::CrossDomainMessage(msg_obj) => {
@@ -7359,16 +7056,16 @@ impl Node {
                                                             &mut self.swarm.behaviour_mut().sync;
                                                         let _ = sync.send_response(channel, ans);
                                                     }
-                                                    NetworkMessage::GetQcBlob { epoch, checkpoint_height, chunk_index } => {
-                                                        let max_chunks = crate::consensus::qc::qc_blob_max_bytes(MAX_QC_WIRE_VALIDATORS)
-                                                            .div_ceil(crate::consensus::qc::QC_CHUNK_BYTES);
+                                                    NetworkMessage::GetLdfCertificate { epoch, checkpoint_height, chunk_index } => {
+                                                        let max_chunks = crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_LDF_WIRE_MEMBERS)
+                                                            .div_ceil(crate::consensus::ldf::wire::LDF_CHUNK_BYTES);
                                                         let now = std::time::Instant::now();
-                                                        self.qc_serves.retain(|_, (started, _)| now.duration_since(*started) < QC_ASSEMBLY_TTL);
+                                                        self.ldf_serves.retain(|_, (started, _)| now.duration_since(*started) < LDF_ASSEMBLY_TTL);
                                                         let key = (peer, epoch, checkpoint_height);
-                                                        let admission = qc_serve_admission(
-                                                            &self.qc_serves, peer, epoch, checkpoint_height, chunk_index, max_chunks,
+                                                        let admission = ldf_serve_admission(
+                                                            &self.ldf_serves, peer, epoch, checkpoint_height, chunk_index, max_chunks,
                                                         );
-                                                        if admission == QcServeAdmission::Invalid {
+                                                        if admission == LdfServeAdmission::Invalid {
                                                             self.peer_manager_lock().report_bad_behavior(&peer);
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             continue;
@@ -7376,31 +7073,31 @@ impl Node {
                                                         // A saturated table, duplicate start or exhausted rate
                                                         // budget is not an invalid request and must not ban an
                                                         // honest peer. Reply missing so the fetcher can retry.
-                                                        let busy = admission == QcServeAdmission::Busy
-                                                            || (admission == QcServeAdmission::Start
+                                                        let busy = admission == LdfServeAdmission::Busy
+                                                            || (admission == LdfServeAdmission::Start
                                                                 && !self.peer_manager_lock().check_blob_rate_limit_from(&peer, false));
                                                         if busy {
-                                                            let bytes = qc_chunk_response(epoch, checkpoint_height, chunk_index, None)
+                                                            let bytes = ldf_chunk_response(epoch, checkpoint_height, chunk_index, None)
                                                                 .map_or_else(|_| Vec::new(), |answer| answer.to_bytes());
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, bytes);
                                                             continue;
                                                         }
-                                                        let blob = self.chain.get_qc_blob(checkpoint_height).await;
-                                                        match qc_chunk_response(epoch, checkpoint_height, chunk_index, blob) {
-                                                            Ok(answer @ NetworkMessage::QcBlobResponse { found: true, chunk_count, .. }) => {
+                                                        let cert = self.chain.get_ldf_certificate(checkpoint_height).await;
+                                                        match ldf_chunk_response(epoch, checkpoint_height, chunk_index, cert) {
+                                                            Ok(answer @ NetworkMessage::LdfCertificateResponse { found: true, chunk_count, .. }) => {
                                                                 if chunk_index + 1 == chunk_count {
-                                                                    self.qc_serves.remove(&key);
+                                                                    self.ldf_serves.remove(&key);
                                                                 } else {
-                                                                    self.qc_serves.insert(key, (now, chunk_index + 1));
+                                                                    self.ldf_serves.insert(key, (now, chunk_index + 1));
                                                                 }
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, answer.to_bytes());
                                                             }
                                                             Ok(answer) => {
-                                                                self.qc_serves.remove(&key);
+                                                                self.ldf_serves.remove(&key);
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, answer.to_bytes());
                                                             }
                                                             Err(e) => {
-                                                                warn!("QC blob at height {checkpoint_height} cannot be served: {e}");
+                                                                warn!("LDF certificate at height {checkpoint_height} cannot be served: {e}");
                                                                 let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             }
                                                         }
@@ -7430,26 +7127,26 @@ impl Node {
                                                 }
                                                 continue;
                                             }
-                                            if let Some(fetch) = self.qc_fetches.remove(&request_id) {
+                                            if let Some(fetch) = self.ldf_fetches.remove(&request_id) {
                                                 let key = (fetch.peer, fetch.epoch, fetch.height);
                                                 let result = NetworkMessage::from_bytes_validated(&response)
                                                     .map_err(|e| format!("{e:?}"));
                                                 let retry = fetch.clone();
                                                 let result = match result {
-                                                    Ok(msg) => self.accept_qc_response(fetch, peer, msg).await,
+                                                    Ok(msg) => self.accept_ldf_response(fetch, peer, msg).await,
                                                     Err(e) => Err(e),
                                                 };
                                                 match result {
-                                                    Ok(QcResponseAction::Missing) => self.retry_qc_fetch(&retry),
-                                                    Ok(QcResponseAction::Imported | QcResponseAction::InProgress) => {},
+                                                    Ok(LdfResponseAction::Missing) => self.retry_ldf_fetch(&retry),
+                                                    Ok(LdfResponseAction::Imported | LdfResponseAction::InProgress) => {},
                                                     Err(e) => {
-                                                        self.qc_assemblies.remove(&key);
-                                                        warn!("QC response from {peer} rejected: {e}");
+                                                        self.ldf_assemblies.remove(&key);
+                                                        warn!("LDF response from {peer} rejected: {e}");
                                                         self.peer_manager_lock().report_bad_behavior(&peer);
-                                                        self.retry_qc_fetch(&retry);
+                                                        self.retry_ldf_fetch(&retry);
                                                     }
                                                 }
-                                                self.drain_qc_fetches();
+                                                self.drain_ldf_fetches();
                                                 continue;
                                             }
                                             if let Ok(msg) = NetworkMessage::from_bytes_validated(&response) {
@@ -7738,12 +7435,9 @@ impl Node {
                                                                         if block.index == h + 1 {
                                                                             let index = block.index;
                                                                             match self.chain.validate_and_add_block(block).await {
-                                                                                Ok(pruned_cids) => {
+                                                                                Ok(()) => {
                                                                                     info!("Added block #{index} to local chain");
                                                                                     joined = joined.saturating_add(1);
-                                                                                    for cid in pruned_cids {
-                                                                                        let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                                                    }
                                                                                 }
                                                                                 Err(e) => {
                                                                                     if e.contains("Previous hash mismatch")
@@ -7844,12 +7538,9 @@ impl Node {
                                                                     if block.index == h + 1 {
                                                                         let index = block.index;
                                                                         match self.chain.validate_and_add_block(block).await {
-                                                                            Ok(pruned_cids) => {
+                                                                            Ok(()) => {
                                                                                 info!("Added block #{index} to local chain");
                                                                                 joined = joined.saturating_add(1);
-                                                                                for cid in pruned_cids {
-                                                                                    let _ = self.command_tx.send(NodeCommand::StoragePrune { cid }).await;
-                                                                                }
                                                                             }
                                                                             Err(e) => {
                                                                                 if e.contains("Previous hash mismatch")
@@ -7982,20 +7673,20 @@ impl Node {
                                 }
                                 request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
                                     let was_cert_fetch = self.cert_fetches.remove(&request_id).is_some();
-                                    let removed_qc = self.qc_fetches.remove(&request_id);
-                                    let was_qc_fetch = removed_qc.is_some();
-                                    if let Some(fetch) = removed_qc {
-                                        self.qc_assemblies.remove(&(fetch.peer, fetch.epoch, fetch.height));
-                                        self.retry_qc_fetch(&fetch);
-                                        self.drain_qc_fetches();
+                                    let removed_ldf = self.ldf_fetches.remove(&request_id);
+                                    let was_ldf_fetch = removed_ldf.is_some();
+                                    if let Some(fetch) = removed_ldf {
+                                        self.ldf_assemblies.remove(&(fetch.peer, fetch.epoch, fetch.height));
+                                        self.retry_ldf_fetch(&fetch);
+                                        self.drain_ldf_fetches();
                                     }
                                     let was_active_sync = self.active_sync_request == Some(request_id);
                                     let kind = if was_active_sync {
                                         OutboundSyncKind::ActiveSync
                                     } else if was_cert_fetch {
                                         OutboundSyncKind::CertFetch
-                                    } else if was_qc_fetch {
-                                        OutboundSyncKind::QcFetch
+                                    } else if was_ldf_fetch {
+                                        OutboundSyncKind::LdfFetch
                                     } else {
                                         OutboundSyncKind::Handshake
                                     };
@@ -8017,129 +7708,6 @@ impl Node {
                                     warn!("Inbound sync failure from {}: {:?}", peer, error);
                                 }
                                 _ => {}
-                            }
-                        }
-                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Bitswap(event)) => {
-                            if let request_response::Event::OutboundFailure { request_id, .. } = &event {
-                                self.bitswap_request_peers.remove(request_id);
-                                if let Some(want) = self.bitswap_requests.remove(request_id) {
-                                    let cid = want.0;
-                                    let outstanding = self
-                                        .bitswap_requests
-                                        .values()
-                                        .filter(|other| other.0 == cid)
-                                        .count();
-                                    if outstanding == 0 {
-                                        self.bitswap_pending_attempts.remove(&cid);
-                                        if let Some(senders) = self.pending_bitswap_fetches.remove(&cid) {
-                                            for sender in senders {
-                                                let _ = sender.send(Err(format!(
-                                                    "no peer served content {} (all attempts failed)",
-                                                    hex::encode(cid)
-                                                )));
-                                            }
-                                        }
-                                    } else {
-                                        self.bitswap_pending_attempts.insert(cid, outstanding);
-                                    }
-                                }
-                            }
-                            if let Some(ref bitswap) = self.storage_node {
-                                if let request_response::Event::Message { peer, message, .. } = event
-                                {
-                                    match message {
-                                        request_response::Message::Request {
-                                            request,
-                                            channel,
-                                            ..
-                                        } => {
-                                            // The sync request/response path already
-                                            // refuses banned, unhandshaked and
-                                            // rate-limited peers. Bitswap serves bytes
-                                            // from the same node to the same peer set and
-                                            // was outside that boundary, so a peer banned
-                                            // for misbehaviour on every other protocol
-                                            // kept pulling storage chunks.
-                                            let request_allowed = {
-                                                let mut pm = self.peer_manager_lock();
-                                                !pm.is_banned(&peer)
-                                                    && pm.is_handshaked(&peer)
-                                                    && pm.check_rate_limit(&peer)
-                                            };
-                                            if !request_allowed {
-                                                warn!("Rejected Bitswap request from banned/unhandshaked/rate-limited peer {peer}");
-                                                continue;
-                                            }
-                                            let response = bitswap.handle_request(request);
-                                            let _ = self
-                                                .swarm
-                                                .behaviour_mut()
-                                                .bitswap
-                                                .send_response(channel, response);
-                                        }
-                                        request_response::Message::Response { request_id, response } => {
-                                            let response_cid = response.cid;
-                                            let is_not_found = response.not_found;
-                                            // MEDIUM (CWE-345): the response must be for the
-                                            // requested block. The requested cid comes from the
-                                            // request we sent, never from the response itself.
-                                            self.bitswap_request_peers.remove(&request_id);
-                                            let Some(requested_cid) = self.bitswap_requests.remove(&request_id) else {
-                                                warn!("Unsolicited Bitswap response from {peer}");
-                                                self.peer_manager_lock().report_bad_behavior(&peer);
-                                                continue;
-                                            };
-                                            let mut attempt_failed = true;
-                                            if let Err(e) = bitswap.handle_response(requested_cid, response) {
-                                                self.peer_manager_lock().report_bad_behavior(&peer);
-                                                warn!("Bitswap response from {peer} failed: {e}");
-                                            } else {
-                                                {
-                                                    let mut pm = self.peer_manager_lock();
-                                                    pm.report_good_behavior(&peer);
-                                                }
-                                                if !is_not_found {
-                                                    let cid_bytes = requested_cid.0;
-                                                    if let Ok(data) = bitswap.store().get(&response_cid) {
-                                                        // Delivered: retire the waiters and
-                                                        // every bookkeeping entry for the cid.
-                                                        attempt_failed = false;
-                                                        self.bitswap_pending_attempts.remove(&cid_bytes);
-                                                        if let Some(senders) = self.pending_bitswap_fetches.remove(&cid_bytes) {
-                                                            for sender in senders {
-                                                                let _ = sender.send(Ok(data.clone()));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            // Recompute remaining live asks from
-                                            // `bitswap_requests` using `requested_cid` (never
-                                            // `response_cid`, which is peer-chosen!).
-                                            if attempt_failed {
-                                                let cid_bytes = requested_cid.0;
-                                                let outstanding = self
-                                                    .bitswap_requests
-                                                    .values()
-                                                    .filter(|want| want.0 == cid_bytes)
-                                                    .count();
-                                                if outstanding == 0 {
-                                                    self.bitswap_pending_attempts.remove(&cid_bytes);
-                                                    if let Some(senders) = self.pending_bitswap_fetches.remove(&cid_bytes) {
-                                                        for sender in senders {
-                                                            let _ = sender.send(Err(format!(
-                                                                "no peer served content {} (all attempts failed)",
-                                                                hex::encode(cid_bytes)
-                                                            )));
-                                                        }
-                                                    }
-                                                } else {
-                                                    self.bitswap_pending_attempts.insert(cid_bytes, outstanding);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                             }
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::Witness(event)) => {
@@ -8225,11 +7793,11 @@ impl Node {
                                 _ => {}
                             }
                         }
-                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Bud3Symbols(event)) => {
-                            use crate::network::bud3_protocol::{
-                                verify_bud3_symbols_response, Bud3SymbolsResponse,
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudSymbols(event)) => {
+                            use crate::network::bud_protocol::{
+                                verify_bud_symbols_response, BudSymbolsResponse,
                             };
-                            use crate::storage::bud3::symbol_protocol::SymbolRangeResponse;
+                            use crate::bud::symbol_protocol::SymbolRangeResponse;
                             match event {
                                 request_response::Event::Message {
                                     peer,
@@ -8246,7 +7814,7 @@ impl Node {
                                             && pm.check_rate_limit(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. 3.0 symbol request from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked/rate-limited peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
@@ -8254,7 +7822,7 @@ impl Node {
                                         .duration_since(UNIX_EPOCH)
                                         .unwrap_or_default()
                                         .as_secs();
-                                    if let Err(err) = self.bud3_peer_limiter.check_symbol_request(
+                                    if let Err(err) = self.bud_peer_limiter.check_symbol_request(
                                         &peer_key,
                                         &request.range,
                                         now_sec,
@@ -8262,10 +7830,10 @@ impl Node {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_symbols
+                                            .bud_symbols
                                             .send_response(
                                                 channel,
-                                                Bud3SymbolsResponse::Unavailable(format!("{err:?}")),
+                                                BudSymbolsResponse::Unavailable(format!("{err:?}")),
                                             );
                                         continue;
                                     }
@@ -8278,10 +7846,10 @@ impl Node {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_symbols
+                                            .bud_symbols
                                             .send_response(
                                                 channel,
-                                                Bud3SymbolsResponse::Unavailable(String::from(
+                                                BudSymbolsResponse::Unavailable(String::from(
                                                     "mobile validator in critical power mode",
                                                 )),
                                             );
@@ -8289,7 +7857,7 @@ impl Node {
                                     }
                                     let chain = self.chain.clone();
                                     let reply = match chain
-                                        .bud3_get_symbols(
+                                        .bud_get_symbols(
                                             request.holder,
                                             request.range.object,
                                             request.range.segment,
@@ -8299,19 +7867,19 @@ impl Node {
                                         .await
                                     {
                                         Ok(Ok(page)) => {
-                                            Bud3SymbolsResponse::Symbols(SymbolRangeResponse {
+                                            BudSymbolsResponse::Symbols(SymbolRangeResponse {
                                                 items: page.items,
                                             })
                                         }
-                                        Ok(Err(err)) => Bud3SymbolsResponse::Unavailable(err),
+                                        Ok(Err(err)) => BudSymbolsResponse::Unavailable(err),
                                         Err(err) => {
-                                            Bud3SymbolsResponse::Unavailable(err.to_string())
+                                            BudSymbolsResponse::Unavailable(err.to_string())
                                         }
                                     };
                                     let _ = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_symbols
+                                        .bud_symbols
                                         .send_response(channel, reply);
                                 }
                                 request_response::Event::Message {
@@ -8323,26 +7891,26 @@ impl Node {
                                         },
                                     ..
                                 } => {
-                                    let Some(PendingBud3SymbolRequest {
+                                    let Some(PendingBudSymbolRequest {
                                         peer_id: asked,
                                         request: req,
                                         symbol_size,
                                         roots,
                                         sender,
-                                    }) = self.bud3_symbol_requests.remove(&request_id)
+                                    }) = self.bud_symbol_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. 3.0 symbol response from {peer}");
+                                        warn!("Unsolicited B.U.D. symbol response from {peer}");
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         continue;
                                     };
                                     if asked != peer {
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         let _ = sender.send(Err(String::from(
-                                            "B.U.D. 3.0 symbol response peer mismatch",
+                                            "B.U.D. symbol response peer mismatch",
                                         )));
                                         continue;
                                     }
-                                    match verify_bud3_symbols_response(
+                                    match verify_bud_symbols_response(
                                         &req,
                                         &response,
                                         symbol_size,
@@ -8353,7 +7921,7 @@ impl Node {
                                             let _ = sender.send(Ok(items));
                                         }
                                         Err(err) => {
-                                            if matches!(response, Bud3SymbolsResponse::Symbols(_)) {
+                                            if matches!(response, BudSymbolsResponse::Symbols(_)) {
                                                 self.peer_manager_lock()
                                                     .report_bad_behavior(&peer);
                                             }
@@ -8367,21 +7935,21 @@ impl Node {
                                     error,
                                     ..
                                 } => {
-                                    if let Some(PendingBud3SymbolRequest { sender, .. }) =
-                                        self.bud3_symbol_requests.remove(&request_id)
+                                    if let Some(PendingBudSymbolRequest { sender, .. }) =
+                                        self.bud_symbol_requests.remove(&request_id)
                                     {
                                         let _ = sender.send(Err(format!(
-                                            "B.U.D. 3.0 symbol request to {peer} failed: {error:?}"
+                                            "B.U.D. symbol request to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Bud3Custody(event)) => {
-                            use crate::network::bud3_protocol::{
-                                custody_receipt_digest, verify_bud3_custody_response,
-                                Bud3CustodyResponse,
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudCustody(event)) => {
+                            use crate::network::bud_protocol::{
+                                custody_receipt_digest, verify_bud_custody_response,
+                                BudCustodyResponse,
                             };
                             match event {
                                 request_response::Event::Message {
@@ -8399,20 +7967,20 @@ impl Node {
                                             && pm.check_rate_limit(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. 3.0 custody push from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked/rate-limited peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
                                     if let Err(err) =
-                                        self.bud3_peer_limiter.open_custody_stream(&peer_key)
+                                        self.bud_peer_limiter.open_custody_stream(&peer_key)
                                     {
                                         let _ = self
                                             .swarm
                                             .behaviour_mut()
-                                            .bud3_custody
+                                            .bud_custody
                                             .send_response(
                                                 channel,
-                                                Bud3CustodyResponse::Rejected(format!("{err:?}")),
+                                                BudCustodyResponse::Rejected(format!("{err:?}")),
                                             );
                                         continue;
                                     }
@@ -8424,17 +7992,18 @@ impl Node {
                                     let is_target_holder = matches!(
                                         chain.validator_peer_id(holder).await,
                                         Ok(Some(pk))
-                                            if crate::network::bud3_protocol::ed25519_key_to_peer_id(
+                                            if crate::network::bud_protocol::ed25519_key_to_peer_id(
                                                 &pk,
                                             ) == Ok(local_peer)
                                     );
                                     let res = if is_target_holder {
                                         chain
-                                            .bud3_store_verified_symbols(
+                                            .bud_store_verified_symbols(
                                                 holder,
                                                 object,
                                                 segment,
                                                 request.items,
+                                                true,
                                             )
                                             .await
                                     } else {
@@ -8442,21 +8011,21 @@ impl Node {
                                             "node is not the registered custody holder",
                                         )))
                                     };
-                                    self.bud3_peer_limiter.close_custody_stream(&peer_key);
+                                    self.bud_peer_limiter.close_custody_stream(&peer_key);
                                     let reply = match res {
-                                        Ok(Ok(stored)) => Bud3CustodyResponse::Accepted {
+                                        Ok(Ok(stored)) => BudCustodyResponse::Accepted {
                                             stored,
                                             receipt_digest: custody_receipt_digest(
                                                 &holder, &object, segment, stored,
                                             ),
                                         },
-                                        Ok(Err(err)) => Bud3CustodyResponse::Rejected(err),
-                                        Err(err) => Bud3CustodyResponse::Rejected(err.to_string()),
+                                        Ok(Err(err)) => BudCustodyResponse::Rejected(err),
+                                        Err(err) => BudCustodyResponse::Rejected(err.to_string()),
                                     };
                                     let _ = self
                                         .swarm
                                         .behaviour_mut()
-                                        .bud3_custody
+                                        .bud_custody
                                         .send_response(channel, reply);
                                 }
                                 request_response::Event::Message {
@@ -8468,24 +8037,24 @@ impl Node {
                                         },
                                     ..
                                 } => {
-                                    let Some(PendingBud3CustodyRequest {
+                                    let Some(PendingBudCustodyRequest {
                                         peer_id: asked,
                                         request: req,
                                         sender,
-                                    }) = self.bud3_custody_requests.remove(&request_id)
+                                    }) = self.bud_custody_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. 3.0 custody response from {peer}");
+                                        warn!("Unsolicited B.U.D. custody response from {peer}");
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         continue;
                                     };
                                     if asked != peer {
                                         self.peer_manager_lock().report_bad_behavior(&peer);
                                         let _ = sender.send(Err(String::from(
-                                            "B.U.D. 3.0 custody response peer mismatch",
+                                            "B.U.D. custody response peer mismatch",
                                         )));
                                         continue;
                                     }
-                                    match verify_bud3_custody_response(&req, &response) {
+                                    match verify_bud_custody_response(&req, &response) {
                                         Ok(stored) => {
                                             self.peer_manager_lock().report_good_behavior(&peer);
                                             let _ = sender.send(Ok(stored));
@@ -8493,7 +8062,7 @@ impl Node {
                                         Err(err) => {
                                             if matches!(
                                                 response,
-                                                Bud3CustodyResponse::Accepted { .. }
+                                                BudCustodyResponse::Accepted { .. }
                                             ) {
                                                 self.peer_manager_lock()
                                                     .report_bad_behavior(&peer);
@@ -8508,11 +8077,11 @@ impl Node {
                                     error,
                                     ..
                                 } => {
-                                    if let Some(PendingBud3CustodyRequest { sender, .. }) =
-                                        self.bud3_custody_requests.remove(&request_id)
+                                    if let Some(PendingBudCustodyRequest { sender, .. }) =
+                                        self.bud_custody_requests.remove(&request_id)
                                     {
                                         let _ = sender.send(Err(format!(
-                                            "B.U.D. 3.0 custody push to {peer} failed: {error:?}"
+                                            "B.U.D. custody push to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }
@@ -9002,52 +8571,54 @@ mod mobile_profile_wiring_tests {
 #[cfg(test)]
 mod sync_handler_order_tests {
     #[test]
-    fn qc_serve_capacity_is_per_peer_and_full_is_not_invalid() {
-        use super::{qc_serve_admission, QcServeAdmission, QcServeTable, MAX_QC_ASSEMBLIES};
+    fn ldf_serve_capacity_is_per_peer_and_full_is_not_invalid() {
+        use super::{ldf_serve_admission, LdfServeAdmission, LdfServeTable, MAX_LDF_ASSEMBLIES};
         use libp2p::PeerId;
         let now = std::time::Instant::now();
         let attacker = PeerId::random();
         let honest = PeerId::random();
-        let mut table = QcServeTable::new();
+        let mut table = LdfServeTable::new();
         table.insert((attacker, 1, 10), (now, 1));
         table.insert((attacker, 1, 20), (now, 1));
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 30, 0, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, attacker, 1, 30, 0, 100),
+            LdfServeAdmission::Busy
         );
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 30, 0, 100),
-            QcServeAdmission::Start
+            ldf_serve_admission(&table, honest, 1, 30, 0, 100),
+            LdfServeAdmission::Start
         );
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 10, 1, 100),
-            QcServeAdmission::Continue
+            ldf_serve_admission(&table, attacker, 1, 10, 1, 100),
+            LdfServeAdmission::Continue
         );
         assert_eq!(
-            qc_serve_admission(&table, attacker, 1, 10, 2, 100),
-            QcServeAdmission::Invalid
+            ldf_serve_admission(&table, attacker, 1, 10, 2, 100),
+            LdfServeAdmission::Invalid
         );
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 99, 1, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, honest, 1, 99, 1, 100),
+            LdfServeAdmission::Busy
         );
-        while table.len() < MAX_QC_ASSEMBLIES {
+        while table.len() < MAX_LDF_ASSEMBLIES {
             table.insert((PeerId::random(), 1, 30), (now, 1));
         }
         assert_eq!(
-            qc_serve_admission(&table, honest, 1, 30, 0, 100),
-            QcServeAdmission::Busy
+            ldf_serve_admission(&table, honest, 1, 30, 0, 100),
+            LdfServeAdmission::Busy
         );
     }
 
     #[test]
-    fn qc_fetch_queue_defers_capacity_and_retries_other_peers() {
-        use super::{enqueue_qc_fetch, select_qc_peer, PendingQcFetch, MAX_PENDING_QC_REQUESTS};
+    fn ldf_fetch_queue_defers_capacity_and_retries_other_peers() {
+        use super::{
+            enqueue_ldf_fetch, select_ldf_peer, PendingLdfFetch, MAX_PENDING_LDF_REQUESTS,
+        };
         use libp2p::PeerId;
         let peer_a = PeerId::random();
         let peer_b = PeerId::random();
         let now = std::time::Instant::now();
-        let request = |height, preferred, last_peer| PendingQcFetch {
+        let request = |height, preferred, last_peer| PendingLdfFetch {
             epoch: 1,
             height,
             checkpoint_hash: format!("{height:064x}"),
@@ -9056,35 +8627,35 @@ mod sync_handler_order_tests {
             ready_at: now,
         };
         let mut queue = std::collections::VecDeque::new();
-        for h in 1..=MAX_PENDING_QC_REQUESTS as u64 {
-            enqueue_qc_fetch(&mut queue, request(h, Some(peer_a), None));
+        for h in 1..=MAX_PENDING_LDF_REQUESTS as u64 {
+            enqueue_ldf_fetch(&mut queue, request(h, Some(peer_a), None));
         }
-        assert_eq!(queue.len(), MAX_PENDING_QC_REQUESTS);
-        enqueue_qc_fetch(&mut queue, request(1, Some(peer_b), Some(peer_a)));
+        assert_eq!(queue.len(), MAX_PENDING_LDF_REQUESTS);
+        enqueue_ldf_fetch(&mut queue, request(1, Some(peer_b), Some(peer_a)));
         assert_eq!(
             queue.len(),
-            MAX_PENDING_QC_REQUESTS,
+            MAX_PENDING_LDF_REQUESTS,
             "duplicate announcements do not consume slots"
         );
         let mut occupied = std::collections::HashMap::new();
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, None, Some(peer_a)),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, None, Some(peer_a)),
             Some(peer_b)
         );
         assert_eq!(
-            select_qc_peer(&[peer_a], &occupied, None, Some(peer_a)),
+            select_ldf_peer(&[peer_a], &occupied, None, Some(peer_a)),
             Some(peer_a)
         );
-        assert_eq!(select_qc_peer(&[], &occupied, Some(peer_a), None), None);
+        assert_eq!(select_ldf_peer(&[], &occupied, Some(peer_a), None), None);
         occupied.insert(peer_a, 1);
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, Some(peer_a), None),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, Some(peer_a), None),
             Some(peer_b),
             "one slow peer cannot consume every fetch slot"
         );
         occupied.insert(peer_b, 1);
         assert_eq!(
-            select_qc_peer(&[peer_a, peer_b], &occupied, None, None),
+            select_ldf_peer(&[peer_a, peer_b], &occupied, None, None),
             None
         );
         occupied.clear();
@@ -9093,114 +8664,121 @@ mod sync_handler_order_tests {
         let mut visited = std::collections::HashSet::new();
         let mut last = None;
         for _ in 0..3 {
-            let next = select_qc_peer(&peers, &occupied, None, last).unwrap();
+            let next = select_ldf_peer(&peers, &occupied, None, last).unwrap();
             visited.insert(next);
             last = Some(next);
         }
         assert_eq!(visited.len(), 3, "every connected peer gets a retry");
-        enqueue_qc_fetch(
+        enqueue_ldf_fetch(
             &mut queue,
-            request(MAX_PENDING_QC_REQUESTS as u64 + 1, None, None),
+            request(MAX_PENDING_LDF_REQUESTS as u64 + 1, None, None),
         );
-        assert_eq!(queue.len(), MAX_PENDING_QC_REQUESTS);
+        assert_eq!(queue.len(), MAX_PENDING_LDF_REQUESTS);
         assert_eq!(queue.front().unwrap().height, 2);
     }
 
-    #[test]
-    fn thousand_validator_qc_is_served_in_binary_chunks_and_reassembled() {
-        use crate::consensus::qc::{PqSignatureEntry, QcBlob, QcBlobAssembler, QC_CHUNK_BYTES};
-        use crate::network::protocol::NetworkMessage;
-        let blob = QcBlob::new(
-            4,
-            100,
-            "checkpoint".into(),
-            (0..1000)
-                .map(|i| PqSignatureEntry {
-                    validator_index: i,
-                    validator_address: format!("validator-{i}"),
+    fn synthetic_ldf_certificate(
+        signers: usize,
+    ) -> crate::consensus::ldf::certificate::LdfCertificate {
+        use crate::consensus::ldf::certificate::{
+            CheckpointSubject, LaneAttestation, LdfCertificate,
+        };
+        LdfCertificate {
+            subject: CheckpointSubject {
+                chain_id: 45_262,
+                height: 100,
+                block_hash: [0xab; 32],
+                lock_hash: [0; 32],
+                state_root: [0; 32],
+                prev_certificate: [0; 32],
+                lane_set_roots: crate::consensus::global_block::LaneSetRoots::default(),
+                policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            },
+            lane_a: (0..signers)
+                .map(|i| LaneAttestation {
+                    member: [(i % 251) as u8; 32],
                     // Synthetic bytes exercise the transport, not signature verification.
-                    pq_signature: vec![7; 3309],
+                    signature: vec![7; 2_676],
                 })
                 .collect(),
-        );
-        let first = super::qc_chunk_response(4, 100, 0, Some(blob.clone())).unwrap();
-        let NetworkMessage::QcBlobResponse {
+            lane_b: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn thousand_signer_ldf_certificate_is_served_in_chunks_and_reassembled() {
+        use crate::consensus::ldf::wire::{LdfCertificateAssembler, LDF_CHUNK_BYTES};
+        use crate::network::protocol::NetworkMessage;
+        let cert = synthetic_ldf_certificate(1000);
+        let first = super::ldf_chunk_response(4, 100, 0, Some(cert.clone())).unwrap();
+        let NetworkMessage::LdfCertificateResponse {
             found: true,
             chunk_count,
             ..
         } = first
         else {
-            panic!("QC blob should be found");
+            panic!("the certificate should be found");
         };
         assert!(chunk_count > 1);
-        let mut assembler = QcBlobAssembler::new(1000, chunk_count as usize).unwrap();
+        let mut assembler = LdfCertificateAssembler::new(1000, chunk_count as usize).unwrap();
         for index in 0..chunk_count {
-            let response = super::qc_chunk_response(4, 100, index, Some(blob.clone())).unwrap();
+            let response = super::ldf_chunk_response(4, 100, index, Some(cert.clone())).unwrap();
             let received = NetworkMessage::from_bytes_validated(&response.to_bytes()).unwrap();
-            let NetworkMessage::QcBlobResponse {
+            let NetworkMessage::LdfCertificateResponse {
                 found: true,
                 epoch,
                 checkpoint_height,
                 checkpoint_hash,
-                blob_data,
+                certificate_data,
                 chunk_index,
                 chunk_count: count,
             } = received
             else {
-                panic!("expected QC response");
+                panic!("expected an LDF response");
             };
             assert_eq!(
-                (epoch, checkpoint_height, checkpoint_hash.as_str()),
-                (4, 100, "checkpoint")
+                (epoch, checkpoint_height, checkpoint_hash),
+                (4, 100, cert.block_hash_hex())
             );
             assert_eq!((chunk_index, count), (index, chunk_count));
-            assert!(blob_data.len() <= QC_CHUNK_BYTES);
-            assembler.push(chunk_index as usize, blob_data).unwrap();
+            assert!(certificate_data.len() <= LDF_CHUNK_BYTES);
+            assembler
+                .push(chunk_index as usize, certificate_data)
+                .unwrap();
         }
-        let decoded = assembler.finish().unwrap();
-        assert_eq!(decoded.to_bytes().unwrap(), blob.to_bytes().unwrap());
+        assert_eq!(assembler.finish().unwrap(), cert);
     }
 
     #[test]
-    fn qc_serving_refuses_missing_epoch_and_invalid_chunk() {
-        use crate::consensus::qc::{PqSignatureEntry, QcBlob};
+    fn ldf_serving_refuses_another_height_and_invalid_chunk() {
         use crate::network::protocol::NetworkMessage;
-        let blob = QcBlob::new(
-            4,
-            100,
-            "checkpoint".into(),
-            vec![PqSignatureEntry {
-                validator_index: 0,
-                validator_address: "validator".into(),
-                pq_signature: vec![7; 3309],
-            }],
-        );
+        let cert = synthetic_ldf_certificate(1);
         for response in [
-            super::qc_chunk_response(5, 100, 0, Some(blob.clone())).unwrap(),
-            super::qc_chunk_response(4, 100, 1, Some(blob)).unwrap(),
-            super::qc_chunk_response(4, 100, 0, None).unwrap(),
+            super::ldf_chunk_response(4, 101, 0, Some(cert.clone())).unwrap(),
+            super::ldf_chunk_response(4, 100, 1, Some(cert)).unwrap(),
+            super::ldf_chunk_response(4, 100, 0, None).unwrap(),
         ] {
-            let NetworkMessage::QcBlobResponse {
+            let NetworkMessage::LdfCertificateResponse {
                 found,
-                blob_data,
+                certificate_data,
                 chunk_count,
                 ..
             } = response
             else {
-                panic!("expected QC response");
+                panic!("expected an LDF response");
             };
             assert!(!found);
-            assert!(blob_data.is_empty());
+            assert!(certificate_data.is_empty());
             assert_eq!(chunk_count, 0);
         }
-        let request = NetworkMessage::GetQcBlob {
+        let request = NetworkMessage::GetLdfCertificate {
             epoch: 4,
             checkpoint_height: 100,
             chunk_index: 1,
         };
         assert!(matches!(
             NetworkMessage::from_bytes_validated(&request.to_bytes()),
-            Ok(NetworkMessage::GetQcBlob { chunk_index: 1, .. })
+            Ok(NetworkMessage::GetLdfCertificate { chunk_index: 1, .. })
         ));
     }
 
@@ -9302,7 +8880,7 @@ mod sync_handler_order_tests {
         ));
         // Everything else keeps the old verdict, which does penalise the peer.
         assert!(!super::Node::finality_cert_names_a_block_we_lack(
-            "Missing verified QC blob for epoch 0, height 2"
+            "Missing verified LDF certificate for checkpoint 2"
         ));
         assert!(!super::Node::finality_cert_names_a_block_we_lack(
             "aggregate signature does not verify"
@@ -9320,21 +8898,6 @@ mod sync_handler_order_tests {
         assert!(super::Node::finality_cert_missing_validator_set(
             missing_set
         ));
-    }
-
-    /// The cid a Bitswap response is checked against comes from the
-    /// request we sent.
-    #[test]
-    fn bitswap_response_is_checked_against_the_requested_cid() {
-        let code = production();
-        let own = format!("handle_response({}, response)", "response_cid");
-        assert!(
-            !code.contains(&own),
-            "the response must not vouch for itself"
-        );
-        assert!(code.contains("handle_response(requested_cid, response)"));
-        assert!(code.contains("self.bitswap_requests.insert(request_id, want_cid)"));
-        assert!(code.contains("self.bitswap_requests.remove(request_id)"));
     }
 
     /// Ban and rate limit run before the protobuf decode.
@@ -10021,7 +9584,7 @@ mod finality_publish_tests {
         assert!(!super::OutboundSyncKind::Handshake.counts_as_sync_strike());
         assert!(super::OutboundSyncKind::ActiveSync.counts_as_sync_strike());
         assert!(super::OutboundSyncKind::CertFetch.counts_as_sync_strike());
-        assert!(super::OutboundSyncKind::QcFetch.counts_as_sync_strike());
+        assert!(super::OutboundSyncKind::LdfFetch.counts_as_sync_strike());
 
         assert!(!super::OutboundSyncKind::Handshake
             .counts_as_sync_strike_for_error(&OutboundFailure::Timeout));
@@ -10037,7 +9600,7 @@ mod finality_publish_tests {
         );
         for kind in [
             super::OutboundSyncKind::CertFetch,
-            super::OutboundSyncKind::QcFetch,
+            super::OutboundSyncKind::LdfFetch,
         ] {
             assert!(!kind.counts_as_sync_strike_for_error(&OutboundFailure::Io(
                 std::io::Error::other("reset")
@@ -10046,7 +9609,7 @@ mod finality_publish_tests {
         for kind in [
             super::OutboundSyncKind::ActiveSync,
             super::OutboundSyncKind::CertFetch,
-            super::OutboundSyncKind::QcFetch,
+            super::OutboundSyncKind::LdfFetch,
         ] {
             assert!(kind.counts_as_sync_strike_for_error(&OutboundFailure::Timeout));
             assert!(kind.counts_as_sync_strike_for_error(&OutboundFailure::UnsupportedProtocols));
@@ -10332,6 +9895,7 @@ mod finality_publish_tests {
         assert_eq!(subnet_bucket(&lo6), None);
         assert!(subnet_bucket(&pub_addr).is_some());
 
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
         let signer = crate::crypto::primitives::KeyPair::generate().unwrap();
         let sender = crate::core::address::Address::from(signer.public_key_bytes());
         let recipient = crate::core::address::Address::from([0x22; 32]);
@@ -10344,26 +9908,31 @@ mod finality_publish_tests {
             &signed,
             "Invalid transaction: Invalid nonce: expected 8, got 7",
             45261,
+            &registry,
         ));
         assert!(tx_refusal_is_pool_race(
             &signed,
             "Mempool error: DuplicateTransaction",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "Invalid transaction: Invalid Chain ID: expected 45261, got 1",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "Mempool error: DuplicateTransaction",
             45262,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &signed,
             "custom wrapper mentioning DuplicateTransaction",
             45261,
+            &registry,
         ));
 
         let unsigned =
@@ -10372,11 +9941,13 @@ mod finality_publish_tests {
             &unsigned,
             "Invalid transaction: Invalid nonce: expected 1, got 0",
             45261,
+            &registry,
         ));
         assert!(!tx_refusal_is_pool_race(
             &unsigned,
             "Mempool error: DuplicateTransaction",
             45261,
+            &registry,
         ));
     }
 
@@ -10725,8 +10296,7 @@ mod identity_file_tests {
     }
 
     #[tokio::test]
-    async fn three_node_validator_sentry_public_follower_relays_blocks_while_blocking_direct_access(
-    ) {
+    async fn validator_sentry_and_public_follower_relay_blocks_while_blocking_direct_access() {
         use crate::chain::blockchain::Blockchain;
         use crate::chain::chain_actor::ChainActor;
         use crate::consensus::pow::PoWEngine;
@@ -10743,8 +10313,7 @@ mod identity_file_tests {
                 handle.clone(),
                 identity::Keypair::generate_ed25519(),
                 false,
-                None,
-                None,
+                false,
             )
             .expect("build node");
             node.swarm
@@ -10862,7 +10431,7 @@ mod identity_file_tests {
 
         // Validator V mines block #1 and broadcasts it ONLY across its sentry shield link.
         let producer = crate::core::address::Address::from([0x11u8; 32]);
-        let (block, _) = val_chain
+        let block = val_chain
             .produce_block(producer)
             .await
             .expect("validator produces block 1");
@@ -10918,7 +10487,7 @@ mod identity_file_tests {
         });
 
         let key = super::identity::Keypair::generate_ed25519();
-        let mut node = Node::with_key_and_dns_probe(chain, key, false, None, None, || {
+        let mut node = Node::with_key_and_dns_probe(chain, key, false, false, || {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "simulated missing /etc/resolv.conf",

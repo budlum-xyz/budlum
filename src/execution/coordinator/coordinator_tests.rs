@@ -1120,10 +1120,7 @@ fn unsigned_or_forged_uel_tx_is_refused_without_state_change() {
         .is_err());
 
     // 2. Signed by Bob while claiming Alice as sender must fail.
-    let mut wrong_signer = unsigned.clone();
-    wrong_signer
-        .sign_with_ml_dsa_87_seed(sample_ctx().chain_id, &bob_seed)
-        .expect("sign");
+    let wrong_signer = unsigned.clone().signed(sample_ctx().chain_id, &bob_seed);
     assert!(state
         .execute_uel_block(&mut coord, sample_ctx(), proposer, &[wrong_signer])
         .is_err());

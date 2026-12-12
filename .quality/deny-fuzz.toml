@@ -92,12 +92,9 @@ allow-git = []
 # as an artifact. The job came back green and not a single advisory name appeared
 # in the log.
 #
-# Somut bedeli: RUSTSEC-2024-0380 (`pqcrypto-dilithium` - `pqcrypto-mldsa`
-# was superseded by) sits on the mainnet default PQ signature path. The decision
-# was made and is recorded with its reason in `osv-scanner.toml`; even so
-# it never appeared on the cargo audit side in any run. Of the two tools scanning the
-# same tree only one result was readable - the visibility the "warn, no fail" decision
-# rested on stood on one leg.
+# The cost of that gap: an unmaintained crate on a signature path was recorded
+# in `osv-scanner.toml` and never appeared on the cargo audit side in any run.
+# Of the two tools scanning the same tree only one result was readable.
 #
 # the `audit-deps` tool (xtask/tools) now prints the raw output of both lockfiles into the log and summarises the
 # RUSTSEC identifiers it saw in a single list. The justification for this line holds only as long
@@ -121,13 +118,4 @@ ignore = [
     # Before adding an entry here: upgrade the dependency. An exception needs a
     # reachability proof locked by a test in src/tests/advisory_reachability.rs,
     # not a note.
-    # RUSTSEC-2026-0620 - curve25519-dalek 4.1.3, the lock schnorrkel 0.11.5
-    # keeps (`^4.1.3`, and 0.11.5 is the newest release). The 5.1.0 line this
-    # repository pins directly is patched and taken; this entry is only for the
-    # schnorrkel lock, and the reachability proof is the same test the root
-    # config cites: src/tests/advisory_reachability.rs::
-    # curve25519_avx512_backend_is_never_selected - no build may select the
-    # AVX-512 backend, which is the advisory's own workaround. See
-    # .quality/deny.toml for the full argument.
-    "RUSTSEC-2026-0620",
 ]

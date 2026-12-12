@@ -3,7 +3,7 @@
 //! `PoH` orders events via a sequential domain-separated SHA-256 hash chain.
 //! Each tick hashes `BDLM_POH_TICK_V1 || prev_hash || step_index`. Proposals
 //! bind their `(start_count, steps, end_hash)` witness into the block's
-//! hash-covered `vrf_proof` and `vrf_output` fields without mutating canonical
+//! hash-covered `domain_witness` and `domain_digest` fields without mutating canonical
 //! state; `validate_block` fails closed unless the witness verifies against a
 //! canonical checkpoint, and `record_block` commits the verified transition
 //! once (idempotently).
@@ -74,29 +74,29 @@ fn encode_poh_witness(start_count: u64, steps: u64) -> Vec<u8> {
 }
 
 fn decode_poh_witness(block: &Block) -> Result<(u64, u64, [u8; 32]), ConsensusError> {
-    if block.vrf_proof.len() != POH_WITNESS_LEN || block.vrf_output.len() != 32 {
+    if block.domain_witness.len() != POH_WITNESS_LEN || block.domain_digest.len() != 32 {
         return Err(ConsensusError(
             "PoH block missing commitment-bound PoH witness".into(),
         ));
     }
-    let Some(magic) = block.vrf_proof.get(0..8) else {
+    let Some(magic) = block.domain_witness.get(0..8) else {
         return Err(ConsensusError("PoH witness header truncated".into()));
     };
     if magic != POH_WITNESS_MAGIC {
         return Err(ConsensusError("PoH witness magic mismatch".into()));
     }
     let start_bytes: [u8; 8] = block
-        .vrf_proof
+        .domain_witness
         .get(8..16)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoH witness start_count truncated".into()))?;
     let step_bytes: [u8; 8] = block
-        .vrf_proof
+        .domain_witness
         .get(16..24)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| ConsensusError("PoH witness steps truncated".into()))?;
     let end_hash: [u8; 32] = block
-        .vrf_output
+        .domain_digest
         .as_slice()
         .try_into()
         .map_err(|_| ConsensusError("PoH witness end_hash must be 32 bytes".into()))?;
@@ -205,15 +205,6 @@ impl PohEngine {
         Ok(next_hash)
     }
 
-    /// Verify that `hash` is the exact `PoH` digest at `expected_count`.
-    #[must_use]
-    pub fn verify_hash(&self, hash: &[u8; 32], expected_count: u64) -> bool {
-        let Ok(ledger) = self.ledger.read() else {
-            return false;
-        };
-        Self::checkpoint_at(&ledger, expected_count).is_some_and(|expected| expected == *hash)
-    }
-
     fn verify_block_witness_against_ledger(
         &self,
         ledger: &PohLedger,
@@ -254,6 +245,58 @@ impl PohEngine {
     fn current_hash_count(&self) -> u64 {
         self.ledger.read().map_or(0, |l| l.state.hash_count)
     }
+
+    /// The longest prefix of `chain` that carries its own sequential hash
+    /// work, replayed from the configured seed.
+    ///
+    /// Fork choice used to follow links and timestamps alone, so a run of
+    /// blocks with no witness at all scored as high as one that did the
+    /// hashing. Here every block above genesis must be its own hash, sit at
+    /// the next height, link to its parent, keep the parent's timestamp floor,
+    /// and carry a witness that continues exactly where the parent's ended
+    /// and verifies step by step. The walk stops at the first block that does
+    /// not; a chain whose genesis is not at height zero, or is not its own
+    /// hash, has no verified prefix at all.
+    fn verified_prefix<'a>(&self, chain: &'a [Block]) -> Option<&'a [Block]> {
+        let first = chain.first()?;
+        if first.index != 0 || first.hash != first.calculate_hash() {
+            return None;
+        }
+        let required_steps = self.config.hashes_per_slot.max(1);
+        let mut valid_len = 1usize;
+        let mut verified_tip = first;
+        let mut expected_count = 0u64;
+        let mut expected_hash = self.config.seed;
+        for block in chain.iter().skip(1) {
+            if block.hash != block.calculate_hash()
+                || Some(block.index) != verified_tip.index.checked_add(1)
+                || block.previous_hash != verified_tip.hash
+                || block.timestamp < verified_tip.timestamp
+            {
+                break;
+            }
+            let Ok((start_count, steps, end_hash)) = decode_poh_witness(block) else {
+                break;
+            };
+            if start_count != expected_count
+                || steps < required_steps
+                || steps > MAX_POH_VERIFY_STEPS
+            {
+                break;
+            }
+            let Some(next_count) = start_count.checked_add(steps) else {
+                break;
+            };
+            if !verify_poh_sequence(&expected_hash, start_count, steps, &end_hash) {
+                break;
+            }
+            expected_count = next_count;
+            expected_hash = end_hash;
+            verified_tip = block;
+            valid_len = valid_len.saturating_add(1);
+        }
+        chain.get(..valid_len)
+    }
 }
 
 impl ConsensusEngine for PohEngine {
@@ -284,8 +327,8 @@ impl ConsensusEngine for PohEngine {
         for offset in 0..steps {
             end_hash = poh_step(&end_hash, start_count + offset);
         }
-        block.vrf_output = end_hash.to_vec();
-        block.vrf_proof = encode_poh_witness(start_count, steps);
+        block.domain_digest = end_hash.to_vec();
+        block.domain_witness = encode_poh_witness(start_count, steps);
         block.hash = block.calculate_hash();
         Ok(())
     }
@@ -296,6 +339,13 @@ impl ConsensusEngine for PohEngine {
         chain: &[Block],
         _state: &AccountState,
     ) -> Result<(), ConsensusError> {
+        // A domain block has no HCLE election; a reveal here would be
+        // unvalidated input to the hash preimage.
+        if block.hcle_reveal != [0u8; 32] {
+            return Err(ConsensusError(
+                "A domain block carries no HCLE reveal".into(),
+            ));
+        }
         let calculated_hash = block.calculate_hash();
         if block.hash != calculated_hash {
             return Err(ConsensusError(format!(
@@ -452,24 +502,9 @@ impl ConsensusEngine for PohEngine {
     }
 
     fn fork_choice_score(&self, chain: &[Block]) -> u128 {
-        let Some(first) = chain.first() else {
-            return 0;
-        };
-        let mut verified_tip = first;
-        for blk in chain.iter().skip(1) {
-            if Some(blk.index) != verified_tip.index.checked_add(1)
-                || blk.previous_hash != verified_tip.hash
-                || blk.timestamp < verified_tip.timestamp
-            {
-                break;
-            }
-            verified_tip = blk;
-        }
-        // Refuse single-block unanchored high-index inflation (must start at genesis 0).
-        if first.index != 0 {
-            return 0;
-        }
-        u128::from(verified_tip.index)
+        self.verified_prefix(chain)
+            .and_then(<[Block]>::last)
+            .map_or(0, |tip| u128::from(tip.index))
     }
 
     fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {
@@ -478,9 +513,13 @@ impl ConsensusEngine for PohEngine {
         if candidate_score != current_score {
             return candidate_score > current_score;
         }
+        // Equal scores are ordered by the verified tips, not by whatever an
+        // unverified tail appended to either chain.
+        let current_prefix = self.verified_prefix(current).unwrap_or(&[]);
+        let candidate_prefix = self.verified_prefix(candidate).unwrap_or(&[]);
         resolve_split_tie(
-            &SplitCandidate::from_chain_tip(current, current_score),
-            &SplitCandidate::from_chain_tip(candidate, candidate_score),
+            &SplitCandidate::from_chain_tip(current_prefix, current_score),
+            &SplitCandidate::from_chain_tip(candidate_prefix, candidate_score),
         ) == SplitDecision::RightWins
     }
 }
@@ -549,18 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn poh_verify_hash_accepts_historical_and_rejects_forged_or_unbounded() {
-        let engine = PohEngine::new(PohConfig::default());
-        let h1 = engine.tick().expect("tick 1");
-        let h2 = engine.tick().expect("tick 2");
-        assert!(engine.verify_hash(&h1, 1));
-        assert!(engine.verify_hash(&h2, 2));
-        assert!(!engine.verify_hash(&[0xFF; 32], 2));
-        assert!(!engine.verify_hash(&h2, 3));
-        assert!(!verify_poh_sequence(&h1, 1, MAX_POH_VERIFY_STEPS + 1, &h2));
-    }
-
-    #[test]
     fn poh_prepare_and_validate_block_enforces_monotonic_timestamps() {
         let engine = PohEngine::new(PohConfig::default());
         let zero = "0".repeat(64);
@@ -598,7 +625,7 @@ mod tests {
         engine
             .prepare_block(&mut forged, &AccountState::new())
             .expect("prepare");
-        forged.vrf_output = vec![0xAA; 32];
+        forged.domain_digest = vec![0xAA; 32];
         forged.hash = forged.calculate_hash();
         assert!(engine
             .validate_block(&forged, &[], &AccountState::new())
@@ -650,8 +677,8 @@ mod tests {
         // Replay b1's step-0 witness into b2 with valid timestamp and parent link: must be refused.
         let mut replayed = make_block(2, &b1.hash);
         replayed.timestamp = b1.timestamp.saturating_add(1);
-        replayed.vrf_proof = b1.vrf_proof.clone();
-        replayed.vrf_output = b1.vrf_output.clone();
+        replayed.domain_witness = b1.domain_witness.clone();
+        replayed.domain_digest = b1.domain_digest.clone();
         replayed.hash = replayed.calculate_hash();
         assert!(engine
             .validate_block(&replayed, std::slice::from_ref(&b1), &AccountState::new())
@@ -740,8 +767,8 @@ mod tests {
         }
         let mut overlap = make_block(2, &b1.hash);
         overlap.timestamp = b1.timestamp + 1;
-        overlap.vrf_output = h.to_vec();
-        overlap.vrf_proof = encode_poh_witness(4, 12);
+        overlap.domain_digest = h.to_vec();
+        overlap.domain_witness = encode_poh_witness(4, 12);
         overlap.hash = overlap.calculate_hash();
         let err = engine.record_block(&overlap, None).unwrap_err();
         assert!(err.0.contains("does not continue canonical head"));
@@ -755,5 +782,53 @@ mod tests {
             engine.fork_choice_score(&[genesis.clone(), b1.clone(), forged]),
             1
         );
+    }
+
+    #[test]
+    fn a_witnessless_or_forged_chain_never_outranks_a_hashed_one() {
+        let config = PohConfig {
+            hashes_per_slot: 8,
+            seed: [0x42; 32],
+        };
+        let honest_engine = PohEngine::new(config.clone());
+        let state = AccountState::new();
+        let mut genesis = Block::new_with_chain_id(0, "0".repeat(64), Vec::new(), 1);
+        genesis.timestamp = 1_000;
+        genesis.hash = genesis.calculate_hash();
+        let mut b1 = Block::new_with_chain_id(1, genesis.hash.clone(), Vec::new(), 1);
+        b1.timestamp = 1_001;
+        honest_engine
+            .prepare_block(&mut b1, &state)
+            .expect("prepare");
+        honest_engine.record_block(&b1, None).expect("record");
+        let honest = vec![genesis.clone(), b1.clone()];
+
+        // A longer run with valid hashes and links and no hash work at all.
+        let mut f1 = Block::new_with_chain_id(1, genesis.hash.clone(), Vec::new(), 1);
+        f1.timestamp = 1_001;
+        f1.hash = f1.calculate_hash();
+        let mut f2 = Block::new_with_chain_id(2, f1.hash.clone(), Vec::new(), 1);
+        f2.timestamp = 1_002;
+        f2.hash = f2.calculate_hash();
+        let witnessless = vec![genesis.clone(), f1, f2];
+
+        // A fresh observer that never saw the honest block decides alone.
+        let observer = PohEngine::new(config);
+        assert_eq!(observer.fork_choice_score(&honest), 1);
+        assert_eq!(observer.fork_choice_score(&witnessless), 0);
+        assert!(!observer.is_better_chain(&honest, &witnessless));
+
+        // A witness whose end hash is not where the steps lead.
+        let mut forged = b1.clone();
+        let mut digest = forged.domain_digest.clone();
+        digest[0] ^= 1;
+        forged.domain_digest = digest;
+        forged.hash = forged.calculate_hash();
+        assert_eq!(observer.fork_choice_score(&[genesis.clone(), forged]), 0);
+
+        // A block whose stored hash is not its own.
+        let mut renamed = b1;
+        renamed.nonce = renamed.nonce.wrapping_add(1);
+        assert_eq!(observer.fork_choice_score(&[genesis, renamed]), 0);
     }
 }

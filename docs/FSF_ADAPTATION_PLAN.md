@@ -78,13 +78,12 @@ Only after Phase 1 briefs and Phase 2 guardrail:
    `src/ai/registry.rs` with `AiAgentPaymentReceipt`: a public receipt id, payer
    commitment and terminal settlement fields derived from the canonical settled
    payment record.
-3. Offline i18n provider seam + fixtures. **Started** in
-   `src/ai_inference/i18n.rs` with local-only provider identifiers,
-   deterministic locale canonicalization, exact fixture lookup, localized-text
-   commitments and STT transcript provenance commitments.
-4. Network proxy/privacy seam tests. **Started** in `src/network/privacy.rs`
-   with strict/public/devnet egress policies, proxy/overlay route validation,
-   resolution-free target classification and redacted audit labels.
+3. Offline i18n provider seam + fixtures. **Withdrawn**: the seam shipped
+   ahead of any caller and was removed with the rest of the uncalled code; it
+   returns with the wallet surface that calls it.
+4. Network proxy/privacy seam tests. **Withdrawn**: the egress policy seam had
+   no network adapter consulting it and was removed; it returns with that
+   adapter.
 5. Privacy research prototypes behind non-default features, if approved.
 
 ## Current status

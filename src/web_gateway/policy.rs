@@ -145,6 +145,26 @@ fn is_valid_narrowing_directive(name: &str, values: &[String]) -> bool {
     }
 }
 
+/// The CSP floor for SVG: an image that can carry script is served with no
+/// sources at all and sandboxed, so opening it directly runs nothing.
+const SVG_SANDBOX_CSP: &str = "default-src 'none'; sandbox; frame-ancestors 'none'";
+
+/// Whether `mime` is SVG, ignoring parameters such as a charset.
+fn is_svg(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("image/svg+xml"))
+}
+
+/// A header value with no control bytes (CR and LF included), or `fallback`.
+fn sanitize_header_value(raw: &str, fallback: &str) -> String {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+        fallback.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// The headers a successful content response carries.
 ///
 /// `cache_control` differs by what is being answered: an object addressed by
@@ -154,12 +174,19 @@ fn is_valid_narrowing_directive(name: &str, values: &[String]) -> bool {
 /// name has changed hands.
 #[must_use]
 fn content_headers(mime: &str, cache_control: &str) -> Vec<(String, String)> {
+    let clean_mime = sanitize_header_value(mime, "application/octet-stream");
+    let clean_cache = sanitize_header_value(cache_control, "no-store");
+    let baseline_csp = if is_svg(&clean_mime) {
+        SVG_SANDBOX_CSP
+    } else {
+        DEFAULT_CSP
+    };
     vec![
-        ("content-type".to_string(), mime.to_string()),
-        ("cache-control".to_string(), cache_control.to_string()),
+        ("content-type".to_string(), clean_mime),
+        ("cache-control".to_string(), clean_cache),
         (
             "content-security-policy".to_string(),
-            DEFAULT_CSP.to_string(),
+            baseline_csp.to_string(),
         ),
         ("x-content-type-options".to_string(), "nosniff".to_string()),
         ("referrer-policy".to_string(), "no-referrer".to_string()),
@@ -189,8 +216,13 @@ pub fn content_headers_with_csp(
     site_csp: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut headers = content_headers(mime, cache_control);
+    let floor_csp = if is_svg(mime) {
+        SVG_SANDBOX_CSP
+    } else {
+        DEFAULT_CSP
+    };
     if let Some(site) = site_csp {
-        if csp_is_at_least_as_strict(site, DEFAULT_CSP) {
+        if csp_is_at_least_as_strict(site, floor_csp) {
             for (name, value) in &mut headers {
                 if name == "content-security-policy" {
                     *value = site.to_string();
@@ -328,7 +360,7 @@ impl BlockList {
     /// Whether `name` is blocked.
     #[must_use]
     pub fn is_blocked(&self, name: &str) -> bool {
-        self.names.contains(&name.to_ascii_lowercase())
+        self.names.contains(&name.trim().to_ascii_lowercase())
     }
 
     /// How many names are blocked.
@@ -602,6 +634,23 @@ mod tests {
             assert!(
                 !csp_is_at_least_as_strict(bad, DEFAULT_CSP),
                 "loosening directive value must be refused: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_list_trims_lookup_whitespace_and_headers_strip_crlf() {
+        let list = BlockList::from_names(["blocked.bud".to_string()]);
+        assert!(
+            list.is_blocked("  BLOCKED.bud \t"),
+            "is_blocked must match trimmed case-folded names symmetrically with from_names"
+        );
+        let headers = content_headers_with_csp("text/html\r\nx-injected: 1", IMMUTABLE_CACHE, None);
+        for (name, value) in &headers {
+            assert!(
+                !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    && !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+                "emitted header must never contain CR/LF/NUL bytes: {name}: {value:?}"
             );
         }
     }

@@ -5,7 +5,10 @@
 //! A Casper FFG chain calls a checkpoint *justified* when strictly more than
 //! two thirds of the active stake voted for `(source, target)` with
 //! `target.epoch == source.epoch + 1`, and *final* when two adjacent
-//! checkpoints are justified. Because external Casper FFG validator stake is
+//! checkpoints are justified. The evidence carries the two links
+//! `parent -> source` and `source -> target`, so what it proves final is the
+//! source: the attestation reports the source checkpoint, and the target is
+//! only justified. Because external Casper FFG validator stake is
 //! held on the remote chain rather than escrowed locally on Budlum, this
 //! adapter reports [`SecurityBacking::SignatureSet`] with `slashable: false`
 //! and refuses policies that set `require_slashable: true` unless paired with
@@ -28,8 +31,8 @@
 //!    validator keys.
 //! 4. **Supermajority & mandatory PQ co-signing.** Distinct committee stakes
 //!    are summed in `u128` (`signed * 3 > total * 2`), duplicate voters are
-//!    refused, and any validator with a pinned FIPS 204 `ML-DSA-65` public key
-//!    must supply a valid `CROSS_DOMAIN_V1`-bound co-signature; `ML-DSA-65` is
+//!    refused, and any validator with a pinned FIPS 204 `disabled signature profile` public key
+//!    must supply a valid `CROSS_DOMAIN_V1`-bound co-signature; `disabled signature profile` is
 //!    reported as the observed scheme only when **both** the source and target
 //!    quorums are 100% PQ-co-signed.
 //!
@@ -40,7 +43,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::ctx;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 
@@ -78,7 +80,7 @@ pub struct FfgValidator {
     pub pubkey: [u8; 32],
     /// Active stake in the remote chain's smallest unit (`> 0`).
     pub stake: u64,
-    /// Enrolled FIPS 204 `ML-DSA-65` public key (`1952` bytes when non-empty).
+    /// Enrolled public key for the disabled signature profile, when present.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -99,7 +101,7 @@ impl PinnedFfgCommittee {
     ///
     /// Returns [`AdapterError::ConsensusRule`] for `epoch == 0`, an empty or
     /// oversized set, a zero key, zero stake, a duplicate key, or a malformed
-    /// `ML-DSA-65` public key.
+    /// `disabled signature profile` public key.
     pub fn new(epoch: u64, mut validators: Vec<FfgValidator>) -> Result<Self, AdapterError> {
         if epoch == 0 {
             return Err(AdapterError::ConsensusRule {
@@ -128,11 +130,14 @@ impl PinnedFfgCommittee {
                 });
             }
             if !member.pq_pubkey.is_empty() {
-                crate::crypto::primitives::PqKeyPair::validate_public_key(&member.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "a pinned member carries a malformed ML-DSA-65 public key"
+                crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                    &member.pq_pubkey,
+                )
+                .map_err(|_| AdapterError::ConsensusRule {
+                    rule:
+                        "a pinned member carries a malformed disabled signature profile public key"
                             .to_string(),
-                    })?;
+                })?;
             }
         }
         Ok(Self { epoch, validators })
@@ -180,7 +185,7 @@ pub struct FfgVote {
     pub target_root: [u8; 32],
     /// Ed25519 signature over [`Self::digest`].
     pub signature: Vec<u8>,
-    /// Optional `ML-DSA-65` co-signature over [`Self::digest`].
+    /// Optional `disabled signature profile` co-signature over [`Self::digest`].
     #[serde(default)]
     pub pq_signature: Vec<u8>,
 }
@@ -233,25 +238,17 @@ fn verify_single_vote_crypto(
             what: format!("invalid Ed25519 signature in a {label} vote"),
         },
     )?;
-    if member.pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if vote.pq_signature.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!("a {label} vote is missing its ML-DSA-65 co-signature"),
-            });
-        }
-        crate::crypto::primitives::PqKeyPair::verify(
-            &member.pq_pubkey,
-            ctx::CROSS_DOMAIN_V1,
-            &digest,
-            &vote.pq_signature,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature in a {label} vote"),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !member.pq_pubkey.is_empty() || !vote.pq_signature.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: format!(
+                "a {label} vote carries a co-signature in the retired post-quantum profile"
+            ),
+        });
     }
+    Ok(false)
 }
 
 /// Verify Casper FFG Rule-1 or Rule-2 equivocation against a pinned committee.
@@ -282,6 +279,15 @@ pub fn verify_ffg_slashing_evidence(
         });
     };
     for v in [a, b] {
+        // A committee pinned for epoch N judges votes from N on; it cannot
+        // confiscate over votes cast before it was elected.
+        if v.target_epoch < canonical.epoch {
+            return Err(AdapterError::ConsensusRule {
+                rule:
+                    "FFG equivocation vote pre-dates the epoch the pinned committee was elected for"
+                        .to_string(),
+            });
+        }
         if v.target_epoch <= v.source_epoch
             || v.source_root == [0u8; 32]
             || v.target_root == [0u8; 32]
@@ -705,9 +711,13 @@ impl CasperFfgAdapter {
                 rule: "a checkpoint root is unset".to_string(),
             });
         }
+        // Two links finalise the source, not the target: `parent -> source`
+        // justifies the source, and `source -> target` from a justified source
+        // to its direct child finalises the source and only justifies the
+        // target. The declaration is checked against what is final.
         if policy.require_declared_match
-            && (evidence.declared_height != parsed.target_epoch
-                || evidence.declared_root != parsed.target_root)
+            && (evidence.declared_height != parsed.source_epoch
+                || evidence.declared_root != parsed.source_root)
         {
             return Err(AdapterError::DeclarationMismatch {
                 field: "checkpoint",
@@ -757,16 +767,16 @@ impl CasperFfgAdapter {
             min_signers_for_quorum(committee.validators.iter().map(|v| v.stake), total_stake);
         let both_quorums_pq = source_all_pq && target_all_pq;
         let scheme = if both_quorums_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
         let attestation = FinalityAttestation {
             adapter: self.descriptor.id,
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
-            height: parsed.target_epoch,
-            state_root: parsed.target_root,
-            finalized_at: parsed.target_epoch,
+            height: parsed.source_epoch,
+            state_root: parsed.source_root,
+            finalized_at: parsed.source_epoch,
             time_unit: TimeUnit::Epoch,
             security: SecurityBacking::SignatureSet {
                 scheme,
@@ -778,7 +788,7 @@ impl CasperFfgAdapter {
             evidence_digest: evidence.digest(),
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
-            attested_block_hash: None,
+            attested_block_hash: Some(parsed.source_root),
             attested_event_root: None,
             attested_tx_root: None,
         };
@@ -812,7 +822,7 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
         let (attestation, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(attestation)
     }
@@ -861,10 +871,15 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
         self.golden.clone()
     }
 
+    /// The checkpoint the finalised source was justified from, read only
+    /// from evidence this adapter re-verifies here.
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
         parse_payload(&evidence.payload)
             .ok()
             .map(|parsed| parsed.parent_root)
+            .filter(|parent| *parent != [0u8; 32])
     }
 }
 
@@ -920,7 +935,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NETWORK: &str = "budlum-ffg";
     const SOURCE_EPOCH: u64 = 10;
@@ -932,7 +947,6 @@ mod tests {
     struct Signer {
         key: KeyPair,
         pubkey: [u8; 32],
-        pq: Option<PqKeyPair>,
     }
 
     fn signers() -> (Vec<Signer>, PinnedFfgCommittee) {
@@ -946,11 +960,7 @@ mod tests {
                 stake: 100,
                 pq_pubkey: Vec::new(),
             });
-            signers.push(Signer {
-                key,
-                pubkey,
-                pq: None,
-            });
+            signers.push(Signer { key, pubkey });
         }
         (
             signers,
@@ -977,9 +987,6 @@ mod tests {
         };
         let digest = v.digest(network);
         v.signature = signer.key.sign(&digest).to_vec();
-        if let Some(pq) = &signer.pq {
-            v.pq_signature = pq.sign(ctx::CROSS_DOMAIN_V1, &digest).expect("pq sign");
-        }
         v
     }
 
@@ -1042,8 +1049,8 @@ mod tests {
             evidence_version: FFG_EVIDENCE_VERSION,
             network: NETWORK.to_string(),
             payload,
-            declared_height: TARGET_EPOCH,
-            declared_root: TARGET_ROOT,
+            declared_height: SOURCE_EPOCH,
+            declared_root: SOURCE_ROOT,
             submitter: Address::from([0x09; 32]),
         }
     }
@@ -1059,14 +1066,30 @@ mod tests {
         p
     }
 
+    /// The second link finalises the source and only justifies the target:
+    /// evidence that declares the target final is refused.
+    #[test]
+    fn two_links_do_not_finalize_the_justified_target() {
+        let (signers, committee) = signers();
+        let adapter = adapter_with(&signers, &committee);
+        let mut evidence = evidence_with(&signers, 3, 3);
+        evidence.declared_height = TARGET_EPOCH;
+        evidence.declared_root = TARGET_ROOT;
+        assert!(matches!(
+            adapter.verify(&evidence, &policy()),
+            Err(AdapterError::DeclarationMismatch { .. })
+        ));
+    }
+
     #[test]
     fn a_two_checkpoint_chain_with_two_thirds_stake_finalises() {
         let (signers, committee) = signers();
         let adapter = adapter_with(&signers, &committee);
         let evidence = evidence_with(&signers, 3, 3);
         let attestation = adapter.verify(&evidence, &policy()).expect("finalises");
-        assert_eq!(attestation.height, TARGET_EPOCH);
-        assert_eq!(attestation.state_root, TARGET_ROOT);
+        assert_eq!(attestation.height, SOURCE_EPOCH);
+        assert_eq!(attestation.state_root, SOURCE_ROOT);
+        assert_eq!(attestation.attested_block_hash, Some(SOURCE_ROOT));
         assert_eq!(attestation.time_unit, TimeUnit::Epoch);
         assert_eq!(
             attestation.security.observed_scheme(),
@@ -1200,7 +1223,6 @@ mod tests {
         let outsider = Signer {
             pubkey: outsider_key.public_key_bytes(),
             key: outsider_key,
-            pq: None,
         };
         let parsed = parse_payload(&evidence_with(&signers, 3, 3).payload).expect("payload");
         let mut target_votes = parsed.target_votes.clone();
@@ -1447,52 +1469,65 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_ml_dsa_committee_observes_pq_and_refuses_stripped_cosignature() {
-        let mut pq_signers = Vec::new();
-        let mut members = Vec::new();
-        for seed in 1u8..=4 {
-            let key = KeyPair::from_seed(&[seed; 32]).expect("ed25519");
-            let pubkey = key.public_key_bytes();
-            let pq = PqKeyPair::generate();
-            members.push(FfgValidator {
-                pubkey,
+    fn a_committee_that_pins_a_retired_pq_key_is_refused_and_votes_observe_ed25519() {
+        // The post-quantum co-signature profile is retired: a member that
+        // pins a key in it cannot form a committee at all.
+        let key = KeyPair::from_seed(&[1; 32]).expect("ed25519");
+        let refused = PinnedFfgCommittee::new(
+            TARGET_EPOCH,
+            vec![FfgValidator {
+                pubkey: key.public_key_bytes(),
                 stake: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
-            });
-            pq_signers.push(Signer {
-                key,
-                pubkey,
-                pq: Some(pq),
-            });
-        }
-        let committee = PinnedFfgCommittee::new(TARGET_EPOCH, members).expect("pq committee");
-        let adapter = adapter_with(&pq_signers, &committee);
-        let ev = evidence_with(&pq_signers, 3, 3);
+                pq_pubkey: vec![0x42; 2_592],
+            }],
+        )
+        .expect_err("a retired post-quantum key is not a committee key");
+        assert!(matches!(refused, AdapterError::ConsensusRule { .. }));
+
+        // The classical committee's votes are observed as Ed25519.
+        let (signers, committee) = signers();
+        let adapter = adapter_with(&signers, &committee);
         let mut obs = CryptoFacts::default();
         let att = adapter
-            .verify_observed(&ev, &policy(), &mut obs)
-            .expect("hybrid verify");
+            .verify_observed(&evidence_with(&signers, 3, 3), &policy(), &mut obs)
+            .expect("classical verify");
         assert_eq!(
             att.security.observed_scheme(),
-            Some(ObservedScheme::Scheme(SchemeId::ML_DSA_65))
+            Some(ObservedScheme::Scheme(SchemeId::ED25519))
         );
+    }
 
-        let mut parsed = parse_payload(&ev.payload).expect("parse");
-        if let Some(first) = parsed.source_votes.first_mut() {
-            first.pq_signature.clear();
-        }
-        let mut stripped = ev;
-        stripped.payload = encode(
-            SOURCE_EPOCH,
-            SOURCE_ROOT,
-            PARENT_ROOT,
-            TARGET_EPOCH,
-            TARGET_ROOT,
-            &parsed.source_votes,
-            &parsed.target_votes,
-        );
-        let err = adapter.verify(&stripped, &policy()).unwrap_err();
-        assert!(matches!(err, AdapterError::Crypto { .. }));
+    /// A committee pinned for epoch N cannot slash over votes whose target
+    /// precedes N; a double vote inside its epoch still slashes.
+    #[test]
+    fn slashing_verifier_refuses_votes_before_the_pinned_committee_epoch() {
+        let (signers, committee) = signers();
+        let offender = signers.first().expect("offender");
+        let past_a = vote(offender, 7, [0x61; 32], 8, [0x71; 32]);
+        let past_b = vote(offender, 7, [0x61; 32], 8, [0x72; 32]);
+        assert!(matches!(
+            verify_ffg_slashing_evidence(
+                NETWORK,
+                &committee,
+                &FfgEquivocationProof {
+                    vote_a: past_a,
+                    vote_b: past_b,
+                },
+            ),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
+        let ok_a = vote(offender, 10, [0x21; 32], 11, [0x31; 32]);
+        let ok_b = vote(offender, 10, [0x21; 32], 11, [0x32; 32]);
+        let (kind, _) = verify_ffg_slashing_evidence(
+            NETWORK,
+            &committee,
+            &FfgEquivocationProof {
+                vote_a: ok_a,
+                vote_b: ok_b,
+            },
+        )
+        .expect("a double vote inside the committee epoch still slashes");
+        assert_eq!(kind, FfgSlashingKind::DoubleVote);
     }
 
     #[test]

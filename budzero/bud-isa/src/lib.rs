@@ -192,6 +192,21 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// The first of the four 256-bit caller-word syscalls: `Syscall imm` with
+/// `imm` in `SYSCALL_SENDER_WORD_FIRST..=SYSCALL_SENDER_WORD_LAST` returns
+/// caller word `imm - SYSCALL_SENDER_WORD_FIRST`. The VM (which answers them)
+/// and BudAir (which refuses to prove them) both read this one range, so the
+/// two can never disagree on which immediates are caller words.
+pub const SYSCALL_SENDER_WORD_FIRST: i32 = 10;
+/// The last of the four 256-bit caller-word syscalls.
+pub const SYSCALL_SENDER_WORD_LAST: i32 = 13;
+
+/// Whether `imm` selects one of the four 256-bit caller-word syscalls.
+#[must_use]
+pub const fn is_sender_word_syscall(imm: i32) -> bool {
+    imm >= SYSCALL_SENDER_WORD_FIRST && imm <= SYSCALL_SENDER_WORD_LAST
+}
+
 /// Convenience: register index ceiling for canonical BudISA encoding.
 pub const MAX_REGISTER_INDEX: u8 = 31;
 /// Convenience: 55-bit canonical instruction mask (`[54:0]`).

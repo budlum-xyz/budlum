@@ -9,10 +9,13 @@ parameters are in `docs/TESTNET.md`; validator duties in
 
 | Key | Created by | Lives in | Secret |
 |---|---|---|---|
-| Validator key set (signing, VRF, BLS, PQ) | `bud validator init` | `./secrets/testnet-validator.key` (0600) | yes |
+| Lane A validator key set (signing, BLS, BPQS-2 lane seed, which also derives the HCLE chain) | `bud validator init --lane a` | `./secrets/testnet-validator.key` (0600, sealed) | yes |
+| Lane B work key (LMS seed and its leaf counter) | `bud validator init --lane b` | `./secrets/work-lane.key` (0600, sealed; the counter is a clear line), named by `BUDLUM_WORK_LANE_KEY_FILE` | yes |
+| Node key password | the operator | the owner-only file `BUDLUM_KEY_PASSWORD_FILE` names | yes, apart from the key files |
+| Event hook secret (optional) | the operator and the backend | the owner-only file `BUDLUM_EVENT_HOOK_SECRET_FILE` names; the node posts signed notifications to `BUDLUM_EVENT_HOOK_URL` (feed `BUDLUM_EVENT_HOOK_FEED`, `finalizedHeads` by default) | yes |
 | Validator ceremony record | `bud validator init` | anywhere | no |
 | P2P identity | `bud node identity` or the first node start | `./secrets/testnet-node-id.key` | yes (it is the peer id) |
-| Faucet key (ML-DSA-87 seed) | `budlum-faucet keygen` | `./secrets/faucet.seed` (0600) | yes |
+| Faucet key (a policy wallet sealed with a password; it also holds the device's leaf counter, written before every grant) | `budlum-faucet keygen` | `./secrets/faucet.key` (0600, sealed; password from `--password-file` or `BUD_WALLET_PASSWORD`) | yes |
 
 Rules:
 
@@ -121,10 +124,10 @@ key stops the node at start.
 | `BudlumFinalityRecoveryThreshold` | `budlum_finality_lag_checkpoints`, which validator last voted, whether the committee still has two thirds of the stake | Treat this as the operator recovery threshold; inspect the live committee and presence records. Do not restart the node as a first move; a restart loses nothing here and tells you nothing. |
 | `BudlumFinalityLagCheckpoints` | The same series at half the trigger | Growing on every node is a network problem; growing on one is that node's view. Compare `bud_getStatus` across nodes before touching anything. |
 | `BudlumStateRootMismatch` | The refusal log line naming the height, and `bud_getBlockByNumber` hashes at that height against a peer | R-11, a determinism split. Stop the node: it has already refused to adopt and continuing only widens the gap. Keep its database. |
-| `BudlumBud3SegmentsAtRisk` | `budlum_bud3_repair_backlog` beside it, then the placement table for the class mix | A segment with one lost share is still decodable. Watch the backlog; only growing backlog is action. |
-| `BudlumBud3RepairBacklog` | Whether any Full validator is eligible to take a repair, and the audit miss counts | Repairs are assigned to Full validators. No Full validator with room means the network, not the node. |
-| `BudlumBud3AuditLatencyHigh` | `budlum_bud3_audit_latency_seconds` p90 by node, and the holders whose audits are open | Late audits are lost shares waiting to happen: at `f / 2` the segment becomes a repair task. Check the holders' connectivity before the window closes. |
-| `BudlumBud3MobileCustodyMissing` | `budlum_bud3_custody_bytes` by class, and the objects placed on this node | This is required network-wide placement, not a remote-disk measurement. A flat zero with live objects is a placement problem, not churn. |
+| `BudlumBudSegmentsAtRisk` | `budlum_bud_repair_backlog` beside it, then `budlum-tools placement-table` for how many losses a segment of that size tolerates | A segment decodes with up to `f` holders lost, and a segment whose repair space ran out waits for governance to open a new one. Watch the backlog; only a growing backlog is action. |
+| `BudlumBudRepairBacklog` | Whether any Full validator is eligible to take a repair, and the audit miss counts | Repairs are assigned to Full validators. No Full validator with room means the network, not the node. |
+| `BudlumBudAuditLatencyHigh` | `budlum_bud_audit_latency_seconds` p90 by node, and the holders whose audits are open | A missed window makes the holder suspect; staying unseen for the loss time (24 hours for a Full holder) makes it lost and its shares are renewed at once. Check the holders' connectivity before the window closes. |
+| `BudlumBudMobileCustodyMissing` | `budlum_bud_custody_bytes` by class, and the objects placed on this node | This is required network-wide placement, not a remote-disk measurement. A flat zero with live objects is a placement problem, not churn. |
 | `BudlumRelayReservationsStuck` | The pending file beside the relayer cursor (`relayer-pending.json`; `PENDING_FILE_NAME` in `src/relayer/worker.rs`) and the age of each entry | A depth that does not fall means result transactions are not reaching finality; check the fee and the nonce of one entry. |
 | `BudlumRelayReservationNeedsOperator` | The one logged line per pass naming the entry | A person must look the external transaction up by nonce and clear or complete the entry. There is no automatic resolution. |
 | A validator key may have leaked | - | Stop the validator at once (double-sign risk), unbond with the old key from a clean host, generate new keys, rejoin. |

@@ -8,7 +8,8 @@ use crate::pb;
 use crate::types::{
     BlockContext, BudAmount, CodeInfo, EeCall, EeCallKind, EeFault, EeId, EeIdentity, EeLog,
     EeOutcome, EeQuery, EeRefusal, HostError, OutcomeStatus, RefusalCode, UniversalCall,
-    UniversalResult, WireError, MAX_IDENTITY_BYTES, MAX_LOG_TOPICS, MAX_TOPIC_BYTES,
+    UniversalResult, WireError, MAX_IDENTITY_BYTES, MAX_LOG_TOPICS, MAX_NAMESPACE_BYTES,
+    MAX_TOPIC_BYTES,
 };
 
 fn ee_id(value: u32) -> Result<EeId, WireError> {
@@ -186,14 +187,35 @@ impl From<&EeRefusal> for pb::Refusal {
                 RefusalCode::TooLarge => pb::RefusalCode::TooLarge,
                 RefusalCode::Denied => pb::RefusalCode::Denied,
             } as i32,
-            message: value.message.clone(),
+            message: truncate_refusal_message(&value.message),
         }
     }
+}
+
+/// The longest refusal message a peer accepts.
+pub const MAX_REFUSAL_MESSAGE_BYTES: usize = 1024;
+
+/// An honest worker's refusal must never be refused for its length, so the
+/// sending side cuts the message at a character boundary within the cap.
+fn truncate_refusal_message(message: &str) -> String {
+    if message.len() <= MAX_REFUSAL_MESSAGE_BYTES {
+        return message.to_string();
+    }
+    let mut end = MAX_REFUSAL_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_string()
 }
 
 impl TryFrom<pb::Refusal> for EeRefusal {
     type Error = WireError;
     fn try_from(value: pb::Refusal) -> Result<Self, WireError> {
+        if value.message.len() > MAX_REFUSAL_MESSAGE_BYTES {
+            return Err(WireError::TooLong {
+                field: "refusal.message",
+            });
+        }
         let code = match pb::RefusalCode::try_from(value.code) {
             Ok(pb::RefusalCode::InvalidCode) => RefusalCode::InvalidCode,
             Ok(pb::RefusalCode::Unsupported) => RefusalCode::Unsupported,
@@ -224,6 +246,26 @@ impl From<&CodeInfo> for pb::CodeInfo {
 impl TryFrom<pb::CodeInfo> for CodeInfo {
     type Error = WireError;
     fn try_from(value: pb::CodeInfo) -> Result<Self, WireError> {
+        if value.abi_tag.is_empty() || value.abi_tag.bytes().any(|b| !(0x21..=0x7E).contains(&b)) {
+            return Err(WireError::BadLength {
+                field: "code_info.abi_tag",
+            });
+        }
+        if value.abi_tag.len() > 64 {
+            return Err(WireError::TooLong {
+                field: "code_info.abi_tag",
+            });
+        }
+        if value.abi_tag.is_empty() || value.abi_tag.bytes().any(|b| b.is_ascii_control()) {
+            return Err(WireError::Missing {
+                field: "code_info.abi_tag",
+            });
+        }
+        if value.abi_tag.len() > MAX_NAMESPACE_BYTES {
+            return Err(WireError::TooLong {
+                field: "code_info.abi_tag",
+            });
+        }
         Ok(Self {
             code_hash: fixed32(&value.code_hash, "code_info.code_hash")?,
             abi_tag: value.abi_tag,
@@ -327,6 +369,7 @@ impl From<&HostError> for pb::HostError {
             HostError::Invalid(m) => (pb::HostErrorCode::Invalid, m.clone()),
             HostError::Insufficient(m) => (pb::HostErrorCode::Insufficient, m.clone()),
             HostError::DepthExceeded => (pb::HostErrorCode::DepthExceeded, String::new()),
+            HostError::Unsupported(m) => (pb::HostErrorCode::Unsupported, m.clone()),
         };
         Self {
             code: code as i32,
@@ -345,6 +388,7 @@ impl TryFrom<pb::HostError> for HostError {
             Ok(pb::HostErrorCode::Invalid) => Self::Invalid(value.message),
             Ok(pb::HostErrorCode::Insufficient) => Self::Insufficient(value.message),
             Ok(pb::HostErrorCode::DepthExceeded) => Self::DepthExceeded,
+            Ok(pb::HostErrorCode::Unsupported) => Self::Unsupported(value.message),
             _ => {
                 return Err(WireError::BadEnum {
                     field: "host_error.code",

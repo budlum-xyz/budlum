@@ -18,7 +18,7 @@ pub struct PoSConfig {
 impl Default for PoSConfig {
     /// Devnet-shaped defaults.
     ///
-    /// C-12: `epoch_length` must always agree with
+    /// `epoch_length` must always agree with
     /// `chain_config::epoch_len_for_chain_id`, because the chain layer derives
     /// Epoch boundaries from that function while this engine validates
     /// `block.epoch == block.index / self.config.epoch_length` (see
@@ -38,7 +38,7 @@ impl Default for PoSConfig {
             min_stake: 1000,
             // The reward/penalty/unbonding knobs were never read by
             // any code path and are gone; slashing ratios come from
-            // `RegistryParams`, unbonding from `UNBONDING_EPOCHS`, rewards
+            // `RegistryParams`, unbonding from `RegistryParams::unbonding_epochs`, rewards
             // from tokenomics. A knob nobody reads is a lie to operators.
             epoch_length: crate::core::chain_config::Network::Devnet
                 .consensus_params()
@@ -93,6 +93,118 @@ use tracing::{info, warn};
 type SeenBlocks = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 
+/// The lane B signer of a node that is also a work-lane member, with its
+/// member id; `None` on a node outside the work lane.
+type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
+
+/// The answer a lane A derivation gives while its thread still runs.
+const LANE_A_STILL_DERIVING: &str = "the lane A signer is still being derived off the event loop";
+
+/// What a lane A signer is derived for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaneAWant {
+    /// The canonical key of these validator keys on a chain.
+    Canonical(u64),
+    /// A key the active lane A set holds, resumed above a spent leaf.
+    Registered(crate::consensus::ldf::sig::LaneKey, Option<u32>),
+    /// The key of the era starting at a chain epoch, for the handover.
+    Era { chain_id: u64, era_start: u64 },
+}
+
+impl LaneAWant {
+    /// The BPQS row the derivation builds.
+    fn row(&self) -> crate::consensus::ldf::sig::BpqsRow {
+        use crate::consensus::ldf::params::LdfParams;
+        match self {
+            Self::Canonical(chain_id) | Self::Era { chain_id, .. } => {
+                LdfParams::lane_a_row(*chain_id)
+            }
+            Self::Registered(key, _) => match key {
+                crate::consensus::ldf::sig::LaneKey::Bpqs { row, .. } => *row,
+                crate::consensus::ldf::sig::LaneKey::Lms { .. } => {
+                    crate::consensus::ldf::sig::BpqsRow::TestFast
+                }
+            },
+        }
+    }
+
+    fn build(
+        &self,
+        keys: &ValidatorKeys,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, String> {
+        match self {
+            Self::Canonical(chain_id) => keys.lane_signer(*chain_id),
+            Self::Registered(key, spent_through) => keys.lane_signer_for(key, *spent_through),
+            Self::Era {
+                chain_id,
+                era_start,
+            } => keys.lane_signer_in_era(*chain_id, *era_start, None),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// One expensive derivation run on its own thread, so the caller never
+/// waits for it. A production lane A tree is `2^16` one-time keys: about
+/// 20 seconds of hashing on one core, and far longer on a loaded host. Run
+/// where the node's event loop holds the chain, that stalled every task of
+/// the node, the network included, for that long: in the testnet rehearsal
+/// every validator froze for 90 seconds at its first checkpoint, missed
+/// its slots, and then produced competing blocks for all of them at once.
+///
+/// One derivation is in flight at a time. Asking for another result
+/// abandons the earlier one: its thread runs out, and what it sends is
+/// dropped with the receiver.
+struct OffLoopDerivation<W, T> {
+    running: Option<(W, std::sync::mpsc::Receiver<Result<T, String>>)>,
+}
+
+impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
+    const fn new() -> Self {
+        Self { running: None }
+    }
+
+    /// The result for `want` once its thread is done; until then
+    /// [`LANE_A_STILL_DERIVING`], with the thread started on the first
+    /// call. A failed derivation is reported once and started again on the
+    /// next call.
+    fn poll_or_start(
+        &mut self,
+        want: W,
+        build: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if let Some((running, receiver)) = &self.running {
+            if *running == want {
+                return match receiver.try_recv() {
+                    Ok(result) => {
+                        self.running = None;
+                        result
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(LANE_A_STILL_DERIVING.into()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.running = None;
+                        Err("the lane A derivation thread stopped without a result".into())
+                    }
+                };
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("lane-a-derive".into())
+            .spawn(move || {
+                // The receiver is gone when a newer request replaced this
+                // one; the result is then of no use to anyone.
+                let _ = sender.send(build());
+            })
+            .map_err(|e| format!("cannot start the lane A derivation thread: {e}"))?;
+        self.running = Some((want, receiver));
+        Err(LANE_A_STILL_DERIVING.into())
+    }
+}
+
+type LaneADerivation =
+    Arc<std::sync::Mutex<OffLoopDerivation<LaneAWant, crate::consensus::ldf::sig::LaneSigner>>>;
+
 pub struct PoSEngine {
     pub config: PoSConfig,
     seen_blocks: RwLock<SeenBlocks>,
@@ -110,9 +222,29 @@ pub struct PoSEngine {
     validator_keys: Option<ValidatorKeys>,
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
-    /// This node's Filiz Chain, when it produces with one.
-    filiz_chain: Option<Arc<crate::consensus::filiz::FilizChain>>,
+    /// This node's HCLE Chain, when it produces with one.
+    hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
     round_prices: RoundPriceBook,
+    /// The lane A signer (BPQS), built from the validator keys' lane seed:
+    /// at start-up by the node ([`PoSEngine::with_lane_a_signer`]), else on
+    /// first use. The key generation is the expensive step.
+    lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// A production-row lane A signer being derived off the event loop.
+    lane_a_deriving: LaneADerivation,
+    /// The key of the era handover this node last computed, kept so the
+    /// handover notice does not rebuild a tree on every checkpoint.
+    lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
+    /// The next-era signer being derived off the event loop for that notice.
+    lane_a_handover_deriving: LaneADerivation,
+    /// The lane B signer (LMS) of a node that is also a work-lane member,
+    /// with its member id.
+    lane_b: Arc<std::sync::Mutex<LaneBSeat>>,
+    /// The work-lane HCLE chain of that member: each lock it leads opens one
+    /// link.
+    lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
+    /// The sign-once store of the lane B leaf counter, written before every
+    /// lane B signature.
+    lane_b_store: Option<std::path::PathBuf>,
 }
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -137,8 +269,15 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
+            lane_b_store: None,
         }
     }
 
@@ -157,43 +296,119 @@ impl PoSEngine {
             validator_keys,
             signer: Some(signer),
             epoch_seed: RwLock::new([0u8; 32]),
-            filiz_chain: None,
+            hcle_chain: None,
             round_prices: RoundPriceBook::new(),
+            lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
+            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
+            lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_hcle: None,
+            lane_b_store: None,
         }
     }
 
-    /// Produce with `chain` once its commitment is registered and active.
-    /// Until then the engine keeps the VRF path.
+    /// This function is exposed for the tests in `src/tests/block_lock_chain.rs`.
+    ///
+    /// Attest and lock for the work lane (lane B) as member `member` with
+    /// `signer`, an LMS key whose leaf counter the operator restored, and
+    /// `hcle`, the member's work-lane HCLE chain.
     #[must_use]
-    pub fn with_filiz_chain(mut self, chain: crate::consensus::filiz::FilizChain) -> Self {
-        self.filiz_chain = Some(Arc::new(chain));
+    pub fn with_lane_b_signer(
+        mut self,
+        member: [u8; 32],
+        signer: crate::consensus::ldf::sig::LaneSigner,
+        hcle: crate::consensus::ldf::lanes::WorkHcleChain,
+    ) -> Self {
+        if let Ok(mut slot) = self.lane_b.lock() {
+            *slot = Some((member, signer));
+        }
+        self.lane_b_hcle = Some(Arc::new(hcle));
         self
     }
 
-    /// The Filiz reveal this node opens for `validator` at `epoch`: `None`
-    /// when the validator has no active registration (the VRF path applies).
+    /// Sign for lane A with `signer`, derived from these validator keys
+    /// before the node starts: a production-row tree takes seconds to
+    /// derive, and the node should not meet that cost at its first
+    /// checkpoint. [`ValidatorKeys::lane_signer`] derives it.
+    #[must_use]
+    pub fn with_lane_a_signer(self, signer: crate::consensus::ldf::sig::LaneSigner) -> Self {
+        if let Ok(mut slot) = self.lane_a.lock() {
+            *slot = Some(signer);
+        }
+        self
+    }
+
+    /// The lane A signer `want` names. The test row is derived in place: it
+    /// is sixteen one-time keys. The production row is derived on its own
+    /// thread through `deriving`, and the call answers
+    /// [`LANE_A_STILL_DERIVING`] until the thread is done.
+    fn derive_lane_a(
+        &self,
+        deriving: &LaneADerivation,
+        want: LaneAWant,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        if want.row() == crate::consensus::ldf::sig::BpqsRow::TestFast {
+            return want.build(keys);
+        }
+        let keys = keys.clone();
+        let job = want.clone();
+        deriving
+            .lock()
+            .map_err(|_| "lane A derivation lock is poisoned")?
+            .poll_or_start(want, move || job.build(&keys))
+    }
+
+    /// Lock and attest for the work lane with a loaded work-lane key; its
+    /// leaf counter is written to the key's sign-once store before every
+    /// signature.
+    #[must_use]
+    pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
+        let store = key.counter_path.clone();
+        let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
+        engine.lane_b_store = Some(store);
+        engine
+    }
+
+    /// Produce with `chain` once its commitment is registered and active.
+    /// A validator without one cannot lead a slot.
+    #[must_use]
+    pub fn with_hcle_chain(
+        mut self,
+        chain: crate::consensus::hash_chain_election::HcleChain,
+    ) -> Self {
+        self.hcle_chain = Some(Arc::new(chain));
+        self
+    }
+
+    /// The HCLE reveal this node opens for `validator` at `epoch`: `None`
+    /// when the validator has no active registration.
     ///
     /// # Errors
     ///
     /// The validator registered a chain this node does not hold, or the held
     /// chain does not open the registered commitment.
-    fn own_filiz_reveal(
+    fn own_hcle_reveal(
         &self,
         validator: &crate::core::account::Validator,
         epoch: u64,
-    ) -> Result<Option<crate::consensus::filiz::Link>, ConsensusError> {
-        let Some(commitment) = validator.filiz.as_ref().and_then(|r| r.at_epoch(epoch)) else {
+    ) -> Result<Option<crate::consensus::hash_chain_election::Link>, ConsensusError> {
+        let Some(commitment) = validator.hcle.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.filiz_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a Filiz Chain this node does not hold".into())
+        let chain = self.hcle_chain.as_ref().ok_or_else(|| {
+            ConsensusError("The validator registered a HCLE Chain this node does not hold".into())
         })?;
         let reveal = chain
             .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("Filiz reveal unavailable: {e:?}")))?;
+            .map_err(|e| ConsensusError(format!("HCLE reveal unavailable: {e:?}")))?;
         if !commitment.accepts(&reveal) {
             return Err(ConsensusError(
-                "This node's Filiz Chain does not open the registered commitment".into(),
+                "This node's HCLE Chain does not open the registered commitment".into(),
             ));
         }
         Ok(Some(reveal))
@@ -349,12 +564,14 @@ impl PoSEngine {
             .is_some_and(|block| block.index == height && block.hash == hash)
     }
 
-    /// Derive epoch randomness from a canonical, already-established VRF
-    /// Transcript. Epoch `E` consumes epoch `E - 2`, giving the source transcript
-    /// A full epoch to settle before it controls leader selection. Only verified
-    /// VRF outputs and producer identities enter the transcript: block hashes,
-    /// Timestamps and transaction ordering are deliberately excluded so a
-    /// Proposer cannot grind future leadership by changing header fields.
+    /// Derive epoch randomness from the HCLE reveals of a canonical,
+    /// already-established epoch. Epoch `E` consumes epoch `E - 2`, giving the
+    /// source a full epoch to settle before it controls leader selection.
+    /// Only verified reveals and producer identities enter the transcript:
+    /// block hashes, timestamps and transaction ordering are deliberately
+    /// excluded so a proposer cannot grind future leadership by changing
+    /// header fields. A reveal is fixed by the chain registered before it,
+    /// so its owner can only withhold it, never choose it.
     /// # Errors
     ///
     /// Returns [`ConsensusError`] when the epoch length is zero, the chain has no genesis
@@ -414,7 +631,7 @@ impl PoSEngine {
                         "PoS randomness source block {height} is not canonical"
                     )));
                 }
-                // Genesis has no VRF output. Its hash is already committed above.
+                // Genesis has no HCLE reveal. Its hash is already committed above.
                 if height == 0 {
                     continue;
                 }
@@ -423,15 +640,15 @@ impl PoSEngine {
                         "PoS randomness source block {height} has no producer"
                     ))
                 })?;
-                if source.vrf_output.len() != 32 || source.vrf_proof.is_empty() {
+                if source.hcle_reveal == [0u8; 32] {
                     return Err(ConsensusError(format!(
-                        "PoS randomness source block {height} has no verified VRF transcript"
+                        "PoS randomness source block {height} carries no HCLE reveal"
                     )));
                 }
-                hasher.update(b"vrf_contribution");
+                hasher.update(b"hcle_contribution");
                 hasher.update(height.to_le_bytes());
                 hasher.update(producer.as_bytes());
-                hasher.update(&source.vrf_output);
+                hasher.update(source.hcle_reveal);
             }
         } else {
             // Epochs 0 and 1 use a deterministic genesis-anchored bootstrap.
@@ -445,7 +662,7 @@ impl PoSEngine {
     /// Canonical slot seed used by both local production and remote validation.
     ///
     /// `round` is the leader-election retry term: slot `s` runs
-    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different VRF
+    /// rounds `0..MAX_LEADER_ROUNDS`, and each round draws a different
     /// seed, so a slot with no eligible leader in round 0 re-rolls instead of
     /// stalling forever. Validation recovers the round from `block.nonce`.
     /// # Errors
@@ -526,16 +743,16 @@ impl PoSEngine {
     /// factor removed, a retry buys a fresh draw at the base rate, which is
     /// the liveness property the round term exists for, and nothing more.
     fn calculate_leadership_threshold(&self, stake: u64, total_stake: u64) -> u64 {
-        use crate::core::chain_config::{FIXED_POINT_SCALE, VRF_BASE_PROB};
+        use crate::core::chain_config::{FIXED_POINT_SCALE, LEADER_BASE_PROB};
         if total_stake == 0 || stake == 0 {
             return 0;
         }
 
-        // Threshold = (stake * VRF_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
+        // Threshold = (stake * LEADER_BASE_PROB * u64::MAX) / (total_stake * FIXED_POINT_SCALE)
         let base_threshold =
             u128::from(stake).saturating_mul(u128::from(u64::MAX)) / u128::from(total_stake);
 
-        let threshold = (base_threshold.saturating_mul(u128::from(VRF_BASE_PROB)))
+        let threshold = (base_threshold.saturating_mul(u128::from(LEADER_BASE_PROB)))
             / u128::from(FIXED_POINT_SCALE);
 
         u64::try_from(threshold).unwrap_or(u64::MAX)
@@ -545,17 +762,17 @@ impl PoSEngine {
     ///
     /// Kept as a distinct name so a call site that still has a `round` in hand
     /// reads correctly: the round selects the seed, not the bar.
-    fn calculate_vrf_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
+    fn calculate_threshold_for_round(&self, stake: u64, total_stake: u64, round: u64) -> u64 {
         let _ = round;
         self.calculate_leadership_threshold(stake, total_stake)
     }
 
-    pub fn check_vrf_threshold(&self, vrf_output: &[u8], threshold: u64) -> bool {
-        let mut hasher = Sha3_256::new();
-        hasher.update(vrf_output);
-        let hash = hasher.finalize();
-        let y = u64::from_le_bytes(hash[0..8].try_into().unwrap_or([0; 8]));
-        y < threshold
+    /// Whether an HCLE eligibility output clears the leadership threshold.
+    #[must_use]
+    fn meets_threshold(&self, eligibility_output: &[u8; 32], threshold: u64) -> bool {
+        let hash: [u8; 32] = Sha3_256::digest(eligibility_output).into();
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = hash;
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) < threshold
     }
     /// Test mirror of the validator-admission rule (no production
     /// caller; `validate_block` enforces the same predicate inline).
@@ -601,7 +818,7 @@ impl PoSEngine {
         block.slot = slot;
 
         let active_validators = state.get_active_validators();
-        // Stake plus Mikoriza restaked weight; equal to the stake on
+        // Stake plus shared security restaked weight; equal to the stake on
         // a chain without allocations.
         let total_stake = state.get_total_voting_weight();
 
@@ -617,9 +834,8 @@ impl PoSEngine {
         }
 
         // The producer identity is the signing backend's when there is one
-        // (an HSM), else the local key set's. With an active Filiz Chain the
-        // election needs no VRF key, so an HSM-only validator produces too
-        //.
+        // (an HSM), else the local key set's. The election needs only the
+        // HCLE Chain, so an HSM-only validator produces too.
         let identity = self
             .signer
             .as_ref()
@@ -638,7 +854,7 @@ impl PoSEngine {
                 if validator.is_eligible(state.epoch_index)
                     && validator.stake >= self.config.min_stake
                 {
-                    if block.vrf_output.is_empty() || block.vrf_proof.is_empty() {
+                    if block.hcle_reveal == [0u8; 32] {
                         // Leader rounds. A stalled slot widens the
                         // threshold and re-rolls the seed as wall time
                         // advances, instead of retrying the same losing draw
@@ -661,7 +877,11 @@ impl PoSEngine {
                                 now_millis(),
                             )
                         });
-                        let filiz_reveal = self.own_filiz_reveal(validator, epoch)?;
+                        let reveal = self.own_hcle_reveal(validator, epoch)?.ok_or_else(|| {
+                            ConsensusError(
+                                "This validator has no active HCLE Chain for the epoch".into(),
+                            )
+                        })?;
                         let mut elected = false;
                         for round in 0..=round_cap {
                             let seed = self.calculate_seed_with_chain(
@@ -671,43 +891,22 @@ impl PoSEngine {
                                 round,
                                 chain,
                             )?;
-                            // Filiz: the proof is the reveal and the
-                            // output is bound to the seed of this round. The
-                            // VRF path stays for a validator with no active
-                            // registration.
-                            let (vrf_output, proof_bytes) = if let Some(reveal) = filiz_reveal {
-                                (
-                                    crate::consensus::filiz::eligibility_output(
-                                        &pubkey.0,
-                                        &reveal,
-                                        &seed,
-                                        block.chain_id,
-                                        slot,
-                                    ),
-                                    reveal.to_vec(),
-                                )
-                            } else {
-                                let keys = self.validator_keys.as_ref().ok_or_else(|| {
-                                    ConsensusError(
-                                        "No VRF key and no active Filiz Chain for this validator"
-                                            .into(),
-                                    )
-                                })?;
-                                let (vrf_io, vrf_proof, _) = keys.vrf_key.vrf_sign(
-                                    schnorrkel::context::signing_context(b"BUDLUM_VRF")
-                                        .bytes(&seed),
-                                );
-                                (vrf_io.to_preout().to_bytes(), vrf_proof.to_bytes().to_vec())
-                            };
-
-                            let threshold = self.calculate_vrf_threshold_for_round(
+                            // The reveal opens the registered commitment; the
+                            // eligibility output binds it to this round's seed.
+                            let output = crate::consensus::hash_chain_election::eligibility_output(
+                                &pubkey.0,
+                                &reveal,
+                                &seed,
+                                block.chain_id,
+                                slot,
+                            );
+                            let threshold = self.calculate_threshold_for_round(
                                 validator.voting_weight(),
                                 total_stake,
                                 round,
                             );
-                            if self.check_vrf_threshold(&vrf_output, threshold) {
-                                block.vrf_output = vrf_output.to_vec();
-                                block.vrf_proof = proof_bytes;
+                            if self.meets_threshold(&output, threshold) {
+                                block.hcle_reveal = reveal;
                                 // The block nonce carries the round: it is
                                 // the retry term both sides read back.
                                 block.nonce = round;
@@ -729,9 +928,7 @@ impl PoSEngine {
                             }
                         }
                         if !elected {
-                            return Err(ConsensusError(
-                                "Not selected as VRF leader for this slot".into(),
-                            ));
+                            return Err(ConsensusError("Not elected to lead this slot".into()));
                         }
                     }
 
@@ -780,9 +977,7 @@ impl PoSEngine {
             }
         }
 
-        Err(ConsensusError(
-            "Not selected as VRF leader for this slot".into(),
-        ))
+        Err(ConsensusError("Not elected to lead this slot".into()))
     }
 }
 /// The one structural check for double-sign evidence.
@@ -910,21 +1105,7 @@ impl ConsensusEngine for PoSEngine {
 
         if let Some(keys) = &self.validator_keys {
             if block.producer == Some(Address::from(keys.sig_key.public_key_bytes())) {
-                // A key set with its ML-DSA-65 key signs the composite block
-                // form, the only one mainnet admits.
-                if keys.pq_key.is_some() {
-                    use rand::Rng;
-                    let keypair = keys
-                        .composite_keypair()
-                        .map_err(|e| ConsensusError(format!("composite key: {e}")))?;
-                    let mut rnd = [0u8; 32];
-                    rand::rng().fill_bytes(&mut rnd);
-                    block
-                        .sign_composite(&keypair, &rnd)
-                        .map_err(ConsensusError)?;
-                } else {
-                    block.sign(&keys.sig_key);
-                }
+                block.sign(&keys.sig_key);
                 if let Ok(mut signed) = self.signed_rounds.write() {
                     signed.insert(round_key, block.hash.clone());
                 }
@@ -1010,25 +1191,11 @@ impl ConsensusEngine for PoSEngine {
             {
                 return Err(ConsensusError("Producer is not an active validator".into()));
             }
-            // The ML-DSA-65 half of a composite block signature must be the
-            // key the producer registered: the stateless check only
-            // knows that the Ed25519 half is the producer.
-            // A producer with no registered ML-DSA-65 key (a devnet genesis
-            // validator) has nothing to bind; mainnet readiness requires one.
-            if let Some(pq) = block.composite_pq_key() {
-                if !validator.pq_public_key.is_empty() && validator.pq_public_key != pq {
-                    return Err(ConsensusError(
-                        "Block signature's ML-DSA-65 key is not the producer's registered key"
-                            .into(),
-                    ));
-                }
-            }
-
-            // The block nonce carries the leader round. Read it before the
-            // VRF key is parsed: a round the verifier refuses must not depend
-            // on a later check passing.
+            // The block nonce carries the leader round. Every producer's
+            // round is capped and priced: a round that skipped the price
+            // would let a producer re-roll the seed until it wins.
             let round = block.nonce;
-            if schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key).is_ok() {
+            {
                 // The round is capped and time-priced: a block claiming round
                 // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
                 // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
@@ -1085,80 +1252,45 @@ impl ConsensusEngine for PoSEngine {
                 round,
                 chain,
             )?;
-            if block.vrf_output.len() != 32 {
-                return Err(ConsensusError("Invalid VRF output length".into()));
+            if !block.domain_digest.is_empty() || !block.domain_witness.is_empty() {
+                return Err(ConsensusError(
+                    "A hub block carries no domain digest or witness".into(),
+                ));
             }
-
-            if let Some(commitment) = validator
-                .filiz
+            // The producer elects itself with its HCLE Chain: the reveal must
+            // open the commitment registered for this epoch, and the
+            // eligibility output of that reveal for this round's seed must
+            // clear the producer's threshold. Nobody but the owner knew the
+            // reveal before the block.
+            let commitment = validator
+                .hcle
                 .as_ref()
                 .and_then(|registration| registration.at_epoch(block.epoch))
-            {
-                // Filiz: an active registration replaces the
-                // VRF. The proof is the reveal opening the commitment, and the
-                // output is the eligibility value of that reveal for this
-                // round's seed. Nobody but the owner knew the reveal before.
-                let reveal = <[u8; 32]>::try_from(block.vrf_proof.as_slice()).map_err(|_| {
-                    ConsensusError("A Filiz block must carry a 32-byte reveal".into())
-                })?;
-                if !commitment.accepts(&reveal) {
-                    return Err(ConsensusError(
-                        "Filiz reveal does not open the producer's registered commitment".into(),
-                    ));
-                }
-                let expected = crate::consensus::filiz::eligibility_output(
-                    &producer.0,
-                    &reveal,
-                    &seed,
-                    block.chain_id,
-                    block.slot,
-                );
-                if block.vrf_output.as_slice() != expected.as_slice() {
-                    return Err(ConsensusError(
-                        "Filiz eligibility output does not match the reveal".into(),
-                    ));
-                }
-            } else {
-                if crate::core::chain_config::Network::from_chain_id(block.chain_id)
-                    == Some(crate::core::chain_config::Network::Mainnet)
-                {
-                    return Err(ConsensusError(
-                        "A mainnet producer must elect itself with a registered Filiz Chain".into(),
-                    ));
-                }
-                if validator.vrf_public_key.is_empty() {
-                    return Err(ConsensusError(
-                        "Producer has no registered VRF public key".into(),
-                    ));
-                }
-                let public_key = schnorrkel::PublicKey::from_bytes(&validator.vrf_public_key)
-                    .map_err(|_| ConsensusError("Invalid VRF public key format".into()))?;
-                let mut output_bytes = [0u8; 32];
-                output_bytes.copy_from_slice(&block.vrf_output);
-                let vrf_preout = schnorrkel::vrf::VRFPreOut::from_bytes(&output_bytes)
-                    .map_err(|_| ConsensusError("Invalid VRF output format".into()))?;
-                let vrf_proof = schnorrkel::vrf::VRFProof::from_bytes(&block.vrf_proof)
-                    .map_err(|_| ConsensusError("Invalid VRF proof format".into()))?;
-                if public_key
-                    .vrf_verify(
-                        schnorrkel::context::signing_context(b"BUDLUM_VRF").bytes(&seed),
-                        &vrf_preout,
-                        &vrf_proof,
+                .ok_or_else(|| {
+                    ConsensusError(
+                        "The producer has no HCLE Chain registered for this epoch".into(),
                     )
-                    .is_err()
-                {
-                    return Err(ConsensusError("VRF proof verification failed".into()));
-                }
+                })?;
+            if !commitment.accepts(&block.hcle_reveal) {
+                return Err(ConsensusError(
+                    "HCLE reveal does not open the producer's registered commitment".into(),
+                ));
             }
-
-            let threshold = self.calculate_vrf_threshold_for_round(
+            let output = crate::consensus::hash_chain_election::eligibility_output(
+                &producer.0,
+                &block.hcle_reveal,
+                &seed,
+                block.chain_id,
+                block.slot,
+            );
+            let threshold = self.calculate_threshold_for_round(
                 validator.voting_weight(),
                 state.get_total_voting_weight(),
                 block.nonce,
             );
-            if !self.check_vrf_threshold(&block.vrf_output, threshold) {
+            if !self.meets_threshold(&output, threshold) {
                 return Err(ConsensusError(
-                    "VRF output does not meet leadership threshold".into(),
+                    "HCLE eligibility output does not meet the leadership threshold".into(),
                 ));
             }
 
@@ -1232,18 +1364,123 @@ impl ConsensusEngine for PoSEngine {
             .map(|b| b.public_key.clone())
             .or_else(|| self.signer.as_ref().and_then(|s| s.bls_public_key()))
     }
-    fn pq_sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-        if let Some(key) = self.validator_keys.as_ref().and_then(|k| k.pq_key.as_ref()) {
-            return key
-                .sign(ctx, msg)
-                .map_err(|e| format!("PQ signer failed: {e}"));
+    fn lane_sign(
+        &self,
+        lane: crate::consensus::ldf::sig::Lane,
+        chain_id: u64,
+        height: u64,
+        msg: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        use crate::consensus::ldf::sig::Lane;
+        match lane {
+            Lane::A => {
+                let keys = self
+                    .validator_keys
+                    .as_ref()
+                    .ok_or("no validator keys on this node")?;
+                let mut slot = self
+                    .lane_a
+                    .lock()
+                    .map_err(|_| "lane A signer lock is poisoned")?;
+                if slot.is_none() {
+                    *slot = Some(
+                        self.derive_lane_a(&self.lane_a_deriving, LaneAWant::Canonical(chain_id))?,
+                    );
+                }
+                let signer = slot.as_mut().ok_or("no lane A signer")?;
+                let signature = signer.sign(height, msg)?;
+                Ok((keys.address().0, signature))
+            }
+            Lane::B => {
+                let mut slot = self
+                    .lane_b
+                    .lock()
+                    .map_err(|_| "lane B signer lock is poisoned")?;
+                let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
+                // Write-ahead: the leaf is marked spent on disk before it
+                // signs, so a crash between the two loses a leaf, never
+                // reuses one.
+                if let (Some(store), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
+                    crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
+                        .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
+                }
+                let signature = signer.sign(height, msg)?;
+                Ok((*member, signature))
+            }
         }
-        match self.signer() {
-            Some(signer) => signer
-                .pq_sign(ctx, msg)
-                .map_err(|e| format!("PQ signer backend failed: {e}")),
-            None => Err("no PQ signing key on this node".into()),
+    }
+    fn lane_b_member(&self) -> Option<[u8; 32]> {
+        self.lane_b
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+    }
+    fn lane_a_member(&self) -> Option<[u8; 32]> {
+        self.validator_keys.as_ref().map(|keys| keys.address().0)
+    }
+    fn sync_lane_a(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent_through: Option<u32>,
+    ) -> Result<(), String> {
+        let mut slot = self
+            .lane_a
+            .lock()
+            .map_err(|_| "lane A signer lock is poisoned")?;
+        if slot.as_ref().is_some_and(|signer| signer.key() == *key) {
+            return Ok(());
         }
+        let signer = self.derive_lane_a(
+            &self.lane_a_deriving,
+            LaneAWant::Registered(key.clone(), spent_through),
+        )?;
+        *slot = Some(signer);
+        Ok(())
+    }
+    fn lane_a_handover_key(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        let mut cached = self.lane_a_handover.lock().ok()?;
+        let fresh = cached
+            .as_ref()
+            .and_then(crate::consensus::ldf::sig::LaneKey::leaf_map)
+            .is_some_and(|map| map.era_start == era_start);
+        if !fresh {
+            let signer = self
+                .derive_lane_a(
+                    &self.lane_a_handover_deriving,
+                    LaneAWant::Era {
+                        chain_id,
+                        era_start,
+                    },
+                )
+                .ok()?;
+            *cached = Some(signer.key());
+        }
+        cached.clone()
+    }
+    fn sign_transaction(
+        &self,
+        tx: &mut crate::core::transaction::Transaction,
+    ) -> Result<(), String> {
+        let keys = self
+            .validator_keys
+            .as_ref()
+            .ok_or("no validator keys on this node")?;
+        if tx.from != keys.address() {
+            return Err("the transaction names another sender".into());
+        }
+        tx.sign(&keys.sig_key);
+        Ok(())
+    }
+    fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
+        let chain = self.lane_b_hcle.as_ref()?;
+        if Some(*chain.member()) != self.lane_b_member() {
+            return None;
+        }
+        chain.reveal_for(head)
     }
     fn info(&self) -> String {
         format!(
@@ -1694,7 +1931,7 @@ mod tests {
         );
     }
 
-    /// C-12 regression: the `PoS` engine validates `block.epoch == block.index /
+    /// Regression: the `PoS` engine validates `block.epoch == block.index /
     /// Config.epoch_length`, while the chain layer derives epoch boundaries
     /// From `chain_config::epoch_len_for_chain_id`. If the default drifts away
     /// From every real network, a caller that forgets to override it silently
@@ -1770,7 +2007,7 @@ mod tests {
         Executor::apply_transaction(&mut state, &tx).unwrap();
 
         let engine = PoSEngine::new(PoSConfig::default(), None);
-        let threshold = engine.calculate_vrf_threshold_for_round(1000, 1000, 0);
+        let threshold = engine.calculate_threshold_for_round(1000, 1000, 0);
         assert_eq!(threshold, u64::MAX);
     }
 
@@ -1952,6 +2189,28 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_checkpoint_lock_fails_closed_for_fork_choice() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let mut checkpoint = Block::new(10, "checkpoint-parent".into(), vec![]);
+        checkpoint.hash = String::from("canonical-checkpoint");
+        engine
+            .add_checkpoint(&checkpoint, None)
+            .expect("record checkpoint");
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = engine.checkpoints.write().expect("checkpoint lock");
+            panic!("poison checkpoint lock");
+        }));
+        assert!(poisoned.is_err(), "fixture must poison the checkpoint lock");
+
+        let mut fork = Block::new(10, "fork-parent".into(), vec![]);
+        fork.hash = String::from("conflicting-checkpoint");
+        let candidate = [fork];
+        assert!(!engine.chain_honours_checkpoint(&candidate));
+        assert_eq!(engine.fork_choice_score(&candidate), 0);
+    }
+
+    #[test]
     fn empty_validator_set_rejects_unsigned_remote_block() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let state = AccountState::new();
@@ -1993,10 +2252,9 @@ mod tests {
         // Until VRF + BLS + PoP + PQ are present.
         assert!(!engine.is_validator(&alice_addr, &state));
         let validator = state.get_validator_mut(&alice_addr).unwrap();
-        validator.vrf_public_key = vec![1, 2, 3];
         validator.bls_public_key = vec![4, 5, 6];
         validator.pop_signature = vec![7, 8, 9];
-        validator.pq_public_key = vec![10, 11, 12];
+        validator.lane_key = vec![10, 11, 12];
         validator.active = validator.is_consensus_ready();
 
         assert!(engine.is_validator(&alice_addr, &state));
@@ -2010,8 +2268,9 @@ mod tests {
             let previous_hash = chain.last().unwrap().hash.clone();
             let mut block = Block::new_with_chain_id(height, previous_hash, vec![], chain_id);
             block.producer = Some(Address::from([height as u8; 32]));
-            block.vrf_output = vec![height as u8; 32];
-            block.vrf_proof = vec![height as u8; 64];
+            block.domain_digest = vec![height as u8; 32];
+            block.domain_witness = vec![height as u8; 64];
+            block.hcle_reveal = [height as u8; 32];
             block.hash = block.calculate_hash();
             chain.push(block);
         }
@@ -2060,6 +2319,10 @@ mod tests {
         header_variant[1].timestamp = header_variant[1].timestamp.saturating_add(999);
         header_variant[1].tx_root = "grindable transaction ordering".into();
         header_variant[1].hash = "grindable header hash".into();
+        // The election proof fields are the producer's to choose as well;
+        // only the HCLE reveal, fixed by its committed chain, is read.
+        header_variant[1].domain_digest = vec![0xAB; 32];
+        header_variant[1].domain_witness = vec![0xCD; 64];
         assert_eq!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &header_variant)
@@ -2067,11 +2330,11 @@ mod tests {
             baseline
         );
 
-        // The two transcripts below have the same byte-wise XOR (1^2 == 0^3),
-        // But their ordered VRF commitments must produce different randomness.
+        // The two transcripts below have the same byte-wise XOR (1^2 == 4^7),
+        // but their ordered HCLE reveals must produce different randomness.
         let mut same_xor_variant = chain.clone();
-        same_xor_variant[1].vrf_output = vec![0; 32];
-        same_xor_variant[2].vrf_output = vec![3; 32];
+        same_xor_variant[1].hcle_reveal = [4; 32];
+        same_xor_variant[2].hcle_reveal = [7; 32];
         assert_ne!(
             engine
                 .epoch_randomness_from_chain(chain_id, 2, &same_xor_variant)
@@ -2098,7 +2361,7 @@ mod tests {
 
         let mut recent_epoch_variant = chain.clone();
         for block in &mut recent_epoch_variant[4..8] {
-            block.vrf_output.fill(0xEE);
+            block.hcle_reveal = [0xEE; 32];
             block.hash = format!("alternate-recent-epoch-{}", block.index);
         }
         assert_eq!(
@@ -2129,12 +2392,12 @@ mod tests {
     /// guaranteed a block in every slot (up to 17x its stake share). The round
     /// term still re-rolls the seed; it no longer widens the bar.
     #[test]
-    fn pos_vrf_threshold_is_round_independent() {
+    fn pos_threshold_is_round_independent() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let base = engine.calculate_leadership_threshold(1_000, 4_000);
         for round in [0, 1, 2, MAX_LEADER_ROUNDS] {
             assert_eq!(
-                engine.calculate_vrf_threshold_for_round(1_000, 4_000, round),
+                engine.calculate_threshold_for_round(1_000, 4_000, round),
                 base,
                 "round {round} must not widen the election threshold"
             );
@@ -2189,5 +2452,129 @@ mod tests {
             other_parent.signature.clone().unwrap(),
         );
         assert!(!slashing_evidence_is_valid(&ev_parent));
+    }
+
+    /// The build below waits on a gate the test holds shut: a derivation
+    /// that ran on the caller would never return, and every poll returns at
+    /// once instead. Once the gate opens the result arrives on a later poll.
+    #[test]
+    fn an_off_loop_derivation_never_holds_its_caller_and_hands_over_its_result() {
+        let mut deriving = OffLoopDerivation::<u8, u32>::new();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let asked = std::time::Instant::now();
+        let first = deriving.poll_or_start(1, move || {
+            let _ = gate.recv();
+            Ok(7)
+        });
+        assert_eq!(first, Err(LANE_A_STILL_DERIVING.to_string()));
+        let again = deriving.poll_or_start(1, || Err("a second thread for one key".into()));
+        assert_eq!(again, Err(LANE_A_STILL_DERIVING.to_string()));
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(1),
+            "the caller waited {:?} on a build it does not run",
+            asked.elapsed()
+        );
+        open.send(()).expect("the build thread waits on the gate");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match deriving.poll_or_start(1, || Err("a second thread for one key".into())) {
+                Ok(value) => {
+                    assert_eq!(value, 7);
+                    break;
+                }
+                Err(e) => {
+                    assert_eq!(e, LANE_A_STILL_DERIVING);
+                    assert!(std::time::Instant::now() < deadline, "no result after 30 s");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        assert!(deriving.running.is_none(), "a delivered result is not kept");
+    }
+
+    /// A request for another key abandons the earlier derivation, and a
+    /// failed one is reported once and started again on the next request.
+    #[test]
+    fn an_off_loop_derivation_follows_the_latest_request_and_retries_a_failure() {
+        fn settle(deriving: &mut OffLoopDerivation<u8, u32>, want: u8) -> Result<u32, String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match deriving.poll_or_start(want, || Err("restarted".into())) {
+                    Err(e) if e == LANE_A_STILL_DERIVING => {
+                        assert!(std::time::Instant::now() < deadline, "no result after 30 s");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    done => return done,
+                }
+            }
+        }
+        let mut deriving = OffLoopDerivation::<u8, u32>::new();
+        let (_held, gate) = std::sync::mpsc::channel::<()>();
+        let _ = deriving.poll_or_start(1, move || {
+            let _ = gate.recv();
+            Ok(1)
+        });
+        let _ = deriving.poll_or_start(2, || Ok(2));
+        assert_eq!(settle(&mut deriving, 2), Ok(2));
+        let _ = deriving.poll_or_start(3, || Err("no lane seed".into()));
+        assert_eq!(settle(&mut deriving, 3), Err("no lane seed".into()));
+        let _ = deriving.poll_or_start(3, || Ok(3));
+        assert_eq!(settle(&mut deriving, 3), Ok(3));
+    }
+
+    /// The production row (testnet and mainnet) is the one derived off the
+    /// event loop; the sixteen-key test row of every other chain is
+    /// derived in place, so a devnet signs at its first checkpoint.
+    #[test]
+    fn the_production_lane_a_row_is_derived_off_the_event_loop() {
+        use crate::consensus::ldf::sig::BpqsRow;
+        use crate::core::chain_config::Network;
+        for network in [Network::Testnet, Network::Mainnet] {
+            let chain_id = network.chain_id().value();
+            assert_eq!(LaneAWant::Canonical(chain_id).row(), BpqsRow::L5);
+            assert_eq!(
+                LaneAWant::Era {
+                    chain_id,
+                    era_start: 1 << 16
+                }
+                .row(),
+                BpqsRow::L5
+            );
+        }
+        let devnet = Network::Devnet.chain_id().value();
+        assert_eq!(LaneAWant::Canonical(devnet).row(), BpqsRow::TestFast);
+    }
+
+    /// A testnet validator pointing its signer at the key the chain holds
+    /// for it is answered at once while that signer is derived. This is
+    /// the path the first checkpoint takes (`prepare_lane_a`): it derived a
+    /// `2^16`-key tree in place, about 20 seconds on one idle core, with
+    /// the chain locked. The test starts one derivation thread and leaves
+    /// it to run out.
+    #[test]
+    fn a_testnet_lane_a_signer_is_never_derived_on_the_caller() {
+        use crate::consensus::ldf::sig::{BpqsRow, LaneKey};
+        let engine = PoSEngine::new(
+            PoSConfig::default(),
+            Some(ValidatorKeys::generate().unwrap()),
+        );
+        let registered = LaneKey::Bpqs {
+            row: BpqsRow::L5,
+            root: [3; 32],
+            window: 5,
+            era_start: 0,
+        };
+        let asked = std::time::Instant::now();
+        for _ in 0..3 {
+            assert_eq!(
+                engine.sync_lane_a(&registered, None),
+                Err(LANE_A_STILL_DERIVING.to_string())
+            );
+        }
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(2),
+            "the caller waited {:?} for a lane A tree",
+            asked.elapsed()
+        );
     }
 }

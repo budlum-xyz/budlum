@@ -32,8 +32,10 @@ required for a complete service restore, not just a database integrity check.
 
 The local testnet's `ceremony` volume is also outside every database backup.
 Preserve its genesis and all eight validator key, P2P identity and bootnode
-files together with `faucet.seed`: replacing the seed loses control of the
-community allocation. Do not rerun key generation or assemble a new genesis
+files, and the faucet volume with its `faucet.key`: replacing that key loses
+control of the community allocation, and restoring an older copy of it would
+sign again with leaves the faucet already spent, so restore only the newest
+copy. Do not rerun key generation or assemble a new genesis
 against restored validator databases. Keep an encrypted, access-controlled
 copy of the secret files separate from the public genesis and records.
 

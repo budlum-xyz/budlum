@@ -1,4 +1,4 @@
-//! WIRING: unwired - standalone single-node `BudAir` `AggMerge` prover and
+//! WIRING: library - standalone single-node `BudAir` `AggMerge` prover and
 //! verifier; production `StarkBackend` batches recursive fold verification
 //! through `AggFoldAir` while `benches/agg_phase3_stark` and
 //! `src/aggregation/tests/phase3` exercise single-node `BudAir` merge proofs.

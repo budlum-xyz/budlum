@@ -8,10 +8,14 @@
 #
 #   docker compose -f ops/testnet-local.yml up -d --build
 #
-# The `ceremony` service runs once: eight `bud validator init` records and
-# eight P2P identities, one `budlum-faucet keygen`, and `bud genesis assemble`
-# with the faucet as the community destination. Each of four containers runs
-# two seats, so all eight genesis seats are online and no quorum is reduced.
+# The `ceremony` service runs once: eight `bud validator init` records,
+# eight work-lane members (`bud wallet create` + `bud work init`), eight P2P
+# identities, one `budlum-faucet keygen`, and `bud genesis assemble` with the
+# faucet as the community destination. The genesis seats both lanes of
+# dual-lane finality (eight lane A validators, eight lane B members) and
+# registers the PoW, BFT and PoA echo domains with stand-in sets. Each of
+# four containers runs two seats, each seat one validator and one work
+# member, so all sixteen lane seats are online and no quorum is reduced.
 # The other destinations are local stand-ins. Keys stay in the ceremony volume.
 #
 # Published on loopback only: RPC 28545 (no API key), faucet 28600,
@@ -24,6 +28,10 @@ x-node: &node
   image: budlum-core:testnet-local
   environment:
     - RUST_LOG=info
+    # The validator and work-lane key files are sealed with this password;
+    # the testnet node refuses an unsealed one. Throwaway value; this stack
+    # is loopback-only.
+    - BUDLUM_KEY_PASSWORD=rehearsal-only-password
   networks:
     - testnet-local
   restart: unless-stopped
@@ -34,11 +42,15 @@ services:
     container_name: testnet-ceremony
     volumes:
       - ceremony:/home/budlum/ceremony
+      # The faucet key is created straight into the faucet's own volume: it
+      # holds the device's leaf counter, so exactly one copy may exist.
+      - faucet_data:/home/budlum/data
     environment:
       - RUST_LOG=info
       # The ceremony seals the rehearsal wallets, so it needs the password the
       # scenarios sign with. Throwaway value; this stack is loopback-only.
       - BUD_WALLET_PASSWORD=rehearsal-only-password
+      - BUDLUM_KEY_PASSWORD=rehearsal-only-password
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -46,18 +58,29 @@ services:
         umask 077
         dir=/home/budlum/ceremony
         [ -f "$$dir/genesis.json" ] && exit 0
-        mkdir -p "$$dir/operators"
+        mkdir -p "$$dir/operators" "$$dir/work"
         # Eight full-validator records go into the ceremony.
         for i in 1 2 3 4 5 6 7 8; do
           bud validator init --chain-id 45261 --moniker "validator$$i" \
             --key-file "$$dir/validator$$i.key" --record-out "$$dir/operators/validator$$i.json"
+        done
+        # Eight work-lane members (lane B): a wallet for each member account
+        # and the LMS key its seat locks and attests with.
+        for i in 1 2 3 4 5 6 7 8; do
+          member=$$(bud wallet create --key-file "$$dir/work$$i.wallet" | sed -n 's/^address: 0x//p')
+          bud work init --member "$$member" --moniker "work$$i" \
+            --key-file "$$dir/work$$i.key" --record-out "$$dir/work/work$$i.json"
         done
         for i in 1 2 3 4 5 6 7 8; do
           if [ "$$i" -le 4 ]; then host="validator$$i"; port=5001; else host="validator$$(($$i - 4))"; port=5002; fi
           bud node identity --identity-file "$$dir/validator$$i.p2p" --host "$$host" --port "$$port" \
             | sed -n 's/^bootnode (config \[p2p\] bootnodes): "\(.*\)"$$/\1/p' > "$$dir/validator$$i.bootnode"
         done
-        faucet=$$(budlum-faucet keygen --out "$$dir/faucet.seed" | sed -n 's/^faucet address: 0x//p')
+        if [ -f /home/budlum/data/faucet.key ]; then
+          faucet=$$(sed -n 's/.*"address": *"\([0-9a-f]*\)".*/\1/p' /home/budlum/data/faucet.key)
+        else
+          faucet=$$(budlum-faucet keygen --out /home/budlum/data/faucet.key | sed -n 's/^faucet address: 0x//p')
+        fi
         # The scenarios sign with these. They are ceremony output because a
         # `.bud` name is created by a primary seller settling a Primary offer,
         # and the seller list is a hashed genesis field: an address created
@@ -75,6 +98,15 @@ services:
           --team 5353535353535353535353535353535353535353535353535353535353535353 \
           --burn-reserve 5454545454545454545454545454545454545454545454545454545454545454 \
           --bns-primary-seller "$$alice" \
+          --work-members "$$dir/work" \
+          --poa-authority 6161616161616161616161616161616161616161616161616161616161616161 \
+          --poa-authority 6262626262626262626262626262626262626262626262626262626262626262 \
+          --poa-authority 6363636363636363636363636363636363636363636363636363636363636363 \
+          --poa-authority 6464646464646464646464646464646464646464646464646464646464646464 \
+          --bft-validator 7171717171717171717171717171717171717171717171717171717171717171 \
+          --bft-validator 7272727272727272727272727272727272727272727272727272727272727272 \
+          --bft-validator 7373737373737373737373737373737373737373737373737373737373737373 \
+          --bft-validator 7474747474747474747474747474747474747474747474747474747474747474 \
           --out "$$dir/genesis.tmp"
         mv "$$dir/genesis.tmp" "$$dir/genesis.json"
     restart: "no"
@@ -99,6 +131,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -121,6 +159,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -145,6 +189,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -169,6 +219,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -216,13 +272,17 @@ services:
     ports:
       - "127.0.0.1:28600:18600"
     volumes:
-      - ceremony:/home/budlum/ceremony:ro
       - faucet_data:/home/budlum/data
+    environment:
+      - RUST_LOG=info
+      # The faucet key file is sealed with the rehearsal wallet password.
+      # Throwaway value; this stack is loopback-only.
+      - BUD_WALLET_PASSWORD=rehearsal-only-password
     entrypoint: ["budlum-faucet"]
     command:
       - "serve"
       - "--rpc-url=http://rpc:8545"
-      - "--key-file=/home/budlum/ceremony/faucet.seed"
+      - "--key-file=/home/budlum/data/faucet.key"
       - "--state-file=/home/budlum/data/faucet-state.json"
       - "--listen=0.0.0.0:18600"
       # Local rehearsal only; Docker's NAT can make clients share one IP.

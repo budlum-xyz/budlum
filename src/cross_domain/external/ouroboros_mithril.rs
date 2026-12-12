@@ -2,11 +2,13 @@
 //! finality is a stake lottery plus a threshold certificate, and whose
 //! certificate is what a light client can actually check.
 //!
-//! WIRING: unwired - this adapter is admitted by `super::selftest::admit` and
-//!   reached through `super::registry::ExternalDomainRegistry` once a
-//!   registration names `ouroboros_mithril::praos_adapter_id`; the dispatch
-//!   table that maps an incoming envelope to an adapter is `super::intake`'s,
-//!   and the entry there lands with the registry's Cardano domain record.
+//! WIRING: live - `super::intake::AdapterSpec::OuroborosMithril` carries a
+//!   [`PinnedPraosEpochs`] and builds this adapter from it; the intake admits
+//!   it through `super::selftest::admit` and the registry records the domain.
+//!   Every epoch the spec carries must equal the stake distribution a
+//!   `PinExternalAnchor` vote installed for that network and epoch
+//!   (`IntakeState::pinned_ouroboros_epoch`): a registrant that could bring
+//!   its own table would be choosing the quorum its certificates must clear.
 //!
 //! # The two layers, and why both are here
 //!
@@ -210,6 +212,22 @@ impl EpochStake {
         Ok(total)
     }
 
+    /// Whether this distribution can certify anything: at least one signer,
+    /// and a total that sums without overflow to more than zero.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the defect.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        if self.signers.is_empty() {
+            return Err(rule(format!("epoch {} has no signers", self.epoch)));
+        }
+        if self.total()? == 0 {
+            return Err(rule(format!("epoch {} has no stake", self.epoch)));
+        }
+        Ok(())
+    }
+
     /// The stake a key holds, or `None` when the key is not registered.
     #[must_use]
     pub fn stake_of(&self, public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> Option<u128> {
@@ -217,6 +235,31 @@ impl EpochStake {
             .iter()
             .find(|signer| &signer.public_key == public_key)
             .map(|signer| signer.stake)
+    }
+}
+
+/// The governance pin of a Cardano domain: the chain it names and the stake
+/// distribution of every epoch it may certify.
+///
+/// This is what `AdapterSpec::OuroborosMithril` carries. The adapter reads
+/// stake only from here, never from the evidence, and an epoch that is not
+/// listed has no threshold to certify against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPraosEpochs {
+    /// The Cardano network magic the certificates are bound to.
+    pub chain_id: u64,
+    /// One pinned stake distribution per epoch.
+    pub epochs: Vec<EpochStake>,
+}
+
+impl PinnedPraosEpochs {
+    /// Build the adapter this pin describes for `network`.
+    #[must_use]
+    pub fn build_adapter(&self, network: &str) -> OuroborosMithrilAdapter {
+        self.epochs.iter().cloned().fold(
+            OuroborosMithrilAdapter::new(network, self.chain_id),
+            OuroborosMithrilAdapter::with_epoch_stake,
+        )
     }
 }
 
@@ -574,8 +617,8 @@ impl OuroborosMithrilAdapter {
 
     /// Pin one epoch's stake distribution.
     ///
-    /// WIRING: the registration reads the epoch table from the domain record it
-    /// pins; no production line builds an `EpochStake` yet.
+    /// WIRING: [`PinnedPraosEpochs::build_adapter`] calls this for every epoch
+    /// an `AdapterSpec::OuroborosMithril` registration pins.
     #[must_use]
     pub fn with_epoch_stake(mut self, epoch: EpochStake) -> Self {
         self.epochs.push(epoch);
@@ -595,6 +638,21 @@ impl OuroborosMithrilAdapter {
     #[must_use]
     pub fn network(&self) -> &str {
         &self.network
+    }
+
+    /// Whether the pinned epoch table is a usable trust anchor: at least one
+    /// epoch, no epoch listed twice, and every epoch carrying a non-empty
+    /// signer set with a positive, non-overflowing total stake. One bad
+    /// epoch spoils the whole pin rather than being skipped, so a
+    /// half-malformed registration cannot pass as anchored.
+    fn epoch_table_is_well_formed(&self) -> bool {
+        if self.epochs.is_empty() {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.epochs
+            .iter()
+            .all(|entry| seen.insert(entry.epoch) && entry.validate().is_ok())
     }
 
     /// The pinned stake distribution for `epoch`.
@@ -644,6 +702,14 @@ impl OuroborosMithrilAdapter {
             return Err(AdapterError::UnsupportedEvidenceVersion {
                 version: evidence.evidence_version,
                 accepted: EVIDENCE_VERSION.to_string(),
+            });
+        }
+        // Refuse before decoding untrusted bytes when no usable stake table
+        // is pinned: there is nothing to certify against.
+        if !self.epoch_table_is_well_formed() {
+            return Err(AdapterError::Unavailable {
+                reason: "no well-formed Praos epoch stake table is pinned for this Cardano domain"
+                    .into(),
             });
         }
         if policy.min_depth > self.descriptor.required_depth {
@@ -870,7 +936,7 @@ impl ExternalFinalityAdapter for OuroborosMithrilAdapter {
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
-        self.epochs.iter().any(|e| !e.signers.is_empty())
+        self.epoch_table_is_well_formed()
     }
 
     fn verify(
@@ -1047,13 +1113,13 @@ fn rule(reason: impl Into<String>) -> AdapterError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
 
-    const CHAIN_ID: u64 = 7_645_382;
-    const NETWORK: &str = "cardano-mainnet";
-    const EPOCH: u64 = 512;
+    pub(crate) const CHAIN_ID: u64 = 7_645_382;
+    pub(crate) const NETWORK: &str = "cardano-mainnet";
+    pub(crate) const EPOCH: u64 = 512;
     const HEIGHT: u64 = 11_204_889;
     const STATE_ROOT: [u8; 32] = [0x51; 32];
 
@@ -1067,7 +1133,7 @@ mod tests {
 
     /// Six signers holding equal stake: no single one is anywhere near the
     /// two-thirds threshold, which is the shape a whale attack needs.
-    fn stake_distribution(epoch: u64) -> EpochStake {
+    pub(crate) fn stake_distribution(epoch: u64) -> EpochStake {
         EpochStake {
             epoch,
             signers: (1u8..=6)
@@ -1088,7 +1154,7 @@ mod tests {
 
     /// A certificate signed by four of six equal signers: two thirds of the
     /// stake, 4e18 of 6e18.
-    fn golden_evidence() -> RawConsensusEvidence {
+    pub(crate) fn golden_evidence() -> RawConsensusEvidence {
         let message = mithril_certificate_message(EPOCH, HEIGHT, &STATE_ROOT);
         let signatures = (1u8..=4)
             .map(|seed| sign_certificate(seed, &message))
@@ -1186,6 +1252,83 @@ mod tests {
         );
     }
 
+    /// The governance pin a registration carries builds the same adapter
+    /// as pinning each epoch by hand: the golden certificate verifies, and a
+    /// pin that names no epoch certifies nothing.
+    #[test]
+    fn a_registration_pin_builds_an_adapter_that_verifies_its_epoch() {
+        let evidence = golden_evidence();
+        let pin = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH)],
+        };
+        let adapter = pin.build_adapter(NETWORK);
+        assert!(adapter.has_pinned_trust_anchor());
+        assert!(adapter.epoch_stake(EPOCH).is_some());
+        assert!(adapter.verify(&evidence, &policy()).is_ok());
+
+        let empty = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: Vec::new(),
+        }
+        .build_adapter(NETWORK);
+        assert!(!empty.has_pinned_trust_anchor());
+        assert!(empty.verify(&evidence, &policy()).is_err());
+    }
+
+    /// A pin whose epoch table is partly malformed is not a trust anchor:
+    /// an epoch with no signers or an epoch listed twice spoils the whole
+    /// pin, and the adapter refuses as unavailable before decoding evidence.
+    #[test]
+    fn a_partly_malformed_epoch_table_is_not_a_trust_anchor() {
+        let evidence = golden_evidence();
+        let unpinned = OuroborosMithrilAdapter::new(NETWORK, CHAIN_ID);
+        assert!(!unpinned.has_pinned_trust_anchor());
+        assert!(matches!(
+            unpinned.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
+
+        let with_empty_epoch = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![
+                stake_distribution(EPOCH),
+                EpochStake {
+                    epoch: EPOCH + 1,
+                    signers: Vec::new(),
+                },
+            ],
+        }
+        .build_adapter(NETWORK);
+        assert!(!with_empty_epoch.has_pinned_trust_anchor());
+        assert!(matches!(
+            with_empty_epoch.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
+
+        let mut zero_stake = stake_distribution(EPOCH + 1);
+        for signer in &mut zero_stake.signers {
+            signer.stake = 0;
+        }
+        let with_zero_stake = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH), zero_stake],
+        }
+        .build_adapter(NETWORK);
+        assert!(!with_zero_stake.has_pinned_trust_anchor());
+
+        let duplicated = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH), stake_distribution(EPOCH)],
+        }
+        .build_adapter(NETWORK);
+        assert!(!duplicated.has_pinned_trust_anchor());
+        assert!(matches!(
+            duplicated.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
+    }
+
     #[test]
     fn a_golden_certificate_attests_the_stake_that_signed_it() {
         let evidence = golden_evidence();
@@ -1194,6 +1337,11 @@ mod tests {
             .verify(&evidence, &policy())
             .expect("golden verifies");
         assert_eq!(attestation.height, HEIGHT);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &attestation,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(attestation.state_root, STATE_ROOT);
         assert_eq!(attestation.finalized_at, EPOCH);
         assert_eq!(attestation.time_unit, TimeUnit::Epoch);

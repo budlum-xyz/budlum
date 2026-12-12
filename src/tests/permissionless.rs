@@ -371,12 +371,8 @@ fn unstake_tx(from: Address, amount: u64, nonce: u64) -> Transaction {
 /// Parameter, not a compile-time constant.
 ///
 /// `unbonding_epochs` is in `GOVERNANCE_PARAMETER_WHITELIST` and
-/// `RegistryParams::validate` bounds it to `1..=100_000`, so a vote to lengthen
-/// The window is a legitimate, accepted governance action. The executor read
-/// `core::account::UNBONDING_EPOCHS` (7) instead, so the vote changed the
-/// Registry's stored parameter and changed nothing about when stake actually
-/// Came back. Canary: pin the executor back to the constant and this fails
-/// With `release_epoch == 5 + 7` instead of `5 + 40`.
+/// `RegistryParams::validate` bounds it, so a vote to lengthen the window is a
+/// legitimate governance action; the release must follow the stored value.
 #[test]
 fn unstake_release_epoch_follows_the_governance_parameter() {
     use crate::registry::RegistryParams;
@@ -384,19 +380,18 @@ fn unstake_release_epoch_follows_the_governance_parameter() {
     let staker = addr(0x51);
     let mut state = funded_state(staker, 1_000_000);
 
-    // A window deliberately different from `UNBONDING_EPOCHS` (7) so the two
-    // Sources cannot be confused for each other.
-    let window = 40;
+    // A window different from the default so the two cannot be confused.
+    let window = 400;
     assert_ne!(
         window,
-        crate::core::account::UNBONDING_EPOCHS,
-        "the test window must differ from the constant or it proves nothing"
+        RegistryParams::default().unbonding_epochs,
+        "the test window must differ from the default or it proves nothing"
     );
     let params = RegistryParams {
         unbonding_epochs: window,
         ..RegistryParams::default()
     };
-    params.validate().expect("40 epochs is inside the bounds");
+    params.validate().expect("400 epochs is inside the bounds");
     state.registry.set_params(params);
 
     let amount = state.registry.params().min_stake + 500;
@@ -413,15 +408,12 @@ fn unstake_release_epoch_follows_the_governance_parameter() {
     assert_eq!(
         entry.release_epoch,
         5 + window,
-        "release epoch must use the governance window, not UNBONDING_EPOCHS"
+        "release epoch must use the governance window"
     );
 }
 
 /// The RoleId(8) bond must unbond on the same governance window as every other
-/// Role. `begin_ai_operator_unbonding` called `begin_unbonding_with_delay`
-/// With the hard-coded constant, so a governance vote moved every role's window
-/// Except this one. Canary: restore the `_with_delay(.., UNBONDING_EPOCHS)`
-/// Call and this fails with `7` instead of the configured window.
+/// role.
 #[test]
 fn ai_operator_unbonding_follows_the_governance_parameter() {
     use crate::registry::RegistryParams;
@@ -429,13 +421,13 @@ fn ai_operator_unbonding_follows_the_governance_parameter() {
     let operator = addr(0x52);
     let mut state = funded_state(operator, 1_000_000);
 
-    let window = 33;
-    assert_ne!(window, crate::core::account::UNBONDING_EPOCHS);
+    let window = 333;
+    assert_ne!(window, RegistryParams::default().unbonding_epochs);
     let params = RegistryParams {
         unbonding_epochs: window,
         ..RegistryParams::default()
     };
-    params.validate().expect("33 epochs is inside the bounds");
+    params.validate().expect("333 epochs is inside the bounds");
     state.registry.set_params(params);
 
     let bond = state.required_ai_bond(crate::core::transaction::DEFAULT_CHAIN_ID);
@@ -588,20 +580,24 @@ fn a_relayer_bond_can_be_unbonded_and_withdrawn() {
     assert!(state.registry.get(&relayer, roles::RELAYER).is_none());
 }
 
-/// The same exit must exist for `PROVER` and `STORAGE_OPERATOR`, which are debited
-/// By the same one-way pattern.
+/// The same exit must exist for `PROVER`, which is debited by the same
+/// one-way pattern, and for a bond recorded under a retired role id before
+/// its role was removed: retiring a role must not confiscate the bond.
 #[test]
-fn prover_and_storage_operator_bonds_can_also_be_withdrawn() {
-    for (role, bond_amount) in [
-        (roles::PROVER, 1_500u64),
-        (roles::STORAGE_OPERATOR, 3_000u64),
-    ] {
+fn prover_and_retired_role_bonds_can_also_be_withdrawn() {
+    let retired = roles::RETIRED[0];
+    for (role, bond_amount) in [(roles::PROVER, 1_500u64), (retired, 3_000u64)] {
         let account = addr(0x62);
         let mut state = funded_state(account, 10_000);
         if role == roles::PROVER {
             state.bond_prover(&account, bond_amount).unwrap();
         } else {
-            state.bond_storage_operator(&account, bond_amount).unwrap();
+            // The shape a pre-removal bond left in state: debited, registered.
+            state.get_or_create(&account).balance -= bond_amount;
+            state
+                .registry
+                .register(account, role, bond_amount, 0)
+                .unwrap();
         }
         assert_eq!(state.get_balance(&account), 10_000 - bond_amount);
 
@@ -857,15 +853,16 @@ fn consensus_key_registration(
     let bls = keys.bls_key.as_ref().expect("BLS key");
     crate::core::transaction::ConsensusKeyRegistration {
         scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-        vrf_public_key: keys.vrf_key.public.to_bytes().to_vec(),
         bls_public_key: bls.public_key.clone(),
         pop_signature: bls.generate_pop(chain_id, address),
-        pq_public_key: keys
-            .pq_key
-            .as_ref()
-            .expect("PQ key")
-            .public_key_bytes()
-            .to_vec(),
+        lane_key: keys
+            .lane_key_bytes(chain_id)
+            .expect("the fixture has a lane key"),
+        hcle_commitment: keys
+            .hcle_chain(chain_id)
+            .expect("the fixture has a lane seed")
+            .commitment(),
+        hcle_length: crate::consensus::hash_chain_election::chain_length_for_network(chain_id),
     }
 }
 
@@ -902,15 +899,18 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     let registered = state.get_validator(&validator).unwrap();
     assert!(registered.active);
     assert!(registered.verify_pop_is_valid(Network::Devnet.chain_id().value()));
-    assert_eq!(
-        registered.vrf_public_key.as_slice(),
-        keys.vrf_key.public.to_bytes().as_slice(),
+    assert!(
+        registered.hcle.is_some(),
+        "the registration schedules the lane A HCLE chain"
     );
     assert_eq!(state.get_nonce(&validator), 1);
 
     let hash_before = state.consensus_validator_set_hash(45262).unwrap();
-    let alternate_vrf = ValidatorKeys::generate().unwrap().vrf_key.public.to_bytes();
-    state.get_validator_mut(&validator).unwrap().vrf_public_key = alternate_vrf.to_vec();
+    let alternate_lane = ValidatorKeys::generate()
+        .unwrap()
+        .lane_key_bytes(45262)
+        .expect("generated keys carry a lane seed");
+    state.get_validator_mut(&validator).unwrap().lane_key = alternate_lane;
     let hash_after = state.consensus_validator_set_hash(45262).unwrap();
     assert_ne!(hash_before, hash_after);
 }
@@ -982,7 +982,7 @@ fn validator_onboarding_e2e_stake_register_produce() {
     let tx = signed_stake_tx(&keypair, stake_amount, 0, bc.chain_id, fee);
     bc.add_transaction(tx).expect("stake tx must enter mempool");
 
-    let (block, _) = bc
+    let block = bc
         .produce_block(staker)
         .expect("new staker must be able to produce after onboarding stake");
     assert_eq!(block.producer, Some(staker));
@@ -1004,7 +1004,7 @@ fn validator_onboarding_e2e_stake_register_produce() {
     assert!(reg.is_active());
 
     // Second block production: already-onboarded validator keeps producing.
-    let (block2, _) = bc
+    let block2 = bc
         .produce_block(staker)
         .expect("active validator continues producing");
     assert_eq!(block2.producer, Some(staker));
@@ -1065,18 +1065,6 @@ fn onboarding_rejects_below_floor_as_active() {
 }
 
 #[test]
-fn storage_operator_active_members() {
-    let mut reg = PermissionlessRegistry::new();
-    let op = addr(0x55);
-    let floor = reg.params().min_stake;
-    reg.register_storage_operator(op, floor, 0).unwrap();
-    let active = reg.active_members(roles::STORAGE_OPERATOR);
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].account, op);
-    assert!(reg.is_active(&op, roles::STORAGE_OPERATOR));
-}
-
-#[test]
 fn validator_onboarding_e2e_multi_validator_parallel() {
     // Q9 add_more (10-question survey): additional E2E for parallel onboarding
     // Two validators stake at same epoch, both become active, both produce blocks
@@ -1105,7 +1093,7 @@ fn validator_onboarding_e2e_multi_validator_parallel() {
     bc.add_transaction(tx2)
         .expect("staker2 stake enters mempool");
 
-    let (block, _) = bc.produce_block(staker1).unwrap();
+    let block = bc.produce_block(staker1).unwrap();
     assert!(block.index >= 1);
     assert!(bc.state.registry.is_active(&staker1, roles::VALIDATOR));
     assert!(bc.state.registry.is_active(&staker2, roles::VALIDATOR));

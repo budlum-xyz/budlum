@@ -1,6 +1,6 @@
 //! Pollen sells permission. B.U.D. serves bytes. They were built separately
 //! and nothing joined them, so the same object could be listed for sale here
-//! and fetched from storage by anyone who knew its `manifest_id`, with the
+//! and fetched from storage by anyone who knew its content id, with the
 //! second path asking no questions.
 //!
 //! Ported from `scripts/check-paid-content-cannot-be-read-for-free.sh`.
@@ -18,7 +18,7 @@
 //! 5. The declaration path actually calls `check_content_may_be_public`.
 //! 6. Every RPC endpoint that publishes a shard id asks Pollen first.
 //! 7. The AI runtime cannot reach storage bytes except through Pollen.
-//! 8. The gateway asks Pollen before it serves or renders a name.
+//! 8. The gateway asks Pollen before it serves a name.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -191,15 +191,43 @@ fn unguarded_endpoints(src: &str) -> Vec<String> {
     out
 }
 
+/// The calls that hand out stored object bytes or the records that locate
+/// them: the chain's object record and name resolution, the RPC paid path,
+/// the network symbol fetch, every `view_*` decoder and every opener of a
+/// sealed object.
+///
+/// The names are whole calls, not the `bud` prefix: `bud_vm` and `bud_isa`
+/// are the proof VM, a gas `budget` is arithmetic, and a type imported from
+/// `crate::bud` (a manifest, an object key) carries no bytes.
+const STORAGE_READS: &[&str] = &[
+    "bud_object_record",
+    "bns_resolve_content",
+    "paid_public_content",
+    "fetch_symbol_bundle",
+    "view_from_network",
+    "view_public",
+    "view_sealed",
+    "view_derived",
+    "view_volume_bytes",
+    "view_volume_member",
+    "view_stream",
+    "open_view_stream",
+    "open_view_derived",
+    "open_sealed_object",
+    "open_sealed_chunk",
+    "open_released",
+    "decode_bud_paid_content",
+];
+
 fn line_reaches_storage(line: &str) -> bool {
-    [
-        "get_storage_manifest",
-        "storage_registry",
-        "reconstruct_object",
-        "deals_by_shard",
-    ]
-    .iter()
-    .any(|n| line.contains(n))
+    STORAGE_READS.iter().any(|name| {
+        line.match_indices(name).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + name.len()..].chars().next();
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            !before.is_some_and(ident) && !after.is_some_and(ident)
+        })
+    })
 }
 
 fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -236,7 +264,9 @@ fn ai_storage_reach(dir: &Path) -> Vec<String> {
         }
         // A mention in a comment does not make the file go through Pollen.
         let lower = strip_line_comments(&text).to_lowercase();
-        let mentions_pollen = lower.contains("pollen") || lower.contains("authorize_content_read");
+        let mentions_pollen = lower.contains("pollen")
+            || lower.contains("data_market")
+            || lower.contains("authorize_content_read");
         if mentions_pollen {
             continue;
         }
@@ -258,9 +288,9 @@ fn gateway_guard_calls(text: &str) -> usize {
         .count()
 }
 
-/// The gateway has two serving paths (raw fetch and render). Both must call
-/// the guard, and the guard must consult Pollen.
-const GATEWAY_MIN_GUARD_CALLS: usize = 2;
+/// The gateway serves a name through one path, the B.U.D. view fetch. It
+/// must call the guard, and the guard must consult Pollen.
+const GATEWAY_MIN_GUARD_CALLS: usize = 1;
 
 /// `grep -c 'check_content_may_be_public'` over the file with comments
 /// stripped; `0` when the file is absent.
@@ -330,8 +360,8 @@ fn check_rpc_endpoints(root: &Path) -> Result<(), String> {
 /// map from its root, an uncalled refusal, an unguarded shard-id endpoint,
 /// or an AI path reaching storage directly.
 pub fn run(root: &Path) -> Result<String, String> {
-    let gate = root.join("src/pollen/content_gate.rs");
-    let offers = root.join("src/pollen/offers.rs");
+    let gate = root.join("src/data_market/content_gate.rs");
+    let offers = root.join("src/data_market/offers.rs");
     if !gate.is_file() {
         return Err(format!("FAIL: missing {}", gate.display()));
     }
@@ -393,8 +423,8 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     // 5. The declaration path actually calls the refusal. Registration is the
-    //    in-block `StorageTx::RegisterManifest` door.
-    let door = root.join("src/domain/storage_tx.rs");
+    //    in-block B.U.D. `RegisterObject` door in the executor.
+    let door = root.join("src/execution/executor.rs");
     if declaration_call_count(&door) == 0 {
         return Err(String::from(
             "FAIL: nothing calls check_content_may_be_public on the declaration \
@@ -421,7 +451,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     // 8. The gateway serves names only after the Pollen guard.
-    let gateway = root.join("src/storage/content_gateway.rs");
+    let gateway = root.join("src/rpc/server.rs");
     let gateway_src = std::fs::read_to_string(&gateway).map_err(|e| {
         format!(
             "FAIL: cannot read {}: {e}; the gateway read path is outside the gate",
@@ -466,13 +496,16 @@ const C13: &str = "    fn deal_to_json(d: &Deal) -> Value {\n        json!({ \"s
 const C14: &str = "    fn header_to_json(h: &Header) -> Value {\n        json!({ \"height\": h.height })\n    }\n\n    async fn innocent(&self, id: String) -> Result<Value, E> {\n        Ok(Self::header_to_json(&h))\n    }\n";
 /// A serialiser the gate cannot find: it assumes the worst, it does not go quiet.
 const C15: &str = "    async fn unknown_helper(&self, id: String) -> Result<Value, E> {\n        Ok(Self::mystery_to_json(&x))\n    }\n";
-const AI_REACH: &str = "    let manifest = chain.get_storage_manifest(id).await;\n";
-const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let manifest = chain.get_storage_manifest(id).await;\n";
+const AI_REACH: &str = "    let record = chain.bud_object_record(key).await;\n";
+const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let record = chain.bud_object_record(key).await;\n";
 const AI_CLEAN: &str = "    let out = model.infer(&request.input_ref);\n";
-const UNCALLED: &str = "fn register_manifest(state: &mut AccountState, manifest: &ContentManifest) -> Result<(), E> {\n    manifest.validate_untrusted()?;\n    state.storage_registry.register_manifest_with_source(manifest)\n}\n";
-const GW_UNGUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    // self.refuse_if_pollen_protected(&r).await?;\n    let m = self.chain.get_storage_manifest(cid).await;\n";
-const GW_GUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    self.refuse_if_pollen_protected(&r).await?;\n    self.refuse_if_pollen_protected(&r).await?;\n";
-const CALLED: &str = "if matches!(manifest.encryption, ContentEncryption::Plaintext) {\n    state\n        .marketplace\n        .check_content_may_be_public(&manifest.manifest_id)\n        .map_err(StorageTxError::PaidContentAsPlaintext)?;\n}\n";
+const AI_VM_AND_TYPES: &str = "use bud_isa::{Instruction, Opcode};\nuse crate::bud::seal::SealedObjectManifest;\n    let mut vm = bud_vm::Vm::with_gas_limit(64, 10_000);\n    validate_gas_budget(&spec, 1024)?;\n";
+const AI_VIEW: &str =
+    "    let bytes = crate::bud::pipeline::view_sealed(&record, symbols, &key)?;\n";
+const UNCALLED: &str = "fn register_object(state: &mut AccountState, record: &ObjectRecord) -> Result<(), E> {\n    check_placement(record)?;\n    state.bud.register(record)\n}\n";
+const GW_UNGUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    // self.refuse_if_pollen_protected(&r).await?;\n    let data = self.chain.bns_resolve_content(name).await;\n";
+const GW_GUARDED: &str = "    async fn refuse_if_pollen_protected(&self) {}\n    self.refuse_if_pollen_protected(&r).await?;\n";
+const CALLED: &str = "if record.content_id.kind == ContentIdKind::Public {\n    state\n        .marketplace\n        .check_content_may_be_public(&record.content_id)\n        .map_err(|e| BudlumError::validation(\"bud_refused\", e))?;\n}\n";
 
 /// Write `content` to a temp file under `sub` and return the directory.
 fn temp_file(sub: &str, name: &str, content: &str) -> Result<std::path::PathBuf, String> {
@@ -629,6 +662,27 @@ fn canaries_files(canaries: &mut usize) -> Result<(), String> {
         canaries,
     )?;
 
+    // 14b. The proof VM, a gas budget and a type imported from B.U.D. read no
+    // stored bytes.
+    let dir = temp_file("ai14b", "m.rs", AI_VM_AND_TYPES)?;
+    let reach = ai_storage_reach(&dir.join("ai14b"));
+    let _ = std::fs::remove_dir_all(&dir);
+    expect_bool(
+        reach.is_empty(),
+        "the proof VM, a gas budget or a B.U.D. type was taken for a storage read",
+        canaries,
+    )?;
+
+    // 14c. A sealed view decoded in the AI runtime without the Data Market is caught.
+    let dir = temp_file("ai14c", "m.rs", AI_VIEW)?;
+    let reach = ai_storage_reach(&dir.join("ai14c"));
+    let _ = std::fs::remove_dir_all(&dir);
+    expect_bool(
+        !reach.is_empty(),
+        "a sealed view decoded without the Data Market was not detected",
+        canaries,
+    )?;
+
     // 15. The refusal exists but nothing on the declaration path calls it.
     let dir = temp_file("", "uncalled.rs", UNCALLED)?;
     let count = declaration_call_count(&dir.join("uncalled.rs"));
@@ -656,10 +710,10 @@ fn canaries_files(canaries: &mut usize) -> Result<(), String> {
         canaries,
     )?;
 
-    // 18. A gateway that guards both serving paths passes.
+    // 18. A gateway that guards its serving path passes.
     expect_bool(
         gateway_guard_calls(GW_GUARDED) >= GATEWAY_MIN_GUARD_CALLS,
-        "a gateway guarding both paths was rejected",
+        "a gateway guarding its serving path was rejected",
         canaries,
     )?;
     Ok(())

@@ -12,8 +12,8 @@
 //! ```text
 //! Claim::Prog {
 //!     program_hash: domain_transition_program_hash,
-//!     input_hash:   Poseidon256("BDLM_DOM_TRANS_IN_V1",  domain_id, domain_chain_id, prev_height, prev_state_root),
-//!     output_hash:  Poseidon256("BDLM_DOM_TRANS_OUT_V1", domain_id, domain_chain_id, new_height, parent_block_hash, block_hash, state_root, tx_root, event_root, timestamp_ms),
+//!     input_hash:   PoseidonDigest4("BDLM_DOM_TRANS_IN_V1",  domain_id, domain_chain_id, prev_height, prev_state_root),
+//!     output_hash:  PoseidonDigest4("BDLM_DOM_TRANS_OUT_V1", domain_id, domain_chain_id, new_height, parent_block_hash, block_hash, state_root, tx_root, event_root, timestamp_ms),
 //! }
 //! ```
 //!
@@ -29,7 +29,7 @@
 //! reads finality directly from the verified `Claim::Prog` without re-verifying
 //! the underlying domain transition STARK.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bud_vm::{poseidon4_hash, Vm};
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ use crate::crypto::facts::{AssumptionClass, ObservedScheme};
 use crate::domain::finality_adapter::{
     DomainFinalityAdapter, FinalityError, FinalityProof, FinalityStatus,
 };
-use crate::domain::types::{ConsensusDomain, DomainCommitment, DomainId, Hash32};
+use crate::domain::types::{ConsensusDomain, DomainCommitment, DomainId, DomainStatus, Hash32};
 
 /// Domain tag for the pre-state input commitment of a domain transition claim.
 pub const TAG_DOMAIN_TRANSITION_IN: &[u8] = b"BDLM_DOM_TRANS_IN_V1";
@@ -59,6 +59,11 @@ pub const TAG_DOMAIN_TRANSITION_STEP: &[u8] = b"BDLM_DOM_TRANS_STEP_V1";
 
 /// Number of 32-bit little-endian limbs encoding `timestamp_ms: u128`.
 const TIMESTAMP_LIMBS: usize = 4;
+
+/// The most verified `Claim::Prog` digests the adapter keeps; the oldest is
+/// dropped first. Without a cap every admitted frame grows consensus state
+/// for ever.
+const MAX_VERIFIED_PROG_DIGESTS: usize = 16_384;
 /// Bitmask asserting canonical 32-bit unsigned limbs inside `BudVM`.
 const U32_MASK: u64 = 0xFFFF_FFFF;
 
@@ -426,6 +431,31 @@ pub fn compile_domain_transition(
     })
 }
 
+/// The commitment fields a domain transition must agree with before anything
+/// is proven or finalized: the domain is active, and the commitment names its
+/// consensus kind and validator set and a non-zero block hash distinct from
+/// its parent's.
+fn commitment_shape_refusal(
+    domain: &ConsensusDomain,
+    commitment: &DomainCommitment,
+) -> Option<&'static str> {
+    if domain.status != DomainStatus::Active {
+        return Some("domain is not Active");
+    }
+    if commitment.consensus_kind != domain.kind {
+        return Some("commitment consensus_kind does not match the domain kind");
+    }
+    if commitment.validator_set_hash != domain.validator_set_hash {
+        return Some("commitment validator_set_hash does not match the domain");
+    }
+    if commitment.domain_block_hash == [0u8; 32]
+        || commitment.domain_block_hash == commitment.parent_domain_block_hash
+    {
+        return Some("commitment block hash is zero or equals its parent hash");
+    }
+    None
+}
+
 /// Proves a domain state transition inside `BudVM` (`BudAir`), returning a
 /// [`StarkProofObject`] whose derived claim is `domain_transition_claim(...)`.
 ///
@@ -442,10 +472,13 @@ pub fn prove_domain_transition(
     batch_digest: &Hash32,
     claim_domain: DomainId,
 ) -> Result<StarkProofObject, ProgClaimError> {
-    if compiled.domain_id != domain.id {
+    if compiled.domain_id != domain.id || commitment.domain_id != domain.id {
         return Err(ProgClaimError::InvalidInput(
             "domain id does not match compiled DomainTransitionProgram",
         ));
+    }
+    if let Some(reason) = commitment_shape_refusal(domain, commitment) {
+        return Err(ProgClaimError::InvalidInput(reason));
     }
     if compiled.domain_chain_id != domain.domain_chain_id {
         return Err(ProgClaimError::InvalidInput(
@@ -507,6 +540,10 @@ pub struct ClaimedDomainFinalityAdapter {
     claim_domain: DomainId,
     registered_programs: BTreeMap<DomainId, Hash32>,
     verified_prog_digests: BTreeSet<Hash32>,
+    /// Admission order of `verified_prog_digests`, oldest first, so the cap
+    /// drops the same digest on every node.
+    #[serde(default)]
+    verified_prog_order: VecDeque<Hash32>,
     finalized_tips: BTreeMap<DomainId, (u64, Hash32)>,
     /// Certified `(height, state_root, claim_digest)` per domain backed by a
     /// verified `Claim::Prog` from an accepted `MasterProof`.
@@ -522,6 +559,7 @@ impl ClaimedDomainFinalityAdapter {
             claim_domain,
             registered_programs: BTreeMap::new(),
             verified_prog_digests: BTreeSet::new(),
+            verified_prog_order: VecDeque::new(),
             finalized_tips: BTreeMap::new(),
             certified_commitments: BTreeMap::new(),
         }
@@ -588,15 +626,51 @@ impl ClaimedDomainFinalityAdapter {
     }
 
     /// Registers the canonical state-transition `program_hash` for `domain_id`.
+    /// An all-zero hash names no program and is ignored.
     pub fn register_domain_program(&mut self, domain_id: DomainId, program_hash: Hash32) {
+        if program_hash == [0u8; 32] {
+            return;
+        }
         self.registered_programs.insert(domain_id, program_hash);
     }
 
     /// Pins or advances the known finalized `(height, state_root)` tip for
-    /// `domain_id`. Subsequent [`DomainFinalityAdapter::verify_finality`] calls
+    /// `domain_id`. Subsequent [`DomainFinalityAdapter::verify_finality_in`] calls
     /// require `(prev_height, prev_state_root)` to connect directly to this tip.
+    ///
+    /// A tip never moves back: a lower height, or another root at the same
+    /// height, is ignored, and so is an all-zero root.
     pub fn record_finalized_tip(&mut self, domain_id: DomainId, height: u64, state_root: Hash32) {
+        if state_root == [0u8; 32] {
+            return;
+        }
+        if let Some(&(cur_height, cur_root)) = self.finalized_tips.get(&domain_id) {
+            if height < cur_height || (height == cur_height && state_root != cur_root) {
+                return;
+            }
+        }
         self.finalized_tips.insert(domain_id, (height, state_root));
+    }
+
+    /// Admit one verified digest, dropping the oldest past the cap. A state
+    /// restored without the order list rebuilds it in digest order.
+    fn insert_verified_digest(&mut self, digest: Hash32) -> bool {
+        if self.verified_prog_order.len() != self.verified_prog_digests.len() {
+            self.verified_prog_order = self.verified_prog_digests.iter().copied().collect();
+        }
+        if !self.verified_prog_digests.insert(digest) {
+            return false;
+        }
+        self.verified_prog_order.push_back(digest);
+        while self.verified_prog_digests.len() > MAX_VERIFIED_PROG_DIGESTS {
+            match self.verified_prog_order.pop_front() {
+                Some(evicted) => {
+                    self.verified_prog_digests.remove(&evicted);
+                }
+                None => break,
+            }
+        }
+        true
     }
 
     /// Verify a `FinalityProof::AggregatedProg` against admitted `MasterProof`
@@ -609,6 +683,7 @@ impl ClaimedDomainFinalityAdapter {
     /// rejected; no tip or certification state changes on refusal.
     pub fn verify_and_certify_commitment(
         &mut self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -618,7 +693,7 @@ impl ClaimedDomainFinalityAdapter {
                 "Expected AggregatedProg finality proof".into(),
             ));
         };
-        match self.verify_finality(domain, commitment, proof)? {
+        match self.verify_finality_in(registry, domain, commitment, proof)? {
             FinalityStatus::Finalized => {
                 self.finalized_tips
                     .insert(domain.id, (commitment.domain_height, commitment.state_root));
@@ -665,12 +740,16 @@ impl ClaimedDomainFinalityAdapter {
         &self,
         domain: &ConsensusDomain,
         commitment: Option<&DomainCommitment>,
-        mut base: crate::settlement::universal_finality::FinalityGuarantee,
-    ) -> crate::settlement::universal_finality::FinalityGuarantee {
+        mut base: crate::consensus::universal_finality::FinalityGuarantee,
+    ) -> crate::consensus::universal_finality::FinalityGuarantee {
+        use crate::consensus::universal_finality::{FinalityReversibility, FINALITY_BINDS_ALL};
         use crate::crypto::facts::QuantumClass;
-        use crate::settlement::universal_finality::{FinalityReversibility, FINALITY_BINDS_ALL};
 
-        if let Some(c) = commitment {
+        // Only an active domain, and only a commitment of that domain, can
+        // carry the certified program claim.
+        if let Some(c) =
+            commitment.filter(|c| domain.status == DomainStatus::Active && c.domain_id == domain.id)
+        {
             if self.has_certified_claim(domain.id, c.domain_height, c.state_root) {
                 base.reversibility = FinalityReversibility::CryptographicValidity;
                 base.quantum_posture = QuantumClass::Hash;
@@ -718,9 +797,7 @@ impl ClaimedDomainFinalityAdapter {
         let mut added = 0usize;
         for claim in &frame.claims {
             if matches!(claim, Claim::Prog { .. })
-                && self
-                    .verified_prog_digests
-                    .insert(claim.digest(self.claim_domain))
+                && self.insert_verified_digest(claim.digest(self.claim_domain))
             {
                 added += 1;
             }
@@ -734,8 +811,9 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
         "agg-claimed-program-finality"
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -759,6 +837,10 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
             )));
         }
 
+        if let Some(reason) = commitment_shape_refusal(domain, commitment) {
+            return Ok(FinalityStatus::Rejected(reason.into()));
+        }
+
         if commitment.domain_height <= *prev_height {
             return Ok(FinalityStatus::Rejected(format!(
                 "domain commitment height {} is not strictly above prev_height {}",
@@ -772,6 +854,22 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
                     "AggregatedProg predecessor (height {prev_height}) does not connect to finalized domain tip (height {tip_height})"
                 )));
             }
+        } else {
+            // No adapter tip yet: the predecessor may not sit below what the
+            // domain already committed, and a genesis predecessor must be the
+            // registered genesis root.
+            if *prev_height < domain.last_committed_height {
+                return Ok(FinalityStatus::Rejected(format!(
+                    "AggregatedProg predecessor height {prev_height} is below the domain's committed height {}",
+                    domain.last_committed_height
+                )));
+            }
+            if *prev_height == 0 && *prev_state_root != domain.genesis_state_root {
+                return Ok(FinalityStatus::Rejected(
+                    "AggregatedProg genesis predecessor does not match the domain genesis root"
+                        .into(),
+                ));
+            }
         }
 
         let registered = self.registered_programs.get(&domain.id);
@@ -782,7 +880,7 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
                     "transition program_hash does not match registered domain program".into(),
                 ));
             }
-            if !domain.zk_program_allowlist.is_empty() && !allowlisted {
+            if !allowlisted {
                 return Ok(FinalityStatus::Rejected(
                     "transition program_hash is not in domain.zk_program_allowlist".into(),
                 ));
@@ -823,5 +921,22 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
         } else {
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_program_or_zero_tip_root_is_never_recorded() {
+        let mut adapter = ClaimedDomainFinalityAdapter::new(45_262);
+        adapter.register_domain_program(7, [0u8; 32]);
+        assert!(adapter.registered_programs.get(&7).is_none());
+        adapter.record_finalized_tip(7, 3, [0u8; 32]);
+        assert!(adapter.finalized_tips.get(&7).is_none());
+        adapter.record_finalized_tip(7, 3, [0x11; 32]);
+        adapter.record_finalized_tip(7, 4, [0u8; 32]);
+        assert_eq!(adapter.finalized_tips.get(&7), Some(&(3, [0x11; 32])));
     }
 }

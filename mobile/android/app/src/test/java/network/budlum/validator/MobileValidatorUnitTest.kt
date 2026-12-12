@@ -37,16 +37,16 @@ object MobileValidatorUnitTest {
         }
     }
 
-    private fun newTempBud3Dir(): File {
-        val dir = Files.createTempDirectory("bud3_android_test_").toFile()
+    private fun newTempBudDir(): File {
+        val dir = Files.createTempDirectory("bud_android_test_").toFile()
         dir.deleteOnExit()
-        return File(dir, "bud3")
+        return File(dir, "bud")
     }
 
     // Engine-level tests supply host-measured space separately. The physical
     // sandbox filesystem floor is exercised by the dedicated store regression.
     private fun newTestCustody(): ShareCustodyDirectory =
-        ShareCustodyDirectory(newTempBud3Dir()) { Long.MAX_VALUE }
+        ShareCustodyDirectory(newTempBudDir()) { Long.MAX_VALUE }
 
     fun android_policy_wifi_only_by_default() {
         val policy = Policy()
@@ -94,17 +94,13 @@ object MobileValidatorUnitTest {
 
     fun android_keys_are_keystore_wrapped() {
         val vault = KeystoreKeyVault(JvmMemoryWrappingKeyProvider(strongBoxAvailable = true))
-        val operatorSecret = ByteArray(32) { idx -> (idx + 3).toByte() }
         val blsSecret = ByteArray(32) { idx -> (idx + 9).toByte() }
         val ownerSecret = ByteArray(64) { idx -> (idx + 17).toByte() }
 
-        val opEnvelope = vault.wrapKey(KeyPurpose.OperatorDutyMlDsa65, operatorSecret)
         val blsEnvelope = vault.wrapKey(KeyPurpose.PresenceBls12381, blsSecret)
-        check(opEnvelope.strongBoxBacked && blsEnvelope.strongBoxBacked, "StrongBox preferred")
-        check(!opEnvelope.userAuthenticationRequired, "operator key usable in background WorkManager")
-        check(!opEnvelope.unlockedDeviceRequired, "operator key usable while screen locked")
-        check(!opEnvelope.ciphertextWithTag.contentEquals(operatorSecret), "ciphertext must not equal plaintext")
-        check(vault.unwrapKey(opEnvelope).contentEquals(operatorSecret), "operator key round-trips")
+        check(blsEnvelope.strongBoxBacked, "StrongBox preferred")
+        check(!blsEnvelope.userAuthenticationRequired, "presence key has no owner authorization role")
+        check(!blsEnvelope.ciphertextWithTag.contentEquals(blsSecret), "ciphertext must not equal plaintext")
         check(vault.unwrapKey(blsEnvelope).contentEquals(blsSecret), "BLS key round-trips")
 
         // Even the old public bearer token, a random string, and an empty
@@ -119,7 +115,7 @@ object MobileValidatorUnitTest {
             )
             check(
                 runCatching {
-                    vault.unwrapKey(opEnvelope.copy(purpose = KeyPurpose.OwnerSpendMlDsa87), candidate)
+                    vault.unwrapKey(blsEnvelope.copy(purpose = KeyPurpose.OwnerSpendMlDsa87), candidate)
                 }.exceptionOrNull() is SecurityException,
                 "owner key unwrapping must refuse every caller-controlled string",
             )
@@ -128,7 +124,7 @@ object MobileValidatorUnitTest {
 
     fun android_unwrap_requires_existing_wrapping_key() {
         val original = KeystoreKeyVault(JvmMemoryWrappingKeyProvider())
-        val envelope = original.wrapKey(KeyPurpose.OperatorDutyMlDsa65, ByteArray(32) { 11 })
+        val envelope = original.wrapKey(KeyPurpose.PresenceBls12381, ByteArray(32) { 11 })
         val missingProvider = JvmMemoryWrappingKeyProvider(strongBoxAvailable = false)
         val missing = KeystoreKeyVault(missingProvider)
         var refused = false
@@ -183,7 +179,7 @@ object MobileValidatorUnitTest {
     }
 
     fun android_share_admission_is_atomic_and_fail_closed() {
-        val root = newTempBud3Dir()
+        val root = newTempBudDir()
         var free = MobileConstants.FREE_SPACE_FLOOR_BYTES + 3L
         val store = ShareCustodyDirectory(root) { free }
         val first = AssignedShare("010aff", 1, byteArrayOf(1, 2, 3, 4))
@@ -223,7 +219,7 @@ object MobileValidatorUnitTest {
     }
 
     fun android_concurrent_share_admission_respects_quota() {
-        val root = newTempBud3Dir()
+        val root = newTempBudDir()
         val workers = 16
         val bytesPerShare = 16_384
         val ready = CountDownLatch(workers)
@@ -277,8 +273,8 @@ object MobileValidatorUnitTest {
     }
 
     fun android_unbound_leave_keeps_local_shares() {
-        val bud3 = newTempBud3Dir()
-        val custody = ShareCustodyDirectory(bud3) { Long.MAX_VALUE }
+        val bud = newTempBudDir()
+        val custody = ShareCustodyDirectory(bud) { Long.MAX_VALUE }
         custody.putShare(AssignedShare("00ff11", 0, ByteArray(4096) { 0x5a }),
             MobileConstants.QUOTA_DEFAULT_BYTES)
         val engine = MobileValidatorEngine(
@@ -295,8 +291,8 @@ object MobileValidatorUnitTest {
     }
 
     fun android_unbound_low_space_does_not_silently_delete_shares() {
-        val bud3 = newTempBud3Dir()
-        val custody = ShareCustodyDirectory(bud3) { Long.MAX_VALUE }
+        val bud = newTempBudDir()
+        val custody = ShareCustodyDirectory(bud) { Long.MAX_VALUE }
         custody.putShare(AssignedShare("aa01bb", 1, ByteArray(2048) { 0x33 }),
             MobileConstants.QUOTA_DEFAULT_BYTES)
         val engine = MobileValidatorEngine(
@@ -391,8 +387,8 @@ object MobileValidatorUnitTest {
     }
 
     fun android_unbound_worker_cannot_claim_custody_audits_or_rewards() {
-        val bud3 = newTempBud3Dir()
-        val custody = ShareCustodyDirectory(bud3) { Long.MAX_VALUE }
+        val bud = newTempBudDir()
+        val custody = ShareCustodyDirectory(bud) { Long.MAX_VALUE }
         custody.putShare(AssignedShare("beef02", 2, ByteArray(512) { 0x7f }),
             MobileConstants.QUOTA_DEFAULT_BYTES)
         val engine = MobileValidatorEngine(

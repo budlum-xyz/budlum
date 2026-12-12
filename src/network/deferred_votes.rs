@@ -198,7 +198,7 @@ mod tests {
             voter_id: Address::from([salt; 32]),
             sig_bls: Vec::new(),
             auth_sig: Vec::new(),
-            pq_sig: Vec::new(),
+            lane_sig: Vec::new(),
         }
     }
 

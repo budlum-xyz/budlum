@@ -182,11 +182,31 @@ fn decode_u256_be_to_u128(raw: &[u8]) -> u128 {
     <[u8; 16]>::try_from(lo).map_or(0, u128::from_be_bytes)
 }
 
-fn read_move_u128(host: &dyn HostRead, ns: &Namespace, key: &[u8]) -> u128 {
-    let Ok(Some(raw)) = host.read(ns, key) else {
-        return 0;
-    };
-    <[u8; 16]>::try_from(raw.as_slice()).map_or(0, u128::from_le_bytes)
+/// Reads a stored Move amount: an absent key is zero, and anything else that is
+/// not 16 bytes is an error rather than zero, so a transfer cannot overwrite a
+/// value it could not read with a fresh one.
+fn read_move_u128(host: &dyn HostRead, ns: &Namespace, key: &[u8]) -> Result<u128, String> {
+    match host.read(ns, key).map_err(|e| e.to_string())? {
+        None => Ok(0),
+        Some(raw) => <[u8; 16]>::try_from(raw.as_slice())
+            .map(u128::from_le_bytes)
+            .map_err(|_| format!("stored Move amount is {} bytes, not 16", raw.len())),
+    }
+}
+
+/// The revert a Move step returns when the host refuses a write or a log, a
+/// stored amount does not decode, or a value does not encode.
+///
+/// A refused write used to be dropped with `let _ =`, so a mint could raise the
+/// supply and report success without crediting the holder, or a transfer
+/// could debit one side and not credit the other. A revert ends the call, and
+/// the coordinator discards every write the call staged before it.
+fn refused(base_bgu: u64, why: &str) -> EeOutcome {
+    EeOutcome {
+        status: OutcomeStatus::Revert,
+        output: why.as_bytes().to_vec(),
+        gas_used: base_bgu,
+    }
 }
 
 fn execute_move_pointer(
@@ -344,7 +364,10 @@ fn execute_move_pointer(
                     })
                 }
             };
-            serde_json::to_vec(&val).unwrap_or_default()
+            let Ok(payload) = serde_json::to_vec(&val) else {
+                return refused(base_bgu, "Move pointer payload does not encode");
+            };
+            payload
         }
         EeId::SVM => {
             let spl_op = match &op {
@@ -381,7 +404,10 @@ fn execute_move_pointer(
                     )),
                 },
             };
-            serde_json::to_vec(&spl_op).unwrap_or_default()
+            let Ok(payload) = serde_json::to_vec(&spl_op) else {
+                return refused(base_bgu, "Move pointer payload does not encode");
+            };
+            payload
         }
         _ => {
             return EeOutcome {
@@ -478,7 +504,9 @@ fn execute_move_home_asset_op(
     match op {
         MovePointerOp::Balance { owner, .. } => {
             let k = state_key_resource(home32, &format!("{flavor_tag}:bal:{}", hex::encode(owner)));
-            let bal = read_move_u128(host, move_ns, &k);
+            let Ok(bal) = read_move_u128(host, move_ns, &k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             EeOutcome {
                 status: OutcomeStatus::Success,
                 output: bal.to_le_bytes().to_vec(),
@@ -494,7 +522,9 @@ fn execute_move_home_asset_op(
                     hex::encode(spender)
                 ),
             );
-            let alw = read_move_u128(host, move_ns, &k);
+            let Ok(alw) = read_move_u128(host, move_ns, &k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             EeOutcome {
                 status: OutcomeStatus::Success,
                 output: alw.to_le_bytes().to_vec(),
@@ -512,7 +542,12 @@ fn execute_move_home_asset_op(
                     hex::encode(spender)
                 ),
             );
-            let _ = host.write(move_ns, &k, Some(&amount.to_le_bytes()));
+            if host
+                .write(move_ns, &k, Some(&amount.to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
             EeOutcome {
                 status: OutcomeStatus::Success,
                 output: amount.to_le_bytes().to_vec(),
@@ -526,7 +561,9 @@ fn execute_move_home_asset_op(
             );
             let dst_k =
                 state_key_resource(home32, &format!("{flavor_tag}:bal:{}", hex::encode(to)));
-            let src_bal = read_move_u128(host, move_ns, &src_k);
+            let Ok(src_bal) = read_move_u128(host, move_ns, &src_k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             if src_bal < *amount {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -534,7 +571,16 @@ fn execute_move_home_asset_op(
                     gas_used: base_bgu,
                 };
             }
-            let dst_bal = read_move_u128(host, move_ns, &dst_k);
+            if src_k == dst_k {
+                return EeOutcome {
+                    status: OutcomeStatus::Success,
+                    output: amount.to_le_bytes().to_vec(),
+                    gas_used: base_bgu,
+                };
+            }
+            let Ok(dst_bal) = read_move_u128(host, move_ns, &dst_k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             let Some(new_dst) = dst_bal.checked_add(*amount) else {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -542,8 +588,18 @@ fn execute_move_home_asset_op(
                     gas_used: base_bgu,
                 };
             };
-            let _ = host.write(move_ns, &src_k, Some(&(src_bal - *amount).to_le_bytes()));
-            let _ = host.write(move_ns, &dst_k, Some(&new_dst.to_le_bytes()));
+            if host
+                .write(move_ns, &src_k, Some(&(src_bal - *amount).to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
+            if host
+                .write(move_ns, &dst_k, Some(&new_dst.to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
             EeOutcome {
                 status: OutcomeStatus::Success,
                 output: amount.to_le_bytes().to_vec(),
@@ -561,7 +617,9 @@ fn execute_move_home_asset_op(
                     hex::encode(signer32)
                 ),
             );
-            let cur_alw = read_move_u128(host, move_ns, &alw_k);
+            let Ok(cur_alw) = read_move_u128(host, move_ns, &alw_k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             if cur_alw < *amount {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -573,7 +631,9 @@ fn execute_move_home_asset_op(
                 state_key_resource(home32, &format!("{flavor_tag}:bal:{}", hex::encode(owner)));
             let dst_k =
                 state_key_resource(home32, &format!("{flavor_tag}:bal:{}", hex::encode(to)));
-            let src_bal = read_move_u128(host, move_ns, &src_k);
+            let Ok(src_bal) = read_move_u128(host, move_ns, &src_k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             if src_bal < *amount {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -581,7 +641,22 @@ fn execute_move_home_asset_op(
                     gas_used: base_bgu,
                 };
             }
-            let dst_bal = read_move_u128(host, move_ns, &dst_k);
+            if src_k == dst_k {
+                if host
+                    .write(move_ns, &alw_k, Some(&(cur_alw - *amount).to_le_bytes()))
+                    .is_err()
+                {
+                    return refused(base_bgu, "Move asset write refused");
+                }
+                return EeOutcome {
+                    status: OutcomeStatus::Success,
+                    output: amount.to_le_bytes().to_vec(),
+                    gas_used: base_bgu,
+                };
+            }
+            let Ok(dst_bal) = read_move_u128(host, move_ns, &dst_k) else {
+                return refused(base_bgu, "unreadable Move amount");
+            };
             let Some(new_dst) = dst_bal.checked_add(*amount) else {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -589,9 +664,24 @@ fn execute_move_home_asset_op(
                     gas_used: base_bgu,
                 };
             };
-            let _ = host.write(move_ns, &alw_k, Some(&(cur_alw - *amount).to_le_bytes()));
-            let _ = host.write(move_ns, &src_k, Some(&(src_bal - *amount).to_le_bytes()));
-            let _ = host.write(move_ns, &dst_k, Some(&new_dst.to_le_bytes()));
+            if host
+                .write(move_ns, &alw_k, Some(&(cur_alw - *amount).to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
+            if host
+                .write(move_ns, &src_k, Some(&(src_bal - *amount).to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
+            if host
+                .write(move_ns, &dst_k, Some(&new_dst.to_le_bytes()))
+                .is_err()
+            {
+                return refused(base_bgu, "Move asset write refused");
+            }
             EeOutcome {
                 status: OutcomeStatus::Success,
                 output: amount.to_le_bytes().to_vec(),
@@ -697,7 +787,9 @@ impl ExecutionEnvironment for MoveEe {
                         gas_used: base_bgu,
                     });
                 }
-                let _ = host.write(&move_ns, &admin_k, Some(&signer32));
+                if host.write(&move_ns, &admin_k, Some(&signer32)).is_err() {
+                    return Ok(refused(base_bgu, "Move admin write refused"));
+                }
                 Ok(EeOutcome {
                     status: OutcomeStatus::Success,
                     output: target32.to_vec(),
@@ -776,10 +868,14 @@ impl ExecutionEnvironment for MoveEe {
                                 gas_used: base_bgu,
                             });
                         }
-                        let _ = host.write(&move_ns, &k, Some(&bytecode));
+                        if host.write(&move_ns, &k, Some(&bytecode)).is_err() {
+                            return Ok(refused(base_bgu, "Move module write refused"));
+                        }
                         let admin_k = state_key_resource(&signer32, "admin");
-                        if !matches!(host.read(&move_ns, &admin_k), Ok(Some(_))) {
-                            let _ = host.write(&move_ns, &admin_k, Some(&signer32));
+                        if !matches!(host.read(&move_ns, &admin_k), Ok(Some(_)))
+                            && host.write(&move_ns, &admin_k, Some(&signer32)).is_err()
+                        {
+                            return Ok(refused(base_bgu, "Move admin write refused"));
                         }
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
@@ -801,7 +897,9 @@ impl ExecutionEnvironment for MoveEe {
                             });
                         }
                         if module_id == "0x1::randomness" {
-                            let args_json = serde_json::to_vec(&args).unwrap_or_default();
+                            let Ok(args_json) = serde_json::to_vec(&args) else {
+                                return Ok(refused(base_bgu, "Move arguments do not encode"));
+                            };
                             let chain_le = ctx.chain_id.to_le_bytes();
                             let height_le = ctx.height.to_le_bytes();
                             let ts_le = ctx.timestamp_ms.to_le_bytes();
@@ -869,7 +967,9 @@ impl ExecutionEnvironment for MoveEe {
                             };
                             let sup_k =
                                 state_key_resource(&target32, &format!("{tag_prefix}:supply"));
-                            let cur_sup = read_move_u128(host, &move_ns, &sup_k);
+                            let Ok(cur_sup) = read_move_u128(host, &move_ns, &sup_k) else {
+                                return Ok(refused(base_bgu, "unreadable Move amount"));
+                            };
                             let Some(next_sup) = cur_sup.checked_add(amount) else {
                                 return Ok(EeOutcome {
                                     status: OutcomeStatus::Revert,
@@ -881,7 +981,9 @@ impl ExecutionEnvironment for MoveEe {
                                 &target32,
                                 &format!("{tag_prefix}:bal:{}", hex::encode(dst32)),
                             );
-                            let cur = read_move_u128(host, &move_ns, &bal_k);
+                            let Ok(cur) = read_move_u128(host, &move_ns, &bal_k) else {
+                                return Ok(refused(base_bgu, "unreadable Move amount"));
+                            };
                             let Some(next) = cur.checked_add(amount) else {
                                 return Ok(EeOutcome {
                                     status: OutcomeStatus::Revert,
@@ -889,8 +991,15 @@ impl ExecutionEnvironment for MoveEe {
                                     gas_used: base_bgu,
                                 });
                             };
-                            let _ = host.write(&move_ns, &sup_k, Some(&next_sup.to_le_bytes()));
-                            let _ = host.write(&move_ns, &bal_k, Some(&next.to_le_bytes()));
+                            if host
+                                .write(&move_ns, &sup_k, Some(&next_sup.to_le_bytes()))
+                                .is_err()
+                                || host
+                                    .write(&move_ns, &bal_k, Some(&next.to_le_bytes()))
+                                    .is_err()
+                            {
+                                return Ok(refused(base_bgu, "Move mint write refused"));
+                            }
                             return Ok(EeOutcome {
                                 status: OutcomeStatus::Success,
                                 output: next.to_le_bytes().to_vec(),
@@ -949,16 +1058,23 @@ impl ExecutionEnvironment for MoveEe {
                         let tag = format!("{module_id}::{function_name}");
                         let res_k = state_key_resource(&signer32, &tag);
                         let payload = args.join(",").into_bytes();
-                        let _ = host.write(&move_ns, &res_k, Some(&payload));
+                        if host.write(&move_ns, &res_k, Some(&payload)).is_err() {
+                            return Ok(refused(base_bgu, "Move resource write refused"));
+                        }
                         let topic_arr: [u8; 32] = Sha3_256::digest(module_id.as_bytes()).into();
-                        let _ = host.emit_log(EeLog {
-                            emitter: EeIdentity {
-                                ee: EeId::MOVE,
-                                id: signer32.to_vec(),
-                            },
-                            topics: vec![topic_arr.to_vec()],
-                            data: payload.clone(),
-                        });
+                        if host
+                            .emit_log(EeLog {
+                                emitter: EeIdentity {
+                                    ee: EeId::MOVE,
+                                    id: signer32.to_vec(),
+                                },
+                                topics: vec![topic_arr.to_vec()],
+                                data: payload.clone(),
+                            })
+                            .is_err()
+                        {
+                            return Ok(refused(base_bgu, "Move log refused"));
+                        }
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: payload,

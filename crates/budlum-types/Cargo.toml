@@ -14,6 +14,14 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 # The presence digest (section 7.8 item 2). Same major as the root manifest.
 sha3 = "0.12"
+# The LDF checkpoint verifier (`ldf`): SHA-256 framing and the two lane
+# signatures (BPQS over SHAKE-256, LMS over SHA-256), the same crate the node
+# verifies them with.
+sha2 = { version = "0.11", default-features = false }
+budlum-bpqs = { path = "../bpqs" }
+
+[dev-dependencies]
+serde_json = "=1.0.157"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

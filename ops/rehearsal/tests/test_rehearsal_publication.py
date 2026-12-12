@@ -35,7 +35,7 @@ class RehearsalPublicationTests(unittest.TestCase):
                 "vrf_public_key": [index] * 32,
                 "bls_public_key": [index] * 96,
                 "pop_signature": [index] * 48,
-                "pq_public_key": [index] * 1952,
+                "lane_key": [index] * 56,
             }
 
     def assemble(self, _staging, output_path, timestamp_ms):

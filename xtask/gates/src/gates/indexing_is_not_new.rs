@@ -51,7 +51,6 @@ const SCAN_ROOTS: &[&str] = &["src"];
 /// range slicing (`&buf[a..b]`) and the binaries under `src/bin`, which the
 /// `--lib` clippy run never reaches. 66 files carried the original frozen debt; fourteen more joined it on 2026-10-27, each measured against the bound beside it.
 const BASELINE: &[&str] = &[
-    "src/account_abstraction/tee_attestation.rs",
     "src/ai/execution/guest.rs",
     "src/ai/execution/verify.rs",
     "src/ai/mod.rs",
@@ -86,7 +85,6 @@ const BASELINE: &[&str] = &[
     "src/domain/finality_adapter.rs",
     "src/domain/fork_choice.rs",
     "src/domain/plugin.rs",
-    "src/domain/storage_deal.rs",
     "src/execution/executor.rs",
     "src/execution/zkvm.rs",
     "src/light_client/mod.rs",
@@ -95,9 +93,9 @@ const BASELINE: &[&str] = &[
     "src/network/mobile.rs",
     "src/network/node.rs",
     "src/network/protocol.rs",
-    "src/pollen/content_gate.rs",
-    "src/pollen/data_rights.rs",
-    "src/pollen/mod.rs",
+    "src/data_market/content_gate.rs",
+    "src/data_market/data_rights.rs",
+    "src/data_market/assets.rs",
     "src/privacy/note_registry.rs",
     "src/registry/permissionless.rs",
     "src/rpc/server.rs",
@@ -105,25 +103,13 @@ const BASELINE: &[&str] = &[
     "src/settlement/proof_market.rs",
     "src/sharding/mod.rs",
     "src/socialfi/mod.rs",
-    "src/storage/assignment.rs",
-    "src/storage/content_gateway.rs",
-    "src/storage/content_id.rs",
-    "src/storage/dictionary.rs",
-    "src/storage/erasure.rs",
-    "src/storage/generated.rs",
-    "src/storage/manifest.rs",
-    "src/persistence/state_trie.rs",
-    "src/storage/provider.rs",
-    "src/storage/render.rs",
     "src/tokenomics/mod.rs",
     // The 2026-10-27 change: fourteen more files, each measured against the
     // bound that makes its index unreachable at runtime, cited beside it.
     "src/bin/budlum-domain-producer.rs", // "one BLS seed per member is required" above the loop: index < members.len() <= bls_seeds.len()
     "src/bin/budlum-indexer.rs", // serde_json string-key indexing on Value never panics: objects insert, anything else reads null
-    "src/consensus/filiz.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
-    "src/consensus/handoff.rs", // binary_search Ok(at) is an index the Vec contains
+    "src/consensus/hash_chain_election.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
     "src/cross_domain/evm/outbound.rs", // w is [u8; 32] from word(); [..24] and [24..] split a fixed word
-    "src/cross_domain/external/evm_hybrid.rs", // word is a local [u8; 32]; [24..] writes into that fixed word
     "src/crypto/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN
     "src/crypto/secp256k1_recover.rs", // "signature.len() != 65" guard above; [..32] and [32..64] split 65
     "src/domain/producer.rs", // bitmap is vec![0; members.len().div_ceil(8)] and members.get(index)? bounds the signer index first
@@ -131,7 +117,9 @@ const BASELINE: &[&str] = &[
     "src/security/quantum_canary.rs", // try-and-increment: P-192/P-224/P-256 field sizes 24/28/32 never exceed the 32-byte SHA3-256 digest
     "src/settlement/app_binding.rs",  // "origin.len() <= 32" guard in origin_emitter
     "src/persistence/db.rs",          // &[1u8][..] is a one-byte literal
-    "src/storage/key_package.rs", // "bytes.len() < 64" guard above; [..32] and [32..64] split the first 64
+    "src/bud/key_release/mod.rs", // share plaintexts are [u8; 33] or refused unless 33 bytes long; the key package is refused unless KEYPKG_PLAINTEXT_LEN (64) bytes long
+    "src/bud/wallet_data.rs", // guardian shares are [u8; GUARDIAN_SHARE_LEN] (51): to_bytes writes a fixed array, from_bytes converts with try_into first
+    "src/bud/reference/mod.rs", // GEAR is filled in a const block, where an out-of-range index is a compile error; reads index it with a u8 into 256 entries
 ];
 
 /// Strip every `#[cfg(test)]` item. A body-less item (`use`, `mod tests;`)
@@ -363,7 +351,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    if !is_test_support("src/tests/foo.rs") || is_test_support("src/storage/erasure.rs") {
+    if !is_test_support("src/tests/foo.rs") || is_test_support("src/bud/registry.rs") {
         return Err(String::from("test-support detection is wrong"));
     }
 

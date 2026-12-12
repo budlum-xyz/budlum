@@ -164,9 +164,13 @@ pub struct PinnedTendermintAnchor {
 
 /// CometBFT's `ValidatorSet.Hash()`, recomputed from the set.
 ///
-/// The rule, from `types/validator.go` and `crypto/merkle`: each validator is a
-/// `SimpleValidator{pub_key, voting_power}` protobuf, leaves are ordered by
-/// address, and the tree is RFC-6962. Using the chain's own rule rather than a
+/// The rule, from `types/validator_set.go`, `types/validator.go` and
+/// `crypto/merkle`: each validator is a `SimpleValidator{pub_key,
+/// voting_power}` protobuf, leaves are ordered as the set keeps its validators
+/// (`ValidatorsByVotingPower`: voting power descending, then address
+/// ascending), and the tree is RFC-6962. Ordering by address alone gives a
+/// different root for any set whose powers differ, so no real header would
+/// ever match it. Using the chain's own rule rather than a
 /// Budlum-specific digest matters twice over: the value is the one the header
 /// commits to in `validators_hash`, so an operator can pin it straight off any
 /// explorer, and the adapter can check the set against the header instead of
@@ -174,7 +178,11 @@ pub struct PinnedTendermintAnchor {
 #[must_use]
 pub fn validator_set_hash(validators: &[TendermintValidator]) -> [u8; 32] {
     let mut ordered: Vec<TendermintValidator> = validators.to_vec();
-    ordered.sort_by_key(|v| v.address);
+    ordered.sort_by(|a, b| {
+        b.voting_power
+            .cmp(&a.voting_power)
+            .then_with(|| a.address.cmp(&b.address))
+    });
     let leaves: Vec<Vec<u8>> = ordered.iter().map(simple_validator_bytes).collect();
     merkle_root(&leaves)
 }
@@ -2492,6 +2500,17 @@ impl ExternalFinalityAdapter for TendermintFinalityAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = TendermintCommitEvidence::decode(&evidence.payload).ok()?;
+        let parent = bundle.last_block_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 /// Whether a Tendermint commit's backing is slashable on the target chain.
@@ -2502,6 +2521,27 @@ pub const BACKING_SLASHABLE: bool = true;
 mod tests {
     use super::*;
     use crate::core::address::Address;
+
+    /// A set whose powers differ hashes in the order the chain keeps it:
+    /// highest power first, ties by address. The same leaves in address
+    /// order give another root, which no header would commit to.
+    #[test]
+    fn the_set_hash_orders_by_power_then_address() {
+        let v = |address: u8, voting_power: u64| TendermintValidator {
+            address: [address; ADDRESS_LEN],
+            public_key: [address.wrapping_add(100); PUBLIC_KEY_LEN],
+            voting_power,
+        };
+        let shuffled = [v(1, 10), v(4, 20), v(2, 30), v(3, 20)];
+        let chain_order = [v(2, 30), v(3, 20), v(4, 20), v(1, 10)];
+        let address_order = [v(1, 10), v(2, 30), v(3, 20), v(4, 20)];
+        let root_of = |set: &[TendermintValidator]| {
+            let leaves: Vec<Vec<u8>> = set.iter().map(simple_validator_bytes).collect();
+            merkle_root(&leaves)
+        };
+        assert_eq!(validator_set_hash(&shuffled), root_of(&chain_order));
+        assert_ne!(validator_set_hash(&shuffled), root_of(&address_order));
+    }
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::primitives::KeyPair;
 
@@ -3042,6 +3082,11 @@ mod tests {
             .expect("the real mainnet commit verifies");
 
         assert_eq!(attestation.height, 64_239_414);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &attestation,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(attestation.finalized_at, 1_794_986_334);
         assert_eq!(attestation.time_unit, TimeUnit::UnixSeconds);
         assert_eq!(attestation.state_root, commit.app_hash);
@@ -4001,6 +4046,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
 
         let decoded = decode_external_evidence(&proof).expect("carrier round trips");
@@ -4028,11 +4076,21 @@ mod tests {
             }
         }
         let forged_proof = encode_external_evidence(&forged).expect("forged encodes");
-        let result = bridge.verify_finality(&domain, &commitment, &forged_proof);
+        // The commitment binds the forged bytes, so the refusal is the
+        // signature's and not the proof-hash check's.
+        let mut forged_commitment = commitment.clone();
+        forged_commitment.finality_proof_hash =
+            crate::domain::hash_finality_proof(&forged_proof).expect("hashes");
+        let result = bridge.verify_finality(&domain, &forged_commitment, &forged_proof);
         assert!(
             result.is_err(),
             "a forged signature must not finalize: {result:?}"
         );
+        // Unbound bytes are refused by the proof-hash check.
+        assert!(!matches!(
+            bridge.verify_finality(&domain, &commitment, &forged_proof),
+            Ok(FinalityStatus::Finalized)
+        ));
     }
 
     fn build_rfc6962_tree_and_proof(
@@ -4740,5 +4798,16 @@ mod tests {
         assert!(height_within_pinned_era(PIN, PIN - MAX_HEIGHT_DRIFT));
         assert!(!height_within_pinned_era(PIN, PIN - MAX_HEIGHT_DRIFT - 1));
         assert!(!height_within_pinned_era(u64::MAX, 0));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_signed_headers_last_block_id() {
+        let commit = noble_commit();
+        let golden = evidence_for(&adapter(), &commit);
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter(),
+            &golden,
+            commit.last_block_hash,
+        );
     }
 }

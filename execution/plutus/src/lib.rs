@@ -34,6 +34,9 @@ pub const PLUTUS_BLOB_MAGIC: &[u8; 4] = b"UPLC";
 /// Maximum serialized UPLC validator script size (`512 KiB`).
 pub const MAX_PLUTUS_SCRIPT_BYTES: usize = 524_288;
 
+/// Maximum serialized `PlutusSpendInput` call payload (`64 KiB`).
+const MAX_PLUTUS_INPUT_BYTES: usize = 65_536;
+
 /// Maximum CEK reduction steps per call (protects deterministic ExUnits budget).
 const MAX_UPLC_STEPS: usize = 4_096;
 
@@ -112,6 +115,80 @@ pub fn encode_plutus_blob(prog: &PlutusValidatorProgram) -> Result<Vec<u8>, EeRe
     Ok(out)
 }
 
+/// Whether the validator AST stays within the depth bound and has no more
+/// nodes than the evaluator would ever be allowed to step through.
+fn validate_uplc_term(term: &UplcTerm, depth: usize, nodes: &mut usize) -> bool {
+    if depth > MAX_UPLC_DEPTH {
+        return false;
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_UPLC_STEPS {
+        return false;
+    }
+    match term {
+        UplcTerm::ConstInt(_)
+        | UplcTerm::DatumInt
+        | UplcTerm::RedeemerInt
+        | UplcTerm::RedeemerBytes
+        | UplcTerm::CtxHeight
+        | UplcTerm::Signatory
+        | UplcTerm::Owner
+        | UplcTerm::Error => true,
+        UplcTerm::ConstBytes(b) => b.len() <= MAX_PLUTUS_SCRIPT_BYTES,
+        UplcTerm::Sha256(inner) | UplcTerm::TraceUnit(inner) => {
+            validate_uplc_term(inner, depth + 1, nodes)
+        }
+        UplcTerm::Add(a, b) | UplcTerm::EqualsInt(a, b) | UplcTerm::EqualsBytes(a, b) => {
+            validate_uplc_term(a, depth + 1, nodes) && validate_uplc_term(b, depth + 1, nodes)
+        }
+        UplcTerm::IfThenElse {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            validate_uplc_term(cond, depth + 1, nodes)
+                && validate_uplc_term(then_branch, depth + 1, nodes)
+                && validate_uplc_term(else_branch, depth + 1, nodes)
+        }
+    }
+}
+
+/// Refuse a validator AST nested deeper than [`MAX_UPLC_DEPTH`].
+fn check_uplc_depth(term: &UplcTerm, depth: usize) -> Result<(), EeRefusal> {
+    if depth > MAX_UPLC_DEPTH {
+        return Err(EeRefusal {
+            code: RefusalCode::InvalidCode,
+            message: String::from("UPLC validator exceeds maximum AST nesting depth"),
+        });
+    }
+    let next = depth + 1;
+    match term {
+        UplcTerm::Add(a, b) | UplcTerm::EqualsInt(a, b) | UplcTerm::EqualsBytes(a, b) => {
+            check_uplc_depth(a, next)?;
+            check_uplc_depth(b, next)
+        }
+        UplcTerm::Sha256(inner) | UplcTerm::TraceUnit(inner) => check_uplc_depth(inner, next),
+        UplcTerm::IfThenElse {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            check_uplc_depth(cond, next)?;
+            check_uplc_depth(then_branch, next)?;
+            check_uplc_depth(else_branch, next)
+        }
+        UplcTerm::ConstInt(_)
+        | UplcTerm::ConstBytes(_)
+        | UplcTerm::DatumInt
+        | UplcTerm::RedeemerInt
+        | UplcTerm::RedeemerBytes
+        | UplcTerm::CtxHeight
+        | UplcTerm::Signatory
+        | UplcTerm::Owner
+        | UplcTerm::Error => Ok(()),
+    }
+}
+
 /// Decodes and validates a [`PlutusValidatorProgram`] from `bytes`.
 ///
 /// # Errors
@@ -130,10 +207,26 @@ pub fn decode_plutus_blob(bytes: &[u8]) -> Result<PlutusValidatorProgram, EeRefu
             message: String::from("UPLC validator missing UPLC header"),
         });
     };
-    serde_json::from_slice(rest).map_err(|e| EeRefusal {
+    let prog: PlutusValidatorProgram = serde_json::from_slice(rest).map_err(|e| EeRefusal {
         code: RefusalCode::InvalidCode,
         message: format!("invalid UPLC validator: {e}"),
-    })
+    })?;
+    if prog.uplc_version.is_empty() || prog.uplc_version.len() > 32 || !prog.uplc_version.is_ascii()
+    {
+        return Err(EeRefusal {
+            code: RefusalCode::InvalidCode,
+            message: String::from("UPLC validator requires a valid ASCII uplc_version"),
+        });
+    }
+    check_uplc_depth(&prog.validator, 0)?;
+    let mut nodes = 0usize;
+    if !validate_uplc_term(&prog.validator, 0, &mut nodes) {
+        return Err(EeRefusal {
+            code: RefusalCode::InvalidCode,
+            message: String::from("UPLC validator AST exceeds its size bound"),
+        });
+    }
+    Ok(prog)
 }
 
 fn script_key(hash32: &[u8; 32]) -> Vec<u8> {
@@ -243,11 +336,31 @@ fn eval_uplc(
             eval_uplc(a, ev, host, next_depth)?,
             eval_uplc(b, ev, host, next_depth)?,
         ) {
-            (UplcVal::Bytes(x), UplcVal::Bytes(y)) => Ok(UplcVal::Bool(x == y)),
+            (UplcVal::Bytes(x), UplcVal::Bytes(y)) => {
+                let blocks = u64::try_from(x.len().min(y.len()).div_ceil(64)).unwrap_or(u64::MAX);
+                let extra = blocks.saturating_mul(4);
+                let Some(next) = ev.gas_used.checked_add(extra) else {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                };
+                if next > ev.gas_limit || host.charge(extra).is_err() {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
+                ev.gas_used = next;
+                Ok(UplcVal::Bool(x == y))
+            }
             _ => Err(b"UPLC EqualsBytes type error".to_vec()),
         },
         UplcTerm::Sha256(inner) => match eval_uplc(inner, ev, host, next_depth)? {
             UplcVal::Bytes(b) => {
+                let blocks = u64::try_from(b.len().div_ceil(64)).unwrap_or(u64::MAX);
+                let extra = blocks.saturating_mul(12);
+                let Some(next) = ev.gas_used.checked_add(extra) else {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                };
+                if next > ev.gas_limit || host.charge(extra).is_err() {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
+                ev.gas_used = next;
                 let d: [u8; 32] = Sha256::digest(&b).into();
                 Ok(UplcVal::Bytes(d.to_vec()))
             }
@@ -447,6 +560,17 @@ impl ExecutionEnvironment for PlutusWorker {
                 gas_used,
             });
         };
+        let load_gas = u64::try_from(blob.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(25);
+        gas_used = gas_used.saturating_add(load_gas);
+        if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            });
+        }
         let Ok(prog) = decode_plutus_blob(&blob) else {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -454,6 +578,13 @@ impl ExecutionEnvironment for PlutusWorker {
                 gas_used,
             });
         };
+        if call.input.len() > MAX_PLUTUS_INPUT_BYTES {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"PlutusSpendInput exceeds 64 KiB limit".to_vec(),
+                gas_used,
+            });
+        }
         let Ok(spend) = serde_json::from_slice::<PlutusSpendInput>(&call.input) else {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -1212,5 +1343,132 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert_eq!(ok.gas_used, expected_gas);
+    }
+
+    #[test]
+    fn plutus_call_meters_loaded_script_bytes_and_sha256_payload_words() {
+        let mut worker = PlutusWorker::with_activation_height(Some(0));
+        let prog = PlutusValidatorProgram {
+            uplc_version: String::from("1.1.0"),
+            initial_datum_int: 1,
+            validator: UplcTerm::TraceUnit(Box::new(UplcTerm::Sha256(Box::new(
+                UplcTerm::RedeemerBytes,
+            )))),
+        };
+        let Ok(blob) = encode_plutus_blob(&prog) else {
+            panic!("blob");
+        };
+        let expected_load = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::PLUTUS, vec![0xAA; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(dep) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xE1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::PLUTUS, dep.output) else {
+            panic!("target");
+        };
+
+        let Ok(tiny_spend) = serde_json::to_vec(&PlutusSpendInput {
+            new_datum_int: None,
+            redeemer_int: 0,
+            redeemer_bytes: vec![1, 2, 3],
+        }) else {
+            panic!("tiny spend");
+        };
+        let Ok(low_load) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice.clone(),
+                target: target.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: tiny_spend,
+                gas_limit: expected_load - 1,
+                depth: 0,
+                tx_hash: [0xE2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low load");
+        };
+        assert_eq!(
+            low_load.status,
+            OutcomeStatus::OutOfGas,
+            "Plutus Call must meter stored validator reload bytes"
+        );
+
+        let Ok(big_sha_spend) = serde_json::to_vec(&PlutusSpendInput {
+            new_datum_int: None,
+            redeemer_int: 0,
+            redeemer_bytes: vec![0x5A; 65_536],
+        }) else {
+            panic!("big sha");
+        };
+        let Ok(low_sha) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: big_sha_spend,
+                gas_limit: expected_load + 2_000,
+                depth: 0,
+                tx_hash: [0xE3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low sha");
+        };
+        assert_eq!(
+            low_sha.status,
+            OutcomeStatus::OutOfGas,
+            "UplcTerm::Sha256 must meter input byte words instead of a flat 200 BGU fee"
+        );
+    }
+
+    #[test]
+    fn plutus_blob_rejects_empty_version_and_excessive_ast_depth() {
+        let empty_ver = encode_plutus_blob(&PlutusValidatorProgram {
+            uplc_version: String::new(),
+            initial_datum_int: 0,
+            validator: UplcTerm::ConstInt(1),
+        })
+        .unwrap();
+        assert!(
+            decode_plutus_blob(&empty_ver).is_err(),
+            "empty uplc_version must be refused"
+        );
+
+        let mut deep = UplcTerm::ConstBytes(vec![1]);
+        for _ in 0..80 {
+            deep = UplcTerm::Sha256(Box::new(deep));
+        }
+        let deep_blob = encode_plutus_blob(&PlutusValidatorProgram {
+            uplc_version: "1.1.0".into(),
+            initial_datum_int: 0,
+            validator: deep,
+        })
+        .unwrap();
+        assert!(
+            decode_plutus_blob(&deep_blob).is_err(),
+            "UPLC AST deeper than MAX_UPLC_DEPTH must be refused"
+        );
     }
 }

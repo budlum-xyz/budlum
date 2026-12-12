@@ -32,13 +32,15 @@ fn mine_header(
 fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
     let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
 
-    let mut source = default_domain(41, ConsensusKind::PoW, 41_001, POW_HEADER_CHAIN_ADAPTER, 3);
+    // Six confirmations: the fewest the global finality certificate counts
+    // as safe for value on a work-backed domain.
+    let mut source = default_domain(41, ConsensusKind::PoW, 41_001, POW_HEADER_CHAIN_ADAPTER, 6);
     source.operator = Some(address(41));
     source.bridge_enabled = true;
     source.pow_parameters = Some(PoWDomainParameters {
         min_difficulty_bits: 4,
         max_difficulty_bits: 8,
-        min_cumulative_work: 3 * (1u128 << 4),
+        min_cumulative_work: 6 * (1u128 << 4),
         max_headers: 8,
     });
     chain
@@ -65,6 +67,11 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
     chain
         .register_bridge_asset(asset, source.id)
         .expect("asset registration");
+    // Lock-and-mint opens for a source domain once its ceiling is installed.
+    // Both domains get one, so the legacy refusal below is the finality
+    // gate's and not the closed ceiling's.
+    chain.install_test_bridge_ceiling(source.id);
+    chain.install_test_bridge_ceiling(43);
     // Lock debits owner balance.
     chain
         .fund_development_account(&address(7))
@@ -95,51 +102,48 @@ fn pow_header_finality_authorizes_bridge_mint_but_legacy_does_not() {
         sequence: 0,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
 
-    let (first, first_hash) = mine_header(
-        &source,
-        PoWHeader {
-            height: 1,
-            parent_hash: commitment.parent_domain_block_hash,
-            state_root: commitment.state_root,
-            tx_root: commitment.tx_root,
-            event_root: commitment.event_root,
-            timestamp_ms: 1_000,
-            nonce: 0,
-            difficulty_bits: 4,
-        },
-    );
-    commitment.domain_block_hash = first_hash;
-    let (second, second_hash) = mine_header(
-        &source,
-        PoWHeader {
-            height: 2,
-            parent_hash: first_hash,
-            state_root: [3u8; 32],
-            tx_root: [4u8; 32],
-            event_root: [5u8; 32],
-            timestamp_ms: 1_001,
-            nonce: 0,
-            difficulty_bits: 4,
-        },
-    );
-    let (third, _) = mine_header(
-        &source,
-        PoWHeader {
-            height: 3,
-            parent_hash: second_hash,
-            state_root: [6u8; 32],
-            tx_root: [7u8; 32],
-            event_root: [8u8; 32],
-            timestamp_ms: 1_002,
-            nonce: 0,
-            difficulty_bits: 4,
-        },
-    );
-    let proof = FinalityProof::PoWHeaderChain {
-        headers: vec![first, second, third],
-    };
+    let mut headers = Vec::new();
+    let mut parent = commitment.parent_domain_block_hash;
+    for height in 1u64..=6 {
+        let byte = u8::try_from(height).expect("small height");
+        let (header, hash) = mine_header(
+            &source,
+            PoWHeader {
+                height,
+                parent_hash: parent,
+                state_root: if height == 1 {
+                    commitment.state_root
+                } else {
+                    [byte.wrapping_mul(3); 32]
+                },
+                tx_root: if height == 1 {
+                    commitment.tx_root
+                } else {
+                    [byte.wrapping_mul(3).wrapping_add(1); 32]
+                },
+                event_root: if height == 1 {
+                    commitment.event_root
+                } else {
+                    [byte.wrapping_mul(3).wrapping_add(2); 32]
+                },
+                timestamp_ms: 999 + u128::from(byte),
+                nonce: 0,
+                difficulty_bits: 4,
+                hub_echo: None,
+            },
+        );
+        if height == 1 {
+            commitment.domain_block_hash = hash;
+        }
+        parent = hash;
+        headers.push(header);
+    }
+    let proof = FinalityProof::PoWHeaderChain { headers };
     commitment.finality_proof_hash = hash_finality_proof(&proof).unwrap();
 
     chain
@@ -234,6 +238,7 @@ fn pow_fixture_for(
                 timestamp_ms: 1_000 + u128::from(height),
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         parent = hash;
@@ -285,6 +290,9 @@ fn commitment_for_window(
         sequence: target.height - 1,
         producer: None,
         state_updates: BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     };
     (commitment, proof)
 }

@@ -1,15 +1,11 @@
-//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, hidden m-of-n
-//! multisig program accounts (`Account.auth_program_hash`), and domain
-//! state-transition finality through `ClaimedDomainFinalityAdapter`.
+//! Phase 4 tests: `ObjectKind::StarkProof` -> `Claim::Prog`, program accounts
+//! (`Account.auth_program_hash`), and domain state-transition finality
+//! through `ClaimedDomainFinalityAdapter`.
 
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use crate::aggregation::backend::{AggBackend, TickCtx};
-use crate::aggregation::chain::{
-    account_claim_for, check_block_with_backend, claim_program_auth, claim_signature,
-    settlement_of_with_accounts,
-};
-use crate::aggregation::claim::Claim;
 use crate::aggregation::domain_finality::{
     compile_domain_transition, derive_transition_state_root, domain_transition_claim,
     prove_domain_transition, ClaimedDomainFinalityAdapter, TAG_DOMAIN_TRANSITION_IN,
@@ -17,22 +13,15 @@ use crate::aggregation::domain_finality::{
 };
 use crate::aggregation::frame::FrameLimits;
 use crate::aggregation::hash::{
-    auth_ok, TAG_AGG_MERGE, TAG_AGG_TICK, TAG_CLAIM, TAG_CLAIM_ROOT, TAG_FRAME, TAG_OBJECT,
+    TAG_AGG_MERGE, TAG_AGG_TICK, TAG_CLAIM, TAG_CLAIM_ROOT, TAG_FRAME, TAG_OBJECT,
 };
-use crate::aggregation::object::{derive_claim, ObjectError};
+use crate::aggregation::object::derive_claim;
 use crate::aggregation::params::{AggMode, AggParams};
 use crate::aggregation::pool::PoolItem;
-use crate::aggregation::programs::hidden_multisig::{
-    prove_hidden_multisig_auth, prove_hidden_multisig_with_witnesses, HiddenMultisigPolicy,
-    MemberSignatureWitness,
-};
 use crate::aggregation::programs::prog_claim::{verify_vm_proof, ProgClaimError, StarkProofObject};
 use crate::aggregation::stark::{StarkBackend, STARK_PARAMETER_SET};
-use crate::core::account::{Account, AccountState};
+use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::block::Block;
-use crate::core::transaction::Transaction;
-use crate::crypto::primitives::WalletKeyPair;
 use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::{DomainFinalityAdapter, FinalityProof, FinalityStatus};
 use crate::domain::types::{
@@ -83,219 +72,10 @@ fn test_commitment(height: u64, state_root: Hash32) -> DomainCommitment {
         sequence: height,
         producer: None,
         state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
     }
-}
-
-#[test]
-fn phase4_hidden_multisig_authorizes_tx_through_master_proof_without_leaking_policy() {
-    let registry = SchemeStatusRegistry::genesis();
-    let params = AggParams {
-        mode: AggMode::On,
-        ..AggParams::default()
-    };
-    let backend = StarkBackend::new(
-        registry.clone(),
-        FrameLimits::from(&params),
-        STARK_PARAMETER_SET,
-    );
-
-    // Hidden 2-of-3 multisig policy (never published on chain).
-    let policy = HiddenMultisigPolicy::new(2, vec![11_111, 22_222, 33_333], 99_991)
-        .expect("valid 2-of-3 policy");
-    let compiled = policy.compile().expect("compile hidden multisig");
-
-    let prog_addr = Address::from([0x77; 32]);
-    let recipient = Address::from([0x88; 32]);
-
-    // Verify Account.auth_program_hash commits into state_root without perturbing
-    // accounts that keep auth_program_hash == None.
-    let mut state_without = AccountState::new();
-    state_without
-        .accounts
-        .insert(prog_addr, Account::with_balance(prog_addr, 10_000_000));
-    let root_without = state_without.calculate_state_root();
-
-    let mut state = AccountState::new();
-    state.accounts.insert(
-        prog_addr,
-        Account::with_auth_program(prog_addr, 10_000_000, compiled.program_hash),
-    );
-    let root_with = state.calculate_state_root();
-    assert_ne!(root_without, root_with);
-    assert_eq!(
-        state.auth_program_hash(&prog_addr),
-        Some(compiled.program_hash)
-    );
-
-    // Construct a transfer from the hidden-multisig program account.
-    let mut raw_tx = Transaction::new(prog_addr, recipient, 1_000, Vec::new());
-    raw_tx.fee = 100_000;
-    raw_tx.nonce = 0;
-    raw_tx.chain_id = CHAIN_ID;
-    let msg_hash = raw_tx.signing_hash();
-
-    // Negative guest checks before generating the valid proof.
-    // 1. Duplicate signer index (0, 0) must abort guest Assert.
-    let s0 = policy.sign_as(0, &msg_hash).expect("sign 0");
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 2. Unordered indices (2, 0) must abort guest Assert.
-    let s2 = policy.sign_as(2, &msg_hash).expect("sign 2");
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s2, s0],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-    // 3. Forged signature scalar must abort guest Assert.
-    let forged = MemberSignatureWitness {
-        signature: s2.signature ^ 1,
-        ..s2
-    };
-    assert_eq!(
-        prove_hidden_multisig_with_witnesses(
-            &compiled,
-            policy.policy_salt,
-            &policy.member_pks,
-            &[s0, forged],
-            msg_hash,
-            DOMAIN,
-        )
-        .unwrap_err(),
-        ProgClaimError::AssertionFailed
-    );
-
-    // Valid hidden 2-of-3 STARK proof using signers {0, 2}.
-    let (prog_again, stark_obj) = prove_hidden_multisig_auth(&policy, &[0, 2], msg_hash, DOMAIN)
-        .expect("hidden 2-of-3 proves");
-    assert_eq!(prog_again.program_hash, compiled.program_hash);
-
-    // Tamper checks on verify_vm_proof:
-    // Cross-domain replay must be refused.
-    assert_eq!(
-        verify_vm_proof(DOMAIN + 1, &stark_obj),
-        Err(ObjectError::Invalid)
-    );
-    // Tampering output_hash away from AUTH_OK must be refused.
-    let mut bad_out = stark_obj.clone();
-    bad_out.output_hash[0] ^= 0x01;
-    assert_eq!(verify_vm_proof(DOMAIN, &bad_out), Err(ObjectError::Invalid));
-
-    // Convert into claimed tx + ObjectKind::StarkProof envelope.
-    let (claimed_tx, prog_env) =
-        claim_program_auth(&raw_tx, compiled.program_hash, &stark_obj).expect("claim_program_auth");
-    assert!(claimed_tx.signature.is_none());
-    assert!(claimed_tx.signer_public_key.is_empty());
-
-    // Verify derive_claim produces the exact Phase 4 program-account claim.
-    let derived = derive_claim(&registry, &prog_env).expect("derive_claim StarkProof");
-    let expected_claim =
-        account_claim_for(&claimed_tx, Some(compiled.program_hash)).expect("program account claim");
-    assert_eq!(
-        expected_claim,
-        Claim::Prog {
-            program_hash: compiled.program_hash,
-            input_hash: msg_hash,
-            output_hash: auth_ok(),
-        }
-    );
-    assert_eq!(derived, expected_claim);
-
-    // Also include a standard ML-DSA-87 V5 transaction in the same block,
-    // proving heterogeneous Sig + Prog aggregation into one MasterProof.
-    let kp = WalletKeyPair::generate();
-    let mut sig_tx = Transaction::new(kp.address(), recipient, 500, Vec::new());
-    sig_tx.fee = 100_000;
-    sig_tx.nonce = 0;
-    sig_tx.chain_id = CHAIN_ID;
-    sig_tx.sign_v5(&kp);
-    let (claimed_sig_tx, sig_env) = claim_signature(&sig_tx).expect("claim_signature");
-    let sig_claim = derive_claim(&registry, &sig_env).expect("derive sig claim");
-
-    let prog_tick = backend
-        .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA1; 32])).expect("ctx 1"),
-            &[PoolItem {
-                envelope: prog_env,
-                claim: derived,
-            }],
-        )
-        .expect("prog tick proves");
-    let sig_tick = backend
-        .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xA2; 32])).expect("ctx 2"),
-            &[PoolItem {
-                envelope: sig_env,
-                claim: sig_claim,
-            }],
-        )
-        .expect("sig tick proves");
-
-    let merged_proof = backend
-        .prove_merge(&prog_tick, &sig_tick)
-        .expect("merge prog + sig ticks");
-    let master =
-        crate::aggregation::frame::ClaimFrame::combine(&prog_tick, &sig_tick, merged_proof)
-            .expect("combine frames");
-    assert!(master.proof.len() <= params.max_proof_bytes);
-    backend
-        .verify(&master, DOMAIN)
-        .expect("heterogeneous MasterProof verifies");
-
-    // Bond both segment aggregators above the Devnet validator floor before
-    // consensus block validation.
-    let agg_floor = state.validator_stake_floor(CHAIN_ID);
-    for seg in &master.segments {
-        state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
-    }
-
-    // Build block and validate against AccountState (resolving auth_program_hash).
-    let mut block = Block::new_with_chain_id(
-        1,
-        "0".repeat(64),
-        vec![claimed_tx.clone(), claimed_sig_tx],
-        CHAIN_ID,
-    );
-    block.frame_hash = Some(master.hash(DOMAIN).expect("frame hash"));
-    block.claim_frame = Some(master);
-
-    check_block_with_backend(&params, &registry, Some(&state), &block, &backend)
-        .expect("block with hidden-multisig program account passes all 10 rules");
-    let settlement =
-        settlement_of_with_accounts(&params, Some(&state), &block).expect("settlement succeeds");
-    assert_eq!(settlement.failed, vec![false, false]);
-    state
-        .validate_claimed_transaction(&claimed_tx)
-        .expect("claimed program tx validates against AccountState");
-
-    // Block rule 6 negative check: if the account's registered auth_program_hash
-    // differs, the exact same block MUST be refused.
-    let mut wrong_prog_state = state.clone();
-    wrong_prog_state.set_auth_program_hash(&prog_addr, Some([0xFF; 32]));
-    assert!(check_block_with_backend(
-        &params,
-        &registry,
-        Some(&wrong_prog_state),
-        &block,
-        &backend
-    )
-    .is_err());
 }
 
 #[test]
@@ -389,7 +169,7 @@ fn phase4_domain_transition_finalizes_through_master_proof() {
 
     let frame = backend
         .prove_tick(
-            &TickCtx::from_seed(DOMAIN, Zeroizing::new([0xB1; 32])).expect("ctx"),
+            &TickCtx::from_seed(DOMAIN, &Zeroizing::new([0xB1; 32]), LmsHeight::H5),
             &[PoolItem {
                 envelope: env,
                 claim,
@@ -428,6 +208,16 @@ fn phase4_domain_transition_finalizes_through_master_proof() {
             .verify_finality(&ext_domain, &commitment, &proof)
             .expect("verify_finality"),
         FinalityStatus::Finalized
+    );
+
+    let mut empty_allowlist = ext_domain.clone();
+    empty_allowlist.zk_program_allowlist.clear();
+    let without_authority = adapter
+        .verify_finality(&empty_allowlist, &commitment, &proof)
+        .expect("an empty allowlist is a rejection, not a verifier error");
+    assert!(
+        matches!(without_authority, FinalityStatus::Rejected(_)),
+        "a registered program bypassed an empty domain allowlist: {without_authority:?}"
     );
 
     // Negative checks on ClaimedDomainFinalityAdapter:
@@ -519,8 +309,8 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     use crate::core::account::TxAuthority;
     use crate::execution::executor::Executor;
 
-    let kp = WalletKeyPair::generate();
-    let sender = kp.address();
+    let mut wallet = super::chain::wallet(0x31);
+    let sender = wallet.address();
     let recipient = Address::from([0x44; 32]);
     let prog_hash = [0xA5; 32];
 
@@ -543,13 +333,10 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     assert!(!absent.present);
     assert!(absent.verify_self_consistent());
 
-    // Inline signature for the underlying wallet key MUST be refused once
+    // A valid inline policy signature of the account MUST be refused once
     // `auth_program_hash` is set, on both validate_transaction and Executor.
-    let mut inline_tx = Transaction::new(sender, recipient, 1_000, Vec::new());
-    inline_tx.fee = 10;
-    inline_tx.nonce = 0;
-    inline_tx.chain_id = CHAIN_ID;
-    inline_tx.sign_v5(&kp);
+    assert_eq!(super::chain::CHAIN, CHAIN_ID);
+    let inline_tx = super::chain::signed(&mut wallet, 0, 10, Vec::new());
     assert!(inline_tx.verify_in(&state.scheme_registry));
     let err = state
         .validate_transaction_with_context(&inline_tx, 0, 1_000_000, TxAuthority::Inline)
@@ -588,4 +375,57 @@ fn phase4_domain_tags_are_unique_and_prefix_free() {
             }
         }
     }
+}
+
+/// The claimed-program adapter refuses a commitment that disagrees with its
+/// domain, or whose predecessor sits below what the domain already committed,
+/// before it looks for any claim; and a recorded tip never moves back.
+#[test]
+fn claimed_finality_refuses_a_mismatched_commitment_and_keeps_its_tip() {
+    let registry = SchemeStatusRegistry::genesis();
+    let program_hash = [0x5A; 32];
+    let domain = test_domain(program_hash);
+    let mut adapter = ClaimedDomainFinalityAdapter::new(DOMAIN);
+    adapter.register_domain_program(domain.id, program_hash);
+    let proof = |prev_height: u64, prev_state_root: Hash32| FinalityProof::AggregatedProg {
+        program_hash,
+        prev_height,
+        prev_state_root,
+        claim_digest: [0x01; 32],
+    };
+    let refusal = |domain: &ConsensusDomain, c: &DomainCommitment, p: &FinalityProof| match adapter
+        .verify_finality_in(&registry, domain, c, p)
+        .expect("a refusal, not an error")
+    {
+        FinalityStatus::Rejected(reason) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let honest = test_commitment(11, [0x77; 32]);
+
+    let mut other_set = honest.clone();
+    other_set.validator_set_hash = [0x67; 32];
+    assert!(refusal(&domain, &other_set, &proof(10, [0x11; 32])).contains("validator_set_hash"));
+
+    let mut self_parent = honest.clone();
+    self_parent.parent_domain_block_hash = self_parent.domain_block_hash;
+    assert!(refusal(&domain, &self_parent, &proof(10, [0x11; 32])).contains("block hash"));
+
+    let mut frozen = domain.clone();
+    frozen.status = DomainStatus::Frozen;
+    assert!(refusal(&frozen, &honest, &proof(10, [0x11; 32])).contains("not Active"));
+
+    assert!(refusal(&domain, &honest, &proof(5, [0x11; 32])).contains("below"));
+
+    let mut tips = ClaimedDomainFinalityAdapter::new(DOMAIN);
+    tips.register_domain_program(domain.id, program_hash);
+    tips.record_finalized_tip(domain.id, 10, [0x11; 32]);
+    tips.record_finalized_tip(domain.id, 9, [0x99; 32]);
+    let still_at_ten = match tips
+        .verify_finality_in(&registry, &domain, &honest, &proof(9, [0x99; 32]))
+        .expect("a refusal, not an error")
+    {
+        FinalityStatus::Rejected(reason) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(still_at_ten.contains("does not connect"), "{still_at_ten}");
 }

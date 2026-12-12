@@ -18,20 +18,14 @@ use tracing::debug;
 /// Was 1337, which is Geth Testnet in the public `chainid.network` registry.
 /// See `Network::chain_id` for why the three ids moved.
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
-/// The three signing formats admission accepts, each in its own signing
-/// domain (`BDLM_TX_V4` / `_V5` / `_V6`) with its own address derivation.
+/// Version tags carried by transaction wire data. V4 (Ed25519) remains a
+/// dev/test compatibility format and V9 is the account-policy form. Legacy V5
+/// raw ML-DSA-87 and V6 standalone multisig tags remain identifiable but are
+/// rejected by admission: ML-DSA-87 is permitted only inside AuthPolicy.
 ///
-/// V4 is the Ed25519 format: `from` is the 32-byte Ed25519 public key
-/// itself. It is what the validator and relayer tooling signs with
-/// ([`Transaction::sign`], consensus-key registration, relay results), so it
-/// stays admissible. V5 is the wallet format: `from` is the hash of an
-/// ML-DSA-87 (FIPS 204) public key, which `verify` recomputes from the
-/// carried key. V6 is the multisig form.
-///
-/// There is no downgrade between them: a V4 signature verifies only against
-/// `from` read as an Ed25519 public key, and a V5 account's `from` is a hash
-/// no Ed25519 secret key is known for, so a V4 signature cannot spend a V5
-/// account (pinned by `a_v4_signature_cannot_spend_a_v5_account`).
+/// There is no downgrade between active forms: a V4 signature verifies only
+/// against `from` read as an Ed25519 public key, while V9 binds all three
+/// account-policy domains and the device leaf.
 pub const SIGNATURE_VERSION_V4: u32 = 4;
 pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// The transaction form that carries multisig authorization.
@@ -47,58 +41,25 @@ pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// which set spends is bound to the address itself; an attacker cannot spend
 /// somebody else's address with their own owner set.
 pub const SIGNATURE_VERSION_V6: u32 = 6;
-/// The composite single-signature form.
+/// The account policy form (`crate::crypto::auth_policy`).
 ///
-/// `from` is the Address V3 of the account ([`crate::crypto::address_v3`]). The
-/// witness is split from the body: `signer_public_key` carries the composite
-/// public key (ML-DSA-87 and Ed25519) followed by the digest of the SLH-DSA
-/// recovery key, `signature` carries the composite signature. Both halves must
-/// verify, and no classical signature stands alone. The signing hash
-/// covers the body only, so the transaction id does not depend on the witness
-/// and a node may drop the witness after the block is final.
-pub const SIGNATURE_VERSION_V7: u32 = 7;
-/// First byte of a V7 recovery witness. A composite key blob starts with
-/// its encoding version (1); the recovery witness starts with 2, so the two
-/// forms are told apart by an explicit byte, never by a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const V7_WITNESS_RECOVERY: u8 = 2;
-/// The composite multi-signature form.
+/// `signer_public_key` carries the policy keys the signature reveals (the
+/// Ed25519 key, the ML-DSA-87 key, the signing device's BPQS key and the root
+/// key digest) and `signature` carries one signature in each of the three
+/// domains with the device leaf it spends. The signature is checked here on
+/// its own; the account state holds the keys to the sender's policy and the
+/// leaf to the device's counter (`AuthPolicyRegistry::check`).
+pub const SIGNATURE_VERSION_V9: u32 = 9;
+/// This constant is exposed for the tests in `src/network/proto_conversions.rs`.
 ///
-/// The account is a set of composite owners and a threshold. `authorization`
-/// carries the owner set as 32 byte leaves (a leaf is the suite and the digests
-/// of an owner's two keys), so the set stays small however many owners it has.
-/// Only the owners that sign reveal their keys, inside their signature entry,
-/// and each revealed key must hash to a leaf of the set. `from` commits to the
-/// suite, the threshold, the sorted leaves and the recovery key digest, which
-/// travels in `signer_public_key` (32 bytes).
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const SIGNATURE_VERSION_V8: u32 = 8;
-/// The explicit profile id of V8 authorizations. Missing or different ids are
-/// refused; the verifier never infers the profile from a length.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const COMPOSITE_MULTISIG_SCHEME_ID: &str = "composite-0001-multisig-v1";
-/// The most owner signatures one V8 transaction carries. Each entry is about
-/// 7.3 KB (composite key and signature), which keeps the transaction under
-/// `MAX_TX_SIZE`.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const MAX_V8_SIGNERS: usize = 16;
-/// Explicit wire/profile identifier for V6 authorizations. The feature gate
-/// selects whether this verifier exists; this identifier selects the exact
-/// algorithm and encoding on the wire. Missing or different values refuse at
-/// admission instead of being guessed from key length.
-///
-/// WIRING: consumed cross-file by the identity verification-method encoding
-/// (`registry::identity`, `MethodKind::MlDsa87`) when the identity transaction
-/// door lands; until then the account-identity absorb in this file pins it.
+/// Legacy V6 wire label. V6 is disabled because standalone ML-DSA-87
+/// multisig is outside the approved AuthPolicy/account-policy role. The label
+/// is retained only so old payloads can be identified and rejected; it is not
+/// an active or migratable profile.
 pub const ML_DSA_87_SCHEME_ID: &str = "ml-dsa-87-fips204-v1";
 
-/// Wire-level owner/signature cap for V6 threshold authorizations, kept
-/// available even when the `wallet-ml-dsa` verifier backend is disabled.
+/// Wire-level owner/signature cap for V6 threshold authorizations.
 pub(crate) const MAX_V6_THRESHOLD_OWNERS: usize = 16;
-
-#[cfg(feature = "wallet-ml-dsa")]
-const _: [(); MAX_V6_THRESHOLD_OWNERS] =
-    [(); crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS];
 
 /// The address of a multisig account: the ML-DSA profile, owner set and threshold.
 ///
@@ -107,7 +68,8 @@ const _: [(); MAX_V6_THRESHOLD_OWNERS] =
 /// security statements, and if they shared an address the lower threshold would spend
 /// the funds of the higher one.
 #[must_use]
-pub fn multisig_address(
+#[cfg(test)]
+pub(crate) fn multisig_address(
     owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
     threshold: usize,
 ) -> Address {
@@ -492,10 +454,19 @@ impl RelayerExternalResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusKeyRegistration {
     pub scheme_id: String,
-    pub vrf_public_key: Vec<u8>,
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
-    pub pq_public_key: Vec<u8>,
+    /// The validator's lane A key ([`crate::consensus::ldf::sig::LaneKey`],
+    /// a BPQS SHAKE-256 epoch-tree root), in its canonical encoding.
+    pub lane_key: Vec<u8>,
+    /// The head of the validator's lane A HCLE chain: the commitment its
+    /// first reveal must open. It elects the validator for slots and feeds
+    /// the epoch seed.
+    #[serde(default)]
+    pub hcle_commitment: [u8; 32],
+    /// The number of links of that chain.
+    #[serde(default)]
+    pub hcle_length: u64,
 }
 
 impl ConsensusKeyRegistration {
@@ -507,23 +478,43 @@ impl ConsensusKeyRegistration {
                 self.scheme_id
             ));
         }
-        if self.vrf_public_key.iter().all(|&b| b == 0) {
-            return Err("VRF public key must not be the identity element".into());
+        if self.hcle_commitment == [0u8; 32] {
+            return Err("the HCLE anchor must not be all zero".into());
         }
-        schnorrkel::PublicKey::from_bytes(&self.vrf_public_key)
-            .map_err(|_| "VRF public key must be a valid 32-byte Ristretto key".to_string())?;
+        if self.hcle_length == 0
+            || self.hcle_length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
+        {
+            return Err(format!(
+                "the HCLE chain length {} is out of range",
+                self.hcle_length
+            ));
+        }
         let entry = crate::chain::finality::ValidatorEntry {
             address: validator,
             stake: 0,
             bls_public_key: self.bls_public_key.clone(),
             pop_signature: self.pop_signature.clone(),
-            pq_public_key: self.pq_public_key.clone(),
+            lane_key: self.lane_key.clone(),
         };
         if !crate::chain::finality::verify_pop(&entry, chain_id) {
             return Err("BLS public key or RFC 9380 proof of possession is invalid".into());
         }
-        crate::crypto::primitives::PqKeyPair::validate_public_key(&self.pq_public_key)
-            .map_err(|error| error.to_string())?;
+        let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&self.lane_key)
+            .map_err(|e| format!("lane key does not decode: {e:?}"))?;
+        if key.lane() != crate::consensus::ldf::sig::Lane::A {
+            return Err("a validator registers a lane A (BPQS) key".into());
+        }
+        let production_network = chain_id
+            == crate::core::chain_config::Network::Mainnet
+                .chain_id()
+                .value()
+            || chain_id
+                == crate::core::chain_config::Network::Testnet
+                    .chain_id()
+                    .value();
+        if production_network && !key.is_production() {
+            return Err("testnet and mainnet accept only the production BPQS row".into());
+        }
         Ok(())
     }
 }
@@ -580,7 +571,7 @@ pub enum TransactionType {
     UniversalRelay(ExternalTransaction),
     RelayerResult(RelayerExternalResult),
     AiOfferData {
-        cid: crate::storage::content_id::ContentId,
+        cid: crate::bud::ContentId,
         price: u64,
     },
     AiPurchaseData {
@@ -590,7 +581,7 @@ pub enum TransactionType {
         name: String,
         category: crate::budlumxyz::types::AppCategory,
         website_url: String,
-        manifest_id: Option<crate::storage::content_id::ContentId>,
+        manifest_id: Option<crate::bud::ContentId>,
     },
     /// The developer's own claim that an app record is theirs.
     ///
@@ -621,15 +612,15 @@ pub enum TransactionType {
     /// Returns escrowed `max_fee` for refund by the executor layer.
     AiRequestCancel(crate::ai::types::AiRequestId),
     /// Register a Pollen `DataAsset` (owner-submitted).
-    PollenRegisterDataAsset(crate::pollen::DataAsset),
+    PollenRegisterDataAsset(crate::data_market::DataAsset),
     /// Register a seller/owner sale authorization for `DataAsset` pollen.
-    PollenAuthorizeSale(crate::pollen::SaleAuthorization),
+    PollenAuthorizeSale(crate::data_market::SaleAuthorization),
     /// Register an owner-submitted `AccessGrant`.
-    PollenGrantAccess(crate::pollen::AccessGrant),
+    PollenGrantAccess(crate::data_market::AccessGrant),
     /// Revoke a Pollen `AccessGrant` by id (owner-only in executor).
-    PollenRevokeGrant(crate::pollen::GrantId),
+    PollenRevokeGrant(crate::data_market::GrantId),
     /// Revoke a Pollen `DataAsset` by id (owner-only in executor).
-    PollenRevokeDataAsset(crate::pollen::AssetId),
+    PollenRevokeDataAsset(crate::data_market::AssetId),
     /// Slash a verifier for equivocation.
     AiDisputeSlash {
         request_id: crate::ai::types::AiRequestId,
@@ -699,13 +690,6 @@ pub enum TransactionType {
     /// named in a doc comment here was resolved as if a transaction
     /// carried the whole registry.)
     Vault(crate::socialfi::VaultTx),
-    /// B.U.D. storage write, applied in block. The sender is `tx.from`; the
-    /// payload carries no actor field. The signing preimage commits every
-    /// field of the payload, a registered manifest included, so a relay
-    /// cannot change any of it without changing the hash. (Written without
-    /// naming types: the signing gate reads the enum
-    /// body's identifiers to resolve carried payload types.)
-    Storage(crate::domain::storage_tx::StorageTx),
     /// `PoA` admission door: a candidate applies for themselves, an admin of
     /// the target domain decides, and the admin set changes only through
     /// admins or governance. Ids, a dossier commitment and reasons - no
@@ -796,12 +780,12 @@ pub enum TransactionType {
         canary: u8,
         proof: Vec<u8>,
     },
-    /// Register a Filiz Chain: the top link `commitment` of a
+    /// Register a HCLE Chain: the top link `commitment` of a
     /// hash chain of `length` links bound to `tx.from`. It becomes the
     /// validator's leader-election commitment three epoch boundaries later
-    /// (`consensus::filiz::FilizRegistration`). The sender must be a
+    /// (`consensus::hash_chain_election::HcleRegistration`). The sender must be a
     /// validator; the outer signature binds the commitment to it.
-    RegisterFiliz {
+    RegisterHcle {
         commitment: [u8; 32],
         length: u64,
     },
@@ -834,15 +818,27 @@ pub enum TransactionType {
     /// except for the quota update, whose payload names the owner and carries
     /// the operator key's signature.
     Validator(crate::validators::ValidatorTx),
-    /// The B.U.D. 3.0 storage door (`StorageTx` v3). The signer is
+    /// The B.U.D. storage door (`BudTx`). The signer is
     /// `tx.from`. Appended last because `bincode` encodes the variant index.
-    StorageV3(Box<crate::storage::bud3::tx::StorageTxV3>),
+    Bud(Box<crate::bud::tx::BudTx>),
     /// Phase 5 split-STARK verification transaction. Carries commitments,
     /// public values, and out-of-domain opened values (zero FRI proof bytes);
     /// the corresponding `Claim::Poly` digest travels in `tx.claim_refs` and
     /// the chain executes Stage 2 (`verify_algebra`) against `AirRegistry`.
     /// Appended last because `bincode` encodes the variant index.
     VerifyStark(Box<crate::aggregation::programs::pcs_claim::VerifyStarkTx>),
+    /// A lane write, applied in block: joining, renewing and leaving the work
+    /// lane (`WORK_VALIDATOR`), and the lane evidence door (a lock
+    /// equivocation or an LMS leaf reuse). The sender is the member; the
+    /// amount is the bond of a registration and zero otherwise. Appended last
+    /// because `bincode` encodes the variant index.
+    Lane(crate::consensus::ldf::lane_tx::LaneTx),
+    /// An account policy change, authorized by the account's root key: add
+    /// or remove a device, replace the Ed25519 and ML-DSA-87 keys, or replace
+    /// the root key. Any sender may carry it and pay its fee, so an account
+    /// that lost every device recovers through its root key alone. Appended
+    /// last because `bincode` encodes the variant index.
+    AuthPolicy(Box<crate::account_abstraction::auth_policy::AuthPolicyTx>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -893,6 +889,27 @@ pub struct Transaction {
     /// signing hash: a relay cannot add or drop one.
     #[serde(default, deserialize_with = "deserialize_bounded_claim_refs")]
     pub claim_refs: Vec<[u8; 32]>,
+    /// The proofs this transaction carries (a proof-carrying transaction):
+    /// binding proofs it verifies and records, or ids of facts the Fact
+    /// Ledger holds. The executor checks them before the action. Inside the
+    /// signing hash: a relay cannot add or drop one. Serialized even when
+    /// empty: `bincode` is not self describing, and a skipped field shortens
+    /// the stored record so the reader runs into the next one.
+    #[serde(default, deserialize_with = "deserialize_bounded_proofs")]
+    pub proofs: Vec<crate::settlement::binding_proof::ProofAttachment>,
+}
+
+fn deserialize_bounded_proofs<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::settlement::binding_proof::ProofAttachment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<
+        D,
+        crate::settlement::binding_proof::ProofAttachment,
+        { crate::settlement::binding_proof::MAX_PROOFS_PER_TX },
+    >(deserializer)
 }
 
 /// Most claims one transaction refers to. A reference is 32 bytes and every
@@ -951,9 +968,7 @@ fn deserialize_bounded_owners<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_bounded_vec::<D, Vec<u8>, { crate::crypto::address_v3::MAX_MULTISIG_OWNERS }>(
-        deserializer,
-    )
+    deserialize_bounded_vec::<D, Vec<u8>, { MAX_V6_THRESHOLD_OWNERS }>(deserializer)
 }
 
 type RawOwnerSignatures = Vec<(Vec<u8>, Vec<u8>)>;
@@ -979,7 +994,7 @@ pub struct MultisigAuthorizationV6 {
     /// Explicit algorithm/profile id. Empty or unknown ids are refused; the
     /// verifier must never infer a scheme from a key length alone.
     pub scheme_id: String,
-    /// The owner ML-DSA-87 public keys (or V8 32-byte owner leaves).
+    /// The owner ML-DSA-87 public keys.
     #[serde(deserialize_with = "deserialize_bounded_owners")]
     pub owners: Vec<Vec<u8>>,
     /// The number of valid signatures required.
@@ -996,11 +1011,11 @@ pub struct MultisigAuthorizationV6 {
 /// a block commits to the exact witnesses without the body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxWitness {
-    /// V5 key, or the V7 composite public key followed by the recovery digest.
+    /// The V5 key, or the V9 policy keys.
     pub signer_public_key: Vec<u8>,
-    /// The single signature (V5, V7) or empty.
+    /// The single signature (V4, V5, V9) or empty.
     pub signature: Vec<u8>,
-    /// The V6/V8 owner signatures, empty for other versions.
+    /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
     pub authorization_signatures: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -1012,6 +1027,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 /// The domain tag that binds the claim references of a transaction into its
 /// signing hash.
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
+const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
 
 /// The domain tag of a witness hash.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -1040,41 +1056,6 @@ impl TxWitness {
     }
 }
 
-/// The V7 `signer_public_key` blob: the composite public key encoding, then
-/// the 32-byte digest of the recovery key. The suite is inside the encoding.
-#[must_use]
-pub fn encode_v7_signer_key(
-    public: &crate::crypto::composite::CompositePublicKey,
-    recovery_digest: &[u8; 32],
-) -> Vec<u8> {
-    let mut out = public.encode();
-    out.extend_from_slice(recovery_digest);
-    out
-}
-
-/// Decode a V7 `signer_public_key` blob, demanding the exact length of the
-/// suite it names.
-///
-/// # Errors
-///
-/// A static reason when the blob is shorter than a header, names an unlisted
-/// suite or has the wrong length.
-pub fn decode_v7_signer_key(
-    bytes: &[u8],
-) -> Result<(crate::crypto::composite::CompositePublicKey, [u8; 32]), &'static str> {
-    use crate::crypto::composite::CompositePublicKey;
-    let header = bytes.get(..3).ok_or("shorter than the header")?;
-    let suite = crate::crypto::scheme::SuiteId(u16::from_be_bytes([header[1], header[2]]));
-    let key_len = CompositePublicKey::encoded_len(suite).map_err(|_| "unknown suite")?;
-    if bytes.len() != key_len + 32 {
-        return Err("length differs from the suite");
-    }
-    let (key, digest) = bytes.split_at(key_len);
-    let public = CompositePublicKey::decode(key).map_err(|_| "malformed composite key")?;
-    let recovery_digest = <[u8; 32]>::try_from(digest).map_err(|_| "recovery digest")?;
-    Ok((public, recovery_digest))
-}
-
 impl Transaction {
     #[must_use]
     pub fn new(from: Address, to: Address, amount: u64, data: Vec<u8>) -> Self {
@@ -1090,6 +1071,29 @@ impl Transaction {
         )
     }
 
+    /// A lane transaction: zero recipient, empty data, and an amount only for
+    /// a work-lane registration (its bond).
+    #[must_use]
+    pub fn new_lane(
+        from: Address,
+        lane_tx: crate::consensus::ldf::lane_tx::LaneTx,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            amount,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::Lane(lane_tx),
+        )
+    }
+
     #[must_use]
     pub fn new_stake(from: Address, amount: u64, nonce: u64) -> Self {
         Self::new_with_chain_id(
@@ -1101,92 +1105,6 @@ impl Transaction {
             vec![],
             DEFAULT_CHAIN_ID,
             TransactionType::Stake,
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_delegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Delegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_undelegate(
-        from: Address,
-        validator: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::Undelegate { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_withdraw_delegation(
-        from: Address,
-        validator: Address,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::WithdrawDelegation { validator },
-        )
-    }
-
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    #[must_use]
-    pub fn new_validator_commission(
-        from: Address,
-        commission_ppm: u32,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::SetValidatorCommission { commission_ppm },
         )
     }
 
@@ -1361,6 +1279,7 @@ impl Transaction {
             tx_type,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
         tx
@@ -1406,6 +1325,7 @@ impl Transaction {
             tx_type: TransactionType::Transfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
         tx
@@ -1448,10 +1368,8 @@ impl Transaction {
         encode_transaction_type_payload(&self.tx_type, &mut preimage);
 
         let mut hasher = Sha3_256::new();
-        let domain = if self.signature_version == SIGNATURE_VERSION_V8 {
-            b"BDLM_TX_V8".as_slice()
-        } else if self.signature_version == SIGNATURE_VERSION_V7 {
-            b"BDLM_TX_V7".as_slice()
+        let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
+            b"BDLM_TX_V9".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V6 {
             b"BDLM_TX_V6".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V5 {
@@ -1461,7 +1379,24 @@ impl Transaction {
         };
         hasher.update(domain);
         hasher.update(preimage);
-        let base: [u8; 32] = hasher.finalize().into();
+        let mut base: [u8; 32] = hasher.finalize().into();
+        if !self.proofs.is_empty() {
+            // The attachments wrap the base hash under a tag of their own,
+            // one 32-byte digest each; a transaction without them hashes as
+            // it did before the field existed.
+            let mut wrapped = Sha3_256::new();
+            wrapped.update(TX_PROOFS_TAG);
+            wrapped.update(base);
+            wrapped.update(
+                u32::try_from(self.proofs.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
+            for proof in &self.proofs {
+                wrapped.update(proof.digest());
+            }
+            base = wrapped.finalize().into();
+        }
         if self.claim_refs.is_empty() {
             // A transaction that uses no claim hashes exactly as it did
             // before the field existed.
@@ -1489,8 +1424,8 @@ impl Transaction {
     }
     /// Sign with a legacy Ed25519 keypair. Produces a V4 transaction whose
     /// `from` is the 32-byte Ed25519 public key. Retained so existing
-    /// validator/test helpers continue to work; new user-facing wallets use
-    /// [`Transaction::sign_v5`].
+    /// validator/test helpers continue to work; wallets sign with
+    /// [`Transaction::sign_v9`].
     pub fn sign(&mut self, keypair: &KeyPair) {
         let expected_from = Address::from(keypair.public_key_bytes());
         if self.from != expected_from {
@@ -1509,536 +1444,80 @@ impl Transaction {
         self.hash = self.calculate_hash();
     }
 
-    /// Sign with an ML-DSA-87 (FIPS 204) wallet keypair, producing a V5
-    /// post-quantum transaction. The 2592-byte public key is attached so the
-    /// verifier can check both the ML-DSA-87 signature and that `from` is the
-    /// V2 address derived from the key.
-    #[cfg(feature = "wallet-ml-dsa")]
-    pub fn sign_v5(&mut self, keypair: &crate::crypto::primitives::WalletKeyPair) {
-        let pubkey = keypair.public_key_bytes();
-        let expected_from = keypair.address();
-        if self.from != expected_from {
-            debug!(
-                "Warning: TX.from ({}) doesn't match ML-DSA-87 keypair address ({})",
-                self.from, expected_from
-            );
-        }
-        // Version and key go in before the signing hash is taken: both the
-        // preimage and the domain tag carry the version, so a transaction that
-        // arrives here with a V4 or V6 marker would otherwise be signed under
-        // the wrong domain and then relabelled V5, which `verify` rejects.
-        self.signature_version = SIGNATURE_VERSION_V5;
-        self.signer_public_key = pubkey.to_vec();
-        // A V5 transaction carries no multisig authorization: `verify`
-        // refuses one. A stale V6 authorization left here would enter the
-        // preimage and produce a transaction that can never verify.
-        self.authorization = None;
-        let signing_hash = self.signing_hash();
-        let signature = keypair.sign(crate::crypto::ctx::TX_V5, &signing_hash);
-        self.signature = Some(signature.to_vec());
-        self.hash = self.calculate_hash();
-    }
-    /// Signs on behalf of a multisig account.
-    ///
-    /// `from` does not come from the caller but is derived from the set and the
-    /// threshold: pointing at somebody else's address must be impossible here
-    /// too. The signatures are taken **after** the authorization set has entered
-    /// the preimage, because what is signed covers the set as well.
-    ///
-    /// If the caller supplies fewer signatures than the threshold the transaction is produced but
-    /// does not verify; silently filling the gap would make the threshold meaningless.
-    #[cfg(feature = "wallet-ml-dsa")]
-    pub fn sign_v6(
-        &mut self,
-        owners: &[[u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN]],
-        threshold: usize,
-        signers: &[&crate::crypto::primitives::WalletKeyPair],
-    ) {
-        self.from = multisig_address(owners, threshold);
-        self.signature = None;
-        self.signer_public_key = Vec::new();
-        self.signature_version = SIGNATURE_VERSION_V6;
-        self.authorization = Some(MultisigAuthorizationV6 {
-            scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-            owners: owners.iter().map(|o| o.to_vec()).collect(),
-            threshold: u32::try_from(threshold).unwrap_or(u32::MAX),
-            signatures: Vec::new(),
-        });
-        self.hash = self.calculate_hash();
-        let signing_hash = self.signing_hash();
-        let signatures = signers
-            .iter()
-            .map(|kp| {
-                (
-                    kp.public_key_bytes().to_vec(),
-                    kp.sign(crate::crypto::ctx::TX_V6, &signing_hash).to_vec(),
-                )
-            })
-            .collect();
-        if let Some(auth) = &mut self.authorization {
-            auth.signatures = signatures;
-        }
-        self.hash = self.calculate_hash();
-    }
-
-    /// Sign as a V7 composite transaction: ML-DSA-87 and Ed25519 over
-    /// one message representative, under the `BDLM/TX/V7` context.
-    ///
-    /// `from` is derived from the keys, never taken from the caller, and the
-    /// witness (composite public key, recovery key digest, composite
-    /// signature) is attached after the signing hash is taken. `rnd` is 32
-    /// bytes of fresh randomness for the hedged ML-DSA signature.
+    /// Sign under the sender's account policy (V9) with the device leaf
+    /// `leaf`. `from` is kept: the caller names the account (its Address V4),
+    /// and the account state holds the revealed keys to it.
     ///
     /// # Errors
     ///
-    /// A message when the suite is not a user suite, cannot sign under the
-    /// registry, or the recovery key length is wrong.
-    pub fn sign_v7(
+    /// A message when the leaf is spent or out of range, or a component
+    /// cannot sign.
+    pub fn sign_v9(
         &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        recovery_public_key: &[u8],
+        signer: &mut crate::crypto::auth_policy::PolicySigner,
+        leaf: u32,
         rnd: &[u8; 32],
     ) -> Result<(), String> {
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        let recovery_digest = crate::crypto::address_v3::key_digest(recovery_public_key);
-        let auth = crate::crypto::address_v3::account_auth_v3(
-            public.suite,
-            &public.pq,
-            &public.ed,
-            recovery_public_key,
-        )
-        .map_err(|e| e.to_string())?;
-        self.from = Address::from(crate::crypto::address_v3::address_from_auth(&auth));
-        self.signature_version = SIGNATURE_VERSION_V7;
+        self.signature_version = SIGNATURE_VERSION_V9;
         self.authorization = None;
-        self.signer_public_key = encode_v7_signer_key(&public, &recovery_digest);
+        self.signer_public_key = signer.keys().encode();
         let signing_hash = self.signing_hash();
-        let signature = keypair
-            .sign_in(registry, crate::crypto::ctx::TX_V7, &signing_hash, rnd)
+        let signature = signer
+            .sign(crate::crypto::ctx::TX_V9, &signing_hash, leaf, rnd)
             .map_err(|e| e.to_string())?;
         self.signature = Some(signature.encode());
         self.hash = self.calculate_hash();
         Ok(())
     }
 
-    /// Sign as a V7 validator transaction: the validator suite
-    /// (`0x0002`, ML-DSA-65 and Ed25519) over the same `BDLM/TX/V7` message
-    /// representative. The sender is the Ed25519 half, the validator address,
-    /// and the recovery digest is all zero: a validator key has no recovery
-    /// path. The account layer holds the ML-DSA-65 half to the key the
-    /// validator registered (`AccountState::check_validator_v7_binding`).
-    ///
-    /// # Errors
-    ///
-    /// A message when the key is not of the validator suite or cannot sign
-    /// under the registry.
-    pub fn sign_v7_validator(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        keypair: &crate::crypto::composite::CompositeKeypair,
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        if keypair.suite() != crate::crypto::scheme::SuiteId::VALIDATOR {
-            return Err("a validator transaction is signed with the validator suite".into());
-        }
-        let public = keypair.public_key().map_err(|e| e.to_string())?;
-        self.from = Address::from(public.ed);
-        self.signature_version = SIGNATURE_VERSION_V7;
-        self.authorization = None;
-        self.signer_public_key = encode_v7_signer_key(&public, &[0u8; 32]);
-        let signing_hash = self.signing_hash();
-        let signature = keypair
-            .sign_in(registry, crate::crypto::ctx::TX_V7, &signing_hash, rnd)
-            .map_err(|e| e.to_string())?;
-        self.signature = Some(signature.encode());
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The ML-DSA-65 half of a V7 validator transaction's key, or `None` for
-    /// any other transaction form.
+    /// The policy keys and the device leaf of a V9 transaction, `None` for any
+    /// other form or a malformed witness.
     #[must_use]
-    pub fn v7_validator_pq_key(&self) -> Option<Vec<u8>> {
-        if self.signature_version != SIGNATURE_VERSION_V7 {
+    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
+        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
+        if self.signature_version != SIGNATURE_VERSION_V9 {
             return None;
         }
-        let (public, _) = decode_v7_signer_key(&self.signer_public_key).ok()?;
-        (public.suite == crate::crypto::scheme::SuiteId::VALIDATOR).then_some(public.pq)
+        let keys = PolicyKeys::decode(&self.signer_public_key).ok()?;
+        let signature = PolicySignature::decode(self.signature.as_deref()?).ok()?;
+        Some((keys, signature.leaf))
     }
 
-    /// Sign a recovery sweep: a V7 transfer authorized by the
-    /// SLH-DSA-SHAKE-256s recovery key instead of the composite key.
-    ///
-    /// The witness reveals the recovery public key and the digests of the two
-    /// composite keys, which together derive `from` (Address V3). The path is
-    /// open only while the ML-DSA family of the suite is `Disabled` in the
-    /// registry; before that the verifier refuses it, so a leaked recovery
-    /// seed cannot spend an account whose ML-DSA keys still stand.
-    ///
-    /// # Errors
-    ///
-    /// A message when the transaction is not a transfer, the recovery seed or
-    /// the context is wrong, or signing fails.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn sign_recovery(
-        &mut self,
-        suite: crate::crypto::scheme::SuiteId,
-        pq_key_digest: &[u8; 32],
-        ed_key_digest: &[u8; 32],
-        recovery_seed: &[u8],
-        randomizer: Option<&[u8]>,
-    ) -> Result<(), String> {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
-        if !matches!(self.tx_type, TransactionType::Transfer) {
-            return Err("a recovery transaction is a transfer".into());
-        }
-        let recovery_public_key = crate::crypto::pq::slh_dsa_public_key(
-            crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_seed,
-        )
-        .map_err(|e| e.to_string())?;
-        let auth = account_auth_v3_from_digests(
-            suite,
-            pq_key_digest,
-            ed_key_digest,
-            &key_digest(&recovery_public_key),
-        )
-        .map_err(|e| e.to_string())?;
-        self.from = Address::from(address_from_auth(&auth));
-        self.signature_version = SIGNATURE_VERSION_V7;
-        self.authorization = None;
-        let mut witness = vec![V7_WITNESS_RECOVERY];
-        witness.extend_from_slice(&suite.to_be_bytes());
-        witness.extend_from_slice(&recovery_public_key);
-        witness.extend_from_slice(pq_key_digest);
-        witness.extend_from_slice(ed_key_digest);
-        self.signer_public_key = witness;
-        let signature = crate::crypto::pq::slh_dsa_sign(
-            crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_seed,
-            &self.signing_hash(),
-            crate::crypto::ctx::RECOVERY_V1,
-            randomizer,
-        )
-        .map_err(|e| e.to_string())?;
-        self.signature = Some(signature);
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The recovery verifier: the revealed recovery key and the two digests
-    /// must derive `from`, the suite's ML-DSA family must be `Disabled`, and
-    /// the SLH-DSA signature must verify under `BDLM/RECOVERY/V1`.
-    fn verify_v7_recovery(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
-        use crate::crypto::scheme::{SchemeId, SchemeStatus, SuiteId};
-        if self.authorization.is_some() || !matches!(self.tx_type, TransactionType::Transfer) {
-            debug!("a recovery transaction is a plain transfer");
-            return false;
-        }
-        let Some(signature) = &self.signature else {
-            debug!("recovery transaction has no signature");
-            return false;
-        };
-        let Ok(recovery_key_len) = crate::crypto::pq::public_key_len(SchemeId::SLH_DSA_SHAKE_256S)
-        else {
-            return false;
-        };
-        let blob = &self.signer_public_key;
-        if blob.len() != 3 + recovery_key_len + 64 {
-            debug!("recovery witness has the wrong length");
-            return false;
-        }
-        let suite = SuiteId(u16::from_be_bytes([blob[1], blob[2]]));
-        let Some(info) = suite.info() else {
-            return false;
-        };
-        if info.recovery != Some(SchemeId::SLH_DSA_SHAKE_256S) {
-            debug!("the suite does not name SLH-DSA-SHAKE-256s as its recovery scheme");
-            return false;
-        }
-        // the path opens only while the ML-DSA family is Disabled.
-        if registry.scheme_status(info.pq) != Some(SchemeStatus::Disabled) {
-            debug!("recovery is closed: the post-quantum family of the suite is not disabled");
-            return false;
-        }
-        let recovery_key = &blob[3..3 + recovery_key_len];
-        let (Ok(pq_digest), Ok(ed_digest)) = (
-            <[u8; 32]>::try_from(&blob[3 + recovery_key_len..3 + recovery_key_len + 32]),
-            <[u8; 32]>::try_from(&blob[3 + recovery_key_len + 32..]),
-        ) else {
-            return false;
-        };
-        let Ok(auth) =
-            account_auth_v3_from_digests(suite, &pq_digest, &ed_digest, &key_digest(recovery_key))
-        else {
-            return false;
-        };
-        if address_from_auth(&auth) != *self.from.as_bytes() {
-            debug!("recovery key does not derive the from address");
-            return false;
-        }
-        match crate::crypto::pq::verify_in(
-            registry,
-            SchemeId::SLH_DSA_SHAKE_256S,
-            recovery_key,
-            &self.signing_hash(),
-            crate::crypto::ctx::RECOVERY_V1,
-            signature,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                debug!("recovery signature refused: {e}");
-                false
-            }
-        }
-    }
-
-    /// The V7 verifier: both components of the composite signature must
-    /// verify, and the keys must hash to the `from` address (Address V3).
-    fn verify_v7(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            account_auth_v3_from_digests, address_from_auth, key_digest,
-        };
+    /// The V9 verifier: the three domain signatures over the signing hash,
+    /// all required. A public network refuses the test device row.
+    fn verify_v9(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
+        use crate::crypto::auth_policy::{verify_in, DeviceRow, PolicyKeys, PolicySignature};
         if self.authorization.is_some() {
-            debug!("a V7 transaction carries no multisig authorization");
+            debug!("a V9 transaction carries no multisig authorization");
             return false;
         }
-        let Some(signature) = &self.signature else {
-            debug!("V7 transaction has no signature");
+        let Ok(keys) = PolicyKeys::decode(&self.signer_public_key) else {
+            debug!("V9 policy keys are malformed");
             return false;
         };
-        let (public, recovery_digest) = match decode_v7_signer_key(&self.signer_public_key) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                debug!("V7 signer key is malformed: {e}");
-                return false;
-            }
+        let Some(Ok(signature)) = self.signature.as_deref().map(PolicySignature::decode) else {
+            debug!("V9 policy signature is missing or malformed");
+            return false;
         };
-        if public.suite == crate::crypto::scheme::SuiteId::VALIDATOR {
-            // A validator transaction: the sender is the Ed25519 half
-            // and there is no recovery key. The ML-DSA-65 half is held to the
-            // registered key by the account layer, which has the state.
-            if recovery_digest != [0u8; 32] {
-                debug!("a V7 validator transaction carries no recovery digest");
-                return false;
-            }
-            if public.ed != *self.from.as_bytes() {
-                debug!("V7 validator key is not the from address");
-                return false;
-            }
-        } else {
-            let Ok(auth) = account_auth_v3_from_digests(
-                public.suite,
-                &key_digest(&public.pq),
-                &key_digest(&public.ed),
-                &recovery_digest,
-            ) else {
-                debug!("V7 suite is not a user suite");
-                return false;
-            };
-            if address_from_auth(&auth) != *self.from.as_bytes() {
-                debug!("V7 signer keys do not derive the from address");
-                return false;
-            }
+        if keys.device.row == DeviceRow::TestFast
+            && crate::account_abstraction::auth_policy::is_public_network(self.chain_id)
+        {
+            debug!("a public network refuses the test device row");
+            return false;
         }
-        let signature = match crate::crypto::composite::CompositeSignature::decode(signature) {
-            Ok(s) => s,
-            Err(e) => {
-                debug!("V7 signature is malformed: {e}");
-                return false;
-            }
-        };
-        match crate::crypto::composite::verify_in(
+        match verify_in(
             registry,
-            &public,
-            crate::crypto::ctx::TX_V7,
+            &keys,
+            crate::crypto::ctx::TX_V9,
             &self.signing_hash(),
             &signature,
         ) {
             Ok(()) => true,
             Err(e) => {
-                debug!("V7 composite signature refused: {e}");
+                debug!("V9 policy signature refused: {e}");
                 false
             }
         }
-    }
-
-    /// Sign as a V8 composite multisig transaction.
-    ///
-    /// `owners` is the whole owner set, `signers` the keys that sign (at most
-    /// [`MAX_V8_SIGNERS`]). `from` is derived from the set, the threshold and
-    /// the recovery key, never taken from the caller. Fewer signers than the
-    /// threshold produce a transaction that does not verify: the gap is not
-    /// filled silently.
-    ///
-    /// # Errors
-    ///
-    /// A message for an owner set or signer list out of range, a suite that
-    /// cannot sign, or a signing failure.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn sign_v8(
-        &mut self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
-        owners: &[crate::crypto::composite::CompositePublicKey],
-        threshold: u32,
-        recovery_public_key: &[u8],
-        signers: &[&crate::crypto::composite::CompositeKeypair],
-        rnd: &[u8; 32],
-    ) -> Result<(), String> {
-        use crate::crypto::address_v3::{
-            key_digest, multisig_address_v3, multisig_owner_leaf, MAX_MULTISIG_OWNERS,
-        };
-        if owners.is_empty() || owners.len() > MAX_MULTISIG_OWNERS {
-            return Err("owner set size is out of range".into());
-        }
-        if signers.len() > MAX_V8_SIGNERS {
-            return Err("too many signers for one transaction".into());
-        }
-        let suite = crate::crypto::scheme::SuiteId::USER;
-        let mut leaves = Vec::with_capacity(owners.len());
-        for owner in owners {
-            if owner.suite != suite {
-                return Err("every owner must use the user suite".into());
-            }
-            leaves.push(
-                multisig_owner_leaf(owner.suite, &owner.pq, &owner.ed)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        leaves.sort_unstable();
-        let recovery_digest = key_digest(recovery_public_key);
-        self.from = Address::from(
-            multisig_address_v3(suite, &leaves, threshold, &recovery_digest)
-                .map_err(|e| e.to_string())?,
-        );
-        self.signature_version = SIGNATURE_VERSION_V8;
-        self.signature = None;
-        self.signer_public_key = recovery_digest.to_vec();
-        self.authorization = Some(MultisigAuthorizationV6 {
-            scheme_id: COMPOSITE_MULTISIG_SCHEME_ID.to_string(),
-            owners: leaves.iter().map(|l| l.to_vec()).collect(),
-            threshold,
-            signatures: Vec::new(),
-        });
-        let signing_hash = self.signing_hash();
-        let mut entries = Vec::with_capacity(signers.len());
-        for signer in signers {
-            let public = signer.public_key().map_err(|e| e.to_string())?;
-            let signature = signer
-                .sign_in(registry, crate::crypto::ctx::TX_V8, &signing_hash, rnd)
-                .map_err(|e| e.to_string())?;
-            entries.push((public.encode(), signature.encode()));
-        }
-        if let Some(auth) = &mut self.authorization {
-            auth.signatures = entries;
-        }
-        self.hash = self.calculate_hash();
-        Ok(())
-    }
-
-    /// The V8 verifier. The owner leaves, the threshold and the recovery digest
-    /// must derive `from`; each entry reveals a composite key that hashes to a
-    /// leaf of the set, an owner counts once, every composite signature must
-    /// verify, and the count must reach the threshold.
-    fn verify_v8(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::address_v3::{
-            multisig_address_v3, multisig_owner_leaf, MAX_MULTISIG_OWNERS,
-        };
-        use crate::crypto::composite::{CompositePublicKey, CompositeSignature};
-        let Some(auth) = &self.authorization else {
-            debug!("V8 transaction carries no authorization");
-            return false;
-        };
-        if auth.scheme_id != COMPOSITE_MULTISIG_SCHEME_ID {
-            debug!("V8 authorization profile is not the composite multisig profile");
-            return false;
-        }
-        if self.signature.is_some() {
-            debug!("V8 transaction must not carry a single signature");
-            return false;
-        }
-        let Ok(recovery_digest) = <[u8; 32]>::try_from(self.signer_public_key.as_slice()) else {
-            debug!("V8 recovery digest must be 32 bytes");
-            return false;
-        };
-        if auth.owners.is_empty() || auth.owners.len() > MAX_MULTISIG_OWNERS {
-            debug!("V8 owner set size is out of range");
-            return false;
-        }
-        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(auth.owners.len());
-        for owner in &auth.owners {
-            let Ok(leaf) = <[u8; 32]>::try_from(owner.as_slice()) else {
-                debug!("V8 owner leaf must be 32 bytes");
-                return false;
-            };
-            leaves.push(leaf);
-        }
-        let mut sorted = leaves.clone();
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|w| w[0] == w[1]) {
-            debug!("V8 owner set repeats a leaf");
-            return false;
-        }
-        if auth.threshold == 0 || auth.threshold as usize > leaves.len() {
-            debug!("V8 threshold is unsatisfiable");
-            return false;
-        }
-        let suite = crate::crypto::scheme::SuiteId::USER;
-        match multisig_address_v3(suite, &leaves, auth.threshold, &recovery_digest) {
-            Ok(address) if address == *self.from.as_bytes() => {}
-            _ => {
-                debug!("V8 owner set does not derive the from address");
-                return false;
-            }
-        }
-        if auth.signatures.len() > MAX_V8_SIGNERS {
-            debug!("V8 carries too many signatures");
-            return false;
-        }
-        let signing_hash = self.signing_hash();
-        let mut seen: Vec<[u8; 32]> = Vec::with_capacity(auth.signatures.len());
-        for (key, sig) in &auth.signatures {
-            let (Ok(public), Ok(signature)) = (
-                CompositePublicKey::decode(key),
-                CompositeSignature::decode(sig),
-            ) else {
-                debug!("V8 signature entry is malformed");
-                return false;
-            };
-            if public.suite != suite {
-                debug!("V8 signer is not under the user suite");
-                return false;
-            }
-            let Ok(leaf) = multisig_owner_leaf(public.suite, &public.pq, &public.ed) else {
-                return false;
-            };
-            if sorted.binary_search(&leaf).is_err() {
-                debug!("V8 signer is not an owner");
-                return false;
-            }
-            if seen.contains(&leaf) {
-                debug!("V8 owner signs twice");
-                return false;
-            }
-            if let Err(e) = crate::crypto::composite::verify_in(
-                registry,
-                &public,
-                crate::crypto::ctx::TX_V8,
-                &signing_hash,
-                &signature,
-            ) {
-                debug!("V8 composite signature refused: {e}");
-                return false;
-            }
-            seen.push(leaf);
-        }
-        seen.len() >= auth.threshold as usize
     }
 
     /// The canonical bytes of this transaction's witness, as the block's
@@ -2118,8 +1597,9 @@ impl Transaction {
     }
 
     /// Put a witness back on a body.
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn attach_witness(&mut self, witness: TxWitness) {
+    /// Test fixture: blocks keep their witnesses; pruned bodies are not re-signed.
+    #[cfg(test)]
+    pub(crate) fn attach_witness(&mut self, witness: TxWitness) {
         self.signer_public_key = witness.signer_public_key;
         self.signature = if witness.signature.is_empty() {
             None
@@ -2134,6 +1614,7 @@ impl Transaction {
     /// Verify under the scheme statuses of a fresh genesis. Every path that
     /// decides on behalf of a chain calls [`Self::verify_in`] with the
     /// chain-state registry.
+    #[cfg(test)]
     #[must_use]
     pub fn verify(&self) -> bool {
         self.verify_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
@@ -2149,10 +1630,7 @@ impl Transaction {
         // free, so a crafted zero-address transaction with a recomputed hash
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
-        if self.signature_version != SIGNATURE_VERSION_V8
-            && self.signature_version != SIGNATURE_VERSION_V7
-            && self.signature_version != SIGNATURE_VERSION_V6
-            && self.signature_version != SIGNATURE_VERSION_V5
+        if self.signature_version != SIGNATURE_VERSION_V9
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
@@ -2172,12 +1650,11 @@ impl Transaction {
             debug!("a claimed transaction cannot be verified on its own");
             return false;
         }
-        // a mainnet genesis accepts the composite formats alone. V4
-        // (Ed25519 only), V5 (ML-DSA-87 only) and V6 (ML-DSA-87 multisig) have
-        // no Ed25519 half or no PQ half, so none of them may stand on mainnet.
-        // They stay valid on devnet and testnet.
-        if self.signature_version != SIGNATURE_VERSION_V7
-            && self.signature_version != SIGNATURE_VERSION_V8
+        // Mainnet accepts the account-policy form alone. Legacy V4
+        // (Ed25519), V5 (raw ML-DSA-87) and V6 (ML-DSA-87 multisig) do not
+        // meet the policy's three-domain rule; V5/V6 are rejected above and
+        // V4 is refused on mainnet here.
+        if self.signature_version != SIGNATURE_VERSION_V9
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
         {
@@ -2187,23 +1664,13 @@ impl Transaction {
             );
             return false;
         }
-        if self.signature_version == SIGNATURE_VERSION_V7 {
-            if self.signer_public_key.first() == Some(&V7_WITNESS_RECOVERY) {
-                return self.verify_v7_recovery(registry);
-            }
-            return self.verify_v7(registry);
+        if self.signature_version == SIGNATURE_VERSION_V9 {
+            return self.verify_v9(registry);
         }
-        if self.signature_version == SIGNATURE_VERSION_V8 {
-            return self.verify_v8(registry);
-        }
-        // Authorization belongs to V6 only. A V4/V5 transaction carrying it is
-        // refused: with two authority sources side by side which one binds is left to
-        // the reader, and that is exactly the shape of a silent divergence.
-        if self.signature_version == SIGNATURE_VERSION_V6 {
-            return self.verify_v6(registry);
-        }
+        // Legacy authorization payloads have no active signer profile. V4
+        // transactions cannot carry a second authority source.
         if self.authorization.is_some() {
-            debug!("only a V6 transaction may carry a multisig authorization");
+            debug!("a V4 transaction cannot carry a legacy multisig authorization");
             return false;
         }
         let signature = if let Some(s) = &self.signature {
@@ -2213,40 +1680,6 @@ impl Transaction {
             return false;
         };
         let signing_hash = self.signing_hash();
-        if self.signature_version == SIGNATURE_VERSION_V5 {
-            // The 32-byte address is a hash of the ML-DSA-87 public key.
-            // Verifying it here prevents an attacker from attaching a valid
-            // signature for a different key that spends this account.
-            match crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(
-                &self.signer_public_key,
-            ) {
-                Ok(addr) if addr == self.from => {}
-                Ok(addr) => {
-                    debug!(
-                        "TX signer public key does not match from address: expected {} got {}",
-                        self.from, addr
-                    );
-                    return false;
-                }
-                Err(e) => {
-                    debug!("TX signer public key invalid: {e}");
-                    return false;
-                }
-            }
-            return match crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-                registry,
-                crate::crypto::ctx::TX_V5,
-                &signing_hash,
-                signature,
-                &self.signer_public_key,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    debug!("TX ML-DSA-87 signature verification failed: {e}");
-                    false
-                }
-            };
-        }
         // V4 (retired Ed25519) path.
         //
         // The wallet crate is ML-DSA-87 only. V4 signatures are accepted only
@@ -2267,96 +1700,7 @@ impl Transaction {
         }
     }
 
-    /// V6 verification: the owner set must hold the address and the threshold must be met.
-    ///
-    /// There are two separate gates and both are required. The first is **binding**:
-    /// `from` must be the address derived from the supplied set and threshold. Without it
-    /// an attacker who collects valid signatures could associate their own set
-    /// with somebody else's address. The second is **authority**:
-    /// the signatures are verified one by one through `MultisigPolicy`, a repeated owner
-    /// does not count twice, and a transaction below the threshold is refused.
-    /// Without `wallet-ml-dsa` the ML-DSA-87 verifier is not compiled.
-    ///
-    /// In that configuration V6 **fails closed**: a signature that cannot be verified cannot be
-    /// accepted. Letting a version pass silently would mean spending without a signature.
-    #[cfg(not(feature = "wallet-ml-dsa"))]
-    fn verify_v6(&self, _registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        debug!("V6 requires the wallet-ml-dsa backend; refusing fail-closed");
-        false
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
-    fn verify_v6(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::account_abstraction::threshold_mldsa::{
-            MultisigPolicy, OwnerSignature, MAX_THRESHOLD_OWNERS,
-        };
-        use crate::crypto::primitives::{ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN};
-
-        let Some(auth) = &self.authorization else {
-            debug!("V6 transaction carries no authorization");
-            return false;
-        };
-        if auth.scheme_id != ML_DSA_87_SCHEME_ID {
-            debug!("V6 authorization scheme id is not the supported ML-DSA-87 profile");
-            return false;
-        }
-        // The single signature field stays empty in V6: authority lives in the authorization.
-        if self.signature.is_some() || !self.signer_public_key.is_empty() {
-            debug!("V6 transaction must not carry a single-key signature");
-            return false;
-        }
-        if auth.owners.is_empty() || auth.owners.len() > MAX_THRESHOLD_OWNERS {
-            debug!("V6 owner set size is out of range");
-            return false;
-        }
-        let mut owners = Vec::with_capacity(auth.owners.len());
-        for owner in &auth.owners {
-            let Ok(key) = <[u8; ML_DSA_87_PUBLIC_KEY_LEN]>::try_from(owner.as_slice()) else {
-                debug!("V6 owner key is not an ML-DSA-87 public key");
-                return false;
-            };
-            owners.push(key);
-        }
-        let Ok(threshold) = usize::try_from(auth.threshold) else {
-            debug!("V6 threshold does not fit this platform");
-            return false;
-        };
-        if multisig_address(&owners, threshold) != self.from {
-            debug!("V6 owner set does not derive the from address");
-            return false;
-        }
-        let Ok(policy) = MultisigPolicy::new(owners, threshold) else {
-            debug!("V6 multisig policy is unsatisfiable");
-            return false;
-        };
-        if auth.signatures.len() > MAX_THRESHOLD_OWNERS {
-            debug!("V6 signature count exceeds the maximum owner set size");
-            return false;
-        }
-        let mut signatures = Vec::with_capacity(auth.signatures.len());
-        for (key, sig) in &auth.signatures {
-            let Ok(public_key) = <[u8; ML_DSA_87_PUBLIC_KEY_LEN]>::try_from(key.as_slice()) else {
-                debug!("V6 signer key is not an ML-DSA-87 public key");
-                return false;
-            };
-            let Ok(signature) = <[u8; ML_DSA_87_SIGNATURE_LEN]>::try_from(sig.as_slice()) else {
-                debug!("V6 signature is not an ML-DSA-87 signature");
-                return false;
-            };
-            signatures.push(OwnerSignature {
-                public_key,
-                signature,
-            });
-        }
-        match policy.verify_in(registry, &self.signing_hash(), &signatures) {
-            Ok(()) => true,
-            Err(e) => {
-                debug!("V6 multisig authorization refused: {e}");
-                false
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub fn is_valid(&self) -> bool {
         if !self.verify() {
             return false;
@@ -2426,10 +1770,9 @@ impl Transaction {
                     return false;
                 }
                 if registration.scheme_id != crate::chain::finality::BLS_SCHEME_RFC9380_V1
-                    || registration.vrf_public_key.len() != 32
                     || registration.bls_public_key.len() != 96
                     || registration.pop_signature.len() != 48
-                    || registration.pq_public_key.is_empty()
+                    || registration.lane_key.is_empty()
                 {
                     debug!("Consensus key registration payload shape is invalid");
                     return false;
@@ -2495,6 +1838,36 @@ impl Transaction {
                     return false;
                 }
             }
+            TransactionType::AuthPolicy(_) => {
+                if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
+                    debug!("A policy change requires zero amount, zero recipient and empty data");
+                    return false;
+                }
+                if self.fee == 0 {
+                    debug!("Policy change fee cannot be 0 (cost-floor)");
+                    return false;
+                }
+            }
+            TransactionType::Lane(lane_tx) => {
+                // Only a registration carries value: its bond.
+                let bonded = matches!(
+                    lane_tx,
+                    crate::consensus::ldf::lane_tx::LaneTx::RegisterWork { .. }
+                );
+                if (!bonded && self.amount != 0)
+                    || self.to != Address::zero()
+                    || !self.data.is_empty()
+                {
+                    debug!(
+                        "Lane transactions require zero recipient and empty data; only a work-lane registration carries an amount"
+                    );
+                    return false;
+                }
+                if self.fee == 0 {
+                    debug!("Lane transaction fee cannot be 0 (cost-floor)");
+                    return false;
+                }
+            }
             TransactionType::ExternalDomain(_) => {
                 // Bonds are named in the payload and escrowed by the door;
                 // the header carries no value.
@@ -2545,15 +1918,17 @@ impl Transaction {
                     return false;
                 }
             }
-            TransactionType::RegisterFiliz { length, .. } => {
+            TransactionType::RegisterHcle { length, .. } => {
                 if self.amount != 0 || self.to != Address::zero() || !self.data.is_empty() {
                     debug!(
-                        "Filiz registration requires zero amount, zero recipient, and empty data"
+                        "HCLE registration requires zero amount, zero recipient, and empty data"
                     );
                     return false;
                 }
-                if *length == 0 || *length > crate::consensus::filiz::FILIZ_CHAIN_LENGTH {
-                    debug!("Filiz registration length {length} is out of range");
+                if *length == 0
+                    || *length > crate::consensus::hash_chain_election::HCLE_CHAIN_LENGTH
+                {
+                    debug!("HCLE registration length {length} is out of range");
                     return false;
                 }
             }
@@ -2663,7 +2038,7 @@ impl Transaction {
             | TransactionType::Redelegate { .. }
             | TransactionType::ClaimRewards { .. }
             | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterFiliz { .. } => schedule.stake_gas,
+            | TransactionType::RegisterHcle { .. } => schedule.stake_gas,
             TransactionType::Vote => schedule.vote_gas,
             TransactionType::ContractCall => schedule.contract_call_gas,
             TransactionType::BnsCreateOffer
@@ -2737,24 +2112,24 @@ impl Transaction {
             TransactionType::Vault(_) => schedule.contract_call_gas * 2,
             TransactionType::PoaOnboarding(_) => schedule.contract_call_gas * 2,
             // A registry write; registration and a quota update also verify a
-            // BLS proof of possession or an ML-DSA-65 operator signature.
+            // BLS proof of possession or an disabled signature profile operator signature.
             TransactionType::Validator(_) => {
                 schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
             }
             // A registry write; a proof batch also hashes Merkle paths.
-            TransactionType::StorageV3(_) => schedule.contract_call_gas * 2,
+            TransactionType::Bud(_) => schedule.contract_call_gas * 2,
             // Stage 2 (`verify_algebra`) constraint evaluation without FRI.
             TransactionType::VerifyStark(_) => schedule.contract_call_gas,
+            // A lane write; evidence verifies two LMS signatures.
+            TransactionType::Lane(_) => {
+                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
+            }
+            // One policy write behind an SLH-DSA-SHAKE-256s verification, the
+            // costliest signature on any path.
+            TransactionType::AuthPolicy(_) => {
+                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 8
+            }
             TransactionType::RoleBond { .. } => schedule.contract_call_gas,
-            // A registry write that re-derives the manifest id over every
-            // shard: priced like the registry arms beside it. Opening a deal
-            // also verifies the operator's consent signature, so it adds
-            // one signature check on top.
-            TransactionType::Storage(
-                crate::domain::storage_tx::StorageTx::OpenDeal(_)
-                | crate::domain::storage_tx::StorageTx::AcceptReallocation(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
-            TransactionType::Storage(_) => schedule.contract_call_gas * 2,
             // One registry insert behind a relayer-bond lookup: priced like
             // the registry arms above.
             TransactionType::RelayCrossDomainMessage(_) => schedule.contract_call_gas * 2,
@@ -2774,8 +2149,13 @@ impl Transaction {
             // registry write. The policy and bond doors are registry writes.
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::Register(_)
+                | crate::cross_domain::external::ExternalDomainTx::RegisterRollup(_)
                 | crate::cross_domain::external::ExternalDomainTx::Readmit { .. },
             ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
+            // Five trie walks against the parent's root.
+            TransactionType::ExternalDomain(
+                crate::cross_domain::external::ExternalDomainTx::SubmitRollupStateProof(_),
+            ) => schedule.contract_call_gas * 4,
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::SubmitEvidence(_)
                 | crate::cross_domain::external::ExternalDomainTx::ChallengeContradiction(_)
@@ -2783,7 +2163,8 @@ impl Transaction {
             ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::SubmitFaultProof { .. }
-                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. },
+                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. }
+                | crate::cross_domain::external::ExternalDomainTx::ChallengeScheduledFork(_),
             ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2,
             TransactionType::ExternalDomain(_) => schedule.contract_call_gas * 2,
             // Registration validates the domain record and escrows a bond; a
@@ -2845,6 +2226,11 @@ impl Transaction {
                 | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
                 | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
             ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
+            // A double-root report checks two prover signatures before it
+            // freezes the domain and slashes the bond.
+            TransactionType::Bridge(
+                crate::cross_domain::bridge_tx::BridgeTx::ReportDoubleRoot { .. },
+            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 2,
             TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
         };
         let signature_gas = if self.signature.is_some() {
@@ -2860,6 +2246,70 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grant_row_encoding_is_its_chain_form() {
+        let row = crate::bud::grants::GrantRow {
+            grant_tag: [1; 32],
+            revoke_lock: [2; 32],
+            capsule: [3; 32],
+            expires_at_epoch: 0x0102_0304_0506_0708,
+            policy: crate::bud::grants::GrantPolicy(0x0A0B_0C0D),
+            reserved: 0x1122_3344,
+        };
+        let mut out = Vec::new();
+        encode_grant_row(&row, &mut out);
+        assert_eq!(out, row.to_bytes().to_vec());
+    }
+
+    #[test]
+    fn auth_policy_encoding_is_its_bincode() {
+        use crate::account_abstraction::auth_policy::{
+            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+        };
+        let device = DeviceRecord {
+            row: 3,
+            root: [7; 32],
+        };
+        let openings = [
+            None,
+            Some(PolicyOpening {
+                ed25519: [1; 32],
+                ml_dsa_87_digest: [2; 32],
+                first_device: device,
+            }),
+        ];
+        let changes = [
+            PolicyChange::AddDevice(device),
+            PolicyChange::RemoveDevice([0; 32]),
+            PolicyChange::RemoveDevice([4; 32]),
+            PolicyChange::ReplaceKeys {
+                ed25519: [8; 32],
+                ml_dsa_87_digest: [9; 32],
+            },
+            PolicyChange::ReplaceRoot {
+                root_digest: [10; 32],
+            },
+        ];
+        for opening in &openings {
+            for change in &changes {
+                for (root_key, root_signature) in [(vec![], vec![]), (vec![5; 40], vec![6; 70])] {
+                    let tx = AuthPolicyTx {
+                        account: test_addr_from_byte(9),
+                        opening: opening.clone(),
+                        change: change.clone(),
+                        root_key,
+                        root_signature,
+                    };
+                    let mut out = Vec::new();
+                    encode_auth_policy_tx(&tx, &mut out);
+                    let mut want = Vec::new();
+                    put_bytes(&mut want, &bincode::serialize(&tx).unwrap());
+                    assert_eq!(out, want, "{tx:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn settlement_signing_tags_separate_awards_from_shared_security() {
@@ -3068,20 +2518,16 @@ mod tests {
     }
 
     /// A V4 (Ed25519) signature verifies only against `from` read as an
-    /// Ed25519 public key; a V5 account's `from` is a key hash, so no V4
-    /// signature spends it.
-    // `WalletKeyPair` only exists with the (default-on) `wallet-ml-dsa`
-    // feature; without it this test does not compile.
-    #[cfg(feature = "wallet-ml-dsa")]
+    /// Ed25519 public key; a policy account's `from` is the Address V4 hash
+    /// of its first policy, so no V4 signature spends it.
     #[test]
-    fn a_v4_signature_cannot_spend_a_v5_account() {
-        let wallet = crate::crypto::primitives::WalletKeyPair::generate();
+    fn a_v4_signature_cannot_spend_a_policy_account() {
+        let account = Address::from(crate::crypto::auth_policy::address_v4(&[0x5A; 32]));
         let ed = KeyPair::generate().unwrap();
-        let mut tx =
-            Transaction::new_with_fee(wallet.address(), test_addr_from_byte(7u8), 5, 1, 0, vec![]);
+        let mut tx = Transaction::new_with_fee(account, test_addr_from_byte(7u8), 5, 1, 0, vec![]);
         tx.sign(&ed);
         assert_eq!(tx.signature_version, SIGNATURE_VERSION_V4);
-        assert_eq!(tx.from, wallet.address(), "the account under attack");
+        assert_eq!(tx.from, account, "the account under attack");
         assert!(
             !tx.verify(),
             "an Ed25519 key cannot sign for a key-hash address"
@@ -3136,6 +2582,102 @@ mod tests {
 
 // Canonical signing helpers. All variable-sized values carry a u64 LE
 // Length; enum and Option values have explicit tags.
+/// An `AuthPolicy` payload: the canonical bincode bytes of the whole record,
+/// length-prefixed. The bytes are written here field by field in bincode's
+/// layout (a string and a byte vector as a `u64` length and the bytes, an
+/// option as a `0`/`1` tag, an enum as its `u32` variant index, an array as
+/// its bytes), so every field is visibly signed and no encoder can fail on
+/// the signing path; `auth_policy_encoding_is_its_bincode` holds the
+/// equality for every variant. The fields went through `bincode::serialize`
+/// with an empty `Vec` on failure: two payloads that failed would have
+/// signed alike.
+fn encode_auth_policy_tx(
+    policy_tx: &crate::account_abstraction::auth_policy::AuthPolicyTx,
+    out: &mut Vec<u8>,
+) {
+    use crate::account_abstraction::auth_policy::{
+        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+    };
+    fn device(record: &DeviceRecord, body: &mut Vec<u8>) {
+        let DeviceRecord { row, root } = record;
+        put_u8(body, *row);
+        put_fixed(body, root);
+    }
+    // Naming every field makes a new one a compile error here until someone
+    // decides how it is signed. Each is then read as `policy_tx.<field>`, so
+    // the preimage names it where the signed-fields gate reads.
+    let AuthPolicyTx {
+        account: _,
+        opening: _,
+        change: _,
+        root_key: _,
+        root_signature: _,
+    } = policy_tx;
+    let mut body = Vec::new();
+    // `Address` serializes as its lowercase hex string.
+    put_string(&mut body, &policy_tx.account.to_hex());
+    match &policy_tx.opening {
+        None => put_u8(&mut body, 0),
+        Some(PolicyOpening {
+            ed25519,
+            ml_dsa_87_digest,
+            first_device,
+        }) => {
+            put_u8(&mut body, 1);
+            put_fixed(&mut body, ed25519);
+            put_fixed(&mut body, ml_dsa_87_digest);
+            device(first_device, &mut body);
+        }
+    }
+    match &policy_tx.change {
+        PolicyChange::AddDevice(record) => {
+            put_u32(&mut body, 0);
+            device(record, &mut body);
+        }
+        PolicyChange::RemoveDevice(digest) => {
+            put_u32(&mut body, 1);
+            put_fixed(&mut body, digest);
+        }
+        PolicyChange::ReplaceKeys {
+            ed25519,
+            ml_dsa_87_digest,
+        } => {
+            put_u32(&mut body, 2);
+            put_fixed(&mut body, ed25519);
+            put_fixed(&mut body, ml_dsa_87_digest);
+        }
+        PolicyChange::ReplaceRoot { root_digest } => {
+            put_u32(&mut body, 3);
+            put_fixed(&mut body, root_digest);
+        }
+    }
+    put_bytes(&mut body, &policy_tx.root_key);
+    put_bytes(&mut body, &policy_tx.root_signature);
+    put_bytes(out, &body);
+}
+
+/// A view grant row in its 112-byte chain form, field by field: byte for
+/// byte what `GrantRow::to_bytes` writes (`grant_row_encoding_is_its_chain_form`
+/// holds it).
+fn encode_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
+    // Naming every field makes a new one a compile error here until it is
+    // signed.
+    let crate::bud::grants::GrantRow {
+        grant_tag: _,
+        revoke_lock: _,
+        capsule: _,
+        expires_at_epoch: _,
+        policy: _,
+        reserved: _,
+    } = row;
+    put_fixed(out, &row.grant_tag);
+    put_fixed(out, &row.revoke_lock);
+    put_fixed(out, &row.capsule);
+    put_fixed(out, &row.expires_at_epoch.to_le_bytes());
+    put_fixed(out, &row.policy.0.to_le_bytes());
+    put_fixed(out, &row.reserved.to_le_bytes());
+}
+
 fn put_u8(out: &mut Vec<u8>, value: u8) {
     out.push(value);
 }
@@ -3228,7 +2770,7 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::StateUpdate { .. } => 44,
         TransactionType::Identity(_) => 45,
         TransactionType::Vault(_) => 46,
-        TransactionType::Storage(_) => 47,
+        // Tag 47 retired with the legacy storage door; never reuse.
         TransactionType::PoaOnboarding(_) => 48,
         TransactionType::RoleBond { .. } => 49,
         TransactionType::BridgeBurn(_) => 50,
@@ -3248,13 +2790,13 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::SetValidatorCommission { .. } => 61,
         TransactionType::CanaryCommit { .. } => 62,
         TransactionType::CanaryReveal { .. } => 63,
-        TransactionType::RegisterFiliz { .. } => 64,
+        TransactionType::RegisterHcle { .. } => 64,
         TransactionType::Redelegate { .. } => 65,
         TransactionType::ClaimRewards { .. } => 66,
         TransactionType::RoleUnbond { .. } => 67,
         TransactionType::RoleWithdraw { .. } => 68,
         TransactionType::Validator(_) => 69,
-        TransactionType::StorageV3(_) => 70,
+        TransactionType::Bud(_) => 70,
         TransactionType::BnsCreateOffer => 71,
         TransactionType::BnsCancelOffer => 72,
         TransactionType::BnsBuyName => 73,
@@ -3264,6 +2806,8 @@ const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
         TransactionType::BnsRemoveSubdomain => 77,
         TransactionType::BnsSetSubdomainContent => 79,
         TransactionType::VerifyStark(_) => 80,
+        TransactionType::Lane(_) => 81,
+        TransactionType::AuthPolicy(_) => 82,
     }
 }
 fn encode_chain(chain: ExternalChain, out: &mut Vec<u8>) {
@@ -3421,246 +2965,6 @@ fn encode_vault_tx(tx: &crate::socialfi::VaultTx, out: &mut Vec<u8>) {
     }
 }
 
-/// Canonical preimage of a storage transaction.
-///
-/// A manifest is committed whole: its id, the owner and sizes (written out
-/// again so the signature does not rely on the id alone), and then the
-/// shards, the scheme, the dictionary, the source, the edition and the
-/// encryption claim written out. A relay that rewrites any field changes
-/// the signing hash, so a bad copy cannot take the place of the honest one in
-/// a mempool that dedups on the hash.
-fn encode_storage_tx(tx: &crate::domain::storage_tx::StorageTx, out: &mut Vec<u8>) {
-    match tx {
-        crate::domain::storage_tx::StorageTx::RegisterManifest { manifest } => {
-            put_u8(out, 0);
-            out.extend_from_slice(manifest.manifest_id.as_bytes());
-            out.extend_from_slice(manifest.owner.as_bytes());
-            put_u64(out, manifest.content_size);
-            put_u64(out, manifest.total_size);
-            put_u32(out, manifest.shard_count);
-            encode_manifest_body(manifest, out);
-        }
-        crate::domain::storage_tx::StorageTx::DeclareOperatorClass { class } => {
-            put_u8(out, 1);
-            put_u8(
-                out,
-                match class {
-                    crate::domain::storage_deal::OperatorClass::AlwaysOn => 0,
-                    crate::domain::storage_deal::OperatorClass::Mobile => 1,
-                },
-            );
-        }
-        crate::domain::storage_tx::StorageTx::DeclareSelfHostPolicy {
-            manifest_id,
-            policy,
-            profile,
-        } => {
-            put_u8(out, 2);
-            put_fixed(out, manifest_id.as_bytes());
-            put_fixed(out, policy.content_id.as_bytes());
-            put_fixed(out, policy.owner.as_bytes());
-            put_u8(out, u8::from(policy.critical));
-            out.extend_from_slice(&policy.required_paid_replicas.to_le_bytes());
-            put_u8(out, u8::from(policy.self_host_allowed));
-            put_fixed(out, profile.owner.as_bytes());
-            put_fixed(out, &profile.device_commitment);
-            put_u8(
-                out,
-                match profile.availability {
-                    crate::storage::MobileAvailabilityClass::Opportunistic => 0,
-                    crate::storage::MobileAvailabilityClass::Scheduled => 1,
-                    crate::storage::MobileAvailabilityClass::AlwaysOnReplica => 2,
-                },
-            );
-            put_u64(out, profile.max_storage_bytes);
-            put_u8(out, u8::from(profile.metered_network_ok));
-            put_u8(out, u8::from(profile.battery_saver_aware));
-            put_u64(out, profile.last_seen_block);
-        }
-        crate::domain::storage_tx::StorageTx::OpenDeal(open) => {
-            put_u8(out, 3);
-            put_u32(out, open.domain_id);
-            put_fixed(out, open.manifest_id.as_bytes());
-            put_fixed(out, open.shard_id.as_bytes());
-            put_u32(out, open.shard_size);
-            put_fixed(out, open.operator.as_bytes());
-            put_u8(out, open.replica_index);
-            put_u64(out, open.start_epoch);
-            put_u64(out, open.end_epoch);
-            put_u64(out, open.economics.operator_bond);
-            put_u64(out, open.economics.fee_per_byte_epoch);
-            put_bytes(out, &open.merkle_proof);
-            put_fixed(out, &open.storage_root);
-            // The consent is committed whole, signature included, so a relay
-            // cannot strip it or swap in another valid one.
-            put_fixed(out, &open.operator_consent.owner_key);
-            put_bytes(out, &open.operator_consent.signature);
-        }
-        crate::domain::storage_tx::StorageTx::AnswerCodingAudit {
-            audit_id,
-            data_column,
-            parity_byte,
-            column_proof,
-        } => {
-            put_u8(out, 4);
-            put_u64(out, *audit_id);
-            put_bytes(out, data_column);
-            put_u8(out, *parity_byte);
-            // The proof is part of the signed body: a relay that dropped it
-            // would turn a proven answer into an unproven one, and a relay that
-            // swapped it would answer for a byte the operator never held.
-            put_u32(out, column_proof.len() as u32);
-            for sibling in column_proof {
-                put_fixed(out, sibling);
-            }
-        }
-        crate::domain::storage_tx::StorageTx::AcceptReallocation(accept) => {
-            put_u8(out, 5);
-            put_u64(out, accept.ticket_id);
-            // The declared size is signed with the rest of the body: a relay
-            // that dropped or changed it would present the operator's consent
-            // for a placement length the operator never agreed to.
-            put_u32(out, accept.shard_size);
-            put_fixed(out, accept.replacement_operator.as_bytes());
-            put_u64(out, accept.start_epoch);
-            put_u64(out, accept.end_epoch);
-            put_u64(out, accept.economics.operator_bond);
-            put_u64(out, accept.economics.fee_per_byte_epoch);
-            put_bytes(out, &accept.merkle_proof);
-            put_fixed(out, &accept.storage_root);
-            // Committed whole, like the deal-open consent.
-            put_fixed(out, &accept.operator_consent.owner_key);
-            put_bytes(out, &accept.operator_consent.signature);
-        }
-        crate::domain::storage_tx::StorageTx::OpenChallenge {
-            deal_id,
-            range_len,
-            deadline_epoch,
-            opener_bond,
-        } => {
-            put_u8(out, 6);
-            put_u64(out, *deal_id);
-            put_u64(out, *range_len);
-            put_u64(out, *deadline_epoch);
-            put_u64(out, *opener_bond);
-        }
-        crate::domain::storage_tx::StorageTx::AnswerChallenge {
-            challenge_id,
-            range_hash,
-            proof,
-        } => {
-            put_u8(out, 7);
-            put_u64(out, *challenge_id);
-            put_fixed(out, range_hash.as_bytes());
-            put_bytes(out, proof);
-        }
-        crate::domain::storage_tx::StorageTx::IssueViewGrant {
-            content_id,
-            grantee,
-            key_id,
-            policy,
-        } => {
-            put_u8(out, 8);
-            put_fixed(out, content_id.as_bytes());
-            match grantee {
-                Some(g) => {
-                    put_u8(out, 1);
-                    put_fixed(out, g.as_bytes());
-                }
-                None => put_u8(out, 0),
-            }
-            put_fixed(out, key_id);
-            put_u8(
-                out,
-                match policy {
-                    crate::storage::ViewPolicy::OwnerOnly => 1,
-                    crate::storage::ViewPolicy::NamedGrantee => 2,
-                    crate::storage::ViewPolicy::PublicKeyId => 3,
-                },
-            );
-        }
-        crate::domain::storage_tx::StorageTx::RevokeViewGrant { grant_id } => {
-            put_u8(out, 9);
-            put_u64(out, *grant_id);
-        }
-        crate::domain::storage_tx::StorageTx::SocialDelete { content_id } => {
-            put_u8(out, 10);
-            put_fixed(out, content_id.as_bytes());
-        }
-        crate::domain::storage_tx::StorageTx::CommitConfidentialBody { commit } => {
-            put_u8(out, 11);
-            put_fixed(out, commit.content_id.as_bytes());
-            put_u8(out, commit.encryption.commitment_tag());
-            put_fixed(out, &commit.ciphertext_root);
-            put_u8(
-                out,
-                match commit.proof_kind {
-                    crate::storage::ConfidentialProofKind::RetrievalChallenge => 1,
-                    crate::storage::ConfidentialProofKind::ZkStorageProof => 2,
-                    crate::storage::ConfidentialProofKind::TeeAttested => 3,
-                    crate::storage::ConfidentialProofKind::HybridZkTee => 4,
-                },
-            );
-            // The commitment hashes the cipher named inside the encryption
-            // claim too, which the tag above leaves out.
-            put_fixed(out, &commit.commitment());
-        }
-    }
-}
-
-/// Every field of a manifest that the id and the fields above leave out or
-/// fold ambiguously, written explicitly. The id preimage appends the source
-/// bytes and the dictionary bytes without tags, so two different splits of
-/// source and dictionary can share an id; writing both here keeps them apart.
-fn encode_manifest_body(manifest: &crate::storage::ContentManifest, out: &mut Vec<u8>) {
-    put_u64(out, manifest.shards.len() as u64);
-    for shard in &manifest.shards {
-        put_u32(out, shard.index);
-        put_fixed(out, shard.shard_id.as_bytes());
-        put_u32(out, shard.size);
-        put_u8(
-            out,
-            match shard.kind {
-                crate::storage::ShardKind::Data => 0,
-                crate::storage::ShardKind::Parity => 1,
-            },
-        );
-    }
-    put_u32(out, manifest.erasure.k);
-    put_u32(out, manifest.erasure.n);
-    match &manifest.dictionary_id {
-        None => put_u8(out, 0),
-        Some(dictionary) => {
-            put_u8(out, 1);
-            put_fixed(out, dictionary.as_bytes());
-        }
-    }
-    // The source commitment is injective: a variant tag plus the digest of
-    // the recipe, so a spec is committed without spelling it out.
-    put_bytes(
-        out,
-        &crate::storage::generated::source_commitment_bytes(&manifest.source),
-    );
-    put_u8(
-        out,
-        match manifest.edition {
-            crate::storage::BudStorageEdition::Classic => 1,
-            crate::storage::BudStorageEdition::Three => 3,
-        },
-    );
-    put_u8(out, manifest.encryption.commitment_tag());
-    // Column commitments of the parity shards. Length-prefixed and written on
-    // every encoding (an empty list is a zero length, not an absence) so the
-    // signing preimage cannot tell two manifests apart by their roots alone.
-    // They are also inside `manifest_id`, which the preimage already carries -
-    // that makes a rewrite detectable, this makes it a signature failure
-    // rather than a refused registration.
-    put_u32(out, manifest.column_roots.len() as u32);
-    for root in &manifest.column_roots {
-        put_fixed(out, root);
-    }
-}
-
 /// Canonical preimage of a validator transaction: every field of every carried
 /// struct, written explicitly (the signature preimage is the consensus
 /// commitment; bincode is only the wire format).
@@ -3727,8 +3031,7 @@ fn encode_validator_seat(seat: Option<&crate::validators::SeatFields>, out: &mut
     match seat {
         Some(seat) => {
             put_u8(out, 1);
-            put_bytes(out, &seat.vrf_key);
-            put_bytes(out, &seat.pq_vote_key);
+            put_bytes(out, &seat.lane_key);
             put_fixed(out, &seat.leader_commitment.commitment);
             put_u64(out, seat.leader_commitment.length);
         }
@@ -3758,6 +3061,7 @@ fn encode_identity_tx(tx: &crate::registry::IdentityTx, out: &mut Vec<u8>) {
             match consent {
                 Some(consent) => {
                     put_u8(out, 1);
+                    put_fixed(out, consent.account.as_bytes());
                     put_bytes(out, &consent.public_key);
                     put_bytes(out, &consent.signature);
                 }
@@ -3778,9 +3082,39 @@ fn encode_identity_tx(tx: &crate::registry::IdentityTx, out: &mut Vec<u8>) {
             put_fixed(out, new_key);
             put_u64(out, approvals.len() as u64);
             for approval in approvals {
+                put_fixed(out, approval.account.as_bytes());
                 put_bytes(out, &approval.public_key);
                 put_bytes(out, &approval.signature);
             }
+        }
+        crate::registry::IdentityTx::BindAccount {
+            account,
+            remote_account,
+            proof,
+        } => {
+            put_u8(out, 4);
+            put_bytes(out, account.as_bytes());
+            match remote_account {
+                Some(remote) => {
+                    put_u8(out, 1);
+                    put_bytes(out, remote.as_bytes());
+                }
+                None => put_u8(out, 0),
+            }
+            match proof {
+                crate::registry::account_binding::ControlProof::Eip191 { signature } => {
+                    put_u8(out, 1);
+                    put_bytes(out, signature);
+                }
+                crate::registry::account_binding::ControlProof::Ed25519 { signature } => {
+                    put_u8(out, 2);
+                    put_bytes(out, signature);
+                }
+            }
+        }
+        crate::registry::IdentityTx::UnbindAccount { account } => {
+            put_u8(out, 5);
+            put_bytes(out, account.as_bytes());
         }
     }
 }
@@ -3795,7 +3129,7 @@ fn encode_identity_record(record: &crate::registry::IdentityRecord, out: &mut Ve
         put_u8(
             out,
             match method.kind {
-                crate::registry::MethodKind::MlDsa87 => 0,
+                crate::registry::MethodKind::AccountPolicy => 0,
             },
         );
         match method.revoked_at {
@@ -3849,22 +3183,22 @@ fn encode_credential_commitment(
     }
 }
 
-fn encode_pollen_asset(asset: &crate::pollen::DataAsset, out: &mut Vec<u8>) {
+fn encode_pollen_asset(asset: &crate::data_market::DataAsset, out: &mut Vec<u8>) {
     put_fixed(out, &asset.asset_id.0);
     put_fixed(out, asset.owner.as_bytes());
-    put_fixed(out, &asset.manifest_id.0);
+    put_fixed(out, &asset.manifest_id.digest);
     put_fixed(out, &asset.metadata_commitment);
     put_u8(out, u8::from(asset.encrypted));
     put_u8(
         out,
         match asset.status {
-            crate::pollen::DataAssetStatus::Active => 1,
-            crate::pollen::DataAssetStatus::Revoked => 2,
+            crate::data_market::DataAssetStatus::Active => 1,
+            crate::data_market::DataAssetStatus::Revoked => 2,
         },
     );
 }
 
-fn encode_pollen_grant(grant: &crate::pollen::AccessGrant, out: &mut Vec<u8>) {
+fn encode_pollen_grant(grant: &crate::data_market::AccessGrant, out: &mut Vec<u8>) {
     put_fixed(out, &grant.grant_id.0);
     put_fixed(out, &grant.asset_id.0);
     put_fixed(out, grant.owner.as_bytes());
@@ -3879,15 +3213,19 @@ fn encode_pollen_grant(grant: &crate::pollen::AccessGrant, out: &mut Vec<u8>) {
     put_u8(
         out,
         match grant.status {
-            crate::pollen::AccessGrantStatus::Active => 1,
-            crate::pollen::AccessGrantStatus::Revoked => 2,
+            crate::data_market::AccessGrantStatus::Active => 1,
+            crate::data_market::AccessGrantStatus::Revoked => 2,
         },
     );
     put_fixed(out, grant.owner_signature.as_bytes());
+    // Written only when bound, so an unbound record keeps its preimage.
+    if grant.bud_grant_tag != [0u8; 32] {
+        put_fixed(out, &grant.bud_grant_tag);
+    }
 }
 
 fn encode_pollen_sale_authorization(
-    authorization: &crate::pollen::SaleAuthorization,
+    authorization: &crate::data_market::SaleAuthorization,
     out: &mut Vec<u8>,
 ) {
     put_fixed(out, &authorization.authorization_id.0);
@@ -4011,10 +3349,11 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         }
         TransactionType::RegisterConsensusKeys(registration) => {
             put_string(out, &registration.scheme_id);
-            put_bytes(out, &registration.vrf_public_key);
             put_bytes(out, &registration.bls_public_key);
             put_bytes(out, &registration.pop_signature);
-            put_bytes(out, &registration.pq_public_key);
+            put_bytes(out, &registration.lane_key);
+            put_fixed(out, &registration.hcle_commitment);
+            put_u64(out, registration.hcle_length);
         }
         TransactionType::NftBoost { nft_id, amount } => {
             put_u64(out, *nft_id);
@@ -4049,7 +3388,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_fixed(out, &res.external_state_root);
         }
         TransactionType::AiOfferData { cid, price } => {
-            put_fixed(out, &cid.0);
+            put_fixed(out, &cid.digest);
             put_u64(out, *price);
         }
         TransactionType::AiPurchaseData { offer_id } => put_u64(out, *offer_id),
@@ -4065,7 +3404,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             match manifest_id {
                 Some(id) => {
                     put_u8(out, 1);
-                    put_fixed(out, &id.0);
+                    put_fixed(out, &id.digest);
                 }
                 None => put_u8(out, 0),
             }
@@ -4095,7 +3434,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 Some(p) => {
                     put_u8(out, 1);
                     put_fixed(out, &p.asset_id.0);
-                    put_fixed(out, &p.content_id.0);
+                    put_fixed(out, &p.content_id.digest);
                     put_u8(out, p.kind.perception_tag());
                     put_u32(out, p.declared_units);
                 }
@@ -4228,7 +3567,6 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u32(out, *role);
         }
         TransactionType::Vault(vault_tx) => encode_vault_tx(vault_tx, out),
-        TransactionType::Storage(storage_tx) => encode_storage_tx(storage_tx, out),
         TransactionType::RelayCrossDomainMessage(message) => encode_message(message, out),
         TransactionType::RoleUnbond { role } => {
             put_u8(out, 51);
@@ -4241,13 +3579,23 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
         TransactionType::Validator(validator_tx) => encode_validator_tx(validator_tx, out),
         // The whole payload is signed: its canonical bincode bytes,
         // length-prefixed.
-        TransactionType::StorageV3(storage_tx) => {
+        TransactionType::Bud(storage_tx) => {
             put_u8(out, 70);
-            encode_storage_v3_tx(storage_tx, out);
+            encode_bud_tx(storage_tx, out);
         }
         TransactionType::VerifyStark(verify_tx) => {
             put_u8(out, 80);
             encode_verify_stark_tx(verify_tx, out);
+        }
+        TransactionType::Lane(lane_tx) => {
+            put_u8(out, 81);
+            encode_lane_tx(lane_tx, out);
+        }
+        // The whole payload is signed: its canonical bincode bytes,
+        // length-prefixed.
+        TransactionType::AuthPolicy(policy_tx) => {
+            put_u8(out, 82);
+            encode_auth_policy_tx(policy_tx, out);
         }
         TransactionType::ExternalDomain(external_tx) => {
             put_u8(out, 53);
@@ -4270,7 +3618,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_u8(out, *canary);
             put_bytes(out, proof);
         }
-        TransactionType::RegisterFiliz { commitment, length } => {
+        TransactionType::RegisterHcle { commitment, length } => {
             put_u8(out, 58);
             put_fixed(out, commitment);
             put_u64(out, *length);
@@ -4326,7 +3674,6 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 match message.source_quantum_class {
                     None => 0,
                     Some(crate::crypto::facts::QuantumClass::Classical) => 1,
-                    Some(crate::crypto::facts::QuantumClass::Lattice) => 2,
                     Some(crate::crypto::facts::QuantumClass::Hash) => 3,
                 },
             );
@@ -4408,6 +3755,35 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, message_id);
             put_u32(out, *source_domain);
             encode_merkle_proof(proof, out);
+        }
+        BridgeTx::PostProverBond { domain, bond_atoms } => {
+            put_u8(out, 6);
+            put_u32(out, *domain);
+            put_u64(out, *bond_atoms);
+        }
+        BridgeTx::PinProver {
+            domain,
+            prover_ed25519_pubkey,
+        } => {
+            put_u8(out, 7);
+            put_u32(out, *domain);
+            put_fixed(out, prover_ed25519_pubkey);
+        }
+        BridgeTx::ReportDoubleRoot {
+            domain,
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+        } => {
+            put_u8(out, 8);
+            put_u32(out, *domain);
+            put_u64(out, *domain_height);
+            put_fixed(out, state_root_a);
+            put_bytes(out, ed25519_sig_a);
+            put_fixed(out, state_root_b);
+            put_bytes(out, ed25519_sig_b);
         }
     }
 }
@@ -4546,7 +3922,7 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             // Same convention as AppBinding: the bincode encoding of the whole
             // variant is the signed payload; the door bounds every field.
             let bytes = bincode::serialize(shared_tx)
-                .unwrap_or_else(|_| b"budlum/mikoriza/serialize-failed".to_vec());
+                .unwrap_or_else(|_| b"budlum/shared_security/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
         SettlementTx::DeliverMessage(delivery) => {
@@ -4574,6 +3950,46 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u8(out, 10);
             let bytes = postcard::to_allocvec(uol_tx.as_ref())
                 .unwrap_or_else(|_| b"budlum/object-layer/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::NotaryAnchor { root, entry_count } => {
+            put_u8(out, 11);
+            put_fixed(out, root);
+            put_u64(out, *entry_count);
+        }
+        // Tag 12 carried LDF certificates; they travel in the block body now.
+        SettlementTx::DeepLock(lock) => {
+            put_u8(out, 13);
+            encode_ldf_certificate(&lock.certificate, out);
+            put_option_fixed32(out, lock.previous);
+            put_u64(out, lock.bridge.len() as u64);
+            for a in &lock.bridge {
+                put_fixed(out, &a.member);
+                put_bytes(out, &a.signature);
+            }
+        }
+        SettlementTx::Swap(swap_tx) => {
+            put_u8(out, 14);
+            let bytes = bincode::serialize(swap_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/swap/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::Outbox(outbox_tx) => {
+            put_u8(out, 15);
+            let bytes = bincode::serialize(outbox_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/outbox/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::ContentFacts(content_tx) => {
+            put_u8(out, 16);
+            let bytes = bincode::serialize(content_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/content-facts/serialize-failed".to_vec());
+            put_bytes(out, &bytes);
+        }
+        SettlementTx::Bundle(bundle_tx) => {
+            put_u8(out, 17);
+            let bytes = bincode::serialize(bundle_tx.as_ref())
+                .unwrap_or_else(|_| b"budlum/bundle/serialize-failed".to_vec());
             put_bytes(out, &bytes);
         }
     }
@@ -4689,14 +4105,11 @@ fn encode_proof_market_tx(tx: &crate::settlement::proof_market::ProofMarketTx, o
     }
 }
 
-/// Canonical preimage of a B.U.D. 3.0 storage transaction. Every pub field of
+/// Canonical preimage of a B.U.D. storage transaction. Every pub field of
 /// every carried variant and struct is written explicitly; nothing is bincode-ed
 /// (enforced by `wire-fields-are-signed`).
-fn encode_storage_v3_content_id(
-    content_id: &crate::storage::bud3::content_id::ContentId,
-    out: &mut Vec<u8>,
-) {
-    use crate::storage::bud3::content_id::ContentIdKind;
+fn encode_bud_content_id(content_id: &crate::bud::content_id::ContentId, out: &mut Vec<u8>) {
+    use crate::bud::content_id::ContentIdKind;
     match content_id.kind {
         ContentIdKind::Public => put_u8(out, 0),
         ContentIdKind::Sealed => put_u8(out, 1),
@@ -4705,7 +4118,7 @@ fn encode_storage_v3_content_id(
     put_u64(out, content_id.len);
 }
 
-fn encode_storage_v3_profile(profile: &crate::storage::bud3::limits::Profile, out: &mut Vec<u8>) {
+fn encode_bud_profile(profile: &crate::bud::limits::Profile, out: &mut Vec<u8>) {
     out.extend_from_slice(&profile.id.to_le_bytes());
     put_u8(out, profile.qr_version);
     out.extend_from_slice(&profile.symbol_size.to_le_bytes());
@@ -4713,34 +4126,20 @@ fn encode_storage_v3_profile(profile: &crate::storage::bud3::limits::Profile, ou
     put_u32(out, profile.k_max);
 }
 
-fn encode_storage_v3_record(
-    record: &crate::storage::bud3::pipeline::ObjectRecord,
-    out: &mut Vec<u8>,
-) {
-    encode_storage_v3_content_id(&record.content_id, out);
+fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<u8>) {
+    encode_bud_content_id(&record.content_id, out);
     put_u64(out, record.object_len);
     put_fixed(out, &record.commitment);
-    encode_storage_v3_profile(&record.profile, out);
+    encode_bud_profile(&record.profile, out);
     out.extend_from_slice(&record.codec.to_le_bytes());
     put_u32(out, record.symbols_per_segment);
-    put_u64(out, record.symbol_roots.len() as u64);
-    for root in &record.symbol_roots {
-        put_fixed(out, root);
-    }
+    put_fixed(out, &record.segments_root);
+    // The base, the sketch and `no_base` are signed: a relay cannot point a
+    // registration at another base.
+    out.extend_from_slice(&record.reference.encode());
 }
 
-fn encode_storage_v3_share(share: &crate::storage::bud3::placement::Share, out: &mut Vec<u8>) {
-    use crate::storage::bud3::placement::Class;
-    put_fixed(out, &share.validator);
-    match share.class {
-        Class::Full => put_u8(out, 0),
-        Class::Mobile => put_u8(out, 1),
-    }
-    put_u32(out, share.first_esi);
-    put_u32(out, share.symbols);
-}
-
-fn encode_storage_v3_proof(proof: &crate::storage::bud3::custody::CustodyProof, out: &mut Vec<u8>) {
+fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
     put_u64(out, proof.position);
@@ -4754,23 +4153,90 @@ fn encode_storage_v3_proof(proof: &crate::storage::bud3::custody::CustodyProof, 
     for step in &proof.root_path {
         put_option_fixed32(out, *step);
     }
+    put_fixed(out, &proof.segment_root);
+    put_u64(out, proof.segment_path.len() as u64);
+    for step in &proof.segment_path {
+        put_option_fixed32(out, *step);
+    }
 }
 
-fn encode_storage_v3_grant_row(row: &crate::storage::bud3::grants::GrantRow, out: &mut Vec<u8>) {
-    put_fixed(out, &row.grant_tag);
-    put_bytes(out, &row.one_time_pk);
-    put_bytes(out, &row.sealed_key_package);
-    put_u64(out, row.expires_at_epoch);
+fn encode_bud_shred_auth(auth: &crate::bud::delete::GrantShredAuth, out: &mut Vec<u8>) {
+    put_fixed(out, &auth.grant_tag);
+    put_fixed(out, &auth.revoke_secret);
 }
 
-fn encode_storage_v3_shred_auth(
-    auth: &crate::storage::bud3::delete::GrantShredAuth,
+fn encode_block_lock(lock: &crate::consensus::ldf::lock::BlockLock, out: &mut Vec<u8>) {
+    put_bytes(out, &lock.message());
+    put_bytes(out, &lock.signature);
+}
+fn encode_signed_lane_message(
+    m: &crate::consensus::ldf::lane_tx::SignedLaneMessage,
     out: &mut Vec<u8>,
 ) {
-    put_fixed(out, &auth.grant_tag);
-    put_bytes(out, &auth.one_time_signature);
+    put_u64(out, m.height);
+    put_bytes(out, &m.message);
+    put_bytes(out, &m.signature);
 }
-
+fn encode_ldf_certificate(
+    cert: &crate::consensus::ldf::certificate::LdfCertificate,
+    out: &mut Vec<u8>,
+) {
+    put_bytes(
+        out,
+        &cert.subject.message(crate::consensus::ldf::sig::Lane::A),
+    );
+    for lane in [&cert.lane_a, &cert.lane_b] {
+        put_u64(out, lane.len() as u64);
+        for a in lane {
+            put_fixed(out, &a.member);
+            put_bytes(out, &a.signature);
+        }
+    }
+}
+fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>) {
+    use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
+    match tx {
+        LaneTx::RegisterWork {
+            key,
+            hcle_commitment,
+        } => {
+            put_u8(out, 0);
+            put_bytes(out, &key.to_bytes());
+            put_fixed(out, hcle_commitment);
+        }
+        LaneTx::RefreshWorkHcle { hcle_commitment } => {
+            put_u8(out, 1);
+            put_fixed(out, hcle_commitment);
+        }
+        LaneTx::ExitWork => put_u8(out, 2),
+        LaneTx::WithdrawWork => put_u8(out, 3),
+        LaneTx::HandoverLaneA { next_key } => {
+            put_u8(out, 5);
+            put_bytes(out, &next_key.to_bytes());
+        }
+        LaneTx::SubmitEvidence(evidence) => {
+            put_u8(out, 4);
+            match evidence.as_ref() {
+                LaneEvidence::LockEquivocation(e) => {
+                    put_u8(out, 0);
+                    encode_block_lock(&e.first, out);
+                    encode_block_lock(&e.second, out);
+                }
+                LaneEvidence::LeafReuse(r) => {
+                    put_u8(out, 1);
+                    put_fixed(out, &r.member);
+                    encode_signed_lane_message(&r.first, out);
+                    encode_signed_lane_message(&r.second, out);
+                }
+                LaneEvidence::ConflictingCertificates(c) => {
+                    put_u8(out, 2);
+                    encode_ldf_certificate(&c.first, out);
+                    encode_ldf_certificate(&c.second, out);
+                }
+            }
+        }
+    }
+}
 fn encode_verify_stark_tx(
     tx: &crate::aggregation::programs::pcs_claim::VerifyStarkTx,
     out: &mut Vec<u8>,
@@ -4815,103 +4281,54 @@ fn encode_verify_stark_tx(
     put_opt_ext_slice(out, tx.opened_values.random.as_ref());
 }
 
-fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Vec<u8>) {
-    use crate::storage::bud3::tx::StorageTxV3;
+fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
+    use crate::bud::tx::BudTx;
     match tx {
-        StorageTxV3::RegisterObject {
+        BudTx::RegisterObject {
             record,
-            shares,
             lifetime_epochs,
+            gateway,
         } => {
             put_u8(out, 0);
-            encode_storage_v3_record(record, out);
-            put_u64(out, shares.len() as u64);
-            for (seg, share) in shares {
-                put_u64(out, *seg);
-                encode_storage_v3_share(share, out);
-            }
+            encode_bud_record(record, out);
             put_u64(out, *lifetime_epochs);
+            // The gateway is signed: a relay cannot redirect its share.
+            put_option_fixed32(out, *gateway);
         }
-        StorageTxV3::CustodyAck { object } => {
+        BudTx::CustodyAck { object } => {
             put_u8(out, 1);
             put_fixed(out, object);
         }
-        StorageTxV3::CustodyProofBatch { proofs } => {
+        BudTx::CustodyProofBatch { proofs } => {
             put_u8(out, 2);
             put_u64(out, proofs.len() as u64);
             for (object, proof) in proofs {
                 put_fixed(out, object);
-                encode_storage_v3_proof(proof, out);
+                encode_bud_proof(proof, out);
             }
         }
-        StorageTxV3::RecordRepair {
-            object,
-            segment,
-            new_shares,
-            new_symbols,
-            new_root,
-            witness,
-        } => {
-            put_u8(out, 3);
+        BudTx::ReclaimShare { object, proofs } => {
+            put_u8(out, 15);
             put_fixed(out, object);
-            put_u64(out, *segment);
-            put_u64(out, new_shares.len() as u64);
-            for share in new_shares {
-                encode_storage_v3_share(share, out);
-            }
-            put_u64(out, new_symbols.len() as u64);
-            for sym in new_symbols {
-                put_u64(out, sym.segment);
-                put_u32(out, sym.esi);
-                put_bytes(out, &sym.data);
-            }
-            put_fixed(out, new_root);
-            match witness {
-                crate::storage::bud3::repair::RepairWitness::ProvenSymbols(proofs) => {
-                    put_u8(out, 0);
-                    put_u64(out, u64::try_from(proofs.len()).unwrap_or(u64::MAX));
-                    for p in proofs {
-                        put_u32(out, p.root_index);
-                        put_u64(out, p.position);
-                        put_u64(out, u64::try_from(p.root_path.len()).unwrap_or(u64::MAX));
-                        for step in &p.root_path {
-                            match step {
-                                None => put_u8(out, 0),
-                                Some(h) => {
-                                    put_u8(out, 1);
-                                    put_fixed(out, h);
-                                }
-                            }
-                        }
-                        put_u64(out, p.symbol.segment);
-                        put_u32(out, p.symbol.esi);
-                        put_bytes(out, &p.symbol.data);
-                    }
-                }
-                crate::storage::bud3::repair::RepairWitness::ValidatorAttestations(atts) => {
-                    put_u8(out, 1);
-                    put_u64(out, u64::try_from(atts.len()).unwrap_or(u64::MAX));
-                    for att in atts {
-                        put_fixed(out, &att.validator);
-                        put_bytes(out, &att.signature);
-                    }
-                }
+            put_u64(out, proofs.len() as u64);
+            for proof in proofs {
+                encode_bud_proof(proof, out);
             }
         }
-        StorageTxV3::BindNft { nft, object } => {
+        BudTx::BindNft { nft, object } => {
             put_u8(out, 4);
             put_fixed(out, nft);
             put_fixed(out, object);
         }
-        StorageTxV3::BurnReference { nft } => {
+        BudTx::BurnReference { nft } => {
             put_u8(out, 5);
             put_fixed(out, nft);
         }
-        StorageTxV3::DeleteObject { object } => {
+        BudTx::DeleteObject { object } => {
             put_u8(out, 14);
             put_fixed(out, object);
         }
-        StorageTxV3::RenewObject {
+        BudTx::RenewObject {
             object,
             extra_epochs,
         } => {
@@ -4919,37 +4336,39 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_fixed(out, object);
             put_u64(out, *extra_epochs);
         }
-        StorageTxV3::DeclineContent { content } => {
+        BudTx::DeclineContent { content } => {
             put_u8(out, 7);
-            encode_storage_v3_content_id(content, out);
+            encode_bud_content_id(content, out);
         }
-        StorageTxV3::IssueViewGrant {
+        BudTx::IssueViewGrant {
             nft,
             grant_nonce,
             row,
+            capsule,
         } => {
             put_u8(out, 8);
             put_fixed(out, nft);
             put_fixed(out, grant_nonce);
-            encode_storage_v3_grant_row(row, out);
+            encode_grant_row(row, out);
+            put_bytes(out, capsule);
         }
-        StorageTxV3::RevokeViewGrant {
+        BudTx::RevokeViewGrant {
             grant_tag,
-            one_time_signature,
+            revoke_secret,
         } => {
             put_u8(out, 9);
             put_fixed(out, grant_tag);
-            put_bytes(out, one_time_signature);
+            put_fixed(out, revoke_secret);
         }
-        StorageTxV3::SocialDelete { nft, grant_shreds } => {
+        BudTx::SocialDelete { nft, grant_shreds } => {
             put_u8(out, 10);
             put_fixed(out, nft);
             put_u64(out, grant_shreds.len() as u64);
             for auth in grant_shreds {
-                encode_storage_v3_shred_auth(auth, out);
+                encode_bud_shred_auth(auth, out);
             }
         }
-        StorageTxV3::ReleaseShares {
+        BudTx::ReleaseShares {
             object,
             segment,
             lower_quota_bytes,
@@ -4965,31 +4384,25 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             }
             put_u64(out, *lower_quota_bytes);
         }
-        StorageTxV3::ReplaceObject {
+        BudTx::ReplaceObject {
             old_object,
             new_record,
-            new_shares,
             attestations,
             proposer_stake,
         } => {
             put_u8(out, 12);
             put_fixed(out, old_object);
-            encode_storage_v3_record(new_record, out);
-            put_u64(out, new_shares.len() as u64);
-            for (seg, share) in new_shares {
-                put_u64(out, *seg);
-                encode_storage_v3_share(share, out);
-            }
+            encode_bud_record(new_record, out);
             put_u64(out, attestations.len() as u64);
             for att in attestations {
                 put_fixed(out, &att.validator);
-                encode_storage_v3_content_id(&att.verified_content_id, out);
+                encode_bud_content_id(&att.verified_content_id, out);
                 put_fixed(out, &att.new_commitment);
                 put_bytes(out, &att.signature);
             }
             put_u64(out, *proposer_stake);
         }
-        StorageTxV3::PayFallbackView {
+        BudTx::PayFallbackView {
             object,
             receipt_id,
             amount_atoms,
@@ -4998,6 +4411,146 @@ fn encode_storage_v3_tx(tx: &crate::storage::bud3::tx::StorageTxV3, out: &mut Ve
             put_fixed(out, object);
             put_fixed(out, receipt_id);
             put_u64(out, *amount_atoms);
+        }
+        BudTx::Takedown { content } => {
+            put_u8(out, 16);
+            encode_bud_content_id(content, out);
+        }
+        BudTx::SetCatalog { tag, object } => {
+            put_u8(out, 17);
+            put_fixed(out, tag);
+            put_fixed(out, object);
+        }
+        BudTx::MoveNft {
+            nft,
+            object,
+            sealed_meta,
+        } => {
+            put_u8(out, 18);
+            put_fixed(out, nft);
+            put_fixed(out, object);
+            match sealed_meta {
+                Some(meta) => {
+                    put_u8(out, 1);
+                    put_fixed(out, meta);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        BudTx::RegisterBoardKey { kem_public, lane } => {
+            put_u8(out, 19);
+            put_bytes(out, kem_public);
+            put_u8(
+                out,
+                match lane {
+                    None => 0,
+                    Some(crate::consensus::ldf::sig::Lane::A) => 1,
+                    Some(crate::consensus::ldf::sig::Lane::B) => 2,
+                },
+            );
+        }
+        BudTx::ConsumeGrant {
+            grant_tag,
+            ephemeral_public,
+            fee_atoms,
+            height,
+        } => {
+            put_u8(out, 20);
+            put_fixed(out, grant_tag);
+            put_bytes(out, ephemeral_public);
+            put_u64(out, *fee_atoms);
+            put_u64(out, *height);
+        }
+        BudTx::ReportRelease { grant_tag } => {
+            put_u8(out, 21);
+            put_fixed(out, grant_tag);
+        }
+        BudTx::CompleteRetire { object, evidence } => {
+            put_u8(out, 22);
+            put_fixed(out, object);
+            put_u64(out, evidence.len() as u64);
+            for ev in evidence {
+                put_fixed(out, &ev.nft);
+                put_u64(out, ev.links.len() as u64);
+                for link in &ev.links {
+                    put_bytes(out, &link.encode());
+                }
+                put_fixed(out, &ev.head);
+                for (epoch, inclusion) in [&ev.old_inclusion, &ev.new_inclusion] {
+                    put_u64(out, *epoch);
+                    put_fixed(out, &inclusion.key);
+                    put_fixed(out, &inclusion.owner);
+                    encode_bud_record(&inclusion.record, out);
+                    put_u64(out, inclusion.expires_at);
+                    put_fixed(out, &inclusion.state_digest);
+                    put_u64(out, inclusion.proof.index);
+                    put_u64(out, inclusion.proof.leaf_count);
+                    put_u64(out, inclusion.proof.siblings.len() as u64);
+                    for sibling in &inclusion.proof.siblings {
+                        put_fixed(out, sibling);
+                    }
+                }
+                put_fixed(out, &ev.proof_object);
+            }
+        }
+        BudTx::ListForSale {
+            nft,
+            object,
+            price_atoms,
+            key_digest,
+            receive_key,
+            board_grant,
+            bond_atoms,
+            preview,
+        } => {
+            put_u8(out, 23);
+            put_fixed(out, nft);
+            put_fixed(out, object);
+            put_u64(out, *price_atoms);
+            put_fixed(out, key_digest);
+            put_bytes(out, receive_key);
+            match board_grant {
+                Some((tag, nonce)) => {
+                    put_u8(out, 1);
+                    put_fixed(out, tag);
+                    put_fixed(out, nonce);
+                }
+                None => put_u8(out, 0),
+            }
+            put_u64(out, *bond_atoms);
+            match preview {
+                Some(p) => {
+                    put_u8(out, 1);
+                    put_fixed(out, p);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        BudTx::BuySale {
+            listing,
+            encapsulated,
+        } => {
+            put_u8(out, 24);
+            put_fixed(out, listing);
+            put_bytes(out, encapsulated);
+        }
+        BudTx::AnswerSale { sale, masked_key } => {
+            put_u8(out, 25);
+            put_fixed(out, sale);
+            put_fixed(out, masked_key);
+        }
+        BudTx::DisputeSale { sale, seed } => {
+            put_u8(out, 26);
+            put_fixed(out, sale);
+            put_fixed(out, seed);
+        }
+        BudTx::CloseSale { sale } => {
+            put_u8(out, 27);
+            put_fixed(out, sale);
+        }
+        BudTx::Delist { listing } => {
+            put_u8(out, 28);
+            put_fixed(out, listing);
         }
     }
 }
@@ -5098,6 +4651,148 @@ fn encode_external_domain_tx(
             put_fixed(out, &domain.0);
             encode_committee_rotation_proof(proof, out);
         }
+        // Tags 10 to 12: the bond exit and retirement doors, appended last.
+        ExternalDomainTx::Unbond { domain } => {
+            put_u8(out, 10);
+            put_fixed(out, &domain.0);
+        }
+        ExternalDomainTx::Withdraw { domain } => {
+            put_u8(out, 11);
+            put_fixed(out, &domain.0);
+        }
+        ExternalDomainTx::Retire { domain, reason } => {
+            put_u8(out, 12);
+            put_fixed(out, &domain.0);
+            put_string(out, reason);
+        }
+        // Tag 13: refutation of a fork waiting out its challenge window.
+        ExternalDomainTx::ChallengeScheduledFork(challenge) => {
+            put_u8(out, 13);
+            put_fixed(out, &challenge.domain.0);
+            encode_raw_evidence(&challenge.refuting_evidence, out);
+            put_fixed(out, challenge.challenger.as_bytes());
+        }
+        // Tag 14: rollup registration on an Ethereum parent domain.
+        ExternalDomainTx::RegisterRollup(request) => {
+            let crate::cross_domain::external::rollup_l1::RollupRegistrationRequest {
+                spec,
+                economics,
+                bond_atoms,
+                poster,
+            } = request.as_ref();
+            put_u8(out, 14);
+            encode_rollup_domain_spec(spec, out);
+            encode_domain_economics(economics, out);
+            put_u128(out, *bond_atoms);
+            put_fixed(out, poster.as_bytes());
+        }
+        // Tag 15: one rollup batch proven against a finalized parent height.
+        ExternalDomainTx::SubmitRollupStateProof(proof) => {
+            let crate::cross_domain::external::rollup_l1::RollupStateProofSubmission {
+                rollup_domain,
+                l1_height,
+                account_proof,
+                state_root_proof,
+                batch_height_proof,
+                model_slot_proof,
+                data_commitment_proof,
+                da_height,
+                submitter,
+            } = proof.as_ref();
+            put_u8(out, 15);
+            put_fixed(out, &rollup_domain.0);
+            put_u64(out, *l1_height);
+            for nodes in [
+                account_proof,
+                state_root_proof,
+                batch_height_proof,
+                model_slot_proof,
+                data_commitment_proof,
+            ] {
+                put_u64(out, nodes.len() as u64);
+                for node in nodes {
+                    put_bytes(out, node);
+                }
+            }
+            match da_height {
+                Some(height) => {
+                    put_u8(out, 1);
+                    put_u64(out, *height);
+                }
+                None => put_u8(out, 0),
+            }
+            put_fixed(out, submitter.as_bytes());
+        }
+        // Tag 16: rollup retirement.
+        ExternalDomainTx::RetireRollup { domain } => {
+            put_u8(out, 16);
+            put_fixed(out, &domain.0);
+        }
+    }
+}
+
+/// The signed preimage of a rollup domain spec.
+fn encode_rollup_domain_spec(
+    spec: &crate::cross_domain::external::rollup_l1::RollupDomainSpec,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::rollup_l1::{RollupDaBinding, RollupProofModel};
+    let crate::cross_domain::external::rollup_l1::RollupDomainSpec {
+        rollup_network,
+        parent_domain,
+        l1_rollup_contract,
+        expected_code_hash,
+        state_root_slot,
+        batch_height_slot,
+        proof_model,
+        da_binding,
+    } = spec;
+    put_string(out, rollup_network);
+    put_fixed(out, &parent_domain.0);
+    put_fixed(out, l1_rollup_contract);
+    put_option_fixed32(out, *expected_code_hash);
+    put_fixed(out, state_root_slot);
+    put_fixed(out, batch_height_slot);
+    match proof_model {
+        RollupProofModel::OptimisticFaultProof {
+            proposal_timestamp_slot,
+            challenge_window_secs,
+        } => {
+            put_u8(out, 0);
+            put_fixed(out, proposal_timestamp_slot);
+            put_u64(out, *challenge_window_secs);
+        }
+        RollupProofModel::ValidityProof {
+            verifier_program_commitment,
+            program_commitment_slot,
+        } => {
+            put_u8(out, 1);
+            put_fixed(out, verifier_program_commitment);
+            put_option_fixed32(out, *program_commitment_slot);
+        }
+        RollupProofModel::MultiProver {
+            required_provers,
+            total_provers,
+            attestation_bitmap_slot,
+        } => {
+            put_u8(out, 2);
+            put_u8(out, *required_provers);
+            put_u8(out, *total_provers);
+            put_fixed(out, attestation_bitmap_slot);
+        }
+    }
+    match da_binding {
+        RollupDaBinding::ParentL1 => put_u8(out, 0),
+        RollupDaBinding::ExternalDaDomain {
+            da_domain,
+            min_samples,
+            data_commitment_slot,
+        } => {
+            put_u8(out, 1);
+            put_fixed(out, &da_domain.0);
+            put_fixed(out, &min_samples.to_le_bytes());
+            put_fixed(out, data_commitment_slot);
+        }
     }
 }
 
@@ -5173,6 +4868,38 @@ fn encode_committee_rotation_proof(
             for step in steps {
                 encode_tendermint_commit_evidence(step, out);
             }
+        }
+        CommitteeRotationProof::GrandpaScheduledChange {
+            handoff,
+            next_authorities,
+            next_golden,
+        } => {
+            put_u8(out, 3);
+            put_bytes(out, handoff);
+            put_u64(out, next_authorities.len() as u64);
+            for authority in next_authorities {
+                let crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority {
+                    authority_id,
+                    ed25519_pubkey,
+                    weight,
+                } = authority;
+                put_string(out, authority_id);
+                put_fixed(out, ed25519_pubkey);
+                put_u64(out, *weight);
+            }
+            encode_raw_evidence(next_golden, out);
+        }
+        CommitteeRotationProof::AvalanchePChainHandoff {
+            handoff,
+            next_p_chain_height,
+            next_validators,
+            next_golden,
+        } => {
+            put_u8(out, 4);
+            put_bytes(out, handoff);
+            put_u64(out, *next_p_chain_height);
+            encode_avalanche_validators(next_validators, out);
+            encode_raw_evidence(next_golden, out);
         }
     }
 }
@@ -5361,9 +5088,7 @@ fn encode_objective_fault_proof(
                 acs_epoch,
                 proposer_index,
                 first_root,
-                first_sig,
                 second_root,
-                second_sig,
             } = proof.as_ref();
             put_u8(out, 7);
             put_fixed(out, genesis_hash);
@@ -5371,9 +5096,7 @@ fn encode_objective_fault_proof(
             put_u64(out, *acs_epoch);
             put_u64(out, u64::from(*proposer_index));
             put_fixed(out, first_root);
-            put_bytes(out, first_sig);
             put_fixed(out, second_root);
-            put_bytes(out, second_sig);
         }
         ObjectiveFaultProof::NearDoomslugSlash(proof) => {
             let crate::cross_domain::external::near_doomslug::NearApprovalSlashProof {
@@ -5397,7 +5120,87 @@ fn encode_objective_fault_proof(
             encode_signed_pospace_signage(first, out);
             encode_signed_pospace_signage(second, out);
         }
+        // Tag 10: proof-of-work reorganisation witness, appended last.
+        ObjectiveFaultProof::WorkReorg(reorg) => {
+            put_u8(out, 10);
+            put_u64(out, reorg.height);
+            put_u32(out, reorg.evidence_version);
+            put_bytes(out, &reorg.shared_headers);
+            put_bytes(out, &reorg.attested_tail);
+            put_bytes(out, &reorg.witness_tail);
+        }
+        ObjectiveFaultProof::GrandpaEquivocation(proof) => {
+            let crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof {
+                set_id,
+                round,
+                first,
+                second,
+            } = proof.as_ref();
+            put_u8(out, 11);
+            put_u64(out, *set_id);
+            put_u64(out, *round);
+            encode_grandpa_signed_precommit(first, out);
+            encode_grandpa_signed_precommit(second, out);
+        }
+        ObjectiveFaultProof::AvalancheWarpContradiction(proof) => {
+            let crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof {
+                height,
+                first_block_hash,
+                first_sig,
+                second_block_hash,
+                second_sig,
+            } = proof.as_ref();
+            put_u8(out, 12);
+            put_u64(out, *height);
+            put_fixed(out, first_block_hash);
+            encode_avalanche_warp_signature(first_sig, out);
+            put_fixed(out, second_block_hash);
+            encode_avalanche_warp_signature(second_sig, out);
+        }
     }
+}
+
+fn encode_avalanche_warp_signature(
+    sig: &crate::cross_domain::external::avalanche_warp::AvalancheWarpSignature,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::avalanche_warp::AvalancheWarpSignature { node_id, bls_sig } =
+        sig;
+    put_fixed(out, node_id);
+    put_bytes(out, bls_sig);
+}
+
+fn encode_avalanche_validators(
+    validators: &[crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator],
+    out: &mut Vec<u8>,
+) {
+    put_u64(out, validators.len() as u64);
+    for validator in validators {
+        let crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator {
+            node_id,
+            bls_pubkey,
+            weight,
+        } = validator;
+        put_fixed(out, node_id);
+        put_bytes(out, bls_pubkey);
+        put_u64(out, *weight);
+    }
+}
+
+fn encode_grandpa_signed_precommit(
+    precommit: &crate::cross_domain::external::polkadot_grandpa::GrandpaSignedPrecommit,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::polkadot_grandpa::GrandpaSignedPrecommit {
+        target_hash,
+        target_number,
+        authority_pubkey,
+        ed25519_sig,
+    } = precommit;
+    put_fixed(out, target_hash);
+    put_u64(out, *target_number);
+    put_fixed(out, authority_pubkey);
+    put_bytes(out, ed25519_sig);
 }
 
 fn encode_near_approval_inner(
@@ -5925,10 +5728,9 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
         }
         // Tag 18: leaderless asynchronous HoneyBadgerBFT adapter.
         //
-        // The full committee reaches the preimage: every validator id, ML-DSA-65
-        // key and weight, plus the genesis, the epoch and the lowest accepted
-        // ACS epoch. A relay able to swap one key on a signed registration
-        // would be choosing the quorum its own certificate must satisfy.
+        // The committee metadata reaches the preimage: every validator id and
+        // weight, plus the genesis, epoch and lowest accepted ACS epoch. This
+        // adapter's signature profile is disabled; no signature key is stored.
         AdapterSpec::HoneyBadgerBft { network, committee } => {
             put_u8(out, 18);
             put_string(out, network);
@@ -5942,7 +5744,6 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                     put_u64(out, pin.validators.len() as u64);
                     for v in &pin.validators {
                         put_fixed(out, &v.validator_id);
-                        put_bytes(out, &v.mldsa65_pubkey);
                         put_u64(out, v.weight);
                     }
                 }
@@ -6025,6 +5826,429 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 None => put_u8(out, 0),
             }
         }
+        // Tags 21..28: the families whose verifier existed before a
+        // registration could reach it, appended in this order. Each pin is
+        // written by its own function, whose destructuring is exhaustive.
+        AdapterSpec::AuxPowPop { network, pinned } => {
+            put_u8(out, 21);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_auxpow_pop_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::BasedPreconf { network, pinned } => {
+            put_u8(out, 22);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_based_preconf_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::MinaSuccinctRecursive { network, pinned } => {
+            put_u8(out, 23);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_mina_succinct_recursive_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::OuroborosMithril { network, pinned } => {
+            put_u8(out, 24);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_ouroboros_mithril_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::RestakingAvs { network, pinned } => {
+            put_u8(out, 25);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_restaking_avs_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::SimplexBft { network, pinned } => {
+            put_u8(out, 26);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_simplex_bft_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::StellarScp { network, pinned } => {
+            put_u8(out, 27);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_stellar_scp_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::TonCatchainBft { network, pinned } => {
+            put_u8(out, 28);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_ton_catchain_bft_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::PolkadotGrandpa { network, pinned } => {
+            put_u8(out, 29);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_polkadot_grandpa_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        AdapterSpec::AvalancheWarp { network, pinned } => {
+            put_u8(out, 30);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_avalanche_subnet_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::AuxPowPop` pin.
+///
+/// One function per family: the destructuring is exhaustive on purpose, so a
+/// field added to the pinned type stops compiling here instead of quietly
+/// leaving the new field outside the signature.
+fn encode_auxpow_pop_pin(
+    pin: &crate::cross_domain::external::auxpow_pop::PinnedAuxPowAnchor,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::auxpow_pop::PinnedAuxPowAnchor {
+        aux_chain_id,
+        trusted_parent_hash,
+        max_target_bits,
+        min_cumulative_work,
+        min_confirmations,
+        pop_signers,
+    } = pin;
+    put_u32(out, *aux_chain_id);
+    put_fixed(out, trusted_parent_hash);
+    put_u32(out, *max_target_bits);
+    put_fixed(out, min_cumulative_work);
+    put_u64(out, *min_confirmations);
+    put_u64(out, pop_signers.len() as u64);
+    for signer in pop_signers {
+        let crate::cross_domain::external::auxpow_pop::PopAnchorSigner {
+            ed25519_pubkey,
+            bond_weight,
+            pq_pubkey,
+        } = signer;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *bond_weight);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::BasedPreconf` pin.
+fn encode_based_preconf_pin(
+    pin: &crate::cross_domain::external::based_preconf::PinnedBasedPreconfCommittee,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::based_preconf::PinnedBasedPreconfCommittee {
+        epoch,
+        l1_chain_id,
+        require_focil,
+        members,
+    } = pin;
+    put_u64(out, *epoch);
+    put_u64(out, *l1_chain_id);
+    put_u8(out, u8::from(*require_focil));
+    put_u64(out, members.len() as u64);
+    for member in members {
+        let crate::cross_domain::external::based_preconf::BasedPreconfValidator {
+            ed25519_pubkey,
+            voting_weight,
+            pq_pubkey,
+        } = member;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *voting_weight);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::MinaSuccinctRecursive` pin.
+fn encode_mina_succinct_recursive_pin(
+    pin: &crate::cross_domain::external::mina_recursive::PinnedSuccinctGenesis,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::mina_recursive::PinnedSuccinctGenesis {
+        genesis_state_hash,
+        genesis_staking_ledger_root,
+        step_program_hash,
+        slots_per_sub_window,
+        slots_per_epoch,
+        min_window_density_slots,
+        aggregator_ed25519_pubkey,
+    } = pin;
+    put_fixed(out, genesis_state_hash);
+    put_fixed(out, genesis_staking_ledger_root);
+    put_fixed(out, step_program_hash);
+    put_u64(out, *slots_per_sub_window);
+    put_u64(out, *slots_per_epoch);
+    put_u64(out, *min_window_density_slots);
+    put_fixed(out, aggregator_ed25519_pubkey);
+}
+
+/// The signed preimage of an `AdapterSpec::OuroborosMithril` pin.
+fn encode_ouroboros_mithril_pin(
+    pin: &crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs { chain_id, epochs } =
+        pin;
+    put_u64(out, *chain_id);
+    put_u64(out, epochs.len() as u64);
+    for stake in epochs {
+        let crate::cross_domain::external::ouroboros_mithril::EpochStake { epoch, signers } = stake;
+        put_u64(out, *epoch);
+        put_u64(out, signers.len() as u64);
+        for signer in signers {
+            let crate::cross_domain::external::ouroboros_mithril::EpochSigner { public_key, stake } =
+                signer;
+            put_fixed(out, public_key);
+            put_u128(out, *stake);
+        }
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::RestakingAvs` pin.
+fn encode_restaking_avs_pin(
+    pin: &crate::cross_domain::external::restaking_avs::PinnedRestakingAvsSet,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::restaking_avs::PinnedRestakingAvsSet {
+        epoch,
+        min_withdrawal_delay,
+        max_shared_avs_per_operator,
+        min_effective_restaked_stake,
+        native_validators,
+        restaked_operators,
+        eots_providers,
+    } = pin;
+    put_u64(out, *epoch);
+    put_u64(out, *min_withdrawal_delay);
+    put_u32(out, *max_shared_avs_per_operator);
+    put_u128(out, *min_effective_restaked_stake);
+    put_avs_quorum_members(out, native_validators);
+    put_u64(out, restaked_operators.len() as u64);
+    for operator in restaked_operators {
+        let crate::cross_domain::external::restaking_avs::RestakedOperator {
+            ed25519_pubkey,
+            raw_stake,
+            shared_avs_count,
+            pq_pubkey,
+        } = operator;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *raw_stake);
+        put_u32(out, *shared_avs_count);
+        put_bytes(out, pq_pubkey);
+    }
+    put_avs_quorum_members(out, eots_providers);
+}
+
+/// The signed preimage of an `AdapterSpec::SimplexBft` pin.
+fn encode_simplex_bft_pin(
+    pin: &crate::cross_domain::external::simplex_bft::PinnedSimplexCommittee,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::simplex_bft::PinnedSimplexCommittee { epoch, validators } =
+        pin;
+    put_u64(out, *epoch);
+    put_u64(out, validators.len() as u64);
+    for validator in validators {
+        let crate::cross_domain::external::simplex_bft::SimplexValidator {
+            ed25519_pubkey,
+            stake_weight,
+            pq_pubkey,
+        } = validator;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *stake_weight);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::StellarScp` pin.
+fn encode_stellar_scp_pin(
+    pin: &crate::cross_domain::external::stellar_fba::PinnedScpTier,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::stellar_fba::PinnedScpTier {
+        network_passphrase,
+        has_bonded_slash_escrow,
+        nodes,
+    } = pin;
+    put_string(out, network_passphrase);
+    put_u8(out, u8::from(*has_bonded_slash_escrow));
+    put_u64(out, nodes.len() as u64);
+    for node in nodes {
+        let crate::cross_domain::external::stellar_fba::ScpValidatorNode {
+            ed25519_pubkey,
+            quorum_set,
+            pq_pubkey,
+        } = node;
+        put_fixed(out, ed25519_pubkey);
+        put_scp_quorum_set(out, quorum_set);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::TonCatchainBft` pin.
+fn encode_ton_catchain_bft_pin(
+    pin: &crate::cross_domain::external::ton_catchain::PinnedTonMasterchainAnchor,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::ton_catchain::PinnedTonMasterchainAnchor {
+        key_block_seqno,
+        utime_since,
+        utime_until,
+        validators,
+    } = pin;
+    put_u64(out, *key_block_seqno);
+    put_u64(out, *utime_since);
+    put_u64(out, *utime_until);
+    put_u64(out, validators.len() as u64);
+    for validator in validators {
+        let crate::cross_domain::external::ton_catchain::TonValidator {
+            ed25519_pubkey,
+            weight,
+            pq_pubkey,
+        } = validator;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *weight);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::PolkadotGrandpa` pin.
+fn encode_polkadot_grandpa_pin(
+    pin: &crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet {
+        set_id,
+        authorities,
+        has_slashable_bond_escrow,
+    } = pin;
+    put_u64(out, *set_id);
+    put_u8(out, u8::from(*has_slashable_bond_escrow));
+    put_u64(out, authorities.len() as u64);
+    for authority in authorities {
+        let crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority {
+            authority_id,
+            ed25519_pubkey,
+            weight,
+        } = authority;
+        put_string(out, authority_id);
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *weight);
+    }
+}
+
+/// The signed preimage of an `AdapterSpec::AvalancheWarp` pin.
+fn encode_avalanche_subnet_pin(
+    pin: &crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet {
+        network_id,
+        subnet_id,
+        blockchain_id,
+        p_chain_height,
+        quorum_numerator,
+        quorum_denominator,
+        validators,
+    } = pin;
+    put_u32(out, *network_id);
+    put_fixed(out, subnet_id);
+    put_fixed(out, blockchain_id);
+    put_u64(out, *p_chain_height);
+    put_u64(out, *quorum_numerator);
+    put_u64(out, *quorum_denominator);
+    encode_avalanche_validators(validators, out);
+}
+
+/// An AVS quorum member list, in declaration order.
+///
+/// `PinnedRestakingAvsSet` carries two lists of the same shape
+/// (`native_validators`, `eots_providers`); one helper keeps the two from
+/// drifting apart in the preimage.
+fn put_avs_quorum_members(
+    out: &mut Vec<u8>,
+    members: &[crate::cross_domain::external::restaking_avs::AvsQuorumMember],
+) {
+    put_u64(out, members.len() as u64);
+    for member in members {
+        let crate::cross_domain::external::restaking_avs::AvsQuorumMember {
+            ed25519_pubkey,
+            stake_weight,
+            pq_pubkey,
+        } = member;
+        put_fixed(out, ed25519_pubkey);
+        put_u64(out, *stake_weight);
+        put_bytes(out, pq_pubkey);
+    }
+}
+
+/// An SCP quorum set, including its nested inner sets.
+///
+/// Two tiers that differ only inside an inner set are different trust
+/// assumptions and must not produce the same signed bytes, so the preimage
+/// follows the recursion.
+fn put_scp_quorum_set(
+    out: &mut Vec<u8>,
+    set: &crate::cross_domain::external::stellar_fba::ScpQuorumSet,
+) {
+    let crate::cross_domain::external::stellar_fba::ScpQuorumSet {
+        threshold,
+        validators,
+        inner_sets,
+    } = set;
+    put_u32(out, *threshold);
+    put_u64(out, validators.len() as u64);
+    for validator in validators {
+        put_fixed(out, validator);
+    }
+    put_u64(out, inner_sets.len() as u64);
+    for inner in inner_sets {
+        put_scp_quorum_set(out, inner);
     }
 }
 
@@ -6099,6 +6323,187 @@ mod v29_signing_tests {
         tx.sign(&keypair);
         assert!(tx.verify());
         tx
+    }
+
+    #[test]
+    fn bond_exit_transactions_keep_their_wire_and_signing_tags() {
+        use crate::cross_domain::external::{DomainKey, ExternalDomainTx};
+
+        let domain = DomainKey([4u8; 32]);
+        let cases = [
+            (ExternalDomainTx::Unbond { domain }, 10u8),
+            (ExternalDomainTx::Withdraw { domain }, 11u8),
+            (
+                ExternalDomainTx::Retire {
+                    domain,
+                    reason: "done".to_string(),
+                },
+                12u8,
+            ),
+        ];
+        for (tx, tag) in &cases {
+            let wire = bincode::serialize(tx).expect("serializes");
+            assert_eq!(wire[..4], u32::from(*tag).to_le_bytes(), "bincode index");
+            let mut bytes = Vec::new();
+            encode_external_domain_tx(tx, &mut bytes);
+            assert_eq!(bytes[0], *tag, "signing preimage tag");
+            assert_eq!(&bytes[1..33], &domain.0);
+        }
+        let a = signed_variant(TransactionType::ExternalDomain(ExternalDomainTx::Retire {
+            domain,
+            reason: "a".to_string(),
+        }));
+        let b = signed_variant(TransactionType::ExternalDomain(ExternalDomainTx::Retire {
+            domain,
+            reason: "b".to_string(),
+        }));
+        assert_ne!(a.signing_hash(), b.signing_hash(), "the reason is signed");
+    }
+
+    #[test]
+    fn a_fork_challenge_keeps_its_wire_tag_and_signs_every_field() {
+        use crate::cross_domain::external::{
+            AdapterId, DomainKey, ExternalDomainTx, RawConsensusEvidence, ScheduledForkChallenge,
+        };
+
+        let base = ScheduledForkChallenge {
+            domain: DomainKey([0x71; 32]),
+            refuting_evidence: RawConsensusEvidence {
+                adapter: AdapterId::from_name("eth"),
+                evidence_version: 2,
+                network: "sepolia".to_string(),
+                payload: vec![1, 2, 3, 4],
+                declared_height: 520,
+                declared_root: [0x82; 32],
+                submitter: test_addr_from_byte(3),
+            },
+            challenger: test_addr_from_byte(3),
+        };
+        let tx = ExternalDomainTx::ChallengeScheduledFork(Box::new(base.clone()));
+        let wire = bincode::serialize(&tx).expect("serializes");
+        assert_eq!(wire[..4], 13u32.to_le_bytes(), "bincode index");
+        let mut bytes = Vec::new();
+        encode_external_domain_tx(&tx, &mut bytes);
+        assert_eq!(bytes[0], 13, "signing preimage tag");
+
+        let hash = |c: ScheduledForkChallenge| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::ChallengeScheduledFork(Box::new(c)),
+            ))
+            .signing_hash()
+        };
+        let base_hash = hash(base.clone());
+        let mut other = base.clone();
+        other.domain = DomainKey([0x72; 32]);
+        assert_ne!(hash(other), base_hash, "the domain is signed");
+        let mut other = base.clone();
+        other.refuting_evidence.declared_height = 521;
+        assert_ne!(hash(other), base_hash, "the evidence is signed");
+        let mut other = base;
+        other.challenger = test_addr_from_byte(4);
+        assert_ne!(hash(other), base_hash, "the challenger is signed");
+    }
+
+    #[test]
+    fn rollup_doors_keep_their_wire_tags_and_sign_every_field() {
+        use crate::cross_domain::external::rollup_l1::{
+            RollupDaBinding, RollupDomainSpec, RollupProofModel, RollupRegistrationRequest,
+            RollupStateProofSubmission,
+        };
+        use crate::cross_domain::external::{DomainEconomics, DomainKey, ExternalDomainTx};
+
+        let poster = test_addr_from_byte(5);
+        let request = RollupRegistrationRequest {
+            spec: RollupDomainSpec {
+                rollup_network: "op-rollup".to_string(),
+                parent_domain: DomainKey([0x44; 32]),
+                l1_rollup_contract: [0x22; 20],
+                expected_code_hash: Some([0x33; 32]),
+                state_root_slot: [0x01; 32],
+                batch_height_slot: [0x02; 32],
+                proof_model: RollupProofModel::OptimisticFaultProof {
+                    proposal_timestamp_slot: [0x03; 32],
+                    challenge_window_secs: 604_800,
+                },
+                da_binding: RollupDaBinding::ExternalDaDomain {
+                    da_domain: DomainKey([0x55; 32]),
+                    min_samples: 16,
+                    data_commitment_slot: [0x04; 32],
+                },
+            },
+            economics: DomainEconomics::default(),
+            bond_atoms: 250_000,
+            poster,
+        };
+        let proof = RollupStateProofSubmission {
+            rollup_domain: DomainKey([0x77; 32]),
+            l1_height: 100,
+            account_proof: vec![vec![1, 2, 3]],
+            state_root_proof: vec![vec![4, 5]],
+            batch_height_proof: vec![vec![6, 7]],
+            model_slot_proof: vec![vec![8, 9]],
+            data_commitment_proof: vec![vec![10]],
+            da_height: Some(50),
+            submitter: poster,
+        };
+        let txs = [
+            (
+                ExternalDomainTx::RegisterRollup(Box::new(request.clone())),
+                14u8,
+            ),
+            (
+                ExternalDomainTx::SubmitRollupStateProof(Box::new(proof.clone())),
+                15,
+            ),
+            (
+                ExternalDomainTx::RetireRollup {
+                    domain: DomainKey([0x77; 32]),
+                },
+                16,
+            ),
+        ];
+        for (tx, tag) in &txs {
+            let wire = bincode::serialize(tx).expect("serializes");
+            assert_eq!(wire[..4], u32::from(*tag).to_le_bytes(), "bincode index");
+            let mut bytes = Vec::new();
+            encode_external_domain_tx(tx, &mut bytes);
+            assert_eq!(bytes[0], *tag, "signing preimage tag");
+        }
+
+        let reg_hash = |r: RollupRegistrationRequest| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::RegisterRollup(Box::new(r)),
+            ))
+            .signing_hash()
+        };
+        let base = reg_hash(request.clone());
+        let mut other = request.clone();
+        other.spec.da_binding = RollupDaBinding::ExternalDaDomain {
+            da_domain: DomainKey([0x55; 32]),
+            min_samples: 16,
+            data_commitment_slot: [0x05; 32],
+        };
+        assert_ne!(reg_hash(other), base, "the DA commitment slot is signed");
+        let mut other = request;
+        other.bond_atoms += 1;
+        assert_ne!(reg_hash(other), base, "the deposit is signed");
+
+        let proof_hash = |p: RollupStateProofSubmission| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::SubmitRollupStateProof(Box::new(p)),
+            ))
+            .signing_hash()
+        };
+        let base = proof_hash(proof.clone());
+        let mut other = proof.clone();
+        other.da_height = Some(51);
+        assert_ne!(proof_hash(other), base, "the DA height is signed");
+        let mut other = proof.clone();
+        other.data_commitment_proof = vec![vec![11]];
+        assert_ne!(proof_hash(other), base, "the DA commitment proof is signed");
+        let mut other = proof;
+        other.model_slot_proof.clear();
+        assert_ne!(proof_hash(other), base, "the model slot proof is signed");
     }
 
     #[test]
@@ -6240,7 +6645,6 @@ mod v29_signing_tests {
 
         let validator = |id: u8| HoneyBadgerValidator {
             validator_id: [id; 32],
-            mldsa65_pubkey: vec![id; 1952],
             weight: 25,
         };
         let base = PinnedHoneyBadgerCommittee {
@@ -6292,9 +6696,6 @@ mod v29_signing_tests {
         let mut v = base.clone();
         v.validators[3].validator_id = [0x99; 32];
         variants.push(("validator id", v));
-        let mut v = base.clone();
-        v.validators[2].mldsa65_pubkey[0] ^= 0xFF;
-        variants.push(("validator key", v));
         let mut v = base.clone();
         v.validators.truncate(3);
         variants.push(("validator count", v));
@@ -6882,6 +7283,9 @@ mod v29_signing_tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let proof = FinalityProof::PoA {
             authorities: vec![test_addr_from_byte(2u8)],
@@ -6982,7 +7386,6 @@ mod v29_signing_tests {
         let hashes = [
             hash_with_class(None),
             hash_with_class(Some(QuantumClass::Classical)),
-            hash_with_class(Some(QuantumClass::Lattice)),
             hash_with_class(Some(QuantumClass::Hash)),
         ];
         let distinct: std::collections::BTreeSet<&[u8; 32]> = hashes.iter().collect();
@@ -7191,6 +7594,57 @@ mod v29_signing_tests {
                     ..proof
                 },
             }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 1,
+                bond_atoms: 5,
+            }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 2,
+                bond_atoms: 5,
+            }),
+            hash_of(BridgeTx::PostProverBond {
+                domain: 1,
+                bond_atoms: 6,
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 1,
+                prover_ed25519_pubkey: [5u8; 32],
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 1,
+                prover_ed25519_pubkey: [6u8; 32],
+            }),
+            hash_of(BridgeTx::PinProver {
+                domain: 2,
+                prover_ed25519_pubkey: [5u8; 32],
+            }),
+        ]);
+
+        let report = |domain_height: u64, root_a: u8, sig_a: u8, root_b: u8, sig_b: u8| {
+            hash_of(BridgeTx::ReportDoubleRoot {
+                domain: 1,
+                domain_height,
+                state_root_a: [root_a; 32],
+                ed25519_sig_a: vec![sig_a; 64],
+                state_root_b: [root_b; 32],
+                ed25519_sig_b: vec![sig_b; 64],
+            })
+        };
+        distinct(vec![
+            report(7, 1, 2, 3, 4),
+            report(8, 1, 2, 3, 4),
+            report(7, 9, 2, 3, 4),
+            report(7, 1, 9, 3, 4),
+            report(7, 1, 2, 9, 4),
+            report(7, 1, 2, 3, 9),
+            hash_of(BridgeTx::ReportDoubleRoot {
+                domain: 2,
+                domain_height: 7,
+                state_root_a: [1; 32],
+                ed25519_sig_a: vec![2; 64],
+                state_root_b: [3; 32],
+                ed25519_sig_b: vec![4; 64],
+            }),
         ]);
     }
 
@@ -7210,7 +7664,7 @@ mod v29_signing_tests {
             subject: test_addr_from_byte(1u8),
             methods: vec![VerificationMethod {
                 key_id: [7u8; 32],
-                kind: MethodKind::MlDsa87,
+                kind: MethodKind::AccountPolicy,
                 revoked_at: None,
             }],
             credential_root: None,
@@ -7232,6 +7686,7 @@ mod v29_signing_tests {
             expires_at: Some(20),
         };
         let base_approval = GuardianApproval {
+            account: test_addr_from_byte(6u8),
             public_key: vec![4u8; 8],
             signature: vec![5u8; 9],
         };
@@ -7269,7 +7724,7 @@ mod v29_signing_tests {
         let mut r = base_record.clone();
         r.methods.push(VerificationMethod {
             key_id: [9u8; 32],
-            kind: MethodKind::MlDsa87,
+            kind: MethodKind::AccountPolicy,
             revoked_at: None,
         });
         assert_ne!(base_register, hash_of(register(r)), "methods count");
@@ -7418,6 +7873,17 @@ mod v29_signing_tests {
             )),
             "new_key"
         );
+        let mut other_account = base_approval.clone();
+        other_account.account = test_addr_from_byte(7u8);
+        assert_ne!(
+            base_recover,
+            hash_of(recover(
+                test_addr_from_byte(1u8),
+                [9u8; 32],
+                vec![other_account]
+            )),
+            "approval account"
+        );
         let mut other_key = base_approval.clone();
         other_key.public_key = vec![4u8; 9];
         assert_ne!(
@@ -7517,16 +7983,17 @@ mod v29_signing_tests {
     fn consensus_key_payload_is_canonically_signed() {
         let registration = ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            vrf_public_key: vec![1; 32],
             bls_public_key: vec![2; 96],
             pop_signature: vec![3; 48],
-            pq_public_key: vec![4; 64],
+            lane_key: vec![4; 64],
+            hcle_commitment: [5; 32],
+            hcle_length: 4096,
         };
         let mut tx = signed_variant(TransactionType::RegisterConsensusKeys(registration));
         let TransactionType::RegisterConsensusKeys(keys) = &mut tx.tx_type else {
             unreachable!();
         };
-        keys.vrf_public_key[0] ^= 1;
+        keys.hcle_commitment[0] ^= 1;
         assert!(!tx.verify());
     }
 
@@ -7774,214 +8241,301 @@ mod v29_signing_tests {
         );
     }
 
-    #[cfg(feature = "wallet-ml-dsa")]
-    mod v6 {
-        use super::*;
-        use crate::crypto::primitives::{WalletKeyPair, ML_DSA_87_PUBLIC_KEY_LEN};
+    #[test]
+    fn legacy_v5_and_v6_wallet_profiles_are_rejected() {
+        let from = test_addr_from_byte(8);
+        let to = test_addr_from_byte(9);
+        let mut v5 = Transaction::new_with_fee(from, to, 5, 1, 0, vec![]);
+        v5.signature_version = SIGNATURE_VERSION_V5;
+        v5.signer_public_key = vec![0xA5; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN];
+        v5.signature = Some(vec![
+            0x5A;
+            crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN
+        ]);
+        v5.hash = v5.calculate_hash();
+        assert!(!v5.verify(), "raw ML-DSA-87 V5 is outside AuthPolicy");
 
-        fn owner_set(n: usize) -> (Vec<WalletKeyPair>, Vec<[u8; ML_DSA_87_PUBLIC_KEY_LEN]>) {
-            let keys: Vec<WalletKeyPair> = (0..n).map(|_| WalletKeyPair::generate()).collect();
-            let pubs = keys.iter().map(WalletKeyPair::public_key_bytes).collect();
-            (keys, pubs)
-        }
+        let mut v6 = Transaction::new_with_fee(from, to, 5, 1, 0, vec![]);
+        v6.signature_version = SIGNATURE_VERSION_V6;
+        v6.signature = None;
+        v6.authorization = Some(MultisigAuthorizationV6 {
+            scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
+            owners: vec![vec![
+                0xA5;
+                crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN
+            ]],
+            threshold: 1,
+            signatures: vec![(
+                vec![0xA5; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN],
+                vec![0x5A; crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN],
+            )],
+        });
+        v6.hash = v6.calculate_hash();
+        assert!(
+            !v6.verify(),
+            "standalone ML-DSA-87 multisig is outside AuthPolicy"
+        );
 
-        fn tx_for(from: Address) -> Transaction {
-            Transaction::new_with_fee(from, test_addr_from_byte(7u8), 5, 1, 0, vec![])
-        }
+        assert!(
+            Transaction::genesis().verify(),
+            "canonical genesis remains valid"
+        );
+    }
 
-        /// An authorization that meets the threshold makes the transaction valid.
-        #[test]
-        fn a_threshold_of_owners_authorizes_the_transaction() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify(), "2-of-3 esigi karsilanmali");
-            assert_eq!(tx.signature_version, SIGNATURE_VERSION_V6);
-        }
+    /// An `AdapterSpec` is written twice: persisted with bincode, which
+    /// names a variant by its declaration index, and hashed into the signed
+    /// registration by `encode_adapter_spec`, which writes a tag byte by
+    /// hand. The two must be one number. If they drifted, a spec read back
+    /// from storage would verify as a different consensus family from the
+    /// one whose signature was checked, and neither side would report it.
+    /// Index `i` carries tag `i`, with no gap and no repeat.
+    #[test]
+    fn adapter_spec_wire_tag_is_its_bincode_index() {
+        use crate::cross_domain::external::intake::variant_table;
 
-        /// A transaction below the threshold is refused. The rule was written in
-        /// `MultisigPolicy`; this test shows it applied to a transaction.
-        #[test]
-        fn one_signature_does_not_meet_a_threshold_of_two() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0]]);
-            assert!(
-                !tx.verify(),
-                "a single signature does not meet the 2-of-3 threshold"
+        let specs = variant_table::every_variant_unpinned();
+        assert_eq!(specs.len(), variant_table::VARIANT_NAMES.len());
+        let mut tags = Vec::new();
+        for spec in &specs {
+            let name = variant_table::variant_name(spec);
+            let mut out = Vec::new();
+            encode_adapter_spec(spec, &mut out);
+            let tag = *out.first().expect("the tag is written first");
+            let stored = bincode::serialize(spec).expect("a spec serializes");
+            let index = u32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
+            assert_eq!(
+                u32::from(tag),
+                index,
+                "{name}: bincode index {index} signs wire tag {tag}"
             );
+            assert!(!tags.contains(&tag), "{name}: wire tag {tag} is used twice");
+            tags.push(tag);
         }
+        let expected: Vec<u8> = (0..u8::try_from(specs.len()).expect("fits")).collect();
+        assert_eq!(
+            tags, expected,
+            "the wire tags drifted from declaration order"
+        );
+    }
 
-        /// Two signatures from the same owner do not meet the threshold.
-        #[test]
-        fn the_same_owner_signing_twice_does_not_reach_the_threshold() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[0]]);
-            assert!(!tx.verify(), "a repeated signer counts once");
+    /// Every inline-pinned family's pin is inside the Register transaction's
+    /// signing preimage, not only inside `encode_adapter_spec`'s own output.
+    /// Dropping the pin or changing one scalar of it changes both the
+    /// Register payload bytes and the signed hash under a fixed signer.
+    #[test]
+    fn every_pinned_family_pin_reaches_the_signed_register_payload() {
+        use crate::cross_domain::external::intake::variant_table;
+        use crate::cross_domain::external::{
+            AdapterId, AdapterSpec, ExternalDomainTx, IntakeState, RawConsensusEvidence,
+            RegistrationRequest, VerificationPolicy, VersionPolicy,
+        };
+
+        fn variant_body(value: &mut serde_json::Value) -> &mut serde_json::Value {
+            value
+                .as_object_mut()
+                .expect("externally tagged")
+                .values_mut()
+                .next()
+                .expect("one variant")
         }
-
-        /// A signer from outside the set is not accepted.
-        #[test]
-        fn an_outsider_signature_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let outsider = WalletKeyPair::generate();
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &outsider]);
-            assert!(!tx.verify(), "a signer outside the set must be refused");
-        }
-
-        /// The address is bound to the set: another account's address cannot
-        /// be pointed at.
-        #[test]
-        fn an_authorization_cannot_point_at_another_address() {
-            let (keys, owners) = owner_set(3);
-            let (_other_keys, other_owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            assert!(tx.verify());
-            // The attacker attaches the target account address: the signatures are still valid
-            // but the address is not derived from the set, so the binding breaks.
-            tx.from = multisig_address(&other_owners, 2);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the address must derive from the set");
-        }
-
-        /// The threshold is part of the address: a lower-threshold version of the same set
-        /// cannot point at the address of the higher-threshold account.
-        #[test]
-        fn lowering_the_threshold_changes_the_address() {
-            let (keys, owners) = owner_set(3);
-            let strict = multisig_address(&owners, 3);
-            let mut tx = tx_for(strict);
-            tx.sign_v6(&owners, 1, &[&keys[0]]);
-            assert_ne!(
-                tx.from, strict,
-                "when the threshold changes the address changes too"
-            );
-        }
-
-        /// The set is inside the signature scope: an intermediary cannot change it.
-        #[test]
-        fn rewriting_the_owner_set_breaks_the_signatures() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            let (_others, other_owners) = owner_set(3);
-            if let Some(auth) = &mut tx.authorization {
-                auth.owners = other_owners.iter().map(|o| o.to_vec()).collect();
-            }
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the set is signed and cannot be altered");
-        }
-
-        /// A profile relabel is not accepted, even when the transaction hash is
-        /// recomputed: the scheme id is an admission binding, not a hint.
-        #[test]
-        fn an_unknown_mldsa_scheme_id_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.authorization.as_mut().unwrap().scheme_id = "ml-dsa-87-unknown".into();
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "unknown ML-DSA profile must fail closed");
-        }
-
-        /// A transaction that arrives at `sign_v5` under another version marker
-        /// is still signed and verified in the V5 domain.
-        #[test]
-        fn sign_v5_signs_in_the_v5_domain_whatever_the_prior_version() {
-            let keypair = WalletKeyPair::generate();
-            for prior in [SIGNATURE_VERSION_V4, SIGNATURE_VERSION_V6] {
-                let mut tx = tx_for(keypair.address());
-                tx.signature_version = prior;
-                // A stale multisig authorization is dropped by the V5 signer
-                // rather than being signed into a transaction that cannot verify.
-                tx.authorization = Some(MultisigAuthorizationV6 {
-                    scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-                    owners: vec![keypair.public_key_bytes().to_vec()],
-                    threshold: 1,
-                    signatures: Vec::new(),
-                });
-                tx.sign_v5(&keypair);
-                assert_eq!(tx.signature_version, SIGNATURE_VERSION_V5);
-                assert!(tx.authorization.is_none());
-                assert!(
-                    tx.verify(),
-                    "prior version {prior} must not leak into the hash"
-                );
-                assert_eq!(tx.hash, tx.calculate_hash());
+        fn flip_first_scalar(value: &mut serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Number(n) => {
+                    *value = serde_json::Value::Number(serde_json::Number::from(
+                        n.as_u64().unwrap_or(0) ^ 1,
+                    ));
+                    true
+                }
+                serde_json::Value::String(s) => {
+                    *value = serde_json::Value::String(format!("{s}x"));
+                    true
+                }
+                serde_json::Value::Bool(b) => {
+                    *value = serde_json::Value::Bool(!*b);
+                    true
+                }
+                serde_json::Value::Array(items) => items.iter_mut().any(flip_first_scalar),
+                serde_json::Value::Object(map) => map.values_mut().any(flip_first_scalar),
+                serde_json::Value::Null => false,
             }
         }
 
-        /// A V5 transaction cannot carry an authorization.
-        #[test]
-        fn a_v5_transaction_carrying_an_authorization_is_refused() {
-            let keypair = WalletKeyPair::generate();
-            let mut tx = tx_for(keypair.address());
-            tx.sign_v5(&keypair);
-            assert!(tx.verify());
-            tx.authorization = Some(MultisigAuthorizationV6 {
-                scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
-                owners: vec![keypair.public_key_bytes().to_vec()],
-                threshold: 1,
-                signatures: Vec::new(),
+        let specs = variant_table::inline_pinned_family_specs();
+        assert!(!specs.is_empty());
+        for spec in specs {
+            let name = variant_table::variant_name(&spec);
+            let base = serde_json::to_value(&spec).expect("spec serializes");
+            let with_pin = |edit: &dyn Fn(&mut serde_json::Value)| -> AdapterSpec {
+                let mut value = base.clone();
+                let pin = variant_body(&mut value)
+                    .get_mut("pinned")
+                    .expect("inline families carry their pin as `pinned`");
+                edit(pin);
+                serde_json::from_value(value).expect("spec deserializes")
+            };
+            let unpinned = with_pin(&|pin| *pin = serde_json::Value::Null);
+            let mutated = with_pin(&|pin| {
+                assert!(flip_first_scalar(pin), "every pin carries a scalar");
             });
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V5 yetkilendirme tasiyamaz");
-        }
+            assert_ne!(mutated, spec, "{name}: the mutation changed nothing");
 
-        /// A V6 transaction cannot carry a single signature: there are no two authority sources.
-        #[test]
-        fn a_v6_transaction_carrying_a_single_signature_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.signature = Some(vec![0u8; 8]);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V6 cannot carry a single signature");
-        }
+            let request = |s: AdapterSpec| {
+                let golden = RawConsensusEvidence {
+                    adapter: AdapterId::from_name("chain-pin-v1"),
+                    evidence_version: 1,
+                    network: s.network().to_string(),
+                    payload: vec![1, 2, 3],
+                    declared_height: 0,
+                    declared_root: [9u8; 32],
+                    submitter: test_addr_from_byte(1u8),
+                };
+                let economics = IntakeState::conservative_economics(1_000_000);
+                RegistrationRequest {
+                    versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+                    spec: s,
+                    policy: VerificationPolicy::strict(0),
+                    economics,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: test_addr_from_byte(1u8),
+                    golden,
+                }
+            };
+            let payload = |s: AdapterSpec| {
+                let mut out = Vec::new();
+                encode_external_domain_tx(
+                    &ExternalDomainTx::Register(Box::new(request(s))),
+                    &mut out,
+                );
+                out
+            };
+            // A fixed signer: a fresh key per call would change `from` in the
+            // preimage and make every hash comparison pass vacuously.
+            let sign = |s: AdapterSpec| {
+                let keypair = KeyPair::from_seed(&[0x5A; 32]).expect("fixed seed keypair");
+                let from = Address::from(keypair.public_key_bytes());
+                let mut tx =
+                    Transaction::new_with_fee(from, test_addr_from_byte(7u8), 0, 1, 0, vec![]);
+                tx.tx_type = TransactionType::ExternalDomain(ExternalDomainTx::Register(Box::new(
+                    request(s),
+                )));
+                tx.sign(&keypair);
+                assert!(tx.verify());
+                tx.signing_hash()
+            };
 
-        /// A V6 transaction without an authorization is refused.
-        #[test]
-        fn a_v6_transaction_without_an_authorization_is_refused() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.authorization = None;
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "V6 does not exist without an authorization");
-        }
-
-        /// What is signed is the transaction itself: change the amount and the authority falls.
-        #[test]
-        fn tampering_with_the_amount_invalidates_the_authorization() {
-            let (keys, owners) = owner_set(3);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            tx.amount = tx.amount.saturating_add(1);
-            tx.hash = tx.calculate_hash();
-            assert!(!tx.verify(), "the amount is signed");
-        }
-
-        #[test]
-        fn a_v6_transaction_carrying_more_signatures_than_max_owners_is_refused() {
-            use crate::account_abstraction::threshold_mldsa::MAX_THRESHOLD_OWNERS;
-
-            let (keys, owners) = owner_set(2);
-            let mut tx = tx_for(multisig_address(&owners, 2));
-            tx.sign_v6(&owners, 2, &[&keys[0], &keys[1]]);
-            let sample_sig = tx.authorization.as_ref().unwrap().signatures[0].clone();
-            tx.authorization.as_mut().unwrap().signatures =
-                vec![sample_sig; MAX_THRESHOLD_OWNERS + 1];
-            assert!(
-                !tx.verify(),
-                "V6 must reject signature vectors larger than MAX_THRESHOLD_OWNERS before allocating"
+            let pinned_bytes = payload(spec.clone());
+            assert_ne!(
+                pinned_bytes,
+                payload(unpinned.clone()),
+                "{name}: the pin bytes are not in the Register payload"
             );
-            let encoded = bincode::serialize(&tx).unwrap();
-            assert!(
-                bincode::deserialize::<Transaction>(&encoded).is_err(),
-                "bounded serde deserializer must refuse oversized V6 signature vectors"
+            assert_ne!(
+                pinned_bytes,
+                payload(mutated.clone()),
+                "{name}: a changed pin leaves the Register payload unchanged"
+            );
+            let pinned_hash = sign(spec.clone());
+            assert_ne!(
+                pinned_hash,
+                sign(unpinned),
+                "{name}: an unpinned spec signs like a pinned one"
+            );
+            assert_ne!(
+                pinned_hash,
+                sign(mutated),
+                "{name}: a changed pin signs like the original"
+            );
+        }
+    }
+
+    /// Every field of a pinned Solana epoch is consensus state, so each one
+    /// must reach the Register payload: a relay that could rewrite one field
+    /// without breaking the signature could swap the stake table a domain is
+    /// verified against.
+    #[test]
+    fn solana_registration_payload_covers_every_pin_field() {
+        use crate::cross_domain::external::solana_tower_bft::{PinnedSolEpoch, SolanaValidator};
+        use crate::cross_domain::external::{
+            AdapterId, AdapterSpec, ExternalDomainTx, IntakeState, RawConsensusEvidence,
+            RegistrationRequest, VerificationPolicy, VersionPolicy,
+        };
+        let pin = PinnedSolEpoch {
+            genesis_hash_hex: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".into(),
+            epoch: 700,
+            first_slot: 100,
+            last_slot: 200,
+            has_bonded_slash_escrow: true,
+            validators: vec![SolanaValidator {
+                vote_account: [0x11; 32],
+                stake_lamports: 5_000,
+                ed25519_pubkey: [0x12; 32],
+                pq_pubkey: Vec::new(),
+            }],
+        };
+        let payload = |pinned: PinnedSolEpoch| {
+            let golden = RawConsensusEvidence {
+                adapter: AdapterId::from_name("sol"),
+                evidence_version: 2,
+                network: "solana-mainnet".to_string(),
+                payload: vec![1, 2, 3],
+                declared_height: 100,
+                declared_root: [9u8; 32],
+                submitter: test_addr_from_byte(1u8),
+            };
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let request = RegistrationRequest {
+                spec: AdapterSpec::SolanaTowerBft {
+                    network: "solana-mainnet".to_string(),
+                    pinned: Some(pinned),
+                },
+                policy: VerificationPolicy::strict(1_000),
+                economics,
+                versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+                bond_atoms: economics.required_bond_atoms(),
+                poster: test_addr_from_byte(1u8),
+                golden,
+            };
+            let mut out = Vec::new();
+            encode_external_domain_tx(&ExternalDomainTx::Register(Box::new(request)), &mut out);
+            out
+        };
+        let base = payload(pin.clone());
+        assert_eq!(base, payload(pin.clone()), "the payload is deterministic");
+
+        let mut genesis = pin.clone();
+        genesis.genesis_hash_hex.push('x');
+        let mut epoch = pin.clone();
+        epoch.epoch += 1;
+        let mut first_slot = pin.clone();
+        first_slot.first_slot += 1;
+        let mut last_slot = pin.clone();
+        last_slot.last_slot += 1;
+        let mut escrow = pin.clone();
+        escrow.has_bonded_slash_escrow = false;
+        let mut vote_account = pin.clone();
+        vote_account.validators[0].vote_account = [0x14; 32];
+        let mut stake = pin.clone();
+        stake.validators[0].stake_lamports += 1;
+        let mut ed25519 = pin.clone();
+        ed25519.validators[0].ed25519_pubkey = [0x15; 32];
+        let mut dropped = pin.clone();
+        dropped.validators.clear();
+
+        for (field, variant) in [
+            ("genesis_hash_hex", genesis),
+            ("epoch", epoch),
+            ("first_slot", first_slot),
+            ("last_slot", last_slot),
+            ("has_bonded_slash_escrow", escrow),
+            ("validator vote account", vote_account),
+            ("validator stake", stake),
+            ("validator ed25519 key", ed25519),
+            ("validator set", dropped),
+        ] {
+            assert_ne!(
+                payload(variant),
+                base,
+                "{field} is not in the Register payload: a relay could rewrite it"
             );
         }
     }
@@ -8043,22 +8597,19 @@ mod relayer_result_leaf_tests {
 }
 
 #[cfg(test)]
-mod v7_tests {
+mod v9_tests {
     use super::*;
+    use crate::crypto::auth_policy::DeviceRow;
     use crate::crypto::key_derivation::RootSecret;
     use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
 
-    fn account() -> crate::crypto::key_derivation::UserAccount {
-        RootSecret::derive(&[7u8; 32], "")
+    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
+        let mut account = RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .user_account(0, 0)
-            .unwrap()
-    }
-
-    fn signed(chain_id: u64) -> (Transaction, crate::crypto::key_derivation::UserAccount) {
-        let acct = account();
+            .policy_account(0, 0, 0, row, 0)
+            .unwrap();
         let mut tx = Transaction::new_with_chain_id(
-            Address::from(acct.address),
+            Address::from(account.address),
             test_addr_from_byte(9),
             5,
             1,
@@ -8067,20 +8618,14 @@ mod v7_tests {
             chain_id,
             TransactionType::Transfer,
         );
-        tx.sign_v7(
-            &SchemeStatusRegistry::genesis(),
-            &acct.signing,
-            &acct.recovery_public_key,
-            &[3u8; 32],
-        )
-        .unwrap();
-        (tx, acct)
+        tx.sign_v9(&mut account.signer, 0, &[3u8; 32]).unwrap();
+        tx
     }
 
     #[test]
-    fn a_v7_transaction_verifies_and_its_id_ignores_the_witness() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
-        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V7);
+    fn a_v9_transaction_verifies_and_its_id_ignores_the_witness() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
+        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V9);
         assert!(tx.verify());
         let id = tx.hash.clone();
         let (body, witness) = tx.clone().split_witness();
@@ -8096,39 +8641,37 @@ mod v7_tests {
     }
 
     #[test]
-    fn a_v7_transaction_refuses_a_tampered_body_witness_or_address() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_refuses_a_tampered_body_signature_or_key() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut body = tx.clone();
         body.amount += 1;
         body.hash = body.calculate_hash();
         assert!(!body.verify());
 
-        let mut sig = tx.clone();
-        if let Some(s) = &mut sig.signature {
-            let last = s.len() - 1;
-            s[last] ^= 1; // Ed25519 half
+        // One byte in each domain: Ed25519, ML-DSA-87, the device leaf
+        // signature.
+        for at in [1usize, 100, 0] {
+            let mut sig = tx.clone();
+            if let Some(s) = &mut sig.signature {
+                let index = if at == 0 { s.len() - 1 } else { at };
+                s[index] ^= 1;
+            }
+            assert!(!sig.verify(), "a flipped signature byte at {at}");
         }
-        assert!(!sig.verify());
-        let mut sig = tx.clone();
-        if let Some(s) = &mut sig.signature {
-            s[10] ^= 1; // ML-DSA half
-        }
-        assert!(!sig.verify());
 
         let mut other = tx.clone();
         other.from = test_addr_from_byte(1);
         other.hash = other.calculate_hash();
         assert!(!other.verify());
 
-        let mut digest = tx.clone();
-        let n = digest.signer_public_key.len();
-        digest.signer_public_key[n - 1] ^= 1; // recovery digest
-        assert!(!digest.verify());
+        let mut key = tx.clone();
+        key.signer_public_key[40] ^= 1;
+        assert!(!key.verify());
     }
 
     #[test]
-    fn a_v7_transaction_is_refused_when_its_suite_is_disabled() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_is_refused_when_ml_dsa_is_disabled() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut registry = SchemeStatusRegistry::genesis();
         assert!(tx.verify_in(&registry));
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
@@ -8140,12 +8683,15 @@ mod v7_tests {
     }
 
     #[test]
-    fn legacy_versions_are_refused_on_mainnet_and_v7_is_not() {
+    fn only_the_policy_form_stands_on_mainnet() {
         let mainnet = crate::core::chain_config::Network::Mainnet
             .chain_id()
             .value();
-        let (v7, _) = signed(mainnet);
-        assert!(v7.verify());
+        assert!(signed(mainnet, DeviceRow::L5).verify());
+        assert!(
+            !signed(mainnet, DeviceRow::TestFast).verify(),
+            "the test device row never signs on a public network"
+        );
 
         let kp = KeyPair::generate().unwrap();
         let mut v4 = Transaction::new_with_chain_id(
@@ -8169,8 +8715,8 @@ mod v7_tests {
     }
 
     #[test]
-    fn a_v7_transaction_cannot_carry_a_multisig_authorization_or_a_v5_key() {
-        let (tx, _) = signed(DEFAULT_CHAIN_ID);
+    fn a_v9_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
+        let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut with_auth = tx.clone();
         with_auth.authorization = Some(MultisigAuthorizationV6 {
             scheme_id: ML_DSA_87_SCHEME_ID.to_string(),
@@ -8186,171 +8732,8 @@ mod v7_tests {
 }
 
 #[cfg(test)]
-mod v8_tests {
+mod signing_bytes_tests {
     use super::*;
-    use crate::crypto::key_derivation::{RootSecret, UserAccount};
-    use crate::crypto::scheme::SchemeStatusRegistry;
-
-    fn owners() -> Vec<UserAccount> {
-        let root = RootSecret::derive(&[8u8; 32], "").unwrap();
-        (0..3).map(|i| root.user_account(1, i).unwrap()).collect()
-    }
-
-    fn signed(threshold: u32, signer_ids: &[usize]) -> Transaction {
-        let accounts = owners();
-        let publics: Vec<_> = accounts.iter().map(|a| a.public.clone()).collect();
-        let signers: Vec<_> = signer_ids.iter().map(|i| &accounts[*i].signing).collect();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::zero(),
-            test_addr_from_byte(9),
-            5,
-            1,
-            0,
-            vec![],
-            DEFAULT_CHAIN_ID,
-            TransactionType::Transfer,
-        );
-        tx.sign_v8(
-            &SchemeStatusRegistry::genesis(),
-            &publics,
-            threshold,
-            &accounts[0].recovery_public_key,
-            &signers,
-            &[4u8; 32],
-        )
-        .unwrap();
-        tx
-    }
-
-    #[test]
-    fn two_of_three_verifies_and_one_of_three_signatures_does_not() {
-        assert!(signed(2, &[0, 2]).verify());
-        assert!(!signed(2, &[1]).verify(), "below the threshold");
-        assert!(signed(1, &[1]).verify());
-    }
-
-    #[test]
-    fn the_owner_set_is_small_and_bound_to_the_address() {
-        let tx = signed(2, &[0, 1]);
-        let auth = tx.authorization.as_ref().unwrap();
-        assert!(auth.owners.iter().all(|o| o.len() == 32));
-        // Three leaves, not three 2.6 KB keys.
-        let mut other_set = tx.clone();
-        other_set.authorization.as_mut().unwrap().owners.pop();
-        assert!(!other_set.verify());
-        let mut lower = tx.clone();
-        lower.authorization.as_mut().unwrap().threshold = 1;
-        assert!(!lower.verify(), "the threshold is part of the address");
-    }
-
-    #[test]
-    fn a_repeated_owner_a_stranger_and_a_bad_signature_are_refused() {
-        let tx = signed(2, &[0, 1]);
-        let mut twice = tx.clone();
-        let first = twice.authorization.as_ref().unwrap().signatures[0].clone();
-        twice.authorization.as_mut().unwrap().signatures[1] = first;
-        assert!(!twice.verify());
-
-        let mut bad = tx.clone();
-        let sig = &mut bad.authorization.as_mut().unwrap().signatures[0].1;
-        let last = sig.len() - 1;
-        sig[last] ^= 1;
-        assert!(!bad.verify());
-
-        let stranger = RootSecret::derive(&[9u8; 32], "")
-            .unwrap()
-            .user_account(0, 0)
-            .unwrap();
-        let mut foreign = tx;
-        let mut entry = foreign.authorization.as_ref().unwrap().signatures[0].clone();
-        entry.0 = stranger.public.encode();
-        foreign.authorization.as_mut().unwrap().signatures[0] = entry;
-        assert!(!foreign.verify());
-    }
-
-    #[test]
-    fn a_v8_transaction_stays_under_the_wire_cap_at_the_signer_limit() {
-        // The cap arrives with (160 KiB); sixteen entries are about 117 KB.
-        let per_entry = 3 + 2592 + 32 + 3 + 4627 + 64;
-        assert!(MAX_V8_SIGNERS * per_entry < 160 * 1024);
-    }
-}
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    use crate::crypto::address_v3::key_digest;
-    use crate::crypto::key_derivation::RootSecret;
-    use crate::crypto::scheme::{
-        SchemeId, SchemeStatus, SchemeStatusRegistry, SuiteId, TransitionSource,
-    };
-
-    fn sweep() -> (Transaction, crate::crypto::key_derivation::UserAccount) {
-        let acct = RootSecret::derive(&[5u8; 32], "")
-            .unwrap()
-            .user_account(0, 0)
-            .unwrap();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::from(acct.address),
-            test_addr_from_byte(7),
-            5,
-            1,
-            0,
-            vec![],
-            DEFAULT_CHAIN_ID,
-            TransactionType::Transfer,
-        );
-        tx.sign_recovery(
-            SuiteId::USER,
-            &key_digest(&acct.public.pq),
-            &key_digest(&acct.public.ed),
-            acct.recovery_seed.as_slice(),
-            None,
-        )
-        .unwrap();
-        (tx, acct)
-    }
-
-    fn disabled() -> SchemeStatusRegistry {
-        let mut registry = SchemeStatusRegistry::genesis();
-        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
-            registry
-                .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
-                .unwrap();
-        }
-        registry
-    }
-
-    #[test]
-    fn recovery_is_closed_while_ml_dsa_stands_and_open_when_it_is_disabled() {
-        let (tx, acct) = sweep();
-        assert_eq!(tx.from, Address::from(acct.address));
-        assert!(
-            !tx.verify(),
-            "ML-DSA-87 is active: the recovery path is closed"
-        );
-        assert!(tx.verify_in(&disabled()));
-    }
-
-    #[test]
-    fn recovery_refuses_a_tampered_body_a_foreign_key_and_non_transfers() {
-        let registry = disabled();
-        let (tx, _) = sweep();
-        let mut body = tx.clone();
-        body.amount += 1;
-        body.hash = body.calculate_hash();
-        assert!(!body.verify_in(&registry));
-
-        let mut digest = tx.clone();
-        let n = digest.signer_public_key.len();
-        digest.signer_public_key[n - 1] ^= 1;
-        assert!(!digest.verify_in(&registry));
-
-        let mut kind = tx;
-        kind.tx_type = TransactionType::Stake;
-        kind.hash = kind.calculate_hash();
-        assert!(!kind.verify_in(&registry));
-    }
 
     #[test]
     fn objective_fault_proof_preimage_covers_dag_and_tendermint_fields() {

@@ -357,6 +357,28 @@ impl RegistryParams {
         }
     }
 
+    /// The parameters a genesis of `chain_id` starts with: the testnet fee
+    /// profile on testnet, the defaults elsewhere, and the chain's own
+    /// unbonding window everywhere.
+    #[must_use]
+    pub fn for_chain(chain_id: u64) -> Self {
+        let base = if chain_id
+            == crate::core::chain_config::Network::Testnet
+                .chain_id()
+                .value()
+        {
+            Self::testnet_defaults()
+        } else {
+            Self::default()
+        };
+        let unbonding_epochs = crate::core::chain_config::unbonding_epochs_for_chain_id(chain_id);
+        Self {
+            unbonding_epochs,
+            delegation_unbonding_epochs: unbonding_epochs,
+            ..base
+        }
+    }
+
     /// Protocol-level bounds for governance-tunable registry params.
     /// Prevents extreme values (e.g. zero unbonding, >100% slash ratios).
     ///
@@ -409,8 +431,16 @@ impl RegistryParams {
                 "app_binding_default_intent_deadline_blocks must be between 1 and 100,000".into(),
             );
         }
-        if self.delegation_unbonding_epochs == 0 || self.delegation_unbonding_epochs > 100_000 {
-            return Err("delegation_unbonding_epochs must be between 1 and 100,000".into());
+        // Delegated stake is slashable with its validator, so it cannot leave
+        // before the evidence window that covers the validator closes.
+        if self.delegation_unbonding_epochs < self.unbonding_epochs
+            || self.delegation_unbonding_epochs > crate::core::chain_config::MAX_UNBONDING_EPOCHS
+        {
+            return Err(format!(
+                "delegation_unbonding_epochs must be between unbonding_epochs ({}) and {}",
+                self.unbonding_epochs,
+                crate::core::chain_config::MAX_UNBONDING_EPOCHS
+            ));
         }
         // A zero floor is the flood the field exists to stop, and a floor
         // above the maximum parameter amount would price delegation out of
@@ -434,8 +464,15 @@ impl RegistryParams {
                     .into(),
             );
         }
-        if self.unbonding_epochs == 0 || self.unbonding_epochs > 100_000 {
-            return Err("unbonding_epochs must be between 1 and 100,000".into());
+        if !(crate::core::chain_config::MIN_UNBONDING_EPOCHS
+            ..=crate::core::chain_config::MAX_UNBONDING_EPOCHS)
+            .contains(&self.unbonding_epochs)
+        {
+            return Err(format!(
+                "unbonding_epochs must be between {} and {}",
+                crate::core::chain_config::MIN_UNBONDING_EPOCHS,
+                crate::core::chain_config::MAX_UNBONDING_EPOCHS
+            ));
         }
         if self.double_sign_slash_ratio_fixed == 0 {
             return Err("double_sign_slash_ratio_fixed must be > 0".into());
@@ -457,6 +494,17 @@ impl RegistryParams {
         // theft by governance parameter.
         if self.bridge_relayer_fee_ppm >= PPM_DENOMINATOR {
             return Err("bridge_relayer_fee_ppm must be below 100%".into());
+        }
+        // Protocol bridge fee and relayer cut are both deducted from the same
+        // arriving bridge transfer; their sum must stay strictly below 100%.
+        if self
+            .bridge_fee_ppm
+            .checked_add(self.bridge_relayer_fee_ppm)
+            .is_none_or(|sum| sum >= PPM_DENOMINATOR)
+        {
+            return Err(
+                "combined bridge_fee_ppm and bridge_relayer_fee_ppm must be below 100%".into(),
+            );
         }
         // A protocol cut at or above 100% takes the whole amount, and on a
         // transfer that means the recipient is credited nothing while the
@@ -495,12 +543,11 @@ impl Default for RegistryParams {
             // (1000) so the registry and the validator set share one stake
             // Floor and never disagree.
             min_stake: 1_000,
-            // Aligned with `core::account::UNBONDING_EPOCHS` (7) to preserve the
-            // Existing unbonding behaviour. NOTE: the wall-clock length of the
-            // Window depends on the network's slot/epoch length; operators
-            // Targeting a multi-day window on mainnet should raise this via
-            // Governance rather than editing code.
-            unbonding_epochs: crate::core::account::UNBONDING_EPOCHS,
+            // The testnet window; a genesis sets its own network's
+            // ([`Self::for_chain`]).
+            unbonding_epochs: crate::core::chain_config::Network::Testnet
+                .consensus_params()
+                .unbonding_epochs,
             // 50% - double-sign burns half the bond.
             double_sign_slash_ratio_fixed: FIXED_POINT_SCALE / 2,
             // 1% - downtime is a light offence.
@@ -563,7 +610,9 @@ impl Default for RegistryParams {
             // TESTNET-DEFAULT. The self-bond floor is `min_stake`.
             max_validator_commission_ppm: 200_000,
             max_commission_change_ppm_per_epoch: 10_000,
-            delegation_unbonding_epochs: 100,
+            delegation_unbonding_epochs: crate::core::chain_config::Network::Testnet
+                .consensus_params()
+                .unbonding_epochs,
             // TESTNET-DEFAULT: a hundred base units. Small enough that an
             // honest delegator is unaffected, large enough that splitting a
             // position into dust costs more in fees than it gains in
@@ -994,6 +1043,36 @@ mod tests {
             p.bridge_fee_ppm, p.bridge_relayer_fee_ppm,
             "the protocol cut and the relayer's compensation are different things"
         );
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_evidence_window_is_refused() {
+        let short = RegistryParams {
+            unbonding_epochs: crate::core::chain_config::MIN_UNBONDING_EPOCHS - 1,
+            ..RegistryParams::default()
+        };
+        assert!(short.validate().unwrap_err().contains("unbonding_epochs"));
+        let delegation_first = RegistryParams {
+            delegation_unbonding_epochs: RegistryParams::default().unbonding_epochs - 1,
+            ..RegistryParams::default()
+        };
+        assert!(delegation_first
+            .validate()
+            .unwrap_err()
+            .contains("delegation_unbonding_epochs"));
+        for network in [
+            crate::core::chain_config::Network::Mainnet,
+            crate::core::chain_config::Network::Testnet,
+            crate::core::chain_config::Network::Devnet,
+        ] {
+            let params = RegistryParams::for_chain(network.chain_id().value());
+            assert_eq!(
+                params.unbonding_epochs,
+                network.consensus_params().unbonding_epochs
+            );
+            assert_eq!(params.delegation_unbonding_epochs, params.unbonding_epochs);
+            params.validate().unwrap();
+        }
     }
 
     /// The default rate is the one the hardcoded call sites used, so this

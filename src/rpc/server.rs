@@ -1,4 +1,5 @@
 use super::api::BudlumApiServer;
+use crate::bud::ContentId;
 use crate::chain::chain_actor::ChainHandle;
 use crate::core::address::Address;
 use crate::core::block::Block;
@@ -7,8 +8,6 @@ use crate::network::node::NodeClient;
 use crate::rpc::compat::aptos::{self, AptosGateway};
 use crate::rpc::compat::ethereum::opening as ethereum;
 use crate::rpc::compat::solana;
-use crate::storage::content_id::ContentId;
-use crate::storage::{emit_hook, NopThreeHook, ThreeEventHook, ThreeHookEvent, ThreeHookKind};
 use bincode;
 use futures::future::BoxFuture;
 use hex;
@@ -30,6 +29,9 @@ use tracing::info;
 /// Hard ceiling for the per-IP sliding-window map. Without a bound, an attacker
 /// Rotating source addresses can turn rate limiting itself into a memory `DoS`.
 const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
+
+/// The most members one `bud_sendTxBundle` call admits.
+const MAX_BUNDLE_TXS: usize = 16;
 
 /// Retrieval challenges establish only that an operator responded for the
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
@@ -354,8 +356,10 @@ const MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 16;
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) collapse to their underlying
 /// IPv4 address so dual-stack callers cannot claim a second bucket, and global
 /// IPv6 addresses collapse to their `/64` routing prefix so rotating host
-/// suffixes within one standard allocation share a single quota.
-fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
+/// suffixes within one standard allocation share a single quota. The faucet
+/// and the indexer key their per-client limits on the same value.
+#[must_use]
+pub fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -682,17 +686,38 @@ async fn serve_plain_connection<S, B, P>(
     let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
 }
 
+/// Every content identity a BNS record names: the storage root, the content
+/// id and the object commitment, deduplicated. A Pollen guard checks each,
+/// so a record carrying two different identities cannot pick the
+/// unprotected one.
+fn pollen_guard_ids(resolved: &crate::bns::types::BnsResolved) -> Vec<crate::bud::ContentId> {
+    let mut ids = Vec::with_capacity(3);
+    let mut push = |id: crate::bud::ContentId| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    if let Some(root) = resolved.storage_root {
+        push(crate::bud::ContentId::from_public_digest(root, 0));
+    }
+    if let Some(content) = resolved.content {
+        push(crate::bud::ContentId::from_public_digest(
+            content.content_id.digest,
+            0,
+        ));
+        push(crate::bud::ContentId::from_public_digest(
+            content.object_commitment,
+            0,
+        ));
+    }
+    ids
+}
+
 pub struct RpcServer {
     chain: ChainHandle,
     node: NodeClient,
     security: RpcSecurityConfig,
     mode: RpcMode,
-    /// Bounded, expiring reveal-session table (G4). Frames of a Three object
-    /// are served through sessions opened by `bud_storageOpenReveal`, never
-    /// as raw handle-passing.
-    reveal_gateway: Arc<Mutex<crate::storage::RevealGateway>>,
-    /// Bounded node-local replay tracker for G8 `bud_storageGetContent` paid view receipts.
-    consumed_paid_views: Arc<Mutex<ConsumedPaidViews>>,
     /// Bounded, expiring, per-peer filter table of the Ethereum gateway
     /// . It is node-local bookkeeping, never consensus state.
     eth_filters: Arc<Mutex<ethereum::filters::FilterPool>>,
@@ -710,90 +735,6 @@ pub struct RpcServer {
     solana_listener: Option<String>,
     /// Optional full-node proxy target. `None` preserves local named refusals.
     aptos_upstream: Option<String>,
-}
-
-const MAX_CONSUMED_PAID_VIEWS: usize = 65_536;
-const MAX_IN_FLIGHT_PAID_VIEWS: usize = 4_096;
-
-#[derive(Default)]
-struct ConsumedPaidViews {
-    seen: std::collections::BTreeSet<[u8; 32]>,
-    in_flight: std::collections::BTreeSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
-}
-
-impl ConsumedPaidViews {
-    fn record(&mut self, receipt_id: [u8; 32]) {
-        if !self.seen.insert(receipt_id) {
-            return;
-        }
-        self.order.push_back(receipt_id);
-        while self.order.len() > MAX_CONSUMED_PAID_VIEWS {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
-            }
-        }
-    }
-}
-
-/// RAII reservation preventing concurrent `bud_storageGetContent` replay of the
-/// same `receipt_id` across `.await` points. On error or task cancellation the
-/// reservation releases the in-flight slot without burning an unserved receipt.
-struct PaidViewReservation {
-    cache: Arc<Mutex<ConsumedPaidViews>>,
-    receipt_id: Option<[u8; 32]>,
-}
-
-impl PaidViewReservation {
-    fn acquire(
-        cache: &Arc<Mutex<ConsumedPaidViews>>,
-        receipt_id: [u8; 32],
-    ) -> Result<Self, ErrorObjectOwned> {
-        let mut guard = cache.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "paid view cache lock poisoned", None::<()>)
-        })?;
-        if guard.seen.contains(&receipt_id) || guard.in_flight.contains(&receipt_id) {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "paid view receipt already consumed on this node",
-                None::<()>,
-            ));
-        }
-        if guard.in_flight.len() >= MAX_IN_FLIGHT_PAID_VIEWS {
-            return Err(ErrorObjectOwned::owned(
-                -32005,
-                "too many in-flight paid view requests",
-                None::<()>,
-            ));
-        }
-        guard.in_flight.insert(receipt_id);
-        Ok(Self {
-            cache: Arc::clone(cache),
-            receipt_id: Some(receipt_id),
-        })
-    }
-
-    fn commit(mut self) -> Result<(), ErrorObjectOwned> {
-        let Some(receipt_id) = self.receipt_id.take() else {
-            return Ok(());
-        };
-        let mut guard = self.cache.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "paid view cache lock poisoned", None::<()>)
-        })?;
-        guard.in_flight.remove(&receipt_id);
-        guard.record(receipt_id);
-        Ok(())
-    }
-}
-
-impl Drop for PaidViewReservation {
-    fn drop(&mut self) {
-        if let Some(receipt_id) = self.receipt_id.take() {
-            if let Ok(mut guard) = self.cache.lock() {
-                guard.in_flight.remove(&receipt_id);
-            }
-        }
-    }
 }
 
 /// One dedicated, loopback-only Aptos HTTP listener. It reuses the RPC
@@ -990,9 +931,123 @@ impl SolanaListener {
 }
 
 impl RpcServer {
+    /// Whether `tx` carries a valid signature under the scheme statuses of
+    /// the chain's current state. A chain that does not answer verifies
+    /// nothing.
+    async fn signature_verifies(&self, tx: &Transaction) -> bool {
+        match self.chain.scheme_registry().await {
+            Some(registry) => tx.verify_in(&registry),
+            None => false,
+        }
+    }
+
+    /// Refuse a name whose record names any content the data market sells.
+    /// Every identity the record carries is checked, so a record with two
+    /// different identities cannot pick the unprotected one.
+    async fn refuse_if_pollen_protected(
+        &self,
+        resolved: Option<&crate::bns::types::BnsResolved>,
+    ) -> Result<(), ErrorObjectOwned> {
+        for cid in resolved.map(pollen_guard_ids).unwrap_or_default() {
+            if self.chain.pollen_asset_for_content(cid).await.is_some() {
+                return Err(ErrorObjectOwned::owned(
+                    -32603,
+                    "Content is Pollen-protected; an AccessGrant is required",
+                    None::<()>,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the data market has listed this content id for sale.
-    async fn content_is_listed(&self, content: crate::storage::ContentId) -> bool {
+    async fn content_is_listed(&self, content: crate::bud::ContentId) -> bool {
         self.chain.pollen_asset_for_content(content).await.is_some()
+    }
+
+    /// Forward one `bud_storage*` request to the node's B.U.D. RPC service
+    /// in the chain actor. The request is one JSON object.
+    async fn forward_bud(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if !request.is_object() {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                format!("{method} takes one JSON object of named fields"),
+                None::<()>,
+            ));
+        }
+        self.chain
+            .bud_rpc(method, request)
+            .await
+            .map_err(|_| bud_actor_unavailable())?
+            .map_err(bud_refusal)
+    }
+
+    /// Forward a paid public decode (`bud_storageGetContent`,
+    /// `bud_storageGetText`). Market-listed content is sold through a grant
+    /// and never leaves through the paid storage view, so a listed object or
+    /// content digest is refused before the receipt is spent; an object this
+    /// node holds too few symbols of is pulled from its holders and the
+    /// request answered once more.
+    async fn forward_bud_paid(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let object = parse_hex32_field(
+            request
+                .get("object")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            "object",
+        )?;
+        let fee = request
+            .get("fee_paid_atoms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if fee < crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                format!(
+                    "fee_paid_atoms must be at least {}",
+                    crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS
+                ),
+                None::<()>,
+            ));
+        }
+        if self
+            .content_is_listed(crate::bud::ContentId::from_public_digest(object, 0))
+            .await
+        {
+            return Err(listed_content_grant_required());
+        }
+        if let Some(record) = self.chain.bud_object_record(object).await {
+            if self.content_is_listed(record.content_id).await {
+                return Err(listed_content_grant_required());
+            }
+        }
+        let first = self
+            .chain
+            .bud_rpc(method, request.clone())
+            .await
+            .map_err(|_| bud_actor_unavailable())?;
+        let answer = match first {
+            Err(refusal)
+                if refusal.contains("InsufficientNetworkSymbols")
+                    || refusal.contains("SegmentMissing") =>
+            {
+                self.hydrate_bud_object_from_peers(object).await;
+                self.chain
+                    .bud_rpc(method, request)
+                    .await
+                    .map_err(|_| bud_actor_unavailable())?
+            }
+            other => other,
+        };
+        answer.map_err(bud_refusal)
     }
 
     #[must_use]
@@ -1002,8 +1057,6 @@ impl RpcServer {
             node,
             security: RpcSecurityConfig::default(),
             mode: RpcMode::Public,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -1024,8 +1077,6 @@ impl RpcServer {
             node,
             security,
             mode: RpcMode::Public,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -1047,8 +1098,6 @@ impl RpcServer {
             node,
             security,
             mode,
-            reveal_gateway: Arc::new(Mutex::new(crate::storage::RevealGateway::new())),
-            consumed_paid_views: Arc::new(Mutex::new(ConsumedPaidViews::default())),
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
             tls: None,
@@ -1428,6 +1477,13 @@ impl RpcServer {
         }
     }
 
+    /// A block as `bud_getBlockByNumber` returns it; the subscription feeds
+    /// and the event hooks send the same object.
+    #[must_use]
+    pub fn block_json(b: Block) -> serde_json::Value {
+        Self::block_to_json(b)
+    }
+
     fn block_to_json(b: Block) -> serde_json::Value {
         // a block whose witnesses were pruned says so, so a client
         // does not read an empty signature as an unsigned transaction.
@@ -1485,15 +1541,14 @@ impl RpcServer {
     /// object in the proof shape binds.
     fn parse_bns_content(
         content: Option<&serde_json::Value>,
-    ) -> Result<Option<crate::storage::bud3::content_ref::ContentRef>, ErrorObjectOwned> {
+    ) -> Result<Option<crate::bud::content_ref::ContentRef>, ErrorObjectOwned> {
         match content {
             None => Ok(None),
             Some(value) if value.is_null() => Ok(None),
             Some(value) => {
                 let content = crate::bns::types::content_ref_from_json(value)
                     .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-                if content.content_id.kind
-                    == crate::storage::bud3::content_id::ContentIdKind::Sealed
+                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Sealed
                     && content.nft_id.is_none()
                 {
                     return Err(ErrorObjectOwned::owned(
@@ -1511,7 +1566,7 @@ impl RpcServer {
     fn bns_content_binding_json(
         name: &str,
         owner: &Address,
-        content: Option<crate::storage::bud3::content_ref::ContentRef>,
+        content: Option<crate::bud::content_ref::ContentRef>,
     ) -> Option<String> {
         crate::bns::BnsRegistry::content_binding(name, owner, content).map(Self::bytes32_to_0x)
     }
@@ -1520,7 +1575,9 @@ impl RpcServer {
         format!("0x{}", hex::encode(bytes))
     }
 
-    fn global_header_to_json(h: crate::settlement::GlobalBlockHeader) -> serde_json::Value {
+    fn global_header_to_json(
+        h: crate::consensus::global_block::GlobalBlockHeader,
+    ) -> serde_json::Value {
         serde_json::json!({
                    "version": Self::to_hex(u64::from(h.version)),
                    "globalHeight": Self::to_hex(h.global_height),
@@ -1535,9 +1592,6 @@ impl RpcServer {
                    "replayNonceRoot": Self::bytes32_to_0x(h.replay_nonce_root),
                    "proposer": h.proposer.map(|p| p.to_string()),
                    "settlementFinalityRoot": Self::bytes32_to_0x(h.settlement_finality_root),
-        // B.U.D.: storage_root anchoring - null when no
-        // Storage proofs in this block, 0x-prefixed hex when present.
-                   "storageRoot": h.storage_root.map(Self::bytes32_to_0x),
         // The two roots the fold gained after this list was written.
         // A view that hides a field the consensus hash commits is a
         // view callers reason on with half the truth; the header is
@@ -1556,12 +1610,25 @@ impl RpcServer {
                    "provenHeight": Self::to_hex(h.proven_height),
                    "ulpDomainsRoot": h.ulp_domains_root.map(Self::bytes32_to_0x),
                    "finalityCertificateRoot": h.finality_certificate_root.map(Self::bytes32_to_0x),
+                   "budRoot": Self::bytes32_to_0x(h.bud_root),
+                   "moduleTreeRoot": Self::bytes32_to_0x(h.module_tree_root),
+                   "ldfRoot": Self::bytes32_to_0x(h.ldf_root),
+                   "prevLdfRoot": Self::bytes32_to_0x(h.prev_ldf_root),
+                   "finalHeight": Self::to_hex(h.final_height),
+                   "finalityPolicyId": h.finality_policy_id,
+                   "laneSetRoots": {
+                       "laneA": Self::bytes32_to_0x(h.lane_set_roots.lane_a),
+                       "laneB": Self::bytes32_to_0x(h.lane_set_roots.lane_b),
+                   },
+                   "deepLockDigest": Self::bytes32_to_0x(h.deep_lock_digest),
+                   "echoRoot": Self::bytes32_to_0x(h.echo_root),
+                   "sidecarHash": Self::bytes32_to_0x(h.sidecar_hash),
                })
     }
 
     /// The value of one named root of a header, as the JSON view names it.
     fn global_header_root(
-        h: &crate::settlement::GlobalBlockHeader,
+        h: &crate::consensus::global_block::GlobalBlockHeader,
         name: &str,
     ) -> Option<Option<crate::domain::Hash32>> {
         Some(match name {
@@ -1571,7 +1638,13 @@ impl RpcServer {
             "bridgeStateRoot" => Some(h.bridge_state_root),
             "replayNonceRoot" => Some(h.replay_nonce_root),
             "settlementFinalityRoot" => Some(h.settlement_finality_root),
-            "storageRoot" => h.storage_root,
+            "budRoot" => Some(h.bud_root),
+            "moduleTreeRoot" => Some(h.module_tree_root),
+            "ldfRoot" => Some(h.ldf_root),
+            "prevLdfRoot" => Some(h.prev_ldf_root),
+            "deepLockDigest" => Some(h.deep_lock_digest),
+            "echoRoot" => Some(h.echo_root),
+            "sidecarHash" => Some(h.sidecar_hash),
             "aiRoot" => h.ai_root,
             "identityRoot" => h.identity_root,
             "externalIntakeRoot" => h.external_intake_root,
@@ -1628,14 +1701,13 @@ impl RpcServer {
         serde_json::json!({
             // Light-client verification chain:
             // 1. Verify leaf/absence proof against `accountsRoot`.
-            // 2. Compute `body = SHA256("v2" || epochIndex_le || accountsRoot || stateRootSuffix)`
+            // 2. Compute `body = H("BDLM_STATE_ROOT_BODY_V2", accountsRoot, moduleTreeRoot)`
             //    and confirm `body == stateRootBody`.
             // 3. Verify `AccountState::root_from_opening(body, globalHeaderSummary)` equals the
             //    finalized block header's `state_root` at `blockHeight`.
             "stateRoot": Self::bytes32_to_0x(opening.state_root),
             "stateRootBody": Self::bytes32_to_0x(opening.state_root_body),
-            "epochIndex": Self::to_hex(opening.epoch_index),
-            "stateRootSuffix": format!("0x{}", hex::encode(&opening.suffix)),
+            "moduleTreeRoot": Self::bytes32_to_0x(opening.module_tree_root),
             "globalHeaderSummary": Self::bytes32_to_0x(opening.global_header_summary),
             "accountsRoot": Self::bytes32_to_0x(bundle.root),
             "blockHeight": Self::to_hex(height),
@@ -2327,8 +2399,27 @@ fn text_response(status: StatusCode, body: &'static str) -> HttpResponse {
         .unwrap_or_else(|_| HttpResponse::new(HttpBody::from(body)))
 }
 
-fn bud3_actor_unavailable() -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(-32603, "B.U.D. 3.0 consensus read unavailable", None::<()>)
+/// A refusal of the B.U.D. RPC service: a malformed or missing field is an
+/// invalid parameter, anything else the service declining the request.
+fn bud_refusal(refusal: String) -> ErrorObjectOwned {
+    const REQUEST_FAULTS: &[&str] = &[
+        "must be 32 bytes",
+        "takes one JSON object",
+        "already consumed",
+        "expired or unpaid",
+        "SealedFallbackForbidden",
+        "UnpaidFallbackView",
+        "UnknownObject",
+        "not UTF-8 text",
+    ];
+    let invalid = refusal.starts_with("missing")
+        || refusal.starts_with("invalid")
+        || REQUEST_FAULTS.iter().any(|fault| refusal.contains(fault));
+    ErrorObjectOwned::owned(if invalid { -32602 } else { -32000 }, refusal, None::<()>)
+}
+
+fn bud_actor_unavailable() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32603, "B.U.D. consensus read unavailable", None::<()>)
 }
 
 fn validator_directory_unavailable() -> ErrorObjectOwned {
@@ -2363,35 +2454,15 @@ fn parse_opt_hex32(hex_str: &str) -> Option<[u8; 32]> {
     Some(arr)
 }
 
-fn parse_placement_roots(
-    val: &serde_json::Value,
-) -> Vec<crate::storage::bud3::registry::SymbolRoot> {
-    let Some(items) = val["symbol_roots"].as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|r| {
-            Some(crate::storage::bud3::registry::SymbolRoot {
-                segment: r["segment"].as_u64()?,
-                root: parse_opt_hex32(r["root"].as_str()?)?,
-                first_esi: u32::try_from(r["first_esi"].as_u64()?).ok()?,
-                count: u32::try_from(r["count"].as_u64()?).ok()?,
-                settled: false,
-            })
-        })
-        .collect()
-}
-
-fn parse_placement_shares(val: &serde_json::Value) -> Vec<(u64, u8, u32, u32, [u8; 32])> {
+/// The live shares of one segment read, as `(class rank, first_esi,
+/// symbols, holder)`, Full holders first.
+fn parse_segment_shares(val: &serde_json::Value) -> Vec<(u8, u32, u32, [u8; 32])> {
     let Some(items) = val["shares"].as_array() else {
         return Vec::new();
     };
-    let mut shares: Vec<(u64, u8, u32, u32, [u8; 32])> = items
+    let mut shares: Vec<(u8, u32, u32, [u8; 32])> = items
         .iter()
-        .filter(|s| !s["lost"].as_bool().unwrap_or(false))
         .filter_map(|s| {
-            let segment = s["segment"].as_u64()?;
             let rank = match s["class"].as_str()? {
                 "Full" => 0u8,
                 _ => 1u8,
@@ -2399,212 +2470,18 @@ fn parse_placement_shares(val: &serde_json::Value) -> Vec<(u64, u8, u32, u32, [u
             let first_esi = u32::try_from(s["first_esi"].as_u64()?).ok()?;
             let symbols = u32::try_from(s["symbols"].as_u64()?).ok()?;
             let holder = parse_opt_hex32(s["validator"].as_str()?)?;
-            Some((segment, rank, first_esi, symbols, holder))
+            Some((rank, first_esi, symbols, holder))
         })
         .collect();
     shares.sort_unstable();
     shares
 }
 
-/// Parses a signed grant authorisation: `{"ownerPublicKey": "0x…", "signature":
-/// "0x…"}`, the public key being the FIPS 204 ML-DSA-87 key of the account whose
-/// word the mutation is. The address the key derives to is the only identity the
-/// registry believes: `issuer` and `caller` used to be strings a caller typed,
-/// which let anybody mint or revoke grants on somebody else's content.
-/// Map a grant authorisation failure onto a JSON-RPC error code.
-///
-/// A node built without the wallet verifier cannot check a grant signature at
-/// all. That is an operator problem and gets the internal-error code, so a
-/// client does not retry it with a different key; every other refusal is about
-/// what the caller supplied and gets the invalid-params code.
-fn grant_auth_error(e: crate::storage::GrantAuthError) -> ErrorObjectOwned {
-    let code = match e {
-        crate::storage::GrantAuthError::VerifierUnavailable => -32603,
-        crate::storage::GrantAuthError::BadSignature
-        | crate::storage::GrantAuthError::WrongOwner => -32602,
-    };
-    ErrorObjectOwned::owned(code, e.to_string(), None::<()>)
-}
-
-fn parse_grant_auth(
-    v: Option<&serde_json::Value>,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    parse_signed_key_object(v, "authorization", "ownerPublicKey")
-}
-
-/// Parses a viewer's reveal claim: `{"viewerPublicKey": "0x…", "signature":
-/// "0x…", "issuedAt": n}`. The same shape as a grant authorisation, under the
-/// name of the role that signs it: the key is the viewer's, and a client that
-/// sends the owner's key under `ownerPublicKey` here is told which field is
-/// missing instead of getting a signature refusal it cannot explain.
-fn parse_view_claim(
-    claim: &serde_json::Value,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    parse_signed_key_object(Some(claim), "viewerClaim", "viewerPublicKey")
-}
-
-/// The shared reader behind [`parse_grant_auth`] and [`parse_view_claim`]: a
-/// JSON object carrying an ML-DSA-87 public key under `key_field` and a
-/// `signature`, both hex. `label` names the object in every refusal.
-fn parse_signed_key_object(
-    v: Option<&serde_json::Value>,
-    label: &str,
-    key_field: &str,
-) -> Result<crate::storage::GrantAuthorization, ErrorObjectOwned> {
-    let Some(v) = v.filter(|v| v.is_object()) else {
-        return Err(ErrorObjectOwned::owned(
-            -32602,
-            format!("{label} object required: {key_field} + signature"),
-            None::<()>,
-        ));
-    };
-    let al = |k: &str| -> Result<Vec<u8>, ErrorObjectOwned> {
-        let ham = v
-            .get(k)
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    format!("{label}.{k} must be a hex string"),
-                    None::<()>,
-                )
-            })?;
-        hex::decode(ham.strip_prefix("0x").unwrap_or(ham))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("{label}.{k}: {e}"), None::<()>))
-    };
-    let owner_key: [u8; crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN] =
-        al(key_field)?.try_into().map_err(|_| {
-            ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "{label}.{key_field} must be {} bytes",
-                    crate::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN
-                ),
-                None::<()>,
-            )
-        })?;
-    let signature = al("signature")?;
-    Ok(crate::storage::GrantAuthorization {
-        owner_key,
-        signature,
-    })
-}
-
-/// Check a viewer's signed claim to open a reveal session and return the
-/// address it speaks for.
-///
-/// The claim is `{viewerPublicKey, signature, issuedAt}` in the same shape as
-/// a grant authorisation (the viewer signs with its own wallet key). The
-/// address is derived from the key, the signature is checked over
-/// [`crate::storage::view_claim_digest`] of this exact request, and a claim
-/// older than [`crate::storage::VIEW_CLAIM_MAX_AGE_SECS`] is refused. A
-/// claim dated in the future is refused too, so a
-/// caller cannot pre-sign claims that come alive later.
-/// The `owner` field of a reveal request against the owner the chain
-/// recorded for the content. A recorded owner that is somebody else is
-/// refused by name; content with no recorded owner is left to the grant
-/// lookup, which opens nothing sealed for it.
-fn check_claimed_owner(
-    recorded: Option<Address>,
-    claimed: &Address,
-) -> Result<(), ErrorObjectOwned> {
-    match recorded {
-        Some(recorded) if recorded != *claimed => Err(ErrorObjectOwned::owned(
-            -32006,
-            "reveal: owner is not the recorded owner of this content",
-            None::<()>,
-        )),
-        _ => Ok(()),
-    }
-}
-
-fn verify_view_claim(
-    claim: &serde_json::Value,
-    content_id: &crate::storage::ContentId,
-    key_id: &[u8; 32],
-    owner: &Address,
-    packed: &[u8],
-    now: u64,
-) -> Result<Address, ErrorObjectOwned> {
-    let auth = parse_view_claim(claim)?;
-    let issued_at = claim
-        .get("issuedAt")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            ErrorObjectOwned::owned(
-                -32602,
-                "viewerClaim.issuedAt must be unix seconds",
-                None::<()>,
-            )
-        })?;
-    let max_age = crate::storage::VIEW_CLAIM_MAX_AGE_SECS;
-    if issued_at > now || issued_at.saturating_add(max_age) < now {
-        return Err(ErrorObjectOwned::owned(
-            -32602,
-            format!(
-                "viewerClaim.issuedAt {issued_at} is in the future or more than {max_age} s older than {now}"
-            ),
-            None::<()>,
-        ));
-    }
-    let viewer = auth.derived_owner().map_err(grant_auth_error)?;
-    let payload_commitment = crate::storage::payload_commitment(packed);
-    let digest = crate::storage::view_claim_digest(
-        content_id,
-        &viewer,
-        key_id,
-        owner,
-        &payload_commitment,
-        issued_at,
-    );
-    auth.verify(&digest, &viewer).map_err(grant_auth_error)?;
-    Ok(viewer)
-}
-
-/// Map a reveal-gateway refusal to a JSON-RPC error. Each refusal kind gets
-/// its own code so a client can tell "you asked too much" (invalid params)
-/// from "the table is full" (resource) from "your session is gone" (lookup)
-/// without parsing prose.
-fn reveal_gateway_rpc_error(e: crate::storage::RevealGatewayError) -> ErrorObjectOwned {
-    use crate::storage::RevealGatewayError;
-    match e {
-        RevealGatewayError::AskTooLarge { count, max } => ErrorObjectOwned::owned(
-            -32602,
-            format!("reveal: asked {count} frames, ceiling is {max}"),
-            None::<()>,
-        ),
-        RevealGatewayError::UnknownSession(id) => {
-            ErrorObjectOwned::owned(-32001, format!("reveal: unknown session {id}"), None::<()>)
-        }
-        RevealGatewayError::Expired { id } => {
-            ErrorObjectOwned::owned(-32002, format!("reveal: session {id} expired"), None::<()>)
-        }
-        RevealGatewayError::SessionLimit { max } => ErrorObjectOwned::owned(
-            -32003,
-            format!("reveal: session table full ({max})"),
-            None::<()>,
-        ),
-        RevealGatewayError::Revoked { id } => ErrorObjectOwned::owned(
-            -32005,
-            format!("reveal: session {id} grant revoked"),
-            None::<()>,
-        ),
-        RevealGatewayError::PackedTooLarge { len, max } => ErrorObjectOwned::owned(
-            -32602,
-            format!("reveal: packed {len} bytes, per-session cap {max}"),
-            None::<()>,
-        ),
-        RevealGatewayError::PinnedBudget { needed, max } => ErrorObjectOwned::owned(
-            -32003,
-            format!("reveal: pinned-byte budget full ({needed} more over {max})"),
-            None::<()>,
-        ),
-        RevealGatewayError::Reveal(_) => ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>),
-    }
-}
-
 fn parse_content_id(hex_str: &str) -> Result<ContentId, ErrorObjectOwned> {
-    Ok(ContentId(parse_hex32_field(hex_str, "ContentId")?))
+    Ok(ContentId::from_public_digest(
+        parse_hex32_field(hex_str, "ContentId")?,
+        0,
+    ))
 }
 
 /// The refusal every byte-serving door answers for data-market-listed content.
@@ -2616,45 +2493,17 @@ fn listed_content_grant_required() -> ErrorObjectOwned {
     )
 }
 
-fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::pollen::AssetId, ErrorObjectOwned> {
-    Ok(crate::pollen::AssetId(parse_hex32_field(
+fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::data_market::AssetId, ErrorObjectOwned> {
+    Ok(crate::data_market::AssetId(parse_hex32_field(
         hex_str, "AssetId",
     )?))
 }
 
-/// One view-grant row as a client reads it. `live` is the registry's own answer
-/// for this moment, so a revoked row still appears with its history instead of
-/// vanishing from the listing that explains why a viewer was refused.
-fn view_grant_json(g: &crate::storage::ViewGrant) -> serde_json::Value {
-    serde_json::json!({
-        "grantId": g.grant_id,
-        "contentId": format!("0x{}", hex::encode(g.content_id.0)),
-        "issuer": g.issuer.to_hex(),
-        "grantee": g.grantee.map(|a| a.to_hex()),
-        "keyId": format!("0x{}", hex::encode(g.key_id)),
-        "policy": format!("{:?}", g.policy),
-        "openedEpoch": g.opened_epoch,
-        "revokedEpoch": g.revoked_epoch,
-        "live": g.is_live(),
-    })
-}
-
-/// Hand one Three event to the sink this node was started with.
-///
-/// A trait object rather than a concrete type, so a gateway's sink and a headless
-/// node's discarding one share a call site: the revoke path cannot end up
-/// reporting to a sink only one of them has.
-fn fire_three_event(sink: &mut dyn ThreeEventHook, event: ThreeHookEvent) {
-    emit_hook(sink, event);
-}
-
 impl RpcServer {
-    async fn hydrate_bud3_target_from_peers(&self, target_key: [u8; 32]) {
+    async fn hydrate_bud_target_from_peers(&self, target_key: [u8; 32]) {
         let Ok(placement) = self
             .chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Placement(
-                target_key,
-            ))
+            .bud(crate::bud::registry::BudQuery::Placement(target_key))
             .await
         else {
             return;
@@ -2662,85 +2511,105 @@ impl RpcServer {
         if placement["status"].as_str() != Some("live") {
             return;
         }
-        let Some(symbol_size) = placement["symbol_size"]
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-        else {
-            return;
-        };
-        let all_roots = parse_placement_roots(&placement);
-        let shares = parse_placement_shares(&placement);
-        for (seg, _, first_esi, symbols, holder) in shares {
-            let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await else {
-                continue;
-            };
-            let Ok(peer_id) = crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
+        let segments = placement["segments"].as_u64().unwrap_or(0);
+        for seg in 0..segments {
+            let Ok(page) = self
+                .chain
+                .bud(crate::bud::registry::BudQuery::Segment(target_key, seg))
+                .await
             else {
                 continue;
             };
-            if peer_id == self.node.peer_id {
+            let Some(symbol_size) = page["symbol_size"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+            else {
                 continue;
-            }
-            let seg_roots: Vec<crate::storage::bud3::registry::SymbolRoot> = all_roots
-                .iter()
-                .filter(|r| r.segment == seg)
-                .copied()
-                .collect();
-            let mut cursor = first_esi;
-            let mut remaining = symbols;
-            while remaining > 0 {
-                let chunk =
-                    remaining.min(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
-                let local_complete = matches!(
-                    self.chain
-                        .bud3_get_symbols(holder, target_key, seg, cursor, chunk)
-                        .await,
-                    Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
-                );
-                if !local_complete {
-                    if let Ok(items) = self
-                        .node
-                        .bud3_fetch_symbols(
-                            peer_id,
-                            crate::network::bud3_protocol::Bud3SymbolsRequest {
-                                holder,
-                                range: crate::storage::bud3::symbol_protocol::SymbolRangeRequest {
-                                    object: target_key,
-                                    segment: seg,
-                                    first_esi: cursor,
-                                    count: chunk,
-                                },
-                            },
-                            symbol_size,
-                            seg_roots.clone(),
-                        )
-                        .await
-                    {
-                        if !items.is_empty() {
-                            let _ = self
-                                .chain
-                                .bud3_store_verified_symbols(holder, target_key, seg, items)
-                                .await;
-                        }
-                    }
-                }
-                remaining -= chunk;
-                let Some(next) = cursor.checked_add(chunk) else {
-                    break;
-                };
-                cursor = next;
+            };
+            let Some(roots) = crate::bud::registry::roots_from_json(&page["roots"]) else {
+                continue;
+            };
+            for (_, first_esi, symbols, holder) in parse_segment_shares(&page) {
+                self.hydrate_share_from_peer(
+                    (target_key, seg),
+                    (holder, first_esi, symbols),
+                    symbol_size,
+                    &roots,
+                )
+                .await;
             }
         }
     }
 
-    async fn hydrate_bud3_object_from_peers(&self, object: [u8; 32]) {
+    async fn hydrate_share_from_peer(
+        &self,
+        (target_key, seg): ([u8; 32], u64),
+        (holder, first_esi, symbols): ([u8; 32], u32, u32),
+        symbol_size: u16,
+        roots: &crate::bud::registry::ObjectRoots,
+    ) {
+        let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await else {
+            return;
+        };
+        let Ok(peer_id) = crate::network::bud_protocol::ed25519_key_to_peer_id(&peer_bytes) else {
+            return;
+        };
+        if peer_id == self.node.peer_id {
+            return;
+        }
+        let mut cursor = first_esi;
+        let mut remaining = symbols;
+        while remaining > 0 {
+            let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+            let local_complete = matches!(
+                self.chain
+                    .bud_get_symbols(holder, target_key, seg, cursor, chunk)
+                    .await,
+                Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
+            );
+            if !local_complete {
+                if let Ok(items) = self
+                    .node
+                    .bud_fetch_symbols(
+                        peer_id,
+                        crate::network::bud_protocol::BudSymbolsRequest {
+                            holder,
+                            range: crate::bud::symbol_protocol::SymbolRangeRequest {
+                                object: target_key,
+                                segment: seg,
+                                first_esi: cursor,
+                                count: chunk,
+                            },
+                        },
+                        symbol_size,
+                        roots.clone(),
+                    )
+                    .await
+                {
+                    if !items.is_empty() {
+                        let _ = self
+                            .chain
+                            .bud_store_verified_symbols(holder, target_key, seg, items, true)
+                            .await;
+                    }
+                }
+            }
+            remaining -= chunk;
+            let Some(next) = cursor.checked_add(chunk) else {
+                break;
+            };
+            cursor = next;
+        }
+    }
+
+    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
         let mut cur = object;
         let mut seen = std::collections::BTreeSet::from([cur]);
         let mut live_info = serde_json::Value::Null;
         for _ in 0..16 {
             let Ok(info) = self
                 .chain
-                .bud3(crate::storage::bud3::registry::Bud3Query::Object(cur))
+                .bud(crate::bud::registry::BudQuery::Object(cur))
                 .await
             else {
                 return;
@@ -2775,7 +2644,7 @@ impl RpcServer {
             }
         }
         for target_key in targets {
-            self.hydrate_bud3_target_from_peers(target_key).await;
+            self.hydrate_bud_target_from_peers(target_key).await;
         }
     }
 }
@@ -2856,6 +2725,41 @@ impl BudlumApiServer for RpcServer {
         Ok(Self::account_proof_to_json(&bundle, &opening, height))
     }
 
+    async fn get_auth_policy(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean_addr = address.strip_prefix("0x").unwrap_or(&address);
+        let addr = Address::from_hex(clean_addr).map_err(|e| {
+            ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
+        })?;
+        let policy = self.chain.get_auth_policy(addr).await.ok_or_else(|| {
+            ErrorObjectOwned::owned(-32603, "Account policy unavailable", None::<()>)
+        })?;
+        let Some(policy) = policy else {
+            return Ok(serde_json::Value::Null);
+        };
+        let devices: Vec<serde_json::Value> = policy
+            .devices
+            .iter()
+            .map(|(digest, state)| {
+                serde_json::json!({
+                    "digest": hex::encode(digest),
+                    "row": state.device.row,
+                    "root": hex::encode(state.device.root),
+                    "next_leaf": state.next_leaf,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "version": policy.version,
+            "ed25519": hex::encode(policy.ed25519),
+            "ml_dsa_87_digest": hex::encode(policy.ml_dsa_87_digest),
+            "root_digest": hex::encode(policy.root_digest),
+            "devices": devices,
+        }))
+    }
+
     async fn send_raw_transaction(&self, tx: Transaction) -> Result<String, ErrorObjectOwned> {
         if let Err(e) = crate::network::protocol::NetworkMessage::validate_tx_size(&tx) {
             return Err(ErrorObjectOwned::owned(
@@ -2865,7 +2769,7 @@ impl BudlumApiServer for RpcServer {
             ));
         }
 
-        if !tx.verify() {
+        if !self.signature_verifies(&tx).await {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 "Invalid transaction signature",
@@ -2884,31 +2788,51 @@ impl BudlumApiServer for RpcServer {
 
     /// Admit a bundle, all or none.
     ///
-    /// The witness is checked against the bundle root first, then every member
-    /// for its own signature and the transport bound: a bundle that fails any
-    /// of those doors touches nothing. Only then are the members handed to the chain, one at a time -
-    /// the pool has no batch door - and a member the pool refuses takes the
-    /// ones already admitted back out, so a client never ends up with half a
-    /// bundle in the mempool and no witness to explain it.
+    /// The shape is checked first (one sender, nonces rising by one, at most
+    /// `MAX_BUNDLE_TXS` members), then every member for its own signature
+    /// and the transport bound: a bundle that fails any of those doors
+    /// touches nothing. Only then are the members handed to the chain in one
+    /// call, and a member the pool refuses takes the ones already admitted
+    /// back out, so a client never ends up with half a bundle in the mempool.
     async fn send_tx_bundle(
         &self,
-        bundle: crate::core::tx_bundle::TxBundle,
+        members: Vec<Transaction>,
     ) -> Result<Vec<String>, ErrorObjectOwned> {
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        bundle.verify_in(&registry).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Bundle refused: {e}"), None::<()>)
-        })?;
-        for member in &bundle.members {
+        let refuse = |why: String| ErrorObjectOwned::owned(-32602, why, None::<()>);
+        let Some(first) = members.first() else {
+            return Err(refuse(
+                "Bundle refused: a bundle has at least one member".into(),
+            ));
+        };
+        if members.len() > MAX_BUNDLE_TXS {
+            return Err(refuse(format!(
+                "Bundle refused: {} members, at most {MAX_BUNDLE_TXS}",
+                members.len()
+            )));
+        }
+        let Some(registry) = self.chain.scheme_registry().await else {
+            return Err(refuse("Bundle refused: the chain did not answer".into()));
+        };
+        let (sender, first_nonce) = (first.from, first.nonce);
+        for (index, member) in members.iter().enumerate() {
+            let expected = u64::try_from(index)
+                .ok()
+                .and_then(|offset| first_nonce.checked_add(offset));
+            if member.from != sender || Some(member.nonce) != expected {
+                return Err(refuse(format!(
+                    "Bundle refused: member {index} is not the next nonce of the first sender"
+                )));
+            }
             if let Err(e) = crate::network::protocol::NetworkMessage::validate_tx_size(member) {
-                return Err(ErrorObjectOwned::owned(
-                    -32602,
-                    format!("Transaction too large: {e:?}"),
-                    None::<()>,
-                ));
+                return Err(refuse(format!("Transaction too large: {e:?}")));
+            }
+            if !member.verify_in(&registry) {
+                return Err(refuse(format!(
+                    "Bundle refused: member {index} has an invalid signature"
+                )));
             }
         }
 
-        let members = bundle.into_members();
         let hashes: Vec<String> = members
             .iter()
             .map(|member| Self::to_0x_hash(member.hash.clone()))
@@ -3148,20 +3072,27 @@ impl BudlumApiServer for RpcServer {
             )
         })?;
         let bucket_root = cert.bucket_root(proof.bucket);
-        let econ = crate::settlement::EconomicSecurityBound::derive(
+        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &proof.entry.guarantee,
             proof.entry.bond_atoms,
             proof.entry.bond_atoms,
         );
-        let established = matches!(
-            proof.entry.verdict,
-            crate::settlement::FinalityVerdict::Established
+        // The answer comes from the same door every value move passes: the
+        // re-derived certificate, the Sentry's quantum and circuit questions,
+        // the event-root floor and the route arithmetic. A per-endpoint
+        // reading of the row would admit what the door refuses.
+        let sentry = self.chain.get_consensus_sentry().await;
+        let gate = crate::settlement::finality_gate::check_certificate_value_gate(
+            &cert,
+            &sentry,
+            crate::settlement::finality_gate::ValueGate::UniversalPayment,
+            domain_id,
+            None,
+            crate::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
         );
-        let admits_value = established && proof.entry.guarantee.admits_cross_domain_value();
-        let safe_ceiling = if admits_value {
-            econ.safe_value_outflow_ceiling_atoms
-        } else {
-            0
+        let (admits_value, refusal_reason, safe_ceiling) = match gate {
+            Ok(verdict) => (true, None, verdict.safe_value_outflow_ceiling_atoms),
+            Err(refusal) => (false, Some(refusal.to_string()), 0),
         };
         Ok(serde_json::json!({
             "domainId": domain_id,
@@ -3172,6 +3103,7 @@ impl BudlumApiServer for RpcServer {
             "rowDigest": Self::bytes32_to_0x(proof.entry.row_digest()),
             "guaranteeLabel": proof.entry.guarantee.label(),
             "admitsCrossDomainValue": admits_value,
+            "refusalReason": refusal_reason,
             "corruptionCostAtoms": econ.corruption_cost_atoms.to_string(),
             "safeValueOutflowCeilingAtoms": safe_ceiling.to_string(),
             "entry": proof.entry,
@@ -3216,8 +3148,8 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             )
         })?;
-        let hub = crate::settlement::FinalityGuarantee::settlement_hub();
-        let bound = crate::settlement::compose_cross_domain_route(
+        let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
+        let bound = crate::consensus::universal_finality::compose_cross_domain_route(
             &src.entry.guarantee,
             &hub,
             &dst.entry.guarantee,
@@ -3232,7 +3164,7 @@ impl BudlumApiServer for RpcServer {
             crate::settlement::finality_gate::ValueGate::UniversalPayment,
             source_domain,
             Some(target_domain),
-            crate::settlement::universal_finality::FinalityBinds::EVENT_ROOT,
+            crate::consensus::universal_finality::FinalityBinds::EVENT_ROOT,
             crate::settlement::finality_gate::ProofLivenessCheck {
                 block_height: cert.checkpoint_height,
                 proven_height: cert.checkpoint_height,
@@ -3337,11 +3269,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = if self.mode == RpcMode::Operator {
-            self.chain.get_domain_commitments_with_garden().await
-        } else {
-            self.chain.get_domain_commitments().await
-        };
+        let commitments = self.chain.get_domain_commitments().await;
         let commitments = cap_list_response(commitments);
         Ok(serde_json::Value::Array(
             commitments
@@ -3351,12 +3279,174 @@ impl BudlumApiServer for RpcServer {
         ))
     }
 
+    async fn get_domain_commitment(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let view = self
+            .chain
+            .get_domain_commitment(domain_id, domain_height)
+            .await
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    -32004,
+                    format!(
+                        "no accepted commitment for domain {domain_id} at height {domain_height}"
+                    ),
+                    None::<()>,
+                )
+            })?;
+        Ok(serde_json::json!({
+            "commitment": Self::domain_commitment_to_json(view.commitment),
+            "acceptedAt": view.accepted_at,
+            "registryRoot": Self::bytes32_to_0x(view.root),
+            "latestHeader": view.latest_header.map(|(height, hash, committed)| {
+                serde_json::json!({
+                    "globalHeight": height,
+                    "hash": Self::bytes32_to_0x(hash),
+                    "domainCommitmentRoot": Self::bytes32_to_0x(committed),
+                    "commitsRegistryRoot": committed == view.root,
+                })
+            }),
+            "proof": {
+                "leaf": Self::bytes32_to_0x(view.proof.leaf),
+                "index": view.proof.index,
+                "siblings": view
+                    .proof
+                    .siblings
+                    .iter()
+                    .map(|s| Self::bytes32_to_0x(*s))
+                    .collect::<Vec<_>>(),
+            },
+        }))
+    }
+
+    async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = fact_id.strip_prefix("0x").unwrap_or(&fact_id);
+        let id: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "fact_id must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_fact(id).await)
+    }
+
+    async fn get_content_mirrors(
+        &self,
+        object: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = object.strip_prefix("0x").unwrap_or(&object);
+        let key: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "object must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_content_mirrors(key).await)
+    }
+
+    async fn get_bundle(&self, bundle_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = bundle_id.strip_prefix("0x").unwrap_or(&bundle_id);
+        let id: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "bundle_id must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_bundle(id).await)
+    }
+
+    async fn get_swap(&self, swap_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = swap_id.strip_prefix("0x").unwrap_or(&swap_id);
+        let id: [u8; 32] = hex::decode(clean)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "swap_id must be 32 bytes of hex", None::<()>)
+            })?;
+        Ok(self.chain.get_swap(id).await)
+    }
+
+    async fn get_outbound_messages(
+        &self,
+        target: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if crate::core::transaction::ExternalChain::from_domain_id(target).is_none() {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "target must be an external chain domain",
+                None::<()>,
+            ));
+        }
+        Ok(self.chain.get_outbound_messages(target).await)
+    }
+
+    async fn interop_address(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        crate::unification::interop::interop_json(&address)
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))
+    }
+
+    async fn get_ldf_checkpoint_proof(
+        &self,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_ldf_checkpoint_proof(height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_ldf_export_proof(
+        &self,
+        height: u64,
+        profile: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let profile = crate::light_client::export_profile::ExportProfile::parse(&profile)
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32602, "profile must be evm-ldf or wasm-ldf", None::<()>)
+            })?;
+        let proof = self
+            .chain
+            .get_ldf_export_proof(height, profile)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let trust =
+            self.chain.get_ldf_trust().await.ok_or_else(|| {
+                ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
+            })?;
+        serde_json::to_value(trust)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_pending_deliveries(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain_id 0 is reserved",
+                None::<()>,
+            ));
+        }
+        Ok(self.chain.get_pending_deliveries(domain_id).await)
+    }
+
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let domains = if self.mode == RpcMode::Operator {
-            self.chain.get_consensus_domains_with_garden().await
-        } else {
-            self.chain.get_consensus_domains().await
-        };
+        let domains = self.chain.get_consensus_domains().await;
         Ok(serde_json::Value::Array(
             domains
                 .into_iter()
@@ -3507,19 +3597,20 @@ impl BudlumApiServer for RpcServer {
                 )
             })
         };
-        let hub = crate::settlement::FinalityGuarantee::settlement_hub();
+        let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
         // The guarantee is bound to the backing the domain's LAST ACCEPTED
         // attestation actually carried, not to the registration spec alone.
-        // `profile.last_backing` is that backing (`None` until the domain has
-        // produced its first accepted attestation), so a domain that has never
-        // been attested reports zero fault tolerance instead of the
-        // registration's promise.
+        // `profile.backing_in_force()` is that backing while the domain serves
+        // (`None` until its first accepted attestation, and `None` again once
+        // it is faulted, isolated or retired), so a domain that has never been
+        // attested, or whose attestation a freeze withdrew, reports zero fault
+        // tolerance instead of the registration's promise.
         let finality_guarantee =
-            crate::settlement::FinalityGuarantee::for_external_spec_with_backing(
+            crate::consensus::universal_finality::FinalityGuarantee::for_external_spec_with_backing(
                 &entry.spec,
-                profile.last_backing.as_ref(),
+                profile.backing_in_force(),
             );
-        let economic_security = crate::settlement::EconomicSecurityBound::derive(
+        let economic_security = crate::consensus::universal_finality::EconomicSecurityBound::derive(
             &finality_guarantee,
             profile.bond_atoms,
             profile.bond_atoms,
@@ -3527,15 +3618,19 @@ impl BudlumApiServer for RpcServer {
         let value_outflow_open = economic_security
             .check_value_outflow_conservation(0, 1)
             .is_ok();
-        let composed_with_hub: crate::settlement::RouteFinalityBound =
-            crate::settlement::compose_cross_domain_route(&finality_guarantee, &hub, &hub);
+        let composed_with_hub: crate::consensus::universal_finality::RouteFinalityBound =
+            crate::consensus::universal_finality::compose_cross_domain_route(
+                &finality_guarantee,
+                &hub,
+                &hub,
+            );
         let reversibility_kind = match composed_with_hub.bottleneck_reversibility {
-            crate::settlement::FinalityReversibility::CryptographicValidity => "validity",
-            crate::settlement::FinalityReversibility::DeterministicQuorum => "deterministic-quorum",
-            crate::settlement::FinalityReversibility::ProbabilisticWork { .. } => {
+            crate::consensus::universal_finality::FinalityReversibility::CryptographicValidity => "validity",
+            crate::consensus::universal_finality::FinalityReversibility::DeterministicQuorum => "deterministic-quorum",
+            crate::consensus::universal_finality::FinalityReversibility::ProbabilisticWork { .. } => {
                 "probabilistic-work"
             }
-            crate::settlement::FinalityReversibility::DataAvailabilitySampled { .. } => {
+            crate::consensus::universal_finality::FinalityReversibility::DataAvailabilitySampled { .. } => {
                 "da-sampled"
             }
         };
@@ -3548,6 +3643,65 @@ impl BudlumApiServer for RpcServer {
             "valueOutflowOpen": value_outflow_open,
             "settlementComposition": to_val("Settlement composition", serde_json::to_value(composed_with_hub))?,
             "bottleneckReversibilityKind": reversibility_kind,
+            "wireClass": crate::domain::finality_proof_model::ExternalVerifierFamily::wire_class_of_kind(
+                &descriptor.consensus_kind,
+            )
+            .as_str(),
+        }))
+    }
+
+    async fn get_bridge_guard(&self, domain: u32) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::cross_domain::economic_guard::DomainGuardStatus;
+        let Some((record, ceiling, lag)) = self.chain.get_bridge_guard(domain).await else {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "No bridge ceiling is installed for this domain",
+                None::<()>,
+            ));
+        };
+        let status = match record.status {
+            DomainGuardStatus::Active => serde_json::json!({ "state": "active" }),
+            DomainGuardStatus::FrozenByContradiction {
+                frozen_at_height,
+                evidence_digest,
+            } => serde_json::json!({
+                "state": "frozen",
+                "frozenAtHeight": frozen_at_height,
+                "evidenceDigest": format!("0x{}", hex::encode(evidence_digest)),
+            }),
+        };
+        let bond = record.prover_bond.as_ref().map(|b| {
+            serde_json::json!({
+                "prover": b.prover.to_hex(),
+                "liveAtoms": b.live_atoms().to_string(),
+                "slashedAtoms": b.slashed_atoms.to_string(),
+                "unbondingEpoch": b.unbonding_epoch,
+            })
+        });
+        let breach = record.window_breach.as_ref().map(|w| {
+            serde_json::json!({
+                "height": w.height,
+                "window": w.window,
+                "requestedAtoms": w.requested_atoms.to_string(),
+                "usedAtoms": w.used_atoms.to_string(),
+                "ceilingAtoms": w.ceiling_atoms.to_string(),
+                "singleAttemptOverCeiling": w.single_attempt_over_ceiling,
+            })
+        });
+        Ok(serde_json::json!({
+            "domain": domain,
+            "status": status,
+            "ceilingAtoms": ceiling.to_string(),
+            "windowBlocks": record.policy.window_blocks,
+            "activeWindow": record.active_window,
+            "windowUsedAtoms": record.window_used_atoms.to_string(),
+            "proverBond": bond,
+            "pinnedProverKey": record
+                .policy
+                .prover_ed25519_pubkey
+                .map(|k| format!("0x{}", hex::encode(k))),
+            "windowBreach": breach,
+            "breachLagBlocks": lag,
         }))
     }
 
@@ -3856,7 +4010,8 @@ impl BudlumApiServer for RpcServer {
         domain_key_hex: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         use crate::cross_domain::external::{
-            honesty_is_cheaper, profile_of, BOND_RATIO_DEN, BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
+            honesty_is_cheaper, honesty_is_cheaper_across_the_range, profile_of, BOND_RATIO_DEN,
+            BOND_RATIO_NUM, BOND_UNIT, BPS_DEN,
         };
         let key = Self::parse_external_domain_key(&domain_key_hex)?;
         let Some((registration, clock_height)) = self.chain.external_domain_registration(key).await
@@ -3946,9 +4101,11 @@ impl BudlumApiServer for RpcServer {
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
                        "unbondingHeights": economics.unbonding_heights,
-        // The registration-time inequality, re-evaluated live: lying
-        // at the ceiling must cost more than honest fees earn.
+        // The registration-time inequality, re-evaluated live: lying must
+        // cost more, net of the challenger's share, than honest fees earn, at
+        // the ceiling and across the whole routed range.
                        "honestyIsCheaperAtCeiling": honesty_is_cheaper(&economics, ceiling),
+                       "honestyIsCheaperAcrossRange": honesty_is_cheaper_across_the_range(&economics),
                    },
                    "versionPolicy": {
                        "windows": windows,
@@ -3958,6 +4115,17 @@ impl BudlumApiServer for RpcServer {
                    },
                    "provers": provers,
                    "latestAttestation": to_val("Attestation", serde_json::to_value(latest))?,
+                   "latestSlotStatus": latest
+                       .map(|att| registration.slot_status(att.height, att.evidence_version).as_str()),
+                   "contradictedSlots": registration
+                       .contradicted_slots()
+                       .into_iter()
+                       .map(|((height, version), status)| serde_json::json!({
+                           "height": height,
+                           "evidenceVersion": version,
+                           "status": status.as_str(),
+                       }))
+                       .collect::<Vec<_>>(),
                    "lastBacking": to_val("Backing", serde_json::to_value(last_backing))?,
                    "attestationsHeld": registration.attestations.len(),
                    "admissionDigest": format!("0x{}", hex::encode(registration.admission_digest)),
@@ -4117,156 +4285,6 @@ impl BudlumApiServer for RpcServer {
                }))
     }
 
-    async fn plan_evm_verification(
-        &self,
-        request: serde_json::Value,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        use crate::cross_domain::external::{
-            plan_from_observations, plan_verification, EvmGasSchedule, EvmHybridProof,
-            EvmPrecompiles, PrecompileObservation, BLS_G1_ADD_ADDRESS, BLS_G1_MSM_ADDRESS,
-            BLS_G2_ADD_ADDRESS, BLS_G2_MSM_ADDRESS, BLS_MAP_FP2_TO_G2_ADDRESS,
-            BLS_MAP_FP_TO_G1_ADDRESS, BLS_PAIRING_ADDRESS, MAX_ML_DSA_FIELD_BYTES,
-            ML_DSA_ETH_ADDRESS, ML_DSA_FIPS_ADDRESS,
-        };
-        use crate::cross_domain::external::{
-            EvmPlanError, EvmVerificationMode, EvmVerificationPlan, MessageBinding, MlDsaVariant,
-        };
-        #[derive(serde::Deserialize)]
-        struct Params {
-            /// Raw probe results, converted by the planner itself so an
-            /// address list cannot be mistaken for a capability list.
-            observations: Option<Vec<PrecompileObservation>>,
-            /// Pre-derived capabilities, for callers that already probed.
-            capabilities: Option<EvmPrecompiles>,
-            proof: EvmHybridProof,
-            schedule: Option<EvmGasSchedule>,
-            challenge_window: u64,
-        }
-        let params: Params = serde_json::from_value(request).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Invalid plan request: {e}"), None::<()>)
-        })?;
-        let schedule = params.schedule.unwrap_or_default();
-        // The refusal is surfaced with its rule named, and the deploy-vs-fix
-        // hint depends on which rule fired: a shape problem is the caller's
-        // encoding, a capability problem is the target chain's reality.
-        let refusal_hint = |e: &EvmPlanError| {
-            match e {
-            EvmPlanError::WrongPointLength { .. }
-            | EvmPlanError::BadMlDsaLength { .. }
-            | EvmPlanError::IdentityPoint
-            | EvmPlanError::ZeroChainId => "fix the proof encoding",
-            EvmPlanError::UnboundMessagePoint => {
-                "bind the message point (ZkCircuit or NativeHashToCurve) or drop to a challenge mode"
-            }
-            EvmPlanError::MissingChallengeWindow => "set a non-zero challenge window",
-            EvmPlanError::MlDsaVariantUnavailable { .. } => {
-                "probe the other ML-DSA address or switch the proof's variant"
-            }
-        }
-        };
-        let plan: EvmVerificationPlan = match (&params.observations, params.capabilities) {
-            (Some(observations), _) => plan_from_observations(
-                observations,
-                &params.proof,
-                schedule,
-                params.challenge_window,
-            ),
-            (None, Some(capabilities)) => plan_verification(
-                capabilities,
-                &params.proof,
-                schedule,
-                params.challenge_window,
-            ),
-            (None, None) => {
-                return Err(ErrorObjectOwned::owned(
-                    -32602,
-                    "Provide either `observations` or `capabilities`",
-                    None::<()>,
-                ));
-            }
-        }
-        .map_err(|e| {
-            ErrorObjectOwned::owned(
-                -32602,
-                format!("Plan refused: {e}; {}", refusal_hint(&e)),
-                None::<()>,
-            )
-        })?;
-        // A human-readable reading of the mode, so a deployment report does
-        // not require the enum's docs at hand. `FullCryptographic` is the
-        // only immediate finality; every other mode waits out a window.
-        let mode_meaning = match plan.mode {
-            EvmVerificationMode::FullCryptographic => "both halves verify now; immediate finality",
-            EvmVerificationMode::ClassicalOnlyChallenge => {
-                "BLS verifies now; the post-quantum half waits out the challenge window"
-            }
-            EvmVerificationMode::PostQuantumOnlyChallenge => {
-                "ML-DSA verifies now; the BLS half waits out the challenge window"
-            }
-            EvmVerificationMode::OptimisticChallenge => {
-                "no native verifier; the whole claim waits out the challenge window"
-            }
-        };
-        let binding_meaning = match params.proof.message_binding {
-            MessageBinding::ZkCircuit => "message point bound by a circuit",
-            MessageBinding::NativeHashToCurve => "message point bound by a native hash-to-curve",
-            MessageBinding::Unbound => "message point unbound - never full cryptographic",
-        };
-        let variant_name = |v: MlDsaVariant| match v {
-            MlDsaVariant::Fips204 => "FIPS-204",
-            MlDsaVariant::Eip8051Eth => "EIP-8051-ETH",
-        };
-        let capabilities = params
-            .observations
-            .as_deref()
-            .map(EvmPrecompiles::from_observations)
-            .or(params.capabilities);
-        let recognised: Vec<u64> = params
-            .observations
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|o| o.recognised())
-            .map(|o| o.address)
-            .collect();
-        let to_val = |what: &str, v: serde_json::Result<serde_json::Value>| {
-            v.map_err(|e| {
-                ErrorObjectOwned::owned(
-                    -32603,
-                    format!("{what} serialization failed: {e}"),
-                    None::<()>,
-                )
-            })
-        };
-        Ok(serde_json::json!({
-            "plan": to_val("Plan", serde_json::to_value(&plan))?,
-            "modeMeaning": mode_meaning,
-            "bindingMeaning": binding_meaning,
-            "immediateFinality": plan.cryptographic,
-            "capabilities": to_val("Capabilities", serde_json::to_value(capabilities))?,
-            "postQuantumAvailable": capabilities.is_some_and(|c| c.has_ml_dsa()),
-            "postQuantumVariant": capabilities
-                .and_then(|c| c.ml_dsa_variant())
-                .map(variant_name),
-            "recognisedAddresses": recognised,
-            "calldataGas": params.proof.calldata_gas(schedule),
-            "limits": {
-                "maxMlDsaFieldBytes": MAX_ML_DSA_FIELD_BYTES,
-            },
-            "knownAddresses": {
-                "blsG1Add": BLS_G1_ADD_ADDRESS,
-                "blsG1Msm": BLS_G1_MSM_ADDRESS,
-                "blsG2Add": BLS_G2_ADD_ADDRESS,
-                "blsG2Msm": BLS_G2_MSM_ADDRESS,
-                "blsPairing": BLS_PAIRING_ADDRESS,
-                "blsMapFpToG1": BLS_MAP_FP_TO_G1_ADDRESS,
-                "blsMapFp2ToG2": BLS_MAP_FP2_TO_G2_ADDRESS,
-                "mlDsaFips": ML_DSA_FIPS_ADDRESS,
-                "mlDsaEth": ML_DSA_ETH_ADDRESS,
-            },
-        }))
-    }
-
     async fn register_sovereign_template(
         &self,
         template: crate::domain::SovereignDomainTemplate,
@@ -4330,17 +4348,18 @@ impl BudlumApiServer for RpcServer {
         payload: crate::domain::VerifiedDomainCommitment,
     ) -> Result<String, ErrorObjectOwned> {
         // a commitment is a signed `Settlement` transaction
-        // (`SettlementTx::SubmitCommitment`) from a bonded RELAYER, applied in
-        // block. It used to advance the domain registry and the external
+        // (`SettlementTx::SubmitCommitment`) from any account, applied in
+        // block, or a gossiped `VerifiedDomainCommitment` the proposer
+        // carries itself. It used to advance the domain registry and the external
         // roots on this node, then gossip the payload so every peer applied
         // it again whenever it arrived.
         self.require_operator("bud_submitVerifiedDomainCommitment")?;
         let _ = payload;
         Err(Self::door_refusal(
             "Out-of-block domain commitments are refused: they advanced the domain registry on \
-             this node alone. A bonded RELAYER sends a signed Settlement transaction \
+             this node alone. Any account sends a signed Settlement transaction \
              (SettlementTx::SubmitCommitment) carrying the commitment and its finality proof \
-             through bud_sendRawTransaction.",
+             through bud_sendRawTransaction; no bond is needed, the proof decides.",
         ))
     }
 
@@ -4674,7 +4693,7 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         }
-        if !tx.verify() {
+        if !self.signature_verifies(&tx).await {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 "Invalid transaction signature",
@@ -4925,34 +4944,6 @@ impl BudlumApiServer for RpcServer {
         ))
     }
 
-    async fn submit_qc_fault_proof(
-        &self,
-        proof: crate::consensus::qc::QcFaultProof,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // (security audit) permissionless entry-point.
-        // The proof's correctness is enforced by
-        // `handle_qc_fault_proof` (merkle inclusion +
-        // Cryptographic dilithium verification), which is the
-        // Only acceptable gate - it costs ~millions of dollars
-        // Of compute to forge a valid proof, so a fee gate is
-        // Not required. On a successful proof the underlying
-        // QC blob's finality is invalidated from the proof's
-        // Checkpoint height (see
-        // `Blockchain::apply_qc_fault_verdict`).
-        match self.chain.handle_qc_fault_proof(proof).await {
-            Ok(()) => Ok(serde_json::json!({
-                "accepted": true,
-                "effect": "finality_invalidation",
-                "note": "QC blob finality has been invalidated from the proof's checkpoint height",
-            })),
-            Err(e) => Err(ErrorObjectOwned::owned(
-                -32602,
-                format!("Invalid QC fault proof: {e}"),
-                None::<()>,
-            )),
-        }
-    }
-
     async fn health(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let height = self.chain.get_height().await;
         let syncing = self.node.is_syncing();
@@ -5061,430 +5052,6 @@ impl BudlumApiServer for RpcServer {
     // This surface keeps temporary grant and reveal operations. Legacy
     // manifest, deal, challenge, and encoding RPCs are not registered.
 
-    async fn storage_issue_view_grant(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        grantee: Option<String>,
-        key_id: String,
-        policy: String,
-        opened_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        // Refuse at the boundary when this node cannot check ML-DSA-87 at all:
-        // that is an operator fault, and a client must not be told to fix a key
-        // it did get right. The registry derives the same address again; this
-        // pre-flight only chooses the error code.
-        auth.derived_owner().map_err(grant_auth_error)?;
-        let grantee = match grantee {
-            None => None,
-            Some(g) if g.is_empty() => None,
-            Some(g) => Some(
-                Address::from_hex(g.strip_prefix("0x").unwrap_or(&g)).map_err(|e| {
-                    ErrorObjectOwned::owned(-32602, format!("grantee: {e}"), None::<()>)
-                })?,
-            ),
-        };
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let policy = match policy.to_ascii_lowercase().as_str() {
-            "owneronly" | "owner_only" | "owner" => crate::storage::ViewPolicy::OwnerOnly,
-            "namedgrantee" | "named_grantee" | "named" | "dm" => {
-                crate::storage::ViewPolicy::NamedGrantee
-            }
-            "publickeyid" | "public_key_id" | "public" => crate::storage::ViewPolicy::PublicKeyId,
-            other => {
-                return Err(ErrorObjectOwned::owned(
-                    -32602,
-                    format!("unknown view policy {other}"),
-                    None::<()>,
-                ));
-            }
-        };
-        let grant_id = self
-            .chain
-            .issue_view_grant(content_id, auth, grantee, key_id, policy, opened_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        Ok(serde_json::json!({ "grantId": grant_id }))
-    }
-
-    async fn storage_revoke_view_grant(
-        &self,
-        grant_id: u64,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        // Refuse at the boundary when this node cannot check ML-DSA-87 at all:
-        // that is an operator fault, and a client must not be told to fix a key
-        // it did get right. The registry derives the same address again; this
-        // pre-flight only chooses the error code - and names the actor the revoke
-        // event is filed under, so a sink sees who spoke rather than a caller's
-        // claim about it.
-        let actor = auth.derived_owner().map_err(grant_auth_error)?;
-        // No gateway state moves before the chain has accepted the revoke:
-        // an unauthorised attempt reaches this boundary, is refused at
-        // `revoke_view_grant` below, and must not perturb what in-flight
-        // frame and open calls read. A revoke that does land drops this
-        // content's sessions after the chain call, and the reveal paths ask
-        // the chain again before they emit.
-        let revoked = self
-            .chain
-            .revoke_view_grant(grant_id, auth, at_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        // The frame path asks the chain again before every emit, but it asks
-        // without the gateway lock and applies the answer under it. A revoke
-        // that landed between those two steps was served once more on the
-        // stale `true`. Dropping this content's grant-backed sessions here,
-        // once the chain has revoked, leaves a racing frame call nothing to
-        // emit from. After the revoke, not before: an unauthorised revoke
-        // attempt must not be able to close other viewers' sessions.
-        {
-            let mut gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            gw.drop_sessions_for_content(&revoked.content_id);
-        }
-        // A revoke that only reaches the ledger leaves every product surface
-        // holding the session key it was promised. The hook is where that word is
-        // passed on: a headless node discards it, a gateway installs its own
-        // sink, and neither choice can change what a block commits.
-        fire_three_event(
-            &mut NopThreeHook,
-            ThreeHookEvent {
-                kind: ThreeHookKind::GrantRevoked,
-                content_id: revoked.content_id,
-                actor,
-                epoch: at_epoch,
-                grant_id: Some(grant_id),
-            },
-        );
-        Ok(serde_json::json!({
-            "revoked": true,
-            "grantId": grant_id,
-            "contentId": format!("0x{}", hex::encode(revoked.content_id.0)),
-        }))
-    }
-
-    async fn storage_social_delete(
-        &self,
-        content_id: String,
-        authorization: Option<serde_json::Value>,
-        at_epoch: u64,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let auth = parse_grant_auth(authorization.as_ref())?;
-        let content_id = parse_content_id(&content_id)?;
-        // Same boundary rule as revoke: when this node cannot check the
-        // signature at all, that is an operator fault, not a client key fault.
-        let _actor = auth.derived_owner().map_err(grant_auth_error)?;
-        let outcome = self
-            .chain
-            .social_delete(content_id, auth, at_epoch)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        Ok(serde_json::json!({
-            "grantsRevoked": outcome.grants_revoked,
-            "keyRotated": outcome.key_rotated,
-        }))
-    }
-
-    async fn storage_list_view_grants(
-        &self,
-        content_id: String,
-        live_only: bool,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let (rows, live) = self
-            .chain
-            .view_grants(content_id)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        let kept: Vec<serde_json::Value> = rows
-            .iter()
-            .filter(|g| !live_only || g.is_live())
-            .map(view_grant_json)
-            .collect();
-        Ok(serde_json::json!({
-            "grants": kept,
-            "liveCount": live,
-            "count": kept.len(),
-        }))
-    }
-
-    async fn storage_may_view(
-        &self,
-        content_id: String,
-        viewer: String,
-        key_id: String,
-        owner: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let viewer = Address::from_hex(viewer.strip_prefix("0x").unwrap_or(&viewer))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("viewer: {e}"), None::<()>))?;
-        let owner = Address::from_hex(owner.strip_prefix("0x").unwrap_or(&owner))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("owner: {e}"), None::<()>))?;
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let allowed = self
-            .chain
-            .may_view_content(content_id, viewer, key_id, owner)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        Ok(serde_json::json!({ "allowed": allowed }))
-    }
-
-    async fn storage_open_reveal(
-        &self,
-        content_id: String,
-        recipe: serde_json::Value,
-        full_public: Option<serde_json::Value>,
-        packed: String,
-        viewer_claim: serde_json::Value,
-        owner: String,
-        key_id: String,
-        meter_budget: Option<u64>,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let content_id = parse_content_id(&content_id)?;
-        let recipe: crate::storage::ThreeRecipe = serde_json::from_value(recipe)
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("recipe: {e}"), None::<()>))?;
-        let full_public: Option<crate::storage::ThreeRecipePublic> = match full_public {
-            None => None,
-            Some(v) => Some(serde_json::from_value(v).map_err(|e| {
-                ErrorObjectOwned::owned(-32602, format!("fullPublic: {e}"), None::<()>)
-            })?),
-        };
-        let packed = hex::decode(packed.strip_prefix("0x").unwrap_or(&packed))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("packed: {e}"), None::<()>))?;
-        // The session keeps a padded copy of these bytes for its whole TTL:
-        // the per-session cap is enforced before any signature or chain work.
-        if packed.len() > crate::storage::reveal_gateway::MAX_REVEAL_PACKED_BYTES {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "packed: {} bytes exceeds the per-session cap {}",
-                    packed.len(),
-                    crate::storage::reveal_gateway::MAX_REVEAL_PACKED_BYTES
-                ),
-                None::<()>,
-            ));
-        }
-        let owner = Address::from_hex(owner.strip_prefix("0x").unwrap_or(&owner))
-            .map_err(|e| ErrorObjectOwned::owned(-32602, format!("owner: {e}"), None::<()>))?;
-        let key_id = parse_hex32_field(&key_id, "key_id")?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-
-        // The viewer is whoever signed the claim, never a field. Before this,
-        // `viewer` was a string the caller typed, so any caller could name a
-        // grantee and have this node build frames for content it holds no
-        // grant on. The derived address is what the grant lookup asks about.
-        let viewer = verify_view_claim(&viewer_claim, &content_id, &key_id, &owner, &packed, now)?;
-
-        // `owner` is a claim in the request; the chain holds who owns this
-        // content. A claim naming another address is refused here by name.
-        // The registry's `may_view` refuses it too, but silently, as a
-        // `false` grant, so a caller naming itself owner of somebody else's
-        // sealed content saw a generic refusal and an honest owner with a
-        // typo in the field saw the same one. Content with no recorded
-        // owner keeps the registry's answer: no grant, sealed refused.
-        let recorded = self
-            .chain
-            .confidential_owner(content_id)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-        check_claimed_owner(recorded, &owner)?;
-
-        // The grant decision is the chain's; the gateway re-enforces it on the
-        // sealed path, but the authority that owns the registry answers it.
-        // Read the revoke generation first: a revoke that starts while this
-        // question is in flight invalidates the answer, and the comparison
-        // under the gateway lock below refuses the open instead of admitting
-        // a session on a pre-revoke `true`.
-        let generation = {
-            let gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            gw.revoke_generation()
-        };
-        let grant_allows = self
-            .chain
-            .may_view_content(content_id, viewer, key_id, owner)
-            .await
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
-
-        let req = crate::storage::RevealRequest {
-            recipe,
-            full_public,
-            packed,
-            content_id,
-            viewer,
-            owner,
-            key_id,
-            meter_budget,
-        };
-        {
-            let mut gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            if gw.revoke_generation() != generation {
-                return Err(ErrorObjectOwned::owned(
-                    -32003,
-                    "reveal: a revoke started while the grant was being checked; retry the call",
-                    None::<()>,
-                ));
-            }
-            // Reclaim TTL-dead rows before admission so a burst of opens
-            // cannot be wedged by corpses, then refuse fast at the cap with
-            // its own code instead of paying for an open that admission
-            // would refuse.
-            gw.sweep(now);
-            if gw.session_count() >= crate::storage::MAX_REVEAL_SESSIONS {
-                return Err(ErrorObjectOwned::owned(
-                    -32003,
-                    format!(
-                        "reveal: session table full ({})",
-                        crate::storage::MAX_REVEAL_SESSIONS
-                    ),
-                    None::<()>,
-                ));
-            }
-        }
-        // The emitter builds a whole one-shot pass to check the stream pin.
-        // That runs off the async workers and outside the gateway lock, so
-        // frame serving, close and revoke of other viewers do not wait on it.
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::storage::RevealGateway::prepare_prechecked(req, grant_allows)
-        })
-        .await
-        .map_err(|_| ErrorObjectOwned::owned(-32603, "reveal open task failed", None::<()>))?
-        .map_err(reveal_gateway_rpc_error)?;
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        // A revoke may have started while the pass was built: ask again.
-        if gw.revoke_generation() != generation {
-            return Err(ErrorObjectOwned::owned(
-                -32003,
-                "reveal: a revoke started while the grant was being checked; retry the call",
-                None::<()>,
-            ));
-        }
-        let session_id = gw
-            .open_prepared(prepared, now)
-            .map_err(reveal_gateway_rpc_error)?;
-        let commit = gw
-            .stream_commitment(session_id)
-            .map_err(reveal_gateway_rpc_error)?;
-        Ok(serde_json::json!({
-            "sessionId": session_id,
-            "streamCommitment": format!("0x{}", hex::encode(commit)),
-            "expiresAt": now.saturating_add(crate::storage::REVEAL_SESSION_TTL_SECS),
-            "frameBudget": meter_budget
-                .unwrap_or(crate::storage::DEFAULT_REVEAL_BUDGET_FRAMES),
-            "activeSessions": gw.session_count(),
-        }))
-    }
-
-    async fn storage_reveal_frames(
-        &self,
-        session_id: u64,
-        seq_start: u32,
-        count: u32,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // The gateway enforces the ceiling too; answering before touching
-        // the table keeps a malformed ask off the shared lock entirely.
-        if count > crate::storage::MAX_FRAMES_PER_CALL {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "reveal: asked {count} frames, ceiling is {}",
-                    crate::storage::MAX_FRAMES_PER_CALL
-                ),
-                None::<()>,
-            ));
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        // The grant is asked again on every frame call. A session was checked
-        // once at open and then served until its TTL, so a grant revoked on
-        // chain kept serving frames for up to the whole TTL. The scope is
-        // read under the lock, the chain is asked without it, and the answer
-        // is applied under the lock again; a session closed in between is
-        // reported as unknown, which is what it is.
-        let (scope, generation, session): (
-            Option<crate::storage::GrantScope>,
-            u64,
-            std::sync::Arc<crate::storage::RevealSession>,
-        ) = {
-            let gw = self.reveal_gateway.lock().map_err(|_| {
-                ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-            })?;
-            let scope = gw
-                .grant_scope(session_id)
-                .map_err(reveal_gateway_rpc_error)?;
-            // The session is taken OUT of the table here so the stream-pin
-            // check below can run with the lock released. That check is the
-            // only part of serving a frame that scales with the stream: a
-            // recipe pinning a frame fold makes it build the whole one-shot
-            // carousel pass. Run under the table lock, one caller's first frame
-            // stalls every other viewer for the length of an encode (CWE-407).
-            // The session is an `Arc`, so `emit_frames` still re-checks it -
-            // expiry, grant and budget - on the way back.
-            (
-                scope,
-                gw.revoke_generation(),
-                gw.session_handle(session_id)
-                    .map_err(reveal_gateway_rpc_error)?,
-            )
-        };
-        // Outside the lock. The answer is remembered on the session, so the
-        // emit below never repeats it.
-        session
-            .verify_stream_pin()
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
-        let grant_allows = match scope {
-            None => true,
-            Some(scope) => self
-                .chain
-                .may_view_content(scope.content_id, scope.viewer, scope.key_id, scope.owner)
-                .await
-                .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?,
-        };
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        // A revoke that started while the chain was being asked invalidates
-        // the answer above: the session may already be dropped and the grant
-        // it reports may be the pre-revoke one. Refuse the stale answer and
-        // make the caller retry against the new state instead of emitting
-        // frames on it.
-        if gw.revoke_generation() != generation {
-            return Err(ErrorObjectOwned::owned(
-                -32003,
-                "reveal: a revoke started while the grant was being checked; retry the call",
-                None::<()>,
-            ));
-        }
-        let (frames, fold) = gw
-            .emit_frames(session_id, seq_start, count, now, grant_allows)
-            .map_err(reveal_gateway_rpc_error)?;
-        let frames_hex: Vec<String> = frames.iter().map(hex::encode).collect();
-        Ok(serde_json::json!({
-            "frames": frames_hex,
-            "fold": format!("0x{}", hex::encode(fold)),
-        }))
-    }
-
-    async fn storage_close_reveal(&self, session_id: u64) -> Result<bool, ErrorObjectOwned> {
-        let mut gw = self.reveal_gateway.lock().map_err(|_| {
-            ErrorObjectOwned::owned(-32603, "reveal gateway lock poisoned", None::<()>)
-        })?;
-        Ok(gw.close(session_id))
-    }
-
     async fn bns_resolve(&self, name: String) -> Result<Option<String>, ErrorObjectOwned> {
         let addr = self.chain.bns_resolve(name).await;
         Ok(addr.map(|a| Self::to_0x_hash(a.to_hex())))
@@ -5492,7 +5059,14 @@ impl BudlumApiServer for RpcServer {
 
     async fn bns_resolve_full(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(resolved) = self.chain.bns_resolve_full(name.clone()).await {
+            // The name answers for its hub address and every account bound
+            // to it on other chains.
+            let accounts = self
+                .chain
+                .bound_accounts(resolved.address.unwrap_or(resolved.owner))
+                .await;
             Ok(serde_json::json!({
+                "accounts": accounts,
                 "name": resolved.name,
                 "owner": Self::to_0x_hash(resolved.owner.to_hex()),
                 "address": resolved.address.map(|a| Self::to_0x_hash(a.to_hex())),
@@ -5527,11 +5101,7 @@ impl BudlumApiServer for RpcServer {
         // such content answers its reference and never its bytes.
         let mut needs_grant = false;
         let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
+        for cid in resolved.as_ref().map(pollen_guard_ids).unwrap_or_default() {
             // Ask Pollen directly rather than through `content_is_listed`: the
             // endpoint gate is a source-shape check, and a read path that hides
             // the market lookup one call deeper is the shape it cannot see. The
@@ -5541,15 +5111,13 @@ impl BudlumApiServer for RpcServer {
             }
         }
         // The chain actor reads the record and runs it through the
-        // B.U.D. 3.0 view. `bytes` is null when this node cannot rebuild the
+        // B.U.D. view. `bytes` is null when this node cannot rebuild the
         // object from the symbols it can reach; `view_error` says why.
         let mut content_view = self.chain.bns_resolve_content(name.clone()).await;
         if !needs_grant {
             if let Some((ref content, Err(_))) = content_view {
-                if content.content_id.kind
-                    == crate::storage::bud3::content_id::ContentIdKind::Public
-                {
-                    self.hydrate_bud3_object_from_peers(content.object_commitment)
+                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Public {
+                    self.hydrate_bud_object_from_peers(content.object_commitment)
                         .await;
                     content_view = self.chain.bns_resolve_content(name.clone()).await;
                 }
@@ -5597,7 +5165,7 @@ impl BudlumApiServer for RpcServer {
         // encoder uses, because both would otherwise fold a new kind
         // into the old name.
                        let kind = match method.kind {
-                           crate::registry::MethodKind::MlDsa87 => "ml-dsa-87",
+                           crate::registry::MethodKind::AccountPolicy => "account-policy",
                        };
                        serde_json::json!({
                            "keyId": format!("0x{}", hex::encode(method.key_id)),
@@ -5958,7 +5526,10 @@ impl BudlumApiServer for RpcServer {
                     None::<()>,
                 )
             })?;
-        let catalog = crate::unification::UniversalDomainCatalog::with_canonical_ecosystems();
+        // The catalog is the chain's registered-domain view, never the static
+        // ecosystem template list: a call can only be encoded between domains
+        // that are actually registered in state (the read-only RPC rule).
+        let catalog = self.chain.get_universal_domains().await;
         let envelope = crate::unification::CrossVmBridge::encode_call(&catalog, &req)
             .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
         crate::unification::CrossVmBridge::verify_envelope(&envelope)
@@ -6268,6 +5839,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetAddress,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6328,6 +5900,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetPrimary,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6430,6 +6003,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetRecords,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6566,6 +6140,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCreateOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6638,6 +6213,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsBuyName,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6709,6 +6285,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCancelOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6785,6 +6362,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRegisterSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -6875,6 +6453,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRemoveSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -6942,6 +6521,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetSubdomainContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -7003,6 +6583,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -7065,6 +6646,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetStorage,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -7129,6 +6711,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRenew,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -7196,6 +6779,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsTransfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
         Ok(serde_json::json!({
@@ -7209,21 +6793,23 @@ impl BudlumApiServer for RpcServer {
     async fn social_get_post(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(nft) = self.chain.nft_get(id).await {
             let author_bud_name = self.chain.bns_reverse_resolve(nft.owner).await;
-            let bud3_nft_id = crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id);
-            let bud3 = self
+            let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(nft.id);
+            let bud = self
                 .chain
-                .bud3(crate::storage::bud3::registry::Bud3Query::Nft(bud3_nft_id))
+                .bud(crate::bud::registry::BudQuery::Nft(bud_nft_id))
                 .await
                 .unwrap_or(serde_json::Value::Null);
             Ok(serde_json::json!({
                 "id": nft.id,
                 "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                 "minted_at": nft.minted_at_epoch,
-                "author": nft.author_name,
+                "author": nft.author_name(),
+                "object": Self::bytes32_to_0x(nft.object),
+                "visibility": nft.visibility.label(),
                 "author_bud_name": author_bud_name,
-                "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                "bud3": bud3,
+                "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                "bud": bud,
             }))
         } else {
             Ok(serde_json::json!(null))
@@ -7249,28 +6835,30 @@ impl BudlumApiServer for RpcServer {
         });
         let page = page_list_response(nfts, offset, limit)?;
         let author_bud_name = self.chain.bns_reverse_resolve(addr).await;
-        let bud3_nft_ids: Vec<[u8; 32]> = page
+        let bud_nft_ids: Vec<[u8; 32]> = page
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id))
+            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
             .collect();
-        let bud3_bindings = self
+        let bud_bindings = self
             .chain
-            .bud3_nfts(bud3_nft_ids.clone())
+            .bud_nfts(bud_nft_ids.clone())
             .await
-            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud3_nft_ids.len()]);
+            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud_nft_ids.len()]);
         let list: Vec<_> = page
             .into_iter()
-            .zip(bud3_nft_ids)
-            .zip(bud3_bindings)
-            .map(|((nft, bud3_nft_id), bud3)| {
+            .zip(bud_nft_ids)
+            .zip(bud_bindings)
+            .map(|((nft, bud_nft_id), bud)| {
                 serde_json::json!({
                     "id": nft.id,
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
+                    "author": nft.author_name(),
+                    "object": Self::bytes32_to_0x(nft.object),
+                    "visibility": nft.visibility.label(),
                     "author_bud_name": author_bud_name,
-                    "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                    "bud3": bud3,
+                    "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                    "bud": bud,
                 })
             })
             .collect();
@@ -7287,30 +6875,32 @@ impl BudlumApiServer for RpcServer {
                 e.insert(handle);
             }
         }
-        let bud3_nft_ids: Vec<[u8; 32]> = nfts
+        let bud_nft_ids: Vec<[u8; 32]> = nfts
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud3_nft_id(nft.id))
+            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
             .collect();
-        let bud3_bindings = self
+        let bud_bindings = self
             .chain
-            .bud3_nfts(bud3_nft_ids.clone())
+            .bud_nfts(bud_nft_ids.clone())
             .await
-            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud3_nft_ids.len()]);
+            .unwrap_or_else(|_| vec![serde_json::Value::Null; bud_nft_ids.len()]);
         let list: Vec<_> = nfts
             .into_iter()
-            .zip(bud3_nft_ids)
-            .zip(bud3_bindings)
-            .map(|((nft, bud3_nft_id), bud3)| {
+            .zip(bud_nft_ids)
+            .zip(bud_bindings)
+            .map(|((nft, bud_nft_id), bud)| {
                 let author_bud_name = resolved_handles.get(&nft.owner).cloned().flatten();
                 serde_json::json!({
                     "id": nft.id,
                     "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
+                    "content_id": format!("0x{}", hex::encode(nft.content_id.digest)),
                     "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
+                    "author": nft.author_name(),
+                    "object": Self::bytes32_to_0x(nft.object),
+                    "visibility": nft.visibility.label(),
                     "author_bud_name": author_bud_name,
-                    "bud3_nft_id": Self::bytes32_to_0x(bud3_nft_id),
-                    "bud3": bud3,
+                    "bud_nft_id": Self::bytes32_to_0x(bud_nft_id),
+                    "bud": bud,
                 })
             })
             .collect();
@@ -7320,31 +6910,42 @@ impl BudlumApiServer for RpcServer {
     async fn social_prepare_post(
         &self,
         author: String,
-        cid: String,
+        object: String,
         author_name: Option<String>,
+        sealed_meta: Option<String>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let clean_author = author.strip_prefix("0x").unwrap_or(&author);
         let author_addr = Address::from_hex(clean_author).map_err(|e| {
             ErrorObjectOwned::owned(-32602, format!("Invalid author address: {e}"), None::<()>)
         })?;
+        let object_key = parse_hex32_field(&object, "object")?;
+        // A sealed NFT carries no open metadata: its name and tags live in
+        // the sealed metadata block inside the object, and the chain keeps
+        // only that block's commitment.
+        let meta = match &sealed_meta {
+            Some(commitment) => {
+                if author_name.is_some() {
+                    return Err(ErrorObjectOwned::owned(
+                        -32602,
+                        "a sealed NFT has no open author name",
+                        None::<()>,
+                    ));
+                }
+                crate::socialfi::NftMeta::Sealed {
+                    meta_commitment: parse_hex32_field(commitment, "sealed_meta")?,
+                }
+            }
+            None => crate::socialfi::NftMeta::Public {
+                author_name: author_name.clone(),
+                tags: Vec::new(),
+            },
+        };
 
-        let clean_cid = cid.strip_prefix("0x").unwrap_or(&cid);
-        let cid_bytes = hex::decode(clean_cid).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Invalid CID hex: {e}"), None::<()>)
-        })?;
-        if cid_bytes.len() != 32 {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "CID must be 32 bytes",
-                None::<()>,
-            ));
-        }
-        let mut cid_arr = [0u8; 32];
-        cid_arr.copy_from_slice(&cid_bytes);
-        let cid_obj = crate::storage::content_id::ContentId(cid_arr);
-
-        let data = bincode::serialize(&(cid_obj, author_name.clone()))
-            .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
+        let data = bincode::serialize(&crate::socialfi::NftMintData {
+            object: object_key,
+            meta,
+        })
+        .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
 
         let tx = crate::core::transaction::Transaction {
             from: author_addr,
@@ -7368,13 +6969,15 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftMint,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
         Ok(serde_json::json!({
             "author": author,
-            "cid": cid,
+            "object": object,
             "author_name": author_name,
+            "sealed": sealed_meta.is_some(),
             "tx_template": tx,
         }))
     }
@@ -7414,6 +7017,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBurn,
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7457,6 +7061,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBoost { nft_id, amount },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7529,6 +7134,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7575,6 +7181,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiPurchaseData { offer_id },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7637,13 +7244,13 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let asset_id = parse_pollen_asset_id(&asset_id)?;
         let grant_id = parse_pollen_asset_id(&grant_id)?;
-        let input_ref = crate::pollen::AiDataInputRef { asset_id, grant_id }.encode();
+        let input_ref = crate::data_market::AiDataInputRef { asset_id, grant_id }.encode();
         Ok(serde_json::json!({
             "assetId": asset_id.to_hex(),
             "grantId": grant_id.to_hex(),
             "inputRefHex": format!("0x{}", hex::encode(&input_ref)),
             "inputRefBytes": input_ref,
-            "prefix": String::from_utf8_lossy(crate::pollen::POLLEN_AI_INPUT_REF_PREFIX),
+            "prefix": String::from_utf8_lossy(crate::data_market::POLLEN_AI_INPUT_REF_PREFIX),
         }))
     }
 
@@ -7686,7 +7293,7 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         }
-        let authorization = crate::pollen::SaleAuthorization::new_unsigned(
+        let authorization = crate::data_market::SaleAuthorization::new_unsigned(
             asset_id,
             seller_addr,
             unit_price,
@@ -7738,7 +7345,7 @@ impl BudlumApiServer for RpcServer {
         }
         let mut sig_arr = [0u8; 64];
         sig_arr.copy_from_slice(&sig_bytes);
-        let buyer_signature = crate::pollen::Signature64::from(sig_arr);
+        let buyer_signature = crate::data_market::Signature64::from(sig_arr);
         if payment_commitment == [0u8; 32] {
             return Err(ErrorObjectOwned::owned(
                 -32602,
@@ -7786,7 +7393,7 @@ impl BudlumApiServer for RpcServer {
             })?;
 
         let current_block = self.chain.get_height().await;
-        let mut registry = crate::pollen::MarketplaceRegistry::new();
+        let mut registry = crate::data_market::MarketplaceRegistry::new();
         for policy in self.chain.pollen_get_encryption_policies().await {
             registry
                 .set_encryption_policy(policy)
@@ -7904,6 +7511,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7960,6 +7568,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::UniversalRelay(ext_tx),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -7980,91 +7589,34 @@ impl BudlumApiServer for RpcServer {
         // every identity the record names (content_id and storage_root);
         // a record with two different values cannot pick the unprotected one.
         let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
-            if self.chain.pollen_asset_for_content(cid).await.is_some() {
+        self.refuse_if_pollen_protected(resolved.as_ref()).await?;
+        // The name's content is read through the B.U.D. view: the chain
+        // actor resolves the record and rebuilds the object from the symbols
+        // this node can reach.
+        let data = match self.chain.bns_resolve_content(name.clone()).await {
+            None => {
                 return Err(ErrorObjectOwned::owned(
-                    -32603,
-                    "Content is Pollen-protected; an AccessGrant is required",
+                    -32000,
+                    "Gateway resolution failed: the name serves no content",
                     None::<()>,
-                ));
+                ))
             }
-        }
-        let gateway = crate::storage::content_gateway::BudGateway::new(
-            self.chain.clone(),
-            Some(self.node.clone()),
-            None,
-        );
-        let data = gateway.fetch_name_content(&name).await.map_err(|e| {
-            ErrorObjectOwned::owned(
-                -32000,
-                format!("Gateway resolution failed: {e}"),
-                None::<()>,
-            )
-        })?;
+            Some((_, Err(e))) => {
+                return Err(ErrorObjectOwned::owned(
+                    -32000,
+                    format!("Gateway resolution failed: {e}"),
+                    None::<()>,
+                ))
+            }
+            Some((_, Ok(bytes))) => bytes,
+        };
         Ok(hex::encode(data))
-    }
-
-    async fn gateway_render_content(
-        &self,
-        name: String,
-        format: String,
-    ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // The same Pollen check. Asking for a format cannot be a way around
-        // the access rules: protected content stays protected in whatever
-        // format it is requested.
-        let resolved = self.chain.bns_resolve_full(name.clone()).await;
-        for cid in resolved
-            .as_ref()
-            .map(crate::storage::content_gateway::pollen_guard_ids)
-            .unwrap_or_default()
-        {
-            if self.chain.pollen_asset_for_content(cid).await.is_some() {
-                return Err(ErrorObjectOwned::owned(
-                    -32603,
-                    "Content is Pollen-protected; an AccessGrant is required",
-                    None::<()>,
-                ));
-            }
-        }
-        let parsed = parse_render_format(&format).map_err(|e| {
-            ErrorObjectOwned::owned(-32602, format!("Invalid render format: {e}"), None::<()>)
-        })?;
-        let gateway = crate::storage::content_gateway::BudGateway::new(
-            self.chain.clone(),
-            Some(self.node.clone()),
-            None,
-        );
-        let (bytes, id) = gateway
-            .render_name_content(&name, &parsed)
-            .await
-            .map_err(|e| {
-                ErrorObjectOwned::owned(-32000, format!("Render failed: {e}"), None::<()>)
-            })?;
-        Ok(serde_json::json!({
-            "bytes": hex::encode(bytes),
-            "renderId": hex::encode(id),
-            "format": format,
-        }))
     }
 
     async fn passport_get_profile(
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -8089,13 +7641,11 @@ impl BudlumApiServer for RpcServer {
                 bns_proof,
                 reverse_primary_name,
             };
-            let manifest_id = resolved.as_ref().and_then(|r| {
-                r.content
-                    .map(|c| crate::storage::ContentId(c.content_id.digest))
-                    .or(r.storage_root.map(crate::storage::ContentId))
-            });
-            let manifest = if let Some(id) = manifest_id {
-                self.chain.get_storage_manifest(id).await
+            let object_key = resolved
+                .as_ref()
+                .and_then(|r| r.content.map(|c| c.object_commitment));
+            let object = if let Some(key) = object_key {
+                self.chain.bud_object_record(key).await
             } else {
                 None
             };
@@ -8105,7 +7655,7 @@ impl BudlumApiServer for RpcServer {
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
-                manifest,
+                object,
                 &data_assets,
                 &access_grants,
                 &sale_authorizations,
@@ -8127,16 +7677,6 @@ impl BudlumApiServer for RpcServer {
         &self,
         name: String,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        #[cfg(not(feature = "wallet-ml-dsa"))]
-        {
-            let _ = name;
-            Err(ErrorObjectOwned::owned(
-                -32603,
-                "wallet-ml-dsa feature is required for identity profile RPC",
-                None::<()>,
-            ))
-        }
-        #[cfg(feature = "wallet-ml-dsa")]
         {
             crate::wallet::identity_profile::validate_passport_name(&name).map_err(|e| {
                 ErrorObjectOwned::owned(-32602, format!("Invalid identity name: {e}"), None::<()>)
@@ -8157,13 +7697,11 @@ impl BudlumApiServer for RpcServer {
                 bns_proof,
                 reverse_primary_name,
             };
-            let manifest_id = resolved.as_ref().and_then(|r| {
-                r.content
-                    .map(|c| crate::storage::ContentId(c.content_id.digest))
-                    .or(r.storage_root.map(crate::storage::ContentId))
-            });
-            let manifest = if let Some(id) = manifest_id {
-                self.chain.get_storage_manifest(id).await
+            let object_key = resolved
+                .as_ref()
+                .and_then(|r| r.content.map(|c| c.object_commitment));
+            let object = if let Some(key) = object_key {
+                self.chain.bud_object_record(key).await
             } else {
                 None
             };
@@ -8173,7 +7711,7 @@ impl BudlumApiServer for RpcServer {
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
-                manifest,
+                object,
                 &data_assets,
                 &access_grants,
                 &sale_authorizations,
@@ -8333,6 +7871,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiModelRegister(spec),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -8479,8 +8018,8 @@ impl BudlumApiServer for RpcServer {
                     )
                 })?;
                 Some(crate::ai_inference::perception::PerceptionRequest {
-                    asset_id: crate::pollen::AssetId(aid),
-                    content_id: crate::storage::content_id::ContentId(cid),
+                    asset_id: crate::data_market::AssetId(aid),
+                    content_id: crate::bud::ContentId::from_public_digest(cid, 0),
                     kind,
                     declared_units: u,
                 })
@@ -8533,6 +8072,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceRequest(req.clone()),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -8636,6 +8176,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceResult(res),
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -8894,6 +8435,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
 
@@ -9373,364 +8915,239 @@ impl BudlumApiServer for RpcServer {
 
     async fn storage_get_object(
         &self,
-        commitment: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&commitment, "object commitment")?;
-        self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Object(key))
-            .await
-            .map_err(|_| bud3_actor_unavailable())
+        self.forward_bud("bud_storageGetObject", request).await
     }
 
     async fn storage_get_custody(
         &self,
-        validator: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&validator, "validator")?;
-        self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Custody(key))
-            .await
-            .map_err(|_| bud3_actor_unavailable())
+        self.forward_bud("bud_storageGetCustody", request).await
     }
 
     async fn storage_get_content(
         &self,
-        payer: String,
-        object: String,
-        receipt_id: String,
-        fee_paid_atoms: u64,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let payer = parse_hex32_field(&payer, "payer")?;
-        let object = parse_hex32_field(&object, "object")?;
-        let receipt_id = parse_hex32_field(&receipt_id, "receipt_id")?;
-        if fee_paid_atoms < crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "fee_paid_atoms must be at least {}",
-                    crate::storage::bud3::view::MIN_PAID_VIEW_FEE_ATOMS
-                ),
-                None::<()>,
-            ));
-        }
-        // The right to read market-listed bytes is sold through an
-        // AccessGrant; the paid storage view is a storage-fee door, not a
-        // grant, and the public web gateway serves over this method. Listed
-        // content therefore never leaves through here.
-        if self
-            .content_is_listed(crate::storage::ContentId(object))
+        self.forward_bud_paid("bud_storageGetContent", request)
             .await
-        {
-            return Err(listed_content_grant_required());
-        }
-        let reservation = PaidViewReservation::acquire(&self.consumed_paid_views, receipt_id)?;
-        let receipt = crate::storage::bud3::view::PaidViewReceipt {
-            payer,
-            object,
-            receipt_id,
-            fee_paid_atoms,
-        };
-        let mut decode_res = self
-            .chain
-            .bud3_get_content(receipt)
-            .await
-            .map_err(|_| bud3_actor_unavailable())?;
-        if matches!(
-            decode_res,
-            Err(crate::storage::bud3::view::ViewBud3Error::InsufficientNetworkSymbols(_))
-                | Err(crate::storage::bud3::view::ViewBud3Error::Pipeline(
-                    crate::storage::bud3::pipeline::PipelineError::SegmentMissing(_)
-                ))
-        ) {
-            self.hydrate_bud3_object_from_peers(object).await;
-            decode_res = self
-                .chain
-                .bud3_get_content(receipt)
-                .await
-                .map_err(|_| bud3_actor_unavailable())?;
-        }
-        let bytes = decode_res.map_err(|e| match e {
-            crate::storage::bud3::view::ViewBud3Error::SealedFallbackForbidden => {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    "G8 paid fallback decode is forbidden for sealed objects",
-                    None::<()>,
-                )
-            }
-            crate::storage::bud3::view::ViewBud3Error::UnpaidFallbackView => {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    "paid view receipt missing, expired, or insufficient",
-                    None::<()>,
-                )
-            }
-            crate::storage::bud3::view::ViewBud3Error::UnknownObject => ErrorObjectOwned::owned(
-                -32602,
-                "unknown or tombstoned B.U.D. 3.0 object",
-                None::<()>,
-            ),
-            other => ErrorObjectOwned::owned(
-                -32000,
-                format!("B.U.D. 3.0 fallback decode failed: {other:?}"),
-                None::<()>,
-            ),
-        })?;
-        // A binding may key the content digest rather than the commitment;
-        // the digest is only known once the bytes exist, so it is checked
-        // here, before the receipt is burned or anything is returned.
-        if self
-            .content_is_listed(crate::storage::ContentId::of(&bytes))
-            .await
-        {
-            return Err(listed_content_grant_required());
-        }
-        reservation.commit()?;
-        Ok(serde_json::json!({
-            "object": hex::encode(object),
-            "content_hex": hex::encode(&bytes),
-            "content_len": bytes.len(),
-        }))
+    }
+
+    async fn storage_get_text(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud_paid("bud_storageGetText", request).await
     }
 
     async fn storage_get_symbols(
         &self,
-        holder: String,
-        object: String,
-        segment: u64,
-        first_esi: u32,
-        count: u32,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let holder = parse_hex32_field(&holder, "holder")?;
-        let object = parse_hex32_field(&object, "object")?;
-        if count == 0 || count > crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                format!(
-                    "count must be within 1..={}",
-                    crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST
-                ),
-                None::<()>,
-            ));
+        let first = self
+            .forward_bud("bud_storageGetSymbols", request.clone())
+            .await?;
+        let empty = first
+            .get("symbols")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if !empty {
+            return Ok(first);
         }
-        let mut page = self
-            .chain
-            .bud3_get_symbols(holder, object, segment, first_esi, count)
-            .await
-            .map_err(|_| bud3_actor_unavailable())?
-            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        if page.items.is_empty() {
-            if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
-                if let Ok(peer_id) =
-                    crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
-                {
-                    if peer_id != self.node.peer_id {
-                        if let Ok(remote_items) = self
-                            .node
-                            .bud3_fetch_symbols(
-                                peer_id,
-                                crate::network::bud3_protocol::Bud3SymbolsRequest {
-                                    holder,
-                                    range:
-                                        crate::storage::bud3::symbol_protocol::SymbolRangeRequest {
-                                            object,
-                                            segment,
-                                            first_esi,
-                                            count,
-                                        },
-                                },
-                                page.symbol_size,
-                                page.roots.clone(),
-                            )
-                            .await
-                        {
-                            page.items = remote_items;
-                        }
-                    }
-                }
-            }
+        // Nothing held here: pull the object from its holders over the
+        // custody protocol, then answer from what arrived.
+        let object = request
+            .get("object")
+            .and_then(serde_json::Value::as_str)
+            .map(|hex| parse_hex32_field(hex, "object"))
+            .transpose()?;
+        if let Some(object) = object {
+            self.hydrate_bud_object_from_peers(object).await;
+            return self.forward_bud("bud_storageGetSymbols", request).await;
         }
-        let items: Vec<serde_json::Value> = page
-            .items
-            .into_iter()
-            .map(|item| {
-                let sym_hex = hex::encode(&item.symbol.data);
-                serde_json::json!({
-                    "symbol": item.symbol,
-                    "proof": item.proof,
-                    "symbol_hex": sym_hex,
-                })
-            })
-            .collect();
-        Ok(serde_json::json!({
-            "holder": hex::encode(holder),
-            "object": hex::encode(object),
-            "segment": segment,
-            "first_esi": first_esi,
-            "count": count,
-            "symbol_size": page.symbol_size,
-            "symbol_roots": page.roots.iter().map(|r| serde_json::json!({
-                "segment": r.segment,
-                "root": hex::encode(r.root),
-                "first_esi": r.first_esi,
-                "count": r.count,
-            })).collect::<Vec<_>>(),
-            "items": items,
-        }))
+        Ok(first)
     }
 
     async fn storage_get_placement(
         &self,
-        commitment: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let key = parse_hex32_field(&commitment, "object commitment")?;
-        self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Placement(key))
-            .await
-            .map_err(|_| bud3_actor_unavailable())
+        self.forward_bud("bud_storageGetPlacement", request).await
+    }
+
+    async fn storage_plan(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePlan", request).await
+    }
+
+    async fn storage_get_lineage(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetLineage", request).await
+    }
+
+    async fn storage_prepare_burn(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePrepareBurn", request).await
+    }
+
+    async fn storage_prepare_renew(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePrepareRenew", request).await
+    }
+
+    async fn storage_get_catalog(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetCatalog", request).await
+    }
+
+    async fn storage_get_board(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetBoard", request).await
+    }
+
+    async fn storage_find_base(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageFindBase", request).await
+    }
+
+    async fn storage_get_retirement(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetRetirement", request).await
+    }
+
+    async fn storage_get_sale(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetSale", request).await
+    }
+
+    async fn storage_resolve_link(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageResolveLink", request).await
     }
 
     async fn storage_get_nft_object(
         &self,
-        nft_id: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        if nft_id.is_empty() || nft_id != nft_id.trim() {
-            return Err(ErrorObjectOwned::owned(
-                -32602,
-                "Invalid nft_id: empty or padded identifier",
-                None::<()>,
-            ));
-        }
-        let (bud3_nft, social_id) = if nft_id.starts_with("0x")
-            || (nft_id.len() == 64 && nft_id.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            (parse_hex32_field(&nft_id, "nft_id")?, None)
-        } else {
-            let id = nft_id.parse::<u64>().map_err(|e| {
-                ErrorObjectOwned::owned(
-                    -32602,
-                    format!("Invalid nft_id (expected u64 or 32-byte hex): {e}"),
-                    None::<()>,
-                )
-            })?;
-            (
-                crate::socialfi::nft_folders::derive_bud3_nft_id(id),
-                Some(id),
-            )
-        };
-        let mut val = self
-            .chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Nft(bud3_nft))
-            .await
-            .map_err(|_| bud3_actor_unavailable())?;
-        if let Some(id) = social_id {
-            let social_nft = self.chain.nft_get(id).await;
-            if let Some(map) = val.as_object_mut() {
-                map.insert("socialfi_id".to_string(), serde_json::json!(id));
-                if let Some(nft) = social_nft {
-                    map.insert(
-                        "socialfi_nft".to_string(),
-                        serde_json::json!({
-                            "id": nft.id,
-                            "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                            "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
-                            "minted_at": nft.minted_at_epoch,
-                            "author": nft.author_name,
-                        }),
-                    );
-                }
-            } else if let Some(nft) = social_nft {
-                val = serde_json::json!({
-                    "status": "socialfi_only",
-                    "nft_id": hex::encode(bud3_nft),
-                    "socialfi_id": id,
-                    "owner": Self::to_0x_hash(nft.owner.to_hex()),
-                    "content_id": format!("0x{}", hex::encode(nft.content_id.0)),
-                    "minted_at": nft.minted_at_epoch,
-                    "author": nft.author_name,
-                });
-            }
-        }
-        Ok(val)
+        self.forward_bud("bud_storageGetNftObject", request).await
     }
 
     async fn storage_get_grant(
         &self,
-        grant_tag: String,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let tag = parse_hex32_field(&grant_tag, "grant_tag")?;
-        self.chain
-            .bud3(crate::storage::bud3::registry::Bud3Query::Grant(tag))
-            .await
-            .map_err(|_| bud3_actor_unavailable())
+        self.forward_bud("bud_storageGetGrant", request).await
     }
 
-    async fn storage_store_verified_symbols(
+    async fn storage_put_symbols(
         &self,
-        holder: String,
-        object: String,
-        segment: u64,
-        items: Vec<serde_json::Value>,
+        request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.require_operator("bud_storageStoreVerifiedSymbols")?;
-        let holder = parse_hex32_field(&holder, "holder")?;
-        let object = parse_hex32_field(&object, "object")?;
+        let field = |name: &str| -> Result<[u8; 32], ErrorObjectOwned> {
+            let raw = request
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        -32602,
+                        format!("missing hex string `{name}`"),
+                        None::<()>,
+                    )
+                })?;
+            parse_hex32_field(raw, name)
+        };
+        let holder = field("holder")?;
+        let object = field("object")?;
+        let segment = request
+            .get("segment")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let raw_items = request
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| ErrorObjectOwned::owned(-32602, "missing array `items`", None::<()>))?;
         let max_items =
-            usize::try_from(crate::storage::bud3::symbol_protocol::MAX_SYMBOLS_PER_REQUEST)
-                .unwrap_or(64);
-        if items.is_empty() || items.len() > max_items {
+            usize::try_from(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST).unwrap_or(64);
+        if raw_items.is_empty() || raw_items.len() > max_items {
             return Err(ErrorObjectOwned::owned(
                 -32602,
                 format!("items length must be within 1..={max_items}"),
                 None::<()>,
             ));
         }
-        let mut decoded = Vec::with_capacity(items.len());
-        for raw in items {
-            let item: crate::storage::bud3::symbol_protocol::VerifiedSymbolItem =
-                serde_json::from_value(raw).map_err(|e| {
+        let mut items = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            let item: crate::bud::symbol_protocol::VerifiedSymbolItem =
+                serde_json::from_value(raw.clone()).map_err(|e| {
                     ErrorObjectOwned::owned(
                         -32602,
                         format!("Invalid VerifiedSymbolItem JSON: {e}"),
                         None::<()>,
                     )
                 })?;
-            decoded.push(item);
+            items.push(item);
         }
+        // The holder's own node persists its share. Any other node checks the
+        // items, keeps them in its bounded cache for readers and relays them
+        // to the holder, which checks them again before it keeps them.
+        let holder_peer = match self.chain.validator_peer_id(holder).await {
+            Ok(Some(bytes)) => crate::network::bud_protocol::ed25519_key_to_peer_id(&bytes).ok(),
+            _ => None,
+        };
+        let own = holder_peer.is_some_and(|peer| peer == self.node.peer_id);
         let stored = self
             .chain
-            .bud3_store_verified_symbols(holder, object, segment, decoded.clone())
+            .bud_store_verified_symbols(holder, object, segment, items.clone(), own)
             .await
-            .map_err(|_| bud3_actor_unavailable())?
+            .map_err(|_| bud_actor_unavailable())?
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
-        let mut remote_pushed: Option<usize> = None;
-        let mut remote_error: Option<String> = None;
-        if let Ok(Some(peer_bytes)) = self.chain.validator_peer_id(holder).await {
-            if let Ok(peer_id) = crate::network::bud3_protocol::ed25519_key_to_peer_id(&peer_bytes)
+        let mut relayed: Option<usize> = None;
+        let mut relay_error: Option<String> = None;
+        if let Some(peer_id) = holder_peer.filter(|_| !own) {
+            match self
+                .node
+                .bud_push_custody(
+                    peer_id,
+                    crate::network::bud_protocol::BudCustodyRequest {
+                        holder,
+                        object,
+                        segment,
+                        items,
+                    },
+                )
+                .await
             {
-                if peer_id != self.node.peer_id {
-                    match self
-                        .node
-                        .bud3_push_custody(
-                            peer_id,
-                            crate::network::bud3_protocol::Bud3CustodyRequest {
-                                holder,
-                                object,
-                                segment,
-                                items: decoded,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(count) => remote_pushed = Some(count),
-                        Err(err) => remote_error = Some(err),
-                    }
-                }
+                Ok(count) => relayed = Some(count),
+                Err(err) => relay_error = Some(err),
             }
         }
         Ok(serde_json::json!({
             "stored": stored,
-            "remote_pushed": remote_pushed,
-            "remote_error": remote_error,
+            "persisted": own,
+            "relayed": relayed,
+            "relay_error": relay_error,
             "holder": hex::encode(holder),
             "object": hex::encode(object),
             "segment": segment,
@@ -9777,22 +9194,21 @@ impl BudlumApiServer for RpcServer {
             .await
             .into_iter()
             .find(|domain| domain.id == domain_id);
-        let pq_enforced = self.chain.get_chain_id().await
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value();
         match domain {
             Some(domain) => {
-                let hub = crate::settlement::FinalityGuarantee::settlement_hub();
+                let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
-                    crate::settlement::FinalityGuarantee::for_domain(&domain, pq_enforced);
-                let route_bound: crate::settlement::RouteFinalityBound =
-                    crate::settlement::compose_cross_domain_route(&guarantee, &hub, &hub);
-                let economic_security = crate::settlement::EconomicSecurityBound::derive(
-                    &guarantee,
-                    u128::from(domain.operator_bond),
-                    u128::from(domain.operator_bond),
-                );
+                    crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
+                let route_bound: crate::consensus::universal_finality::RouteFinalityBound =
+                    crate::consensus::universal_finality::compose_cross_domain_route(
+                        &guarantee, &hub, &hub,
+                    );
+                let economic_security =
+                    crate::consensus::universal_finality::EconomicSecurityBound::derive(
+                        &guarantee,
+                        u128::from(domain.operator_bond),
+                        u128::from(domain.operator_bond),
+                    );
                 Ok(serde_json::json!({
                     "domainId": domain.id,
                     "registered": true,
@@ -10104,7 +9520,15 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let peer = ethereum::filters::peer_of(ext)
             .map_err(|error| ethereum::filter_error("eth_newFilter", error))?;
-        let spec = serde_json::to_string(&filter).unwrap_or_default();
+        // An empty spec would be stored as a filter that matches on nothing
+        // the caller asked for; a filter that does not encode is refused.
+        let spec = serde_json::to_string(&filter).map_err(|e| {
+            ErrorObjectOwned::owned(
+                -32602,
+                format!("the filter does not encode: {e}"),
+                None::<()>,
+            )
+        })?;
         let mut pool = self
             .eth_filters
             .lock()
@@ -10528,38 +9952,9 @@ impl BudlumApiServer for RpcServer {
     ) -> jsonrpsee::core::SubscriptionResult {
         solana::subscriptions::reject_svm(pending, "programSubscribe", "bud_getAccountProof").await
     }
-}
 
-/// Turn the on-the-wire format string into a `RenderFormat`.
-///
-/// Accepted forms: `svg`, `png:<side>`, `frame:<index>`.
-///
-/// An unknown format is **rejected**, never defaulted. Falling back would
-/// return a different object under the identity of the one that was asked
-/// for: the format is part of the commitment, so handing SVG to someone who
-/// meant `png` and typed `pngg` is the wrong answer.
-///
-/// `QrStream` is deliberately absent. It is a transport representation, not a
-/// way of reading; asking for it over RPC would mean nothing.
-///
-/// # Errors
-///
-/// When the format is unrecognised, or a numeric parameter cannot be parsed.
-fn parse_render_format(format: &str) -> Result<crate::storage::render::RenderFormat, String> {
-    use crate::storage::render::RenderFormat;
-    match format.split_once(':') {
-        None if format == "svg" => Ok(RenderFormat::Svg),
-        Some(("png", size)) => size
-            .parse::<u16>()
-            .map(|size| RenderFormat::Png { size })
-            .map_err(|_| format!("png size is not a number: {size}")),
-        Some(("frame", frame)) => frame
-            .parse::<u16>()
-            .map(|frame| RenderFormat::VideoFrame { frame })
-            .map_err(|_| format!("frame index is not a number: {frame}")),
-        _ => Err(format!(
-            "unknown render format '{format}'; expected svg, png:<size> or frame:<index>"
-        )),
+    async fn rpc_discover(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        Ok(crate::rpc::openrpc::document())
     }
 }
 
@@ -11845,236 +11240,7 @@ mod client_identity_tests {
 }
 
 #[cfg(test)]
-mod render_format_tests {
-    use super::parse_render_format;
-    use crate::storage::render::RenderFormat;
-
-    /// Three formats are recognised, and their parameters are carried through.
-    #[test]
-    fn the_three_read_formats_parse() {
-        assert_eq!(parse_render_format("svg"), Ok(RenderFormat::Svg));
-        assert_eq!(
-            parse_render_format("png:256"),
-            Ok(RenderFormat::Png { size: 256 })
-        );
-        assert_eq!(
-            parse_render_format("frame:17"),
-            Ok(RenderFormat::VideoFrame { frame: 17 })
-        );
-    }
-
-    /// An unknown format is rejected, not defaulted.
-    ///
-    /// Falling back would return a different object under the identity of the
-    /// one that was asked for. The format is part of the commitment
-    /// (section 72): handing SVG to someone who meant `png` and typed `pngg`
-    /// is a wrong answer, not leniency.
-    #[test]
-    fn an_unknown_format_is_refused_not_defaulted() {
-        for bad in ["", "pngg", "webp", "SVG", "svg:1", "png", "frame"] {
-            assert!(
-                parse_render_format(bad).is_err(),
-                "'{bad}' is not a format and must be rejected"
-            );
-        }
-    }
-
-    /// An unparsable numeric parameter is an error, not a zero.
-    #[test]
-    fn a_bad_number_is_an_error() {
-        assert!(parse_render_format("png:large").is_err());
-        assert!(parse_render_format("png:-1").is_err());
-        // A u16 overflow is an error too: clamping quietly would produce a
-        // different object.
-        assert!(parse_render_format("png:70000").is_err());
-        assert!(parse_render_format("frame:abc").is_err());
-    }
-
-    /// `QrStream` cannot be requested over RPC.
-    ///
-    /// It is a transport representation, not a way of reading.
-    #[test]
-    fn the_transport_frame_is_not_a_read_format() {
-        assert!(parse_render_format("qrstream:0").is_err());
-        assert!(parse_render_format("qr:0:256").is_err());
-    }
-}
-
-#[cfg(test)]
-mod view_claim_tests {
-    use super::{check_claimed_owner, parse_grant_auth, verify_view_claim};
-    use crate::core::address::Address;
-    use crate::storage::ContentId;
-
-    const NOW: u64 = 1_800_000_000;
-
-    fn parts() -> (ContentId, [u8; 32], Address, Vec<u8>) {
-        (
-            ContentId([7u8; 32]),
-            [3u8; 32],
-            Address::from([4u8; 32]),
-            b"packed-bytes".to_vec(),
-        )
-    }
-
-    /// The `owner` field is checked against the chain's record before the
-    /// grant lookup. A request naming another address as owner of recorded
-    /// content is refused by name; the recorded owner passes; content with no
-    /// record is left to the grant lookup rather than refused here.
-    #[test]
-    fn the_claimed_owner_must_be_the_recorded_owner() {
-        let recorded = Address::from([4u8; 32]);
-        let stranger = Address::from([5u8; 32]);
-        let err = check_claimed_owner(Some(recorded), &stranger).unwrap_err();
-        assert_eq!(err.code(), -32006, "{err:?}");
-        assert!(err.message().contains("recorded owner"), "{err:?}");
-        assert!(check_claimed_owner(Some(recorded), &recorded).is_ok());
-        assert!(check_claimed_owner(None, &stranger).is_ok());
-    }
-
-    /// A claim without a key or a signature is refused before any crypto.
-    #[test]
-    fn a_bare_viewer_address_is_not_a_claim() {
-        let (content, key, owner, packed) = parts();
-        let claim =
-            serde_json::json!("0x0202020202020202020202020202020202020202020202020202020202020202");
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-        assert!(err.message().contains("viewerClaim"), "{err:?}");
-    }
-
-    /// The claim's key field is the viewer's, by name. A claim that carries
-    /// the grant field `ownerPublicKey` instead is refused with the field the
-    /// viewer has to send, not with a signature error.
-    #[test]
-    fn a_view_claim_names_the_viewer_key_field() {
-        let (content, key, owner, packed) = parts();
-        let claim = serde_json::json!({
-            "ownerPublicKey": "0x00",
-            "signature": "0x00",
-            "issuedAt": NOW,
-        });
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-        assert!(
-            err.message().contains("viewerClaim.viewerPublicKey"),
-            "{err:?}"
-        );
-        let grant_err = parse_grant_auth(Some(&serde_json::json!({
-            "viewerPublicKey": "0x00",
-            "signature": "0x00",
-        })))
-        .unwrap_err();
-        assert!(
-            grant_err.message().contains("authorization.ownerPublicKey"),
-            "{grant_err:?}"
-        );
-    }
-
-    #[cfg(feature = "wallet-ml-dsa")]
-    fn signed_claim(
-        kp: &crate::crypto::primitives::WalletKeyPair,
-        content: &ContentId,
-        key: &[u8; 32],
-        owner: &Address,
-        packed: &[u8],
-        issued_at: u64,
-    ) -> serde_json::Value {
-        let digest = crate::storage::view_claim_digest(
-            content,
-            &kp.address(),
-            key,
-            owner,
-            &crate::storage::payload_commitment(packed),
-            issued_at,
-        );
-        serde_json::json!({
-            "viewerPublicKey": format!("0x{}", hex::encode(kp.public_key_bytes())),
-            "signature": format!("0x{}", hex::encode(kp.sign(crate::crypto::ctx::STORAGE_V2, &digest))),
-            "issuedAt": issued_at,
-        })
-    }
-
-    /// The viewer is the address the signing key derives to, and nothing else.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn the_viewer_is_whoever_signed() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let claim = signed_claim(&kp, &content, &key, &owner, &packed, NOW);
-        let viewer = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW)
-            .expect("a claim signed by the viewer's own key is accepted");
-        assert_eq!(viewer, kp.address());
-    }
-
-    /// A claim signed for one object, key, owner or payload opens no other.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_claim_is_bound_to_the_request_it_was_signed_for() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let claim = signed_claim(&kp, &content, &key, &owner, &packed, NOW);
-        let other_content = ContentId([8u8; 32]);
-        let other_key = [9u8; 32];
-        let other_owner = Address::from([5u8; 32]);
-        let other_packed = b"other-bytes".to_vec();
-        for (c, k, o, p) in [
-            (&other_content, &key, &owner, &packed),
-            (&content, &other_key, &owner, &packed),
-            (&content, &key, &other_owner, &packed),
-            (&content, &key, &owner, &other_packed),
-        ] {
-            let err = verify_view_claim(&claim, c, k, o, p, NOW).unwrap_err();
-            assert_eq!(err.code(), -32602, "{err:?}");
-        }
-    }
-
-    /// A stranger's key cannot speak for a grantee: the address is derived,
-    /// so the only way to be the grantee is to hold the grantee's key.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_stranger_cannot_name_the_grantee() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let grantee = WalletKeyPair::generate();
-        let stranger = WalletKeyPair::generate();
-        // The stranger signs the grantee's digest with its own key: the
-        // signature verifies under the stranger's key, but the key derives to
-        // the stranger, so the request is about the stranger, not the grantee.
-        let digest = crate::storage::view_claim_digest(
-            &content,
-            &grantee.address(),
-            &key,
-            &owner,
-            &crate::storage::payload_commitment(&packed),
-            NOW,
-        );
-        let claim = serde_json::json!({
-            "viewerPublicKey": format!("0x{}", hex::encode(stranger.public_key_bytes())),
-            "signature": format!("0x{}", hex::encode(stranger.sign(crate::crypto::ctx::STORAGE_V2, &digest))),
-            "issuedAt": NOW,
-        });
-        let err = verify_view_claim(&claim, &content, &key, &owner, &packed, NOW).unwrap_err();
-        assert_eq!(err.code(), -32602, "{err:?}");
-    }
-
-    /// A captured claim dies with the session window, and future claims are invalid.
-    #[cfg(feature = "wallet-ml-dsa")]
-    #[test]
-    fn a_claim_outside_the_window_is_refused() {
-        use crate::crypto::primitives::WalletKeyPair;
-        let (content, key, owner, packed) = parts();
-        let kp = WalletKeyPair::generate();
-        let max = crate::storage::VIEW_CLAIM_MAX_AGE_SECS;
-        let stale = signed_claim(&kp, &content, &key, &owner, &packed, NOW - max - 1);
-        assert!(verify_view_claim(&stale, &content, &key, &owner, &packed, NOW).is_err());
-        let future = signed_claim(&kp, &content, &key, &owner, &packed, NOW + 1);
-        assert!(verify_view_claim(&future, &content, &key, &owner, &packed, NOW).is_err());
-        let edge = signed_claim(&kp, &content, &key, &owner, &packed, NOW - max);
-        assert!(verify_view_claim(&edge, &content, &key, &owner, &packed, NOW).is_ok());
-    }
+mod rate_limit_tests {
 
     #[test]
     fn ipv6_slash64_and_v4_mapped_addresses_share_one_rate_bucket() {
@@ -12139,50 +11305,6 @@ mod view_claim_tests {
         assert!(
             limiter.per_source.lock().unwrap().is_empty(),
             "released sources must leave zero residual entries"
-        );
-    }
-}
-
-#[cfg(test)]
-mod paid_view_reservation_tests {
-    use super::{ConsumedPaidViews, PaidViewReservation};
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn paid_view_reservation_blocks_concurrent_replay_and_rolls_back_on_drop() {
-        let cache = Arc::new(Mutex::new(ConsumedPaidViews::default()));
-        let receipt_id = [0x42u8; 32];
-
-        // First caller reserves the receipt before awaiting backend decode.
-        let first = PaidViewReservation::acquire(&cache, receipt_id)
-            .expect("initial reservation must succeed");
-
-        // A concurrent caller presenting the same receipt_id must be rejected
-        // before the first request completes.
-        let dup_err = PaidViewReservation::acquire(&cache, receipt_id)
-            .err()
-            .expect("concurrent duplicate receipt_id must fail closed");
-        assert!(
-            dup_err.message().contains("already consumed"),
-            "unexpected concurrent error: {}",
-            dup_err.message()
-        );
-
-        // If the first call errors or is cancelled, dropping releases in-flight
-        // without burning the unserved receipt.
-        drop(first);
-        let retry = PaidViewReservation::acquire(&cache, receipt_id)
-            .expect("cancelled/errored reservation must roll back cleanly");
-        retry.commit().expect("commit must mark receipt consumed");
-
-        // Once committed, subsequent replay is permanently refused.
-        let replay_err = PaidViewReservation::acquire(&cache, receipt_id)
-            .err()
-            .expect("committed receipt_id must be rejected on replay");
-        assert!(
-            replay_err.message().contains("already consumed"),
-            "unexpected replay error: {}",
-            replay_err.message()
         );
     }
 }

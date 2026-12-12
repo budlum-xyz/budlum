@@ -11,13 +11,13 @@
 
 use std::fmt;
 
+use crate::consensus::universal_finality::{
+    compose_cross_domain_route, independence_group_bonds, EconomicSecurityBound, FinalityBinds,
+    FinalityBucket, FinalityGuarantee, FinalityPendingReason, FinalityVerdict,
+    GlobalFinalityCertificate, JoinWork, RouteFinalityBound,
+};
 use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
 use crate::settlement::registries::SettlementRegistries;
-use crate::settlement::universal_finality::{
-    compose_cross_domain_route, EconomicSecurityBound, FinalityBinds, FinalityBucket,
-    FinalityGuarantee, FinalityPendingReason, FinalityVerdict, GlobalFinalityCertificate,
-    RouteFinalityBound,
-};
 
 /// Minimum batch-proof liveness level required by a value gate.
 ///
@@ -63,6 +63,22 @@ pub enum ValueGate {
 }
 
 impl ValueGate {
+    /// The commitments every cross-domain value move demands of its rows.
+    ///
+    /// Each gate moves value on an event the origin emitted, so the event root
+    /// is the floor. A caller may add to it; passing
+    /// [`FinalityBinds::NONE`] does not take it away.
+    const fn required_binds(self) -> FinalityBinds {
+        match self {
+            Self::BridgeMint
+            | Self::BridgeUnlock
+            | Self::RelayerIntentSettle
+            | Self::AppBindingClaim
+            | Self::ObjectLayerArrive
+            | Self::UniversalPayment => FinalityBinds::EVENT_ROOT,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::BridgeMint => "bridge-mint",
@@ -96,7 +112,7 @@ pub enum ValueGateRefusal {
         present_binds: FinalityBinds,
     },
     /// The certificate does not re-derive from its own rows: it was built by
-    /// hand instead of by [`crate::settlement::universal_finality::compose`].
+    /// hand instead of by [`crate::consensus::universal_finality::compose`].
     ///
     /// `compose` is the only place an `Established` row's commitment bindings
     /// are checked (`FINALITY_BINDS_ALL` and positive fault tolerance). The rows
@@ -250,6 +266,12 @@ pub struct ValueGateVerdict {
     pub source_bucket: FinalityBucket,
     /// Safe per-epoch cross-domain value outflow ceiling in atoms.
     pub safe_value_outflow_ceiling_atoms: u128,
+    /// The work the route was priced over, in validators, one leg per
+    /// independence group. No certificate row carries a validator count, so
+    /// `population` is zero and `work` is the lower bound of one corrupt
+    /// validator per group: two disjoint groups report `work = 2`, a shared
+    /// or undeclared group `work = 1`.
+    pub join_work: JoinWork,
 }
 
 /// Compose and admit a cross-domain value route through [`compose_cross_domain_route`]
@@ -260,7 +282,7 @@ pub struct ValueGateVerdict {
 /// route admits transfer, and the bottleneck fault tolerance is strictly
 /// positive.
 #[must_use]
-pub fn evaluate_route_guarantee(
+fn evaluate_route_guarantee(
     source: &FinalityGuarantee,
     hub: &FinalityGuarantee,
     target: &FinalityGuarantee,
@@ -280,7 +302,7 @@ pub fn evaluate_route_guarantee(
 /// into `target_domain`) using strictly the derived [`GlobalFinalityCertificate`].
 ///
 /// Fails closed if either domain is missing, `Pending`, or `Refuted`, or if
-/// [`evaluate_route_guarantee`] rejects the weakest-link composed guarantee.
+/// `evaluate_route_guarantee` rejects the weakest-link composed guarantee.
 ///
 /// # Errors
 ///
@@ -299,10 +321,14 @@ pub fn check_certificate_value_gate(
     // certificate from its own rows before reading a single verdict.
     cert.verify_integrity()
         .map_err(|_| ValueGateRefusal::CertificateNotDerived)?;
-    // The quantum posture is a parameter of the decision, not a separate call.
+    // The quantum posture and the circuit are parameters of the decision,
+    // not separate calls a caller may forget: handed the Sentry, the door
+    // asks both for every domain on the route.
     enforce_quantum_posture(sentry, source_domain)?;
+    enforce_sentry_circuit_clear(sentry, gate, source_domain)?;
     if let Some(dst) = target_domain {
         enforce_quantum_posture(sentry, dst)?;
+        enforce_sentry_circuit_clear(sentry, gate, dst)?;
     }
     let src = cert
         .prove_domain(source_domain)
@@ -325,16 +351,8 @@ pub fn check_certificate_value_gate(
         }
     }
 
-    // What this move requires, checked against what the row carries. Placed
-    // after the verdict reads so a pending or refuted domain is refused with
-    // the more precise reason rather than with a binding complaint.
-    enforce_required_binds(cert, source_domain, required_binds)?;
-    if let Some(dst) = target_domain {
-        enforce_required_binds(cert, dst, required_binds)?;
-    }
-
     let hub = FinalityGuarantee::settlement_hub();
-    let (target_guarantee, target_econ_ceiling) = match target_domain {
+    let (target_guarantee, target_econ_ceiling, target_row) = match target_domain {
         Some(dst_id) => {
             let dst = cert
                 .prove_domain(dst_id)
@@ -362,10 +380,21 @@ pub fn check_certificate_value_gate(
             (
                 dst.entry.guarantee,
                 dst_econ.safe_value_outflow_ceiling_atoms,
+                Some((dst.entry.independence_group_id, dst.entry.bond_atoms)),
             )
         }
-        None => (hub, u128::MAX),
+        None => (hub, u128::MAX, None),
     };
+
+    // What this move requires, checked against what the rows carry: the
+    // gate's own floor and whatever the caller adds. Placed after both
+    // verdict reads so a pending or refuted domain is refused with the more
+    // precise reason rather than with a binding complaint.
+    let required_binds = gate.required_binds().union(required_binds);
+    enforce_required_binds(cert, source_domain, required_binds)?;
+    if let Some(dst) = target_domain {
+        enforce_required_binds(cert, dst, required_binds)?;
+    }
 
     let composed = src.entry.guarantee.meet(&hub).meet(&target_guarantee);
     let Some(route) = evaluate_route_guarantee(&src.entry.guarantee, &hub, &target_guarantee)
@@ -376,14 +405,37 @@ pub fn check_certificate_value_gate(
             label: composed.label(),
         });
     };
-    let src_econ = EconomicSecurityBound::derive(
-        &src.entry.guarantee,
-        src.entry.bond_atoms,
-        src.entry.bond_atoms,
-    );
-    let safe_ceiling = src_econ
-        .safe_value_outflow_ceiling_atoms
-        .min(target_econ_ceiling);
+    // Price the route over its independence groups. The groups come from the
+    // rows (derived from each domain's registered validator set), not from a
+    // caller: rows in one group share a validator set, so one corrupt set
+    // breaks both and one bond stands behind the route; a row with no
+    // registered set shares with everything. Only rows in disjoint registered
+    // groups make the adversary buy a minority in each, and only then do
+    // both bonds stand behind the route.
+    let mut rows = vec![(src.entry.independence_group_id, src.entry.bond_atoms)];
+    rows.extend(target_row);
+    let group_bonds = independence_group_bonds(&rows);
+    let join_work = JoinWork::over_groups(&vec![None; group_bonds.len()]);
+    let pair = src.entry.guarantee.meet(&target_guarantee);
+    let safe_ceiling = if group_bonds.len() > 1 && pair.slashable_backing {
+        // Both legs must be slashable for both bonds to be at risk; the
+        // fraction is the weaker leg's, taken over the summed bonds.
+        let total_bond = group_bonds
+            .iter()
+            .try_fold(0u128, |acc, bond| acc.checked_add(*bond));
+        total_bond
+            .and_then(|total| EconomicSecurityBound::derive_conjunction(&pair, &group_bonds, total))
+            .map_or(0, |econ| econ.safe_value_outflow_ceiling_atoms)
+    } else {
+        let src_econ = EconomicSecurityBound::derive(
+            &src.entry.guarantee,
+            src.entry.bond_atoms,
+            src.entry.bond_atoms,
+        );
+        src_econ
+            .safe_value_outflow_ceiling_atoms
+            .min(target_econ_ceiling)
+    };
     Ok(ValueGateVerdict {
         gate,
         source_domain,
@@ -393,6 +445,7 @@ pub fn check_certificate_value_gate(
         guarantee_label: composed.label(),
         source_bucket: src.bucket,
         safe_value_outflow_ceiling_atoms: safe_ceiling,
+        join_work,
     })
 }
 
@@ -403,14 +456,15 @@ pub fn check_certificate_value_gate(
 /// would make the check decorative. `0` means "this move makes no binding
 /// demand", and then nothing is refused.
 ///
-/// A domain absent from the certificate is not refused here - `prove_domain`
-/// already refuses it with a more precise reason, and two checks racing to
-/// report the same domain would make the refusal depend on call order.
+/// A domain absent from the certificate does not meet a non-empty
+/// requirement: it is refused with the same `DomainMissing` `prove_domain`
+/// gives, so the reason does not depend on which check reaches it first.
 ///
 /// # Errors
 ///
 /// Returns [`ValueGateRefusal::RequiredBindMissing`] naming both bit sets when
-/// the row is present and under-bound.
+/// the row is present and under-bound, and [`ValueGateRefusal::DomainMissing`]
+/// when it is absent.
 /// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
 /// RPC value gate call it; this helper is the binds half of that door).
 pub fn enforce_required_binds(
@@ -423,8 +477,10 @@ pub fn enforce_required_binds(
     }
     // `prove_domain` returns an inclusion proof, not the row: the fields live
     // behind `entry`.
+    // A requirement against a row that is not there is not met: the check
+    // fails closed instead of reading absence as coverage.
     let Some(proof) = cert.prove_domain(domain_id) else {
-        return Ok(());
+        return Err(ValueGateRefusal::DomainMissing { domain_id });
     };
     if !proof.entry.binds.covers(required_binds) {
         return Err(ValueGateRefusal::RequiredBindMissing {
@@ -599,11 +655,11 @@ pub fn enforce_sentry_circuit_clear(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::facts::QuantumClass;
-    use crate::settlement::universal_finality::{
+    use crate::consensus::universal_finality::{
         compose, DomainFinalityEntry, FinalityBinds, FinalityComposeError, FinalityReversibility,
         FINALITY_BINDS_ALL,
     };
+    use crate::crypto::facts::QuantumClass;
 
     /// A certificate above the threshold needs no sentry: with no alarm the
     /// posture question is not asked. This helper represents an *out of scope* sentry.
@@ -646,8 +702,10 @@ mod tests {
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: slashable,
+                data_availability: false,
                 fault_tolerance_bps: bps,
             },
+            independence_group_id: None,
             verdict,
         }
     }
@@ -948,6 +1006,44 @@ mod tests {
         );
     }
 
+    /// A frozen domain is the one state the certificate builder maps to
+    /// `Refuted`, so every door refuses it, whatever its commitment shows.
+    #[test]
+    fn a_frozen_domain_cannot_anchor_value() {
+        use crate::domain::plugin::default_domain;
+        use crate::domain::types::{ConsensusKind, DomainStatus};
+        use crate::settlement::registries::SettlementRegistries;
+
+        let mut regs = SettlementRegistries::new();
+        let mut dom = default_domain(78, ConsensusKind::PoS, 78, "pos", 0);
+        dom.last_committed_height = 3;
+        dom.last_committed_hash = [0x78; 32];
+        regs.domains.register(dom).expect("register");
+        assert_eq!(
+            regs.domains.get(78).map(|d| d.status),
+            Some(DomainStatus::Active)
+        );
+        regs.domains.get_mut(78).expect("domain").status = DomainStatus::Frozen;
+
+        for gate in [
+            ValueGate::BridgeMint,
+            ValueGate::BridgeUnlock,
+            ValueGate::RelayerIntentSettle,
+            ValueGate::AppBindingClaim,
+            ValueGate::ObjectLayerArrive,
+            ValueGate::UniversalPayment,
+        ] {
+            assert_eq!(
+                enforce_domain_not_refuted(&regs, 10, gate, 78),
+                Err(ValueGateRefusal::DomainRefuted {
+                    domain_id: 78,
+                    code: 1,
+                }),
+                "{gate:?} must refuse a frozen domain"
+            );
+        }
+    }
+
     #[test]
     fn evaluate_route_guarantee_refuses_weak_or_unslashable_target_domain() {
         let strong_source = FinalityGuarantee {
@@ -955,6 +1051,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         let hub = FinalityGuarantee::settlement_hub();
@@ -963,6 +1060,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: false,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(
@@ -975,6 +1073,7 @@ mod tests {
             quantum_posture: QuantumClass::Hash,
             attestation: FINALITY_BINDS_ALL,
             slashable_backing: true,
+            data_availability: false,
             fault_tolerance_bps: 3_333,
         };
         assert!(
@@ -1020,6 +1119,146 @@ mod tests {
             FinalityBinds::NONE,
         )
         .expect("composed certificate must pass the derivation gate");
+    }
+
+    #[test]
+    fn a_row_edited_after_compose_cannot_move_value() {
+        // Inflating the bond of an established row after compose leaves the
+        // bucket root and digest behind: the certificate no longer re-derives.
+        let mut inflated = single_domain_cert(14);
+        inflated.established[0].bond_atoms = u128::MAX;
+        assert_eq!(
+            check_certificate_value_gate(
+                &inflated,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                14,
+                None,
+                FinalityBinds::NONE,
+            ),
+            Err(ValueGateRefusal::CertificateNotDerived)
+        );
+
+        // Moving a pending row into the established bucket, counts and all,
+        // is refused the same way: compose would put it back.
+        let mut promoted = compose(&[
+            entry(
+                15,
+                FinalityReversibility::CryptographicValidity,
+                true,
+                5_000,
+                FinalityVerdict::Established,
+            ),
+            entry(
+                16,
+                FinalityReversibility::CryptographicValidity,
+                true,
+                5_000,
+                FinalityVerdict::Pending {
+                    reason: FinalityPendingReason::EvidenceMissing,
+                },
+            ),
+        ])
+        .expect("compose two rows");
+        let row = promoted.pending.remove(0);
+        promoted.established.push(row);
+        promoted.pending_count = 0;
+        promoted.established_count = 2;
+        assert_eq!(
+            check_certificate_value_gate(
+                &promoted,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                16,
+                None,
+                FinalityBinds::NONE,
+            ),
+            Err(ValueGateRefusal::CertificateNotDerived)
+        );
+    }
+
+    #[test]
+    fn the_shared_door_asks_the_sentry_circuit() {
+        use crate::cross_domain::external::sentry::{
+            ConsensusSentry, DomainQuantumPosture, SentryDomainPolicy, SentryObservation,
+            DEFAULT_MAX_RESTAKE_SHARE_PPM,
+        };
+        let cert = single_domain_cert(17);
+        let mut sentry = ConsensusSentry::new();
+        let key = ConsensusSentry::domain_key_for_id(17);
+        sentry
+            .register_domain(
+                key.clone(),
+                SentryDomainPolicy {
+                    consensus_family: "test-family".into(),
+                    quantum_posture: DomainQuantumPosture::PurePostQuantum,
+                    max_finality_stall_secs: 60,
+                    min_trusting_window_secs: 30,
+                    max_reorg_blocks: 0,
+                    max_consecutive_proof_failures: 2,
+                    max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+                    recovery_cooldown_secs: 300,
+                },
+            )
+            .expect("register sentry domain");
+        let door = |sentry: &ConsensusSentry| {
+            check_certificate_value_gate(
+                &cert,
+                sentry,
+                ValueGate::BridgeMint,
+                17,
+                None,
+                FinalityBinds::NONE,
+            )
+        };
+        door(&sentry).expect("an open circuit admits value");
+        sentry
+            .observe(&SentryObservation {
+                domain_id: key,
+                height: 100,
+                state_root: [0x22; 32],
+                observed_at_secs: 1_000,
+                remaining_trust_window_secs: Some(600),
+                restake_share_ppm: 100_000,
+            })
+            .expect("initial observation");
+        sentry.check_liveness(1_100);
+        assert!(matches!(
+            door(&sentry),
+            Err(ValueGateRefusal::SentryCircuitEscalated { domain_id: 17, .. })
+        ));
+    }
+
+    #[test]
+    fn the_gate_verdict_does_not_depend_on_row_order() {
+        let a = entry(
+            21,
+            FinalityReversibility::CryptographicValidity,
+            true,
+            5_000,
+            FinalityVerdict::Established,
+        );
+        let b = entry(
+            22,
+            FinalityReversibility::DeterministicQuorum,
+            true,
+            3_333,
+            FinalityVerdict::Established,
+        );
+        let forward = compose(&[a.clone(), b.clone()]).expect("compose forward");
+        let backward = compose(&[b, a]).expect("compose backward");
+        assert_eq!(forward, backward);
+        let gate = |cert: &GlobalFinalityCertificate| {
+            check_certificate_value_gate(
+                cert,
+                &empty_sentry(),
+                ValueGate::BridgeMint,
+                21,
+                Some(22),
+                FinalityBinds::NONE,
+            )
+        };
+        assert_eq!(gate(&forward), gate(&backward));
     }
 
     // -- Gate 2: quantum posture ------------------------------------------
@@ -1144,7 +1383,7 @@ mod tests {
     // -- Gate 3: binds the caller required --------------------------------
     #[test]
     fn required_binds_are_enforced() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // `compose` says "fully bound". But if the caller only requires the event
         // root, the set the row carries must be asked: if it is not, the `binds`
         // field is decoration and a later narrowed row passes silently.
@@ -1162,18 +1401,43 @@ mod tests {
     }
 
     #[test]
-    fn bind_gate_defers_missing_domain_to_prove_domain() {
-        // Order and single-reason principle: the missing domain is `prove_domain`'s
-        // to report. If two checks raced on the same domain the refusal would depend
-        // on call order.
+    fn every_value_gate_demands_the_event_root() {
+        for gate in [
+            ValueGate::BridgeMint,
+            ValueGate::BridgeUnlock,
+            ValueGate::RelayerIntentSettle,
+            ValueGate::AppBindingClaim,
+            ValueGate::ObjectLayerArrive,
+            ValueGate::UniversalPayment,
+        ] {
+            assert!(
+                gate.required_binds().covers(FinalityBinds::EVENT_ROOT),
+                "{gate:?} must demand the event root"
+            );
+            // A caller passing no requirement keeps the floor.
+            assert!(gate
+                .required_binds()
+                .union(FinalityBinds::NONE)
+                .covers(FinalityBinds::EVENT_ROOT));
+        }
+    }
+
+    #[test]
+    fn bind_gate_refuses_a_missing_domain() {
+        // A requirement against a row the certificate does not hold is not
+        // met. The refusal is the same `DomainMissing` `prove_domain` gives,
+        // so whichever check reaches the domain first reports one reason.
         let cert = single_domain_cert(23);
-        enforce_required_binds(&cert, 99, FinalityBinds::ALL)
-            .expect("missing domain is prove_domain's call");
+        assert_eq!(
+            enforce_required_binds(&cert, 99, FinalityBinds::ALL),
+            Err(ValueGateRefusal::DomainMissing { domain_id: 99 })
+        );
+        enforce_required_binds(&cert, 99, FinalityBinds::NONE).expect("no requirement, no refusal");
     }
 
     #[test]
     fn compose_rejects_unclaimed_binds() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // The row says "fully bound" but only carries the state root. If `compose`
         // accepts that, the `binds` field has no force left.
         let eksik = DomainFinalityEntry {
@@ -1194,7 +1458,7 @@ mod tests {
 
     #[test]
     fn a_row_that_lacks_a_demanded_binding_is_refused_with_both_sets() {
-        use crate::settlement::universal_finality::FinalityBinds;
+        use crate::consensus::universal_finality::FinalityBinds;
         // A pending row may carry a narrow binding set (`compose` polices the
         // binding claim only for established rows), so this is the one shape
         // that reaches the refusal without hand-building a certificate.
@@ -1224,5 +1488,103 @@ mod tests {
         // set comparison, not "all or nothing".
         enforce_required_binds(&cert, 25, FinalityBinds::EVENT_ROOT)
             .expect("the demanded binding is present");
+    }
+
+    /// Two value-admitting quorum rows with a 10_000 atom bond each, in the
+    /// given independence groups.
+    fn grouped_cert(source: Option<u32>, target: Option<u32>) -> GlobalFinalityCertificate {
+        let row = |id: u32, group: Option<u32>| DomainFinalityEntry {
+            bond_atoms: 10_000,
+            independence_group_id: group,
+            ..entry(
+                id,
+                FinalityReversibility::DeterministicQuorum,
+                true,
+                3_333,
+                FinalityVerdict::Established,
+            )
+        };
+        compose(&[row(1, source), row(2, target)]).expect("compose grouped certificate")
+    }
+
+    fn route_verdict(cert: &GlobalFinalityCertificate) -> ValueGateVerdict {
+        check_certificate_value_gate(
+            cert,
+            &empty_sentry(),
+            ValueGate::UniversalPayment,
+            1,
+            Some(2),
+            FinalityBinds::NONE,
+        )
+        .expect("a quorum route between established rows passes")
+    }
+
+    #[test]
+    fn a_route_over_one_validator_set_prices_one_bond() {
+        let verdict = route_verdict(&grouped_cert(Some(4), Some(4)));
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 3_333,
+            "one corrupt set breaks both rows, so one bond stands behind the route"
+        );
+        assert_eq!(
+            verdict.join_work,
+            JoinWork {
+                work: 1,
+                population: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_route_over_two_disjoint_groups_prices_both_bonds() {
+        let verdict = route_verdict(&grouped_cert(Some(4), Some(5)));
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 6_666,
+            "a minority in each group, so both bonds at the weaker leg's 3333 bps"
+        );
+        assert_eq!(
+            verdict.join_work,
+            JoinWork {
+                work: 2,
+                population: 0
+            },
+            "two groups, and no validator count is invented from the bonds"
+        );
+        // The composed guarantee is still the meet: the grouping prices bonds,
+        // it never raises the fraction.
+        assert_eq!(verdict.guarantee.fault_tolerance_bps, 3_333);
+    }
+
+    #[test]
+    fn an_undeclared_group_adds_no_bond() {
+        for (source, target) in [(None, Some(4)), (Some(4), None), (None, None)] {
+            let verdict = route_verdict(&grouped_cert(source, target));
+            assert_eq!(
+                verdict.safe_value_outflow_ceiling_atoms, 3_333,
+                "({source:?}, {target:?}): an undeclared row shares a group with everything"
+            );
+            assert_eq!(verdict.join_work.work, 1);
+        }
+    }
+
+    #[test]
+    fn an_unslashable_pair_is_not_priced_over_summed_bonds() {
+        let row = |id: u32, group: Option<u32>| DomainFinalityEntry {
+            bond_atoms: 10_000,
+            independence_group_id: group,
+            ..entry(
+                id,
+                FinalityReversibility::CryptographicValidity,
+                false,
+                9_999,
+                FinalityVerdict::Established,
+            )
+        };
+        let cert = compose(&[row(1, Some(4)), row(2, Some(5))]).expect("compose");
+        let verdict = route_verdict(&cert);
+        assert_eq!(
+            verdict.safe_value_outflow_ceiling_atoms, 10_000,
+            "no bond is slashable, so two groups do not double the routing ceiling"
+        );
     }
 }

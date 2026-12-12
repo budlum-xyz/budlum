@@ -1,6 +1,6 @@
 //! `AptosBFT` / `Jolteon` Two-Chain Pipelined Quorum Certificate + Timeout
 //! Certificate (`TC`) Round-Skip + `EpochState` Rotation + Equivocation Slash
-//! Proof + Post-Quantum `ML-DSA-65` Hybrid Finality Adapter.
+//! Proof + Post-Quantum `disabled signature profile` Hybrid Finality Adapter.
 //!
 //! Serves as the consensus-layer twin of `EeId::MOVE` (`0x04`):
 //! 1. Under Gelashvili et al. (*Jolteon and Ditto*, FC 2022), a proposed block
@@ -57,7 +57,7 @@ pub struct JolteonValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero bonded voting power in this epoch.
     pub voting_power: u64,
-    /// Mandatory or enrolled `ML-DSA-65` post-quantum public key (`CROSS_DOMAIN_V1`).
+    /// Mandatory or enrolled `disabled signature profile` post-quantum public key (`CROSS_DOMAIN_V1`).
     pub pq_pubkey: Vec<u8>,
 }
 
@@ -73,6 +73,17 @@ pub struct PinnedJolteonEpochState {
 }
 
 impl PinnedJolteonEpochState {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a bounded, non-empty committee of distinct non-zero keys, each with
+    /// non-zero voting power.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        AptosJolteonAdapter::build_committee_map(self).map(|_| ())
+    }
+
     /// Canonical domain-separated commitment over `(epoch, ordered validators)`.
     ///
     /// WIRING: committed in `next_epoch_validators_digest` on epoch-boundary blocks.
@@ -155,7 +166,7 @@ impl JolteonBlock {
     }
 }
 
-/// One validator's hybrid Ed25519 + `ML-DSA-65` signature inside a Jolteon QC or TC.
+/// One validator's hybrid Ed25519 + `disabled signature profile` signature inside a Jolteon QC or TC.
 ///
 /// WIRING: verified by [`AptosJolteonAdapter`] and [`verify_jolteon_equivocation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +175,7 @@ pub struct JolteonValidatorSig {
     pub signer_pubkey: [u8; 32],
     /// 64-byte Ed25519 signature.
     pub ed25519_sig: Vec<u8>,
-    /// `ML-DSA-65` co-signature under `CROSS_DOMAIN_V1`.
+    /// `disabled signature profile` co-signature under `CROSS_DOMAIN_V1`.
     pub pq_sig: Vec<u8>,
 }
 
@@ -367,24 +378,17 @@ fn verify_validator_sig_set(
             .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature in Jolteon {label}"),
         })?;
-        if member.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in Jolteon {label}"),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in Jolteon {label}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!(
+                    "Jolteon {label} carries a co-signature in the retired post-quantum profile"
+                ),
+            });
         }
+        all_pq = false;
         signed_power = signed_power.saturating_add(u128::from(member.voting_power));
     }
 
@@ -566,16 +570,13 @@ pub fn verify_jolteon_equivocation(
                 what: format!("invalid Ed25519 signature on {label} Jolteon equivocation vote"),
             },
         )?;
-        if !member.pq_pubkey.is_empty() {
-            crate::crypto::primitives::PqKeyPair::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &digest,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 signature on {label} Jolteon equivocation vote"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{label} Jolteon equivocation vote carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok((offender, member.voting_power))
@@ -735,7 +736,7 @@ impl AptosJolteonAdapter {
         .div_ceil(3)
         .max(1);
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -792,7 +793,7 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -860,6 +861,17 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_jolteon_evidence(&evidence.payload).ok()?;
+        let parent = bundle.ordered_block.parent_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -867,12 +879,11 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TestSigner {
         ed: KeyPair,
         ed_pk: [u8; 32],
-        pq: PqKeyPair,
     }
 
     fn make_signers() -> (Vec<TestSigner>, PinnedJolteonEpochState) {
@@ -881,13 +892,12 @@ mod tests {
         for i in 1u8..=4 {
             let ed = KeyPair::from_seed(&[i; 32]).unwrap();
             let ed_pk = ed.public_key_bytes();
-            let pq = PqKeyPair::generate();
             validators.push(JolteonValidator {
                 ed25519_pubkey: ed_pk,
                 voting_power: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             });
-            signers.push(TestSigner { ed, ed_pk, pq });
+            signers.push(TestSigner { ed, ed_pk });
         }
         (
             signers,
@@ -905,10 +915,7 @@ mod tests {
             .map(|s| JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(digest).to_vec(),
-                pq_sig: s
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, digest)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             })
             .collect()
     }
@@ -1028,7 +1035,15 @@ mod tests {
 
     #[test]
     fn aptos_jolteon_2chain_adapter_passes_full_selftest_admission() {
-        let (_, _, adapter, _) = sample_adapter_with_round_skip_tc();
+        let (_, _, adapter, ev) = sample_adapter_with_round_skip_tc();
+        let att = adapter
+            .verify(&ev, &VerificationPolicy::strict(0))
+            .expect("golden verifies");
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         let report = admit(&adapter, &VerificationPolicy::strict(0));
         assert!(report.admitted, "selftest failed: {report:?}");
         assert_eq!(report.probes.len(), 8);
@@ -1119,12 +1134,12 @@ mod tests {
             first_sig: JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(&m1).to_vec(),
-                pq_sig: s.pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &m1).unwrap(),
+                pq_sig: Vec::new(),
             },
             second_sig: JolteonValidatorSig {
                 signer_pubkey: s.ed_pk,
                 ed25519_sig: s.ed.sign(&m2).to_vec(),
-                pq_sig: s.pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &m2).unwrap(),
+                pq_sig: Vec::new(),
             },
         };
         let (offender, power) =
@@ -1157,6 +1172,17 @@ mod tests {
                 Err(AdapterError::UnslashableBacking)
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
+        );
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_ordered_blocks_parent() {
+        let (_, _, adapter, evidence) = sample_adapter_with_round_skip_tc();
+        let bundle = decode_jolteon_evidence(&evidence.payload).expect("fixture decodes");
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &evidence,
+            bundle.ordered_block.parent_hash,
         );
     }
 }

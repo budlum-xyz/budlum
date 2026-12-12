@@ -70,10 +70,11 @@ fn install_consensus_keys(
         &bls_public,
     );
     let validator = blockchain.state.validators.get_mut(&address).unwrap();
-    validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
     validator.bls_public_key = bls_public;
     validator.pop_signature = sign_bls_pop(bls_secret, &pop_message);
-    validator.pq_public_key = support_keys.pq_key.unwrap().public_key_bytes().to_vec();
+    validator.lane_key = support_keys
+        .lane_key_bytes(crate::core::transaction::DEFAULT_CHAIN_ID)
+        .expect("the fixture has a lane key");
     validator.active = true;
 }
 
@@ -93,7 +94,7 @@ fn make_snapshot_with_keys(n: usize, stake_each: u64) -> (ValidatorSetSnapshot, 
                 stake: stake_each,
                 bls_public_key: pk_bytes,
                 pop_signature: pop_sig,
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }
         })
         .collect();
@@ -131,7 +132,7 @@ fn signed_precommit(sk: &Scalar, epoch: u64, height: u64, hash: &str, voter: Add
         voter_id: voter,
         sig_bls: sign_bls(sk, &msg),
         auth_sig: Vec::new(),
-        pq_sig: Vec::new(),
+        lane_sig: Vec::new(),
     }
 }
 
@@ -175,7 +176,7 @@ fn signed_precommit_with_chain(
         voter_id: voter,
         sig_bls: sign_bls(sk, &msg),
         auth_sig: Vec::new(),
-        pq_sig: Vec::new(),
+        lane_sig: Vec::new(),
     }
 }
 
@@ -316,7 +317,7 @@ fn finality_recovers_honest_subset_after_invalid_signature() {
         voter_id: snap.validators[3].address,
         sig_bls: sign_bls(&sks[3], &wrong_msg),
         auth_sig: Vec::new(),
-        pq_sig: Vec::new(),
+        lane_sig: Vec::new(),
     };
     // REFUSED at ingest, never enters the aggregate.
     let err = agg
@@ -519,7 +520,7 @@ fn finality_honest_quorum_survives_byzantine_noise() {
                 ),
             ),
             auth_sig: Vec::new(),
-            pq_sig: Vec::new(),
+            lane_sig: Vec::new(),
         };
         assert!(
             agg.add_precommit(noise).is_err(),
@@ -587,7 +588,7 @@ fn equivocation_generates_slashing_evidence() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     assert_eq!(block.index, cp);
 
     bc.start_prevote_task(block.index, block.hash.clone());
@@ -690,7 +691,7 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -809,7 +810,7 @@ fn repeated_invalid_signatures_trigger_slash() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -922,7 +923,7 @@ fn invalid_signatures_below_threshold_do_not_slash() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -980,7 +981,7 @@ fn blockchain_rejects_invalid_vote_signature_at_ingest() {
     for _ in 1..cp {
         let _ = bc.produce_block(honest).unwrap();
     }
-    let (block, _) = bc.produce_block(honest).unwrap();
+    let block = bc.produce_block(honest).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1106,7 +1107,7 @@ fn gossip_equivocation_orders_converge_and_forged_reports_fail_block_validation(
     assert_eq!(node_b.state.calculate_state_root(), root_before);
 
     // Block produced by Node A carries self-verifying slashing report; Node B converges identically.
-    let (slash_block, _) = node_a.produce_block(honest).unwrap();
+    let slash_block = node_a.produce_block(honest).unwrap();
     let mut forged = slash_block.clone();
     if let Some(ref mut reports) = forged.slashing_reports {
         if let crate::registry::evidence::SlashingProof::DoubleSign {
@@ -1154,7 +1155,7 @@ fn forged_or_duplicated_invalid_signature_spam_reports_fail_block_validation() {
         ..RegistryParams::default()
     });
     let mut node_b = node_a.clone();
-    let (template, _) = node_a.produce_block(producer).unwrap();
+    let template = node_a.produce_block(producer).unwrap();
 
     // Case 1: honest gossiped vote lifted with unrelated garbage signature fails binding check.
     let mut honest_vote = Prevote {
@@ -1306,7 +1307,7 @@ fn block_header_double_sign_without_full_headers_is_rejected_in_slashing_reports
         None,
     );
 
-    let (mut malicious_block, _) = node_a.produce_block(producer).expect("build template");
+    let mut malicious_block = node_a.produce_block(producer).expect("build template");
     malicious_block.slashing_reports = Some(vec![report]);
     malicious_block.hash = malicious_block.calculate_hash();
     let err = node_b
@@ -1354,7 +1355,7 @@ fn oversized_checkpoint_hash_is_refused_and_oversized_pending_report_is_dropped(
             voter_id: voter,
             sig_bls: vec![0; 48],
             auth_sig: vec![0; 48],
-            pq_sig: Vec::new(),
+            lane_sig: Vec::new(),
         })
         .expect_err("oversized precommit checkpoint_hash must be refused");
     assert!(
@@ -1375,7 +1376,7 @@ fn oversized_checkpoint_hash_is_refused_and_oversized_pending_report_is_dropped(
             None,
         ),
     );
-    let (built, _) = node
+    let built = node
         .produce_block(producer)
         .expect("block production self-heals when dropping oversized queued report");
     assert!(built.slashing_reports.is_none());
@@ -1410,7 +1411,7 @@ fn votes_signed_for_another_chain_are_refused_at_ingest() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1460,7 +1461,7 @@ fn a_cross_chain_vote_pair_is_not_equivocation() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
     bc.start_prevote_task(block.index, block.hash.clone());
     let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
 
@@ -1512,7 +1513,7 @@ fn a_finality_cert_from_another_chain_is_refused() {
     for _ in 1..cp {
         let _ = bc.produce_block(voter).unwrap();
     }
-    let (block, _) = bc.produce_block(voter).unwrap();
+    let block = bc.produce_block(voter).unwrap();
 
     // The certificate is refused on its chain id before any aggregate BLS work,
     // so the signature contents do not have to be valid for this test.
@@ -1537,7 +1538,7 @@ fn a_finality_cert_from_another_chain_is_refused() {
 }
 
 #[test]
-fn stale_epoch_cert_and_qc_blob_are_refused_for_later_checkpoint() {
+fn stale_epoch_cert_is_refused_for_later_checkpoint() {
     let voter = test_addr_from_byte(0x77);
     let consensus = Arc::new(PoWEngine::new(0));
     let mut bc = Blockchain::new(consensus, None, 45262, None);
@@ -1580,32 +1581,34 @@ fn stale_epoch_cert_and_qc_blob_are_refused_for_later_checkpoint() {
         "unexpected error: {cert_err}"
     );
     assert_eq!(bc.finalized_height, 0);
-
-    let stale_blob =
-        crate::consensus::qc::QcBlob::new(stale_epoch, block.index, block.hash, Vec::new());
-    let blob_err = bc
-        .import_qc_blob(stale_blob)
-        .expect_err("stale-epoch QC blob must be refused");
-    assert!(
-        blob_err.contains(&format!(
-            "QcBlob epoch {stale_epoch} does not match epoch {expected_epoch}"
-        )),
-        "unexpected error: {blob_err}"
-    );
-    assert!(bc.get_qc_blob(block.index).is_none());
 }
 
-/// Real BLS and ML-DSA keys for the PR110-C4510256171 ingress regressions.
+/// Real BLS keys and lane A (BPQS) keys for the precommit ingress
+/// regressions. Every validator sits in lane A; `committee` holds the lane B
+/// (LMS) signers when the harness was built with a committee.
 struct PqPrecommitHarness {
     node: Blockchain,
     keys: Vec<(Address, ValidatorKeys)>,
     snapshot: ValidatorSetSnapshot,
     height: u64,
     hash: String,
+    committee: Vec<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>,
 }
 
 impl PqPrecommitHarness {
     fn new() -> Result<Self, String> {
+        Self::build(false)
+    }
+
+    /// A harness whose state also holds a four-seat lane B committee, so the
+    /// checkpoint needs its LDF certificate to finalize.
+    fn with_committee() -> Result<Self, String> {
+        Self::build(true)
+    }
+
+    fn build(with_committee: bool) -> Result<Self, String> {
+        use crate::consensus::ldf::lanes::LaneMember;
+        use crate::consensus::ldf::sig::LaneSigner;
         let mut node = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         let mut keys = Vec::new();
         for index in 0..4 {
@@ -1614,21 +1617,53 @@ impl PqPrecommitHarness {
             node.state.add_balance(&address, 50_000);
             node.state.add_validator(address, 10_000);
             let validator = node.state.validators.get_mut(&address).ok_or("validator")?;
-            validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
             let bls = validator_keys.bls_key.as_ref().ok_or("BLS key")?;
             validator.bls_public_key = bls.public_key.clone();
             validator.pop_signature = sign_bls_pop(
                 &bls.secret_key,
                 &pop_signing_message(node.chain_id, &address, &validator.bls_public_key),
             );
-            validator.pq_public_key = validator_keys
-                .pq_key
-                .as_ref()
-                .ok_or("PQ key")?
-                .public_key_bytes()
-                .to_vec();
+            let lane_key = validator_keys
+                .lane_signer(node.chain_id)
+                .map_err(|error| error.to_string())?
+                .key();
+            validator.lane_key = lane_key.to_bytes();
             validator.active = true;
+            node.state
+                .settlement
+                .ldf
+                .lane_a
+                .insert(LaneMember {
+                    id: address.0,
+                    weight: 10_000,
+                    key: lane_key,
+                    export_key: Vec::new(),
+                })
+                .map_err(|error| format!("{error:?}"))?;
             keys.push((address, validator_keys));
+        }
+        let mut committee = Vec::new();
+        if with_committee {
+            for seat in 0..4u8 {
+                let id = [0xB0 | seat; 32];
+                let signer = LaneSigner::lms(
+                    budlum_bpqs::lms::LmsHeight::H5,
+                    [0x50 | seat; 32],
+                    [seat; 16],
+                );
+                node.state
+                    .settlement
+                    .ldf
+                    .committee
+                    .insert(LaneMember {
+                        id,
+                        weight: 1,
+                        key: signer.key(),
+                        export_key: Vec::new(),
+                    })
+                    .map_err(|error| format!("{error:?}"))?;
+                committee.push((id, signer));
+            }
         }
         let height =
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(node.chain_id);
@@ -1658,7 +1693,32 @@ impl PqPrecommitHarness {
             snapshot,
             height,
             hash,
+            committee,
         })
+    }
+
+    /// Hand the node the lane B attestations of the first `seats` committee
+    /// members over the checkpoint subject.
+    fn attest_lane_b(&mut self, seats: usize) -> Result<(), String> {
+        use crate::consensus::ldf::sig::Lane;
+        let subject = self
+            .node
+            .ldf_subjects
+            .get(&self.height)
+            .cloned()
+            .ok_or("checkpoint subject")?;
+        for (member, signer) in self.committee.iter_mut().take(seats) {
+            let signature = signer.sign(self.height, &subject.message(Lane::B))?;
+            self.node
+                .handle_ldf_attestation(crate::consensus::ldf::aggregate::LdfAttestation {
+                    lane: Lane::B,
+                    checkpoint_height: self.height,
+                    subject_digest: subject.digest(),
+                    member: *member,
+                    signature,
+                })?;
+        }
+        Ok(())
     }
 
     fn drive_prevotes(&mut self) -> Result<(), String> {
@@ -1687,26 +1747,18 @@ impl PqPrecommitHarness {
             &self.hash,
             *address,
         );
-        let validator_index = u32::try_from(
-            self.snapshot
-                .validator_index(address)
-                .ok_or("snapshot member")?,
-        )
-        .map_err(|error| error.to_string())?;
-        vote.pq_sig = keys
-            .pq_key
-            .as_ref()
-            .ok_or("PQ key")?
+        let subject = self
+            .node
+            .ldf_subjects
+            .get(&self.height)
+            .ok_or("checkpoint subject")?;
+        vote.lane_sig = keys
+            .lane_signer(self.node.chain_id)
+            .map_err(|error| error.to_string())?
             .sign(
-                crate::crypto::ctx::QC_V2,
-                &crate::consensus::qc::pq_signing_message(
-                    vote.epoch,
-                    vote.checkpoint_height,
-                    &vote.checkpoint_hash,
-                    validator_index,
-                ),
-            )
-            .map_err(|error| error.to_string())?;
+                self.height,
+                &subject.message(crate::consensus::ldf::sig::Lane::A),
+            )?;
         vote.auth_sig = sign_bls(&bls.secret_key, &vote.auth_signing_message());
         Ok(vote)
     }
@@ -1746,7 +1798,7 @@ fn a_forged_certificate_cannot_buy_sync_work_before_signature_verification() -> 
 }
 
 #[test]
-fn quantum_alarm_requires_qc_authentication_before_a_sync_hint() -> Result<(), String> {
+fn quantum_alarm_requires_an_ldf_certificate_before_a_sync_hint() -> Result<(), String> {
     let mut harness = PqPrecommitHarness::new()?;
     harness.node.state.settlement.quantum.force_solved(
         crate::security::quantum_canary::CanaryId::EccK1,
@@ -1769,8 +1821,11 @@ fn quantum_alarm_requires_qc_authentication_before_a_sync_hint() -> Result<(), S
     let error = harness
         .node
         .handle_finality_cert(cert)
-        .expect_err("the alarm path has no QC to authenticate the hint");
-    assert!(error.contains("Missing verified QC blob"), "{error}");
+        .expect_err("the alarm path has no LDF certificate to authenticate the hint");
+    assert!(
+        error.contains("Missing verified LDF certificate"),
+        "{error}"
+    );
     assert!(
         !error.contains("We don't have block"),
         "an unauthenticated alarm-mode certificate became a sync hint: {error}"
@@ -1784,13 +1839,13 @@ fn a_stripped_precommit_cannot_win_the_duplicate_race() -> Result<(), String> {
     harness.drive_prevotes()?;
     let authentic = harness.precommit(0)?;
     let mut stripped = authentic.clone();
-    stripped.pq_sig.clear();
+    stripped.lane_sig.clear();
     let result = harness.node.handle_precommit(stripped);
     assert!(result.is_err(), "a stripped precommit entered the round");
     assert!(result
         .err()
         .ok_or("missing error")?
-        .contains("PQ attestation"));
+        .contains("lane A attestation"));
     assert!(harness
         .node
         .finality_aggregator
@@ -1814,16 +1869,18 @@ fn a_stripped_precommit_cannot_win_the_duplicate_race() -> Result<(), String> {
 
 #[test]
 fn a_stripped_early_precommit_is_not_replayed() -> Result<(), String> {
-    let mut harness = PqPrecommitHarness::new()?;
+    // The lane A signature is only owed where the checkpoint needs its LDF
+    // certificate: a chain with a lane B committee. There the early buffer
+    // must not keep a copy a relay stripped of it.
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    assert!(harness.node.ldf_required());
     let authentic = harness.precommit(0)?;
     let mut stripped = authentic.clone();
-    stripped.pq_sig.clear();
+    stripped.lane_sig.clear();
     let result = harness.node.handle_precommit(stripped);
     assert!(result.is_err());
-    assert!(result
-        .err()
-        .ok_or("missing error")?
-        .contains("PQ attestation"));
+    let error = result.err().ok_or("missing error")?;
+    assert!(error.contains("lane A attestation"), "{error}");
     harness.drive_prevotes()?;
     assert!(harness.node.handle_precommit(authentic)?.is_none());
     assert_eq!(
@@ -1845,7 +1902,7 @@ fn the_aggregator_rejects_a_stripped_precommit() -> Result<(), String> {
     harness.drive_prevotes()?;
     let authentic = harness.precommit(0)?;
     let mut stripped = authentic.clone();
-    stripped.pq_sig.clear();
+    stripped.lane_sig.clear();
     let round = harness.node.finality_aggregator.as_mut().ok_or("round")?;
     assert!(round.add_precommit(stripped).is_err());
     assert!(round.precommits.is_empty());
@@ -1855,34 +1912,27 @@ fn the_aggregator_rejects_a_stripped_precommit() -> Result<(), String> {
 }
 
 #[test]
-fn no_certificate_forms_without_a_pq_quorum() -> Result<(), String> {
-    let (snapshot, keys) = make_snapshot_with_keys(4, 1000);
-    let mut round = FinalityAggregator::new(45262, 1, 10, "cp".into(), snapshot.clone());
-    drive_prevote_quorum(&mut round, &snapshot, &keys, 3, 1, 10, "cp");
-    let mut node = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-    node.finality_aggregator = Some(round);
-    for (key, validator) in keys.iter().zip(&snapshot.validators).take(3) {
-        let vote = signed_precommit(key, 1, 10, "cp", validator.address);
-        assert!(
-            node.handle_precommit(vote)?.is_none(),
-            "a certificate without a PQ quorum was emitted"
-        );
+fn no_checkpoint_finalizes_without_its_ldf_certificate() -> Result<(), String> {
+    // The state holds a lane B committee, so the BLS quorum alone does not
+    // finalize: the committee never attested and no LDF certificate exists.
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    assert!(harness.node.ldf_required());
+    harness.drive_prevotes()?;
+    for index in 0..3 {
+        let vote = harness.precommit(index)?;
+        let _ = harness.node.handle_precommit(vote);
     }
-    let round = node
-        .finality_aggregator
-        .as_ref()
-        .ok_or("round must be retained")?;
-    assert!(round.precommit_quorum_reached);
-    assert!(round.try_produce_qc_blob().is_none());
-    assert_eq!(node.finalized_height, 0);
+    assert!(harness.node.get_ldf_certificate(harness.height).is_none());
+    assert_eq!(harness.node.finalized_height, 0);
     Ok(())
 }
 
 #[test]
 fn a_valid_hybrid_quorum_still_finalizes() -> Result<(), String> {
-    let mut harness = PqPrecommitHarness::new()?;
+    let mut harness = PqPrecommitHarness::with_committee()?;
     let checkpoint = harness.node.chain.last().ok_or("checkpoint")?.clone();
     assert_eq!(checkpoint.index, harness.height);
+    harness.attest_lane_b(3)?;
     harness.drive_prevotes()?;
     for index in 0..2 {
         let vote = harness.precommit(index)?;
@@ -1895,24 +1945,29 @@ fn a_valid_hybrid_quorum_still_finalizes() -> Result<(), String> {
         .ok_or("hybrid certificate")?;
     assert_eq!(cert.checkpoint_height, harness.height);
     assert_eq!(harness.node.finalized_height, harness.height);
-    assert!(harness.node.get_qc_blob(harness.height).is_some());
+    let ldf = harness
+        .node
+        .get_ldf_certificate(harness.height)
+        .ok_or("LDF certificate")?;
+    assert_eq!(ldf.lane_a.len(), 3);
+    assert_eq!(ldf.lane_b.len(), 3);
     assert!(harness.node.finality_aggregator.is_none());
     Ok(())
 }
 
 #[test]
-fn an_invalid_nonempty_pq_attestation_cannot_claim_a_slot() -> Result<(), String> {
+fn an_invalid_nonempty_lane_attestation_cannot_claim_a_slot() -> Result<(), String> {
     let mut harness = PqPrecommitHarness::new()?;
     harness.drive_prevotes()?;
     let authentic = harness.precommit(0)?;
     let mut corrupted = authentic.clone();
-    *corrupted.pq_sig.first_mut().ok_or("PQ signature")? ^= 1;
+    *corrupted.lane_sig.last_mut().ok_or("lane signature")? ^= 1;
     let error = harness
         .node
         .handle_precommit(corrupted)
         .err()
-        .ok_or("invalid PQ was accepted")?;
-    assert!(error.contains("Invalid PQ attestation"), "{error}");
+        .ok_or("an invalid lane signature was accepted")?;
+    assert!(error.contains("Invalid lane A attestation"), "{error}");
     assert!(harness
         .node
         .finality_aggregator

@@ -48,6 +48,17 @@ mod settlement_prod_tests {
         default_domain(id, kind, 45262 + u64::from(id), adapter, 0)
     }
 
+    /// A PoW source domain lock-and-mint is open for: deep enough that its
+    /// finality admits cross-domain value, with its ceiling installed (the
+    /// state an `InstallBridgeCeiling` decision leaves).
+    fn open_mint_source(bc: &mut Blockchain, id: u32) -> crate::domain::ConsensusDomain {
+        let mut pow = domain(id, ConsensusKind::PoW);
+        pow.min_confirmations = 6;
+        bc.register_consensus_domain(pow.clone()).unwrap();
+        crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, pow.id);
+        pow
+    }
+
     fn commitment_for(
         domain: &crate::domain::ConsensusDomain,
         height: u64,
@@ -120,7 +131,7 @@ mod settlement_prod_tests {
                 stake: 100,
                 bls_public_key: pk,
                 pop_signature: vec![],
-                pq_public_key: vec![],
+                lane_key: vec![],
             });
             sks.push(sk);
         }
@@ -260,7 +271,6 @@ mod settlement_prod_tests {
     /// A domain authority signature is not authorization from a native account
     /// owner. Exercise the authenticated, bonded settlement transaction door,
     /// including out-of-order commitments that would otherwise be staged.
-    #[cfg(feature = "wallet-ml-dsa")]
     #[test]
     fn poa_authorities_cannot_authorize_canonical_account_nonce_writes() -> Result<(), String> {
         use crate::cross_domain::external::IntakeState;
@@ -276,9 +286,8 @@ mod settlement_prod_tests {
                 for height in [1, 2] {
                     for writes_accounts in [false, true] {
                         let mut bc = test_chain();
-                        let owner_key =
-                            crate::crypto::primitives::WalletKeyPair::from_seed(&[0x31; 32]);
-                        let attacker = owner_key.address();
+                        let attacker =
+                            Address::from(crate::crypto::auth_policy::address_v4(&[0x31; 32]));
                         let victim = Address::from([0xD8; 32]);
                         let unknown = Address::from([0xD9; 32]);
                         let mut domain = poa_domain(9001, 1);
@@ -565,6 +574,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         base.domain_block_hash = h0_hash;
@@ -579,6 +589,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms + 1,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
 
@@ -655,6 +666,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base2.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let unbound = FinalityProof::PoWHeaderChain { headers: vec![h0] };
@@ -680,6 +692,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base3.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let mut bad_diff = h0b;
@@ -909,14 +922,13 @@ mod settlement_prod_tests {
     #[test]
     fn bridge_mint_is_only_called_after_settlement_event_proof_verifies() {
         let mut blockchain = test_chain();
-        let pow = domain(1, ConsensusKind::PoW);
+        let pow = open_mint_source(&mut blockchain, 1);
         // The burn the bridge unlocks against comes from a PoA domain: its
         // authority digest binds the commitment's event root, which is what a
         // mint or an unlock consumes. A PoS certificate signs the checkpoint
         // hash alone, so the settlement layer refuses an event root it cannot
         // attest (`UnattestedEventRoot`).
         let poa = domain(2, ConsensusKind::PoA);
-        blockchain.register_consensus_domain(pow.clone()).unwrap();
         blockchain.register_consensus_domain(poa.clone()).unwrap();
 
         let asset_id = AssetId(hash_fields_bytes(&[b"canonical-asset"]));
@@ -1395,6 +1407,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         base.domain_block_hash = h0_hash;
@@ -1409,6 +1422,7 @@ mod settlement_prod_tests {
                 timestamp_ms: base.timestamp_ms + 1,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let real_proof = FinalityProof::PoWHeaderChain {
@@ -1597,8 +1611,7 @@ mod settlement_prod_tests {
     #[test]
     fn attack_replay_cross_domain_message_after_mint() {
         let mut bc = test_chain();
-        let pow = domain(1, ConsensusKind::PoW);
-        bc.register_consensus_domain(pow.clone()).unwrap();
+        let pow = open_mint_source(&mut bc, 1);
 
         let asset = AssetId(hash_fields_bytes(&[b"replay-test"]));
         let owner = test_addr_from_byte(1u8);
@@ -1895,11 +1908,10 @@ mod settlement_prod_tests {
     #[test]
     fn full_bridge_lifecycle_lock_mint_burn_unlock_with_proof_verification() {
         let mut bc = test_chain();
-        let pow = domain(1, ConsensusKind::PoW);
+        let pow = open_mint_source(&mut bc, 1);
         // PoA, not PoS: the burn commitment's event root has to be attested by
         // the certificate that finalizes it (see `CommitmentAttestation`).
         let poa = domain(2, ConsensusKind::PoA);
-        bc.register_consensus_domain(pow.clone()).unwrap();
         bc.register_consensus_domain(poa.clone()).unwrap();
 
         let asset = AssetId(hash_fields_bytes(&[b"lifecycle-asset"]));
@@ -1988,11 +2000,10 @@ mod settlement_prod_tests {
     #[test]
     fn bridge_unlock_requires_verified_burn_event_from_target_domain() {
         let mut bc = test_chain();
-        let pow = domain(1, ConsensusKind::PoW);
+        let pow = open_mint_source(&mut bc, 1);
         // PoA, not PoS: the burn commitment's event root has to be attested by
         // the certificate that finalizes it (see `CommitmentAttestation`).
         let poa = domain(2, ConsensusKind::PoA);
-        bc.register_consensus_domain(pow.clone()).unwrap();
         bc.register_consensus_domain(poa.clone()).unwrap();
 
         let asset = AssetId(hash_fields_bytes(&[b"return-proof-asset"]));
@@ -2361,8 +2372,8 @@ mod zk_finality_real_proof {
         let a = chain.build_global_header(None);
         let b = chain.build_global_header(None);
         assert_eq!(
-            crate::settlement::GlobalBlockHeader::calculate_hash_bytes(&a),
-            crate::settlement::GlobalBlockHeader::calculate_hash_bytes(&b)
+            crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes(&a),
+            crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes(&b)
         );
     }
 }

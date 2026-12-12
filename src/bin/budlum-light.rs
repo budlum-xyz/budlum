@@ -2,9 +2,10 @@
 //!
 //! Whitepaper v1.1: a light client bootstrapped from a single trusted
 //! validator-set commitment, using finality certificates as proofs. This
-//! binary verifies a chain export - headers plus finality certificates (BLS
-//! or post-quantum) plus the validator-set snapshot - against one trust
-//! anchor, and prints each verified checkpoint. It never downloads or replays
+//! binary verifies a chain export - headers plus, for every checkpoint, the
+//! BLS finality certificate and the LDF certificate of both lanes, plus the
+//! validator-set snapshot and the two lane sets - against one trust anchor
+//! and the two pinned lane set roots, and prints each verified checkpoint. It never downloads or replays
 //! transaction bodies.
 //!
 //! Chain export format (JSON):
@@ -13,8 +14,10 @@
 //! {
 //!   "snapshot": <ValidatorSetSnapshot>,
 //!   "headers": [<BlockHeader>, ...],
-//!   "certificates": [<FinalityCert>, ...],   // BLS path, one per checkpoint
-//!   "qc_blobs": [<QcBlob>, ...],             // PQ path, alternative
+//!   "certificates": [<FinalityCert>, ...],   // BLS half, one per checkpoint
+//!   "ldf_certificates": [<LdfCertificate>, ...], // both lanes, one per checkpoint
+//!   "lane_a": <LaneSet>,                     // the stake lane (BPQS keys)
+//!   "committee": <LaneSet>,                  // the work lane committee (LMS keys)
 //!   "global_headers": [                      // optional,
 //!     { "header": <GlobalBlockHeader>, "state_root_body": "<64 hex>" }, ...
 //!   ],
@@ -45,7 +48,7 @@
 //! what `bud_getGlobalHeaderProof` returns as `header` and `stateRootBody`.
 //!
 //! A full node can export this from its own state; the transport that fills
-//! the same structures from `GetHeaders` / `GetQcBlob` wire messages is
+//! the same structures from `GetHeaders` / `GetLdfCertificate` wire messages is
 //! spelled out by `LightClient::sync_plan`.
 
 use std::fs;
@@ -53,15 +56,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use budlum_core::chain::finality::{FinalityCert, ValidatorSetSnapshot};
-use budlum_core::consensus::qc::QcBlob;
+use budlum_core::consensus::global_block::GlobalBlockHeader;
+use budlum_core::consensus::global_block::LaneSetRoots;
+use budlum_core::consensus::ldf::certificate::LdfCertificate;
+use budlum_core::consensus::ldf::lanes::LaneSet;
+use budlum_core::consensus::universal_finality::FinalityBinds;
+use budlum_core::consensus::universal_finality::{
+    DomainFinalityInclusionProof, FinalityVerdict, GlobalFinalityCertificate,
+};
 use budlum_core::core::block::BlockHeader;
-use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::light_client::{
     LightClient, LightClientError, TrustedCheckpoint, VerifiedCheckpoint,
-};
-use budlum_core::settlement::universal_finality::FinalityBinds;
-use budlum_core::settlement::{
-    DomainFinalityInclusionProof, FinalityVerdict, GlobalBlockHeader, GlobalFinalityCertificate,
 };
 use clap::Parser;
 
@@ -93,7 +98,8 @@ impl Network {
     about = "Succinct light-client verifier bootstrapped from one trusted validator-set commitment"
 )]
 struct Cli {
-    /// `JSON` chain export (snapshot + headers + `certificates`/`qc_blobs`).
+    /// `JSON` chain export (snapshot, headers, `certificates`,
+    /// `ldf_certificates` and the two lane sets).
     #[arg(long)]
     chain_file: PathBuf,
 
@@ -134,18 +140,16 @@ struct Cli {
     #[arg(long)]
     require_global_headers: bool,
 
-    /// The scheme and suite statuses the chain publishes, so the verifier
-    /// judges a checkpoint by the policy the network actually runs under
-    /// rather than by the policy of a fresh genesis.
-    ///
-    /// JSON, the shape `SchemeStatusRegistry::entries` prints:
-    /// `{ "schemes": [[id, status], ...], "suites": [[id, status], ...] }`.
-    /// Omitted means genesis statuses, which is the right answer only for a
-    /// chain that has never moved a scheme out of its genesis state; a client
-    /// tracking a live chain pins it, exactly as it pins the trust anchor,
-    /// because the export being verified never carries its own policy.
+    /// The trusted lane A (stake lane) set root (64 hex). Like the
+    /// validator-set hash it comes from an out-of-band trust anchor, never
+    /// from the export: the lane sets in the export must hash to it.
     #[arg(long)]
-    scheme_registry: Option<PathBuf>,
+    lane_a_root: String,
+
+    /// The trusted lane B committee set root (64 hex), pinned like
+    /// `--lane-a-root`.
+    #[arg(long)]
+    lane_b_root: String,
 
     /// Bindings every read row must carry, as a comma-separated list drawn from
     /// the row's own vocabulary (`state_root,tx_root,event_root,parent`). A row
@@ -162,7 +166,9 @@ struct ChainExport {
     #[serde(default)]
     certificates: Vec<FinalityCert>,
     #[serde(default)]
-    qc_blobs: Vec<QcBlob>,
+    ldf_certificates: Vec<LdfCertificate>,
+    lane_a: LaneSet,
+    committee: LaneSet,
     #[serde(default)]
     global_headers: Vec<GlobalHeaderOpening>,
     #[serde(default)]
@@ -242,12 +248,13 @@ fn finality_read_refusal(
 /// and the inclusion path. The anchor line names the flags `bud finality
 /// show|route` takes, so the CLI's trust input comes from this verified
 /// chain rather than from the node it then queries. Nothing is returned
-/// unless every row of every read verified. A verified inclusion is not yet
+/// unless every row of every read verified; each read's certificate then
+/// becomes the head the next one must continue. A verified inclusion is not yet
 /// finality: the row is reported only when its verdict is `Established` and it
 /// carries every binding in `required_binds`; any other row refuses the read,
 /// with the same two sets the value gate names.
 fn verify_finality_reads(
-    client: &LightClient,
+    client: &mut LightClient,
     verified: &VerifiedCheckpoint,
     opening: Option<(&GlobalHeaderOpening, [u8; 32])>,
     reads: &[FinalityRead],
@@ -314,6 +321,12 @@ fn verify_finality_reads(
                 proof.entry.binds
             ));
         }
+        client.accept_certificate(&read.certificate).map_err(|e| {
+            format!(
+                "finality read for checkpoint {} rejected: {e}",
+                verified.height
+            )
+        })?;
     }
     Ok(lines)
 }
@@ -459,32 +472,16 @@ fn read_bounded(path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// The `JSON` shape of a pinned scheme-status registry.
-#[derive(Debug, serde::Deserialize)]
-struct SchemeRegistryFile {
-    schemes: Vec<(u16, u8)>,
-    suites: Vec<(u16, u8)>,
-}
-
-/// Parse a pinned registry file.
-///
-/// `SchemeStatusRegistry::from_entries` refuses anything that is not exactly
-/// the scheme and suite tables - a dropped row, an added one, or a status byte
-/// no status uses - so a typo here cannot silently downgrade the policy the
-/// client verifies under. An empty file is refused for the same reason
-/// `--checkpoint-interval 0` is: it would verify every checkpoint under no
-/// policy at all and look green.
+/// The pinned lane set roots from the command line.
 ///
 /// # Errors
 ///
-/// A message naming what the file is not.
-fn load_scheme_registry(json: &str) -> Result<SchemeStatusRegistry, String> {
-    let file: SchemeRegistryFile =
-        serde_json::from_str(json).map_err(|e| format!("scheme registry is not JSON: {e}"))?;
-    if file.schemes.is_empty() && file.suites.is_empty() {
-        return Err("scheme registry carries no statuses".to_string());
-    }
-    SchemeStatusRegistry::from_entries(&file.schemes, &file.suites)
+/// A root that is not 32 bytes of hex.
+fn pinned_lane_roots(lane_a: &str, lane_b: &str) -> Result<LaneSetRoots, String> {
+    Ok(LaneSetRoots {
+        lane_a: decode_hash32(lane_a).map_err(|e| format!("--lane-a-root: {e}"))?,
+        lane_b: decode_hash32(lane_b).map_err(|e| format!("--lane-b-root: {e}"))?,
+    })
 }
 
 fn main() -> ExitCode {
@@ -540,36 +537,23 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    let lane_roots = match pinned_lane_roots(&cli.lane_a_root, &cli.lane_b_root) {
+        Ok(roots) => roots,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The lane roots are pinned before a single checkpoint is judged: the
+    // client verifies no checkpoint without them, and the lane sets the
+    // export carries count only when they hash to these roots.
     let mut client = match LightClient::for_chain(trusted, chain_id) {
-        Ok(client) => client,
+        Ok(client) => client.with_lane_roots(lane_roots),
         Err(e) => {
             eprintln!("invalid trust anchor: {e}");
             return ExitCode::FAILURE;
         }
     };
-    // The pinned policy is installed before a single checkpoint is judged: a
-    // family the chain disabled must not verify here merely because a fresh
-    // genesis would have allowed it.
-    if let Some(path) = &cli.scheme_registry {
-        let raw = match read_bounded(path, MAX_CHAIN_FILE_BYTES) {
-            Ok(raw) => raw,
-            Err(e) => {
-                eprintln!("cannot read {}: {e}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let registry = match std::str::from_utf8(&raw)
-            .map_err(|e| format!("scheme registry is not UTF-8: {e}"))
-            .and_then(load_scheme_registry)
-        {
-            Ok(registry) => registry,
-            Err(e) => {
-                eprintln!("cannot use {}: {e}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        client = client.with_scheme_registry(registry);
-    }
 
     if let Err(e) = client.verify_header_chain(&export.headers) {
         eprintln!("header chain rejected: {e}");
@@ -595,26 +579,31 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
 
-        // Both halves when the export has both, else whichever it
-        // has; a mainnet client refuses the BLS half alone.
+        // Both halves, always: the BLS certificate and the LDF certificate
+        // of the same checkpoint. There is no single-half mode.
         let cert = export
             .certificates
             .iter()
             .find(|c| c.checkpoint_height == header.index && c.checkpoint_hash == header.hash);
-        let blob = export
-            .qc_blobs
+        let ldf = export
+            .ldf_certificates
             .iter()
-            .find(|b| b.checkpoint_height == header.index && b.checkpoint_hash == header.hash);
-        let verified = if let (Some(cert), Some(blob)) = (cert, blob) {
-            client.verify_hybrid_checkpoint(header, cert, blob, &export.snapshot)
-        } else if let Some(cert) = cert {
-            client.verify_checkpoint(header, cert, &export.snapshot)
-        } else if let Some(blob) = blob {
-            client.verify_pq_checkpoint(header, blob, &export.snapshot)
-        } else {
-            Err(LightClientError::CertificateBinding(format!(
+            .find(|l| l.subject.height == header.index && l.block_hash_hex() == header.hash);
+        let verified = match (cert, ldf) {
+            (Some(cert), Some(ldf)) => client.verify_checkpoint(
+                header,
+                cert,
+                &export.snapshot,
+                ldf,
+                &export.lane_a,
+                &export.committee,
+            ),
+            (None, _) => Err(LightClientError::CertificateBinding(format!(
                 "no finality certificate for checkpoint height {checkpoint_height}"
-            )))
+            ))),
+            (Some(_), None) => Err(LightClientError::CertificateBinding(format!(
+                "no LDF certificate for checkpoint height {checkpoint_height}"
+            ))),
         };
 
         match verified {
@@ -653,7 +642,7 @@ fn main() -> ExitCode {
                     );
                 }
                 match verify_finality_reads(
-                    &client,
+                    &mut client,
                     &verified,
                     opening,
                     &export.finality_reads,
@@ -706,8 +695,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_interval, decode_hash32, ensure_checkpoints_verified, load_scheme_registry,
-        read_bounded,
+        check_interval, decode_hash32, ensure_checkpoints_verified, pinned_lane_roots, read_bounded,
     };
 
     #[test]
@@ -729,39 +717,15 @@ mod tests {
         assert!(ensure_checkpoints_verified(1, 5, 20).is_ok());
     }
 
-    /// A pinned registry is the chain's policy, so a file that does not name
-    /// exactly the scheme and suite tables is refused instead of repaired.
+    /// Both lane roots are pinned as 32-byte digests; anything else is
+    /// refused before the export is read.
     #[test]
-    fn a_pinned_registry_must_be_the_whole_table() {
-        let genesis = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
-        let (schemes, suites) = genesis.entries();
-        let as_json = |schemes: &[(u16, u8)], suites: &[(u16, u8)]| {
-            serde_json::json!({ "schemes": schemes, "suites": suites }).to_string()
-        };
-        let json = as_json(&schemes, &suites);
-        assert_eq!(
-            load_scheme_registry(&json).expect("the genesis table round-trips"),
-            genesis
-        );
-
-        let mut short = schemes.clone();
-        short.pop();
-        let json = as_json(&short, &suites);
-        assert!(
-            load_scheme_registry(&json).is_err(),
-            "a table missing a row is refused, not accepted as the policy"
-        );
-
-        let mut bad = schemes.clone();
-        bad[0] = (bad[0].0, 0xfe);
-        let json = as_json(&bad, &suites);
-        assert!(
-            load_scheme_registry(&json).is_err(),
-            "a status byte no status uses is refused"
-        );
-
-        assert!(load_scheme_registry("{\"schemes\":[],\"suites\":[]}").is_err());
-        assert!(load_scheme_registry("not json").is_err());
+    fn pinned_lane_roots_must_be_32_byte_digests() {
+        let roots = pinned_lane_roots(&"aa".repeat(32), &"bb".repeat(32)).expect("roots");
+        assert_eq!(roots.lane_a, [0xaa; 32]);
+        assert_eq!(roots.lane_b, [0xbb; 32]);
+        assert!(pinned_lane_roots("abcd", &"bb".repeat(32)).is_err());
+        assert!(pinned_lane_roots(&"aa".repeat(32), "").is_err());
     }
 
     #[test]
@@ -802,16 +766,43 @@ mod tests {
             epoch: 1,
             state_root: "33".repeat(32),
         };
-        let z = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
-        let json = format!(
-            "{{\"version\":7,\"global_height\":1,\"previous_global_hash\":{z},\
-             \"chain_id\":45261,\"timestamp_ms\":1000,\"domain_registry_root\":{z},\
-             \"domain_commitment_root\":{z},\"message_root\":{z},\"bridge_state_root\":{z},\
-             \"replay_nonce_root\":{z},\"proposer\":null,\"settlement_finality_root\":{z},\
-             \"checkpoint_height\":10}}"
-        );
-        let header: GlobalBlockHeader =
-            serde_json::from_str(&json).expect("valid GlobalBlockHeader JSON");
+        // A struct literal, not hand-written JSON: a field added to the
+        // header must break this build rather than the parse at run time.
+        let header = GlobalBlockHeader {
+            version: budlum_core::consensus::global_block::GLOBAL_HEADER_VERSION,
+            global_height: 1,
+            previous_global_hash: [0u8; 32],
+            chain_id: 45261,
+            timestamp_ms: 1000,
+            domain_registry_root: [0u8; 32],
+            domain_commitment_root: [0u8; 32],
+            message_root: [0u8; 32],
+            bridge_state_root: [0u8; 32],
+            replay_nonce_root: [0u8; 32],
+            proposer: None,
+            settlement_finality_root: [0u8; 32],
+            ai_root: None,
+            identity_root: None,
+            checkpoint_height: 10,
+            external_intake_root: None,
+            app_binding_root: None,
+            delegation_root: None,
+            object_layer_root: None,
+            proof_root: None,
+            proven_height: 0,
+            ulp_domains_root: None,
+            finality_certificate_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: budlum_core::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: budlum_core::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
+        };
         let o1 = GlobalHeaderOpening {
             header: header.clone(),
             state_root_body: "44".repeat(32),
@@ -835,14 +826,14 @@ mod finality_read_tests {
         check_finality_reads_unique, ensure_finality_reads_consumed, verify_finality_reads,
         FinalityRead, GlobalHeaderOpening, LightClient, TrustedCheckpoint, VerifiedCheckpoint,
     };
+    use budlum_core::consensus::global_block::GlobalBlockHeader;
+    use budlum_core::consensus::universal_finality::FinalityBinds;
+    use budlum_core::consensus::universal_finality::{
+        compose as compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
+        FinalityReversibility, FinalityVerdict, GlobalFinalityCertificate, FINALITY_BINDS_ALL,
+    };
     use budlum_core::core::account::AccountState;
     use budlum_core::crypto::facts::QuantumClass;
-    use budlum_core::settlement::universal_finality::FinalityBinds;
-    use budlum_core::settlement::{
-        compose_global_finality_certificate, DomainFinalityEntry, FinalityGuarantee,
-        FinalityReversibility, FinalityVerdict, GlobalBlockHeader, GlobalFinalityCertificate,
-        FINALITY_BINDS_ALL,
-    };
     use std::collections::BTreeSet;
 
     const HEIGHT: u64 = 10;
@@ -858,14 +849,16 @@ mod finality_read_tests {
             finality_proof_hash: [0x11; 32],
             guarantee_backing_hash: [0x22; 32],
             bond_atoms: 1_000_000,
-            binds: budlum_core::settlement::universal_finality::FinalityBinds::ALL,
+            binds: budlum_core::consensus::universal_finality::FinalityBinds::ALL,
             guarantee: FinalityGuarantee {
                 reversibility: FinalityReversibility::ProbabilisticWork { confirmations: 6 },
                 quantum_posture: QuantumClass::Hash,
                 attestation: FINALITY_BINDS_ALL,
                 slashable_backing: false,
+                data_availability: false,
                 fault_tolerance_bps: 4_999,
             },
+            independence_group_id: None,
             verdict: FinalityVerdict::Established,
         }
     }
@@ -889,7 +882,16 @@ mod finality_read_tests {
             replay_nonce_root: [5u8; 32],
             proposer: None,
             settlement_finality_root: [6u8; 32],
-            storage_root: None,
+            bud_root: [0u8; 32],
+            module_tree_root: [0u8; 32],
+            ldf_root: [0u8; 32],
+            prev_ldf_root: [0u8; 32],
+            final_height: 0,
+            finality_policy_id: budlum_core::consensus::global_block::FINALITY_POLICY_ID,
+            lane_set_roots: budlum_core::consensus::global_block::LaneSetRoots::default(),
+            deep_lock_digest: [0u8; 32],
+            echo_root: [0u8; 32],
+            sidecar_hash: [0u8; 32],
             ai_root: None,
             identity_root: None,
             checkpoint_height: HEIGHT,
@@ -953,9 +955,9 @@ mod finality_read_tests {
     fn a_committed_certificate_yields_verified_rows_and_the_cli_anchor() {
         let honest = certificate(0x01);
         let digest = hex::encode(honest.certificate_digest);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[1, 2])],
@@ -987,13 +989,13 @@ mod finality_read_tests {
         let mut stalled = row(2, 0x03);
         stalled.verdict = FinalityVerdict::Pending {
             reason:
-                budlum_core::settlement::universal_finality::FinalityPendingReason::EvidenceMissing,
+                budlum_core::consensus::universal_finality::FinalityPendingReason::EvidenceMissing,
         };
         let cert = compose_global_finality_certificate(&[row(1, 0x01), stalled])
             .expect("compose the certificate");
-        let (client, checkpoint, opening, body) = anchored(&cert);
+        let (mut client, checkpoint, opening, body) = anchored(&cert);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(cert, &[2])],
@@ -1010,9 +1012,9 @@ mod finality_read_tests {
         rejected.verdict = FinalityVerdict::Refuted { code: 7 };
         let cert = compose_global_finality_certificate(&[row(1, 0x01), rejected])
             .expect("compose the certificate");
-        let (client, checkpoint, opening, body) = anchored(&cert);
+        let (mut client, checkpoint, opening, body) = anchored(&cert);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(cert, &[2])],
@@ -1026,9 +1028,9 @@ mod finality_read_tests {
     #[test]
     fn the_verified_line_names_the_binds_the_row_carries() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[1])],
@@ -1091,9 +1093,9 @@ mod finality_read_tests {
         // it is refused there and nothing is printed as verified.
         let mut forged = certificate(0x01);
         forged.established[0].binds = FinalityBinds::EVENT_ROOT;
-        let (client, checkpoint, opening, body) = anchored(&forged);
+        let (mut client, checkpoint, opening, body) = anchored(&forged);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(forged, &[1])],
@@ -1122,9 +1124,9 @@ mod finality_read_tests {
     #[test]
     fn a_self_consistent_forgery_the_header_does_not_commit_to_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(certificate(0xEE), &[1])],
@@ -1135,11 +1137,64 @@ mod finality_read_tests {
     }
 
     #[test]
+    fn a_later_certificate_cannot_take_a_certified_domain_backwards() {
+        let at = |checkpoint: u64, height: u64| {
+            let mut entry = row(1, 0x01);
+            entry.checkpoint_height = checkpoint;
+            entry.height = height;
+            compose_global_finality_certificate(&[entry]).expect("compose")
+        };
+        let honest = certificate(0x01);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
+        verify_finality_reads(
+            &mut client,
+            &checkpoint,
+            Some((&opening, body)),
+            &[read(honest.clone(), &[1, 2])],
+            FinalityBinds::NONE,
+        )
+        .expect("the first certificate becomes the head");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(honest.certificate_digest)
+        );
+        // The same certificate read again is current.
+        client
+            .ensure_certificate_is_current(&honest)
+            .expect("the head is current");
+        // An older or equal checkpoint is not.
+        let stale = at(HEIGHT, 500);
+        assert!(client.ensure_certificate_is_current(&stale).is_err());
+        let earlier = at(HEIGHT - 1, 500);
+        assert!(client.accept_certificate(&earlier).is_err());
+        // A later checkpoint that reports domain 1 at an older block is refused.
+        let rollback = at(HEIGHT + 10, 100);
+        let err = client
+            .accept_certificate(&rollback)
+            .expect_err("domain 1 was certified at height 101");
+        assert!(err.to_string().contains("goes back"), "{err}");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(honest.certificate_digest),
+            "a refused certificate leaves the head where it was"
+        );
+        // A later checkpoint that moves the domain forward becomes the head.
+        let forward = at(HEIGHT + 10, 101);
+        client
+            .accept_certificate(&forward)
+            .expect("same height is fine");
+        assert_eq!(
+            client.accepted_certificate_digest(),
+            Some(forward.certificate_digest)
+        );
+    }
+
+    #[test]
     fn a_read_without_a_verified_global_header_opening_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, _opening, _body) = anchored(&honest);
+        let (mut client, checkpoint, _opening, _body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             None,
             &[read(honest, &[1])],
@@ -1155,9 +1210,9 @@ mod finality_read_tests {
     #[test]
     fn a_read_that_proves_no_domain_is_refused() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let err = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[read(honest, &[])],
@@ -1170,11 +1225,11 @@ mod finality_read_tests {
     #[test]
     fn a_read_for_another_checkpoint_is_left_for_that_checkpoint() {
         let honest = certificate(0x01);
-        let (client, checkpoint, opening, body) = anchored(&honest);
+        let (mut client, checkpoint, opening, body) = anchored(&honest);
         let mut later = read(certificate(0x01), &[1]);
         later.certificate.checkpoint_height = HEIGHT + 10;
         let lines = verify_finality_reads(
-            &client,
+            &mut client,
             &checkpoint,
             Some((&opening, body)),
             &[later],

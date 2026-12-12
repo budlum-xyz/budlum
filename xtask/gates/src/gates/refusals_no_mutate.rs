@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates", "bud/src"];
+const SCAN_ROOTS: &[&str] = super::scan_roots::SHIPPED_RUST;
 
 /// Balanced brace body starting at `open` (index of `{`).
 /// Skip a regular string literal starting at `b[j] == b'"'`. Returns the
@@ -159,7 +159,7 @@ fn balanced(src: &str, open: usize) -> String {
 /// `strip_test_mods`. When a `#[cfg(test)]` attribute is not followed by a
 /// `mod`, it is left in place and the scan continues past it (the shell
 /// regex skips it, it does not abort the whole strip).
-fn strip_test_mods(src: &str) -> String {
+pub(crate) fn strip_test_mods(src: &str) -> String {
     let mut out = String::new();
     let mut rest = src;
     loop {
@@ -488,7 +488,6 @@ pub fn self_test() -> Result<String, String> {
     let _ = std::fs::create_dir_all(dir.join("src"));
     let _ = std::fs::create_dir_all(dir.join("budzero"));
     let _ = std::fs::create_dir_all(dir.join("crates/demo/src"));
-    let _ = std::fs::create_dir_all(dir.join("bud/src"));
 
     // Good: refusal before remove, or insert after.
     let good = "fn f(&mut self) -> Result<(), E> {\n    if !self.valid() { return Err(E::X); }\n    self.m.remove(&k);\n    Ok(())\n}\nfn g(&mut self) -> Result<(), E> {\n    let v = self.m.remove(&k)?;\n    let r = do_work()?;\n    self.m.insert(k, v);\n    Ok(())\n}\n";
@@ -506,10 +505,10 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("canary: Err after remove passed"));
     }
 
-    // A partial write under a standalone crate or the bud tree is scanned
-    // like one under src.
+    // A partial write under a standalone crate or BudZero is scanned like one
+    // under src.
     std::fs::write(dir.join("src/lib.rs"), good).map_err(|e| e.to_string())?;
-    for rel in ["crates/demo/src/lib.rs", "bud/src/lib.rs"] {
+    for rel in ["crates/demo/src/lib.rs", "budzero/lib.rs"] {
         std::fs::write(dir.join(rel), bad).map_err(|e| e.to_string())?;
         let missed = run(&dir).is_ok();
         let _ = std::fs::remove_file(dir.join(rel));

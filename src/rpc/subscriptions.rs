@@ -6,7 +6,10 @@
 //! - `newHeads`: every block appended to this node's chain, as
 //!   `bud_getBlockByNumber` returns it.
 //! - `finalizedHeads`: every block a finality certificate covers, in height
-//!   order, once it is covered.
+//!   order, once it is covered. Each carries a `finality` object: the
+//!   covering checkpoint, its LDF certificate digest and its grade. The
+//!   last [`REGRADE_WINDOW`] heads are sent again when an echo raises their
+//!   grade.
 //! - `logs`: the transactions of every new block, one notification each;
 //!   with an address, only those it sends or receives.
 //!
@@ -26,6 +29,30 @@ const POLL: Duration = Duration::from_secs(1);
 /// The most blocks a feed sends per poll.
 /// exposed for: the RPC surface - method handlers land with the subscription wiring.
 pub const MAX_BLOCKS_PER_TICK: u64 = 64;
+
+/// How many of the newest finalized heads a feed watches for a grade change.
+/// exposed for: the RPC surface - the subscription tests read the bound.
+pub const REGRADE_WINDOW: usize = 16;
+
+/// `item` with the block's finality status under `finality`, when the item
+/// is a block object and there is a status.
+fn with_finality(item: serde_json::Value, status: Option<&serde_json::Value>) -> serde_json::Value {
+    match (item, status) {
+        (serde_json::Value::Object(mut fields), Some(status)) => {
+            fields.insert("finality".to_string(), status.clone());
+            serde_json::Value::Object(fields)
+        }
+        (item, _) => item,
+    }
+}
+
+/// The grade a finality status names, if any.
+fn grade_of(status: &serde_json::Value) -> Option<String> {
+    status
+        .get("grade")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
 
 /// What a subscription follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +134,30 @@ impl Feed {
     ) {
         let mut last = self.tip(&chain).await;
         let mut tick = tokio::time::interval(POLL);
+        let mut graded: std::collections::BTreeMap<u64, Option<String>> =
+            std::collections::BTreeMap::new();
         loop {
             tokio::select! {
                 () = sink.closed() => return,
                 _ = tick.tick() => {}
+            }
+            if self == Self::FinalizedHeads {
+                let watched: Vec<(u64, Option<String>)> =
+                    graded.iter().map(|(h, g)| (*h, g.clone())).collect();
+                for (height, sent) in watched {
+                    let status = chain.get_finality_status(height).await;
+                    let now = grade_of(&status);
+                    if now == sent {
+                        continue;
+                    }
+                    graded.insert(height, now);
+                    let Some(block) = chain.get_block(height).await else {
+                        continue;
+                    };
+                    if !self.send_block(&sink, block, to_json, Some(&status)).await {
+                        return;
+                    }
+                }
             }
             let tip = self.tip(&chain).await;
             if tip <= last {
@@ -120,20 +167,50 @@ impl Feed {
                 .saturating_add(1)
                 .max(tip.saturating_sub(MAX_BLOCKS_PER_TICK - 1));
             for height in from..=tip {
+                let status = if self == Self::FinalizedHeads {
+                    Some(chain.get_finality_status(height).await)
+                } else {
+                    None
+                };
                 let Some(block) = chain.get_block(height).await else {
                     break;
                 };
-                for item in self.items(block, to_json) {
-                    let Ok(raw) = serde_json::value::to_raw_value(&item) else {
-                        continue;
-                    };
-                    if sink.send(raw).await.is_err() {
-                        return;
+                if !self
+                    .send_block(&sink, block, to_json, status.as_ref())
+                    .await
+                {
+                    return;
+                }
+                if let Some(status) = &status {
+                    graded.insert(height, grade_of(status));
+                    while graded.len() > REGRADE_WINDOW {
+                        graded.pop_first();
                     }
                 }
                 last = height;
             }
         }
+    }
+
+    /// Send the notifications of `block`; `false` once the subscriber is
+    /// gone.
+    async fn send_block(
+        self,
+        sink: &jsonrpsee::SubscriptionSink,
+        block: Block,
+        to_json: fn(Block) -> serde_json::Value,
+        status: Option<&serde_json::Value>,
+    ) -> bool {
+        for item in self.items(block, to_json) {
+            let item = with_finality(item, status);
+            let Ok(raw) = serde_json::value::to_raw_value(&item) else {
+                continue;
+            };
+            if sink.send(raw).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -181,6 +258,29 @@ mod tests {
         assert_eq!(
             Feed::NewHeads.items(block, to_json),
             vec![serde_json::Value::Null]
+        );
+    }
+
+    #[test]
+    fn a_finalized_head_carries_its_finality_and_its_grade() {
+        let status = serde_json::json!({
+            "finality": "final",
+            "certificateDigest": "0x07",
+            "grade": "dual_family",
+        });
+        let head = with_finality(serde_json::json!({"number": "0x5"}), Some(&status));
+        assert_eq!(head["finality"]["grade"], "dual_family");
+        assert_eq!(head["number"], "0x5");
+        assert_eq!(grade_of(&status).as_deref(), Some("dual_family"));
+        assert_eq!(grade_of(&serde_json::json!({"grade": null})), None);
+        // A log item or a missing status passes through unchanged.
+        assert_eq!(
+            with_finality(serde_json::Value::Null, Some(&status)),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            with_finality(serde_json::json!({"a": 1}), None),
+            serde_json::json!({"a": 1})
         );
     }
 }

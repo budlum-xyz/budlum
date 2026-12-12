@@ -86,6 +86,52 @@ pub fn compile(source: &str, profile: IsaProfile) -> Result<Vec<u64>, CompileErr
 mod tests {
     use super::*;
 
+    /// A builtin called with the wrong number of arguments is an error from
+    /// the compiler, never a panic.
+    #[test]
+    fn a_builtin_with_the_wrong_arity_is_a_compile_error() {
+        for call in [
+            "poseidon(1)",
+            "poseidon()",
+            "poseidon(1, 2, 3)",
+            "msg::sender(1)",
+            "block::number(7)",
+            "verify_merkle_proof()",
+        ] {
+            let src = format!(
+                "contract Arity {{ pub fn main() {{ let x = {call}; constrain(x == x); }} }}"
+            );
+            let outcome = std::panic::catch_unwind(|| compile(&src, IsaProfile::Production));
+            assert!(
+                matches!(outcome, Ok(Err(_))),
+                "{call} must be refused without a panic"
+            );
+        }
+    }
+
+    /// Codegen refuses on its own what sema would also refuse, so a caller
+    /// that drives it directly cannot emit an unbalanced call or a layout one
+    /// declaration silently replaced.
+    #[test]
+    fn codegen_refuses_duplicates_and_a_user_call_of_the_wrong_arity() {
+        let generate = |src: &str| {
+            let contract = parser::Parser::new(src)
+                .and_then(|mut p| p.parse_contract())
+                .expect("parses");
+            codegen::Codegen::new().generate(&contract)
+        };
+        for src in [
+            "contract D { fn f(a: u64) -> u64 { return a; } fn f(a: u64) -> u64 { return a; } pub fn main() { constrain(1 == 1); } }",
+            "contract D { fn f(a: u64) -> u64 { return a; } pub fn main() { let x = f(1, 2); constrain(x == x); } }",
+            "contract D { struct P { x: u64, x: u64 } pub fn main() { constrain(1 == 1); } }",
+        ] {
+            assert!(
+                matches!(generate(src), Err(CompileError::CodegenError(_))),
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn witness_declaration_compiles_and_rejects_reassignment() {
         let src = r#"

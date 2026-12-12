@@ -1,18 +1,19 @@
-pub mod block_signature;
+pub mod authority_signature;
 pub mod budget;
 pub mod dag;
-pub mod filiz;
-pub mod handoff;
+pub mod epoch_seed;
+pub mod global_block;
+pub mod hash_chain_election;
+pub mod ldf;
 pub mod merkle_tree;
+pub mod notary;
 pub mod poa;
 pub mod poh;
 pub mod pos;
 pub mod pospace;
 pub mod pow;
-pub mod qc;
-pub mod registration;
 pub mod split_resolver;
-pub mod zk_verifier;
+pub mod universal_finality;
 use crate::core::block::Block;
 pub use dag::DagEngine;
 pub use poa::PoAEngine;
@@ -286,6 +287,11 @@ fn round_affordable_from_anchor(anchor_ms: u128, now_ms: u128) -> u64 {
 /// above this one (JSON), or gossip starts admitting blocks every validator
 /// then refuses.
 pub const MAX_BLOCK_SIZE: usize = 1_000_000;
+
+/// The most attestations (both lanes together) of the LDF certificate one
+/// block carries. The certificate is bounded by its wire size for this count,
+/// apart from [`MAX_BLOCK_SIZE`].
+pub const MAX_BLOCK_LDF_ATTESTATIONS: usize = 2_048;
 /// Largest single slashing-evidence entry a block may carry.
 ///
 /// Enforced where evidence is admitted (`submit_slashing_evidence`), where it
@@ -431,14 +437,66 @@ pub trait ConsensusEngine: Send + Sync {
     fn bls_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    /// An ML-DSA attestation from this node's validator key, or an error when
-    /// it holds none.
+    /// This node's lane signature over `msg` at checkpoint `height`, with
+    /// its lane member id, or an error when it holds no key for `lane`.
     ///
-    /// A finality precommit carries one so its checkpoint has a QC blob to be
-    /// finalized against; without it a certificate has the BLS half only, and
-    /// the checkpoint is not final.
-    fn pq_sign(&self, _ctx: &[u8], _msg: &[u8]) -> Result<Vec<u8>, String> {
-        Err("no PQ signing key on this node".into())
+    /// Lane A (the stake lane) signs with BPQS over SHAKE-256 inside the
+    /// precommit; lane B (the work lane committee) signs with LMS over
+    /// SHA-256 in its own attestation. Both halves make the LDF certificate.
+    fn lane_sign(
+        &self,
+        _lane: crate::consensus::ldf::sig::Lane,
+        _chain_id: u64,
+        _height: u64,
+        _msg: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
+        Err("no lane key on this node".into())
+    }
+    /// The work-lane member id of this node, when it holds a lane B key.
+    fn lane_b_member(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// The lane A member id of this node (its validator address), when it
+    /// holds validator keys.
+    fn lane_a_member(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Point this node's lane A signer at `key`, the key the active lane A
+    /// set holds for it, resuming above leaf `spent_through` of the chain's
+    /// leaf map. A signer already on that key is kept.
+    ///
+    /// # Errors
+    ///
+    /// The reason the node cannot sign for `key`.
+    fn sync_lane_a(
+        &self,
+        _key: &crate::consensus::ldf::sig::LaneKey,
+        _spent_through: Option<u32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// The lane A key this node would hand over to for the era starting at
+    /// chain epoch `era_start`, for the operator's handover notice.
+    fn lane_a_handover_key(
+        &self,
+        _chain_id: u64,
+        _era_start: u64,
+    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        None
+    }
+    /// Sign `tx` with this node's validator account key. The node signs the
+    /// lane evidence it records with it.
+    fn sign_transaction(
+        &self,
+        _tx: &mut crate::core::transaction::Transaction,
+    ) -> Result<(), String> {
+        Err("no account key on this node".into())
+    }
+    /// The HCLE reveal that opens this node's work-lane chain head `head`,
+    /// for a lock it leads. `None` when the node holds no work-lane chain or
+    /// `head` is not a link of it.
+    fn lane_b_hcle_reveal(&self, _head: &[u8; 32]) -> Option<[u8; 32]> {
+        None
     }
     fn validate_timestamp(
         &self,
@@ -484,6 +542,42 @@ pub trait ConsensusEngine: Send + Sync {
                 block.transactions.len()
             )));
         }
+        // Every transaction honours the per-transaction ceiling the gossip
+        // and RPC doors enforce (`MAX_TX_BYTES` over the protobuf encoding).
+        // The whole-block JSON cap below does not: one transaction could
+        // take most of the block and still pass it.
+        for tx in &block.transactions {
+            crate::network::protocol::NetworkMessage::validate_tx_size(tx).map_err(|e| {
+                ConsensusError(format!(
+                    "Block carries a transaction over MAX_TX_BYTES ({}): {e:?}",
+                    crate::consensus::budget::MAX_TX_BYTES
+                ))
+            })?;
+        }
+        // The LDF certificate the block carries is bounded on its own (its
+        // wire size, by the attestation count), not against the
+        // transactions: a large lane A set must not crowd them out or make
+        // a block unbuildable.
+        let without_certificate;
+        let block = if let Some(cert) = &block.ldf_certificate {
+            let wire = cert.to_wire().map_err(|e| {
+                ConsensusError(format!("Failed to encode the block's LDF certificate: {e}"))
+            })?;
+            let limit =
+                crate::consensus::ldf::wire::ldf_certificate_max_bytes(MAX_BLOCK_LDF_ATTESTATIONS);
+            if wire.len() > limit {
+                return Err(ConsensusError(format!(
+                    "LDF certificate too large. Max: {limit} bytes, Got: {} bytes",
+                    wire.len()
+                )));
+            }
+            let mut b = block.clone();
+            b.ldf_certificate = None;
+            without_certificate = b;
+            &without_certificate
+        } else {
+            block
+        };
         // A silent empty serialization would let an oversized block pass
         // This size check. Surface the error instead of defaulting to empty.
         let serialized = serde_json::to_vec(block).map_err(|e| {
@@ -596,6 +690,32 @@ pub trait ConsensusEngine: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_carrying_a_transaction_over_the_ceiling_is_refused() {
+        let engine = crate::consensus::pow::PoWEngine::new(0);
+        let tx = |len: usize| {
+            crate::core::transaction::Transaction::new_with_chain_id(
+                crate::core::address::Address::from([1u8; 32]),
+                crate::core::address::Address::zero(),
+                1,
+                0,
+                0,
+                vec![0u8; len],
+                45262,
+                crate::core::transaction::TransactionType::Transfer,
+            )
+        };
+        let small = Block::new(1, "0".repeat(64), vec![tx(64)]);
+        engine
+            .validate_block_size(&small)
+            .expect("a block of small transactions passes");
+        let heavy = Block::new(1, "0".repeat(64), vec![tx(budget::MAX_TX_BYTES + 1)]);
+        let refused = engine
+            .validate_block_size(&heavy)
+            .expect_err("one transaction over MAX_TX_BYTES must refuse the block");
+        assert!(refused.0.contains("MAX_TX_BYTES"), "{}", refused.0);
+    }
 
     /// A claim is priced from the parent's stamp, which every node reads the
     /// same way, and the ladder still walks in real time.

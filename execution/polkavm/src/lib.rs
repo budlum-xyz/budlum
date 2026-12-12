@@ -39,6 +39,8 @@ pub const MAX_POLKAVM_BLOB_BYTES: usize = 1024 * 1024;
 
 /// RV32EM register count (`a0..a5`, `s0..s1`, `t0..t2`, `ra`, `sp`).
 const REG_COUNT: usize = 16;
+const MAX_DISPATCHES: usize = 256;
+const MAX_INSNS_PER_ENTRY: usize = 16_384;
 
 /// Deterministic RV32EM + `seal_*` (`ink!` / `pallet-revive`) instruction set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +131,21 @@ pub fn decode_polkavm_blob(raw: &[u8]) -> Result<PolkaVmProgram, EeRefusal> {
     }
     let prog: PolkaVmProgram = serde_json::from_slice(raw.get(4..).unwrap_or_default())
         .map_err(|e| ee_bad_code(format!("corrupt PolkaVM blob: {e}")))?;
-    for d in &prog.dispatches {
+    if prog.constructor.len() > MAX_INSNS_PER_ENTRY || prog.dispatches.len() > MAX_DISPATCHES {
+        return Err(ee_bad_code("PolkaVM program exceeds entry bounds".into()));
+    }
+    for (idx, d) in prog.dispatches.iter().enumerate() {
+        if d.insns.len() > MAX_INSNS_PER_ENTRY {
+            return Err(ee_bad_code(
+                "PolkaVM dispatch exceeds instruction bound".into(),
+            ));
+        }
+        if prog.dispatches[(idx + 1)..]
+            .iter()
+            .any(|other| other.selector == d.selector)
+        {
+            return Err(ee_bad_code("duplicate PolkaVM 4-byte selector".into()));
+        }
         for ins in &d.insns {
             if !regs_in_range(ins) {
                 return Err(ee_bad_code("PolkaVM register >= 16".into()));
@@ -274,8 +290,10 @@ fn run_rv32em(
             PolkaVmInsn::SealSetStorageU32 { slot, rs } => {
                 let val = regs.get(rs as usize).copied().unwrap_or(0).to_le_bytes();
                 let sk = stor_key(scope.contract, &slot);
-                if host.write(scope.ns, &sk, Some(&val)).is_err() {
-                    return Err(b"SEAL_STORAGE_ERR");
+                match host.write(scope.ns, &sk, Some(&val)) {
+                    Ok(()) => {}
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+                    Err(_) => return Err(b"SEAL_STORAGE_ERR"),
                 }
             }
             PolkaVmInsn::SealGetStorageU32 { rd, slot } => {
@@ -297,20 +315,25 @@ fn run_rv32em(
             }
             PolkaVmInsn::SealDepositEvent { topic, rs } => {
                 let val = regs.get(rs as usize).copied().unwrap_or(0).to_le_bytes();
-                let _ = host.emit_log(EeLog {
+                match host.emit_log(EeLog {
                     emitter: EeIdentity {
                         ee: EeId::POLKAVM,
                         id: scope.contract.to_vec(),
                     },
                     topics: vec![topic.to_vec()],
                     data: val.to_vec(),
-                });
+                }) {
+                    Ok(()) => {}
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+                    Err(_) => return Err(b"SEAL_LOG_ERR"),
+                }
             }
             PolkaVmInsn::RequireOwner => {
-                let owner = host
-                    .read(scope.ns, &owner_key(scope.contract))
-                    .ok()
-                    .flatten();
+                let owner = match host.read(scope.ns, &owner_key(scope.contract)) {
+                    Ok(v) => v,
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+                    Err(_) => return Err(b"SEAL_OWNER_READ_ERR"),
+                };
                 if owner.as_deref() != Some(scope.caller.as_slice()) {
                     return Err(b"CALLER_NOT_OWNER");
                 }
@@ -442,7 +465,8 @@ impl ExecutionEnvironment for PolkaVmWorker {
                 .is_err()
                 || host.write(&ns, &owner_key(&addr), Some(&caller32)).is_err()
             {
-                let _ = host.checkpoint_rollback(cp);
+                host.checkpoint_rollback(cp)
+                    .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                 return Ok(ee_reverted(b"code write err".to_vec(), gas_used));
             }
             let scope = PvmScope {
@@ -454,27 +478,40 @@ impl ExecutionEnvironment for PolkaVmWorker {
             match run_rv32em(&scope, &prog.constructor, &[], &mut gas_used, host) {
                 Ok(_) => {
                     if host.checkpoint_commit(cp).is_err() {
-                        let _ = host.checkpoint_rollback(cp);
+                        host.checkpoint_rollback(cp)
+                            .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                         return Ok(ee_reverted(b"checkpoint commit err".to_vec(), gas_used));
                     }
                     Ok(ee_success(addr.to_vec(), gas_used))
                 }
                 Err(b"OUT_OF_GAS") => {
-                    let _ = host.checkpoint_rollback(cp);
+                    host.checkpoint_rollback(cp)
+                        .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                     Ok(ee_out_of_gas(call.gas_limit))
                 }
                 Err(r) => {
-                    let _ = host.checkpoint_rollback(cp);
+                    host.checkpoint_rollback(cp)
+                        .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                     Ok(ee_reverted(r.to_vec(), gas_used))
                 }
             }
         } else {
             let Ok(target32) = <[u8; 32]>::try_from(call.target.id.as_slice()) else {
-                return Ok(ee_reverted(b"PolkaVM target must be 32 bytes".to_vec(), 0));
+                return Ok(ee_reverted(
+                    b"PolkaVM target must be 32 bytes".to_vec(),
+                    gas_used,
+                ));
             };
             let Ok(Some(blob)) = host.read(&ns, &code_key(&target32)) else {
                 return Ok(ee_reverted(b"PolkaVM contract missing".to_vec(), gas_used));
             };
+            let load_gas = u64::try_from(blob.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(load_gas);
+            if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+                return Ok(ee_out_of_gas(call.gas_limit));
+            }
             let Ok(prog) = decode_polkavm_blob(&blob) else {
                 return Ok(ee_reverted(b"corrupt PolkaVM blob".to_vec(), gas_used));
             };
@@ -499,17 +536,20 @@ impl ExecutionEnvironment for PolkaVmWorker {
             match run_rv32em(&scope, &disp.insns, args_tail, &mut gas_used, host) {
                 Ok(out) => {
                     if host.checkpoint_commit(cp).is_err() {
-                        let _ = host.checkpoint_rollback(cp);
+                        host.checkpoint_rollback(cp)
+                            .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                         return Ok(ee_reverted(b"checkpoint commit err".to_vec(), gas_used));
                     }
                     Ok(ee_success(out, gas_used))
                 }
                 Err(b"OUT_OF_GAS") => {
-                    let _ = host.checkpoint_rollback(cp);
+                    host.checkpoint_rollback(cp)
+                        .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                     Ok(ee_out_of_gas(call.gas_limit))
                 }
                 Err(r) => {
-                    let _ = host.checkpoint_rollback(cp);
+                    host.checkpoint_rollback(cp)
+                        .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
                     Ok(ee_reverted(r.to_vec(), gas_used))
                 }
             }
@@ -1100,5 +1140,115 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert!(ok.gas_used >= expected_base);
+    }
+
+    #[test]
+    fn polkavm_call_meters_loaded_blob_bytes() {
+        let mut worker = PolkaVmWorker::with_activation_height(Some(0));
+        let prog = PolkaVmProgram {
+            constructor: Vec::new(),
+            dispatches: vec![PolkaVmDispatch {
+                selector: [1, 2, 3, 4],
+                insns: vec![PolkaVmInsn::LoadImm { rd: 0, imm: 7 }; 40],
+            }],
+        };
+        let Ok(blob) = encode_polkavm_blob(&prog) else {
+            panic!("blob");
+        };
+        let expected_load = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::POLKAVM, vec![0x88; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(dep) = worker.execute(
+            &ctx_open(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xD1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::POLKAVM, dep.output) else {
+            panic!("target");
+        };
+
+        let Ok(low_call) = worker.execute(
+            &ctx_open(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: BudAmount(0),
+                input: vec![1, 2, 3, 4],
+                gas_limit: expected_load - 1,
+                depth: 0,
+                tx_hash: [0xD2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low call");
+        };
+        assert_eq!(
+            low_call.status,
+            OutcomeStatus::OutOfGas,
+            "PolkaVM Call must meter stored contract reload bytes"
+        );
+    }
+
+    #[test]
+    fn polkavm_rejects_duplicate_selectors_and_reports_charged_base_gas_on_bad_target() {
+        let dup_prog = PolkaVmProgram {
+            constructor: Vec::new(),
+            dispatches: vec![
+                PolkaVmDispatch {
+                    selector: [1, 2, 3, 4],
+                    insns: vec![PolkaVmInsn::LoadImm { rd: 0, imm: 1 }],
+                },
+                PolkaVmDispatch {
+                    selector: [1, 2, 3, 4],
+                    insns: vec![PolkaVmInsn::LoadImm { rd: 0, imm: 2 }],
+                },
+            ],
+        };
+        let blob = encode_polkavm_blob(&dup_prog).unwrap();
+        assert!(
+            decode_polkavm_blob(&blob).is_err(),
+            "duplicate 4-byte ink! selectors must be refused"
+        );
+
+        let mut worker = PolkaVmWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(500_000);
+        let caller = EeIdentity::new(EeId::POLKAVM, vec![0xAA; 32]).unwrap();
+        let short_target = EeIdentity::new(EeId::POLKAVM, vec![0xBB; 20]).unwrap();
+        let out = worker
+            .execute(
+                &ctx_open(),
+                &EeCall {
+                    kind: EeCallKind::Call,
+                    caller,
+                    target: short_target,
+                    value: BudAmount(0),
+                    input: vec![1, 2, 3, 4],
+                    gas_limit: 50_000,
+                    depth: 0,
+                    tx_hash: [0xD1; 32],
+                },
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(out.status, OutcomeStatus::Revert);
+        assert_eq!(
+            out.gas_used, host.gas_charged,
+            "reverted call after base charge must report exact gas charged on host"
+        );
     }
 }

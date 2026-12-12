@@ -50,7 +50,7 @@ pub use charter::{
     CanonicalCodeHashes, CharterStatus, CodeProof, DataPolicy, DomainCharter, HomeCodeStateProof,
 };
 pub use family::{profile_for, AssetKind, FamilyProfile, HomeVmFamily};
-pub use ids::{AssetClassId, AssetId, DepartureId, DependencyId, HomeIdentity};
+pub use ids::{validate_caip19, AssetClassId, AssetId, DepartureId, DependencyId, HomeIdentity};
 pub use metrics::{DomainMetrics, ObjectLayerMetrics, Ring, Series};
 pub use registry::{
     ChallengeRecord, HomeSliceProof, Location, ObjectLayerParams, ObjectLayerRegistry, Refusal,

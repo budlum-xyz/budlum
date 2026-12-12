@@ -1,8 +1,9 @@
-pub mod address_v3;
-pub mod composite;
+pub mod auth_policy;
+pub mod authority;
 pub mod ctx;
 pub mod domain_tags;
 pub mod facts;
+pub mod hmac;
 pub mod hpke;
 pub mod key_derivation;
 pub mod key_file;
@@ -13,6 +14,7 @@ pub mod pq;
 pub mod primitives;
 pub mod scheme;
 pub mod secp256k1_recover;
+pub mod service_key;
 pub mod signer;
 pub mod tls;
 

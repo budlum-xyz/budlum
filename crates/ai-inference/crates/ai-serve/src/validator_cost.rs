@@ -143,8 +143,8 @@ pub const fn one_year_storage_cost_usd_per_tb(p: HardwarePricelist) -> f64 {
 
 /// Custody cost of `bytes` held on NVMe, as an upper bound: the one-time
 /// capital of those bytes, not amortized over time.
-#[must_use]
-pub const fn nvme_custody_usd(bytes: u64, p: HardwarePricelist) -> f64 {
+#[cfg(test)]
+const fn nvme_custody_usd(bytes: u64, p: HardwarePricelist) -> f64 {
     (bytes as f64 / (1u64 << 30) as f64) * p.dollar_per_gib_nvme
 }
 

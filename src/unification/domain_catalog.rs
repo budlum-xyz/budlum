@@ -8,7 +8,6 @@
 //! referenced across `src/unification/` (`output_composer`, `payment_router`,
 //! `storage_fabric`).
 
-use crate::domain::storage_params::StorageDomainParams;
 use crate::domain::types::{ConsensusKind, DomainId, Hash32};
 use crate::object_layer::family::HomeVmFamily;
 use crate::unification::{
@@ -25,6 +24,20 @@ const _: () = assert!(MAX_UNIVERSAL_DOMAINS == crate::domain::registry::MAX_REGI
 
 /// Maximum capabilities declared by a single domain record.
 pub const MAX_DOMAIN_CAPABILITIES: usize = 16;
+
+/// The execution environment a registered domain exposes through its active
+/// object-layer charter. Derived from on-chain state, never self-declared: a
+/// domain whose charter is retired loses its execution environment in the same
+/// block, exactly like its `ObjectLayerCustody` capability.
+#[must_use]
+pub const fn execution_env_for_family(family: HomeVmFamily) -> EeId {
+    match family {
+        HomeVmFamily::Evm => EeId::EVM,
+        HomeVmFamily::CosmWasm => EeId::WASM,
+        HomeVmFamily::Svm => EeId::SVM,
+        HomeVmFamily::Move => EeId::MOVE,
+    }
+}
 
 /// Capabilities a registered domain offers to Budlum's unification fabric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -228,7 +241,7 @@ impl UniversalDomainCatalog {
                 name: format!("Domain-{}", domain.id),
                 caip2_reference,
                 consensus_kind: domain.kind.clone(),
-                execution_env_id: None,
+                execution_env_id: active_charter.map(|c| execution_env_for_family(c.vm_family).0),
                 object_layer_family: active_charter.map(|c| c.vm_family),
                 native_symbol: if domain.id == 0 {
                     "BUD".to_string()
@@ -244,6 +257,16 @@ impl UniversalDomainCatalog {
 
         // 2. Registered external intake domains (live on-chain external adapters).
         for (key, entry) in &state.settlement.external_intake.entries {
+            let intake_network = entry.golden.network.as_str();
+            if state
+                .settlement
+                .domains
+                .domain_id_by_caip2(intake_network)
+                .is_some()
+                || catalog.by_caip2.contains_key(intake_network)
+            {
+                continue;
+            }
             let mut candidate =
                 u32::from_le_bytes([key.0[0], key.0[1], key.0[2], key.0[3]]) | 0x8000_0000;
             while catalog.domains.contains_key(&candidate) {
@@ -279,6 +302,44 @@ impl UniversalDomainCatalog {
                 domain_id: candidate,
                 name: format!("External-{network}"),
                 caip2_reference,
+                consensus_kind: ConsensusKind::Bft,
+                execution_env_id: None,
+                object_layer_family: None,
+                native_symbol: "EXT".to_string(),
+                native_decimals: 8,
+                preserves_inner_rules: true,
+                capabilities,
+            };
+            let _ = catalog.register_domain(record);
+        }
+
+        // 3. Rollups settling on a registered parent: output composition only
+        //    once a row has both its finality and its data availability.
+        for (key, rollup) in &state.settlement.external_intake.rollup_domains {
+            let mut candidate =
+                u32::from_le_bytes([key.0[0], key.0[1], key.0[2], key.0[3]]) | 0x8000_0000;
+            while catalog.domains.contains_key(&candidate) {
+                candidate = candidate.wrapping_add(1) | 0x8000_0000;
+            }
+            let mut capabilities = BTreeSet::new();
+            if state.bridge_state.has_asset_for_domain(candidate) {
+                capabilities.insert(DomainCapability::UniversalPayment);
+                capabilities.insert(DomainCapability::CrossDomainLiquidation);
+            }
+            if rollup
+                .latest_row()
+                .is_some_and(|row| row.both_established())
+            {
+                capabilities.insert(DomainCapability::OutputComposition);
+            }
+            let network = rollup.spec.rollup_network.as_str();
+            let record = UniversalDomainRecord {
+                domain_id: candidate,
+                name: format!("Rollup-{network}"),
+                caip2_reference: format!(
+                    "rollup:{network}:{}",
+                    hex::encode(key.0.get(..6).unwrap_or(&key.0))
+                ),
                 consensus_kind: ConsensusKind::Bft,
                 execution_env_id: None,
                 object_layer_family: None,
@@ -489,9 +550,9 @@ impl UniversalDomainCatalog {
             },
             PresetSpec {
                 domain_id: 14,
-                name: "B.U.D. 3.0 Storage",
-                caip2: "bud-storage:v3",
-                consensus: ConsensusKind::StorageAttestation(StorageDomainParams::default()),
+                name: "Broad Universal Database",
+                caip2: "bud:data",
+                consensus: ConsensusKind::PoS,
                 ee: None,
                 uol: None,
                 symbol: "BUD",
@@ -779,7 +840,7 @@ mod tests {
         let catalog = UniversalDomainCatalog::with_canonical_ecosystems();
         assert_eq!(catalog.len(), 19);
         assert!(catalog.get_by_caip2("eip155:1").is_some());
-        assert!(catalog.get_by_caip2("bud-storage:v3").is_some());
+        assert!(catalog.get_by_caip2("bud:data").is_some());
         assert!(catalog.get_by_caip2("storage:ipfs").is_some());
         assert!(catalog.get_by_caip2("storage:arweave").is_some());
         assert!(
@@ -938,6 +999,12 @@ mod tests {
             .capabilities
             .contains(&DomainCapability::ObjectLayerCustody));
         assert_eq!(rec3.caip2_reference, "eip155:777");
+        assert_eq!(
+            rec3.execution_env_id,
+            Some(EeId::EVM.0),
+            "an active EVM charter is the domain's execution environment"
+        );
+        assert_eq!(rec3.execution_env(), Some(EeId::EVM));
 
         state
             .settlement
@@ -951,6 +1018,18 @@ mod tests {
         assert!(!rec4
             .capabilities
             .contains(&DomainCapability::ObjectLayerCustody));
+        assert_eq!(
+            rec4.execution_env_id, None,
+            "a retired charter takes the execution environment with it"
+        );
+    }
+
+    #[test]
+    fn every_charter_family_maps_to_its_native_execution_environment() {
+        assert_eq!(execution_env_for_family(HomeVmFamily::Evm), EeId::EVM);
+        assert_eq!(execution_env_for_family(HomeVmFamily::CosmWasm), EeId::WASM);
+        assert_eq!(execution_env_for_family(HomeVmFamily::Svm), EeId::SVM);
+        assert_eq!(execution_env_for_family(HomeVmFamily::Move), EeId::MOVE);
     }
     #[test]
     fn single_merkle_proof_verifies_registered_domain_and_rejects_tampered_record() {

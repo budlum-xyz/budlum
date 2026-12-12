@@ -1,15 +1,14 @@
-//! No legacy storage: B.U.D. 3.0 is the single storage system.
+//! No legacy storage: B.U.D. is the single storage system.
 //!
-//! The identifiers and paths of the removed systems (B.U.D. 1.0/2.0, the
-//! deal economy, the second 3.0 implementation under `bud/`, the Bitswap
-//! content node under `budzero/bud-node/`) must not appear in the tree.
+//! The identifiers and paths of the removed systems (the device-held and
+//! held-body storage models, the deal economy, the duplicate implementation
+//! that once lived in a top-level `bud/` directory, the Bitswap content node
+//! under `budzero/bud-node/`) must not appear in the tree.
 //!
-//! The legacy removal is landing incrementally. Files that still carry a
-//! legacy identifier are listed in `.github/no-legacy-storage-baseline.txt`.
-//! The baseline is a ratchet: a file outside it fails, and a listed file that
-//! no longer carries an identifier also fails until its line is removed, so
-//! the list only shrinks. When the last line leaves the baseline, the gate
-//! passes with an empty baseline and the removal is complete.
+//! The removal is complete: `.github/no-legacy-storage-baseline.txt` is
+//! empty. The baseline stays a ratchet so the gate can never be loosened
+//! quietly: a file outside it fails, and a listed file that no longer carries
+//! an identifier also fails until its line is removed.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -49,9 +48,14 @@ const IDENTIFIERS: &[&str] = &[
     "bud_storageOpenDeal",
     "bud_storageRegisterManifest",
     "bud_storageQrFeedPreview",
+    // The removed storage role (`RoleId(5)` is retired, never reissued).
+    "STORAGE_OPERATOR",
+    "bond_storage_operator",
+    "register_storage_operator",
 ];
 
-/// Forbidden paths.
+/// Forbidden paths, each anchored at the repository root (`root.join`), so the
+/// banned top-level `bud/` never matches the live module under `src/bud/`.
 const PATHS: &[&str] = &[
     "bud/",
     "budzero/bud-node/",
@@ -163,7 +167,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     if !new.is_empty() {
         return Err(format!(
             "FAIL: legacy storage identifiers outside the removal baseline:\n{new}\n  \
-             B.U.D. 3.0 is the single storage system; remove the legacy code."
+             B.U.D. is the single storage system; remove the legacy code."
         ));
     }
     if !stale.is_empty() {
@@ -193,7 +197,7 @@ pub fn self_test() -> Result<String, String> {
             }
             std::fs::write(&p, body).map_err(|e| e.to_string())
         };
-        put("src/clean.rs", "// B.U.D. 3.0 only.\n")?;
+        put("src/clean.rs", "// B.U.D. only.\n")?;
         put(BASELINE, "# legacy\n")?;
         run(&dir).map_err(|e| format!("canary: a clean tree failed: {e}"))?;
         put("src/bad.rs", "// uses ContentManifest today\n")?;

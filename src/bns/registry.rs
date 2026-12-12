@@ -3,13 +3,13 @@ use crate::bns::types::{
     BnsAbsenceProof, BnsError, BnsMerkleBranch, BnsOccupiedSlot, BnsResolved, BnsStateProof,
     NameRecord, NameStatus, SubdomainRecord,
 };
+use crate::bud::content_ref::ContentRef;
 use crate::core::address::Address;
 use crate::registry::params::{
     BNS_BASE_COST_MAX_STEP_FACTOR, GRACE_PERIOD, MAX_BNS_BASE_COST, MAX_DURATION,
     MAX_NAMES_PER_OWNER, MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES,
     MIN_BNS_BASE_COST, MIN_DURATION, RESERVED_LABELS,
 };
-use crate::storage::bud3::content_ref::ContentRef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +30,16 @@ pub const BNS_PRIMARY_SELLERS: &[Address] = &[Address([0xB2; 32])];
 #[must_use]
 fn grace_end_of(record: &NameRecord) -> u64 {
     record.expires_at.saturating_add(GRACE_PERIOD)
+}
+
+/// Overflow-safe grace expiry predicate: a record whose `expires_at + GRACE_PERIOD`
+/// exceeds `u64::MAX` has NOT left its grace window at any reachable `u64` epoch.
+#[must_use]
+const fn is_past_grace(record: &NameRecord, current_epoch: u64) -> bool {
+    match record.expires_at.checked_add(GRACE_PERIOD) {
+        Some(end) => current_epoch >= end,
+        None => false,
+    }
 }
 
 fn default_max_names() -> usize {
@@ -315,7 +325,7 @@ impl BnsRegistry {
         let Some(record) = self.names.get(name) else {
             return Ok(());
         };
-        if current_epoch < grace_end_of(record) {
+        if !is_past_grace(record, current_epoch) {
             return Err(BnsError::NameTaken);
         }
         self.remove_record(name);
@@ -338,18 +348,23 @@ impl BnsRegistry {
             .collect();
         let mut removed = 0;
         for (grace_end, name) in due {
-            if self
-                .names
-                .get(&name)
-                .is_some_and(|record| grace_end_of(record) == grace_end)
-            {
+            let expired_match = self.names.get(&name).is_some_and(|record| {
+                grace_end_of(record) == grace_end && is_past_grace(record, current_epoch)
+            });
+            if expired_match {
                 if let Some(record) = self.names.remove(&name) {
                     self.clear_primary_names_for_record(&name, &record);
                 }
                 self.name_tree.touch(&name);
                 removed += 1;
+                self.expired_by_grace_end.remove(&(grace_end, name));
+            } else if !self
+                .names
+                .get(&name)
+                .is_some_and(|record| grace_end_of(record) == grace_end)
+            {
+                self.expired_by_grace_end.remove(&(grace_end, name));
             }
-            self.expired_by_grace_end.remove(&(grace_end, name));
         }
         removed
     }
@@ -406,9 +421,7 @@ impl BnsRegistry {
     pub fn active_name_count_for_owner(&self, owner: &Address, current_epoch: u64) -> usize {
         self.names
             .values()
-            .filter(|r| {
-                &r.owner == owner && current_epoch < r.expires_at.saturating_add(Self::GRACE_PERIOD)
-            })
+            .filter(|r| &r.owner == owner && !is_past_grace(r, current_epoch))
             .count()
     }
 
@@ -516,7 +529,7 @@ impl BnsRegistry {
         }
         match self.names.get(name) {
             None => true,
-            Some(record) => current_epoch >= record.expires_at.saturating_add(Self::GRACE_PERIOD),
+            Some(record) => is_past_grace(record, current_epoch),
         }
     }
 
@@ -535,7 +548,7 @@ impl BnsRegistry {
         let rec = self.names.get(name)?;
         if current_epoch < rec.expires_at {
             Some(NameStatus::Active)
-        } else if current_epoch < rec.expires_at.saturating_add(Self::GRACE_PERIOD) {
+        } else if !is_past_grace(rec, current_epoch) {
             Some(NameStatus::Grace)
         } else {
             Some(NameStatus::Expired)
@@ -545,9 +558,9 @@ impl BnsRegistry {
     /// Whether `owner` may renew `name` at `current_epoch` (either `Active` or inside `Grace`).
     #[must_use]
     pub fn is_renewable_by(&self, name: &str, owner: &Address, current_epoch: u64) -> bool {
-        self.names.get(name).is_some_and(|rec| {
-            &rec.owner == owner && current_epoch < rec.expires_at.saturating_add(Self::GRACE_PERIOD)
-        })
+        self.names
+            .get(name)
+            .is_some_and(|rec| &rec.owner == owner && !is_past_grace(rec, current_epoch))
     }
 
     pub fn calculate_cost(&self, name: &str, duration: u64) -> u64 {
@@ -611,15 +624,15 @@ impl BnsRegistry {
         if !Self::is_valid_duration(duration) {
             return Err(BnsError::InvalidDuration);
         }
-        let replacing_same_owner_in_grace = self.names.get(&name).is_some_and(|r| {
-            r.owner == owner && current_epoch < r.expires_at.saturating_add(Self::GRACE_PERIOD)
-        });
+        let replacing_same_owner_in_grace = self
+            .names
+            .get(&name)
+            .is_some_and(|r| r.owner == owner && !is_past_grace(r, current_epoch));
         if let Some(record) = self.names.get(&name) {
             if record.expires_at > current_epoch {
                 return Err(BnsError::NameTaken);
             }
-            let grace_until = record.expires_at.saturating_add(Self::GRACE_PERIOD);
-            if current_epoch < grace_until && record.owner != owner {
+            if !is_past_grace(record, current_epoch) && record.owner != owner {
                 return Err(BnsError::NameTaken);
             }
         }
@@ -645,10 +658,14 @@ impl BnsRegistry {
         // first. The index answers the same question - which name's grace
         // window closed earliest - in the time it takes to look at the head.
         if self.names.len() >= self.max_names && !self.names.contains_key(&name) {
+            // The expiry index is sorted ascending by grace end, so checking the
+            // head entry is O(1) and uses the same `grace_end <= current_epoch`
+            // boundary as `reclaim_expired` and `prune_expired`.
             let Some((_, expired_key)) = self
                 .expired_by_grace_end
                 .iter()
-                .find(|(grace_end, _)| *grace_end < current_epoch)
+                .next()
+                .filter(|(grace_end, _)| *grace_end <= current_epoch)
             else {
                 return Err(BnsError::NameTaken);
             };
@@ -683,26 +700,30 @@ impl BnsRegistry {
         if !Self::is_valid_duration(duration) {
             return Err(BnsError::InvalidDuration);
         }
+        // Every check reads; only a renewal that passes them touches the tree.
+        let new_expires_at = {
+            let record = self.names.get(name).ok_or(BnsError::InvalidName)?;
+            if &record.owner != caller {
+                return Err(BnsError::NotOwner);
+            }
+            if is_past_grace(record, current_epoch) {
+                return Err(BnsError::Expired);
+            }
+            let base_epoch = record.expires_at.max(current_epoch);
+            let new_expires_at = base_epoch
+                .checked_add(duration)
+                .ok_or(BnsError::InvalidDuration)?;
+            new_expires_at
+                .checked_add(Self::GRACE_PERIOD)
+                .ok_or(BnsError::InvalidDuration)?;
+            if new_expires_at.saturating_sub(current_epoch) > MAX_DURATION {
+                return Err(BnsError::InvalidDuration);
+            }
+            new_expires_at
+        };
         let record = Self::slot_mut(&mut self.names, &mut self.name_tree, name)
             .ok_or(BnsError::InvalidName)?;
-        if &record.owner != caller {
-            return Err(BnsError::NotOwner);
-        }
-        let grace_expires_at = record.expires_at.saturating_add(Self::GRACE_PERIOD);
-        if current_epoch >= grace_expires_at {
-            return Err(BnsError::Expired);
-        }
-        let base_epoch = record.expires_at.max(current_epoch);
-        let new_expires_at = base_epoch
-            .checked_add(duration)
-            .ok_or(BnsError::InvalidDuration)?;
-        new_expires_at
-            .checked_add(Self::GRACE_PERIOD)
-            .ok_or(BnsError::InvalidDuration)?;
-        if new_expires_at.saturating_sub(current_epoch) > MAX_DURATION {
-            return Err(BnsError::InvalidDuration);
-        }
-        // B13: the index carries the grace end, so a renewal must move both the
+        // The index carries the grace end, so a renewal must move both the
         // record and its row. Writing `record.expires_at` here directly was how
         // a renewed name kept an index entry pointing at the old epoch.
         let old_grace_end = grace_end_of(record);
@@ -826,20 +847,23 @@ impl BnsRegistry {
         if owner == Address::zero() || !Self::is_valid_sub_label(&sub_label) {
             return Err(BnsError::InvalidName);
         }
+        {
+            let parent = self.names.get(parent_name).ok_or(BnsError::InvalidName)?;
+            if &parent.owner != caller {
+                return Err(BnsError::NotOwner);
+            }
+            if parent.expires_at <= current_epoch {
+                return Err(BnsError::Expired);
+            }
+            if parent.subdomains.contains_key(&sub_label) {
+                return Err(BnsError::NameTaken);
+            }
+            if parent.subdomains.len() >= Self::MAX_SUBDOMAINS_PER_NAME {
+                return Err(BnsError::InvalidName);
+            }
+        }
         let parent = Self::slot_mut(&mut self.names, &mut self.name_tree, parent_name)
             .ok_or(BnsError::InvalidName)?;
-        if &parent.owner != caller {
-            return Err(BnsError::NotOwner);
-        }
-        if parent.expires_at <= current_epoch {
-            return Err(BnsError::Expired);
-        }
-        if parent.subdomains.contains_key(&sub_label) {
-            return Err(BnsError::NameTaken);
-        }
-        if parent.subdomains.len() >= Self::MAX_SUBDOMAINS_PER_NAME {
-            return Err(BnsError::InvalidName);
-        }
         parent
             .subdomains
             .insert(sub_label, SubdomainRecord::owned_by(owner));
@@ -852,7 +876,7 @@ impl BnsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::bns::bud3::BnsBud3Error`] if `sub_label` or
+    /// Returns [`crate::bns::bud::BnsBudError`] if `sub_label` or
     /// `parent_name` is invalid or unknown, the parent is expired, `caller`
     /// does not own the subdomain, or `content` fails the object registry
     /// check.
@@ -861,31 +885,43 @@ impl BnsRegistry {
         parent_name: &str,
         sub_label: &str,
         caller: &Address,
-        bud3: &crate::storage::bud3::registry::Bud3Registry,
+        bud: &crate::bud::registry::BudRegistry,
         content: Option<ContentRef>,
         current_epoch: u64,
-    ) -> Result<(), crate::bns::bud3::BnsBud3Error> {
-        use crate::bns::bud3::BnsBud3Error;
+    ) -> Result<(), crate::bns::bud::BnsBudError> {
+        use crate::bns::bud::BnsBudError;
 
         if !Self::is_valid_sub_label(sub_label) {
-            return Err(BnsBud3Error::Bns(BnsError::InvalidName));
+            return Err(BnsBudError::Bns(BnsError::InvalidName));
         }
+        // Every check reads; only a write that passes them touches the tree.
+        {
+            let parent = self
+                .names
+                .get(parent_name)
+                .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
+            if parent.expires_at <= current_epoch {
+                return Err(BnsBudError::Bns(BnsError::Expired));
+            }
+            let record = parent
+                .subdomains
+                .get(sub_label)
+                .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
+            if &record.owner != caller {
+                return Err(BnsBudError::Bns(BnsError::NotOwner));
+            }
+        }
+        let validated = match content {
+            None => None,
+            Some(cref) => Some(crate::bns::bud::checked_content_ref(bud, cref)?),
+        };
         let parent = Self::slot_mut(&mut self.names, &mut self.name_tree, parent_name)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
-        if parent.expires_at <= current_epoch {
-            return Err(BnsBud3Error::Bns(BnsError::Expired));
-        }
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
         let record = parent
             .subdomains
             .get_mut(sub_label)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
-        if &record.owner != caller {
-            return Err(BnsBud3Error::Bns(BnsError::NotOwner));
-        }
-        record.content = match content {
-            None => None,
-            Some(cref) => Some(crate::bns::bud3::checked_content_ref(bud3, cref)?),
-        };
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
+        record.content = validated;
         Ok(())
     }
 
@@ -989,39 +1025,39 @@ impl BnsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::bns::bud3::BnsBud3Error`] if `name` is invalid, expired,
+    /// Returns [`crate::bns::bud::BnsBudError`] if `name` is invalid, expired,
     /// not owned by `caller`, or `content` fails the object registry check.
     pub fn set_content(
         &mut self,
         name: &str,
         caller: &Address,
-        bud3: &crate::storage::bud3::registry::Bud3Registry,
+        bud: &crate::bud::registry::BudRegistry,
         content: Option<ContentRef>,
         current_epoch: u64,
-    ) -> Result<(), crate::bns::bud3::BnsBud3Error> {
-        use crate::bns::bud3::BnsBud3Error;
+    ) -> Result<(), crate::bns::bud::BnsBudError> {
+        use crate::bns::bud::BnsBudError;
 
         if !Self::is_valid_name(name) {
-            return Err(BnsBud3Error::Bns(BnsError::InvalidName));
+            return Err(BnsBudError::Bns(BnsError::InvalidName));
         }
         {
             let record = self
                 .names
                 .get(name)
-                .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+                .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
             if &record.owner != caller {
-                return Err(BnsBud3Error::Bns(BnsError::NotOwner));
+                return Err(BnsBudError::Bns(BnsError::NotOwner));
             }
             if record.expires_at <= current_epoch {
-                return Err(BnsBud3Error::Bns(BnsError::Expired));
+                return Err(BnsBudError::Bns(BnsError::Expired));
             }
         }
         let validated = match content {
             None => None,
-            Some(cref) => Some(crate::bns::bud3::checked_content_ref(bud3, cref)?),
+            Some(cref) => Some(crate::bns::bud::checked_content_ref(bud, cref)?),
         };
         let record = Self::slot_mut(&mut self.names, &mut self.name_tree, name)
-            .ok_or(BnsBud3Error::Bns(BnsError::InvalidName))?;
+            .ok_or(BnsBudError::Bns(BnsError::InvalidName))?;
         record.content = validated;
         Ok(())
     }
@@ -1319,9 +1355,7 @@ impl BnsRegistry {
             .keys()
             .filter_map(|name| {
                 let rec = self.names.get(name)?;
-                if &rec.owner != owner
-                    || current_epoch >= rec.expires_at.saturating_add(Self::GRACE_PERIOD)
-                {
+                if &rec.owner != owner || is_past_grace(rec, current_epoch) {
                     return None;
                 }
                 self.resolve_full(name, current_epoch)
@@ -1342,14 +1376,17 @@ impl BnsRegistry {
         storage_domain_id: u32,
         current_epoch: u64,
     ) -> Result<(), BnsError> {
+        {
+            let rec = self.names.get(name).ok_or(BnsError::InvalidName)?;
+            if rec.owner != caller {
+                return Err(BnsError::NotOwner);
+            }
+            if rec.expires_at <= current_epoch {
+                return Err(BnsError::Expired);
+            }
+        }
         let rec = Self::slot_mut(&mut self.names, &mut self.name_tree, name)
             .ok_or(BnsError::InvalidName)?;
-        if rec.owner != caller {
-            return Err(BnsError::NotOwner);
-        }
-        if rec.expires_at <= current_epoch {
-            return Err(BnsError::Expired);
-        }
         rec.storage_root = Some(storage_root);
         rec.storage_domain_id = Some(storage_domain_id);
         rec.storage_root_height = Some(current_epoch);
@@ -1362,6 +1399,7 @@ impl BnsRegistry {
             && self.primary_sellers == default_primary_sellers()
             && self.reserved_labels == default_reserved_labels()
             && self.primary_names.is_empty()
+            && self.max_names == default_max_names()
     }
 
     /// Canonical SHA-256 commitment over the auxiliary fields of `record` not
@@ -1442,8 +1480,8 @@ impl BnsRegistry {
                 Some(cref) => {
                     hasher.update([1u8]);
                     let kind_byte = match cref.content_id.kind {
-                        crate::storage::bud3::content_id::ContentIdKind::Public => 0u8,
-                        crate::storage::bud3::content_id::ContentIdKind::Sealed => 1u8,
+                        crate::bud::content_id::ContentIdKind::Public => 0u8,
+                        crate::bud::content_id::ContentIdKind::Sealed => 1u8,
                     };
                     hasher.update([kind_byte]);
                     hasher.update(cref.content_id.digest);
@@ -1471,7 +1509,7 @@ impl BnsRegistry {
     }
 
     /// The commitment a leaf carries for the content of its name: the
-    /// [`Bud3NameBinding`](crate::bns::bud3::Bud3NameBinding) digest over
+    /// [`BudNameBinding`](crate::bns::bud::BudNameBinding) digest over
     /// the name, the owner and the reference.
     #[must_use]
     pub fn content_binding(
@@ -1480,7 +1518,7 @@ impl BnsRegistry {
         content: Option<ContentRef>,
     ) -> Option<[u8; 32]> {
         content.map(|content_ref| {
-            crate::bns::bud3::Bud3NameBinding {
+            crate::bns::bud::BudNameBinding {
                 name: name.to_string(),
                 owner: *owner,
                 content_ref,
@@ -1540,7 +1578,7 @@ impl BnsRegistry {
 
     /// Registry-wide metadata commitment (`BDLM_BNS_META_V1`) covering non-leaf
     /// registry configuration (`base_cost`, `reserved_labels`, `primary_sellers`,
-    /// `primary_names`, and `names.len()`).
+    /// `primary_names`, non-default `max_names`, and `names.len()`).
     #[must_use]
     pub fn meta_digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -1568,6 +1606,10 @@ impl BnsRegistry {
                 hasher.update((name.len() as u64).to_le_bytes());
                 hasher.update(name.as_bytes());
             }
+        }
+        if self.max_names != default_max_names() {
+            hasher.update(b"max_names");
+            hasher.update((self.max_names as u64).to_le_bytes());
         }
         hasher.update((self.names.len() as u64).to_le_bytes());
         hasher.finalize().into()
@@ -1667,9 +1709,9 @@ impl BnsRegistry {
             // the pre-image behind it is the one the header root commits to.
             // A branch that discloses its extras is checked here, so every
             // field it shows is bound to the root. A branch that withholds them
-            // still proves the fields outside the digest; callers that need a
-            // disclosed field must read it from `branch.extras`, never from the
-            // top-level copy, which is where the prover chooses freely.
+            // still proves the fields outside the digest, and must also leave
+            // the top-level `address` empty so an unauthenticated address can
+            // never be smuggled past verification.
             if let Some(extras) = &branch.extras {
                 if Self::extras_digest(extras) != branch.extras_digest {
                     return Err("branch extras do not match the extras digest".into());
@@ -1677,6 +1719,10 @@ impl BnsRegistry {
                 if extras.address != branch.address {
                     return Err("branch top-level address contradicts the extras digest".into());
                 }
+            } else if branch.address.is_some() {
+                return Err(
+                    "branch top-level address cannot be verified without extras pre-image".into(),
+                );
             }
             let recomputed_leaf = Self::compute_leaf_digest(
                 &branch.name,
@@ -1813,14 +1859,13 @@ mod tests {
         let owner = Address::from([1u8; 32]);
         reg.register("alice.bud".into(), owner, 1, 10).unwrap();
         let root_before = reg.root();
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let content = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"alice");
-        reg.set_content("alice.bud", &owner, &bud3, Some(content), 1)
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let content = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"alice");
+        reg.set_content("alice.bud", &owner, &bud, Some(content), 1)
             .unwrap();
         let root_bound = reg.root();
         assert_ne!(root_before, root_bound);
-        reg.set_content("alice.bud", &owner, &bud3, None, 1)
-            .unwrap();
+        reg.set_content("alice.bud", &owner, &bud, None, 1).unwrap();
         assert_eq!(root_before, reg.root());
     }
 
@@ -1867,20 +1912,20 @@ mod tests {
     }
 
     #[test]
-    fn bns_resolves_bud3_content() {
-        use crate::bns::bud3::BnsBud3Error;
+    fn bns_resolves_bud_content() {
+        use crate::bns::bud::BnsBudError;
 
         let owner = Address::from([0x31; 32]);
         let stranger = Address::from([0x32; 32]);
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
+        let mut bud = crate::bud::registry::BudRegistry::default();
         let content =
-            crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"site-index-html");
+            crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"site-index-html");
 
         let mut reg = BnsRegistry::new();
         reg.register("portal.bud".into(), owner, 1, 10).unwrap();
         assert_eq!(
-            reg.set_content("portal.bud", &stranger, &bud3, Some(content), 2),
-            Err(BnsBud3Error::Bns(BnsError::NotOwner))
+            reg.set_content("portal.bud", &stranger, &bud, Some(content), 2),
+            Err(BnsBudError::Bns(BnsError::NotOwner))
         );
         // A reference to an object the chain does not hold is refused.
         let unknown = ContentRef {
@@ -1888,21 +1933,21 @@ mod tests {
             ..content
         };
         assert_eq!(
-            reg.set_content("portal.bud", &owner, &bud3, Some(unknown), 2),
-            Err(BnsBud3Error::UnknownObject)
+            reg.set_content("portal.bud", &owner, &bud, Some(unknown), 2),
+            Err(BnsBudError::UnknownObject)
         );
         // So is a reference whose content id is not the one of the object.
         let wrong_id = ContentRef {
-            content_id: crate::storage::bud3::content_id::ContentId::public(b"other bytes"),
+            content_id: crate::bud::content_id::ContentId::public(b"other bytes"),
             ..content
         };
         assert_eq!(
-            reg.set_content("portal.bud", &owner, &bud3, Some(wrong_id), 2),
-            Err(BnsBud3Error::ContentIdMismatch)
+            reg.set_content("portal.bud", &owner, &bud, Some(wrong_id), 2),
+            Err(BnsBudError::ContentIdMismatch)
         );
         assert_eq!(reg.resolve_content("portal.bud", 5), None);
 
-        reg.set_content("portal.bud", &owner, &bud3, Some(content), 2)
+        reg.set_content("portal.bud", &owner, &bud, Some(content), 2)
             .unwrap();
         assert_eq!(reg.resolve_content("portal.bud", 5), Some(content));
         assert_eq!(reg.resolve_content("portal.bud", 11), None);
@@ -1913,13 +1958,13 @@ mod tests {
     #[test]
     fn bns_proof_binds_the_content_of_the_name() {
         let owner = Address::from([0x35; 32]);
-        let mut bud3 = crate::storage::bud3::registry::Bud3Registry::default();
-        let content = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"first site");
-        let other = crate::bns::bud3::fixtures::public_object(&mut bud3, owner.0, b"second site");
+        let mut bud = crate::bud::registry::BudRegistry::default();
+        let content = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"first site");
+        let other = crate::bns::bud::fixtures::public_object(&mut bud, owner.0, b"second site");
 
         let mut reg = BnsRegistry::new();
         reg.register("portal.bud".into(), owner, 1, 10).unwrap();
-        reg.set_content("portal.bud", &owner, &bud3, Some(content), 2)
+        reg.set_content("portal.bud", &owner, &bud, Some(content), 2)
             .unwrap();
         let root = reg.root();
         let proof = reg.prove_name("portal.bud", 2);
@@ -1973,13 +2018,13 @@ mod tests {
         );
 
         // 3-character label pays 100x the standard (7+ char label) cost.
-        let three_char = reg.calculate_cost("abc.bud", 10);
+        let cost_three_char = reg.calculate_cost("abc.bud", 10);
         let four_char = reg.calculate_cost("bids.bud", 10);
         let long_char = reg.calculate_cost("abcdefgh.bud", 10);
-        assert_eq!(three_char, reg.base_cost * 100 * 10);
+        assert_eq!(cost_three_char, reg.base_cost * 100 * 10);
         assert_eq!(four_char, reg.base_cost * 10 * 10);
         assert_eq!(long_char, reg.base_cost * 10);
-        assert_eq!(three_char, long_char * 100);
+        assert_eq!(cost_three_char, long_char * 100);
     }
 
     #[test]
@@ -2084,5 +2129,66 @@ mod tests {
             !reg.primary_names.contains_key(&alice),
             "reclaim_expired must clear the prior owner's primary_names pointer"
         );
+    }
+
+    #[test]
+    fn max_names_is_committed_to_is_empty_meta_digest_and_root() {
+        let default_reg = BnsRegistry::new();
+        assert!(default_reg.is_empty());
+
+        let mut capped_two = BnsRegistry::new();
+        capped_two.max_names = 2;
+        assert!(
+            !capped_two.is_empty(),
+            "non-default max_names must prevent is_empty() from omitting the registry from state root"
+        );
+        assert_ne!(
+            capped_two.meta_digest(),
+            default_reg.meta_digest(),
+            "non-default max_names must change meta_digest"
+        );
+        assert_ne!(
+            capped_two.root(),
+            default_reg.root(),
+            "non-default max_names must change BnsRegistry::root"
+        );
+
+        let mut capped_three = BnsRegistry::new();
+        capped_three.max_names = 3;
+        assert_ne!(
+            capped_two.meta_digest(),
+            capped_three.meta_digest(),
+            "distinct max_names ceilings must produce distinct meta_digest values"
+        );
+        assert_ne!(
+            capped_two.root(),
+            capped_three.root(),
+            "distinct max_names ceilings must produce distinct registry roots"
+        );
+
+        let alice = Address([0x61; 32]);
+        let bob = Address([0x62; 32]);
+        let carol = Address([0x63; 32]);
+        assert!(capped_two
+            .register("alice.bud".into(), alice, 0, 100)
+            .is_ok());
+        assert!(capped_two.register("bob.bud".into(), bob, 0, 100).is_ok());
+        assert_eq!(
+            capped_two.register("carol.bud".into(), carol, 0, 100),
+            Err(BnsError::NameTaken)
+        );
+
+        assert!(capped_three
+            .register("alice.bud".into(), alice, 0, 100)
+            .is_ok());
+        assert!(capped_three.register("bob.bud".into(), bob, 0, 100).is_ok());
+        assert_ne!(
+            capped_two.root(),
+            capped_three.root(),
+            "identical live names with different max_names caps must not share a root"
+        );
+        assert!(capped_three
+            .register("carol.bud".into(), carol, 0, 100)
+            .is_ok());
     }
 }

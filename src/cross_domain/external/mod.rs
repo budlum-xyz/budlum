@@ -85,18 +85,30 @@
 //! The limit that remains is *cross-slot*, and it differs by backing. A
 //! successor that descends from a different parent refutes its predecessor
 //! (`IntakeState::adjudicate_ancestry`, `ExternalDomainTx::ChallengeAncestry`)
-//! only where the adapter binds a parent hash (`attested_parent`, which Bitcoin
-//! SPV alone does) and the predecessor is not work backed. A proof-of-work
+//! only where the adapter binds a parent hash (`attested_parent`: Bitcoin SPV,
+//! BitVM, Casper FFG, Ethereum, Mysticeti, HotStuff, Aptos Jolteon, Simplex,
+//! NEAR Doomslug, Stellar SCP, Tendermint and the Mina recursive chain, each read back only from
+//! evidence the adapter re-verifies) and the predecessor is not work backed. A proof-of-work
 //! predecessor is refused on purpose: the successor is one block longer than
 //! the attested chain by construction, so every honest one-block fork descends
 //! from a different parent, and no comparison of the two windows' difficulty
 //! tells a reorg from a race. The same-slot door treats an equal-work sibling
 //! as a tie and slashes nobody; only a proof carrying strictly more difficulty
-//! slashes. The Bitcoin reorg case is therefore still open: refuting work needs
-//! a witness that out-works the attested branch by a margin, which today's
-//! one-successor transaction cannot carry, and until it lands the honest claim
-//! for a proof-of-work domain is "refutable by strictly more work at its own
-//! slot", not "refutable".
+//! slashes.
+//!
+//! A reorganised proof-of-work block is refuted by a witness instead
+//! ([`work_reorg`], `ObjectiveFaultProof::WorkReorg` through
+//! `ExternalDomainTx::SubmitFaultProof`). The challenger resupplies the header
+//! chain the accepted attestation committed to and a competing chain from the
+//! same pinned checkpoint; the door recomputes both in exact 256-bit work and
+//! acts only when the competing branch leaves the attested block out and
+//! carries at least the registered confirmation depth more work than the
+//! attested branch. That is a fault of the external network, not of the
+//! carrier who waited the depth: the attestation is withdrawn, the domain is
+//! frozen, and no bond moves. A tie, a one-block race and anything short of
+//! the margin change nothing. The limit that remains is the size of one
+//! transaction: both branches above the fork point and the shared prefix have
+//! to fit in it.
 //!
 //! # The rule underneath all six
 //!
@@ -106,10 +118,9 @@
 //! with their units attached. The judgement is the reader's, and the numbers it
 //! needs are in [`profile`].
 
-pub mod algorand_stateproof;
 pub mod aptos_jolteon_bft;
-pub mod arweave_spora;
 pub mod auxpow_pop;
+pub mod avalanche_warp;
 pub mod babylon_eots;
 pub mod based_preconf;
 pub mod bitcoin_spv;
@@ -121,7 +132,6 @@ pub mod dag_bft;
 pub mod domain_bridge;
 pub mod ethereum;
 pub mod ethereum_ssz;
-pub mod evm_hybrid;
 pub mod external_tx;
 pub mod falsity;
 pub mod ghostdag;
@@ -137,36 +147,34 @@ pub mod near_doomslug;
 pub mod nipopow;
 pub mod ouroboros_mithril;
 pub mod phase_a_dual;
+pub mod polkadot_grandpa;
 pub mod pospace_vdf;
 pub mod profile;
 pub mod prover;
 pub mod quorum;
 pub mod registry;
 pub mod restaking_avs;
+pub mod rollup_l1;
 pub mod selftest;
 pub mod sentry;
 pub mod simplex_bft;
+pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
 pub mod stark_validity_rollup;
 pub mod stellar_fba;
-pub mod symbiotic_vault;
 pub mod tendermint;
 pub mod ton_catchain;
 pub mod versioning;
+pub mod work_reorg;
 pub mod zkvm_proof;
 
-pub use algorand_stateproof::{
-    advance_algorand_verifier, verify_algorand_equivocation, AlgorandStateProofAdapter,
-    AlgorandStateProofMessage, PinnedAlgorandVerifier,
-};
 pub use aptos_jolteon_bft::{
     encode_jolteon_evidence, jolteon_tc_sign_bytes, jolteon_vote_sign_bytes,
     verify_jolteon_equivocation, AptosJolteonAdapter, JolteonBlock, JolteonEquivocationProof,
     JolteonQuorumCert, JolteonTimeoutCert, JolteonTwoChainEvidence, JolteonValidator,
     JolteonValidatorSig, PinnedJolteonEpochState, APTOS_JOLTEON_ADAPTER_NAME,
 };
-pub use arweave_spora::{ArweaveSpOraAdapter, ArweaveSpOraEvidence};
 pub use auxpow_pop::{
     AuxPowPopAdapter, PinnedAuxPowAnchor, PopAnchorSigner, PopEquivocationProof, U256Bytes,
 };
@@ -210,13 +218,6 @@ pub use ethereum::{
     SyncCommitteeUpdate, BITVECTOR_BYTES, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, SLOTS_PER_EPOCH,
     SYNC_COMMITTEE_SIZE,
 };
-pub use evm_hybrid::{
-    plan_from_observations, plan_verification, EvmGasSchedule, EvmHybridProof, EvmPlanError,
-    EvmPrecompiles, EvmVerificationMode, EvmVerificationPlan, MessageBinding, MlDsaVariant,
-    PrecompileObservation, BLS_G1_ADD_ADDRESS, BLS_G1_MSM_ADDRESS, BLS_G2_ADD_ADDRESS,
-    BLS_G2_MSM_ADDRESS, BLS_MAP_FP2_TO_G2_ADDRESS, BLS_MAP_FP_TO_G1_ADDRESS, BLS_PAIRING_ADDRESS,
-    MAX_ML_DSA_FIELD_BYTES, ML_DSA_ETH_ADDRESS, ML_DSA_FIPS_ADDRESS,
-};
 pub use external_tx::{
     execute_external_domain_tx, CommitteeRotationProof, ExternalDomainTx, ExternalDomainTxContext,
     ExternalDomainTxError, ObjectiveFaultProof,
@@ -232,9 +233,8 @@ pub use heterogeneous_multiprover::{
     RollupBatchClaim, StarkProverLeg,
 };
 pub use honeybadger_bft::{
-    acs_certificate_digest, derive_acs_roots, encode_honeybadger_evidence, required_acs_count,
-    verify_rbc_equivocation, AcsValidatorVote, HoneyBadgerBftAdapter, HoneyBadgerEvidence,
-    HoneyBadgerValidator, PinnedHoneyBadgerCommittee, RbcBatchContribution, RbcEquivocationProof,
+    verify_rbc_equivocation, HoneyBadgerBftAdapter, HoneyBadgerValidator,
+    PinnedHoneyBadgerCommittee, RbcEquivocationProof,
 };
 pub use hotstuff::{
     verify_hotstuff_equivocation, verify_hotstuff_timeout_certificate, HotStuffEquivocationProof,
@@ -244,7 +244,8 @@ pub use hotstuff::{
 pub(crate) use intake::live_policy_clock;
 pub use intake::{
     AdapterSpec, ContradictionSlashOutcome, IntakeEntry, IntakeError, IntakeState,
-    RegistrationRequest,
+    PendingForkSchedule, PinnedForkRule, RegistrationRequest, ScheduledForkChallenge,
+    FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS,
 };
 pub use intake_guard::{ContradictedClaim, DomainGuardRecord, IntakeGuard, IntakeGuardError};
 pub use intake_quorum::{
@@ -270,7 +271,8 @@ pub use nipopow::{
 pub use ouroboros_mithril::{
     mithril_certificate_message, mithril_threshold, praos_vote_message, proof_of_equivocation,
     EpochSigner, EpochStake, MithrilEvidence, MithrilSignature, OuroborosMithrilAdapter,
-    PraosEquivocationProof, PraosSlotProof, EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
+    PinnedPraosEpochs, PraosEquivocationProof, PraosSlotProof,
+    EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
 };
 pub use pospace_vdf::{
     verify_double_signage_equivocation, PinnedPoSpaceAnchor, PoSpaceEquivocationProof,
@@ -278,8 +280,8 @@ pub use pospace_vdf::{
 };
 pub use profile::{profile_of, DomainProfile, DomainRecord, DomainState, StateEvent, BOND_UNIT};
 pub use prover::{
-    honesty_is_cheaper, required_bond_atoms, ChallengeReward, DomainEconomics, ProverBond,
-    ProverFee, Slashing, BOND_RATIO_DEN, BOND_RATIO_NUM, BPS_DEN,
+    honesty_is_cheaper, honesty_is_cheaper_across_the_range, required_bond_atoms, ChallengeReward,
+    DomainEconomics, ProverBond, ProverFee, Slashing, BOND_RATIO_DEN, BOND_RATIO_NUM, BPS_DEN,
 };
 pub use quorum::{
     decide, group_answers, lead_is_unassailable, Answer, AnswerGroup, DisputeBehavior,
@@ -316,7 +318,6 @@ pub use stark_validity_rollup::{
     StarkRollupEvidence, StarkValidityRollupAdapter,
 };
 pub use stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode, StellarScpAdapter};
-pub use symbiotic_vault::{SymbioticVaultAdapter, SymbioticVaultEvidence};
 pub use tendermint::{
     quorum_threshold, validator_address_of, validator_set_commitment, validator_set_hash,
     vote_sign_bytes, PinnedTendermintAnchor, TendermintCommitEvidence, TendermintFinalityAdapter,
@@ -973,6 +974,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         assert!(economics.admits(&bond));
 
@@ -993,6 +995,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let taken = bond.slash(1, [1; 32], 1_000, addr(2), 0);
         assert_eq!(taken, 10, "the taken amount is what was actually there");
@@ -1052,6 +1055,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let challenger = Address([2; 32]);
         let taken = bond.slash(5, [0; 32], 10, challenger, 1_000);

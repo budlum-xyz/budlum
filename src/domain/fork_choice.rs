@@ -88,9 +88,9 @@ impl ConsensusDomainForkChoice for DomainForkChoice {
             }
             ConsensusKind::PoA => resolve_poa(candidates)?,
             ConsensusKind::Zk => resolve_zk(candidates)?,
-            ConsensusKind::StorageAttestation(_)
-            | ConsensusKind::AiInference
-            | ConsensusKind::Custom(_) => return Err(ForkChoiceError::UnsupportedConsensusKind),
+            ConsensusKind::AiInference | ConsensusKind::Custom(_) => {
+                return Err(ForkChoiceError::UnsupportedConsensusKind)
+            }
         };
         if candidates.len() == 1
             && !matches!(
@@ -726,5 +726,93 @@ mod tests {
         assert_eq!(resolved.head_hash, [0x11; 32]);
         assert_eq!(resolved.height, 42);
         assert_eq!(resolved.finality, DomainFinalityStatus::Finalized);
+    }
+}
+
+/// The ZK fork-choice arm picks a verified finality claim, never vote weight
+/// or work: `ConsensusKind::Zk` maps to `CryptographicValidity` in
+/// `src/settlement/universal_finality.rs`. These tests measure that: without a
+/// QC and a finalized checkpoint it does not resolve, two conflicting verified
+/// candidates at one height do not resolve, and large `cumulative_work` or
+/// `vote_weight` never sway it.
+#[cfg(test)]
+mod zk_fork_choice_gate_tests {
+    use super::*;
+
+    fn candidate(domain_id: DomainId, height: u64, byte: u8) -> ForkCandidate {
+        ForkCandidate {
+            domain_id,
+            head_hash: [byte; 32],
+            parent_hash: [0x01; 32],
+            height,
+            cumulative_work: None,
+            vote_weight: None,
+            justified_checkpoint: None,
+            finalized_checkpoint: None,
+            proposer: None,
+            qc_present: false,
+            authority_quorum: false,
+        }
+    }
+
+    fn zk(domain_id: DomainId) -> DomainForkChoice {
+        DomainForkChoice {
+            domain_id,
+            kind: ConsensusKind::Zk,
+        }
+    }
+
+    #[test]
+    fn zk_arm_does_not_resolve_without_a_verified_finality_claim() {
+        let result = zk(9).fork_choice(&[candidate(9, 10, 0x11), candidate(9, 12, 0x22)]);
+        assert_eq!(result, Err(ForkChoiceError::MissingQuorumCertificate));
+    }
+
+    #[test]
+    fn zk_arm_needs_a_finalized_checkpoint_as_well_as_a_qc() {
+        let mut with_qc = candidate(9, 12, 0x22);
+        with_qc.qc_present = true;
+        assert_eq!(
+            zk(9).fork_choice(&[with_qc]),
+            Err(ForkChoiceError::MissingQuorumCertificate)
+        );
+    }
+
+    #[test]
+    fn zk_arm_refuses_conflicting_finality_at_one_height() {
+        let mut a = candidate(9, 12, 0x22);
+        a.qc_present = true;
+        a.finalized_checkpoint = Some([0xBB; 32]);
+        let mut b = candidate(9, 12, 0x33);
+        b.qc_present = true;
+        b.finalized_checkpoint = Some([0xCC; 32]);
+        assert_eq!(
+            zk(9).fork_choice(&[a, b]),
+            Err(ForkChoiceError::ConflictingFinality)
+        );
+    }
+
+    #[test]
+    fn zk_arm_ignores_work_and_vote_weight() {
+        let mut heavy = candidate(9, 99, 0x44);
+        heavy.cumulative_work = Some(u128::MAX);
+        heavy.vote_weight = Some(u128::MAX);
+        assert_eq!(
+            zk(9).fork_choice(&[heavy]),
+            Err(ForkChoiceError::MissingQuorumCertificate)
+        );
+
+        // Between two verified candidates the higher one wins, whatever the
+        // vote weight of the lower one.
+        let mut lower = candidate(9, 10, 0x55);
+        lower.qc_present = true;
+        lower.finalized_checkpoint = Some([0xBB; 32]);
+        lower.vote_weight = Some(u128::MAX);
+        let mut higher = candidate(9, 11, 0x66);
+        higher.qc_present = true;
+        higher.finalized_checkpoint = Some([0xBB; 32]);
+        let head = zk(9).fork_choice(&[lower, higher]).expect("resolves");
+        assert_eq!(head.height, 11);
+        assert_eq!(head.reason, ForkChoiceReason::ZkVerifiedState);
     }
 }

@@ -49,8 +49,8 @@
 //! is the block validator's own: `serde_json` of the transaction plus the one
 //! byte that separates array entries in `validate_block_size`.
 
+use crate::bud::tx::BudTx;
 use crate::core::transaction::{Transaction, TransactionType};
-use crate::storage::bud3::tx::StorageTxV3;
 
 /// The share of a block's bytes the duty lane may occupy (section 7.3, item
 /// 6: 20 percent, TESTNET-DEFAULT).
@@ -149,15 +149,15 @@ pub fn window_at(now_ms: u128) -> u64 {
 /// The batch carries the two items that already have a transaction envelope:
 /// a custody acknowledgement and a custody proof batch. Anything else,
 /// including the legacy `Storage` transaction and every envelope that is not a
-/// `StorageTx` v3, is an ordinary transaction and pays the fee floor.
+/// `BudTx`, is an ordinary transaction and pays the fee floor.
 #[must_use]
 pub fn is_duty(tx: &Transaction) -> bool {
-    let TransactionType::StorageV3(payload) = &tx.tx_type else {
+    let TransactionType::Bud(payload) = &tx.tx_type else {
         return false;
     };
     matches!(
         payload.as_ref(),
-        StorageTxV3::CustodyAck { .. } | StorageTxV3::CustodyProofBatch { .. }
+        BudTx::CustodyAck { .. } | BudTx::CustodyProofBatch { .. }
     )
 }
 
@@ -217,15 +217,15 @@ mod tests {
             tx
         };
 
-        let ack = build(TransactionType::StorageV3(Box::new(
-            StorageTxV3::CustodyAck { object: [1u8; 32] },
-        )));
+        let ack = build(TransactionType::Bud(Box::new(BudTx::CustodyAck {
+            object: [1u8; 32],
+        })));
         assert!(is_duty(&ack));
         assert!(block_bytes(&ack) > 1);
 
-        let batch = build(TransactionType::StorageV3(Box::new(
-            StorageTxV3::CustodyProofBatch { proofs: Vec::new() },
-        )));
+        let batch = build(TransactionType::Bud(Box::new(BudTx::CustodyProofBatch {
+            proofs: Vec::new(),
+        })));
         assert!(is_duty(&batch));
 
         let plain = build(TransactionType::Transfer);

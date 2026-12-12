@@ -71,10 +71,9 @@ pub enum DomainQuantumPosture {
     /// Schnorr, BLS12-381, Groth16, KZG); must be isolated under a CRQC alarm.
     ClassicalOnly,
     /// Dual enforcement requiring both a classical signature/proof and a
-    /// post-quantum lattice or hash signature/proof (for example Ed25519 + ML-DSA-65).
+    /// hash-based signature/proof (for example BLS12-381 plus LMS).
     HybridPostQuantum,
-    /// Pure post-quantum hash or lattice security (SHA-256 `PoW`, Plonky3 FRI STARK,
-    /// ML-DSA-65/87, SLH-DSA, ML-KEM-768/1024).
+    /// Pure hash-based security (SHA-256 `PoW`, FRI STARK, LMS, SLH-DSA).
     PurePostQuantum,
 }
 
@@ -1032,7 +1031,7 @@ pub struct TestnetReadinessSnapshot {
     pub aptos_chain_id: u8,
     /// Configured Cosmos chain ID (must equal `"budlum-testnet-1"`).
     pub cosmos_chain_id: String,
-    /// ML-DSA-65/87 + ML-KEM-768/1024 + SLH-DSA active on consensus core.
+    /// disabled signature profile/87 + ML-KEM-768/1024 + SLH-DSA active on consensus core.
     pub pq_core_active: bool,
     /// Remaining entries in `.github/no-legacy-storage-baseline.txt` (must be `0`).
     pub legacy_storage_baseline_entries: u32,

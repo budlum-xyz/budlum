@@ -31,11 +31,6 @@ use std::collections::BTreeMap;
 /// Can join.
 pub const MIN_REGISTRATION_STAKE: u64 = 1_000;
 
-/// Default number of epochs that unbonded stake stays locked. Also overridable
-/// Via [`RegistryParams::unbonding_epochs`]; kept as a constant for the default
-/// And for existing callers/tests.
-pub const UNBONDING_EPOCHS: u64 = 7;
-
 /// How many slashing records the live registry keeps.
 ///
 /// The history was unbounded and is hashed into [`PermissionlessRegistry::root`],
@@ -589,7 +584,7 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2)
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
     ///
     /// # Errors
     ///
@@ -622,25 +617,6 @@ impl PermissionlessRegistry {
         self.register(
             account,
             crate::registry::role::roles::RELAYER,
-            stake,
-            current_epoch,
-        )
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn register_storage_operator(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::STORAGE_OPERATOR,
             stake,
             current_epoch,
         )
@@ -734,6 +710,7 @@ impl PermissionlessRegistry {
         }
         let key = (role, account);
         let unbonding_epochs = self.params.unbonding_epochs;
+        let min_stake = self.params.min_stake;
         match self.registrations.get_mut(&key) {
             Some(reg) => {
                 if matches!(
@@ -755,6 +732,16 @@ impl PermissionlessRegistry {
                             release_epoch: current_epoch.saturating_add(unbonding_epochs),
                         };
                     }
+                } else if total_stake < min_stake {
+                    // Below the floor a member can neither stay Active nor
+                    // come back from Unbonding: registration demands the
+                    // floor, and a partial unstake must not keep the role.
+                    reg.stake = total_stake;
+                    if matches!(reg.status, MemberStatus::Active) {
+                        reg.status = MemberStatus::Unbonding {
+                            release_epoch: current_epoch.saturating_add(unbonding_epochs),
+                        };
+                    }
                 } else {
                     reg.stake = total_stake;
                     if matches!(reg.status, MemberStatus::Unbonding { .. }) {
@@ -763,7 +750,7 @@ impl PermissionlessRegistry {
                 }
             }
             None => {
-                if total_stake >= self.params.min_stake {
+                if total_stake >= min_stake {
                     self.registrations.insert(
                         key,
                         Registration {
@@ -1326,6 +1313,9 @@ impl PermissionlessRegistry {
         validator: Address,
         amount: u64,
     ) -> Result<(), String> {
+        if delegator == Address::zero() || validator == Address::zero() {
+            return Err("delegator and validator addresses must be non-zero".into());
+        }
         if amount == 0 {
             return Err("delegation amount must be non-zero".into());
         }
@@ -1408,8 +1398,18 @@ impl PermissionlessRegistry {
         let source = self
             .delegation_slot(delegator, from)
             .map_err(|_| "no active delegation to redelegate from".to_string())?;
-        if self.delegations[source].amount < amount {
+        let source_amount = self.delegations[source].amount;
+        if source_amount < amount {
             return Err("redelegation exceeds the active position".into());
+        }
+        // A partial move may not strand a position under the floor that
+        // creating one requires.
+        let remainder = source_amount - amount;
+        let floor = self.params.min_delegation_amount;
+        if remainder > 0 && remainder < floor {
+            return Err(format!(
+                "redelegation remainder {remainder} must be 0 or at least {floor} base units"
+            ));
         }
         match self.delegation_slot(delegator, to) {
             Ok(index) => {
@@ -1670,6 +1670,13 @@ impl PermissionlessRegistry {
         if available < amount {
             return Err(format!(
                 "delegation unbond exceeds position: requested {amount}, available {available}"
+            ));
+        }
+        let remainder = available - amount;
+        let floor = self.params.min_delegation_amount;
+        if remainder > 0 && remainder < floor {
+            return Err(format!(
+                "delegation unbond remainder {remainder} must be 0 or at least {floor} base units"
             ));
         }
         let release_epoch = current_epoch.saturating_add(self.params.delegation_unbonding_epochs);
@@ -2007,13 +2014,6 @@ impl PermissionlessRegistry {
             && self.claimable_rewards.is_empty()
     }
 
-    pub fn has_non_default_state(&self) -> bool {
-        !self.is_empty()
-            || !self.slashing_history.is_empty()
-            || !self.charged_offences.is_empty()
-            || self.params != RegistryParams::default()
-    }
-
     /// Framed, versioned consensus commitment. Each section has a distinct
     /// tag and an explicit count; each encoded record has a length prefix.
     /// V1 concatenated records from different sections without boundaries, so
@@ -2190,8 +2190,9 @@ mod tests {
             ..RegistryParams::default()
         });
         for index in 0..cap {
+            // Delegators start at 0x10: the zero address is refused.
             let mut byte = [0u8; 32];
-            byte[0] = u8::try_from(index).unwrap();
+            byte[0] = 0x10 + u8::try_from(index).unwrap();
             reg.delegate(Address::from(byte), validator, 1).unwrap();
         }
         let err = reg
@@ -2200,8 +2201,9 @@ mod tests {
         assert!(err.contains("maximum of 8"), "got: {err}");
         // A position already held is still grown: the cap bounds rows, not
         // stake.
-        reg.delegate(Address::from([0u8; 32]), validator, 1)
-            .unwrap();
+        let mut first = [0u8; 32];
+        first[0] = 0x10;
+        reg.delegate(Address::from(first), validator, 1).unwrap();
         assert_eq!(reg.delegations_for(&validator).len(), cap as usize);
     }
 
@@ -2493,7 +2495,7 @@ mod tests {
         let mut reg = PermissionlessRegistry::new();
         reg.register_validator(addr(4), 5_000, 10).unwrap();
         let release = reg.begin_unbonding(addr(4), roles::VALIDATOR, 10).unwrap();
-        assert_eq!(release, 10 + UNBONDING_EPOCHS);
+        assert_eq!(release, 10 + reg.params().unbonding_epochs);
         assert!(reg
             .withdraw(addr(4), roles::VALIDATOR, release - 1)
             .is_err());

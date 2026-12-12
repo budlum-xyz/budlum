@@ -47,6 +47,8 @@ pub const MAX_PENDING_PER_CLAIMER: usize = 16;
 /// Longest message of a collision proof.
 /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub const MAX_COLLISION_MESSAGE_LEN: usize = 64 * 1024;
+/// This constant is exposed for the tests in `src/core/transaction.rs`.
+///
 /// Largest proof a `CanaryReveal` carries: two collision messages and their
 /// length prefixes, the largest proof of any puzzle.
 pub const MAX_CANARY_PROOF_BYTES: usize = 2 * MAX_COLLISION_MESSAGE_LEN + 8;
@@ -76,8 +78,6 @@ pub enum CanaryId {
     Ecc25519,
     /// Discrete logarithm on BLS12-381 G1.
     BlsG1,
-    /// A valid ML-DSA-65 signature under a key nobody holds.
-    Lat65,
     /// A valid ML-DSA-87 signature under a key nobody holds.
     Lat87,
     /// A valid SLH-DSA-SHAKE-256s signature under a key nobody holds.
@@ -93,13 +93,13 @@ pub enum CanaryId {
 /// How far the chain reacts to a solved canary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmLevel {
-    /// No classical curve has fallen.
+    /// No classical curve has fallen, or a protocol decision lifted the alarm.
     Clear,
-    /// Kiragi: a 192-bit curve fell. Profiles warn; TEE shortcuts close.
+    /// A 192-bit curve fell. Profiles warn; classical messages wait.
     Watch,
-    /// Don: a 224-bit curve fell. Classical-backed domains take no new messages.
+    /// A 224-bit curve fell. Classical-backed domains take no new messages.
     Restrict,
-    /// Zemheri: a 256-bit curve fell. Classical-backed domains are isolated and
+    /// A 256-bit curve fell. Classical-backed domains are isolated and
     /// the BLS half drops out of finality.
     Isolate,
 }
@@ -107,12 +107,16 @@ pub enum AlarmLevel {
 /// Breaks that are not a curve falling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmKind {
-    /// The ML-DSA family is broken (Kafes).
+    /// The ML-DSA family is broken.
     LatticeBreak,
-    /// The SLH-DSA family is broken (Hash-Imza).
+    /// The SLH-DSA family is broken.
     HashSigBreak,
-    /// A hash function used by the chain collides (Hash).
-    HashBreak,
+    /// A SHAKE/Keccak family hash collides: SHA3-256 or Keccak-256 (Hash).
+    /// The lane A hash signature and SLH-DSA-SHAKE rest on this family.
+    HashBreakShake,
+    /// A SHA-2 family hash collides: SHA-256 (Hash). The lane B hash
+    /// signature, block headers and state roots rest on this family.
+    HashBreakSha2,
 }
 
 /// What a solved canary changes.
@@ -128,14 +132,13 @@ pub enum CanaryEffect {
 impl CanaryId {
     /// Every puzzle, in the order genesis lists them.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::Ecc192,
         Self::Ecc224,
         Self::EccK1,
         Self::EccR1,
         Self::Ecc25519,
         Self::BlsG1,
-        Self::Lat65,
         Self::Lat87,
         Self::Slh256s,
         Self::HashSha3,
@@ -143,8 +146,10 @@ impl CanaryId {
         Self::HashKeccak,
     ];
 
-    /// The wire code of the puzzle: its position in [`Self::ALL`], used by the
-    /// transaction encoding and the state serialization.
+    /// The wire code of the puzzle, used by the transaction encoding and the
+    /// state serialization. Codes rise in the genesis order of [`Self::ALL`];
+    /// code 6 belonged to a retired puzzle and stays unassigned, so an old
+    /// encoding never aliases a live puzzle.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -154,7 +159,6 @@ impl CanaryId {
             Self::EccR1 => 3,
             Self::Ecc25519 => 4,
             Self::BlsG1 => 5,
-            Self::Lat65 => 6,
             Self::Lat87 => 7,
             Self::Slh256s => 8,
             Self::HashSha3 => 9,
@@ -166,7 +170,21 @@ impl CanaryId {
     /// The puzzle of a wire code, `None` for a code no puzzle has.
     #[must_use]
     pub fn from_code(code: u8) -> Option<Self> {
-        Self::ALL.get(usize::from(code)).copied()
+        match code {
+            0 => Some(Self::Ecc192),
+            1 => Some(Self::Ecc224),
+            2 => Some(Self::EccK1),
+            3 => Some(Self::EccR1),
+            4 => Some(Self::Ecc25519),
+            5 => Some(Self::BlsG1),
+            6 => None,
+            7 => Some(Self::Lat87),
+            8 => Some(Self::Slh256s),
+            9 => Some(Self::HashSha3),
+            10 => Some(Self::HashSha256),
+            11 => Some(Self::HashKeccak),
+            _ => None,
+        }
     }
 
     /// The canonical name used in hashes and in the genesis record.
@@ -179,7 +197,6 @@ impl CanaryId {
             Self::EccR1 => "C-ECC-R1",
             Self::Ecc25519 => "C-ECC-25519",
             Self::BlsG1 => "C-BLS-G1",
-            Self::Lat65 => "C-LAT-65",
             Self::Lat87 => "C-LAT-87",
             Self::Slh256s => "C-SLH-256S",
             Self::HashSha3 => "C-H-SHA3",
@@ -197,11 +214,10 @@ impl CanaryId {
             Self::EccK1 | Self::EccR1 | Self::Ecc25519 | Self::BlsG1 => {
                 CanaryEffect::Level(AlarmLevel::Isolate)
             }
-            Self::Lat65 | Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
+            Self::Lat87 => CanaryEffect::Kind(AlarmKind::LatticeBreak),
             Self::Slh256s => CanaryEffect::Kind(AlarmKind::HashSigBreak),
-            Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => {
-                CanaryEffect::Kind(AlarmKind::HashBreak)
-            }
+            Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::HashBreakShake),
+            Self::HashSha256 => CanaryEffect::Kind(AlarmKind::HashBreakSha2),
         }
     }
 
@@ -217,7 +233,6 @@ impl CanaryId {
             Self::EccR1 => weierstrass::hash_to_curve_r1(),
             Self::Ecc25519 => ristretto_puzzle(),
             Self::BlsG1 => bls_puzzle(),
-            Self::Lat65 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_65),
             Self::Lat87 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_87),
             Self::Slh256s => xof_key(self, crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S),
             Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => Vec::new(),
@@ -240,7 +255,6 @@ impl CanaryId {
             Self::EccR1 => weierstrass::check::<p256::NistP256>(&self.puzzle(), proof),
             Self::Ecc25519 => ristretto_check(&self.puzzle(), proof),
             Self::BlsG1 => bls_check(&self.puzzle(), proof),
-            Self::Lat65 => signature_check(self, crate::crypto::scheme::SchemeId::ML_DSA_65, proof),
             Self::Lat87 => signature_check(self, crate::crypto::scheme::SchemeId::ML_DSA_87, proof),
             Self::Slh256s => signature_check(
                 self,
@@ -290,7 +304,7 @@ fn signature_check(id: CanaryId, scheme: crate::crypto::scheme::SchemeId, proof:
     let (message, signature) = rest.split_at(message_len);
     // The canary check ignores the chain's scheme registry on purpose: a
     // proof must keep working after the family it breaks is deprecated.
-    crate::crypto::pq::verify(
+    crate::crypto::pq::verify_mathematics(
         scheme,
         &id.puzzle(),
         message,
@@ -539,26 +553,50 @@ pub enum CanaryError {
 }
 
 impl AlarmLevel {
-    /// The wire name of the level, with alarm names.
+    /// The byte a lift decision names the level by.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Clear => 0,
+            Self::Watch => 1,
+            Self::Restrict => 2,
+            Self::Isolate => 3,
+        }
+    }
+
+    /// The level a byte names, `None` for an unknown byte.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Clear),
+            1 => Some(Self::Watch),
+            2 => Some(Self::Restrict),
+            3 => Some(Self::Isolate),
+            _ => None,
+        }
+    }
+
+    /// The wire name of the level.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Clear => "clear",
-            Self::Watch => "watch (kiragi)",
-            Self::Restrict => "restrict (don)",
-            Self::Isolate => "isolate (zemheri)",
+            Self::Watch => "watch",
+            Self::Restrict => "restrict",
+            Self::Isolate => "isolate",
         }
     }
 }
 
 impl AlarmKind {
-    /// The wire name of the break, with alarm names.
+    /// The wire name of the break.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LatticeBreak => "lattice-break (kafes)",
-            Self::HashSigBreak => "hash-signature-break (hash-imza)",
-            Self::HashBreak => "hash-break (hash)",
+            Self::LatticeBreak => "lattice-break",
+            Self::HashSigBreak => "hash-signature-break",
+            Self::HashBreakShake => "hash-break-shake (hash)",
+            Self::HashBreakSha2 => "hash-break-sha2 (hash)",
         }
     }
 }
@@ -586,10 +624,14 @@ pub struct QuantumAlarmState {
     level: Option<AlarmLevel>,
     kinds: BTreeSet<AlarmKind>,
     solved: BTreeMap<CanaryId, CanaryClaim>,
+    /// `(level, height)` of every protocol decision that lowered the curve
+    /// level, in the order they were adopted.
+    lifts: Vec<(AlarmLevel, u64)>,
 }
 
 impl QuantumAlarmState {
-    /// The curve alarm level. It never falls on its own.
+    /// The curve alarm level. It never falls on its own: only a protocol
+    /// decision both lanes adopted lowers it ([`CanaryBook::lift`]).
     #[must_use]
     pub fn level(&self) -> AlarmLevel {
         self.level.unwrap_or(AlarmLevel::Clear)
@@ -597,7 +639,7 @@ impl QuantumAlarmState {
 
     /// The breaks that are not a curve falling.
     #[must_use]
-    pub fn kinds(&self) -> &BTreeSet<AlarmKind> {
+    fn kinds(&self) -> &BTreeSet<AlarmKind> {
         &self.kinds
     }
 
@@ -618,9 +660,16 @@ impl QuantumAlarmState {
 
     /// Whether any canary is solved.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn is_alarmed(&self) -> bool {
+    /// Test fixture: the node reads the alarm through `alarm()`.
+    #[cfg(test)]
+    pub(crate) fn is_alarmed(&self) -> bool {
         !self.solved.is_empty()
+    }
+
+    /// The lifts the protocol decided, oldest first.
+    #[must_use]
+    pub fn lifts(&self) -> &[(AlarmLevel, u64)] {
+        &self.lifts
     }
 
     fn apply(&mut self, id: CanaryId, claim: CanaryClaim) {
@@ -662,8 +711,9 @@ impl CanaryBook {
 
     /// Commits pending now.
     #[must_use]
-    /// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
-    pub fn pending_len(&self) -> usize {
+    /// Test fixture: the pending queue is internal to the canary.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
@@ -796,6 +846,28 @@ impl CanaryBook {
         self.alarm.apply(id, claim);
     }
 
+    /// Lower the curve alarm to `to` by a decision both lanes adopted, at
+    /// `height`. The broken families (`kinds`) are not lifted: a scheme a
+    /// break disabled comes back only along its own ladder. A canary solved
+    /// later raises the level again.
+    ///
+    /// # Errors
+    ///
+    /// A message when `to` is not below the level the chain is in.
+    pub fn lift(&mut self, to: AlarmLevel, height: u64) -> Result<(), String> {
+        let current = self.alarm.level();
+        if to >= current {
+            return Err(format!(
+                "the alarm is at {}; a lift must name a lower level, not {}",
+                current.name(),
+                to.name()
+            ));
+        }
+        self.alarm.level = (to != AlarmLevel::Clear).then_some(to);
+        self.alarm.lifts.push((to, height));
+        Ok(())
+    }
+
     /// Drops commits older than the reveal window.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub fn prune(&mut self, height: u64) {
@@ -833,8 +905,6 @@ pub struct QuantumAlarmView {
     pub pending_commits: usize,
     /// The pinned digest of the canary set.
     pub canary_set_digest: String,
-    /// Whether TEE shortcuts are open.
-    pub tee_shortcuts_open: bool,
     /// The intake rule for classical-class messages: open, wait or stopped.
     pub classical_intake: &'static str,
     /// Whether finality still needs the BLS certificate.
@@ -845,9 +915,7 @@ impl CanaryBook {
     /// The alarm as the RPC shows it.
     #[must_use]
     pub fn view(&self) -> QuantumAlarmView {
-        use super::alarm_effects::{
-            bls_required_for_finality, classical_intake, tee_shortcuts_open, ClassicalIntake,
-        };
+        use super::alarm_effects::{bls_required_for_finality, classical_intake, ClassicalIntake};
         QuantumAlarmView {
             level: self.alarm.level().name(),
             kinds: self.alarm.kinds().iter().map(|k| k.name()).collect(),
@@ -864,7 +932,6 @@ impl CanaryBook {
                 .collect(),
             pending_commits: self.pending.len(),
             canary_set_digest: hex::encode(genesis_digest()),
-            tee_shortcuts_open: tee_shortcuts_open(&self.alarm),
             classical_intake: match classical_intake(&self.alarm) {
                 ClassicalIntake::Open => "open",
                 ClassicalIntake::Wait(_) => "wait",
@@ -879,7 +946,7 @@ impl CanaryBook {
     /// canary transaction keeps its pinned roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.alarm.solved.is_empty()
+        self.pending.is_empty() && self.alarm.solved.is_empty() && self.alarm.lifts.is_empty()
     }
 
     /// The digest of the book: every pending commit and every solved canary in
@@ -900,12 +967,30 @@ impl CanaryBook {
             solved.extend_from_slice(claim.claimer.as_bytes());
             solved.extend_from_slice(&claim.accepted_height.to_le_bytes());
         }
+        if self.alarm.lifts.is_empty() {
+            return hash_fields_bytes(&[
+                b"BDLM_CANARY_STATE_V1",
+                &(self.pending.len() as u64).to_le_bytes(),
+                &pending,
+                &(self.alarm.solved.len() as u64).to_le_bytes(),
+                &solved,
+            ]);
+        }
+        // A lifted book commits its lifts too. A book that was never lifted
+        // keeps the digest it always had.
+        let mut lifts = Vec::with_capacity(self.alarm.lifts.len() * 9);
+        for (level, height) in &self.alarm.lifts {
+            lifts.push(level.code());
+            lifts.extend_from_slice(&height.to_le_bytes());
+        }
         hash_fields_bytes(&[
             b"BDLM_CANARY_STATE_V1",
             &(self.pending.len() as u64).to_le_bytes(),
             &pending,
             &(self.alarm.solved.len() as u64).to_le_bytes(),
             &solved,
+            &(self.alarm.lifts.len() as u64).to_le_bytes(),
+            &lifts,
         ])
     }
 }
@@ -919,6 +1004,9 @@ struct CanaryBookWire {
     pending: Vec<([u8; 32], [u8; 32], u64)>,
     /// `(canary code, commit height, claimer, accepted height)`.
     solved: Vec<(u8, u64, [u8; 32], u64)>,
+    /// `(level code, height)` of every lift, in adoption order.
+    #[serde(default)]
+    lifts: Vec<(u8, u64)>,
 }
 
 impl Serialize for CanaryBook {
@@ -942,6 +1030,12 @@ impl Serialize for CanaryBook {
                     )
                 })
                 .collect(),
+            lifts: self
+                .alarm
+                .lifts
+                .iter()
+                .map(|(level, height)| (level.code(), *height))
+                .collect(),
         }
         .serialize(serializer)
     }
@@ -959,17 +1053,34 @@ impl<'de> Deserialize<'de> for CanaryBook {
         for (claimer, commitment, height) in wire.pending {
             book.pending.insert((claimer, commitment), height);
         }
+        // Replay solves and lifts in height order; a lift adopted at the
+        // height a canary was solved comes after it. The solved map keeps
+        // its key order whatever the replay order is.
+        let mut events: Vec<(u64, u8, Option<(CanaryId, CanaryClaim)>, Option<AlarmLevel>)> =
+            Vec::with_capacity(wire.solved.len() + wire.lifts.len());
         for (code, commit_height, claimer, accepted_height) in wire.solved {
             let id = CanaryId::from_code(code)
                 .ok_or_else(|| serde::de::Error::custom("unknown canary code"))?;
-            book.alarm.apply(
-                id,
-                CanaryClaim {
-                    commit_height,
-                    claimer: Address(claimer),
-                    accepted_height,
-                },
-            );
+            let claim = CanaryClaim {
+                commit_height,
+                claimer: Address(claimer),
+                accepted_height,
+            };
+            events.push((accepted_height, 0, Some((id, claim)), None));
+        }
+        for (code, height) in wire.lifts {
+            let level = AlarmLevel::from_code(code)
+                .ok_or_else(|| serde::de::Error::custom("unknown alarm level code"))?;
+            events.push((height, 1, None, Some(level)));
+        }
+        events.sort_by_key(|(height, order, _, _)| (*height, *order));
+        for (height, _, solved, lift) in events {
+            if let Some((id, claim)) = solved {
+                book.alarm.apply(id, claim);
+            }
+            if let Some(level) = lift {
+                book.lift(level, height).map_err(serde::de::Error::custom)?;
+            }
         }
         Ok(book)
     }
@@ -981,6 +1092,45 @@ mod tests {
 
     fn addr(n: u8) -> Address {
         Address([n; 32])
+    }
+
+    #[test]
+    fn only_a_lift_to_a_lower_level_lowers_the_alarm_and_it_survives_a_restart() {
+        let mut book = CanaryBook::new();
+        let claim = |at: u64| CanaryClaim {
+            commit_height: at,
+            claimer: addr(1),
+            accepted_height: at + 1,
+        };
+        book.force_solved(CanaryId::EccK1, claim(10));
+        let unlifted = book.state_root();
+        assert!(book.lift(AlarmLevel::Isolate, 20).is_err());
+        assert_eq!(book.state_root(), unlifted, "a refused lift writes nothing");
+        book.lift(AlarmLevel::Watch, 20).expect("a lower level");
+        assert_eq!(book.alarm().level(), AlarmLevel::Watch);
+        assert!(book.lift(AlarmLevel::Restrict, 21).is_err());
+        assert_ne!(book.state_root(), unlifted, "the lift is committed");
+
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Watch);
+        assert_eq!(restored.state_root(), book.state_root());
+
+        // A canary solved after the lift raises the alarm again.
+        book.force_solved(CanaryId::EccR1, claim(30));
+        assert_eq!(book.alarm().level(), AlarmLevel::Isolate);
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Isolate);
+
+        // A book that never lifted keeps its old wire form and digest.
+        let mut plain = CanaryBook::new();
+        plain.force_solved(CanaryId::EccK1, claim(10));
+        let wire = serde_json::to_string(&plain).unwrap();
+        let without_lifts = wire.replace(",\"lifts\":[]", "");
+        assert_ne!(wire, without_lifts);
+        let old: CanaryBook = serde_json::from_str(&without_lifts).unwrap();
+        assert_eq!(old.state_root(), unlifted);
     }
 
     #[test]
@@ -1008,10 +1158,6 @@ mod tests {
             );
         }
         assert_eq!(
-            CanaryId::Lat65.effect(),
-            CanaryEffect::Kind(AlarmKind::LatticeBreak)
-        );
-        assert_eq!(
             CanaryId::Lat87.effect(),
             CanaryEffect::Kind(AlarmKind::LatticeBreak)
         );
@@ -1019,17 +1165,28 @@ mod tests {
             CanaryId::Slh256s.effect(),
             CanaryEffect::Kind(AlarmKind::HashSigBreak)
         );
-        for id in [
-            CanaryId::HashSha3,
-            CanaryId::HashSha256,
-            CanaryId::HashKeccak,
-        ] {
+        for id in [CanaryId::HashSha3, CanaryId::HashKeccak] {
             assert_eq!(
                 id.effect(),
-                CanaryEffect::Kind(AlarmKind::HashBreak),
+                CanaryEffect::Kind(AlarmKind::HashBreakShake),
                 "{id:?}"
             );
         }
+        assert_eq!(
+            CanaryId::HashSha256.effect(),
+            CanaryEffect::Kind(AlarmKind::HashBreakSha2),
+            "the SHA-2 family alarms on its own"
+        );
+    }
+
+    #[test]
+    fn retired_canary_code_is_unassigned() {
+        assert_eq!(CanaryId::from_code(6), None);
+        assert_eq!(CanaryId::Lat87.code(), 7);
+        assert_eq!(
+            CanaryId::from_code(CanaryId::Lat87.code()),
+            Some(CanaryId::Lat87)
+        );
     }
 
     #[test]
@@ -1040,8 +1197,8 @@ mod tests {
         let keyed: BTreeSet<&Vec<u8>> = first.iter().filter(|p| !p.is_empty()).collect();
         assert_eq!(
             keyed.len(),
-            9,
-            "the nine keyed puzzles are pairwise distinct"
+            8,
+            "the eight keyed puzzles are pairwise distinct"
         );
         assert_eq!(genesis_digest(), genesis_digest());
     }
@@ -1054,7 +1211,6 @@ mod tests {
         assert_eq!(CanaryId::EccR1.puzzle().len(), 1 + 32);
         assert_eq!(CanaryId::Ecc25519.puzzle().len(), 32);
         assert_eq!(CanaryId::BlsG1.puzzle().len(), 48);
-        assert_eq!(CanaryId::Lat65.puzzle().len(), 1952);
         assert_eq!(CanaryId::Lat87.puzzle().len(), 2592);
         assert_eq!(CanaryId::Slh256s.puzzle().len(), 64);
     }
@@ -1082,7 +1238,7 @@ mod tests {
 
     #[test]
     fn signature_puzzles_reject_garbage() {
-        for id in [CanaryId::Lat65, CanaryId::Lat87, CanaryId::Slh256s] {
+        for id in [CanaryId::Lat87, CanaryId::Slh256s] {
             assert!(!id.verify(&[]));
             assert!(!id.verify(&[0u8; 64]));
             let mut proof = vec![0u8, 4];
@@ -1347,9 +1503,10 @@ mod tests {
         );
         state.apply(CanaryId::EccK1, claim(3));
         assert_eq!(state.level(), AlarmLevel::Isolate);
-        state.apply(CanaryId::Lat65, claim(4));
+        state.apply(CanaryId::Lat87, claim(4));
         assert!(state.has(AlarmKind::LatticeBreak));
-        assert!(!state.has(AlarmKind::HashBreak));
+        assert!(!state.has(AlarmKind::HashBreakShake));
+        assert!(!state.has(AlarmKind::HashBreakSha2));
         state.apply(CanaryId::Lat87, claim(5));
         assert_eq!(state.kinds().len(), 1);
         assert_eq!(state.claim(CanaryId::Ecc224).unwrap().commit_height, 1);
@@ -1363,7 +1520,7 @@ mod tests {
     /// and has to be a deliberate, reviewed change.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 9] = [
+        let pins: [(CanaryId, &str); 8] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",
@@ -1389,10 +1546,6 @@ mod tests {
                 "221166f87336643846eea07440736aeed4b32c9ab0cfc66693773238a5a0aaf1",
             ),
             (
-                CanaryId::Lat65,
-                "e6a9ae854deffffaf073a4a27c85a19cab0d48a3a33836d111f48abdf6313123",
-            ),
-            (
                 CanaryId::Lat87,
                 "26cb55e104557e01c865b03bbb8858ec028821431eda3183c6075cf5c9faed10",
             ),
@@ -1409,14 +1562,15 @@ mod tests {
                 id.name()
             );
         }
-        // The label carries its length, so the three signature puzzles
-        // (`C-LAT-65`, `C-LAT-87`, `C-SLH-256S`) and the set digest were
+        // The label carries its length, so the signature puzzles
+        // (`C-LAT-87`, `C-SLH-256S`) and the set digest were
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
+        // Re-derived again when the code-6 puzzle was retired from the set.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "5f5cfb7d09594a88a89b924dd9a25827f0cba015e8a73d6708e144e40facb54b"
+            "ab1f35ddb1d414c3fd70be1e5c45b3340ccd1d15c9c8070bdee064ca3a8c1a73"
         );
     }
 }
@@ -1431,10 +1585,17 @@ mod state_tests {
 
     #[test]
     fn the_codes_roundtrip_and_follow_the_genesis_order() {
-        for (index, id) in CanaryId::ALL.iter().enumerate() {
-            assert_eq!(usize::from(id.code()), index);
-            assert_eq!(CanaryId::from_code(id.code()), Some(*id));
+        let mut previous = None;
+        for id in CanaryId::ALL {
+            assert!(previous.is_none_or(|p| p < id.code()), "codes follow ALL");
+            assert_eq!(CanaryId::from_code(id.code()), Some(id));
+            previous = Some(id.code());
         }
+        assert_eq!(
+            CanaryId::from_code(6),
+            None,
+            "the retired code stays unassigned"
+        );
         assert_eq!(CanaryId::from_code(12), None);
         assert_eq!(CanaryId::from_code(255), None);
     }
@@ -1485,7 +1646,8 @@ mod state_tests {
         let back: CanaryBook = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.state_root(), book.state_root());
         assert_eq!(back.alarm().level(), AlarmLevel::Restrict);
-        assert!(back.alarm().has(AlarmKind::HashBreak));
+        assert!(back.alarm().has(AlarmKind::HashBreakShake));
+        assert!(!back.alarm().has(AlarmKind::HashBreakSha2));
         assert_eq!(back.pending_len(), 2);
         // An unknown canary code is refused, not skipped.
         let bad = r#"{"pending":[],"solved":[[99,1,[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],2]]}"#;

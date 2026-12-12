@@ -31,7 +31,7 @@
 //!    `pinned.pop_signers` is non-empty, strictly more than `2/3` of bonded
 //!    `PoP` anchor stake must co-sign `(network, aux_chain_id, aux_height,
 //!    parent_anchor_hash, aux_block.digest)` with hybrid Ed25519 + mandatory
-//!    ML-DSA-65 ([`crate::crypto::ctx::CROSS_DOMAIN_V1`]); anchoring two
+//!    disabled signature profile ([`crate::crypto::ctx::CROSS_DOMAIN_V1`]); anchoring two
 //!    distinct auxiliary blocks at the same `aux_height` is slashable through
 //!    [`verify_pop_equivocation`].
 //!
@@ -39,10 +39,8 @@
 //! by [`crate::cross_domain::economic_guard`] for `AuxPoW`/`PoP` ceiling checks and
 //! double-anchor contradiction slashing.
 //!
-//! INTAKE: economic-guard-only - merged-mining AuxPoW and proof-of-proof evidence is verified here and priced
-//! by `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so this
-//! family's finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! Reached from `AdapterSpec::AuxPowPop` through `IntakeState::register_domain`,
+//! where an unpinned spec is refused with `IntakeError::CommitteeNotPinned`.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::external::bitcoin_spv::sha256d;
@@ -87,7 +85,7 @@ pub struct PopAnchorSigner {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable `PoP` bond weight.
     pub bond_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, ML-DSA-65 co-signatures
+    /// Optional disabled signature profile public key; when non-empty, disabled signature profile co-signatures
     /// under `CROSS_DOMAIN_V1` are mandatory.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -100,7 +98,7 @@ pub struct PopSignature {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is registered.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is registered.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -155,7 +153,7 @@ impl PinnedAuxPowAnchor {
         acc
     }
 
-    /// Return the bonded `PoP` weight and whether an ML-DSA-65 key is attached
+    /// Return the bonded `PoP` weight and whether an disabled signature profile key is attached
     /// for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -749,9 +747,9 @@ fn index_pop_signers(
             });
         }
         if !signer.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &signer.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &signer.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: "invalid pinned ML-DSA-65 public key in auxpow PoP committee".into(),
+                    rule: "invalid pinned disabled signature profile public key in auxpow PoP committee".into(),
                 }
             })?;
         }
@@ -787,27 +785,21 @@ fn verify_pop_sig(
     if pq_pk.is_empty() {
         if !sig.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: "auxpow PoP carries unexpected ML-DSA-65 signature".into(),
+                what: "auxpow PoP carries unexpected disabled signature profile signature".into(),
             });
         }
         return Ok(false);
     }
     if sig.pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: "auxpow PoP missing mandatory ML-DSA-65 co-signature".into(),
+            what: "auxpow PoP missing mandatory disabled signature profile co-signature".into(),
         });
     }
-    pq::verify(
-        SchemeId::ML_DSA_65,
-        pq_pk,
-        msg,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &sig.pq_sig,
-    )
-    .map_err(|e| AdapterError::Crypto {
-        what: format!("auxpow PoP ML-DSA-65 verification failed: {e}"),
-    })?;
-    Ok(true)
+    // The co-signature profile is burned: no signature in it verifies, so
+    // a signature that carries one is refused rather than checked.
+    Err(AdapterError::Crypto {
+        what: "auxpow PoP carries a co-signature in the disabled signature profile, which never verifies".into(),
+    })
 }
 
 const fn min_pop_supermajority(total: u128) -> u128 {
@@ -1338,7 +1330,7 @@ impl AuxPowPopAdapter {
                     .unwrap_or(u64::MAX)
                     .max(1);
                 let scheme = if all_pq {
-                    ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+                    ObservedScheme::Scheme(SchemeId::BURNED_0102)
                 } else {
                     ObservedScheme::Scheme(SchemeId::ED25519)
                 };
@@ -1383,7 +1375,11 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
 
     fn has_pinned_trust_anchor(&self) -> bool {
         self.pinned.as_ref().is_some_and(|p| {
-            p.aux_chain_id >= 1 && p.trusted_parent_hash != [0u8; 32] && p.min_confirmations >= 1
+            p.aux_chain_id >= 1
+                && !bool::from(p.trusted_parent_hash.ct_eq(&[0u8; 32]))
+                && p.min_confirmations >= 1
+                && expand_compact_bits(p.max_target_bits).is_ok()
+                && (p.pop_signers.is_empty() || index_pop_signers(&p.pop_signers).is_ok())
         })
     }
 
@@ -1409,6 +1405,12 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
     }
 
     fn fault_probes(&self) -> Vec<FaultProbe> {
+        // Payload magic, the fixed-width aux block commitment, the outer and
+        // inner bincode vector lengths, then the parent header's version and
+        // previous-block hash precede its merkle root.
+        const AUX_BLOCK_BYTES: usize = 4 + 8 + 8 + 32 * 4;
+        const PARENT0_MERKLE_ROOT_OFFSET: usize =
+            PAYLOAD_MAGIC.len() + AUX_BLOCK_BYTES + 8 + 8 + 4 + 32;
         let sig_tail = self
             .golden
             .as_ref()
@@ -1418,11 +1420,43 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
             .as_ref()
             .and_then(|g| g.payload.get(8).copied())
             .map_or(0xFE, |b| b ^ 0xFF);
-        let flipped_sig = self
-            .golden
+        // A pure AuxPoW pin (no bonded PoP committee) carries no PoP
+        // signatures to corrupt, so the tail probe instead corrupts the
+        // carrier parent header's merkle root, which must fail the coinbase
+        // inclusion rule.
+        let tail_probe = if self
+            .pinned
             .as_ref()
-            .and_then(|g| g.payload.get(sig_tail).copied())
-            .map_or(0xCA, |b| b ^ 0xFF);
+            .is_some_and(|p| p.pop_signers.is_empty())
+        {
+            let flipped_root = self
+                .golden
+                .as_ref()
+                .and_then(|g| g.payload.get(PARENT0_MERKLE_ROOT_OFFSET).copied())
+                .map_or(0xCA, |b| b ^ 0xFF);
+            FaultProbe {
+                name: "refuses corrupted carrier parent merkle root".into(),
+                patch: BytePatch::InPayload {
+                    offset: PARENT0_MERKLE_ROOT_OFFSET,
+                    bytes: vec![flipped_root],
+                },
+                expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
+            }
+        } else {
+            let flipped_sig = self
+                .golden
+                .as_ref()
+                .and_then(|g| g.payload.get(sig_tail).copied())
+                .map_or(0xCA, |b| b ^ 0xFF);
+            FaultProbe {
+                name: "refuses corrupted PoP anchor signature".into(),
+                patch: BytePatch::InPayload {
+                    offset: sig_tail,
+                    bytes: vec![flipped_sig],
+                },
+                expect: ExpectedRefusal::Kind(RefusalKind::Crypto),
+            }
+        };
         vec![
             FaultProbe {
                 name: "refuses unsupported auxpow-pop evidence version".into(),
@@ -1462,14 +1496,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
                 },
                 expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
             },
-            FaultProbe {
-                name: "refuses corrupted PoP anchor signature".into(),
-                patch: BytePatch::InPayload {
-                    offset: sig_tail,
-                    bytes: vec![flipped_sig],
-                },
-                expect: ExpectedRefusal::Kind(RefusalKind::Crypto),
-            },
+            tail_probe,
             FaultProbe {
                 name: "refuses truncated auxpow-pop payload".into(),
                 patch: BytePatch::TruncatePayload { keep: 4 },
@@ -1490,7 +1517,7 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "doge-pop-mainnet";
@@ -1533,7 +1560,6 @@ mod tests {
 
     struct PopTestSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
         bond: u64,
     }
 
@@ -1541,7 +1567,6 @@ mod tests {
         fn new(seed: u8, bond: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
                 bond,
             }
         }
@@ -1550,7 +1575,9 @@ mod tests {
             PopAnchorSigner {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 bond_weight: self.bond,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                // The post-quantum co-signature profile is retired: signers
+                // pin no key in it.
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1558,10 +1585,7 @@ mod tests {
             PopSignature {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1719,11 +1743,11 @@ mod tests {
         assert_eq!(att.height, 88_000);
         assert_eq!(att.state_root, [0x51; 32]);
         assert_eq!(att.attested_event_root, Some([0x53; 32]));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 total_weight: 1_600,
                 slashable: true,
                 ..
@@ -1895,6 +1919,137 @@ mod tests {
         assert!(
             matches!(att.security, SecurityBacking::Work { .. }),
             "the non-PoP path must report Work backing, not a bonded signature set"
+        );
+    }
+    fn build_no_committee_fixture(
+        clear_pop_sigs: bool,
+    ) -> (PinnedAuxPowAnchor, AuxPowPopEvidence, RawConsensusEvidence) {
+        let (_, mut pinned, mut bundle, mut raw) = build_fixture();
+        pinned.pop_signers.clear();
+        if clear_pop_sigs {
+            bundle.pop_sigs.clear();
+        }
+        raw.payload = encode_auxpow_evidence(&bundle).expect("encode no-committee bundle");
+        (pinned, bundle, raw)
+    }
+
+    fn no_committee_policy(require_slashable: bool) -> VerificationPolicy {
+        VerificationPolicy {
+            min_depth: 6,
+            max_age: 1_000,
+            now: 88_100,
+            require_declared_match: true,
+            require_slashable,
+        }
+    }
+
+    #[test]
+    fn committee_less_pin_refuses_evidence_that_carries_pop_signatures() {
+        let (pinned, _bundle, raw) = build_no_committee_fixture(false);
+        let adapter = AuxPowPopAdapter::new(NET, Some(pinned));
+        for require_slashable in [false, true] {
+            let err = adapter
+                .verify(&raw, &no_committee_policy(require_slashable))
+                .expect_err("PoP signatures without a pinned committee must fail closed");
+            assert!(
+                matches!(
+                    &err,
+                    AdapterError::ConsensusRule { rule }
+                        if rule == "unexpected PoP signatures without pinned PoP committee"
+                ),
+                "require_slashable={require_slashable}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn committee_less_auxpow_passes_selftest_admission() {
+        let (pinned, bundle, raw) = build_no_committee_fixture(true);
+        let policy = no_committee_policy(false);
+        let adapter = AuxPowPopAdapter::new(NET, Some(pinned.clone())).with_golden(raw.clone());
+        let (report, facts) = admit_observed(&adapter, &policy);
+        assert!(report.golden_verified);
+        assert!(
+            report.admitted,
+            "committee-less AuxPoW adapter must pass selftest admission: {report:?}"
+        );
+        assert!(
+            facts.is_empty(),
+            "pure SHA-256d AuxPoW observes no signature scheme"
+        );
+
+        // Single-leaf aux tree (depth 0) must also be admitted.
+        let mut single_leaf_cb = Vec::new();
+        single_leaf_cb.extend_from_slice(b"\x01\x00\x00\x00coinbase-single:");
+        single_leaf_cb.extend_from_slice(&AUXPOW_COINBASE_MAGIC);
+        single_leaf_cb.extend_from_slice(&bundle.aux_block.digest);
+        single_leaf_cb.extend_from_slice(&1u32.to_le_bytes());
+        single_leaf_cb.extend_from_slice(&0u32.to_le_bytes());
+        let cb_hash = sha256d(&single_leaf_cb);
+        let other_tx = [0x99u8; 32];
+        let parent_mr = dsha_pair(&cb_hash, &other_tx);
+        let mut single_headers = Vec::new();
+        let mut prev = pinned.trusted_parent_hash;
+        for i in 0u8..6 {
+            let mr = if i == 0 { parent_mr } else { [0x70 + i; 32] };
+            let (hdr, h) = mine_header(prev, mr, 1_750_100_000 + u32::from(i) * 60, EASY_BITS);
+            single_headers.push(hdr);
+            prev = h;
+        }
+        let single_bundle = AuxPowPopEvidence {
+            aux_block: bundle.aux_block,
+            parent_headers: single_headers,
+            coinbase_tx: single_leaf_cb,
+            coinbase_index: 0,
+            coinbase_branch: vec![other_tx],
+            aux_slot_index: 0,
+            aux_branch: Vec::new(),
+            pop_sigs: Vec::new(),
+        };
+        let mut single_raw = raw;
+        single_raw.payload = encode_auxpow_evidence(&single_bundle).unwrap();
+        let single_adapter = AuxPowPopAdapter::new(NET, Some(pinned)).with_golden(single_raw);
+        let (single_report, _) = admit_observed(&single_adapter, &policy);
+        assert!(
+            single_report.admitted,
+            "single-leaf committee-less AuxPoW must pass selftest admission: {single_report:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_pins_report_no_trust_anchor() {
+        let (_, committee_pin, _, _) = build_fixture();
+        let (empty_pin, _, _) = build_no_committee_fixture(true);
+
+        assert!(!AuxPowPopAdapter::new(NET, None).has_pinned_trust_anchor());
+
+        let mut zero_chain = empty_pin.clone();
+        zero_chain.aux_chain_id = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_chain)).has_pinned_trust_anchor());
+
+        let mut zero_parent = empty_pin.clone();
+        zero_parent.trusted_parent_hash = [0u8; 32];
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_parent)).has_pinned_trust_anchor());
+
+        let mut bad_bits = empty_pin.clone();
+        bad_bits.max_target_bits = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(bad_bits)).has_pinned_trust_anchor());
+
+        let mut zero_bond = committee_pin.clone();
+        zero_bond.pop_signers[0].bond_weight = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_bond)).has_pinned_trust_anchor());
+
+        let mut duplicate_signer = committee_pin.clone();
+        let first = duplicate_signer.pop_signers[0].clone();
+        duplicate_signer.pop_signers[1] = first;
+        assert!(!AuxPowPopAdapter::new(NET, Some(duplicate_signer)).has_pinned_trust_anchor());
+
+        assert!(AuxPowPopAdapter::new(NET, Some(committee_pin.clone())).has_pinned_trust_anchor());
+        assert!(AuxPowPopAdapter::new(NET, Some(empty_pin.clone())).has_pinned_trust_anchor());
+        assert_ne!(
+            committee_pin.canonical_pin_digest(),
+            empty_pin.canonical_pin_digest(),
+            "empty and populated PoP committees must commit to distinct pin digests"
         );
     }
 }

@@ -88,7 +88,7 @@ impl BlockHarness {
         self.chain
             .add_transaction(tx)
             .expect("the mempool admits the door transaction");
-        let (block, _) = self
+        let block = self
             .chain
             .produce_block(Address::zero())
             .expect("a block is produced");

@@ -665,7 +665,15 @@ impl ExternalFinalityAdapter for NipopowAdapter {
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
-        self.pinned.is_some()
+        // A pin with a zero field is refused by every verification, so it is
+        // no anchor: the bridge must refuse before it reads a byte.
+        self.pinned.as_ref().is_some_and(|p| {
+            p.genesis_id != [0u8; 32]
+                && p.pow_target != [0u8; 32]
+                && p.min_superblocks_m != 0
+                && p.min_superblock_level != 0
+                && p.min_suffix_k != 0
+        })
     }
 
     fn verify(
@@ -941,6 +949,11 @@ pub(crate) mod tests {
             .verify_observed(&golden, &policy, &mut facts)
             .unwrap();
         assert_eq!(att.height, 16_385);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.state_root, bundle.suffix[0].state_root);
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
         match att.security {

@@ -9,6 +9,17 @@ use std::collections::BTreeMap;
 /// message cost memory and hashing time without limit.
 const MAX_CUSTOM_KIND_BYTES: usize = 256;
 
+/// Most messages the registry holds. Expired messages are pruned, so this
+/// bounds a burst, not the registry's lifetime.
+pub const MAX_REGISTERED_MESSAGES: usize = 65_536;
+
+/// Most live messages one sender holds, so one sender cannot fill the
+/// registry every other sender shares.
+pub const MAX_MESSAGES_PER_SENDER: usize = 256;
+
+/// Most bytes of sender key or signature a message carries.
+pub const MAX_MESSAGE_AUTH_BYTES: usize = 8_192;
+
 /// Longest a message row may be retained. `expiry_height` and `source_height`
 /// are chosen by whoever built the message, so a row that names `u64::MAX`
 /// would otherwise never be pruned and the registry would grow without bound.
@@ -83,6 +94,34 @@ impl CrossDomainMessageRegistry {
                 hex::encode(message.message_id)
             ));
         }
+        if message.sender == crate::core::address::Address::zero() {
+            return Err("A cross-domain message names a zero sender".into());
+        }
+        if message.payload_hash == [0u8; 32] {
+            return Err("A cross-domain message commits to a zero payload".into());
+        }
+        if message.sender_public_key.len() > MAX_MESSAGE_AUTH_BYTES
+            || message.sender_signature.len() > MAX_MESSAGE_AUTH_BYTES
+        {
+            return Err(format!(
+                "A cross-domain message's sender key or signature exceeds {MAX_MESSAGE_AUTH_BYTES} bytes"
+            ));
+        }
+        if self.messages.len() >= MAX_REGISTERED_MESSAGES {
+            return Err(format!(
+                "The message registry holds its maximum of {MAX_REGISTERED_MESSAGES} messages"
+            ));
+        }
+        let from_sender = self
+            .messages
+            .values()
+            .filter(|m| m.sender == message.sender)
+            .count();
+        if from_sender >= MAX_MESSAGES_PER_SENDER {
+            return Err(format!(
+                "Sender holds its maximum of {MAX_MESSAGES_PER_SENDER} live messages"
+            ));
+        }
         self.messages.insert(message.message_id, message);
         Ok(())
     }
@@ -128,7 +167,6 @@ impl CrossDomainMessageRegistry {
                 let qclass_tag: u8 = match msg.source_quantum_class {
                     None => 0,
                     Some(crate::crypto::facts::QuantumClass::Classical) => 1,
-                    Some(crate::crypto::facts::QuantumClass::Lattice) => 2,
                     Some(crate::crypto::facts::QuantumClass::Hash) => 3,
                 };
                 hash_fields_bytes(&[
@@ -172,8 +210,8 @@ mod tests {
         crate::core::hash::hash_fields_bytes(&[label])
     }
 
-    fn make_message(nonce: u64) -> CrossDomainMessage {
-        CrossDomainMessage::new(CrossDomainMessageParams {
+    fn params(nonce: u64) -> CrossDomainMessageParams {
+        CrossDomainMessageParams {
             source_domain: 1,
             target_domain: 2,
             source_height: 10,
@@ -184,7 +222,44 @@ mod tests {
             payload_hash: hash(b"payload"),
             kind: MessageKind::BridgeLock,
             expiry_height: 100,
-        })
+        }
+    }
+
+    fn make_message(nonce: u64) -> CrossDomainMessage {
+        CrossDomainMessage::new(params(nonce))
+    }
+
+    /// A message with a zero sender, a zero payload or an oversized
+    /// authentication blob is refused, and one sender cannot hold more than
+    /// its share of the registry.
+    #[test]
+    fn the_registry_refuses_blank_oversized_and_one_sender_floods() {
+        let mut registry = CrossDomainMessageRegistry::new();
+        let blank_sender = CrossDomainMessage::new(CrossDomainMessageParams {
+            sender: crate::core::address::Address::zero(),
+            ..params(0)
+        });
+        assert!(registry.insert(blank_sender).is_err());
+        let blank_payload = CrossDomainMessage::new(CrossDomainMessageParams {
+            payload_hash: [0u8; 32],
+            ..params(0)
+        });
+        assert!(registry.insert(blank_payload).is_err());
+        let mut oversized = make_message(0);
+        oversized.sender_signature = vec![1; MAX_MESSAGE_AUTH_BYTES + 1];
+        assert!(registry.insert(oversized).is_err());
+        assert!(registry.is_empty());
+        for nonce in 0..MAX_MESSAGES_PER_SENDER as u64 {
+            registry.insert(make_message(nonce)).unwrap();
+        }
+        assert!(registry
+            .insert(make_message(MAX_MESSAGES_PER_SENDER as u64))
+            .is_err());
+        let other = CrossDomainMessage::new(CrossDomainMessageParams {
+            sender: test_addr_from_byte(9u8),
+            ..params(0)
+        });
+        registry.insert(other).unwrap();
     }
 
     #[test]

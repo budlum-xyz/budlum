@@ -37,7 +37,7 @@
 //!    must fall inside the pinned epoch `[first_slot, last_slot]` and
 //!    `parent_slot < slot`.
 //! 5. **Hybrid post-quantum non-downgrade**: every validator with a registered
-//!    ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature under
+//!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`]. Ed25519 alone remains valid for
 //!    pinned validators that carry no PQ key (Solana mainnet today), and the
 //!    attestation reports exactly which combination was checked.
@@ -48,8 +48,9 @@
 //!    prover remains slashable on contradiction).
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! admission/submission/slashing; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
+//! admission/submission/slashing; reached from `AdapterSpec::SolanaTowerBft`
+//! through `IntakeState::register_domain`, where an unpinned spec is refused
+//! with `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -89,7 +90,7 @@ pub struct SolanaValidator {
     pub stake_lamports: u64,
     /// Classical Ed25519 signing key for votes.
     pub ed25519_pubkey: [u8; 32],
-    /// Optional ML-DSA-65 post-quantum key enforced on every vote from this
+    /// Optional disabled signature profile post-quantum key enforced on every vote from this
     /// validator.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -112,6 +113,19 @@ pub struct PinnedSolEpoch {
     pub has_bonded_slash_escrow: bool,
     /// Pinned active stake distribution (`1..=2048` vote accounts).
     pub validators: Vec<SolanaValidator>,
+}
+
+impl PinnedSolEpoch {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a non-empty genesis, an ordered slot range and a roster of distinct,
+    /// non-zero, stake-carrying keys.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        SolanaTowerBftAdapter::validate_pinned(self).map(|_| ())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,7 +345,6 @@ impl SolanaTowerBftAdapter {
         }
         let mut index = BTreeMap::new();
         let mut seen_ed25519 = BTreeSet::new();
-        let mut seen_pq = BTreeSet::new();
         let mut total_stake: u128 = 0;
         for (idx, validator) in pinned.validators.iter().enumerate() {
             if validator.vote_account == [0u8; 32] {
@@ -355,15 +368,11 @@ impl SolanaTowerBftAdapter {
                 });
             }
             if !validator.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &validator.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in pinned Solana epoch".into(),
-                })?;
-                if !seen_pq.insert(validator.pq_pubkey.as_slice()) {
-                    return Err(AdapterError::ConsensusRule {
-                        rule: "duplicate ML-DSA-65 public key in pinned Solana epoch".into(),
-                    });
-                }
+                return Err(AdapterError::ConsensusRule {
+                    rule:
+                        "pinned Solana validator names the retired post-quantum signature profile"
+                            .into(),
+                });
             }
             if index.insert(validator.vote_account, idx).is_some() {
                 return Err(AdapterError::ConsensusRule {
@@ -379,7 +388,7 @@ impl SolanaTowerBftAdapter {
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
-    ) -> Result<(FinalityAttestation, bool), AdapterError> {
+    ) -> Result<(FinalityAttestation, bool, Hash32), AdapterError> {
         if evidence.adapter != self.descriptor.id {
             return Err(AdapterError::WrongAdapter {
                 expected: self.descriptor.name.clone(),
@@ -422,11 +431,12 @@ impl SolanaTowerBftAdapter {
 
         if bank.slot == 0
             || bank.bank_hash == [0u8; 32]
+            || bank.parent_bank_hash == [0u8; 32]
             || bank.tx_root == [0u8; 32]
             || bank.parent_slot >= bank.slot
         {
             return Err(AdapterError::ConsensusRule {
-                rule: "Solana slot, bank_hash, tx_root must be non-zero and parent_slot < slot"
+                rule: "Solana slot, bank_hash, parent_bank_hash, tx_root must be non-zero and parent_slot < slot"
                     .into(),
             });
         }
@@ -542,25 +552,15 @@ impl SolanaTowerBftAdapter {
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature on Solana Tower vote".into(),
             })?;
-            if validator.pq_pubkey.is_empty() {
-                all_pq = false;
-            } else {
-                if vote.pq_sig.is_empty() {
-                    return Err(AdapterError::Crypto {
-                        what: "missing mandatory ML-DSA-65 co-signature on Solana Tower vote"
-                            .into(),
-                    });
-                }
-                crate::crypto::primitives::PqKeyPair::verify(
-                    &validator.pq_pubkey,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &msg,
-                    &vote.pq_sig,
-                )
-                .map_err(|_| AdapterError::Crypto {
-                    what: "invalid ML-DSA-65 co-signature on Solana Tower vote".into(),
-                })?;
+            // The post-quantum co-signature profile is retired: a co-signature
+            // riding along with a valid Ed25519 vote is refused, not ignored.
+            if !validator.pq_pubkey.is_empty() || !vote.pq_sig.is_empty() {
+                return Err(AdapterError::Crypto {
+                    what: "Solana Tower vote carries a co-signature in the retired post-quantum profile"
+                        .into(),
+                });
             }
+            all_pq = false;
             signed_stake = signed_stake
                 .checked_add(u128::from(validator.stake_lamports))
                 .ok_or_else(|| AdapterError::ConsensusRule {
@@ -576,7 +576,7 @@ impl SolanaTowerBftAdapter {
         }
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -589,7 +589,7 @@ impl SolanaTowerBftAdapter {
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
             height: bank.slot,
             state_root: bank.bank_hash,
-            attested_block_hash: Some(bank.header_hash),
+            attested_block_hash: Some(bank.bank_hash),
             attested_event_root: None,
             attested_tx_root: Some(bank.tx_root),
             finalized_at: bank.slot,
@@ -605,7 +605,7 @@ impl SolanaTowerBftAdapter {
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
         };
-        Ok((attestation, all_pq))
+        Ok((attestation, all_pq, bank.parent_bank_hash))
     }
 }
 
@@ -615,7 +615,22 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
-        self.pinned.is_some()
+        self.pinned
+            .as_ref()
+            .is_some_and(|p| Self::validate_pinned(p).is_ok())
+    }
+
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        let policy = VerificationPolicy {
+            min_depth: SOL_TOWER_DEPTH,
+            require_declared_match: false,
+            max_age: 0,
+            now: 0,
+            require_slashable: false,
+        };
+        self.verify_inner(evidence, &policy)
+            .ok()
+            .map(|(_, _, parent_bank_hash)| parent_bank_hash)
     }
 
     fn verify(
@@ -623,7 +638,7 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
-        self.verify_inner(evidence, policy).map(|(att, _)| att)
+        self.verify_inner(evidence, policy).map(|(att, _, _)| att)
     }
 
     fn verify_observed(
@@ -632,10 +647,10 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
         policy: &VerificationPolicy,
         observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
-        let (att, all_pq) = self.verify_inner(evidence, policy)?;
+        let (att, all_pq, _) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -711,7 +726,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NETWORK: &str = "mainnet-beta";
     const GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -722,7 +737,6 @@ mod tests {
 
     struct StakeNode {
         ed: KeyPair,
-        pq: PqKeyPair,
         vote_account: [u8; 32],
         stake: u64,
     }
@@ -735,7 +749,6 @@ mod tests {
             vote_account[1] = 0x5A;
             Self {
                 ed,
-                pq: PqKeyPair::generate(),
                 vote_account,
                 stake,
             }
@@ -766,10 +779,7 @@ mod tests {
                 confirmation_count,
                 last_voted_slot,
                 ed25519_sig: self.ed.sign(&msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -797,7 +807,7 @@ mod tests {
                 vote_account: n.vote_account,
                 stake_lamports: n.stake,
                 ed25519_pubkey: n.id(),
-                pq_pubkey: n.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let pinned = PinnedSolEpoch {
@@ -886,7 +896,10 @@ mod tests {
             }
         ));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            0
+        );
 
         // Honest disclosure: bare mainnet stake fails require_slashable.
         let mut slash_req = policy.clone();
@@ -939,7 +952,6 @@ mod tests {
         // (40% stake) could be replayed verbatim under VA_1 (30% stake) to reach 70% > 2/3.
         let mut aliased_pinned = pinned.clone();
         aliased_pinned.validators[1].ed25519_pubkey = aliased_pinned.validators[0].ed25519_pubkey;
-        aliased_pinned.validators[1].pq_pubkey = aliased_pinned.validators[0].pq_pubkey.clone();
         let single_vote =
             nodes[0].sign_vote(&net_hash, SLOT, &bundle_a.bank.bank_hash, 32, SLOT - 32);
         let mut replayed_vote = single_vote.clone();
@@ -1009,7 +1021,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 
@@ -1155,6 +1167,224 @@ mod tests {
         assert!(matches!(
             blank_adapter.verify(&blank_ev, &policy),
             Err(AdapterError::ConsensusRule { .. })
+        ));
+    }
+
+    #[test]
+    fn tower_trust_anchor_gate_and_domain_bridge_integration() {
+        use crate::cross_domain::external::domain_bridge::{
+            encode_external_evidence, ExternalDomainFinalityBridge,
+            EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+        };
+        use crate::domain::finality_adapter::{DomainFinalityAdapter, FinalityStatus};
+        use crate::domain::hash_finality_proof;
+        use crate::domain::types::{
+            ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus, RootScheme,
+        };
+
+        let (pinned, _, evidence, golden) = build_tower_fixture(false);
+        let unpinned = SolanaTowerBftAdapter::new(NETWORK, None);
+        assert!(!unpinned.has_pinned_trust_anchor());
+
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
+        assert!(
+            adapter.has_pinned_trust_anchor(),
+            "pinned SolanaTowerBftAdapter must declare a pinned trust anchor"
+        );
+
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: SLOT,
+            require_slashable: false,
+        };
+        let proof = encode_external_evidence(&golden).expect("encode proof");
+        let proof_hash = hash_finality_proof(&proof).expect("hash proof");
+        let domain = ConsensusDomain {
+            id: 25,
+            kind: ConsensusKind::Custom(String::from("solana-tower-bft")),
+            status: DomainStatus::Active,
+            domain_chain_id: 101,
+            operator: Some(Address::from([0x09; 32])),
+            operator_bond: 1_000_000,
+            config_hash: [0; 32],
+            validator_set_hash: [0; 32],
+            finality_adapter: EXTERNAL_DOMAIN_FINALITY_ADAPTER.to_string(),
+            min_confirmations: 1,
+            bridge_enabled: true,
+            block_hash_scheme: RootScheme::Sha256,
+            state_root_scheme: RootScheme::Sha256,
+            tx_root_scheme: RootScheme::Sha256,
+            last_committed_height: SLOT - 1,
+            last_committed_hash: evidence.bank.parent_bank_hash,
+            pow_parameters: None,
+            zk_program_allowlist: Vec::new(),
+            plugin_code_hash: None,
+            genesis_state_root: [0; 32],
+        };
+        let commitment = DomainCommitment {
+            domain_id: 25,
+            domain_height: SLOT,
+            domain_block_hash: evidence.bank.bank_hash,
+            parent_domain_block_hash: evidence.bank.parent_bank_hash,
+            state_root: evidence.bank.bank_hash,
+            tx_root: evidence.bank.tx_root,
+            event_root: [0; 32],
+            finality_proof_hash: proof_hash,
+            consensus_kind: domain.kind.clone(),
+            validator_set_hash: [0; 32],
+            timestamp_ms: 0,
+            sequence: 1,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        let bridge = ExternalDomainFinalityBridge::new(Box::new(adapter), policy);
+        let status = bridge
+            .verify_finality(&domain, &commitment, &proof)
+            .expect("bridge verify");
+        assert_eq!(status, FinalityStatus::Finalized);
+    }
+
+    #[test]
+    fn tower_rejects_zero_parent_bank_hash() {
+        let (pinned, nodes, mut bundle, mut ev) = build_tower_fixture(false);
+        let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
+        bundle.bank.parent_bank_hash = [0u8; 32];
+        bundle.bank.header_hash = bundle.bank.compute_hash(&net_hash);
+        bundle.votes = nodes[0..3]
+            .iter()
+            .map(|n| n.sign_vote(&net_hash, SLOT, &bundle.bank.bank_hash, 32, SLOT - 32))
+            .collect();
+        ev.payload = encode_sol_evidence(&bundle).expect("encode");
+
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: SLOT,
+            require_slashable: false,
+        };
+        assert!(
+            matches!(
+                adapter.verify(&ev, &policy),
+                Err(AdapterError::ConsensusRule { .. })
+            ),
+            "zero parent_bank_hash must fail closed"
+        );
+    }
+
+    #[test]
+    fn tower_attested_parent_links_bank_hash_and_adjudicates_falsity() {
+        use crate::cross_domain::external::falsity::{
+            adjudicate, BookSlot, Refusal, Ruling, SuccessorView,
+        };
+        use std::collections::BTreeSet;
+
+        let (pinned, nodes, ev_s_bundle, ev_s) = build_tower_fixture(false);
+        let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned.clone()));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: SLOT + 1,
+            require_slashable: false,
+        };
+
+        let att_s = adapter.verify(&ev_s, &policy).expect("slot s verifies");
+        assert_eq!(att_s.attested_block_hash, Some(ev_s_bundle.bank.bank_hash));
+        assert_eq!(
+            adapter.attested_parent(&ev_s),
+            Some(ev_s_bundle.bank.parent_bank_hash)
+        );
+
+        // Unpinned or tampered evidence must return None from attested_parent.
+        let unpinned = SolanaTowerBftAdapter::new(NETWORK, None);
+        assert_eq!(unpinned.attested_parent(&ev_s), None);
+        let mut tampered = ev_s.clone();
+        if let Some(b) = tampered.payload.last_mut() {
+            *b ^= 0xFF;
+        }
+        assert_eq!(adapter.attested_parent(&tampered), None);
+
+        let build_successor =
+            |parent_bank_hash: [u8; 32], bank_hash: [u8; 32], submitter_byte: u8| {
+                let mut bank = SolBankHeader {
+                    epoch: EPOCH,
+                    slot: SLOT + 1,
+                    parent_slot: SLOT,
+                    bank_hash,
+                    parent_bank_hash,
+                    tx_root: [0xD4; 32],
+                    header_hash: [0; 32],
+                };
+                bank.header_hash = bank.compute_hash(&net_hash);
+                let votes = nodes[0..3]
+                    .iter()
+                    .map(|n| n.sign_vote(&net_hash, SLOT + 1, &bank.bank_hash, 32, SLOT - 31))
+                    .collect();
+                let ev_bundle = SolanaTowerEvidence { bank, votes };
+                RawConsensusEvidence {
+                    adapter: adapter.descriptor().id,
+                    evidence_version: EVIDENCE_VERSION,
+                    network: NETWORK.into(),
+                    payload: encode_sol_evidence(&ev_bundle).expect("encode successor"),
+                    declared_height: SLOT + 1,
+                    declared_root: bank_hash,
+                    submitter: Address::from([submitter_byte; 32]),
+                }
+            };
+
+        let book_slot = BookSlot {
+            domain: att_s.domain,
+            adapter: att_s.adapter,
+            height: att_s.height,
+            evidence_version: att_s.evidence_version,
+            evidence_digest: att_s.evidence_digest,
+            carrier: ev_s.submitter,
+            attested_block_hash: att_s.attested_block_hash,
+        };
+        let decided = BTreeSet::new();
+
+        // Honest adjacent successor pointing at predecessor's bank_hash must NOT be refuted.
+        let ev_honest = build_successor(ev_s_bundle.bank.bank_hash, [0xB2; 32], 0x55);
+        let att_honest = adapter
+            .verify(&ev_honest, &policy)
+            .expect("honest successor");
+        let view_honest = SuccessorView {
+            domain: att_honest.domain,
+            adapter: att_honest.adapter,
+            height: att_honest.height,
+            evidence_version: att_honest.evidence_version,
+            evidence_digest: att_honest.evidence_digest,
+            carrier: ev_honest.submitter,
+            attested_parent: adapter.attested_parent(&ev_honest),
+        };
+        assert_eq!(
+            adjudicate(&view_honest, &book_slot, ev_honest.submitter, &decided),
+            Ruling::Refused(Refusal::NoContradiction)
+        );
+
+        // Forked successor pointing at a different parent bank_hash must refute predecessor.
+        let ev_fork = build_successor([0xEF; 32], [0xB3; 32], 0x66);
+        let att_fork = adapter.verify(&ev_fork, &policy).expect("fork successor");
+        let view_fork = SuccessorView {
+            domain: att_fork.domain,
+            adapter: att_fork.adapter,
+            height: att_fork.height,
+            evidence_version: att_fork.evidence_version,
+            evidence_digest: att_fork.evidence_digest,
+            carrier: ev_fork.submitter,
+            attested_parent: adapter.attested_parent(&ev_fork),
+        };
+        assert!(matches!(
+            adjudicate(&view_fork, &book_slot, ev_fork.submitter, &decided),
+            Ruling::Refuted { .. }
         ));
     }
 }

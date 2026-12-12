@@ -87,6 +87,11 @@ impl DomainPluginRegistry {
         domain_id: DomainId,
         plugin: Arc<dyn ConsensusDomainPlugin>,
     ) -> Result<(), String> {
+        if plugin.finality_adapter().adapter_name().trim().is_empty() {
+            return Err(format!(
+                "Plugin for domain {domain_id} has an empty finality adapter name"
+            ));
+        }
         if self.plugins.contains_key(&domain_id) {
             return Err(format!(
                 "Plugin already registered for domain {domain_id}; changing it is a consensus \
@@ -119,6 +124,12 @@ impl DomainPluginRegistry {
         domain_id: DomainId,
         plugin: Arc<dyn ConsensusDomainPlugin>,
     ) -> Result<PluginReplacement, String> {
+        let next_adapter = plugin.finality_adapter().adapter_name();
+        if next_adapter.trim().is_empty() {
+            return Err(format!(
+                "Replacement plugin for domain {domain_id} has an empty finality adapter name"
+            ));
+        }
         if self.replacements.len() >= MAX_PLUGIN_REPLACEMENTS {
             return Err(format!(
                 "Plugin replacement log full at {MAX_PLUGIN_REPLACEMENTS} entries"
@@ -130,10 +141,17 @@ impl DomainPluginRegistry {
                  a first registration goes through `register`"
             )
         })?;
+        if previous.kind() != plugin.kind() {
+            return Err(format!(
+                "Cannot replace {:?} plugin for domain {domain_id} with {:?} plugin",
+                previous.kind(),
+                plugin.kind()
+            ));
+        }
         let record = PluginReplacement {
             domain_id,
             previous_adapter: previous.finality_adapter().adapter_name().to_string(),
-            next_adapter: plugin.finality_adapter().adapter_name().to_string(),
+            next_adapter: next_adapter.to_string(),
         };
         self.plugins.insert(domain_id, plugin);
         self.replacements.push(record.clone());
@@ -275,7 +293,9 @@ mod tests {
         miner_engine
             .register_committed_plot("miner-a", 8_000_000, leaves)
             .expect("commit Merkle plot");
-        let mut block = Block::new(1, "0".repeat(64), Vec::new());
+        // The block names the domain's own chain: the gate refuses a block
+        // signed for any other chain id.
+        let mut block = Block::new_with_chain_id(1, "0".repeat(64), Vec::new(), 77_700);
         miner_engine
             .prepare_block(&mut block, &bc.state)
             .expect("prepare Merkle-proven PoSpace block");
@@ -297,10 +317,72 @@ mod tests {
         assert_eq!(commitment.domain_height, 1);
 
         let mut tampered = block;
-        tampered.vrf_proof[90] ^= 0xff;
+        tampered.domain_witness[90] ^= 0xff;
         tampered.hash = tampered.calculate_hash();
         assert!(bc
             .validate_and_extract_domain_block(domain_id, &tampered, &[], 2)
             .is_err());
+    }
+
+    #[test]
+    fn registry_refuses_blank_adapter_name_and_cross_kind_replacement() {
+        use crate::consensus::poa::{PoAConfig, PoAEngine};
+        use crate::consensus::ConsensusEngine;
+        use crate::domain::finality_adapter::{
+            DomainFinalityAdapter, FinalityError, FinalityProof, FinalityStatus,
+        };
+        use crate::domain::plugin::PoADomainPlugin;
+        use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainCommitment};
+
+        struct BlankAdapter;
+        impl DomainFinalityAdapter for BlankAdapter {
+            fn adapter_name(&self) -> &'static str {
+                "   "
+            }
+            fn verify_finality_in(
+                &self,
+                _registry: &crate::crypto::scheme::SchemeStatusRegistry,
+                _domain: &ConsensusDomain,
+                _commitment: &DomainCommitment,
+                _proof: &FinalityProof,
+            ) -> Result<FinalityStatus, FinalityError> {
+                Err(FinalityError("blank".into()))
+            }
+        }
+
+        struct BlankPlugin(Arc<PoWEngine>, BlankAdapter);
+        impl ConsensusDomainPlugin for BlankPlugin {
+            fn kind(&self) -> ConsensusKind {
+                ConsensusKind::PoW
+            }
+            fn consensus(&self) -> &dyn ConsensusEngine {
+                self.0.as_ref()
+            }
+            fn finality_adapter(&self) -> &dyn DomainFinalityAdapter {
+                &self.1
+            }
+        }
+
+        let mut registry = DomainPluginRegistry::new();
+        let blank: Arc<dyn ConsensusDomainPlugin> =
+            Arc::new(BlankPlugin(Arc::new(PoWEngine::new(1)), BlankAdapter));
+        assert!(
+            registry.register(1, Arc::clone(&blank)).is_err(),
+            "blank adapter name must be refused at register"
+        );
+
+        registry.register(1, plugin()).expect("valid PoW plugin");
+        assert!(
+            registry.replace(1, blank).is_err(),
+            "blank adapter name must be refused at replace"
+        );
+
+        let poa_plugin: Arc<dyn ConsensusDomainPlugin> = Arc::new(PoADomainPlugin::new(Arc::new(
+            PoAEngine::new(PoAConfig::default(), None),
+        )));
+        assert!(
+            registry.replace(1, poa_plugin).is_err(),
+            "replacing a domain plugin with a different ConsensusKind must fail closed"
+        );
     }
 }

@@ -1,0 +1,294 @@
+//! Locked blocks and certified checkpoints end to end (T0 and T1).
+//!
+//! A node that leads the lane B lock order locks its own tip; the next block
+//! carries that lock over its parent, writes the lock hash and the ladder
+//! step into its header, and a follower that holds no lane key accepts the
+//! chain by verifying every lock against its own state. Once both lanes
+//! attest a checkpoint, the next block carries its LDF certificate and every
+//! node raises `final_height` from it.
+
+use std::sync::Arc;
+
+use budlum_bpqs::lms::LmsHeight;
+
+use crate::chain::blockchain::Blockchain;
+use crate::consensus::ldf::lanes::{
+    committee_set, select_committee, LaneMember, WorkHcleChain, MIN_WORK_BOND,
+};
+use crate::consensus::ldf::lock::LaneFlags;
+use crate::consensus::ldf::params::LdfParams;
+use crate::consensus::ldf::sig::LaneSigner;
+use crate::consensus::pos::{PoSConfig, PoSEngine};
+use crate::core::account::Validator;
+use crate::core::address::Address;
+use crate::crypto::primitives::ValidatorKeys;
+
+const DEV: u64 = 45_262;
+const MEMBER: [u8; 32] = [0xB7; 32];
+
+/// A devnet chain with one validator and one work-lane member that holds
+/// every committee seat. `leader` gives the engine the member's lane B key
+/// and HCLE chain.
+fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
+    let pubkey = Address::from(keys.sig_key.public_key_bytes());
+    let signer = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
+    let lane_key = signer.key();
+    let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
+    let commitment = hcle.commitment();
+    // The validator leads its lane A slots with the HCLE chain of its keys,
+    // registered at genesis so that it is active from the first block.
+    let slot_chain = || keys.hcle_chain(DEV).expect("the validator's HCLE chain");
+    let engine = if leader {
+        PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
+            .with_lane_b_signer(MEMBER, signer, hcle)
+            .with_hcle_chain(slot_chain())
+    } else {
+        PoSEngine::new(PoSConfig::default(), None)
+    };
+    let mut blockchain = Blockchain::new(Arc::new(engine), None, DEV, None);
+    blockchain
+        .fund_development_account(&pubkey)
+        .expect("devnet faucet");
+    blockchain.state.validators.clear();
+    let mut validator = Validator::new(pubkey, 1000);
+    validator.hcle = Some(
+        crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            pubkey.0,
+            slot_chain().commitment(),
+            slot_chain().length(),
+        )
+        .expect("genesis HCLE registration"),
+    );
+    // A validator counts toward the consensus set only with its BLS key, a
+    // proof of possession bound to this chain and its lane A key.
+    let bls = keys.bls_key.as_ref().expect("the keys hold a BLS key");
+    validator.bls_public_key = bls.public_key.clone();
+    validator.pop_signature = bls.generate_pop(DEV, &pubkey);
+    validator.lane_key = keys.lane_key_bytes(DEV).expect("the keys hold a lane key");
+    validator.active = true;
+    blockchain.state.validators.insert(pubkey, validator);
+
+    let settlement = &mut blockchain.state.settlement;
+    settlement
+        .ldf
+        .lane_a
+        .insert(LaneMember {
+            id: pubkey.0,
+            weight: 1000,
+            key: keys.lane_signer(DEV).unwrap().key(),
+            export_key: Vec::new(),
+        })
+        .unwrap();
+    let lane_a = settlement.ldf.lane_a.clone();
+    settlement
+        .work_lane
+        .register(MEMBER, MIN_WORK_BOND, lane_key, commitment, 0, &lane_a)
+        .unwrap();
+    let lane_b = settlement.work_lane.lane_set();
+    let seats = select_committee(
+        &lane_b,
+        &settlement.ldf.last_certificate,
+        0,
+        &LdfParams::for_chain(DEV),
+    );
+    settlement.ldf.committee = committee_set(&lane_b, &seats);
+    settlement.ldf.committee_seats = seats;
+    (blockchain, pubkey)
+}
+
+#[test]
+fn a_lock_leader_locks_the_tip_and_a_follower_accepts_the_locked_chain() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    assert!(leader.state.settlement.ldf.locks_active());
+
+    let mut blocks = Vec::new();
+    for height in 1..=6u64 {
+        let block = leader
+            .produce_block(producer)
+            .unwrap_or_else(|| panic!("block {height} was not produced"));
+        let lock = block
+            .parent_lock
+            .as_ref()
+            .unwrap_or_else(|| panic!("block {height} carries no lock"));
+        assert_eq!(lock.height, height - 1);
+        assert_eq!(lock.leader, MEMBER);
+        assert!(block.lane_flags.has(LaneFlags::LOCKED));
+        assert!(!block.lane_flags.has(LaneFlags::PROVISIONAL));
+        assert_eq!(block.parent_lock_hash, lock.hash());
+        assert_eq!(block.ladder_index, height);
+        assert_eq!(block.proposal_commit, block.proposal_commitment());
+        blocks.push(block);
+    }
+    let member = &leader.state.settlement.work_lane.members[&MEMBER];
+    assert_eq!(member.work_credit, 6);
+    assert!(member.last_leaf.is_some());
+    assert_eq!(leader.state.settlement.ldf.ladder.0, 6);
+
+    // A follower without any lane key verifies every lock on its own state.
+    for block in &blocks {
+        follower
+            .validate_and_add_block(block.clone())
+            .unwrap_or_else(|e| panic!("follower refused block {}: {e}", block.index));
+    }
+    assert_eq!(
+        follower.state.settlement.ldf.ladder,
+        leader.state.settlement.ldf.ladder
+    );
+    assert_eq!(
+        follower.state.settlement.ldf.last_lock_hash(),
+        leader.state.settlement.ldf.last_lock_hash()
+    );
+}
+
+#[test]
+fn a_block_whose_lock_was_swapped_for_a_forged_one_is_refused() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let first = leader.produce_block(producer).unwrap();
+    follower.validate_and_add_block(first).unwrap();
+    let mut second = leader.produce_block(producer).unwrap();
+    let lock = second.parent_lock.as_mut().unwrap();
+    lock.signature[10] ^= 0xFF;
+    // The lock is in the hash preimage: the tampered block no longer hashes
+    // to itself, and re-hashing it breaks the producer signature.
+    assert!(follower.validate_and_add_block(second.clone()).is_err());
+    second.hash = second.calculate_hash();
+    assert!(follower.validate_and_add_block(second).is_err());
+}
+
+#[test]
+fn a_checkpoint_certificate_rides_in_the_next_block_and_raises_final_height() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    let mut blocks = Vec::new();
+    for _ in 0..interval {
+        blocks.push(leader.produce_block(producer).unwrap());
+    }
+    let checkpoint = blocks.last().unwrap().clone();
+    assert_eq!(checkpoint.index, interval);
+    assert!(checkpoint.ldf_certificate.is_none());
+
+    // Lane A attests in this node's precommit, lane B on its own; the round
+    // gathers the certificate.
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let gathered = leader
+        .get_ldf_certificate(interval)
+        .expect("both lanes attested the checkpoint");
+
+    let next = leader.produce_block(producer).unwrap();
+    let carried = next
+        .ldf_certificate
+        .as_deref()
+        .expect("the next block carries the certificate");
+    assert_eq!(*carried, gathered);
+    assert_eq!(next.ldf_certificate_digest, Some(gathered.digest()));
+    let ldf = &leader.state.settlement.ldf;
+    assert_eq!(ldf.final_height, interval);
+    assert_eq!(ldf.last_certificate, gathered.digest());
+    blocks.push(next);
+
+    // The block after carries none: the certificate is recorded once.
+    let after = leader.produce_block(producer).unwrap();
+    assert!(after.ldf_certificate.is_none());
+    blocks.push(after);
+
+    for block in &blocks {
+        follower
+            .validate_and_add_block(block.clone())
+            .unwrap_or_else(|e| panic!("follower refused block {}: {e}", block.index));
+    }
+    assert_eq!(follower.state.settlement.ldf.final_height, interval);
+    assert_eq!(
+        follower.state.settlement.ldf.last_certificate,
+        gathered.digest()
+    );
+}
+
+#[test]
+fn a_block_whose_certificate_was_dropped_from_the_body_is_refused() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        let block = leader.produce_block(producer).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+    }
+    let checkpoint = leader.chain[usize::try_from(interval).unwrap()].clone();
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let mut next = leader.produce_block(producer).unwrap();
+    assert!(next.ldf_certificate.is_some());
+    // The header still commits the digest; the body no longer holds it.
+    next.ldf_certificate = None;
+    assert!(follower.validate_and_add_block(next).is_err());
+    assert_eq!(follower.state.settlement.ldf.final_height, 0);
+}
+
+#[test]
+fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
+    use crate::consensus::ldf::certificate::{LaneAttestation, LdfCertificate};
+    use crate::consensus::ldf::sig::Lane;
+    use crate::core::transaction::TransactionType;
+
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        leader.produce_block(producer).unwrap();
+    }
+    let checkpoint = leader.chain[usize::try_from(interval).unwrap()].clone();
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let ours = leader.get_ldf_certificate(interval).unwrap();
+
+    // The same two members sign another block at the checkpoint height: a
+    // restored lane A key and a lane B key whose leaf counter was reset.
+    let mut subject = ours.subject.clone();
+    subject.block_hash = [0xEE; 32];
+    let mut lane_a = keys.lane_signer(DEV).unwrap();
+    let mut lane_b = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
+    let other = LdfCertificate {
+        lane_a: vec![LaneAttestation {
+            member: producer.0,
+            signature: lane_a.sign(interval, &subject.message(Lane::A)).unwrap(),
+        }],
+        lane_b: vec![LaneAttestation {
+            member: MEMBER,
+            signature: lane_b.sign(interval, &subject.message(Lane::B)).unwrap(),
+        }],
+        subject,
+    };
+    let refused = leader.import_ldf_certificate(other.clone()).unwrap_err();
+    assert!(refused.contains("recorded as evidence"), "{refused}");
+    assert_eq!(leader.pending_certificate_conflicts.len(), 1);
+    // A second sighting records nothing more.
+    assert!(leader.import_ldf_certificate(other).is_err());
+    assert_eq!(leader.pending_certificate_conflicts.len(), 1);
+
+    // The next block carries the certificate and the evidence; both lanes
+    // lose their double signer.
+    let block = leader.produce_block(producer).unwrap();
+    assert!(block
+        .transactions
+        .iter()
+        .any(|tx| matches!(tx.tx_type, TransactionType::Lane(_))));
+    assert!(leader.pending_certificate_conflicts.is_empty());
+    assert!(leader.state.validators[&producer].slashed);
+    let work = &leader.state.settlement.work_lane;
+    assert!(!work.members.contains_key(&MEMBER));
+    assert_eq!(work.slashes.len(), 1);
+    assert_eq!(work.slashes[0].member, MEMBER);
+}

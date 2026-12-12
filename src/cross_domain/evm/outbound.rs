@@ -14,6 +14,9 @@
 //! root it anchored for the domain. The emitter becomes the message sender,
 //! right-aligned in a 32-byte word (`settlement::app_binding::origin_emitter`), so
 //! a contract can only ever speak as itself.
+//!
+//! WIRING: library - the reporter-side translation of the contracts' outbound
+//! log; the node itself never reads EVM logs, it reads the anchored event tree.
 
 use crate::core::address::Address;
 use crate::cross_domain::evm::receipt::EthLog;
@@ -82,12 +85,14 @@ fn word_as_usize(w: &[u8; 32]) -> Result<usize, OutboundError> {
     usize::try_from(u64::from_be_bytes(low)).map_err(|_| OutboundError::Data("number too large"))
 }
 
+/// WIRING: library - the domain reporter's translation of one outbound log;
+/// the node reads the anchored event tree and never an EVM log.
+///
 /// Build the cross-domain message of one outbound log.
 ///
 /// # Errors
 ///
 /// [`OutboundError`] when the log is not exactly the outbound event.
-/// WIRING: unwired - no caller in this tree yet; kept as a declared surface, and nothing depends on it until one arrives.
 pub fn message_from_log(
     log: &EthLog,
     position: OutboundPosition,
@@ -193,8 +198,8 @@ mod tests {
 
     #[test]
     fn an_outbound_log_becomes_the_message_the_doors_check() {
-        let message =
-            message_from_log(&log(b"budlum/mikoriza/allocation/v1"), position()).expect("decodes");
+        let message = message_from_log(&log(b"budlum/shared_security/allocation/v1"), position())
+            .expect("decodes");
         assert_eq!(
             message.sender,
             crate::settlement::app_binding::origin_emitter(&[0xEE; 20])
@@ -204,7 +209,7 @@ mod tests {
         assert_eq!(message.payload_hash, [0x04; 32]);
         assert_eq!(
             message.kind,
-            MessageKind::Custom(b"budlum/mikoriza/allocation/v1".to_vec())
+            MessageKind::Custom(b"budlum/shared_security/allocation/v1".to_vec())
         );
         assert!(message.verify_id());
     }

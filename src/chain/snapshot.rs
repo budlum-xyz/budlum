@@ -108,10 +108,9 @@ impl StateSnapshot {
             // re-splitting collision the raw concatenation allowed.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
-                &v.pq_public_key,
+                &v.lane_key,
             );
         }
         hasher.update(self.finalized_height.to_le_bytes());
@@ -601,7 +600,7 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// root that no peer computes. At 12 and below the field cannot affect the
 /// digest and a snapshot without it restores an empty directory.
 ///
-/// Schema 14 digests the B.U.D. 3.0 registry. The field existed in schema 13
+/// Schema 14 digests the B.U.D. registry. The field existed in schema 13
 /// without digest binding; nonempty legacy copies must be refused, not migrated
 /// by resealing unauthenticated storage and custody records.
 ///
@@ -626,7 +625,7 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// dropped a registered account would compute a different root, which is why
 /// the field enters the digest under the `>= 16` gate rather than being left
 /// for serde defaults to silently restore as empty.
-pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshotV2MigrationReport {
@@ -716,13 +715,11 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub nft_registry: Option<crate::socialfi::NftRegistry>,
     #[serde(default)]
-    pub marketplace: Option<crate::pollen::MarketplaceRegistry>,
+    pub marketplace: Option<crate::data_market::MarketplaceRegistry>,
     #[serde(default, rename = "hub")]
     pub budlumxyz: Option<crate::budlumxyz::BudlumxyzRegistry>,
     #[serde(default)]
     pub governance: Option<crate::core::governance::GovernanceState>,
-    #[serde(default)]
-    pub storage_registry: Option<crate::domain::storage_deal::StorageRegistry>,
     #[serde(default)]
     pub ai_registry: Option<crate::ai::registry::AiRegistry>,
     #[serde(default)]
@@ -774,10 +771,10 @@ pub struct StateSnapshotV2 {
     /// is what a chain that predates the validator door had.
     #[serde(default)]
     pub validator_directory: Option<crate::validators::ValidatorDirectory>,
-    /// The B.U.D. 3.0 registry. `None` reads as empty, which is what a chain
-    /// that predates the B.U.D. 3.0 door had.
+    /// The B.U.D. registry. `None` reads as empty, which is what a chain
+    /// that predates the B.U.D. door had.
     #[serde(default)]
-    pub bud3_registry: Option<crate::storage::bud3::registry::Bud3Registry>,
+    pub bud: Option<crate::bud::registry::BudRegistry>,
     /// Proof tasks and unpaid receipts.
     ///
     /// `#[serde(default)]` like its neighbours: a snapshot taken before this
@@ -824,6 +821,11 @@ pub struct StateSnapshotV2 {
     /// aggregate escrow above).
     #[serde(default)]
     pub pool_deposit_rows: Option<BTreeMap<String, (Address, u64)>>,
+    /// Account policies (schema-18 bump). `#[serde(default)]` so pre-policy
+    /// snapshots load; the field enters the digest under the `>= 18` gate,
+    /// so a pre-18 pinned digest stays byte-exact.
+    #[serde(default)]
+    pub auth_policies: Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
 
     // --- C4 (P2): manifest signature (schema-4 wire). ---
     // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
@@ -856,29 +858,29 @@ pub enum SnapshotTrustPolicy {
 }
 
 /// The scheme registry as a snapshot stores it: `(identifier, status byte)`
-/// pairs for schemes and for suites, in ascending identifier order.
+/// pairs in ascending identifier order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct SchemeRegistrySnapshot {
     pub schemes: Vec<(u16, u8)>,
-    pub suites: Vec<(u16, u8)>,
 }
 
 impl SchemeRegistrySnapshot {
     /// The snapshot form of a registry.
     #[must_use]
     pub fn of(registry: &crate::crypto::scheme::SchemeStatusRegistry) -> Self {
-        let (schemes, suites) = registry.entries();
-        Self { schemes, suites }
+        Self {
+            schemes: registry.entries(),
+        }
     }
 
     /// The registry these entries describe.
     ///
     /// # Errors
     ///
-    /// A message when the entries are not exactly the scheme and suite tables.
+    /// A message when the entries are not exactly the scheme table.
     pub fn restore(&self) -> Result<crate::crypto::scheme::SchemeStatusRegistry, String> {
-        crate::crypto::scheme::SchemeStatusRegistry::from_entries(&self.schemes, &self.suites)
+        crate::crypto::scheme::SchemeStatusRegistry::from_entries(&self.schemes)
     }
 }
 
@@ -1021,7 +1023,6 @@ impl StateSnapshotV2 {
             marketplace: Some(account_state.marketplace.clone()),
             budlumxyz: Some(account_state.budlumxyz.clone()),
             governance: Some(account_state.governance.clone()),
-            storage_registry: Some(account_state.storage_registry.clone()),
             ai_registry: Some(account_state.ai_registry.clone()),
             note_registry: Some(account_state.note_registry.clone()),
             bridge_state: Some(account_state.bridge_state.clone()),
@@ -1035,13 +1036,14 @@ impl StateSnapshotV2 {
             scheme_registry: Some(SchemeRegistrySnapshot::of(&account_state.scheme_registry)),
             reward_pool_enabled: Some(account_state.reward_pool_enabled),
             validator_directory: Some(account_state.validator_directory.clone()),
-            bud3_registry: Some(account_state.bud3_registry.clone()),
+            bud: Some(account_state.bud.clone()),
             proof_market: Some(account_state.proof_market.clone()),
             identity: Some(account_state.identity.clone()),
             vault: Some(account_state.vault.clone()),
             quantum_accounts: Some(account_state.quantum_accounts.clone()),
             pool_deposit_escrow: Some(account_state.pool_deposit_escrow.clone()),
             pool_deposit_rows: Some(account_state.pool_deposit_rows.clone()),
+            auth_policies: Some(account_state.auth_policies.clone()),
             // `Registry`, `liveness`, and `invalid_votes` are no longer
             // Fields on `AccountState` (ghost-hunted). The struct fields were
             // Already removed above; the live state is recovered by routing
@@ -1136,10 +1138,9 @@ impl StateSnapshotV2 {
             // `crate::crypto::key_set_preimage`.
             crate::crypto::key_set_preimage::update_consensus_keys_sha3(
                 &mut hasher,
-                None,
                 &v.bls_public_key,
                 &v.pop_signature,
-                &v.pq_public_key,
+                &v.lane_key,
             );
         }
 
@@ -1177,7 +1178,6 @@ impl StateSnapshotV2 {
             hash_opt_serializable(&mut hasher, &self.marketplace);
             hash_opt_serializable(&mut hasher, &self.budlumxyz);
             hash_opt_serializable(&mut hasher, &self.governance);
-            hash_opt_serializable(&mut hasher, &self.storage_registry);
             hash_opt_serializable(&mut hasher, &self.ai_registry);
             // The private-note registry, which holds `spent_nullifiers`.
             //
@@ -1262,6 +1262,10 @@ impl StateSnapshotV2 {
             hash_opt_serializable(&mut hasher, &self.pool_deposit_escrow);
             hash_opt_serializable(&mut hasher, &self.pool_deposit_rows);
         }
+        // --- Account policies (schema-18 bump), gated the same way. ---
+        if self.schema_version >= 18 {
+            hash_opt_serializable(&mut hasher, &self.auth_policies);
+        }
         // --- The PoA admission + compliance pair (schema-7 bump, /.
         // Same gate logic as identity and vault: at 6 and
         //     below these fields cannot affect the digest, at 7 and above a
@@ -1296,11 +1300,11 @@ impl StateSnapshotV2 {
         if self.schema_version >= 13 {
             hash_opt_serializable(&mut hasher, &self.validator_directory);
         }
-        // Schema 14: bind all B.U.D. 3.0 custody, grant, quota and object state.
+        // Schema 14: bind all B.U.D. custody, grant, quota and object state.
         // Schema 13 carried this field but did not hash it; its nonempty copies
         // are rejected by `verify` rather than silently resealed on migration.
         if self.schema_version >= 14 {
-            hash_opt_serializable(&mut hasher, &self.bud3_registry);
+            hash_opt_serializable(&mut hasher, &self.bud);
         }
 
         hasher.finalize().into()
@@ -1322,20 +1326,21 @@ impl StateSnapshotV2 {
         hex::encode(self.calculate_digest())
     }
 
-    fn bud3_payload_is_bound(&self) -> bool {
+    fn bud_payload_is_bound(&self) -> bool {
         // Schema 13's B.U.D. field was not in its digest: even an honestly
         // sealed legacy snapshot cannot prove a nonempty registry's contents.
         // Compare the entire struct, not `is_empty`, which is an operational
         // predicate and does not cover every serialized index.
         if self.schema_version < 14 {
-            return self.bud3_registry.as_ref().is_none_or(|registry| {
-                registry == &crate::storage::bud3::registry::Bud3Registry::default()
-            });
+            return self
+                .bud
+                .as_ref()
+                .is_none_or(|registry| registry == &crate::bud::registry::BudRegistry::default());
         }
         // New snapshots must carry the registry, even when empty. Otherwise a
         // missing field could be silently defaulted into an apparently valid
         // fresh state by a caller that recomputes an unsigned digest.
-        self.bud3_registry.is_some()
+        self.bud.is_some()
     }
 
     /// Fields introduced by a schema must not be smuggled into an older
@@ -1360,7 +1365,7 @@ impl StateSnapshotV2 {
     }
 
     pub fn verify(&self) -> bool {
-        self.bud3_payload_is_bound()
+        self.bud_payload_is_bound()
             && self.fields_match_schema()
             && self.snapshot_hash == self.calculate_hash()
     }
@@ -1464,9 +1469,9 @@ impl StateSnapshotV2 {
     ///
     /// Returns an error if the operation fails.
     pub fn migration_report(&self) -> Result<StateSnapshotV2MigrationReport, String> {
-        if !self.bud3_payload_is_bound() {
+        if !self.bud_payload_is_bound() {
             return Err(String::from(
-                "B.U.D. 3.0 registry missing from schema 14 or nonempty without a schema 14 digest",
+                "B.U.D. registry missing from schema 14 or nonempty without a schema 14 digest",
             ));
         }
         if self.schema_version < MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION {
@@ -1536,7 +1541,7 @@ impl StateSnapshotV2 {
             // Older schemas never authenticated a B.U.D. registry. `verify()`
             // above refuses nonempty copies; only a provably empty historical
             // registry may be materialized into the required schema-14 field.
-            snapshot.bud3_registry.get_or_insert_with(Default::default);
+            snapshot.bud.get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }
@@ -2402,7 +2407,7 @@ mod tests {
     }
 
     #[test]
-    fn bud3_schema14_digest_binds_registry_and_refuses_legacy_unbound_state() {
+    fn bud_schema14_digest_binds_registry_and_refuses_legacy_unbound_state() {
         let mut snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
         assert_eq!(
             snapshot.schema_version,
@@ -2411,7 +2416,7 @@ mod tests {
         assert!(snapshot.verify());
         let old_hash = snapshot.snapshot_hash.clone();
         snapshot
-            .bud3_registry
+            .bud
             .as_mut()
             .expect("schema-14 snapshots carry B.U.D. registry")
             .set_validator_quota([7; 32], 1_024);
@@ -2432,7 +2437,7 @@ mod tests {
         assert!(StateSnapshotV2::from_bytes(&legacy.to_bytes()).is_err());
 
         let mut missing = snapshot;
-        missing.bud3_registry = None;
+        missing.bud = None;
         missing.reseal_after_manual_edit();
         assert!(
             !missing.verify(),
@@ -2441,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_schema13_bud3_snapshot_remains_migratable() {
+    fn empty_schema13_bud_snapshot_remains_migratable() {
         let mut legacy = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
         legacy.schema_version = 13;
         legacy.reseal_after_manual_edit();
@@ -2837,7 +2842,6 @@ mod tests {
         "marketplace",
         "hub",
         "governance",
-        "storage_registry",
         "ai_registry",
         "note_registry",
         "bridge_state",
@@ -2895,11 +2899,13 @@ mod tests {
 
     /// Only the keys of the schema-13 change.
     const SCHEMA13_KEYS: &[&str] = &["validator_directory"];
-    const SCHEMA14_KEYS: &[&str] = &["bud3_registry"];
+    const SCHEMA14_KEYS: &[&str] = &["bud"];
     /// Quantum-account registry: the schema-16 change.
     const SCHEMA16_KEYS: &[&str] = &["quantum_accounts"];
     /// Shared-pool deposit escrow: the schema-17 change.
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
+    /// Account policies: the schema-18 change.
+    const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
     /// the fields it must not lose. `snapshot_hash` is deliberately outside:
@@ -3034,7 +3040,6 @@ mod tests {
             "marketplace",
             "hub",
             "governance",
-            "storage_registry",
             "ai_registry",
             "note_registry",
             "bridge_state",
@@ -3060,13 +3065,15 @@ mod tests {
             "reward_pool_enabled",
             // validator directory (schema-13 bump: default-filled AND digested)
             "validator_directory",
-            // B.U.D. 3.0 registry (schema-14 digest; carried unbound in 13)
-            "bud3_registry",
+            // B.U.D. registry (schema-14 digest; carried unbound in 13)
+            "bud",
             // quantum-account registry (schema-16 bump: default-filled AND digested)
             "quantum_accounts",
             // shared-pool deposit escrow (schema-17 bump: default-filled AND digested)
             "pool_deposit_escrow",
             "pool_deposit_rows",
+            // account policies (schema-18 bump: default-filled AND digested)
+            "auth_policies",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)
@@ -3113,6 +3120,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             2,
@@ -3134,6 +3142,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {
@@ -3163,7 +3172,6 @@ mod tests {
                 && restored.marketplace.is_none()
                 && restored.budlumxyz.is_none()
                 && restored.governance.is_none()
-                && restored.storage_registry.is_none()
                 && restored.ai_registry.is_none()
                 && restored.note_registry.is_none()
                 && restored.bridge_state.is_none()
@@ -3253,6 +3261,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             3,
@@ -3272,6 +3281,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {
@@ -3315,7 +3325,6 @@ mod tests {
             "marketplace",
             "hub",
             "governance",
-            "storage_registry",
             "ai_registry",
             "note_registry",
             "bridge_state",
@@ -3367,6 +3376,7 @@ mod tests {
                 SCHEMA14_KEYS,
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
+                SCHEMA18_KEYS,
             ]
             .concat(),
             4,
@@ -3385,6 +3395,7 @@ mod tests {
             SCHEMA14_KEYS,
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
+            SCHEMA18_KEYS,
         ]
         .concat()
         {

@@ -24,17 +24,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use budlum_mobile_core::{
-    crypto::{ctx, pq, scheme::SchemeId},
-    CheckpointSummary, CheckpointVerifyError, Connection, CoreError, CoreStatus, DutyTx,
-    HandoffCertificate, HandoffError, HandoffMember, HandoffSignature, KeyVault, LastAudit,
-    MobileCore, MobileLightClient, NetworkPolicy, OperatorKey, Policy, PowerPolicy, QcBlob,
-    RelayOffer, SealedOperatorKey, TrustedCheckpoint, ValidatorClass, ValidatorEntry,
-    ValidatorSetSnapshot, VaultError, FREE_SPACE_FLOOR_BYTES, OPERATOR_SEED_LEN,
-    QUOTA_DEFAULT_BYTES, QUOTA_MAX_BYTES, QUOTA_MIN_BYTES, TESTNET_CHAIN_ID,
+    crypto::{auth_policy, ctx, scheme::SchemeStatusRegistry},
+    CheckpointSummary, CheckpointVerifyError, Connection, CoreError, CoreStatus, DutyTx, LastAudit,
+    LdfCheckpointProof, LdfTrust, LdfVerifyError, MobileCore, NetworkPolicy, Policy, PowerPolicy,
+    RelayOffer, TrustedCheckpoint, ValidatorClass, ValidatorEntry, ValidatorSetSnapshot,
+    FREE_SPACE_FLOOR_BYTES, QUOTA_DEFAULT_BYTES, QUOTA_MAX_BYTES, QUOTA_MIN_BYTES,
+    TESTNET_CHAIN_ID,
 };
 use budlum_types::class::AuditWindow;
 use sha3::{Digest, Sha3_256};
-use zeroize::Zeroizing;
 
 /// The class a phone registers as (section 7.2). A phone is never `Full`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -111,24 +109,35 @@ pub fn class_parameters(class: PhoneClass) -> ClassParameters {
     }
 }
 
-/// Verify possession of the ML-DSA-87 wallet that derives `owner`.
+/// The message a wallet signs to prove it controls `owner`: the testnet
+/// chain id and the host's challenge under their own domain tag.
+fn owner_proof_message(challenge: &[u8; 32]) -> [u8; 32] {
+    let mut proof = Sha3_256::new();
+    proof.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
+    proof.update(TESTNET_CHAIN_ID.to_le_bytes());
+    proof.update(challenge);
+    proof.finalize().into()
+}
+
+/// Verify that the account policy behind `owner` signed the host's challenge.
 ///
-/// The wallet signs `SHA3-256("BDLM_MOBILE_OWNER_PROOF_V1" || 45261 LE u64 ||
-/// challenge)` in the shared key-binding context. The host must choose a
-/// fresh unpredictable 32-byte challenge; this function cannot establish
-/// freshness by itself. It is a cryptographic key check, NOT evidence of a
-/// confirmed 10 BUD registration, finality, or an authorized duty transport.
-/// It never enables [`MobileNode::start`]. No mnemonic or private key crosses
-/// this interface.
+/// The wallet signs the owner-proof message under its account policy in the
+/// key-binding context (`BDLM/KEY_BINDING/V1`): Ed25519, ML-DSA-87 and a
+/// device hash key, all three. `policy_keys` are the policy's encoded public
+/// keys; they must open `owner` (Address V4). The host must choose a fresh
+/// unpredictable 32-byte challenge; this function cannot establish freshness
+/// by itself. It is a key check, NOT evidence of a confirmed registration,
+/// finality, or an authorized duty transport. It never enables
+/// [`MobileNode::start`]. No mnemonic or private key crosses this interface.
 ///
 /// # Errors
 ///
-/// [`MobileError::Refused`] when any input length is invalid or the owner or
+/// [`MobileError::Refused`] when an input does not decode or the owner or
 /// challenge is all zero. A well-formed but mismatched proof returns `false`.
 #[uniffi::export]
 pub fn verify_owner_wallet_proof(
     owner: Vec<u8>,
-    public_key: Vec<u8>,
+    policy_keys: Vec<u8>,
     challenge: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<bool, MobileError> {
@@ -141,12 +150,9 @@ pub fn verify_owner_wallet_proof(
             "the owner address is zero",
         ));
     }
-    if public_key.len() != 2592 {
-        return Err(MobileError::refused(
-            "mobile_owner_public_key_length",
-            "an ML-DSA-87 public key is 2592 bytes",
-        ));
-    }
+    let keys = auth_policy::PolicyKeys::decode(&policy_keys).map_err(|_| {
+        MobileError::refused("mobile_owner_policy_keys", "the policy keys do not decode")
+    })?;
     let challenge: [u8; 32] = challenge
         .try_into()
         .map_err(|_| MobileError::refused("mobile_owner_challenge", "the challenge is 32 bytes"))?;
@@ -156,30 +162,24 @@ pub fn verify_owner_wallet_proof(
             "the challenge is zero",
         ));
     }
-    if signature.len() != 4627 {
-        return Err(MobileError::refused(
-            "mobile_owner_signature_length",
-            "an ML-DSA-87 signature is 4627 bytes",
-        ));
-    }
-
-    // Exactly the V2 address derivation in crates/wallet-core and the node.
-    let mut hash = Sha3_256::new();
-    hash.update(b"BUDLUM_ADDRESS_V2");
-    hash.update(&public_key);
-    if hash.finalize().as_slice() != owner.as_slice() {
+    let signature = auth_policy::PolicySignature::decode(&signature).map_err(|_| {
+        MobileError::refused(
+            "mobile_owner_signature",
+            "the policy signature does not decode",
+        )
+    })?;
+    if keys.opening_address() != owner {
         return Ok(false);
     }
-    let mut proof = Sha3_256::new();
-    proof.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
-    proof.update(TESTNET_CHAIN_ID.to_le_bytes());
-    proof.update(challenge);
-    let message = proof.finalize();
-    Ok(pq::verify(
-        SchemeId::ML_DSA_87,
-        &public_key,
-        &message,
+    // The phone checks the owner proof before it holds any chain state, so it
+    // verifies under the genesis scheme statuses: a scheme the chain disabled
+    // later would still verify here. The check binds the phone to its owner
+    // locally; it admits nothing on chain.
+    Ok(auth_policy::verify_in(
+        &SchemeStatusRegistry::genesis(),
+        &keys,
         ctx::KEY_BINDING_V1,
+        &owner_proof_message(&challenge),
         &signature,
     )
     .is_ok())
@@ -373,159 +373,6 @@ pub trait NodeListener: Send + Sync {
     fn on_event(&self, event: NodeEvent);
 }
 
-/// The platform cipher that seals the operator key (section 7.9.6): an
-/// AES-256-GCM key in the Android Keystore, in StrongBox when present, or a
-/// keychain item on iOS. It asks for no user authentication, so the node
-/// signs unattended.
-///
-/// `context` is associated data: `open` refuses a record sealed under
-/// another context, as AES-GCM does when the context goes to `updateAAD`.
-/// The secret crosses the boundary as a plain byte array; the host wipes
-/// its copy once the cipher has consumed it.
-#[uniffi::export(foreign)]
-pub trait PlatformVault: Send + Sync {
-    /// Encrypts `secret` under the device key, bound to `context`.
-    ///
-    /// # Errors
-    ///
-    /// [`VaultFailure::Refused`] when the platform cipher refuses.
-    fn seal(&self, secret: Vec<u8>, context: Vec<u8>) -> Result<Vec<u8>, VaultFailure>;
-
-    /// Decrypts a record that [`PlatformVault::seal`] made under `context`.
-    ///
-    /// # Errors
-    ///
-    /// [`VaultFailure::Refused`] when the record does not authenticate under
-    /// `context` or the device key is gone.
-    fn open(&self, sealed: Vec<u8>, context: Vec<u8>) -> Result<Vec<u8>, VaultFailure>;
-}
-
-/// Why the platform vault refused.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Error)]
-pub enum VaultFailure {
-    /// The platform cipher refused, or the host implementation threw.
-    Refused {
-        /// The platform's reason, for logs; never key material.
-        reason: String,
-    },
-}
-
-impl fmt::Display for VaultFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Refused { reason } => write!(f, "vault refused: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for VaultFailure {}
-
-/// An exception the host did not declare reaches the core as a refusal,
-/// not as a panic across the boundary.
-impl From<uniffi::UnexpectedUniFFICallbackError> for VaultFailure {
-    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
-        Self::Refused {
-            reason: error.reason,
-        }
-    }
-}
-
-/// The host's vault, seen through the core's [`KeyVault`].
-struct HostVault(Arc<dyn PlatformVault>);
-
-fn vault_error(failure: VaultFailure) -> VaultError {
-    match failure {
-        VaultFailure::Refused { reason } => VaultError { reason },
-    }
-}
-
-impl KeyVault for HostVault {
-    fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, VaultError> {
-        self.0
-            .seal(secret.to_vec(), context.to_vec())
-            .map_err(vault_error)
-    }
-
-    fn open(&self, sealed: &[u8], context: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        self.0
-            .open(sealed.to_vec(), context.to_vec())
-            .map(Zeroizing::new)
-            .map_err(vault_error)
-    }
-}
-
-/// A sealed operator key, as the app stores it (section 7.9.6).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct SealedKey {
-    /// The ML-DSA-65 public key, the one registered on chain.
-    pub public_key: Vec<u8>,
-    /// The seed, as the platform vault sealed it.
-    pub sealed_seed: Vec<u8>,
-}
-
-impl From<SealedOperatorKey> for SealedKey {
-    fn from(sealed: SealedOperatorKey) -> Self {
-        Self {
-            public_key: sealed.public_key,
-            sealed_seed: sealed.sealed_seed,
-        }
-    }
-}
-
-impl From<SealedKey> for SealedOperatorKey {
-    fn from(sealed: SealedKey) -> Self {
-        Self {
-            public_key: sealed.public_key,
-            sealed_seed: sealed.sealed_seed,
-        }
-    }
-}
-
-/// Creates the operator key from 32 bytes of platform entropy
-/// (`SecureRandom` on Android, `SecRandomCopyBytes` on iOS) and seals it
-/// with `vault`. The app stores the returned record; the seed leaves the
-/// core only towards the vault.
-///
-/// # Errors
-///
-/// [`MobileError::Refused`] with `mobile_operator_entropy` when `entropy` is
-/// not 32 bytes, or `mobile_key_vault` when the vault refuses.
-#[uniffi::export]
-pub fn create_operator_key(
-    entropy: Vec<u8>,
-    vault: Arc<dyn PlatformVault>,
-) -> Result<SealedKey, MobileError> {
-    let entropy = Zeroizing::new(entropy);
-    if entropy.len() != OPERATOR_SEED_LEN {
-        return Err(MobileError::refused(
-            "mobile_operator_entropy",
-            "the operator key is made from 32 bytes of entropy",
-        ));
-    }
-    let mut seed = Zeroizing::new([0u8; OPERATOR_SEED_LEN]);
-    seed.copy_from_slice(&entropy);
-    let key = OperatorKey::from_entropy(*seed)?;
-    Ok(key.seal(&HostVault(vault))?.into())
-}
-
-/// Opens a stored operator key and returns its public key; the core checks
-/// that the vault gave back the seed of that public key. `mobile_key_vault`
-/// after a device restore means the device key is gone: the owner rotates
-/// the operator key from the wallet (section 7.9.6).
-///
-/// # Errors
-///
-/// [`MobileError::Refused`] with `mobile_key_vault`,
-/// `mobile_operator_key_sealed` or `mobile_operator_key_mismatch`.
-#[uniffi::export]
-pub fn open_operator_key(
-    sealed: SealedKey,
-    vault: Arc<dyn PlatformVault>,
-) -> Result<Vec<u8>, MobileError> {
-    let key = OperatorKey::open(&HostVault(vault), &sealed.into())?;
-    Ok(key.public_key().to_vec())
-}
-
 /// A refusal from the core, with its stable machine code.
 ///
 /// The text field is `reason`, not `message`: UniFFI turns error variants
@@ -585,12 +432,6 @@ impl From<CheckpointVerifyError> for MobileError {
     }
 }
 
-impl From<HandoffError> for MobileError {
-    fn from(error: HandoffError) -> Self {
-        Self::refused("mobile_light_handoff_refused", &error.to_string())
-    }
-}
-
 /// Trusted anchor record crossing the UniFFI boundary for Android and iOS (K-G.6).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTrustedCheckpoint {
@@ -643,6 +484,105 @@ impl From<FfiCheckpointSummary> for CheckpointSummary {
     }
 }
 
+/// A dual-lane finality checkpoint the phone verified itself.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLdfCheckpoint {
+    /// Checkpoint height.
+    pub height: u64,
+    /// Canonical 64-hex block hash.
+    pub block_hash: String,
+    /// Canonical 64-hex state root after the block.
+    pub state_root: String,
+    /// Canonical 64-hex digest of the certificate the chain commits.
+    pub certificate_digest: String,
+}
+
+impl From<LdfVerifyError> for MobileError {
+    fn from(error: LdfVerifyError) -> Self {
+        let code = match error {
+            LdfVerifyError::WrongChain => "mobile_ldf_wrong_chain",
+            LdfVerifyError::SetsNotTrusted => "mobile_ldf_sets_not_trusted",
+            LdfVerifyError::SetRootMismatch => "mobile_ldf_set_root_mismatch",
+            LdfVerifyError::DuplicateMember => "mobile_ldf_duplicate_member",
+            LdfVerifyError::BadKey => "mobile_ldf_bad_key",
+            LdfVerifyError::UnknownSigner => "mobile_ldf_unknown_signer",
+            LdfVerifyError::DuplicateSigner => "mobile_ldf_duplicate_signer",
+            LdfVerifyError::BadSignature => "mobile_ldf_bad_signature",
+            LdfVerifyError::NoQuorum => "mobile_ldf_no_quorum",
+            LdfVerifyError::NotForward => "mobile_ldf_not_forward",
+            LdfVerifyError::NotDeepLock => "mobile_ldf_not_deep_lock",
+            LdfVerifyError::BrokenChain => "mobile_ldf_broken_chain",
+        };
+        Self::refused(code, &error.to_string())
+    }
+}
+
+fn ldf_trust_from_json(trust_json: &str) -> Result<LdfTrust, MobileError> {
+    serde_json::from_str(trust_json)
+        .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
+}
+
+fn ldf_proof_from_json(proof_json: &str) -> Result<LdfCheckpointProof, MobileError> {
+    let answer: serde_json::Value = serde_json::from_str(proof_json)
+        .map_err(|e| MobileError::refused("mobile_ldf_proof_json", &e.to_string()))?;
+    let proof = match answer.get("result") {
+        Some(result) if result.is_object() => result.clone(),
+        _ => answer,
+    };
+    serde_json::from_value(proof)
+        .map_err(|e| MobileError::refused("mobile_ldf_proof_json", &e.to_string()))
+}
+
+/// Verify a `bud_getLdfCheckpointProof` answer against the trust the app
+/// stores (genesis, or the last deep lock it followed): both lane member lists
+/// must hash to the trusted roots and each lane must hold two thirds.
+///
+/// # Errors
+///
+/// [`MobileError::Refused`] when the trust or the proof does not decode, or the
+/// proof does not verify.
+#[uniffi::export]
+pub fn verify_ldf_checkpoint(
+    trust_json: String,
+    proof_json: String,
+) -> Result<FfiLdfCheckpoint, MobileError> {
+    let trust = ldf_trust_from_json(&trust_json)?;
+    let proof = ldf_proof_from_json(&proof_json)?;
+    let verified = budlum_mobile_core::light_client::verify_ldf_checkpoint(&trust, &proof)?;
+    Ok(FfiLdfCheckpoint {
+        height: verified.height,
+        block_hash: hex_digest(&verified.block_hash),
+        state_root: hex_digest(&verified.state_root),
+        certificate_digest: hex_digest(&verified.certificate_digest),
+    })
+}
+
+/// Follow a deep lock and return the trust to store in place of the old one.
+/// The bridge must carry more than one third of the committee the stored trust
+/// names.
+///
+/// # Errors
+///
+/// [`MobileError::Refused`] when the trust or the proof does not decode, or the
+/// deep lock does not follow the stored trust.
+#[uniffi::export]
+pub fn follow_ldf_deep_lock(trust_json: String, proof_json: String) -> Result<String, MobileError> {
+    let trust = ldf_trust_from_json(&trust_json)?;
+    let proof = ldf_proof_from_json(&proof_json)?;
+    let next = budlum_mobile_core::light_client::follow_deep_lock(&trust, &proof)?;
+    serde_json::to_string(&next)
+        .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
+}
+
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    use fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Verified checkpoint returned to Android and iOS callers.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiVerifiedCheckpoint {
@@ -669,8 +609,8 @@ pub struct FfiValidatorEntry {
     pub bls_public_key: Vec<u8>,
     /// BLS proof-of-possession signature bytes.
     pub pop_signature: Vec<u8>,
-    /// ML-DSA-65 post-quantum consensus public key bytes.
-    pub pq_public_key: Vec<u8>,
+    /// The validator's lane A key (BPQS), canonical encoding.
+    pub lane_key: Vec<u8>,
 }
 
 /// Validator-set snapshot crossing the UniFFI boundary.
@@ -686,10 +626,23 @@ pub struct FfiValidatorSetSnapshot {
     pub total_stake: u64,
 }
 
+/// Maximum validator entries accepted in one UniFFI snapshot to bound allocation.
+const MAX_FFI_VALIDATORS: usize = 16_384;
+/// Maximum relays accepted when constructing a `MobileNode`.
+const MAX_FFI_RELAYS: usize = 64;
+/// Maximum byte length of a single relay multiaddr string.
+const MAX_FFI_RELAY_MULTIADDR_BYTES: usize = 256;
+
 impl TryFrom<FfiValidatorSetSnapshot> for ValidatorSetSnapshot {
     type Error = MobileError;
 
     fn try_from(value: FfiValidatorSetSnapshot) -> Result<Self, Self::Error> {
+        if value.validators.len() > MAX_FFI_VALIDATORS {
+            return Err(MobileError::refused(
+                "mobile_light_validator_count",
+                "validator set exceeds maximum UniFFI snapshot size",
+            ));
+        }
         let mut validators = Vec::with_capacity(value.validators.len());
         for entry in value.validators {
             let address = budlum_types::Address::from_hex(&entry.address_hex)
@@ -699,7 +652,7 @@ impl TryFrom<FfiValidatorSetSnapshot> for ValidatorSetSnapshot {
                 stake: entry.stake,
                 bls_public_key: entry.bls_public_key,
                 pop_signature: entry.pop_signature,
-                pq_public_key: entry.pq_public_key,
+                lane_key: entry.lane_key,
             });
         }
         Ok(Self {
@@ -709,134 +662,6 @@ impl TryFrom<FfiValidatorSetSnapshot> for ValidatorSetSnapshot {
             total_stake: value.total_stake,
         })
     }
-}
-
-/// One committee signature inside a UniFFI [`FfiHandoffCertificate`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct FfiHandoffSignature {
-    /// Member index in the outgoing validator set.
-    pub index: u32,
-    /// ML-DSA-65 signature bytes under `BDLM/HANDOFF/V1`.
-    pub signature: Vec<u8>,
-}
-
-/// Persistent validator-set handoff certificate crossing the UniFFI boundary.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct FfiHandoffCertificate {
-    /// Chain identifier.
-    pub chain_id: u64,
-    /// Outgoing epoch `e` handing over to `e + 1`.
-    pub epoch: u64,
-    /// 32-byte digest of the outgoing validator set.
-    pub outgoing_set: Vec<u8>,
-    /// 32-byte digest of the incoming validator set.
-    pub incoming_set: Vec<u8>,
-    /// 32-byte epoch randomness seating the committee.
-    pub randomness: Vec<u8>,
-    /// Committee signatures in strictly ascending index order.
-    pub signatures: Vec<FfiHandoffSignature>,
-}
-
-impl TryFrom<FfiHandoffCertificate> for HandoffCertificate {
-    type Error = MobileError;
-
-    fn try_from(value: FfiHandoffCertificate) -> Result<Self, Self::Error> {
-        let outgoing_set: [u8; 32] = value.outgoing_set.try_into().map_err(|_| {
-            MobileError::refused(
-                "mobile_light_handoff_digest",
-                "outgoing_set must be 32 bytes",
-            )
-        })?;
-        let incoming_set: [u8; 32] = value.incoming_set.try_into().map_err(|_| {
-            MobileError::refused(
-                "mobile_light_handoff_digest",
-                "incoming_set must be 32 bytes",
-            )
-        })?;
-        let randomness: [u8; 32] = value.randomness.try_into().map_err(|_| {
-            MobileError::refused(
-                "mobile_light_handoff_randomness",
-                "randomness must be 32 bytes",
-            )
-        })?;
-        let signatures = value
-            .signatures
-            .into_iter()
-            .map(|s| HandoffSignature {
-                index: s.index,
-                signature: s.signature,
-            })
-            .collect();
-        Ok(Self {
-            chain_id: value.chain_id,
-            epoch: value.epoch,
-            outgoing_set,
-            incoming_set,
-            randomness,
-            signatures,
-        })
-    }
-}
-
-/// Verify a canonical QC V2 binary checkpoint blob against `trusted`, `header`,
-/// and `snapshot` using the real dual-library ML-DSA-65 verifier (K-G.6).
-///
-/// # Errors
-///
-/// [`MobileError::Refused`] on any malformed input, untrusted set, invalid
-/// signature, or quorum shortfall.
-#[uniffi::export]
-pub fn verify_mobile_pq_checkpoint(
-    chain_id: u64,
-    trusted: FfiTrustedCheckpoint,
-    header: FfiCheckpointSummary,
-    qc_blob_bytes: Vec<u8>,
-    snapshot: FfiValidatorSetSnapshot,
-) -> Result<FfiVerifiedCheckpoint, MobileError> {
-    let snapshot = ValidatorSetSnapshot::try_from(snapshot)?;
-    let blob = QcBlob::from_bytes(&qc_blob_bytes, snapshot.validators.len())
-        .map_err(|e| MobileError::refused("mobile_light_qc_wire", &e))?;
-    let client = MobileLightClient::new(trusted.into(), chain_id)?;
-    let verified = client.verify_pq_checkpoint(&header.into(), &blob, &snapshot)?;
-    Ok(FfiVerifiedCheckpoint {
-        height: verified.height,
-        block_hash: verified.block_hash,
-        set_hash: verified.set_hash,
-        epoch: verified.epoch,
-        state_root: verified.state_root,
-    })
-}
-
-/// Verify one [`FfiHandoffCertificate`] transition from `outgoing` to `incoming`
-/// under `epoch_randomness` and return the rotated [`FfiTrustedCheckpoint`]
-/// anchored at the incoming validator set (K-G.6).
-///
-/// # Errors
-///
-/// [`MobileError::Refused`] on any set, randomness, committee, quorum, or
-/// ML-DSA-65 signature failure.
-#[uniffi::export]
-pub fn verify_mobile_handoff_step(
-    chain_id: u64,
-    trusted: FfiTrustedCheckpoint,
-    outgoing: FfiValidatorSetSnapshot,
-    certificate: FfiHandoffCertificate,
-    incoming: FfiValidatorSetSnapshot,
-    epoch_randomness: Vec<u8>,
-) -> Result<FfiTrustedCheckpoint, MobileError> {
-    let randomness: [u8; 32] = epoch_randomness.try_into().map_err(|_| {
-        MobileError::refused(
-            "mobile_light_handoff_randomness",
-            "epoch_randomness must be 32 bytes",
-        )
-    })?;
-    let outgoing = ValidatorSetSnapshot::try_from(outgoing)?;
-    let incoming = ValidatorSetSnapshot::try_from(incoming)?;
-    let cert = HandoffCertificate::try_from(certificate)?;
-    let mut client = MobileLightClient::new(trusted.into(), chain_id)?;
-    let _ = client.follow_handoffs(&outgoing, &[(cert, incoming)], &|_| randomness)?;
-    let _ = HandoffMember::clone;
-    Ok(client.trusted().clone().into())
 }
 
 /// A poisoned lock is fail-stop. No recovery may assume that a panic left
@@ -880,14 +705,22 @@ impl MobileNode {
     }
 
     /// Queue duties for the network and return the shares they release. A
-    /// release of no shares carries nothing and is not queued.
+    /// release of no shares carries nothing and is not queued; duplicate
+    /// pending resume requests are coalesced so offline taps do not flood the outbox.
     fn queue(&self, duties: Vec<DutyTx>) -> u64 {
         let duties: Vec<DutyTx> = duties
             .into_iter()
             .filter(|duty| !matches!(duty, DutyTx::ReleaseShares { shares } if shares.is_empty()))
             .collect();
         let released = released_shares(&duties);
-        lock(&self.outbox).extend(duties);
+        let mut outbox = lock(&self.outbox);
+        for duty in duties {
+            if matches!(duty, DutyTx::Resume(_)) && outbox.iter().any(|existing| existing == &duty)
+            {
+                continue;
+            }
+            outbox.push(duty);
+        }
         released
     }
 }
@@ -918,6 +751,26 @@ impl MobileNode {
                 "mobile_owner_zero",
                 "an uninitialized owner address cannot start a mobile node",
             ));
+        }
+        if relays.len() > MAX_FFI_RELAYS {
+            return Err(MobileError::refused(
+                "mobile_relay_count",
+                "relay list exceeds the 64-entry ceiling",
+            ));
+        }
+        for relay in &relays {
+            if relay.multiaddr.is_empty()
+                || relay.multiaddr.len() > MAX_FFI_RELAY_MULTIADDR_BYTES
+                || relay
+                    .multiaddr
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(MobileError::refused(
+                    "mobile_relay_invalid",
+                    "relay multiaddr must be non-empty, <= 256 bytes, and free of whitespace or control chars",
+                ));
+            }
         }
         let relays = relays.into_iter().map(RelayOffer::from).collect();
         let core = MobileCore::new(owner, class.class(), relays, available_bytes);
@@ -1035,7 +888,8 @@ impl MobileNode {
     }
 
     /// Queue a resume request after a suspension (section 7.8: it takes
-    /// effect one epoch after inclusion).
+    /// effect one epoch after inclusion). A resume already queued is not
+    /// queued twice.
     pub fn resume(&self) {
         let duty = lock(&self.core).resume();
         self.queue(vec![duty]);
@@ -1089,40 +943,6 @@ mod tests {
         MobileNode::new(vec![7; 32], class, relays, 64 * GIB).expect("node")
     }
 
-    /// Stores the context in front of the masked secret and refuses to open
-    /// under another one, as AES-GCM refuses foreign associated data.
-    struct MaskVault;
-
-    impl PlatformVault for MaskVault {
-        fn seal(&self, secret: Vec<u8>, context: Vec<u8>) -> Result<Vec<u8>, VaultFailure> {
-            let mut sealed = context;
-            sealed.extend(secret.iter().map(|byte| byte ^ 0x5A));
-            Ok(sealed)
-        }
-
-        fn open(&self, sealed: Vec<u8>, context: Vec<u8>) -> Result<Vec<u8>, VaultFailure> {
-            match sealed.strip_prefix(context.as_slice()) {
-                Some(body) => Ok(body.iter().map(|byte| byte ^ 0x5A).collect()),
-                None => Err(VaultFailure::Refused {
-                    reason: "authentication failed".to_owned(),
-                }),
-            }
-        }
-    }
-
-    /// A vault whose device key is gone.
-    struct LostVault;
-
-    impl PlatformVault for LostVault {
-        fn seal(&self, _secret: Vec<u8>, _context: Vec<u8>) -> Result<Vec<u8>, VaultFailure> {
-            Err(uniffi::UnexpectedUniFFICallbackError::new("KeyPermanentlyInvalidated").into())
-        }
-
-        fn open(&self, _sealed: Vec<u8>, _context: Vec<u8>) -> Result<Vec<u8>, VaultFailure> {
-            Err(uniffi::UnexpectedUniFFICallbackError::new("KeyPermanentlyInvalidated").into())
-        }
-    }
-
     fn refusal_code<T: std::fmt::Debug>(result: Result<T, MobileError>) -> String {
         match result {
             Err(MobileError::Refused { code, .. }) => code,
@@ -1160,52 +980,6 @@ mod tests {
     }
 
     #[test]
-    fn mobile_ffi_operator_key_is_created_sealed_and_opened() {
-        let sealed = create_operator_key(vec![7; 32], Arc::new(MaskVault)).expect("created");
-        assert_eq!(sealed.public_key.len(), 1952, "ML-DSA-65 public key");
-        assert!(!sealed
-            .sealed_seed
-            .windows(32)
-            .any(|window| window == [7; 32]));
-        let opened = open_operator_key(sealed.clone(), Arc::new(MaskVault)).expect("opened");
-        assert_eq!(opened, sealed.public_key);
-
-        let mut other = create_operator_key(vec![8; 32], Arc::new(MaskVault)).expect("created");
-        assert_ne!(other.public_key, sealed.public_key);
-        other.sealed_seed = sealed.sealed_seed;
-        assert_eq!(
-            refusal_code(open_operator_key(other, Arc::new(MaskVault))),
-            "mobile_key_vault"
-        );
-    }
-
-    #[test]
-    fn mobile_ffi_operator_key_needs_32_bytes_of_entropy() {
-        for entropy in [Vec::new(), vec![7; 31], vec![7; 33]] {
-            assert_eq!(
-                refusal_code(create_operator_key(entropy, Arc::new(MaskVault))),
-                "mobile_operator_entropy"
-            );
-        }
-    }
-
-    #[test]
-    fn mobile_ffi_a_lost_device_key_is_a_refusal() {
-        assert_eq!(
-            refusal_code(create_operator_key(vec![7; 32], Arc::new(LostVault))),
-            "mobile_key_vault"
-        );
-        let sealed = create_operator_key(vec![7; 32], Arc::new(MaskVault)).expect("created");
-        match open_operator_key(sealed, Arc::new(LostVault)) {
-            Err(MobileError::Refused { code, reason }) => {
-                assert_eq!(code, "mobile_key_vault");
-                assert!(reason.contains("KeyPermanentlyInvalidated"), "{reason}");
-            }
-            Ok(key) => panic!("opened without the device key: {} bytes", key.len()),
-        }
-    }
-
-    #[test]
     fn mobile_ffi_refuses_an_owner_that_is_not_32_bytes() {
         for owner in [Vec::new(), vec![7; 31], vec![7; 33]] {
             let refused = MobileNode::new(owner, PhoneClass::Mobile, Vec::new(), 64 * GIB);
@@ -1217,39 +991,49 @@ mod tests {
     }
 
     #[test]
+    fn mobile_ffi_coalesces_repeated_offline_resume_requests() {
+        let n = node(PhoneClass::Mobile);
+        for _ in 0..50 {
+            n.resume();
+        }
+        assert_eq!(
+            n.pending_duties(),
+            1,
+            "repeated offline resume() calls must not flood the outbox with duplicate ResumeValidator txs"
+        );
+    }
+
+    #[test]
     fn mobile_ffi_verifies_owner_wallet_proof_without_unlocking_duties() {
-        let seed = [7u8; 32];
-        let public_key = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &seed).expect("key");
-        let mut address = Sha3_256::new();
-        address.update(b"BUDLUM_ADDRESS_V2");
-        address.update(&public_key);
-        let owner = address.finalize().to_vec();
-        let challenge = vec![9u8; 32];
-        let mut digest = Sha3_256::new();
-        digest.update(b"BDLM_MOBILE_OWNER_PROOF_V1");
-        digest.update(TESTNET_CHAIN_ID.to_le_bytes());
-        digest.update(&challenge);
-        let message = digest.finalize();
-        let signature = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_87,
-            &seed,
-            &message,
-            ctx::KEY_BINDING_V1,
-            &[0u8; 32],
+        let mut signer = auth_policy::PolicySigner::fresh(
+            &[1u8; 32],
+            &[2u8; 32],
+            [3u8; 32],
+            auth_policy::DeviceRow::TestFast,
+            [4u8; 32],
         )
-        .expect("sign");
+        .expect("signer");
+        let keys = signer.keys().clone();
+        let owner = keys.opening_address().to_vec();
+        let encoded_keys = keys.encode();
+        let challenge = [9u8; 32];
+        let message = owner_proof_message(&challenge);
+        let signature = signer
+            .sign(ctx::KEY_BINDING_V1, &message, 0, &[0u8; 32])
+            .expect("sign")
+            .encode();
         assert!(verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             signature.clone(),
         )
         .expect("valid proof"));
-        let mut different_challenge = challenge.clone();
+        let mut different_challenge = challenge.to_vec();
         different_challenge[0] ^= 1;
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
+            encoded_keys.clone(),
             different_challenge,
             signature.clone(),
         )
@@ -1258,34 +1042,35 @@ mod tests {
         different_owner[0] ^= 1;
         assert!(!verify_owner_wallet_proof(
             different_owner,
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             signature.clone(),
         )
         .expect("address mismatch"));
-        let transaction_signature =
-            pq::ml_dsa_sign(SchemeId::ML_DSA_87, &seed, &message, ctx::TX_V5, &[0u8; 32])
-                .expect("sign in transaction context");
+        let transaction_signature = signer
+            .sign(ctx::TX_V9, &message, 1, &[0u8; 32])
+            .expect("sign in transaction context")
+            .encode();
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             transaction_signature,
         )
         .expect("transaction signature is not a key-binding proof"));
         let mut different_signature = signature.clone();
-        different_signature[0] ^= 1;
+        different_signature[1] ^= 1;
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
-            public_key.clone(),
-            challenge.clone(),
+            encoded_keys.clone(),
+            challenge.to_vec(),
             different_signature,
         )
         .expect("signature mismatch"));
         assert_eq!(
             refusal_code(verify_owner_wallet_proof(
                 owner.clone(),
-                public_key.clone(),
+                encoded_keys.clone(),
                 vec![0; 32],
                 signature.clone(),
             )),
@@ -1294,11 +1079,11 @@ mod tests {
         assert_eq!(
             refusal_code(verify_owner_wallet_proof(
                 owner,
-                public_key,
-                challenge,
+                encoded_keys,
+                challenge.to_vec(),
                 signature[..10].to_vec(),
             )),
-            "mobile_owner_signature_length"
+            "mobile_owner_signature"
         );
         let node = node(PhoneClass::Mobile);
         assert_eq!(refusal_code(node.start()), "mobile_validator_unconnected");
@@ -1425,153 +1210,5 @@ mod tests {
         let node = node(PhoneClass::Mobile);
         assert_eq!(node.report_free_space(32 * GIB), 0);
         assert_eq!(node.pending_duties(), 0);
-    }
-
-    #[test]
-    fn mobile_ffi_verifies_pq_checkpoint_and_handoff_and_refuses_forgeries() {
-        let mut seed = [0u8; 32];
-        seed[0] = 0x42;
-        let pk = pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &seed).expect("pk");
-        let addr = budlum_types::Address::from([0x33; 32]);
-        let snapshot4 = ValidatorSetSnapshot::new(
-            4,
-            vec![ValidatorEntry {
-                address: addr,
-                stake: 500,
-                bls_public_key: vec![1; 96],
-                pop_signature: vec![2; 48],
-                pq_public_key: pk.clone(),
-            }],
-        );
-        let snapshot5 = ValidatorSetSnapshot::new(
-            5,
-            vec![ValidatorEntry {
-                address: addr,
-                stake: 700,
-                bls_public_key: vec![1; 96],
-                pop_signature: vec![2; 48],
-                pq_public_key: pk.clone(),
-            }],
-        );
-        let ffi_snap4 = FfiValidatorSetSnapshot {
-            epoch: 4,
-            validators: vec![FfiValidatorEntry {
-                address_hex: addr.to_hex(),
-                stake: 500,
-                bls_public_key: vec![1; 96],
-                pop_signature: vec![2; 48],
-                pq_public_key: pk.clone(),
-            }],
-            set_hash: snapshot4.set_hash.clone(),
-            total_stake: 500,
-        };
-        let ffi_snap5 = FfiValidatorSetSnapshot {
-            epoch: 5,
-            validators: vec![FfiValidatorEntry {
-                address_hex: addr.to_hex(),
-                stake: 700,
-                bls_public_key: vec![1; 96],
-                pop_signature: vec![2; 48],
-                pq_public_key: pk,
-            }],
-            set_hash: snapshot5.set_hash.clone(),
-            total_stake: 700,
-        };
-
-        let trusted = FfiTrustedCheckpoint {
-            height: 100,
-            block_hash: "11".repeat(32),
-            set_hash: snapshot4.set_hash.clone(),
-        };
-        let header = FfiCheckpointSummary {
-            height: 200,
-            block_hash: "22".repeat(32),
-            state_root: "33".repeat(32),
-        };
-        let qc_msg = budlum_types::checkpoint::pq_signing_message(4, 200, &header.block_hash, 0);
-        let qc_sig = pq::ml_dsa_sign(SchemeId::ML_DSA_65, &seed, &qc_msg, ctx::QC_V2, &[0u8; 32])
-            .expect("sig");
-        let blob = QcBlob::new(
-            4,
-            200,
-            header.block_hash.clone(),
-            vec![budlum_types::checkpoint::PqSignatureEntry {
-                validator_index: 0,
-                validator_address: addr.to_hex(),
-                pq_signature: qc_sig.clone(),
-            }],
-        );
-        let verified = verify_mobile_pq_checkpoint(
-            TESTNET_CHAIN_ID,
-            trusted.clone(),
-            header.clone(),
-            blob.to_bytes().expect("wire"),
-            ffi_snap4.clone(),
-        )
-        .expect("honest checkpoint");
-        assert_eq!(verified.height, 200);
-        assert_eq!(verified.epoch, 4);
-
-        // Forged signature is strictly refused across UniFFI.
-        let mut bad_sig = qc_sig;
-        bad_sig[0] ^= 0xFF;
-        let bad_blob = QcBlob::new(
-            4,
-            200,
-            header.block_hash.clone(),
-            vec![budlum_types::checkpoint::PqSignatureEntry {
-                validator_index: 0,
-                validator_address: addr.to_hex(),
-                pq_signature: bad_sig,
-            }],
-        );
-        assert_eq!(
-            refusal_code(verify_mobile_pq_checkpoint(
-                TESTNET_CHAIN_ID,
-                trusted.clone(),
-                header,
-                bad_blob.to_bytes().expect("wire"),
-                ffi_snap4.clone(),
-            )),
-            "mobile_light_verification_failed"
-        );
-
-        // Handoff rotation across UniFFI updates trusted set_hash to epoch 5.
-        let randomness = [0x99u8; 32];
-        let cert_unsigned = HandoffCertificate::unsigned(
-            TESTNET_CHAIN_ID,
-            4,
-            &snapshot4.to_handoff_members(),
-            &snapshot5.to_handoff_members(),
-            randomness,
-        );
-        let ho_sig = pq::ml_dsa_sign(
-            SchemeId::ML_DSA_65,
-            &seed,
-            &cert_unsigned.signing_message(),
-            ctx::HANDOFF_V1,
-            &[0u8; 32],
-        )
-        .expect("ho sig");
-        let rotated = verify_mobile_handoff_step(
-            TESTNET_CHAIN_ID,
-            trusted,
-            ffi_snap4,
-            FfiHandoffCertificate {
-                chain_id: TESTNET_CHAIN_ID,
-                epoch: 4,
-                outgoing_set: cert_unsigned.outgoing_set.to_vec(),
-                incoming_set: cert_unsigned.incoming_set.to_vec(),
-                randomness: randomness.to_vec(),
-                signatures: vec![FfiHandoffSignature {
-                    index: 0,
-                    signature: ho_sig,
-                }],
-            },
-            ffi_snap5,
-            randomness.to_vec(),
-        )
-        .expect("rotated");
-        assert_eq!(rotated.set_hash, snapshot5.set_hash);
     }
 }

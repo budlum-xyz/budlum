@@ -1,9 +1,10 @@
 //! B.U.D. content addressing, the browser side.
 //!
-//! The **same** definition as `src/storage/content_id.rs` in `budlum-core`:
-//! `ContentId = hash_fields_bytes([b"BDLM_CONTENT_V1", chunk])`, where
-//! `hash_fields_bytes` length-prefixes every field before feeding it to
-//! SHA-256.
+//! The **same** definition as the public content id in `budlum-core`
+//! (`src/bud/content_id.rs`): the digest of a public object is the
+//! plain SHA-256 of its bytes. The length travels next to the digest on the
+//! chain; the browser compares the digest, which already commits to the
+//! length.
 //!
 //! # Why a copy and not a dependency
 //!
@@ -11,7 +12,8 @@
 //! tokio, jsonrpsee and sled, and that graph is unwanted inside a browser's
 //! trust boundary. The price is that the two copies can drift apart, and that
 //! price is not left unpaid: the `explorer-name-rule-parity` gate measures in CI
-//! that both definitions carry the same domain tag and the same pinned vector.
+//! that both definitions hash the bytes with plain SHA-256 and carry the same
+//! pinned vector.
 //! The copy is not free, it is measured.
 //!
 //! # Verification is an equality check, not a signature check
@@ -41,10 +43,10 @@ pub fn hash_fields_bytes(fields: &[&[u8]]) -> [u8; 32] {
 pub struct ContentId(pub [u8; 32]);
 
 impl ContentId {
-    /// The `ContentId` of a byte string.
+    /// The `ContentId` of a public byte string.
     #[must_use]
     pub fn of(chunk: &[u8]) -> Self {
-        ContentId(hash_fields_bytes(&[b"BDLM_CONTENT_V1", chunk]))
+        ContentId(Sha256::digest(chunk).into())
     }
 
     #[must_use]
@@ -73,7 +75,7 @@ impl std::fmt::Display for ContentId {
     }
 }
 
-/// Identity comparison after a manifest's shards have been joined.
+/// Identity comparison after an object's bytes have been fetched.
 ///
 /// The comparison is not constant-time and does not need to be: both sides are
 /// public. Nothing here is secret, so there is nothing to leak.
@@ -101,29 +103,26 @@ mod tests {
     }
 
     #[test]
-    fn truncation_cannot_collide() {
-        // The same as `content_id_collisions_impossible_for_truncated_payloads`
-        // in budlum-core: the length prefix makes this equality impossible.
-        let one = ContentId::of(b"ab");
-        let two = ContentId::of(b"a").0;
-        let three = ContentId::of(b"b").0;
-        assert_ne!(
-            one.0,
-            hash_fields_bytes(&[b"BDLM_CONTENT_V1", &two, &three])
-        );
-    }
-
-    #[test]
     fn the_core_vector_is_pinned() {
-        // This vector is the contract shared with `budlum-core`. If it
-        // changes, one of the two sides has drifted, and that is a bug, not an
-        // update.
+        // This vector is the contract shared with `budlum-core`: the public
+        // content id of b"budlum" is its SHA-256 digest. If it changes, one of
+        // the two sides has drifted, and that is a bug, not an update.
         let id = ContentId::of(b"budlum");
         assert_eq!(
             id.to_string(),
-            hex::encode(hash_fields_bytes(&[b"BDLM_CONTENT_V1", b"budlum"]))
+            "12dae90bf731efb3199f0700c79c4c992a93273df5efbc9e5a6a29563ff917c1"
         );
         assert_eq!(id.0.len(), 32);
+    }
+
+    #[test]
+    fn length_prefixed_fields_cannot_collide() {
+        // `hash_fields_bytes` stays for the proofs that bind several fields:
+        // the length prefix keeps ["a","bc"] and ["ab","c"] apart.
+        assert_ne!(
+            hash_fields_bytes(&[b"a", b"bc"]),
+            hash_fields_bytes(&[b"ab", b"c"])
+        );
     }
 
     #[test]

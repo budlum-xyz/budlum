@@ -14,8 +14,10 @@
 <body>
   <h1>wallet-core in the browser</h1>
   <p>
-    Signs a V5 (ML-DSA-87) transfer with the wasm build of
-    <code>crates/wallet-core</code> and sends it to a node's public RPC
+    Signs a policy (version 9) transfer with the wasm build of
+    <code>crates/wallet-core</code> and sends it to a node's public RPC.
+    The device leaf counter is kept in this page's local storage; a leaf is
+    recorded as spent before the transaction leaves the page.
     Build the module first:
   </p>
   <pre>cargo build --manifest-path crates/wallet-core/Cargo.toml --lib --release \
@@ -25,6 +27,7 @@ wasm-bindgen --target web --out-dir crates/wallet-core/web/pkg \
   <p>Serve this directory over HTTP and open the page. Use a test wallet only.</p>
 
   <label>24 words <textarea id="mnemonic" rows="3"></textarea></label>
+  <label>Password (empty for none) <input id="password" type="password"></label>
   <label>Node RPC URL <input id="rpc" value="http://127.0.0.1:28545"></label>
   <label>Recipient (64 hex) <input id="to"></label>
   <label>Amount (base units) <input id="amount" value="1000000"></label>
@@ -45,14 +48,22 @@ wasm-bindgen --target web --out-dir crates/wallet-core/web/pkg \
     };
     document.getElementById("send").onclick = async () => {
       try {
-        const wallet = new BrowserWallet(document.getElementById("mnemonic").value.trim());
+        const leafKey = "budlum-device-leaf";
+        const leaf = Number(localStorage.getItem(leafKey) || "0");
+        const wallet = new BrowserWallet(
+          document.getElementById("mnemonic").value.trim(),
+          document.getElementById("password").value, 0, 0, 0, leaf,
+        );
         const nonce = quantity_result(await rpc(get_nonce_body(wallet.address())));
         const chainId = quantity_result(await rpc(chain_id_body()));
+        const rnd = Array.from(crypto.getRandomValues(new Uint8Array(32)),
+          (b) => b.toString(16).padStart(2, "0")).join("");
+        localStorage.setItem(leafKey, String(leaf + 1));
         const signed = wallet.sign_transfer(
           document.getElementById("to").value.trim(),
           BigInt(document.getElementById("amount").value),
           BigInt(document.getElementById("fee").value),
-          nonce, chainId, BigInt(Date.now()),
+          nonce, chainId, BigInt(Date.now()), leaf, rnd,
         );
         out.textContent = "from " + wallet.address() + "\n" + await rpc(send_raw_transaction_body(signed));
       } catch (error) {

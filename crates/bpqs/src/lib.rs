@@ -1,45 +1,25 @@
-//! # Budlum-BPQS - research line F2 (RESEARCH ONLY)
+//! # Budlum hash signatures of the two local lanes
 //!
-//! Epoch-chained Winternitz few-time signatures for the cold-committee
-//! anchor flow. Decision record: workspace
-//! `ARASTIRMA-2026-09-19 (BPQS F2 design pre-registration)`; promotion bar:
-//! budlum `docs/PQ_ANCHOR_RESEARCH.md` section 3 (four items, all mandatory).
+//! Budlum's consensus signs only with hash-based signatures, in two hash
+//! families, one per local lane:
 //!
-//! WIRING: unwired - research line F2. The dedicated algorithm slot
-//! (`AnchorSignatureAlgorithm::BudlumBpqsReserved` in
-//! `src/settlement/pq_anchor.rs`) stays fail-closed until the four bar items
-//! land: (1) written security argument, (2) this reference implementation
-//! plus the differential test battery, (3) one independent review, (4)
-//! VerifyMerkle-audit expressibility of the verify chain. Until item (2)
-//! completes, nothing outside this crate calls it.
+//! - **Lane A (stake lane): BPQS-2 over SHAKE-256.** Epoch-chained Winternitz
+//!   one-time signatures under one Merkle root ([`sign`]). Leaf `i` of a tree
+//!   signs chain epoch `era_start + i` (the leaf map, [`epoch::LeafMap`]), the
+//!   epoch seeds are links of a forward-secure hash chain ([`seed_chain`]),
+//!   and a spent tree hands over to the next era's tree. The canonical
+//!   backend is SHAKE-256 ([`CanonicalHash`]); the SHA3-256 backend is a
+//!   cross-check only.
+//! - **Lane B (work lane): LMS over SHA-256** ([`lms`]), the RFC 8554 layout
+//!   with `LMOTS_SHA256_N32_W4`.
 //!
-//! There is deliberately no `std`: the cold-committee devices and a future
+//! A block lock, an LDF certificate and a deep lock each carry signatures of
+//! both lanes, so forging one needs a break of both SHAKE-256 and SHA-256
+//! (the two independent assumptions principle). There is no lattice signature
+//! in finality.
+//!
+//! There is deliberately no `std`: validator signing devices and a future
 //! HSM target both want a no-stdlib signing path; `alloc` suffices.
-//!
-//! ## Milestones
-//!
-//! - M1: Winternitz core, epoch-bound Merkle key evolution, quota-bounded
-//!   signing, self-consistency and refusal batteries, SHA3-256 reference
-//!   backend.
-//! - M2 (this file set): a Poseidon2-Goldilocks-16 backend over the
-//!   [`hash::BpqsHash`] seam (p3 parameters, straightline in-crate port);
-//!   SHAKE-256 XOF backend on the `keccak` permutation (FIPS 202 domain
-//!   suffix 0x1F); the backend differential battery (same scheme, three hash
-//!   families); frozen KAT vector file under `kat/`; differential bench
-//!   example vs the in-tree `ml-dsa` and the `slh-dsa` crate; BPQS fuzz
-//!   harness in the repo fuzz workspace.
-//! - M3: the canonical backend for long-lived
-//!   use is SHAKE-256 ([`CanonicalHash`]). Poseidon2 stays only as a
-//!   research backend for in-VM verification experiments: an algebraic hash
-//!   is never the long-lived signature or commitment hash. The
-//!   algorithm slot in `pq_anchor.rs` stays reserved.
-//!
-//! ## Honesty box
-//!
-//! This is not reviewed cryptography yet. Every public type carries
-//! `RESEARCH` in its docs, the crate name says `bpqs` (not `anchor`), and
-//! the production anchor code has no dependency on this crate (`bpqs-research`
-//! is a non-default cargo feature in the root package).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -50,8 +30,12 @@ extern crate alloc;
 /// Bindings from message digest, epoch digest, leaf and node domains: domain
 /// separation constants shared by every construction step.
 pub mod domains {
-    /// PRF derivation of the per-epoch seed from the member root seed.
-    pub const PRF_EPOCH_SEED: &[u8] = b"BPQS-PRF-EPOCH-SEED-v0";
+    /// The first link of the forward-secure seed chain, from the root seed.
+    pub const SEED_CHAIN_START: &[u8] = b"BPQS2-SEED-CHAIN-START-v1";
+    /// One step of the seed chain: `link_{p+1} = H(tag, link_p || p_le)`.
+    pub const SEED_CHAIN_STEP: &[u8] = b"BPQS2-SEED-CHAIN-STEP-v1";
+    /// The secret seed of one chain epoch: `H(tag, link_p || p_le)`.
+    pub const EPOCH_SEED: &[u8] = b"BPQS2-EPOCH-SEED-v1";
     /// Expansion of the per-epoch seed into Winternitz secret chains.
     pub const WOTS_CHAIN_SEED: &[u8] = b"BPQS-WOTS-CHAIN-SEED-v0";
     /// Winternitz chain step hash.
@@ -69,33 +53,38 @@ pub mod domains {
     /// retired with the wire-format change; nothing accepts v0 digests.
     pub const MESSAGE_BIND_V1: &[u8] = b"BPQS-MESSAGE-BIND-v1";
     /// Per-call signature randomizer derivation:
-    /// `H(tag, root_seed || epoch_le || count_le || msg)`, first 16 bytes
-    /// carried in the signature. Deterministic per (signer, epoch, count,
-    /// message): adaptive amplification is closed because the attacker
-    /// cannot evaluate the PRF, while KAT/replay determinism is preserved.
-    pub const RANDOMIZER: &[u8] = b"BPQS-RANDOMIZER-v0";
+    /// `H(tag, epoch_seed || position_le || count_le || msg)`, first 16
+    /// bytes carried in the signature. Deterministic per (seed position,
+    /// count, message): adaptive amplification is closed because the
+    /// attacker cannot evaluate the PRF, while KAT/replay determinism is
+    /// preserved. It is keyed with the position's own seed, never the root
+    /// seed, so a device that wiped its earlier links can still sign; and it
+    /// names the absolute position rather than the leaf, so two keys whose
+    /// eras overlap sign one message at one position with one Winternitz
+    /// digest and never spend a one-time key over two.
+    pub const RANDOMIZER: &[u8] = b"BPQS2-RANDOMIZER-v1";
 }
 
 pub mod epoch;
 pub mod error;
 pub mod hash;
+pub mod lms;
 pub mod merkle;
 pub mod params;
-pub mod poseidon2;
+pub mod seed_chain;
 pub mod shake256;
 pub mod sign;
 pub mod wots;
 
-pub use epoch::{epoch_of, EpochWindow};
+pub use epoch::{epoch_of, EpochWindow, LeafMap};
 pub use hash::{BpqsHash, Sha3_256Hash};
-pub use params::{BpqsParams, ParamsL3, ParamsL5};
-pub use poseidon2::Poseidon2GoldilocksHash;
+pub use params::{BpqsParams, ParamsL3, ParamsL5, ParamsL5Device};
+pub use seed_chain::SeedChain;
 pub use shake256::Shake256Hash;
 
-/// The canonical hash backend for any long-lived use of this construction
-/// SHAKE-256, a FIPS 202 member whose security rests on the
-/// Keccak permutation alone. The Poseidon2 backend is research-only and is
-/// never the hash of a long-lived signature or commitment.
+/// The canonical hash backend for any long-lived use of this construction:
+/// SHAKE-256, a FIPS 202 member whose security rests on the Keccak
+/// permutation alone. No algebraic hash backs a signature or a commitment.
 pub type CanonicalHash = Shake256Hash;
 pub use sign::{keygen_root, verify_at_height, BpqsSignature, BpqsVerifierLog};
 

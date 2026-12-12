@@ -22,6 +22,203 @@ the epoch in which they were used: every admitted ID commits to the chain's
 current `created_epoch`, so an older ID cannot be re-derived after the boundary
 and lifetime market use cannot fill a permanent global denylist.
 
+## Carriage without relayers
+
+The rule is: whoever carries a proof needs no bond; whoever makes a promise
+does.
+
+- **Built-in carriage.** A node checks a gossiped `VerifiedDomainCommitment`
+  against its own state and gathers it (`Blockchain::gather_carriage`, at
+  most `MAX_PENDING_CARRIAGE`). The proposer puts each gathered commitment
+  into its next block as a signed `SettlementTx::SubmitCommitment`
+  (`Blockchain::submit_carriage`). Gossip never applies a commitment.
+- **User carriage.** Any account may send `SubmitCommitment`,
+  `DeliverMessage`, `BridgeTx::Mint`, `BridgeTx::Unlock` or
+  `BridgeTx::RelayProof`, with no RELAYER bond. The proof decides.
+- **The fee.** The carrier pays the fee. A carriage that does useful work
+  (a commitment that advances its domain, a delivered message, a mint, an
+  unlock, a relayed proof) gets the fee's protocol share back: the inclusion
+  share. A stale carriage pays the whole fee.
+- **Promises keep their bond.** Relayer intent bids and AppBinding bids are
+  promises to act on another chain; they still need an active RELAYER bond.
+
+These plain variants are the permissionless doors. There is no second,
+"direct" family of variants beside them: a twin door with the same rules
+would be one more path to keep in step, and the RELAYER role never gates
+any of them. Each one checks finality and the Merkle path itself, and each
+refuses a domain that is frozen or behind a tripped sentry before it reads
+the carried proof.
+
+A carrier reads what it carries from the hub without trusting the node:
+`bud_getDomainCommitment(domain_id, domain_height)` returns the accepted
+commitment with its inclusion path into the commitment registry root, which
+the settlement block header commits (`domain_commitment_root`).
+The read is content-addressed: the row is named by its key
+`(domain_id, domain_height)` and the answer proves itself, so any node,
+mirror or cache may serve it and a reader trusts none of them. A full node
+never needs the channel: every row reaches it inside the block that carries
+it, and a block whose rows it cannot rebuild is invalid, not queued. A peer
+answer checked only against the requested key would let the answering peer
+fabricate the row, so no retrieval path accepts a row without its proof.
+
+### Mandatory inclusion (in-tree domains)
+
+A hub message for a registered domain enters the delivery queue
+(`settlement::delivery`) with the hub height it arrived at. The domain's
+blocks name the messages they take in (`DomainCommitment::delivered`); the
+block header commits the list's root through its hub echo
+(`HubEcho::delivered_root`), so the domain's finality proof binds the list.
+A message still queued `DELIVERY_DEADLINE_CHECKPOINTS` (8) checkpoints after
+it arrived is due: a block of the target domain that leaves it out is invalid
+under the domain's own rules (`check_domain_block_delivery`) and its
+commitment is refused at the hub. Non-delivery is therefore impossible for an
+in-tree domain. The domain producer reads the queue through its hub light
+client or `bud_getPendingDeliveries`, which also returns the root its next
+echo commits. The queue is part of the settlement root.
+
+### External echoes
+
+The echo duty belongs to the in-tree domains. An external chain may echo a
+checkpoint too, on request: writing there costs that chain's fee, and
+whoever wants the echo pays it. No pool pays for it. The commitment carries
+the echo and an opening that descends from a root the chain's finality
+attests (`settlement::hub_echo`):
+
+| Chain | Where the echo is written | Opening |
+|---|---|---|
+| EVM | `echoes[checkpoint_height]` of an echo contract, a `mapping(uint256 => bytes32)` at slot 0 | account proof against the state root, then the slot's storage proof |
+| Bitcoin-like | an output `OP_RETURN "BDLMECHO" digest` | the transaction's Merkle branch to the block's transaction root; the work rule's confirmation depth |
+| Cosmos | the module key `hub_echo/<checkpoint height>` | ICS-23 existence proof against the state root |
+
+An external chain takes whatever is written, so only an echo that matches
+the certificate the hub recorded counts; one that names another
+certificate is not counted and freezes nothing. The eligibility rules
+(family, depth, overlap, staleness) are the same as for an in-tree echo.
+
+## Facts and binding proofs
+
+The binding layer speaks one language: the **fact**. A fact is one thing a
+domain's finality established, under `fact_id = H(tag ‖ domain ‖ kind ‖
+subject ‖ height)`: a state root, a storage slot, an event, a message, a hub
+checkpoint (kinds `StateRoot`, `StorageSlot`, `Transaction`, `Event`,
+`Message`, `ContentRecord`, `ContentCustody`, `Deletion`, `Identity`,
+`HubCheckpoint`).
+
+A **binding proof** (`settlement::binding_proof::BindingProof`) binds a fact
+to its domain's finality: the fact, the opening that descends from a
+committed root to the value (`CommitmentRoot`, `EventTree`, `Ics23`,
+`HubCheckpoint`), the pointer to the established commitment, and optionally
+the proof archive. The hub derives the finality reference (the commitment
+digest, or the LDF certificate digest of a hub checkpoint) and the guarantee
+itself.
+
+The **Fact Ledger** is part of the settlement registries (`facts`), not a
+ledger of its own: its root enters the settlement root and, through it, the
+Module Root Tree. Each record keeps the value hash, the finality reference
+and guarantee, the first prover, the height it was verified at, a consumed
+flag and the archive.
+
+- **Verify once, use everywhere.** Any transaction may carry up to four
+  proof attachments (`Transaction::proofs`, inside the signing hash): a
+  binding proof, which the executor verifies and records before the action,
+  with the sender as first prover; or the 32-byte id of a live fact.
+- **Fees.** The first prover pays the verification: one base fee per
+  binding proof plus one per started KiB of its opening. Each later use of
+  the fact by id pays one base fee; half goes to the first prover and half
+  is burned. There is no pool.
+- **Bounded.** A fact leaves the ledger `FACT_TTL_BLOCKS` (100,800) blocks
+  after it was verified. Its proof, kept in the archive, proves it again.
+- **Single use.** A value-creating fact (an `Event` or `Message`) is
+  consumed by its first use. A bridge mint consumes the fact of the lock
+  event it mints against, alongside the bridge's own replay protection; a
+  mint that names the lock event's live fact needs no Merkle path.
+- **The proof archive is B.U.D.** An opening travels inline (at most 64
+  KiB). The prover may archive it as public B.U.D. content and name the
+  object: the hub checks that the object is live and that its content id is
+  the opening's public content id.
+- **Reads.** `bud_getFact` returns one fact by id, with `frozen` set while
+  its domain is quarantined, `final` once it may leave the hub and
+  `dataAvailability` when its guarantee carries the flag.
+- **Quarantine.** A domain whose history is contradicted is `Frozen`, and
+  the freeze takes effect in the same block: the domain leaves the echo
+  window, every co-finality read drops it and recomputes the grade, and
+  its facts are neither named nor consumed (a message, swap, bundle or mint
+  that rests on one is refused). The facts are held, not used up: when the
+  dual-lane vote thaws the domain they are usable again until their time
+  runs out.
+- **Waiting for finality.** Once both lanes run, a single-use fact (an
+  inbox slot that settles a message, a payment that closes a swap) is
+  consumed only after the hub checkpoint that recorded it is LDF-final; a
+  `Deletion` fact reports `sharesReleasable` once its checkpoint is final;
+  `bud_appBindingPaymentProof` answers only from an LDF-final checkpoint,
+  and for 100 000 BUD or more from one with a `DualFamily` grade; a
+  `ReplaceObject` needs attesters from both lanes; a takedown runs through
+  its own two-lane vote gate.
+
+### Content facts and mirrors
+
+Three fact kinds come from the hub's own B.U.D. state
+(`settlement::content_facts`). Each rests on the hub block at its height:
+that block's header commits the Fact Ledger through the Module Root Tree.
+They leave the hub only from LDF-final checkpoints: until the checkpoint
+that recorded one is final, the hub refuses to let it be named or consumed
+(`FactError::NotFinal`), `bud_getFact` reports `"final": false` and a
+mirror notice reports the same.
+
+- **`ContentRecord`, on request.** `ContentFactTx::Prove` (a settlement
+  transaction) records what the chain holds for a live object: its
+  commitment, content id, owner, visibility class (`Public`, `Listed`,
+  `Sealed`), the last paid epoch and whether its custody fully stands. The
+  sender is the first prover. A light client reads the same record from a
+  finalized header's `bud_root` (`bud::registry::BudObjectInclusion`).
+- **`ContentCustody`, on request.** `ContentFactTx::ProveCustody` records
+  where the custody of a live object stands: the placement epoch and
+  directory, whether every first holder acknowledged, how many holders are
+  lost, how many renewals wait, the epoch and whether the custody fully
+  stands.
+- **Domain data availability.** A domain that keeps its block data in
+  B.U.D. names the object that holds it, through a committed domain height
+  (`ContentFactTx::BindDomainData`, sent by the domain's operator; each new
+  binding covers more heights and starts without a proof). A custody proof
+  of that object that finds the custody standing sets `data_availability`
+  in the guarantee of the domain's facts up to that height (`bud_getFact`
+  shows `"dataAvailability"`, the guarantee label ends with
+  `|data-available`). An epoch boundary that finds the object gone or its
+  custody fallen clears it. The flag composes as a weakest link: a route
+  keeps it only when every leg has it.
+- **`Deletion`, by the chain.** An object that leaves the registry (owner
+  deletion, expiry or takedown) becomes a `Deletion` fact at the end of the
+  block that removed it, before the state root. Its first prover is the
+  chain itself (the zero address), so its usage fee is burned whole.
+- **Mirrors.** The owner names the contracts on other chains that show an
+  object (`RegisterMirror`, `DropMirror`; at most 16 per object, each on a
+  registered domain). When the object is deleted, every mirror gets a
+  notice naming the deletion fact; its contract verifies the fact through
+  the hub verifier and burns or updates its own record. Notices leave the
+  registry with their fact. `bud_getContentMirrors` lists an object's
+  mirrors and notices.
+
+## Atomic bundles
+
+A bundle (`settlement::bundle`) is a set of steps on several domains that
+all happen or none does. It names its steps (a domain and the digest of
+the action there) and a hub deadline, and runs in three phases:
+
+1. **Prepare.** Each step locks on its own domain and emits an event whose
+   payload is the step's lock digest. Once that event is a live `Event`
+   fact, `BundleTx::Prepare` records it against the step, before the
+   deadline.
+2. **Decide.** Anyone may ask. With every step prepared and an LDF
+   certificate on the checkpoint that holds the last preparation, the hub
+   writes a `BundleDecision` fact that says committed. With the deadline
+   passed, a step missing and a checkpoint at or past the deadline LDF
+   final, it says aborted. Before LDF finality there is no decision.
+3. **Settle.** Each domain reads the decision fact and completes its step
+   or releases its lock. One missing step rolls every step back.
+
+At most 16 steps per bundle and 64 undecided bundles per opener; a decided
+bundle leaves the book with its decision fact. `bud_getBundle` reads one.
+
 ## External evidence
 
 A relayer intent, an AppBinding claim and an AppBinding fulfilment prove something that
@@ -65,3 +262,22 @@ receipt for another solver cannot be reused. On intent expiry only an awarded
 bid still live through the deadline can be slashed; unawarded or earlier-lapsed
 bids are not liveness offences. This is a consensus/protocol upgrade, so use a
 fresh testnet genesis or coordinate activation with all validators.
+
+## Reorg rule (probabilistic proof of work)
+
+Settlement is irreversible: a commitment that advanced a domain is never
+rolled back. For a `PoW` domain finality is probabilistic
+(`FinalityReversibility::ProbabilisticWork`), so when a rival root appears at
+the accepted height the domain freezes for equivocation and every later
+checkpoint certificate carries it as `Refuted` instead of `Established`: the
+domain's value path closes while all previously applied global state stays.
+Reorg probability is priced into the value threshold rather than into
+rollback: a `ProbabilisticWork` guarantee admits cross-domain value only at
+six confirmations or more, and two rival roots at one height are never
+accepted as equivalent. `tests/pow_reorg_after_settlement_tests.rs` pins each
+of these.
+
+An external proof-of-work domain follows the same rule through its own door:
+an accepted Bitcoin SPV attestation that the network out-works by the
+registered depth is withdrawn by a `WorkReorg` fault proof, and the domain
+freezes without charging the carrier.

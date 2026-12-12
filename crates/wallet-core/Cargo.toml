@@ -10,17 +10,15 @@ name = "budlum_wallet_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# FIPS 204 ML-DSA-87 (NIST Category 5, formerly CRYSTALS-Dilithium5).
-# Pure Rust (RustCrypto), replaces Ed25519/SLIP-0010 as the user-facing
-# signature scheme. The node already links the same family via the
-# `pq-ml-dsa` validator feature; the wallet pins Category 5 (256-bit
-# quantum security) rather than inheriting Category 3.
+# FIPS 204 ML-DSA-87 (NIST Category 5). Pure Rust (RustCrypto). ML-DSA-87 is
+# only ever one component of an account policy, never a key on its own; the
+# node verifies it with a second library (libcrux) below.
 ml-dsa = { version = "=0.1.2", features = ["alloc", "zeroize", "rand_core"] }
 # The shared cryptographic core (`src/crypto.rs` mounts the node own files by
-# path): ML-DSA is verified by a second library, SLH-DSA backs the recovery key
-# and the emergency suite, Ed25519 is the composite signature classical half.
+# path): ML-DSA is verified by a second library, SLH-DSA backs the recovery key,
+# Ed25519 is the peer component.
 # Exact pins, the same versions as the root manifest.
-libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa65", "mldsa87"] }
+libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa87"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 ed25519-dalek = "=3.0.0"
 sha3 = "0.12"
@@ -36,7 +34,12 @@ unicode-normalization = { version = "=0.1.26", default-features = false }
 # it from one place rather than each carrying a copy.
 budlum-note-packing = { path = "../note-packing" }
 # The `bud_bnsProof` answer is JSON; `verify_bns_proof` reads it.
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
+# The dual-lane finality checkpoint verifier (`ldf`), shared with the mobile
+# core; the node cross-checks its own certificates against it.
+budlum-types = { path = "../budlum-types" }
+# The device hash keys of the account policy (`crypto::auth_policy`).
+budlum-bpqs = { path = "../bpqs" }
 
 # BIP39 mnemonic generation (minimal in-tree impl - no external dep for entropy→mnemonic)
 # Key derivation is ML-DSA-87 seed-based (FIPS 204) hardened only.
@@ -57,11 +60,12 @@ ignored = [
     # cargo-machete scans the crate directory only, so it cannot see the
     # `use` statements that read these - the dependencies are used, by files
     # it never opens.
+    "budlum-bpqs",
     "ed25519-dalek",
     "libcrux-ml-dsa",
+    "ml-dsa",
     "shake",
     "slh-dsa",
-    "unicode-normalization",
 ]
 
 [features]

@@ -19,6 +19,13 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AssetId(#[serde(with = "asset_id_serde")] pub [u8; 32]);
 
+/// Most assets the bridge registers. Each row is hashed into the bridge root.
+pub const MAX_BRIDGE_ASSETS: usize = 65_536;
+
+/// Most live transfer rows. Settled rows are pruned after their retention
+/// window, so this bounds a burst of locks, not the bridge's lifetime.
+pub const MAX_BRIDGE_TRANSFERS: usize = 262_144;
+
 impl AssetId {
     /// Performs the requested operation.
     ///
@@ -454,8 +461,16 @@ impl BridgeState {
         asset_id: AssetId,
         domain: DomainId,
     ) -> Result<(), BridgeError> {
+        if asset_id.0 == [0u8; 32] {
+            return Err(BridgeError("The zero asset id names no asset".into()));
+        }
         if self.asset_locations.contains_key(&asset_id) {
             return Err(BridgeError("Asset is already registered".into()));
+        }
+        if self.asset_locations.len() >= MAX_BRIDGE_ASSETS {
+            return Err(BridgeError(format!(
+                "The bridge holds its maximum of {MAX_BRIDGE_ASSETS} assets"
+            )));
         }
         self.asset_locations
             .insert(asset_id, BridgeStatus::Active { domain });
@@ -493,6 +508,19 @@ impl BridgeState {
             return Err(BridgeError(
                 "Bridge lock expiry must be after the source height".into(),
             ));
+        }
+        if source_domain == target_domain {
+            return Err(BridgeError(
+                "A bridge lock moves value between two different domains".into(),
+            ));
+        }
+        if amount == 0 {
+            return Err(BridgeError("A bridge lock of zero moves nothing".into()));
+        }
+        if self.transfers.len() >= MAX_BRIDGE_TRANSFERS {
+            return Err(BridgeError(format!(
+                "The bridge holds its maximum of {MAX_BRIDGE_TRANSFERS} live transfers"
+            )));
         }
         self.require_asset_status(
             asset_id,
@@ -581,7 +609,7 @@ impl BridgeState {
     }
 
     /// Mint on the target domain while enforcing the source domain's ceiling
-    /// directly from the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+    /// directly from the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
     ///
     /// # Errors
     ///
@@ -591,7 +619,7 @@ impl BridgeState {
         &mut self,
         message: &CrossDomainMessage,
         current_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), BridgeError> {
         self.mint_inner(message, current_height, Some(certificate))
     }
@@ -600,7 +628,7 @@ impl BridgeState {
         &mut self,
         message: &CrossDomainMessage,
         current_height: u64,
-        certificate: Option<&crate::settlement::universal_finality::GlobalFinalityCertificate>,
+        certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
     ) -> Result<(), BridgeError> {
         if !message.verify_id() {
             return Err(BridgeError("Invalid cross-domain message id".into()));
@@ -872,7 +900,7 @@ impl BridgeState {
     }
 
     /// Unlock on the origin domain while enforcing the source domain's ceiling
-    /// directly from the [`crate::settlement::universal_finality::GlobalFinalityCertificate`].
+    /// directly from the [`crate::consensus::universal_finality::GlobalFinalityCertificate`].
     ///
     /// # Errors
     ///
@@ -883,7 +911,7 @@ impl BridgeState {
         message_id: MessageId,
         source_domain: DomainId,
         settled_height: u64,
-        certificate: &crate::settlement::universal_finality::GlobalFinalityCertificate,
+        certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), BridgeError> {
         self.unlock_inner(message_id, source_domain, settled_height, Some(certificate))
     }
@@ -893,7 +921,7 @@ impl BridgeState {
         message_id: MessageId,
         source_domain: DomainId,
         settled_height: u64,
-        certificate: Option<&crate::settlement::universal_finality::GlobalFinalityCertificate>,
+        certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
     ) -> Result<(), BridgeError> {
         let transfer = self
             .transfers
@@ -1462,6 +1490,29 @@ fn status_with_domain(tag: &[u8], domain: DomainId) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zero asset is no asset; a lock moves a non-zero amount between
+    /// two different domains, and a refused lock changes nothing.
+    #[test]
+    fn bridge_refuses_the_zero_asset_a_same_domain_lock_and_a_zero_lock() {
+        let mut bridge = BridgeState::new();
+        assert!(bridge.register_asset(AssetId([0u8; 32]), 1).is_err());
+        let asset = AssetId(hash_fields_bytes(&[b"bounded"]));
+        bridge.register_asset(asset, 1).unwrap();
+        let owner = Address::from([1u8; 32]);
+        let recipient = Address::from([2u8; 32]);
+        let root = bridge.root();
+        assert!(bridge
+            .lock(1, 1, 10, 0, asset, owner, recipient, 100, 1000)
+            .is_err());
+        assert!(bridge
+            .lock(1, 2, 10, 0, asset, owner, recipient, 0, 1000)
+            .is_err());
+        assert_eq!(bridge.root(), root);
+        bridge
+            .lock(1, 2, 10, 0, asset, owner, recipient, 1, 1000)
+            .unwrap();
+    }
 
     #[test]
     fn bridge_prevents_replay_mint() {

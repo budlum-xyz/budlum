@@ -24,3 +24,17 @@ Electra `0x05000000` (epoch 364032), Fulu `0x06000000` (epoch 411392).
 Each update's aggregate signature verifies against its committee with the real
 `compute_signing_root` under an independent reimplementation of the consensus
 rules; the Rust tests here are known-answer tests against that measurement.
+
+## Bootstrap and execution vectors
+
+| File | Bytes | What it is |
+|---|---|---|
+| `fulu-p1915-bootstrap.ssz` | 25652 | `LightClientBootstrap` (Fulu): header offset, the period-1915 `current_sync_committee` (byte-equal to `fulu-p1915-committee.ssz`), its 6-sibling branch at gindex 86, and an 832-byte `LightClientHeader` at slot 15692704 |
+| `deneb-execution/case_0.ssz` | 602 | Deneb `ExecutionPayloadHeader` (mainnet preset) |
+| `deneb-execution/case_1.ssz` | 590 | Deneb `ExecutionPayloadHeader` |
+| `deneb-execution/case_2.ssz` | 594 | Deneb `ExecutionPayloadHeader` |
+
+The bootstrap branch opens the header's `state_root` from the committee's SSZ
+root; the execution headers' `hash_tree_root`s and their state, receipts,
+block-hash and transactions fields were computed by an independent
+implementation. Tests: `src/tests/real_chain_vectors.rs`.

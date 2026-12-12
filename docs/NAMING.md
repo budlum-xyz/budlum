@@ -18,6 +18,7 @@ Budlum's architecture names say what a thing does. Metaphor names are retired. T
 | Filiz (leader election) | `hash_chain_election` | hash chain leader election (HCLE) | consensus | `the implementation track` |
 | Filiz (faucet) | `faucet` | testnet faucet | operations | `the implementation track` |
 | Kiragi, Don, Zemheri | alert level enum with the variants `Advisory`, `Restricted`, `Isolated` (exact code name in the map) | alert level 1, 2, 3 | security | `the implementation track` |
+| Frost Alarm | `TransitionSource::CanaryAlarm` | quantum canary alarm <!-- claim:S-I0 --> | security | `the implementation track` |
 | Mikoriza, Mycorrhiza | `shared_security` | shared security | settlement | `the implementation track` |
 | Graft and a [Turkish alias](../config/naming/concept_map.toml) | `app_binding` | remote app binding | settlement | `the implementation track` |
 | Pollen | `data_market` | Data Market | application | `the implementation track` |
@@ -31,8 +32,7 @@ Budlum's architecture names say what a thing does. Metaphor names are retired. T
 | Universal Gateway, BudGateway | `content_gateway` | content gateway | storage | `the implementation track` |
 | Regeneration, Turritopsis model | `state_recovery` | node state recovery | node | `the implementation track` |
 | PUL, PUL-Full, Pul-Lite | `sigagg (crate bud-sigagg)` | signature aggregation proof | budzero | `the implementation track` |
-| Tarif, Recipe, TARIF-3, video recipe | `bud3::Object, ObjectCommitment, bof1` | B.U.D. 3.0 object, object commitment, BUD3 Object Format 1 (BOF-1) | storage | `the implementation track` |
-| three_* modules | `src/storage/bud3/*` | bud3 modules | storage | `the implementation track` |
+| Tarif, Recipe, TARIF-3, video recipe | `bud::Object, ObjectCommitment, bof1` | B.U.D. object, object commitment, BUD Object Format 1 (BOF-1) | storage | `the implementation track` |
 | Liquid storage | `wide_stripe` | class-aware wide-stripe placement | storage | `the implementation track` |
 | Living Threshold, temperature transition | `access_tiering, TierTransition` | access tiering policy | storage | `the implementation track` |
 | Mobile Self, Server Admission | (removed) | removed; replaced by the Mobile validator class | storage | `the implementation track` |
@@ -43,4 +43,4 @@ Budlum's architecture names say what a thing does. Metaphor names are retired. T
 | govde-konuk and [Turkish aliases](../config/naming/concept_map.toml) | `budzero core, budzero-rv32, budzero-guest, MobileProverProfile` | BudZero core, BudZero RV32, BudZero guest SDK, mobile prover profile | budzero | `the implementation track` |
 | Sera, Greenhouse, Floem, Phloem, Ksilem, Xylem, Genotip, Genotype, Fenotip, Phenotype, Tomurcuk, Meyve, Yuva, Nakil and [Turkish aliases](../config/naming/concept_map.toml) | `object_layer and Section 2.2 object layer terms` | Universal Object Layer (UOL) terms | object layer | `the implementation track` |
 
-Brands and standards that stay: Budlum, BUD (token symbol), BudL, the `bud-*` crate prefix, BUD3, EVM, SVM, Move, CosmWasm, WASM, BNS, SocialFi, PoW, PoS, PoA, BFT, ZK.
+Brands and standards that stay: Budlum, BUD (token symbol), BudL, the `bud-*` crate prefix, BUD, EVM, SVM, Move, CosmWasm, WASM, BNS, SocialFi, PoW, PoS, PoA, BFT, ZK.

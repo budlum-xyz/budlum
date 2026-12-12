@@ -51,8 +51,9 @@ pub fn reconcile(pins: &[[u8; 32]]) -> Reconciliation {
     counts.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     let (top, top_count) = counts[0];
     let n = pins.len();
-    // Strict majority only: with four sources, 2-of-4 is not enough.
-    if top_count * 2 <= n {
+    // Strict majority only: with four sources, 2-of-4 is not enough. An
+    // all-zero digest is an unset pin, never a canonical set.
+    if top == [0u8; 32] || top_count * 2 <= n {
         return Reconciliation::Split;
     }
     let torn: Vec<usize> = pins
@@ -119,6 +120,16 @@ mod tests {
     }
 
     #[test]
+    fn an_all_zero_majority_is_never_elected() {
+        let zero = [0u8; 32];
+        assert_eq!(
+            reconcile(&[zero, zero, zero, pin(1)]),
+            Reconciliation::Split,
+            "unset pins must not outvote a real one"
+        );
+    }
+
+    #[test]
     fn no_strict_majority_fails_closed() {
         // 2-1-1: two copies agree but that is not a majority of four.
         let a = pin(1);
@@ -140,7 +151,7 @@ mod tests {
     /// is the fourth-derivation check running in code: any drift among the
     /// three is caught here, before genesis re-derivation exists.
     #[test]
-    fn three_live_sources_reconcile_unanimously() {
+    fn all_live_sources_reconcile_unanimously() {
         let from_builder =
             program_hash_of(&build_private_transfer_check_program().expect("builder must emit"));
         let from_hash_table = parse_hex32(CANONICAL_PROGRAM_HASHES[2]);

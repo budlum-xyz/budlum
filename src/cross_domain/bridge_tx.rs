@@ -20,10 +20,11 @@
 //!
 //! - registering an asset: the operator of the asset's home domain;
 //! - a lock: the owner whose balance it debits;
-//! - a mint, an unlock and a relay proof: any account holding an active
-//!   RELAYER bond. The verdict comes from the proof against the committed
-//!   event root, not from the carrier; the bond is what a carrier risks,
-//!   and the mint's relayer fee is paid to it;
+//! - a mint, an unlock and a relay proof: any account, with no bond. The
+//!   verdict comes from the proof against the committed event root, not
+//!   from the carrier, who brings a self-verifying proof and promises
+//!   nothing; the mint's relayer fee is paid to it, and a carriage that
+//!   took effect earns it the inclusion share of its own fee;
 //! - a burn: the transfer's recipient, who holds the minted units.
 //!
 //! The door bodies are pub, exposed for the `Blockchain` test harness, which
@@ -106,6 +107,28 @@ pub enum BridgeTx {
         source_domain: DomainId,
         proof: MerkleProof,
     },
+    /// Post the sender's bond as the slashable prover bond behind `domain`'s
+    /// bridge ceiling. The ceiling must already be installed; a live bond
+    /// of another prover is not displaced.
+    PostProverBond { domain: DomainId, bond_atoms: u64 },
+    /// Pin the Ed25519 key whose state statements for `domain` the bonded
+    /// prover answers for. Only the prover whose bond is live may pin.
+    PinProver {
+        domain: DomainId,
+        prover_ed25519_pubkey: [u8; 32],
+    },
+    /// Report two statements the pinned prover key signed for the same
+    /// `domain` height with different state roots: the domain's bridge flows
+    /// freeze, its prover bond is slashed and the sender is paid the bounded
+    /// finder reward.
+    ReportDoubleRoot {
+        domain: DomainId,
+        domain_height: u64,
+        state_root_a: [u8; 32],
+        ed25519_sig_a: Vec<u8>,
+        state_root_b: [u8; 32],
+        ed25519_sig_b: Vec<u8>,
+    },
 }
 
 /// Equality by wire encoding: the payloads carry event and proof types that
@@ -129,6 +152,8 @@ pub struct BridgeTxContext {
     pub fee: u64,
     /// The height of the block being executed.
     pub height: u64,
+    /// The chain the block belongs to.
+    pub chain_id: u64,
 }
 
 /// Why a bridge transaction was refused. A refused transaction changes
@@ -138,8 +163,6 @@ pub struct BridgeTxContext {
 pub enum BridgeTxError {
     #[error("only the operator of domain {0} may register its bridge assets")]
     NotTheOperator(DomainId),
-    #[error("the carrier must hold an active RELAYER bond")]
-    CarrierNotBonded,
     #[error("only the transfer's recipient may burn it")]
     BurnerIsNotSender,
     #[error("the sender holds {balance}, and the transfer plus the fee need {needed}")]
@@ -216,7 +239,10 @@ pub fn register_bridge_message(
             message.source_domain
         ));
     }
-    if message.expiry_height > 0 && height > message.expiry_height {
+    // Half-open live window `[source_height, expiry_height)`, the one every
+    // other message door and the expiry sweep use: at the expiry height the
+    // message is already dead.
+    if message.expiry_height > 0 && height >= message.expiry_height {
         return Err(format!(
             "Cross-domain message expired (expiry={}, current={height})",
             message.expiry_height
@@ -292,6 +318,7 @@ pub fn lock(
         if !domain.is_active() || !domain.bridge_enabled {
             return Err(format!("Domain {domain_id} is not bridge-enabled"));
         }
+        ensure_classical_bridge_not_stopped(state, domain_id)?;
     }
     if params.source_domain == params.target_domain {
         return Err("Bridge source and target domains must differ".into());
@@ -371,6 +398,27 @@ pub fn lock(
 /// A closed or unsettled source domain, a proof the verifier refuses, an
 /// event that is not this transfer's lock, or the supply ceiling. Every
 /// check runs before the bridge state moves.
+/// The hub finality gate of a bridge value door: the hub checkpoint that
+/// recorded the source commitment must be LDF-final before value moves on
+/// it. A commitment the registry holds no acceptance height for was
+/// recorded at genesis.
+fn ensure_source_commitment_final(
+    state: &AccountState,
+    action: crate::consensus::universal_finality::GatedAction,
+    proven: &ProvenBridgeEvent,
+) -> Result<(), String> {
+    let recorded = state
+        .settlement
+        .commitments
+        .accepted_height(proven.domain, proven.height, proven.sequence)
+        .unwrap_or(0);
+    crate::settlement::hub_gate::admit(state, action, recorded).map_err(|e| {
+        format!(
+            "Bridge value door waits for hub finality of the commitment recorded at {recorded}: {e}"
+        )
+    })
+}
+
 pub fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
@@ -418,17 +466,27 @@ pub fn mint_from_verified_event(
             domain.last_committed_height
         ));
     }
-
-    let verified = verify_domain_event_proof(
+    ensure_source_commitment_final(
         state,
-        source_domain,
-        source_height,
-        proven.sequence,
-        proven.expected_block_hash,
-        proven.event.clone(),
-        &proven.proof,
-    )
-    .map_err(|e| e.to_string())?;
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
+
+    // A transaction that names the lock event's fact (verified once, by
+    // whoever proved it first) needs no Merkle path of its own.
+    let verified = match fact_backed_event(state, proven) {
+        Some(verified) => verified,
+        None => verify_domain_event_proof(
+            state,
+            source_domain,
+            source_height,
+            proven.sequence,
+            proven.expected_block_hash,
+            proven.event.clone(),
+            &proven.proof,
+        )
+        .map_err(|e| e.to_string())?,
+    };
 
     if verified.event.kind != DomainEventKind::BridgeLocked {
         return Err("Verified event is not a bridge lock event".into());
@@ -441,6 +499,9 @@ pub fn mint_from_verified_event(
         .ok_or_else(|| "Verified bridge lock event is missing message".to_string())?;
     if message.kind != MessageKind::BridgeLock {
         return Err("Verified event message is not a bridge lock message".into());
+    }
+    if !message.verify_id() {
+        return Err("Verified bridge lock message id is invalid".into());
     }
     if verified.event.payload_hash != message.payload_hash {
         return Err("Verified bridge event payload hash mismatch".into());
@@ -473,16 +534,17 @@ pub fn mint_from_verified_event(
     state
         .ensure_mint_headroom(minted)
         .map_err(|e| format!("Bridge mint: {e}"))?;
-    // Any transfer claiming origin on an anchored external consensus domain
-    // must pass an explicitly configured BridgeEconomicGuard policy rather than
-    // falling through the internal-domain bypass.
-    if state.external_roots.contains_key(&message.source_domain) {
-        state
-            .bridge_state
-            .economic_guard
-            .ensure_domain_configured(message.source_domain)
-            .map_err(|e| e.to_string())?;
-    }
+    // Lock-and-mint is not the primary value path: it opens for a source
+    // domain only once that domain's ceiling is installed (a two-lane
+    // governance decision, `InstallBridgeCeiling`), on every chain. Without
+    // it the mint is refused, internal and external domains alike.
+    state
+        .bridge_state
+        .economic_guard
+        .ensure_domain_configured(message.source_domain)
+        .map_err(|e| {
+            format!("Bridge mint closed until the source domain's ceiling is installed: {e}")
+        })?;
     ensure_relay_credits_fit(
         state,
         (transfer.recipient, final_amount.get()),
@@ -509,6 +571,87 @@ pub fn mint_from_verified_event(
     state
         .try_mint_balance(&relayer, fee.get())
         .map_err(|e| format!("Bridge mint fee (relayer): {e}"))
+}
+
+/// The lock event of `proven` as the Fact Ledger vouches for it: `Some`
+/// when the transaction carries the event's fact, the fact is live, and it
+/// names this event under the commitment `proven` points at.
+fn fact_backed_event(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+) -> Option<crate::settlement::proof_verifier::VerifiedDomainEvent> {
+    let id = crate::settlement::binding_proof::lock_event_fact_id(
+        proven.domain,
+        proven.height,
+        proven.event.event_index,
+    );
+    if !state.tx_facts.contains(&id) {
+        return None;
+    }
+    let record = state
+        .settlement
+        .usable_fact(&id, state.current_block_height)
+        .ok()?;
+    let commitment =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)?;
+    (commitment.domain_block_hash == proven.expected_block_hash
+        && proven.event.domain_id == proven.domain
+        && proven.event.domain_height == proven.height
+        && record.fact.value_hash == proven.event.leaf_hash()
+        && record.fact.finality_ref == commitment.leaf_hash())
+    .then(|| crate::settlement::proof_verifier::VerifiedDomainEvent {
+        commitment: commitment.clone(),
+        event: proven.event.clone(),
+    })
+}
+
+/// The fact a mint consumes: the lock event under its commitment. Checked
+/// before the mint, so a refusal changes nothing: a live record must name
+/// the same value and must not be consumed. `None` when the domain or the
+/// commitment is unknown: the mint itself refuses then, with its own reason.
+fn lock_fact(
+    state: &AccountState,
+    proven: &ProvenBridgeEvent,
+    ctx: &BridgeTxContext,
+) -> Result<Option<crate::settlement::registries::Fact>, String> {
+    let Some(domain) = state.settlement.domains.get(proven.domain) else {
+        return Ok(None);
+    };
+    let Some(commitment) =
+        state
+            .settlement
+            .commitments
+            .get(proven.domain, proven.height, proven.sequence)
+    else {
+        return Ok(None);
+    };
+    let fact = crate::settlement::registries::Fact {
+        domain: proven.domain,
+        height: proven.height,
+        kind: crate::settlement::registries::FactKind::Event,
+        subject: crate::settlement::binding_proof::event_subject(proven.event.event_index),
+        value_hash: proven.event.leaf_hash(),
+        finality_ref: commitment.leaf_hash(),
+        guarantee: state.settlement.domain_guarantee(
+            proven.domain,
+            proven.height,
+            crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain),
+        ),
+    };
+    if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
+        if record.consumed {
+            return Err("the lock event's fact was consumed already".into());
+        }
+        if record.fact.value_hash != fact.value_hash
+            || record.fact.finality_ref != fact.finality_ref
+        {
+            return Err("the lock event's fact is recorded with another value".into());
+        }
+    }
+    Ok(Some(fact))
 }
 
 /// Burn the units the transfer's recipient holds and emit the burn event.
@@ -554,6 +697,7 @@ pub fn burn_with_event(
                 request.domain
             ));
         }
+        ensure_classical_bridge_not_stopped(state, request.domain)?;
     }
     let message_id = request.message_id;
     // Burn is the debit half of mint. The recipient
@@ -657,6 +801,13 @@ pub fn unlock_from_verified_event(
             proven.height, domain.last_committed_height
         ));
     }
+    // Releasing value back to a holder on the hub creates spendable value
+    // from the other side's burn: the same gate as a mint.
+    ensure_source_commitment_final(
+        state,
+        crate::consensus::universal_finality::GatedAction::BridgeMint,
+        proven,
+    )?;
 
     let verified = verify_domain_event_proof(
         state,
@@ -864,6 +1015,35 @@ fn apply_relay_effects(
     relayer: Address,
     height: u64,
 ) -> Result<(), String> {
+    // A relayed lock or burn moves value exactly as a proven mint or unlock
+    // does: its id must re-derive from its preimage, and its source domain
+    // must pass the shared finality and Sentry doors, before any effect.
+    let gate = match message.kind {
+        MessageKind::BridgeLock => crate::settlement::finality_gate::ValueGate::BridgeMint,
+        MessageKind::BridgeBurn => crate::settlement::finality_gate::ValueGate::BridgeUnlock,
+        _ => {
+            return Err(format!(
+                "Unsupported relay message kind: {:?}",
+                message.kind
+            ))
+        }
+    };
+    if !message.verify_id() {
+        return Err("Relayed bridge message id does not match its preimage".into());
+    }
+    crate::settlement::finality_gate::enforce_domain_not_refuted(
+        &state.settlement,
+        height,
+        gate,
+        message.source_domain,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::settlement::finality_gate::enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        gate,
+        message.source_domain,
+    )
+    .map_err(|e| e.to_string())?;
     match message.kind {
         MessageKind::BridgeLock => {
             let transfer = state
@@ -1009,15 +1189,34 @@ fn ensure_relay_credits_fit(
     Ok(())
 }
 
-fn ensure_carrier(state: &AccountState, sender: &Address) -> Result<(), BridgeTxError> {
-    if state
-        .registry
-        .is_active(sender, crate::registry::role::roles::RELAYER)
+/// Refuse a new lock or burn that involves a classical-class domain once the
+/// quantum alarm has stopped classical intake (Restrict and above). Value
+/// started now could only arrive through a door the alarm already shut, so
+/// it is not started. The class is read as [`ensure_domain_class_intake`]
+/// reads it.
+fn ensure_classical_bridge_not_stopped(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<(), String> {
+    use crate::crypto::facts::QuantumClass;
+    use crate::security::alarm_effects::{classical_intake, ClassicalIntake};
+    let Some(domain) = state.settlement.domains.get(domain_id) else {
+        return Ok(());
+    };
+    let class = state
+        .settlement
+        .domains
+        .observed(domain_id)
+        .quantum_class()
+        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
+    if class == QuantumClass::Classical
+        && classical_intake(state.settlement.quantum.alarm()) == ClassicalIntake::Stopped
     {
-        Ok(())
-    } else {
-        Err(BridgeTxError::CarrierNotBonded)
+        return Err(format!(
+            "the quantum alarm has stopped classical-class bridge operations on domain {domain_id}"
+        ));
     }
+    Ok(())
 }
 
 /// The quantum-alarm intake rule for a bridge door. The class of the source
@@ -1049,7 +1248,7 @@ fn ensure_domain_class_intake(
         .domains
         .observed(domain_id)
         .quantum_class()
-        .unwrap_or_else(|| crate::settlement::pq_anchor::domain_quantum_class(&domain.kind));
+        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
     if class != QuantumClass::Classical {
         return Ok(());
     }
@@ -1166,31 +1365,6 @@ pub fn configure_domain_economic_guard(
     Ok(())
 }
 
-/// Refresh a guarded external domain's verified `SecurityBacking` from a
-/// cryptographic consensus proof (`restaking-avs-v1`, `auxpow-pop-v1`, or
-/// `simplex-bft-v1`).
-///
-/// WIRING: production bridge adapter-backing refresh entry point updating the
-/// consensus-committed [`crate::cross_domain::bridge::BridgeState::economic_guard`].
-///
-/// # Errors
-///
-/// Returns an error string when the domain is unknown, frozen, or the adapter
-/// rejects `evidence` under `verification_policy`.
-pub fn refresh_domain_economic_backing(
-    state: &mut AccountState,
-    domain_id: DomainId,
-    adapter_cfg: &crate::cross_domain::economic_guard::GuardedExternalAdapter,
-    evidence: &crate::cross_domain::external::spec::RawConsensusEvidence,
-    verification_policy: &crate::cross_domain::external::spec::VerificationPolicy,
-) -> Result<crate::cross_domain::external::spec::FinalityAttestation, String> {
-    state
-        .bridge_state
-        .economic_guard
-        .refresh_backing_from_adapter(domain_id, adapter_cfg, evidence, verification_policy)
-        .map_err(|e| e.to_string())
-}
-
 /// Verify permissionless contradiction or equivocation evidence against a
 /// guarded bridge domain, freeze its bridge flows without any admin key, slash
 /// its attached prover bond, and credit the challenger's bounded reward.
@@ -1258,6 +1432,30 @@ pub fn enable_chain_economic_guard_mode(state: &mut AccountState, chain_id: u64)
     strict
 }
 
+/// Test support: install a work-backed bridge ceiling for `domain`, the
+/// state an `InstallBridgeCeiling` decision leaves, so a test that is about
+/// another part of the mint path can open lock-and-mint for its domain.
+#[cfg(test)]
+pub(crate) fn install_test_ceiling(state: &mut AccountState, domain: DomainId) {
+    use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+    use crate::cross_domain::external::spec::SecurityBacking;
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(
+            domain,
+            DomainCeilingPolicy {
+                backing: SecurityBacking::Work { difficulty_bits: 1 },
+                work_window_cap_atoms: u128::from(u64::MAX),
+                min_work_difficulty_bits: 0,
+                window_blocks: 100,
+                ..DomainCeilingPolicy::default()
+            },
+            None,
+        )
+        .expect("a test ceiling is within the bounds");
+}
+
 /// Apply one bridge write to `state`.
 ///
 /// # Errors
@@ -1306,8 +1504,20 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Mint(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)
+            let fact = lock_fact(state, proven, ctx).map_err(refused)?;
+            mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
+            // The lock event is a value-creating fact: its mint uses it up.
+            if let Some(fact) = fact {
+                let id = fact.id();
+                state
+                    .settlement
+                    .facts
+                    .record(fact, ctx.sender, ctx.height, None)
+                    .and_then(|_| state.settlement.consume_fact(&id, ctx.height))
+                    .map_err(refused)?;
+            }
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::BurnWithEvent(request) => {
             let recipient = state
@@ -1323,15 +1533,15 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Unlock(proven) => {
-            ensure_carrier(state, &ctx.sender)?;
-            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)
+            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
         }
         BridgeTx::RelayProof {
             message_id,
             source_domain,
             proof,
         } => {
-            ensure_carrier(state, &ctx.sender)?;
             submit_relay_proof(
                 state,
                 *message_id,
@@ -1340,10 +1550,137 @@ pub fn execute_bridge_tx(
                 *source_domain,
                 ctx.height,
             )
-            .map(|_| ())
-            .map_err(refused)
+            .map_err(refused)?;
+            state.note_useful_carriage();
+            Ok(())
+        }
+        BridgeTx::PostProverBond { domain, bond_atoms } => {
+            post_prover_bond(state, &ctx.sender, *domain, *bond_atoms).map_err(refused)
+        }
+        BridgeTx::PinProver {
+            domain,
+            prover_ed25519_pubkey,
+        } => pin_prover(state, &ctx.sender, *domain, *prover_ed25519_pubkey).map_err(refused),
+        BridgeTx::ReportDoubleRoot {
+            domain,
+            domain_height,
+            state_root_a,
+            ed25519_sig_a,
+            state_root_b,
+            ed25519_sig_b,
+        } => {
+            if ed25519_sig_a.len() != 64 || ed25519_sig_b.len() != 64 {
+                return Err(refused(
+                    "a double-root report carries two 64-byte signatures",
+                ));
+            }
+            let evidence = crate::cross_domain::economic_guard::ContradictionEvidence::SignedProverDoubleRoot {
+                domain_height: *domain_height,
+                state_root_a: *state_root_a,
+                ed25519_sig_a: ed25519_sig_a.clone(),
+                state_root_b: *state_root_b,
+                ed25519_sig_b: ed25519_sig_b.clone(),
+            };
+            report_bridge_contradiction(state, *domain, &evidence, ctx.sender, ctx.height)
+                .map(|_| ())
+                .map_err(refused)
         }
     }
+}
+
+/// The body of `BridgeTx::PostProverBond`: escrow `bond_atoms` of `prover`'s
+/// balance as the slashable bond behind the ceiling governance installed for
+/// `domain`. The installed policy is kept as it is.
+fn post_prover_bond(
+    state: &mut AccountState,
+    prover: &Address,
+    domain: DomainId,
+    bond_atoms: u64,
+) -> Result<(), String> {
+    if bond_atoms == 0 {
+        return Err("a zero prover bond backs nothing".into());
+    }
+    let record = state
+        .bridge_state
+        .economic_guard
+        .record(domain)
+        .ok_or_else(|| format!("domain {domain} has no bridge ceiling to back"))?;
+    let mut policy = record.policy.clone();
+    // A pinned key answers for the prover that pinned it. When a different
+    // prover takes the domain over, the old pin no longer names anyone who
+    // can be slashed, and the new prover pins its own.
+    if record.prover_bond.as_ref().map(|b| b.prover) != Some(*prover) {
+        policy.prover_ed25519_pubkey = None;
+    }
+    let ceiling_atoms = crate::cross_domain::economic_guard::effective_ceiling_atoms(record);
+    // The prover's own standing bond is only ever topped up here. Posting a
+    // smaller one, or reposting over a bond that has begun to leave, would
+    // release escrow at once and skip the unbonding window the evidence
+    // window rests on; a reduction leaves through that window.
+    let own_prior = record
+        .prover_bond
+        .as_ref()
+        .filter(|b| b.prover == *prover && b.live_atoms() > 0);
+    if let Some(prior) = own_prior {
+        if prior.unbonding_epoch.is_some() {
+            return Err("a bond that has begun to leave cannot be reposted".into());
+        }
+        if u128::from(bond_atoms) < prior.live_atoms() {
+            return Err("a posted bond only tops up the standing bond".into());
+        }
+    }
+    let bond = crate::cross_domain::external::prover::ProverBond {
+        prover: *prover,
+        bond_atoms: u128::from(bond_atoms),
+        ceiling_atoms,
+        slashed_atoms: own_prior.map_or(0, |b| b.slashed_atoms),
+        slashings: own_prior.map(|b| b.slashings.clone()).unwrap_or_default(),
+        accepted: own_prior.map_or(0, |b| b.accepted),
+        refused: own_prior.map_or(0, |b| b.refused),
+        unbonding_epoch: None,
+    };
+    configure_domain_economic_guard(state, prover, domain, policy, Some(bond))
+}
+
+/// The body of `BridgeTx::PinProver`: the prover whose bond is live behind
+/// `domain` names the key its state statements are signed with.
+fn pin_prover(
+    state: &mut AccountState,
+    prover: &Address,
+    domain: DomainId,
+    key: [u8; 32],
+) -> Result<(), String> {
+    if key == [0u8; 32] {
+        return Err("a zero prover key pins nothing".into());
+    }
+    if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() {
+        return Err("the prover key is not an Ed25519 point".into());
+    }
+    let record = state
+        .bridge_state
+        .economic_guard
+        .record(domain)
+        .ok_or_else(|| format!("domain {domain} has no bridge ceiling"))?;
+    let owns_live_bond = record
+        .prover_bond
+        .as_ref()
+        .is_some_and(|b| b.prover == *prover && b.live_atoms() > 0);
+    if !owns_live_bond {
+        return Err("only the prover whose bond is live behind the domain may pin its key".into());
+    }
+    // A pin is written once per bond. A prover free to re-pin could sign two
+    // roots under one key and move the pin before the report lands.
+    if record.policy.prover_ed25519_pubkey.is_some() {
+        return Err("the domain's prover key is already pinned".into());
+    }
+    let mut policy = record.policy.clone();
+    policy.prover_ed25519_pubkey = Some(key);
+    let bond = record.prover_bond.clone();
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(domain, policy, bond)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1360,6 +1697,7 @@ mod tests {
             sender,
             fee: FEE,
             height: 5,
+            chain_id: 45_262,
         }
     }
 
@@ -1525,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_without_a_relayer_bond_is_refused_before_any_check() {
+    fn a_carrier_without_a_bond_is_judged_by_the_proof_alone() {
         let (mut state, _) = bridged();
         let carrier = Address::from([0xCA; 32]);
         state.add_balance(&carrier, 1_000_000);
@@ -1539,10 +1877,12 @@ mod tests {
                 proof: proven().proof,
             },
         ] {
-            assert_eq!(
+            // No bond is asked for; the proof names no accepted
+            // commitment, and that is what refuses it.
+            assert!(matches!(
                 execute_bridge_tx(&mut state, &ctx(carrier), &tx).unwrap_err(),
-                BridgeTxError::CarrierNotBonded
-            );
+                BridgeTxError::Refused(_)
+            ));
         }
         assert_eq!(state.settlement.root(), root_before);
     }
@@ -1586,6 +1926,88 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_event_whose_message_id_does_not_derive_mints_nothing() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&carrier, FEE);
+        let (_, mut lock_event) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        // The committed event carries a message whose fields no longer
+        // derive its id: the transfer it names is the real one.
+        lock_event.message.as_mut().unwrap().nonce ^= 1;
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        install_test_ceiling(&mut state, 10);
+        let err = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+                domain: 10,
+                height: 1,
+                sequence: 0,
+                expected_block_hash: hash,
+                event: lock_event,
+                proof: tree.proof(0).unwrap(),
+            })),
+        )
+        .unwrap_err();
+        // The message door refuses it before the bridge looks at the id.
+        assert!(err.to_string().contains("does not match its id"), "{err}");
+        assert_eq!(state.get_balance(&recipient), 0);
+    }
+
+    #[test]
     fn bridge_e2e_lock_mint_burn_unlock() {
         use crate::cross_domain::event_tree::DomainEventTree;
         use crate::domain::types::DomainCommitment;
@@ -1593,8 +2015,10 @@ mod tests {
         use crate::settlement::domains::accept_verified_commitment;
 
         let mut state = AccountState::new();
-        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 1);
-        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 1);
+        // Six confirmations: below that a work domain's finality admits no
+        // cross-domain value and its installed ceiling reads zero.
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
         crate::settlement::domains::register_domain(&mut state, d10).unwrap();
         crate::settlement::domains::register_domain(&mut state, d11).unwrap();
         register_asset(&mut state, ASSET, 10).unwrap();
@@ -1647,10 +2071,14 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d10_comm).unwrap();
 
-        // 2. Mint via execute_bridge_tx on target domain.
+        // 2. Mint via execute_bridge_tx on target domain. Lock-and-mint is
+        // closed for domain 10 until its ceiling is installed.
         let proven_lock = ProvenBridgeEvent {
             domain: 10,
             height: 1,
@@ -1659,6 +2087,18 @@ mod tests {
             event: lock_event,
             proof: d10_proof,
         };
+        let closed = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(proven_lock.clone())),
+        )
+        .unwrap_err();
+        assert!(
+            closed.to_string().contains("ceiling is installed"),
+            "{closed}"
+        );
+        assert_eq!(state.get_balance(&recipient), FEE);
+        install_test_ceiling(&mut state, 10);
         execute_bridge_tx(
             &mut state,
             &ctx(carrier),
@@ -1700,6 +2140,9 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         accept_verified_commitment(&mut state, d11_comm).unwrap();
 
@@ -1758,6 +2201,9 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -1796,6 +2242,64 @@ mod tests {
         );
         let stopped = ensure_domain_class_intake(&state, 7, 10).unwrap_err();
         assert!(stopped.contains("stopped the intake"), "{stopped}");
+    }
+
+    #[test]
+    fn a_stopped_alarm_refuses_new_bridge_value_on_a_classical_domain() {
+        use crate::security::quantum_canary::{CanaryClaim, CanaryId};
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 10_000 + FEE);
+        let mut facts = crate::crypto::facts::CryptoFacts::new();
+        facts.record(crate::crypto::facts::ObservedScheme::Secp256k1);
+        state.settlement.domains.record_observed(2, &facts);
+        // Watch: a lock still starts (its value waits at the intake).
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc192,
+            CanaryClaim {
+                commit_height: 1,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: 2,
+            },
+        );
+        let mut watched = state.clone();
+        if let Err(err) = lock(&mut watched, owner, &lock_request(100), FEE, 5) {
+            assert!(!err.contains("quantum alarm"), "{err}");
+        }
+        // Restrict: no new lock involves the classical domain.
+        state.settlement.quantum.force_solved(
+            CanaryId::Ecc224,
+            CanaryClaim {
+                commit_height: 3,
+                claimer: Address::from([0xAA; 32]),
+                accepted_height: 4,
+            },
+        );
+        let balance = state.get_balance(&owner);
+        let err = lock(&mut state, owner, &lock_request(100), FEE, 5).unwrap_err();
+        assert!(
+            err.contains("stopped classical-class bridge operations on domain 2"),
+            "{err}"
+        );
+        assert_eq!(state.get_balance(&owner), balance);
+        let burn = burn_with_event(
+            &mut state,
+            &BurnRequest {
+                message_id: [7; 32],
+                domain: 2,
+                domain_height: 1,
+                event_index: 0,
+                expiry_height: 600,
+                recipient_eth: [0xAB; 20],
+            },
+            FEE,
+            6,
+        )
+        .unwrap_err();
+        assert!(
+            burn.contains("stopped classical-class bridge operations"),
+            "{burn}"
+        );
     }
 
     #[test]
@@ -1870,6 +2374,9 @@ mod tests {
             timestamp_ms: 1,
             sequence: 1,
             state_updates: BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         state
             .settlement
@@ -2000,6 +2507,112 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_message_is_dead_at_its_expiry_height() {
+        use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
+        let message = |nonce: u64| {
+            CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 1,
+                target_domain: 2,
+                source_height: 1,
+                event_index: 0,
+                nonce,
+                sender: Address::from([0x31; 32]),
+                recipient: Address::from([0x32; 32]),
+                payload_hash: [0x33; 32],
+                kind: MessageKind::BridgeLock,
+                expiry_height: 50,
+            })
+        };
+        let mut state = AccountState::new();
+        let err = register_bridge_message(&mut state, message(1), 50)
+            .expect_err("at the expiry height the message is dead");
+        assert!(err.contains("expired"), "got: {err}");
+        register_bridge_message(&mut state, message(2), 49)
+            .expect("one block before expiry the message lives");
+    }
+
+    #[test]
+    fn a_relay_from_a_frozen_domain_moves_nothing() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45270, POW_HEADER_CHAIN_ADAPTER, 1);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45271, POW_HEADER_CHAIN_ADAPTER, 1);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+
+        let owner = Address::from([0x71; 32]);
+        let recipient = Address::from([0x72; 32]);
+        let relayer = Address::from([0x73; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let (_, lock_ev) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        let lock_id = lock_ev.message.as_ref().unwrap().message_id;
+
+        let mut tree_a = DomainEventTree::new();
+        tree_a.push(lock_ev);
+        let proof_a = tree_a.proof(0).unwrap();
+
+        let comm_a = DomainCommitment {
+            domain_id: 10,
+            domain_height: 1,
+            domain_block_hash: [0xA1; 32],
+            parent_domain_block_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0u8; 32],
+            event_root: tree_a.root(),
+            validator_set_hash: [0u8; 32],
+            consensus_kind: ConsensusKind::PoW,
+            finality_proof_hash: [0x21; 32],
+            timestamp_ms: 1_000,
+            sequence: 1,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        state
+            .settlement
+            .commitments
+            .insert_at_height(comm_a, 1)
+            .unwrap();
+        if let Some(d) = state.settlement.domains.get_mut(10) {
+            d.last_committed_height = 1;
+            d.last_committed_hash = [0xA1; 32];
+            d.status = crate::domain::types::DomainStatus::Frozen;
+        }
+        let supply_before = state.bridge_state.root();
+
+        let err = submit_relay_proof(&mut state, lock_id, relayer, &proof_a, 10, 2)
+            .expect_err("a frozen source domain relays nothing");
+        assert!(!err.is_empty());
+        assert_eq!(state.get_balance(&recipient), 0);
+        assert_eq!(state.bridge_state.root(), supply_before);
+        assert!(
+            state.settlement.relayer.pending_relay(&lock_id).is_some(),
+            "the refused relay stays queued"
+        );
+    }
+
+    #[test]
     fn submit_relay_proof_refuses_ambiguous_commitments_at_same_height() {
         use crate::cross_domain::event_tree::DomainEventTree;
         use crate::domain::types::DomainCommitment;
@@ -2053,6 +2666,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let comm_b = DomainCommitment {
             domain_block_hash: [0xB2; 32],
@@ -2081,5 +2697,239 @@ mod tests {
             err.contains("conflicting") || err.contains("ambiguous"),
             "got: {err}"
         );
+    }
+
+    /// The prover bond, the key pin and the double-root report are three
+    /// signed doors: a prover backs a governed ceiling with its own balance,
+    /// pins its key once, and any sender who holds two roots that key signed
+    /// for one height freezes the domain, slashes the bond and is paid.
+    #[test]
+    fn a_bonded_prover_pins_once_and_a_double_root_report_slashes_it() {
+        use crate::crypto::primitives::KeyPair;
+        let (mut state, _) = bridged();
+        install_test_ceiling(&mut state, 1);
+        let prover = Address::from([0x71; 32]);
+        let stranger = Address::from([0x72; 32]);
+        let reporter = Address::from([0x73; 32]);
+        state.add_balance(&prover, 10_000);
+        state.add_balance(&stranger, 10_000);
+        let key = KeyPair::from_seed(&[0x71; 32]).unwrap();
+        let stranger_key = KeyPair::from_seed(&[0x72; 32]).unwrap();
+
+        let pin = |k: &KeyPair| BridgeTx::PinProver {
+            domain: 1,
+            prover_ed25519_pubkey: k.public_key_bytes(),
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &pin(&key)).is_err());
+        let post = |atoms| BridgeTx::PostProverBond {
+            domain: 1,
+            bond_atoms: atoms,
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &post(0)).is_err());
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::PostProverBond {
+                domain: 9,
+                bond_atoms: 1
+            }
+        )
+        .is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &post(4_000)).unwrap();
+        assert_eq!(state.get_balance(&prover), 6_000);
+        // A live bond is neither displaced by a stranger nor shrunk by its owner.
+        assert!(execute_bridge_tx(&mut state, &ctx(stranger), &post(5_000)).is_err());
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &post(3_000)).is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &post(5_000)).unwrap();
+        assert_eq!(state.get_balance(&prover), 5_000);
+
+        assert!(execute_bridge_tx(&mut state, &ctx(stranger), &pin(&stranger_key)).is_err());
+        execute_bridge_tx(&mut state, &ctx(prover), &pin(&key)).unwrap();
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &pin(&stranger_key)).is_err());
+
+        let root_a = [0xAA; 32];
+        let root_b = [0xBB; 32];
+        let stmt_a =
+            crate::cross_domain::economic_guard::contradiction_statement_bytes(1, 77, &root_a);
+        let stmt_b =
+            crate::cross_domain::economic_guard::contradiction_statement_bytes(1, 77, &root_b);
+        let report = |sig_a: Vec<u8>| BridgeTx::ReportDoubleRoot {
+            domain: 1,
+            domain_height: 77,
+            state_root_a: root_a,
+            ed25519_sig_a: sig_a,
+            state_root_b: root_b,
+            ed25519_sig_b: key.sign(&stmt_b).to_vec(),
+        };
+        assert!(execute_bridge_tx(&mut state, &ctx(reporter), &report(vec![0; 63])).is_err());
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(stranger_key.sign(&stmt_a).to_vec())
+        )
+        .is_err());
+        execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(key.sign(&stmt_a).to_vec()),
+        )
+        .unwrap();
+        assert!(state.get_balance(&reporter) > 0);
+        let record = state.bridge_state.economic_guard.record(1).unwrap();
+        assert!(matches!(
+            record.status,
+            crate::cross_domain::economic_guard::DomainGuardStatus::FrozenByContradiction { .. }
+        ));
+        assert_eq!(record.prover_bond.as_ref().map(|b| b.live_atoms()), Some(0));
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(reporter),
+            &report(key.sign(&stmt_a).to_vec())
+        )
+        .is_err());
+    }
+
+    /// A relay mint credits the recipient and then the relayer with no
+    /// rollback between, so the pre-check is what keeps a mint from landing
+    /// half: when both credits go to one account, each fits alone and only
+    /// their sum overflows, and the sum is what is refused.
+    #[test]
+    fn the_relay_credit_pre_check_catches_the_sum() {
+        let mut state = AccountState::new();
+        let both = Address::from([0x31; 32]);
+        let other = Address::from([0x32; 32]);
+        state.add_balance(&both, u64::MAX - 10);
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (other, 6)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 4)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 6)).is_err());
+        assert!(ensure_relay_credits_fit(&state, (both, 11), (other, 0)).is_err());
+    }
+
+    /// A lock-and-mint opens only when the domain is priced, backed and
+    /// bonded: with no ceiling the mint is refused, with a ceiling but no
+    /// verified backing it reads zero, a backing with no bond earns nothing,
+    /// and once a prover bond stands behind the verified backing the same
+    /// mint lands within the bond's haircut.
+    #[test]
+    fn a_mint_lands_only_once_the_domain_is_priced_backed_and_bonded() {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::crypto::facts::ObservedScheme;
+        use crate::crypto::scheme::SchemeId;
+        use crate::domain::types::DomainCommitment;
+        use crate::registry::role::roles::RELAYER;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        let prover = Address::from([0x71; 32]);
+        let min_stake = state.registry.params().min_stake;
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&recipient, FEE);
+        state.add_balance(&prover, 10_000);
+        state.add_balance(&carrier, min_stake.saturating_add(1_000));
+        state
+            .registry
+            .register(carrier, RELAYER, min_stake, 0)
+            .unwrap();
+
+        let lock_req = LockRequest {
+            source_domain: 10,
+            target_domain: 11,
+            source_height: 1,
+            event_index: 0,
+            asset_id: ASSET,
+            recipient,
+            amount: 500,
+            expiry_height: 500,
+        };
+        let (_, lock_event) = lock(&mut state, owner, &lock_req, FEE, 1).unwrap();
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let proof = tree.proof(0).unwrap();
+        let block_hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: block_hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mint = BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+            domain: 10,
+            height: 1,
+            sequence: 0,
+            expected_block_hash: block_hash,
+            event: lock_event,
+            proof,
+        }));
+
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                10,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err());
+        state
+            .bridge_state
+            .economic_guard
+            .adopt_intake_backing(
+                10,
+                SecurityBacking::SignatureSet {
+                    scheme: ObservedScheme::Scheme(SchemeId::ED25519),
+                    signers: 4,
+                    required: 3,
+                    total_weight: 1_000_000,
+                    slashable: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            execute_bridge_tx(&mut state, &ctx(carrier), &mint).is_err(),
+            "a backing with no bond earns nothing"
+        );
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::PostProverBond {
+                domain: 10,
+                bond_atoms: 2_000,
+            },
+        )
+        .unwrap();
+        execute_bridge_tx(&mut state, &ctx(carrier), &mint).unwrap();
+        assert!(state.get_balance(&recipient) > FEE);
     }
 }

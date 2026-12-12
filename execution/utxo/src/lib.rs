@@ -114,11 +114,36 @@ pub fn decode_utxo_script(bytes: &[u8]) -> Result<UtxoLockScript, EeRefusal> {
         code: RefusalCode::InvalidCode,
         message: format!("invalid UTXO script: {e}"),
     })?;
-    if parsed.lock_ops.is_empty() {
+    if parsed.lock_ops.is_empty()
+        || parsed.lock_ops.len() > MAX_UTXO_STACK_ITEMS
+        || parsed.witness_ops.len() > MAX_UTXO_STACK_ITEMS
+    {
         return Err(EeRefusal {
             code: RefusalCode::InvalidCode,
-            message: String::from("UTXO locking script cannot be empty"),
+            message: String::from("UTXO locking script empty or exceeds op bound"),
         });
+    }
+    for op in parsed.witness_ops.iter().chain(parsed.lock_ops.iter()) {
+        match op {
+            ScriptOp::PushBytes(b) if b.len() > MAX_UTXO_ELEMENT_BYTES => {
+                return Err(EeRefusal {
+                    code: RefusalCode::InvalidCode,
+                    message: String::from("UTXO PushBytes exceeds 520-byte element limit"),
+                });
+            }
+            ScriptOp::OpCheckMultiSigHash { threshold, pubkeys }
+                if *threshold == 0
+                    || *threshold > pubkeys.len()
+                    || pubkeys.len() > MAX_MULTISIG_PUBKEYS
+                    || pubkeys.iter().any(|pk| pk.is_empty() || pk.len() > 65) =>
+            {
+                return Err(EeRefusal {
+                    code: RefusalCode::InvalidCode,
+                    message: String::from("invalid UTXO multisig threshold or pubkeys"),
+                });
+            }
+            _ => {}
+        }
     }
     Ok(parsed)
 }
@@ -204,6 +229,13 @@ fn eval_script(
     gas_limit: u64,
     host: &mut dyn HostApi,
 ) -> Result<(), Vec<u8>> {
+    // BIP-62 SCRIPT_VERIFY_SIGPUSHONLY: spend witnesses may push data only.
+    if !unlock_ops
+        .iter()
+        .all(|op| matches!(op, ScriptOp::PushBytes(_) | ScriptOp::PushNum(_)))
+    {
+        return Err(b"UTXO unlock_ops must be push-only".to_vec());
+    }
     let mut stack: Vec<Vec<u8>> = Vec::new();
     for op in unlock_ops.iter().chain(lock_ops.iter()) {
         let Some(next) = gas_used.checked_add(250) else {
@@ -299,6 +331,18 @@ fn eval_script(
                 {
                     return Err(b"invalid multisig threshold".to_vec());
                 }
+                // Charge ECDSA verification gas proportional to the pubkey set
+                // before parsing or verifying secp256k1 points.
+                let sig_gas = u64::try_from(pubkeys.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(3_000);
+                let Some(next_sig_gas) = gas_used.checked_add(sig_gas) else {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                };
+                if next_sig_gas > gas_limit || host.charge(sig_gas).is_err() {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
+                *gas_used = next_sig_gas;
                 // Parse every key and deduplicate on canonical 33-byte compressed SEC1
                 // form so one private key cannot be listed twice in compressed and
                 // uncompressed encodings to bypass an M-of-N threshold.
@@ -358,6 +402,10 @@ fn eval_script(
     };
     if !is_truthy(&top) {
         return Err(b"UTXO script top-of-stack false".to_vec());
+    }
+    // BIP-141 SCRIPT_VERIFY_CLEANSTACK: exactly one truthy item may remain.
+    if !stack.is_empty() {
+        return Err(b"UTXO script must leave a clean stack".to_vec());
     }
     Ok(())
 }
@@ -544,6 +592,17 @@ impl ExecutionEnvironment for UtxoScriptWorker {
                 gas_used,
             });
         };
+        let load_gas = u64::try_from(blob.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(25);
+        gas_used = gas_used.saturating_add(load_gas);
+        if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            });
+        }
         let Ok(lock) = decode_utxo_script(&blob) else {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -558,6 +617,13 @@ impl ExecutionEnvironment for UtxoScriptWorker {
                 gas_used,
             });
         };
+        if witness.recipient == [0u8; 32] {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"UTXO recipient cannot be zero".to_vec(),
+                gas_used,
+            });
+        }
 
         let sighash =
             utxo_multisig_sighash(&call.tx_hash, &utxo_id, &call.caller.id, &witness.recipient);
@@ -1255,5 +1321,139 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert_eq!(ok.gas_used, expected_gas);
+    }
+
+    #[test]
+    fn utxo_call_meters_multisig_ecdsa_keys_and_script_reload_bytes() {
+        use k256::ecdsa::SigningKey;
+
+        let mut pubkeys = Vec::new();
+        for idx in 1u8..=8 {
+            let mut sk_bytes = [0u8; 32];
+            sk_bytes[31] = idx;
+            let Ok(sk) = SigningKey::from_bytes((&sk_bytes).into()) else {
+                panic!("signing key");
+            };
+            pubkeys.push(
+                sk.verifying_key()
+                    .to_encoded_point(true)
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        let lock = UtxoLockScript {
+            witness_ops: Vec::new(),
+            lock_ops: vec![ScriptOp::OpCheckMultiSigHash {
+                threshold: 1,
+                pubkeys,
+            }],
+            value_atoms: 100,
+        };
+        let Ok(blob) = encode_utxo_script(&lock) else {
+            panic!("encode");
+        };
+        let mut worker = UtxoScriptWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::UTXO, vec![0x91; 32]) else {
+            panic!("caller");
+        };
+        let Ok(dep) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob.clone(),
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x81; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::UTXO, dep.output) else {
+            panic!("target");
+        };
+        let Ok(witness) = serde_json::to_vec(&UtxoSpendWitness {
+            unlock_ops: vec![ScriptOp::PushBytes(vec![0x11; 64])],
+            recipient: [0x22; 32],
+        }) else {
+            panic!("witness");
+        };
+        let reload_only = 1_000 + (blob.len() as u64) * 25;
+        let Ok(low_reload) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: caller.clone(),
+                target: target.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: witness.clone(),
+                gas_limit: reload_only - 1,
+                depth: 0,
+                tx_hash: [0x82; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low reload");
+        };
+        assert_eq!(
+            low_reload.status,
+            OutcomeStatus::OutOfGas,
+            "UTXO Call must meter stored locking script reload bytes"
+        );
+
+        let Ok(low_ecdsa) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: witness,
+                gas_limit: reload_only + 5_000,
+                depth: 0,
+                tx_hash: [0x83; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low ecdsa");
+        };
+        assert_eq!(
+            low_ecdsa.status,
+            OutcomeStatus::OutOfGas,
+            "OpCheckMultiSigHash must meter per-pubkey secp256k1 decompression/verification gas"
+        );
+    }
+
+    #[test]
+    fn utxo_script_rejects_invalid_multisig_bounds_and_oversized_push_at_decode() {
+        let bad_multisig = encode_utxo_script(&UtxoLockScript {
+            witness_ops: Vec::new(),
+            lock_ops: vec![ScriptOp::OpCheckMultiSigHash {
+                threshold: 0,
+                pubkeys: Vec::new(),
+            }],
+            value_atoms: 100,
+        })
+        .unwrap();
+        assert!(
+            decode_utxo_script(&bad_multisig).is_err(),
+            "zero-threshold multisig locking script must be refused at decode"
+        );
+
+        let big_push = encode_utxo_script(&UtxoLockScript {
+            witness_ops: Vec::new(),
+            lock_ops: vec![ScriptOp::PushBytes(vec![0xAA; 521])],
+            value_atoms: 100,
+        })
+        .unwrap();
+        assert!(
+            decode_utxo_script(&big_push).is_err(),
+            "PushBytes above 520-byte consensus element limit must be refused at decode"
+        );
     }
 }

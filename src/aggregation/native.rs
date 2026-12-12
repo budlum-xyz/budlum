@@ -14,9 +14,7 @@
 
 use super::backend::{AggBackend, AggError, TickCtx};
 use super::envelope::Envelope;
-use super::frame::{
-    aggregator_address_from_seed, verify_segment_attestations, ClaimFrame, FrameLimits,
-};
+use super::frame::{verify_segment_attestations, ClaimFrame, FrameLimits};
 use super::object::derive_claim;
 use super::pool::PoolItem;
 use crate::crypto::scheme::SchemeStatusRegistry;
@@ -111,9 +109,7 @@ impl NativeBackend {
 
 impl AggBackend for NativeBackend {
     fn prove_tick(&self, ctx: &TickCtx, items: &[PoolItem]) -> Result<ClaimFrame, AggError> {
-        let derived = aggregator_address_from_seed(&ctx.signer_seed)
-            .map_err(|_| AggError::InvalidSegmentAttestation(0))?;
-        if derived != ctx.aggregator {
+        if ctx.with_key(|key| key.address())? != ctx.aggregator {
             return Err(AggError::InvalidSegmentAttestation(0));
         }
         let mut keyed = Vec::with_capacity(items.len());
@@ -133,12 +129,8 @@ impl AggBackend for NativeBackend {
             .map(|(_, item)| item.envelope.encode())
             .collect();
         let claims = keyed.iter().map(|(_, item)| item.claim.clone()).collect();
-        let frame = ClaimFrame::tick(
-            ctx.domain,
-            &ctx.signer_seed,
-            claims,
-            self.encode_proof(&objects),
-        )?;
+        let proof = self.encode_proof(&objects);
+        let frame = ctx.with_key(|key| ClaimFrame::tick(ctx.domain, key, claims, proof))??;
         Ok(frame)
     }
 

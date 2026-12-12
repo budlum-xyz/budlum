@@ -71,16 +71,19 @@ fn check_root_covers_and_nonces_are_block_scoped(
     //    mutate.
     for (needle, msg) in [
         (
-            "final_hasher.update(self.bridge_root)",
-            "calculate_state_root no longer folds bridge_root",
+            // The leaf name is a string literal, which the code-only view blanks.
+            "tree.insert( , self.bridge_root)",
+            "the module root tree no longer carries bridge_root",
         ),
         (
-            "final_hasher.update(self.message_root)",
-            "calculate_state_root no longer folds message_root",
+            // The leaf name is a string literal, which the code-only view blanks.
+            "tree.insert( , self.message_root)",
+            "the module root tree no longer carries message_root",
         ),
         (
-            "final_hasher.update(self.settlement_root)",
-            "calculate_state_root no longer folds settlement_root",
+            // The leaf name is a string literal, which the code-only view blanks.
+            "tree.insert( , self.settlement_root)",
+            "the module root tree no longer carries settlement_root",
         ),
     ] {
         if !acc.contains(needle) {
@@ -283,8 +286,8 @@ pub fn self_test() -> Result<String, String> {
         &tmp,
         &root,
         "src/core/account.rs",
-        "final_hasher.update(self.settlement_root)",
-        "final_hasher.update([0u8; 32])",
+        "tree.insert(\"settlement_window_v1\", self.settlement_root)",
+        "tree.insert(\"settlement_window_v1\", [0u8; 32])",
         "a state root without settlement_root passed",
     )?;
 
@@ -360,7 +363,7 @@ mod production_text_tests {
 
     #[test]
     fn needles_in_comments_strings_and_tests_are_gone() {
-        let src = "// final_hasher.update(self.bridge_root)\nlet s = \"MAX_STATE_UPDATES\";\n#[cfg(test)]\nmod t { fn x() { save_cross_domain_message(); } }\nfn real() {}\n";
+        let src = "// tree.insert(\"bridge_v1\", self.bridge_root)\nlet s = \"MAX_STATE_UPDATES\";\n#[cfg(test)]\nmod t { fn x() { save_cross_domain_message(); } }\nfn real() {}\n";
         let out = production_text(src);
         assert!(!out.contains("bridge_root"));
         assert!(!out.contains("MAX_STATE_UPDATES"));

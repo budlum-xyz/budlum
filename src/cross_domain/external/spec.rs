@@ -446,6 +446,37 @@ pub enum TrustModel {
     TrustedParty,
 }
 
+/// Whether an adapter checks the bytes the external network itself signs, or
+/// a Budlum model of that family.
+///
+/// `Network` is earned, not declared: the family must hold at least
+/// [`WireClass::NETWORK_MIN_VECTORS`] real mainnet vectors in its vector
+/// directory, re-fetchable from a public source, and its adapter must accept
+/// them. Every other family is `FamilyModel`: its guarantee is labelled as a
+/// model of the family in RPC and docs and is never presented as the real
+/// network's finality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireClass {
+    /// The adapter verifies the external network's own signed bytes.
+    Network,
+    /// The adapter verifies Budlum's own encoding of the family.
+    FamilyModel,
+}
+
+impl WireClass {
+    /// Real mainnet vectors a family needs before it is classed `Network`.
+    pub const NETWORK_MIN_VECTORS: usize = 3;
+
+    /// The label RPC and docs carry.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::FamilyModel => "family-model",
+        }
+    }
+}
+
 /// Rules the caller imposes on a verification. Separated from the adapter so
 /// that a domain can be read more strictly than its adapter requires - a
 /// bridge holding funds wants more depth than a display surface does - without
@@ -484,6 +515,22 @@ impl VerificationPolicy {
             require_declared_match: true,
             max_age: 0,
             now,
+            require_slashable: false,
+        }
+    }
+
+    /// The policy an adapter re-runs its own verification under before it
+    /// reads a field out of evidence it already accepted: every structural,
+    /// cryptographic and anchor rule applies, and none of the caller's depth,
+    /// freshness, declaration or slashability preferences does. A field is
+    /// read only from bytes this policy accepts.
+    #[must_use]
+    pub const fn reverification() -> Self {
+        Self {
+            min_depth: 0,
+            require_declared_match: false,
+            max_age: 0,
+            now: 0,
             require_slashable: false,
         }
     }
@@ -675,6 +722,42 @@ pub trait ExternalFinalityAdapter: Send + Sync {
     }
 }
 
+/// Checks the [`ExternalFinalityAdapter::attested_parent`] contract on one
+/// adapter: the verified golden binds `expected`, and the same evidence on
+/// another network or with one payload byte flipped binds nothing.
+#[cfg(test)]
+pub(crate) fn assert_parent_is_read_only_from_verified_evidence(
+    adapter: &dyn ExternalFinalityAdapter,
+    golden: &RawConsensusEvidence,
+    expected: [u8; 32],
+) {
+    assert_ne!(expected, [0u8; 32], "a fixture parent must be non-zero");
+    assert!(
+        adapter
+            .verify(golden, &VerificationPolicy::reverification())
+            .is_ok(),
+        "the golden must verify"
+    );
+    assert_eq!(adapter.attested_parent(golden), Some(expected));
+
+    let mut foreign = golden.clone();
+    foreign.network.push_str("-foreign");
+    assert_eq!(adapter.attested_parent(&foreign), None);
+
+    for at in [golden.payload.len() / 3, golden.payload.len() / 2] {
+        let mut flipped = golden.clone();
+        if let Some(byte) = flipped.payload.get_mut(at) {
+            *byte ^= 0x5A;
+        }
+        if adapter
+            .verify(&flipped, &VerificationPolicy::reverification())
+            .is_err()
+        {
+            assert_eq!(adapter.attested_parent(&flipped), None, "byte {at}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod policy_backing_tests {
     use super::{AdapterError, ProofSystem, SecurityBacking, VerificationPolicy};
@@ -748,5 +831,33 @@ mod policy_backing_tests {
                 assert_eq!(policy.admits_backing(&security), Ok(()), "{security:?}");
             }
         }
+    }
+
+    /// An adapter that does not say it holds an anchor is read as holding
+    /// none, so the bridge refuses its evidence before reading a byte.
+    /// Silence is not a claim of trust.
+    #[test]
+    fn an_adapter_that_does_not_declare_an_anchor_is_read_as_unpinned() {
+        use super::{
+            AdapterDescriptor, ExternalFinalityAdapter, FinalityAttestation, RawConsensusEvidence,
+        };
+
+        struct Bare;
+        impl ExternalFinalityAdapter for Bare {
+            fn descriptor(&self) -> AdapterDescriptor {
+                unimplemented!("only the anchor answer is exercised")
+            }
+            fn verify(
+                &self,
+                _evidence: &RawConsensusEvidence,
+                _policy: &VerificationPolicy,
+            ) -> Result<FinalityAttestation, AdapterError> {
+                unimplemented!("only the anchor answer is exercised")
+            }
+            fn fault_probes(&self) -> Vec<crate::cross_domain::external::selftest::FaultProbe> {
+                Vec::new()
+            }
+        }
+        assert!(!Bare.has_pinned_trust_anchor());
     }
 }

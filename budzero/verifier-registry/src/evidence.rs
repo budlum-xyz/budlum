@@ -4,8 +4,8 @@
 //! Carries an opaque, condition-specific proof payload plus a verified
 //! Provenance flag.
 //!
-//! WIRING: unwired - landed with the K-series evidence claims; the verifier
-//! report path that consumes this shape is the next commit in that series.
+//! WIRING: library - the evidence shape of the standalone verifier registry;
+//! no node path reads it.
 
 use crate::address::Address;
 use crate::registry::SlashingCondition;
@@ -114,6 +114,8 @@ pub enum EvidenceError {
     TagTooLong,
     DataTooLong,
     Unverified,
+    /// An opaque proof carries no data.
+    EmptyProofData,
 }
 
 impl std::fmt::Display for EvidenceError {
@@ -131,6 +133,7 @@ impl std::fmt::Display for EvidenceError {
                 write!(f, "liveness proof expects no duties or misses none")
             }
             EvidenceError::EmptyProofTag => write!(f, "opaque proof has an empty tag"),
+            EvidenceError::EmptyProofData => write!(f, "opaque proof has empty data"),
             EvidenceError::InsufficientInvalidVoteCount => write!(
                 f,
                 "invalid-signature-spam proof does not cross its threshold"
@@ -256,6 +259,9 @@ impl SlashingReport {
             SlashingProof::Other { tag, data } => {
                 if tag.trim().is_empty() {
                     return Err(EvidenceError::EmptyProofTag);
+                }
+                if data.is_empty() {
+                    return Err(EvidenceError::EmptyProofData);
                 }
                 if tag.len() > MAX_EVIDENCE_TAG_LEN {
                     return Err(EvidenceError::TagTooLong);
@@ -556,5 +562,46 @@ mod tests {
         value.as_object_mut().unwrap().remove("provenance");
         let without: SlashingReport = serde_json::from_value(value).unwrap();
         assert_eq!(without.provenance(), ProofProvenance::Unverified);
+    }
+
+    #[test]
+    fn empty_or_prefix_only_double_sign_hash_and_empty_opaque_payload_are_rejected() {
+        for (h1, h2) in [("", "bb"), ("0x", "bb"), ("   ", "bb"), ("aa", "0X")] {
+            let r = SlashingReport::new_verified(
+                addr(1),
+                roles::MASTER_VERIFIER,
+                SlashingProof::DoubleSign {
+                    height: 10,
+                    block_hash_1: h1.into(),
+                    block_hash_2: h2.into(),
+                    signature_1: vec![1],
+                    signature_2: vec![2],
+                },
+                None,
+            );
+            assert_eq!(
+                r.validate_shape(),
+                Err(EvidenceError::NonConflictingHashes),
+                "hashes ({h1:?}, {h2:?}) must be rejected as empty"
+            );
+        }
+
+        let ws_tag = SlashingReport::new_verified(
+            addr(1),
+            roles::RELAYER,
+            SlashingProof::Other {
+                tag: "   ".into(),
+                data: vec![1],
+            },
+            None,
+        );
+        assert_eq!(ws_tag.validate_shape(), Err(EvidenceError::EmptyProofTag));
+
+        let empty_data =
+            SlashingReport::consensus_invalid_relay_proof(addr(1), String::new(), None);
+        assert_eq!(
+            empty_data.validate_shape(),
+            Err(EvidenceError::EmptyProofData)
+        );
     }
 }

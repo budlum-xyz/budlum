@@ -34,10 +34,11 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::cross_domain::external::ethereum::BlsVerifier;
-use crate::cross_domain::external::intake::{AdapterSpec, IntakeError, RegistrationRequest};
+use crate::cross_domain::external::intake::{
+    AdapterSpec, IntakeError, RegistrationRequest, ScheduledForkChallenge,
+};
 use crate::cross_domain::external::quorum::QuorumPolicy;
 use crate::cross_domain::external::spec::{DomainKey, RawConsensusEvidence};
-use crate::cross_domain::external::versioning::ForkError;
 use serde::{Deserialize, Serialize};
 
 /// The longest readmission reason a transaction may carry. The reason is
@@ -105,6 +106,36 @@ pub enum ExternalDomainTx {
         domain: DomainKey,
         proof: CommitteeRotationProof,
     },
+    /// Begin the sender's exit from a serving domain's prover set. The bond
+    /// stays escrowed and slashable for the chain's unbonding window; nothing
+    /// is returned here. The registrant leaves by retiring the domain instead.
+    /// APPENDED LAST (tag `10`).
+    Unbond { domain: DomainKey },
+    /// Return the sender's bond once its exit has served the unbonding
+    /// window. APPENDED LAST (tag `11`).
+    Withdraw { domain: DomainKey },
+    /// Retire a serving domain at its registrant's request. Terminal: the
+    /// domain never serves again and every bond begins its exit.
+    /// APPENDED LAST (tag `12`).
+    Retire { domain: DomainKey, reason: String },
+    /// Refute a fork that `ScheduleFork` queued, inside its challenge window,
+    /// with finality evidence of the outgoing version past the claimed sunset
+    /// height. Cancels the fork and slashes the proposer's bond.
+    /// APPENDED LAST (tag `13`).
+    ChallengeScheduledFork(Box<ScheduledForkChallenge>),
+    /// Register a rollup settling on a serving Ethereum parent domain,
+    /// escrowing a deposit (`IntakeState::register_rollup_domain`).
+    /// APPENDED LAST (tag `14`).
+    RegisterRollup(Box<crate::cross_domain::external::rollup_l1::RollupRegistrationRequest>),
+    /// Prove one rollup batch against a finalized parent height with account
+    /// and storage proofs (`IntakeState::submit_rollup_state_proof`).
+    /// APPENDED LAST (tag `15`).
+    SubmitRollupStateProof(
+        Box<crate::cross_domain::external::rollup_l1::RollupStateProofSubmission>,
+    ),
+    /// Remove a rollup domain; its poster gets the deposit back.
+    /// APPENDED LAST (tag `16`).
+    RetireRollup { domain: DomainKey },
 }
 
 /// Cryptographic proof authorizing a permissionless committee or validator-set
@@ -131,6 +162,28 @@ pub enum CommitteeRotationProof {
         trusted: Box<crate::cross_domain::external::tendermint::TrustedTendermintState>,
         light_params: crate::cross_domain::external::tendermint::TendermintLightParams,
         steps: Vec<crate::cross_domain::external::tendermint::TendermintCommitEvidence>,
+    },
+    /// GRANDPA scheduled authority-set change: a justification by the pinned
+    /// set finalizing a header that commits to `next_authorities`, plus a
+    /// justification by the new set that becomes each registered domain's
+    /// golden sample (`IntakeState::rotate_grandpa_authority_set`).
+    /// APPENDED (tag `3`).
+    GrandpaScheduledChange {
+        handoff: Vec<u8>,
+        next_authorities: Vec<crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority>,
+        next_golden: Box<RawConsensusEvidence>,
+    },
+    /// Avalanche P-Chain validator handoff: Warp evidence by the pinned table
+    /// whose header commits to `(next_p_chain_height, next_validators)`, plus
+    /// Warp evidence by the new table that becomes each registered domain's
+    /// golden sample (`IntakeState::rotate_avalanche_subnet`).
+    /// APPENDED (tag `4`).
+    AvalanchePChainHandoff {
+        handoff: Vec<u8>,
+        next_p_chain_height: u64,
+        next_validators:
+            Vec<crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator>,
+        next_golden: Box<RawConsensusEvidence>,
     },
 }
 
@@ -188,6 +241,25 @@ pub enum ObjectiveFaultProof {
         first: Box<crate::cross_domain::external::pospace_vdf::SignedPoSpaceSignage>,
         second: Box<crate::cross_domain::external::pospace_vdf::SignedPoSpaceSignage>,
     },
+    /// Multi-header proof-of-work witness for an `AdapterSpec::BitcoinSpv`
+    /// domain: the header chain an accepted attestation committed to and a
+    /// competing chain from the same pinned checkpoint that leaves the
+    /// attested block out and carries at least the registered confirmation
+    /// depth more work. Withdraws the out-worked attestation and freezes the
+    /// domain; no bond is charged. APPENDED (tag `10`).
+    WorkReorg(Box<crate::cross_domain::external::work_reorg::WorkReorgProof>),
+    /// Objective GRANDPA double-precommit equivocation (one authority signing
+    /// two different targets in the same `(set_id, round)`) for an
+    /// `AdapterSpec::PolkadotGrandpa` domain. APPENDED (tag `11`).
+    GrandpaEquivocation(
+        Box<crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof>,
+    ),
+    /// Objective Avalanche Warp contradiction (one P-Chain validator signing
+    /// two block hashes at the same height) for an `AdapterSpec::AvalancheWarp`
+    /// domain. Freezes the domain; no bond is charged. APPENDED (tag `12`).
+    AvalancheWarpContradiction(
+        Box<crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof>,
+    ),
 }
 
 /// What the executor hands the door: the signer, the chain, the fee the
@@ -229,10 +301,22 @@ pub enum ExternalDomainTxError {
     Intake(String),
     #[error("refused by the version policy: {0}")]
     Fork(String),
+    #[error("the registrant's bond leaves only by retiring the domain")]
+    RegistrantMustRetire,
+    #[error("the domain's freeze has not run its resolution period; readmission opens at block {opens_at}")]
+    FreezeUnresolved { opens_at: u64 },
+    #[error("the quantum alarm stands at Isolate and the domain has shown no post-quantum scheme")]
+    ClassicalUnderQuantumAlarm,
 }
 
 impl From<IntakeError> for ExternalDomainTxError {
     fn from(e: IntakeError) -> Self {
+        Self::Intake(e.to_string())
+    }
+}
+
+impl From<crate::cross_domain::external::registry::RegistryError> for ExternalDomainTxError {
+    fn from(e: crate::cross_domain::external::registry::RegistryError) -> Self {
         Self::Intake(e.to_string())
     }
 }
@@ -278,7 +362,20 @@ fn uses_ethereum_sync(state: &AccountState, tx: &ExternalDomainTx) -> bool {
         | ExternalDomainTx::ScheduleFork { domain, .. }
         | ExternalDomainTx::SetQuorumPolicy { domain, .. }
         | ExternalDomainTx::SubmitFaultProof { domain, .. }
-        | ExternalDomainTx::RotateCommittee { domain, .. } => entry_is_sync(domain),
+        | ExternalDomainTx::RotateCommittee { domain, .. }
+        | ExternalDomainTx::Unbond { domain }
+        | ExternalDomainTx::Withdraw { domain }
+        | ExternalDomainTx::Retire { domain, .. } => entry_is_sync(domain),
+        ExternalDomainTx::ChallengeScheduledFork(challenge) => entry_is_sync(&challenge.domain),
+        ExternalDomainTx::RegisterRollup(request) => entry_is_sync(&request.spec.parent_domain),
+        ExternalDomainTx::SubmitRollupStateProof(proof) => state
+            .settlement
+            .external_intake
+            .rollup_domains
+            .get(&proof.rollup_domain)
+            .is_some_and(|rollup| entry_is_sync(&rollup.spec.parent_domain)),
+        // A deposit can always leave.
+        ExternalDomainTx::RetireRollup { .. } => false,
     }
 }
 
@@ -320,9 +417,10 @@ pub fn execute_external_domain_tx(
             fork_height,
             grace_heights,
         } => {
-            require_registrant(state, ctx, domain)?;
+            require_fork_proposer(state, ctx, domain, *new_version, *fork_height)?;
             schedule_fork(
                 state,
+                ctx,
                 domain,
                 (*old_version, *new_version),
                 *fork_height,
@@ -348,7 +446,146 @@ pub fn execute_external_domain_tx(
         ExternalDomainTx::RotateCommittee { domain, proof } => {
             rotate_committee(state, domain, proof)
         }
+        ExternalDomainTx::Unbond { domain } => unbond(state, ctx, domain),
+        ExternalDomainTx::Withdraw { domain } => withdraw(state, ctx, domain),
+        ExternalDomainTx::Retire { domain, reason } => {
+            require_registrant(state, ctx, domain)?;
+            let epoch = state.epoch_index;
+            state
+                .settlement
+                .external_intake
+                .registry
+                .retire(domain, reason, epoch)
+                .map(|_| ())
+                .map_err(ExternalDomainTxError::from)
+        }
+        ExternalDomainTx::ChallengeScheduledFork(challenge) => {
+            challenge_scheduled_fork(state, ctx, challenge)
+        }
+        ExternalDomainTx::RegisterRollup(request) => register_rollup(state, ctx, request),
+        ExternalDomainTx::SubmitRollupStateProof(proof) => {
+            if proof.submitter != ctx.sender {
+                return Err(ExternalDomainTxError::SubmitterIsNotSender);
+            }
+            state
+                .settlement
+                .external_intake
+                .submit_rollup_state_proof(proof)
+                .map(|_| ())
+                .map_err(ExternalDomainTxError::from)
+        }
+        ExternalDomainTx::RetireRollup { domain } => retire_rollup(state, ctx, domain),
     }
+}
+
+/// Lock the deposit, then register; a refused registration hands it back.
+fn register_rollup(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    request: &crate::cross_domain::external::rollup_l1::RollupRegistrationRequest,
+) -> Result<(), ExternalDomainTxError> {
+    if request.poster != ctx.sender {
+        return Err(ExternalDomainTxError::PosterIsNotSender);
+    }
+    let bond = fundable_bond(state, ctx, request.bond_atoms)?;
+    state
+        .lock_external_bond(&ctx.sender, bond)
+        .map_err(ExternalDomainTxError::Intake)?;
+    if let Err(err) = state
+        .settlement
+        .external_intake
+        .register_rollup_domain(request.clone())
+    {
+        state
+            .release_external_bond(&ctx.sender, bond)
+            .map_err(ExternalDomainTxError::Intake)?;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Remove the rollup and release its deposit; a failed release restores it.
+fn retire_rollup(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let intake_before = state.settlement.external_intake.clone();
+    let freed = state
+        .settlement
+        .external_intake
+        .retire_rollup_domain(domain, &ctx.sender)?;
+    let Ok(atoms) = u64::try_from(freed) else {
+        state.settlement.external_intake = intake_before;
+        return Err(ExternalDomainTxError::BondTooLarge(freed));
+    };
+    if atoms > 0 {
+        if let Err(err) = state.release_external_bond(&ctx.sender, atoms) {
+            state.settlement.external_intake = intake_before;
+            return Err(ExternalDomainTxError::Intake(err));
+        }
+    }
+    Ok(())
+}
+
+/// Begins the sender's exit from `domain`. Moves no atoms: the bond stays
+/// escrowed and slashable until [`withdraw`] after the unbonding window. The
+/// registrant's bond is what admitted the domain, so it leaves only through
+/// retirement.
+fn unbond(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let registrant = state
+        .settlement
+        .external_intake
+        .entries
+        .get(domain)
+        .ok_or(ExternalDomainTxError::UnknownDomain)?
+        .registrant;
+    if registrant == ctx.sender {
+        return Err(ExternalDomainTxError::RegistrantMustRetire);
+    }
+    let epoch = state.epoch_index;
+    let intake = &mut state.settlement.external_intake;
+    let blocking = intake.rounds_block_bond_exit(domain);
+    intake
+        .registry
+        .request_unbond(domain, ctx.sender, epoch, blocking)
+        .map(|_| ())
+        .map_err(ExternalDomainTxError::from)
+}
+
+/// Returns the sender's bond once its exit has served the unbonding window,
+/// which is the chain's evidence window (`RegistryParams::unbonding_epochs`),
+/// the same one validator stake waits. The registry decides the amount and
+/// drops the bond; the escrow release follows, and a failed release restores
+/// the registry so a refusal never moves atoms.
+fn withdraw(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let epoch = state.epoch_index;
+    let window = state.registry.params().unbonding_epochs;
+    let intake_before = state.settlement.external_intake.clone();
+    let intake = &mut state.settlement.external_intake;
+    let blocking = intake.rounds_block_bond_exit(domain);
+    let freed = intake
+        .registry
+        .withdraw_bond(domain, ctx.sender, epoch, window, blocking)?;
+    let Ok(atoms) = u64::try_from(freed) else {
+        state.settlement.external_intake = intake_before;
+        return Err(ExternalDomainTxError::BondTooLarge(freed));
+    };
+    if atoms > 0 {
+        if let Err(err) = state.release_external_bond(&ctx.sender, atoms) {
+            state.settlement.external_intake = intake_before;
+            return Err(ExternalDomainTxError::Intake(err));
+        }
+    }
+    Ok(())
 }
 
 /// The pairing implementation a spec needs, or none for a spec that needs
@@ -395,6 +632,36 @@ fn require_registrant(
     Ok(())
 }
 
+/// Who may schedule a fork: the registrant, or, for the exact canonical
+/// activation the spec's network pins, any prover with a live bond on the
+/// domain, so a public network's hard fork never waits on the registrant.
+fn require_fork_proposer(
+    state: &AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+    new_version: u32,
+    fork_height: u64,
+) -> Result<(), ExternalDomainTxError> {
+    let intake = &state.settlement.external_intake;
+    let entry = intake
+        .entries
+        .get(domain)
+        .ok_or(ExternalDomainTxError::UnknownDomain)?;
+    if entry.registrant == ctx.sender {
+        return Ok(());
+    }
+    let canonical = entry.spec.pinned_fork_height(new_version) == Some(fork_height);
+    let bonded = intake
+        .registry
+        .domain(domain)
+        .and_then(|reg| reg.provers.get(&ctx.sender))
+        .is_some_and(|bond| bond.live_atoms() > 0);
+    if canonical && bonded {
+        return Ok(());
+    }
+    Err(ExternalDomainTxError::NotTheRegistrant)
+}
+
 fn require_domain_mutable(
     state: &AccountState,
     domain: &DomainKey,
@@ -417,6 +684,17 @@ fn require_domain_mutable(
     Ok(())
 }
 
+/// Whether the quantum alarm stands at Isolate.
+fn quantum_alarm_isolates(state: &AccountState) -> bool {
+    state.settlement.quantum.alarm().level() >= crate::security::quantum_canary::AlarmLevel::Isolate
+}
+
+/// Whether the schemes a domain has shown are all hash based: the one kind
+/// of record the isolation sweep leaves serving.
+fn shows_post_quantum(facts: &crate::crypto::facts::CryptoFacts) -> bool {
+    facts.quantum_class() == Some(crate::crypto::facts::QuantumClass::Hash)
+}
+
 fn register(
     state: &mut AccountState,
     ctx: &ExternalDomainTxContext,
@@ -435,6 +713,12 @@ fn register(
         .build(bls_for(&request.spec, ctx), Some(request.golden.clone()));
     let (_, observed_crypto) =
         crate::cross_domain::external::admit_observed(observer_adapter.as_ref(), &request.policy);
+    // Under the alarm at Isolate only a domain that has shown a hash-based
+    // scheme may enter service: the question the isolation sweep asks.
+    // Refused before the bond moves, so the refusal writes nothing.
+    if quantum_alarm_isolates(state) && !shows_post_quantum(&observed_crypto) {
+        return Err(ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+    }
     // The bond is locked first, from a balance already checked to hold it
     // and the fee, and handed back if the intake refuses: a registration
     // never stands without the bond behind it.
@@ -480,13 +764,57 @@ fn submit_evidence(
     }
     let bls = bls_for(&entry.spec, ctx);
     let before = intake.clone();
-    match intake.submit_evidence(evidence, bls) {
-        // Accepted, or entered a quorum round that has not decided yet: both
-        // are recorded states.
-        Ok(_) | Err(IntakeError::RoundPending) => Ok(()),
+    let verdict = intake.submit_evidence(evidence, bls);
+    let recorded_refusal = verdict.is_err() && *intake != before;
+    match verdict {
+        Ok(attestation) => {
+            // The intake accepted; the bridge guard reads the backing it
+            // verified for every settlement domain bound to this key. A
+            // domain the guard does not price is left alone, and a frozen
+            // one keeps its freeze.
+            for domain_id in settlement_domains_bound_to(state, &key) {
+                let _ = state
+                    .bridge_state
+                    .economic_guard
+                    .adopt_intake_backing(domain_id, attestation.security);
+            }
+            Ok(())
+        }
+        // Entered a quorum round that has not decided yet: a recorded state.
+        Err(IntakeError::RoundPending) => Ok(()),
         // The registry recorded the refusal: an accepted transaction.
-        Err(_) if *intake != before => Ok(()),
+        Err(_) if recorded_refusal => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The settlement domains whose finality the external framework under
+/// `key` supplies: a domain bound to the external adapter carries the key as
+/// its `config_hash`, the binding the in-block verifier checks.
+fn settlement_domains_bound_to(state: &AccountState, key: &DomainKey) -> Vec<u32> {
+    state
+        .settlement
+        .domains
+        .active_domains()
+        .filter(|domain| {
+            domain.finality_adapter
+                == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER
+                && domain.config_hash == *key.as_bytes()
+        })
+        .map(|domain| domain.id)
+        .collect()
+}
+
+/// The intake proved a contradiction under `key` and slashed its carrier:
+/// the bridge guard stops the window of every settlement domain bound to the
+/// key, so no value routes on a finality shown false.
+fn freeze_bound_domains(state: &mut AccountState, key: &DomainKey, digest: [u8; 32]) {
+    let height = state.current_block_height;
+    for domain_id in settlement_domains_bound_to(state, key) {
+        state
+            .bridge_state
+            .economic_guard
+            .freeze_from_intake_contradiction(domain_id, digest, height);
     }
 }
 
@@ -541,6 +869,7 @@ fn challenge_contradiction(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, outcome.contradicted_digest);
     Ok(())
 }
 
@@ -601,6 +930,7 @@ fn challenge_ancestry(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, refuted.contradicted_digest);
     Ok(())
 }
 
@@ -627,6 +957,43 @@ fn bond_prover(
     Ok(())
 }
 
+/// The block at which a readmission may run, read from two clocks: the
+/// intake guard's cooldown (armed by a proven contradiction or a burst of
+/// adverse rounds, doubled by every strike) and, for a faulted domain, a
+/// floor of one first-strike cooldown counted from the block it last became
+/// faulted. The floor covers the freezes that arm no cooldown: a fault that
+/// slashes nobody leaves the collateral whole, and the self-test the door
+/// re-runs says nothing about why the domain froze. A faulted domain whose
+/// history names no freeze never opens: the door does not guess a start.
+fn readmission_opens_at(
+    intake: &crate::cross_domain::external::intake::IntakeState,
+    domain: &DomainKey,
+) -> Option<u64> {
+    use crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+    let cooldown = intake
+        .guard
+        .domains
+        .get(domain)
+        .map_or(0, |record| record.cooldown_until_block);
+    let reg = intake.registry.domain(domain)?;
+    let floor = if reg.record.state == crate::cross_domain::external::DomainState::Faulted {
+        match reg
+            .record
+            .history
+            .iter()
+            .rev()
+            .find(|event| event.to == crate::cross_domain::external::DomainState::Faulted)
+        {
+            Some(event) => event.at_height.saturating_add(BASE_COOLDOWN_BLOCKS),
+            None => u64::MAX,
+        }
+    } else {
+        0
+    };
+    let opens_at = cooldown.max(floor);
+    (opens_at > 0).then_some(opens_at)
+}
+
 fn readmit(
     state: &mut AccountState,
     ctx: &ExternalDomainTxContext,
@@ -646,6 +1013,23 @@ fn readmit(
     }
     require_registrant(state, ctx, domain)?;
     require_domain_mutable(state, domain)?;
+    // No wait ends this refusal, so it comes ahead of the resolution period.
+    if quantum_alarm_isolates(state) {
+        let shown = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(domain)
+            .is_some_and(|reg| shows_post_quantum(&reg.record.crypto_facts));
+        if !shown {
+            return Err(ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        }
+    }
+    if let Some(opens_at) = readmission_opens_at(&state.settlement.external_intake, domain) {
+        if state.settlement.external_intake.registry.height() < opens_at {
+            return Err(ExternalDomainTxError::FreezeUnresolved { opens_at });
+        }
+    }
     {
         let reg = state
             .settlement
@@ -691,34 +1075,75 @@ fn readmit(
     Ok(())
 }
 
+/// Queues the fork into its challenge window; the version policy changes
+/// only when the window passes unrefuted (`IntakeState::on_block_committed`).
 fn schedule_fork(
     state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
     domain: &DomainKey,
-    (old_version, new_version): (u32, u32),
+    versions: (u32, u32),
     fork_height: u64,
     grace_heights: u64,
 ) -> Result<(), ExternalDomainTxError> {
     require_domain_mutable(state, domain)?;
-    let intake = &mut state.settlement.external_intake;
-    let Some(reg) = intake.registry.domain(domain) else {
+    state
+        .settlement
+        .external_intake
+        .propose_fork_schedule(domain, ctx.sender, versions, fork_height, grace_heights)
+        .map(|_| ())
+        .map_err(|err| match err {
+            IntakeError::UnknownDomain => ExternalDomainTxError::UnknownDomain,
+            IntakeError::Fork(fork) => ExternalDomainTxError::Fork(fork.to_string()),
+            IntakeError::ForkViolatesPinnedSchedule { .. }
+            | IntakeError::PendingForkAlreadyScheduled => {
+                ExternalDomainTxError::Fork(err.to_string())
+            }
+            other => ExternalDomainTxError::from(other),
+        })
+}
+
+/// The refutation door of a pending fork. The money half is the one of
+/// [`challenge_contradiction`]: the intake decides, `slash_external_bond`
+/// moves the atoms, and any refusal restores the intake snapshot.
+fn challenge_scheduled_fork(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    challenge: &ScheduledForkChallenge,
+) -> Result<(), ExternalDomainTxError> {
+    if challenge.challenger != ctx.sender || challenge.refuting_evidence.submitter != ctx.sender {
+        return Err(ExternalDomainTxError::SubmitterIsNotSender);
+    }
+    let Some(spec) = state
+        .settlement
+        .external_intake
+        .entries
+        .get(&challenge.domain)
+        .map(|entry| entry.spec.clone())
+    else {
         return Err(ExternalDomainTxError::UnknownDomain);
     };
-    let mut versions = reg.versions.clone();
-    // The fork lands only on a version the adapter itself accepts
-    // The registration's accepted list is policy output and
-    // cannot vouch for what the adapter takes.
-    versions
-        .schedule_fork(
-            old_version,
-            new_version,
-            fork_height,
-            grace_heights,
-            &reg.record.descriptor.accepted_evidence_versions,
-        )
-        .map_err(|e: ForkError| ExternalDomainTxError::Fork(e.to_string()))?;
-    intake
-        .set_version_policy(domain, versions)
-        .map_err(ExternalDomainTxError::Fork)
+    let bls = bls_for(&spec, ctx);
+    let intake_before = state.settlement.external_intake.clone();
+    let outcome = state
+        .settlement
+        .external_intake
+        .challenge_scheduled_fork(challenge, bls)?;
+    let (Ok(slashed), Ok(reward)) = (
+        u64::try_from(outcome.slashed_atoms),
+        u64::try_from(outcome.challenger_reward_atoms),
+    ) else {
+        state.settlement.external_intake = intake_before;
+        return Err(ExternalDomainTxError::BondTooLarge(outcome.slashed_atoms));
+    };
+    if slashed > 0 {
+        if let Err(err) =
+            state.slash_external_bond(&outcome.slashed_prover, slashed, reward, &ctx.sender)
+        {
+            state.settlement.external_intake = intake_before;
+            return Err(ExternalDomainTxError::Intake(err));
+        }
+    }
+    Ok(())
 }
 
 fn rotate_committee(
@@ -782,6 +1207,40 @@ fn rotate_committee(
             )?;
             Ok(())
         }
+        (
+            AdapterSpec::PolkadotGrandpa { network, .. },
+            CommitteeRotationProof::GrandpaScheduledChange {
+                handoff,
+                next_authorities,
+                next_golden,
+            },
+        ) => {
+            intake.rotate_grandpa_authority_set(
+                network,
+                handoff,
+                next_authorities.clone(),
+                next_golden,
+            )?;
+            Ok(())
+        }
+        (
+            AdapterSpec::AvalancheWarp { network, .. },
+            CommitteeRotationProof::AvalanchePChainHandoff {
+                handoff,
+                next_p_chain_height,
+                next_validators,
+                next_golden,
+            },
+        ) => {
+            intake.rotate_avalanche_subnet(
+                network,
+                handoff,
+                *next_p_chain_height,
+                next_validators.clone(),
+                next_golden,
+            )?;
+            Ok(())
+        }
         _ => Err(ExternalDomainTxError::Intake(
             IntakeError::CommitteeNotPinned.to_string(),
         )),
@@ -829,6 +1288,15 @@ fn submit_fault_proof(
             .map(|_| ()),
         ObjectiveFaultProof::PoSpaceDoubleSignage { first, second } => intake
             .adjudicate_pospace_double_signage(domain, first, second)
+            .map(|_| ()),
+        ObjectiveFaultProof::WorkReorg(reorg) => intake
+            .adjudicate_work_reorg(domain, reorg, now_secs)
+            .map(|_| ()),
+        ObjectiveFaultProof::GrandpaEquivocation(proof) => intake
+            .adjudicate_grandpa_equivocation(domain, proof)
+            .map(|_| ()),
+        ObjectiveFaultProof::AvalancheWarpContradiction(proof) => intake
+            .adjudicate_avalanche_warp_contradiction(domain, proof)
             .map(|_| ()),
     }
     .map_err(ExternalDomainTxError::from)
@@ -1169,6 +1637,193 @@ mod tests {
         assert!(reg.provers.contains_key(&prover));
     }
 
+    /// Balance plus escrow of every account the bond exit can touch: the exit
+    /// moves atoms between the two and never creates or destroys them.
+    fn held(state: &AccountState, who: &[Address]) -> u128 {
+        who.iter()
+            .map(|a| u128::from(state.get_balance(a)))
+            .sum::<u128>()
+            .saturating_add(state.total_external_bonded_supply())
+    }
+
+    #[test]
+    fn a_prover_bond_leaves_escrow_only_after_the_unbonding_window() {
+        let (mut state, key, poster) = registered();
+        let prover = addr(13);
+        state.add_balance(&prover, bond() * 2);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::BondProver {
+                domain: key,
+                bond_atoms: u128::from(bond()),
+            },
+        )
+        .expect("bonds");
+        let total = held(&state, &[poster, prover]);
+        let escrowed = state.external_bond_escrow[&prover];
+        let balance = state.get_balance(&prover);
+
+        let withdraw = ExternalDomainTx::Withdraw { domain: key };
+        assert!(execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).is_err());
+        state.epoch_index = 3;
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::Unbond { domain: key },
+        )
+        .expect("a serving domain accepts the exit");
+        assert_eq!(state.get_balance(&prover), balance, "no payout yet");
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index = 3 + window - 1;
+        let err = execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).unwrap_err();
+        assert!(
+            matches!(err, ExternalDomainTxError::Intake(ref m) if m.contains("slashable until")),
+            "{err:?}"
+        );
+        assert_eq!(held(&state, &[poster, prover]), total);
+
+        state.epoch_index = 3 + window;
+        execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).expect("matured");
+        assert_eq!(state.get_balance(&prover), balance + escrowed);
+        assert!(!state.external_bond_escrow.contains_key(&prover));
+        assert_eq!(held(&state, &[poster, prover]), total, "supply conserved");
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert!(!reg.provers.contains_key(&prover));
+        assert!(execute_external_domain_tx(&mut state, &ctx(prover), &withdraw).is_err());
+        assert_eq!(state.get_balance(&prover), balance + escrowed);
+    }
+
+    #[test]
+    fn a_faulted_domain_refuses_the_bond_exit() {
+        let (mut state, key, poster) = registered();
+        let prover = addr(13);
+        state.add_balance(&prover, bond() * 2);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::BondProver {
+                domain: key,
+                bond_atoms: u128::from(bond()),
+            },
+        )
+        .expect("bonds");
+        state
+            .settlement
+            .external_intake
+            .registry
+            .mark_faulted(&key, "conflicting finality")
+            .expect("fault");
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::Unbond { domain: key },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExternalDomainTxError::Intake(ref m) if m.contains("faulted")),
+            "{err:?}"
+        );
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::Retire {
+                    domain: key,
+                    reason: "leaving".into()
+                }
+            )
+            .map_err(|e| matches!(e, ExternalDomainTxError::Intake(_))),
+            Err(true),
+            "a faulted domain cannot retire its way out of the dispute"
+        );
+    }
+
+    #[test]
+    fn only_the_bond_owner_exits_and_the_registrant_exits_by_retiring() {
+        let (mut state, key, poster) = registered();
+        let stranger = addr(15);
+        state.add_balance(&stranger, bond());
+        for tx in [
+            ExternalDomainTx::Unbond { domain: key },
+            ExternalDomainTx::Withdraw { domain: key },
+            ExternalDomainTx::Retire {
+                domain: key,
+                reason: "not mine".into(),
+            },
+        ] {
+            assert!(execute_external_domain_tx(&mut state, &ctx(stranger), &tx).is_err());
+        }
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::Unbond { domain: key }
+            ),
+            Err(ExternalDomainTxError::RegistrantMustRetire)
+        );
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert!(reg.record.state.serves());
+        assert_eq!(reg.provers[&poster].unbonding_epoch, None);
+    }
+
+    #[test]
+    fn retirement_returns_the_registrant_bond_after_the_window() {
+        let (mut state, key, poster) = registered();
+        let total = held(&state, &[poster]);
+        let escrowed = state.external_bond_escrow[&poster];
+        let balance = state.get_balance(&poster);
+        state.epoch_index = 7;
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Retire {
+                domain: key,
+                reason: "adapter retired".into(),
+            },
+        )
+        .expect("the registrant retires its serving domain");
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert_eq!(reg.record.state, DomainState::Retired);
+        assert_eq!(state.get_balance(&poster), balance, "retiring pays nothing");
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Readmit {
+                domain: key,
+                reason: "back".into()
+            }
+        )
+        .is_err());
+
+        let withdraw = ExternalDomainTx::Withdraw { domain: key };
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index = 7 + window - 1;
+        assert!(execute_external_domain_tx(&mut state, &ctx(poster), &withdraw).is_err());
+        assert_eq!(held(&state, &[poster]), total);
+        state.epoch_index = 7 + window;
+        execute_external_domain_tx(&mut state, &ctx(poster), &withdraw)
+            .expect("the window after retirement has passed");
+        assert_eq!(state.get_balance(&poster), balance + escrowed);
+        assert!(!state.external_bond_escrow.contains_key(&poster));
+        assert_eq!(held(&state, &[poster]), total, "supply conserved");
+    }
+
     #[test]
     fn a_prover_bond_on_an_unknown_domain_locks_nothing() {
         let mut state = AccountState::new();
@@ -1256,6 +1911,93 @@ mod tests {
         let err = execute_external_domain_tx(&mut state, &ctx(poster), &tx).unwrap_err();
         assert!(matches!(err, ExternalDomainTxError::Fork(_)), "{err}");
         assert_eq!(state.settlement.root(), before);
+    }
+
+    /// The intake is the one place evidence is verified and contradictions
+    /// are slashed; the bridge guard reads it. A settlement domain bound to
+    /// the external key and priced by a ceiling sees the accepted
+    /// attestation's backing arrive in its policy, and sees its window stop
+    /// when the intake proves the attestation false.
+    #[test]
+    fn the_bridge_guard_reads_the_intake_backing_and_freezes_on_its_contradiction() {
+        use crate::cross_domain::economic_guard::{
+            effective_ceiling_atoms, DomainCeilingPolicy, DomainGuardStatus,
+        };
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::domain::ConsensusKind;
+
+        let (mut state, key, poster) = registered();
+        let mut domain = crate::domain::plugin::default_domain(
+            91,
+            ConsensusKind::Custom("external".into()),
+            9_191,
+            crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+            1,
+        );
+        domain.plugin_code_hash = Some([7; 32]);
+        domain.config_hash = *key.as_bytes();
+        state
+            .settlement
+            .domains
+            .register(domain)
+            .expect("the bound domain registers");
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                91,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .expect("a valid policy");
+        let record = |state: &AccountState| {
+            state
+                .bridge_state
+                .economic_guard
+                .record(91)
+                .cloned()
+                .expect("the priced domain keeps its record")
+        };
+        assert_eq!(record(&state).policy.backing, SecurityBacking::None);
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 200, [0xAA; 32]))),
+        )
+        .expect("the evidence is accepted");
+        assert!(
+            matches!(
+                record(&state).policy.backing,
+                SecurityBacking::SignatureSet { .. }
+            ),
+            "the guard reads the backing the intake verified, got {:?}",
+            record(&state).policy.backing
+        );
+        assert!(matches!(record(&state).status, DomainGuardStatus::Active));
+
+        let challenger = addr(42);
+        state.add_balance(&challenger, 10_000);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(challenger),
+            &ExternalDomainTx::ChallengeContradiction(Box::new(evidence(
+                challenger, 200, [0xBB; 32],
+            ))),
+        )
+        .expect("the contradiction is proven");
+        assert!(
+            matches!(
+                record(&state).status,
+                DomainGuardStatus::FrozenByContradiction { .. }
+            ),
+            "got {:?}",
+            record(&state).status
+        );
+        assert_eq!(effective_ceiling_atoms(&record(&state)), 0);
     }
 
     #[test]
@@ -1397,6 +2139,82 @@ mod tests {
         assert_eq!(state.external_bond_escrow.get(&poster).copied(), pre_escrow);
     }
 
+    fn raise_isolate(state: &mut AccountState) {
+        state.settlement.quantum.force_solved(
+            crate::security::quantum_canary::CanaryId::EccK1,
+            crate::security::quantum_canary::CanaryClaim {
+                commit_height: 1,
+                claimer: addr(77),
+                accepted_height: 2,
+            },
+        );
+    }
+
+    #[test]
+    fn a_classical_domain_registering_under_the_alarm_is_refused_and_locks_no_bond() {
+        let mut state = AccountState::new();
+        let poster = addr(9);
+        state.add_balance(&poster, bond() * 4);
+        if let AdapterSpec::EthereumSync {
+            network,
+            committee: Some(committee),
+        } = spec()
+        {
+            state
+                .settlement
+                .external_intake
+                .pin_ethereum_committee(network, committee);
+        }
+        raise_isolate(&mut state);
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Register(Box::new(request(poster))),
+        )
+        .expect_err("the alarm refuses a domain with no post-quantum scheme");
+        assert_eq!(err, ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        assert_eq!(state.get_balance(&poster), bond() * 4);
+        assert!(state.external_bond_escrow.get(&poster).is_none());
+        assert!(state.settlement.external_intake.entries.is_empty());
+    }
+
+    #[test]
+    fn a_classical_domain_frozen_before_the_alarm_is_not_readmitted_under_it() {
+        let (mut state, key, poster) = registered();
+        state
+            .settlement
+            .external_intake
+            .registry
+            .mark_faulted(&key, "contradicted before the alarm")
+            .unwrap();
+        raise_isolate(&mut state);
+        let before = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .map(|r| r.record.state);
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Readmit {
+                domain: key,
+                reason: "operator audited".into(),
+            },
+        )
+        .expect_err("no wait ends this refusal");
+        assert_eq!(err, ExternalDomainTxError::ClassicalUnderQuantumAlarm);
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .registry
+                .domain(&key)
+                .map(|r| r.record.state),
+            before
+        );
+    }
+
     #[test]
     fn register_seeds_crqc_isolation_and_readmit_blocks_isolated_or_underbonded() {
         let (mut state, key, poster) = registered();
@@ -1494,20 +2312,74 @@ mod tests {
             },
         )
         .unwrap();
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "bond replenished and adapter verified".into(),
+        };
+        // Bonded again, the domain still waits for its freeze to run the
+        // resolution period.
+        let frozen_at = state.settlement.external_intake.registry.height();
+        let opens_at =
+            frozen_at + crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+        assert_eq!(
+            execute_external_domain_tx(&mut state, &ctx(poster), &readmit),
+            Err(ExternalDomainTxError::FreezeUnresolved { opens_at })
+        );
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at - 1);
+        assert!(execute_external_domain_tx(&mut state, &ctx(poster), &readmit).is_err());
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(opens_at);
+        execute_external_domain_tx(&mut state, &ctx(poster), &readmit).unwrap();
+    }
+
+    /// A work witness names a proof-of-work rule. Against a domain of any
+    /// other family the fault-proof door refuses it by name and writes
+    /// nothing, whatever the witness carries.
+    #[test]
+    fn a_work_witness_against_a_domain_of_another_family_is_refused_and_writes_nothing() {
+        use crate::cross_domain::external::work_reorg::WorkReorgProof;
+
+        let (mut state, key, poster) = registered();
+        let challenger = addr(42);
+        state.add_balance(&challenger, 10_000);
         execute_external_domain_tx(
             &mut state,
             &ctx(poster),
-            &ExternalDomainTx::Readmit {
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 200, [0xAA; 32]))),
+        )
+        .expect("the attestation lands");
+
+        let before = state.settlement.root();
+        let witness = WorkReorgProof {
+            height: 200,
+            evidence_version: 2,
+            shared_headers: Vec::new(),
+            attested_tail: vec![0x11; 80],
+            witness_tail: vec![0x22; 80],
+        };
+        let err = execute_external_domain_tx(
+            &mut state,
+            &ctx(challenger),
+            &ExternalDomainTx::SubmitFaultProof {
                 domain: key,
-                reason: "bond replenished and adapter verified".into(),
+                proof: ObjectiveFaultProof::WorkReorg(Box::new(witness)),
             },
         )
-        .unwrap();
+        .expect_err("a sync-committee domain takes no work witness");
+        assert!(err.to_string().contains("bitcoin-spv"), "{err}");
+        assert_eq!(state.settlement.root(), before);
+        assert_eq!(state.get_balance(&challenger), 10_000);
+        assert_fault_domain_state(&state, &key, DomainState::Active);
     }
 
     #[test]
     fn submit_fault_proof_freezes_hotstuff_casper_mysticeti_bitvm_and_rejects_replay() {
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let mut state = AccountState::new();
         state.settlement.external_intake.on_block_committed(50);
@@ -1519,7 +2391,6 @@ mod tests {
         non_slash.require_slashable = false;
         let econ = IntakeState::conservative_economics(1_000);
         let ed = KeyPair::from_seed(&[0x51; 32]).expect("ed");
-        let pq = PqKeyPair::generate();
 
         let (hs_key, hs_proof) =
             check_hotstuff_fault_tx(&mut state, poster, challenger, &non_slash, econ);
@@ -1538,11 +2409,10 @@ mod tests {
             &non_slash,
             econ,
             &ed,
-            &pq,
             hs_proof,
         );
-        check_mysticeti_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed, &pq);
-        check_bitvm_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed, &pq);
+        check_mysticeti_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed);
+        check_bitvm_fault_tx(&mut state, (poster, challenger), &non_slash, econ, &ed);
     }
 
     fn check_hotstuff_fault_tx(
@@ -1592,11 +2462,11 @@ mod tests {
         .expect("register hotstuff");
         let hs_key = DomainKey::from_parts(&hs_adapter.descriptor().id, hs_net);
 
-        let Some((hs_ed, hs_pq)) = hs_keys.first() else {
+        let Some(hs_ed) = hs_keys.first() else {
             panic!("missing hotstuff fixture key");
         };
         let hs_proof =
-            sign_hotstuff_equivocation_proof(hs_net, 7, 45, [0xA1; 32], [0xB2; 32], hs_ed, hs_pq);
+            sign_hotstuff_equivocation_proof(hs_net, 7, 45, [0xA1; 32], [0xB2; 32], hs_ed);
         let mut mainnet_ctx = ctx(challenger);
         mainnet_ctx.chain_id = crate::core::chain_config::Network::Mainnet
             .chain_id()
@@ -1609,8 +2479,9 @@ mod tests {
             execute_external_domain_tx(state, &mainnet_ctx, &bad_tx(hs_proof.clone())),
             Err(ExternalDomainTxError::MainnetDisabled)
         ));
+        // A vote whose Ed25519 signature was tampered with is not evidence.
         let mut forged_hs = hs_proof.clone();
-        forged_hs.vote_a.pq_sig.clear();
+        forged_hs.vote_a.ed25519_sig[0] ^= 0x01;
         assert!(execute_external_domain_tx(state, &ctx(challenger), &bad_tx(forged_hs)).is_err());
         assert_eq!(
             state
@@ -1691,7 +2562,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
         hs_proof: crate::cross_domain::external::hotstuff::HotStuffEquivocationProof,
     ) {
         use crate::cross_domain::external::casper_ffg::{
@@ -1699,7 +2569,6 @@ mod tests {
             CASPER_FFG_ADAPTER_NAME, FFG_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let pub_ed = ed.public_key_bytes();
         let ffg_net = "eth-ffg-tx";
@@ -1708,7 +2577,7 @@ mod tests {
             vec![FfgValidator {
                 pubkey: pub_ed,
                 stake: 1_000,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         )
         .expect("ffg committee");
@@ -1728,7 +2597,6 @@ mod tests {
             };
             let d = v.digest(ffg_net);
             v.signature = ed.sign(&d).to_vec();
-            v.pq_signature = pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq");
             v
         };
         let fv1 = sign_ffg(8, [0x11; 32], 9, [0x21; 32]);
@@ -1741,7 +2609,7 @@ mod tests {
             10,
             [0x31; 32],
             std::slice::from_ref(&fv1),
-            &[fv2],
+            std::slice::from_ref(&fv2),
         );
         let ffg_key = register_fault_test_domain(
             state,
@@ -1756,8 +2624,8 @@ mod tests {
                 evidence_version: FFG_EVIDENCE_VERSION,
                 network: ffg_net.to_string(),
                 payload,
-                declared_height: 10,
-                declared_root: [0x31; 32],
+                declared_height: 9,
+                declared_root: [0x21; 32],
                 submitter: poster,
             },
             poster,
@@ -1768,9 +2636,11 @@ mod tests {
         };
         assert!(execute_external_domain_tx(state, &ctx(challenger), &wrong).is_err());
         assert_fault_domain_state(state, &ffg_key, DomainState::Admitted);
+        // Both votes fall in the committee's own epochs (it was pinned for
+        // epoch 10): 7 -> 11 surrounds 9 -> 10.
         let ffg_proof = FfgEquivocationProof {
-            vote_a: sign_ffg(7, [0x17; 32], 10, [0x98; 32]),
-            vote_b: fv1,
+            vote_a: sign_ffg(7, [0x17; 32], 11, [0x98; 32]),
+            vote_b: fv2,
         };
         let ok_tx = ExternalDomainTx::SubmitFaultProof {
             domain: ffg_key,
@@ -1787,7 +2657,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
     ) {
         use crate::cross_domain::external::mysticeti_dag::{
             encode_mysticeti_evidence, MysticetiAnchorCommitment, MysticetiEquivocationProof,
@@ -1795,7 +2664,6 @@ mod tests {
             MYSTICETI_DAG_ADAPTER_NAME, MYSTICETI_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let pub_ed = ed.public_key_bytes();
         let my_net = "sui-mysticeti-tx";
@@ -1804,7 +2672,7 @@ mod tests {
             vec![MysticetiMember {
                 ed25519_pubkey: pub_ed,
                 voting_weight: 100,
-                pq_pubkey: pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }],
         )
         .expect("mysticeti committee");
@@ -1824,7 +2692,6 @@ mod tests {
             };
             let d = v.digest(my_net);
             v.ed25519_sig = ed.sign(&d).to_vec();
-            v.pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq");
             v
         };
         let commit = MysticetiAnchorCommitment {
@@ -1884,12 +2751,10 @@ mod tests {
         chunk: crate::cross_domain::external::bitvm_covenant::TraceChunkStep,
         sib: [u8; 32],
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
     ) -> ObjectiveFaultProof {
         use crate::cross_domain::external::bitvm_covenant::{
             hash_trace_merkle_node, BitVmPegClaim, DisproveScriptProof, MerkleStep, TraceChunkStep,
         };
-        use crate::crypto::ctx;
 
         let bad_chunk = TraceChunkStep {
             claimed_post_state: [0xFE; 32],
@@ -1902,7 +2767,6 @@ mod tests {
         };
         let bad_digest = bad_claim.signing_digest(bv_net);
         bad_claim.operator_ed25519_sig = ed.sign(&bad_digest).to_vec();
-        bad_claim.operator_pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &bad_digest).expect("pq");
         ObjectiveFaultProof::BitVmDisprove(Box::new(DisproveScriptProof {
             claim: bad_claim,
             disputed_chunk: bad_chunk,
@@ -1919,7 +2783,6 @@ mod tests {
         non_slash: &VerificationPolicy,
         econ: crate::cross_domain::external::DomainEconomics,
         ed: &crate::crypto::primitives::KeyPair,
-        pq: &crate::crypto::primitives::PqKeyPair,
     ) {
         use crate::cross_domain::external::bitvm_covenant::{
             encode_bitvm_evidence, evaluate_chunk_transition, hash_trace_merkle_node,
@@ -1927,7 +2790,6 @@ mod tests {
             BITVM_COVENANT_ADAPTER_NAME, BITVM_EVIDENCE_VERSION,
         };
         use crate::cross_domain::external::spec::AdapterId;
-        use crate::crypto::ctx;
 
         let bv_net = "btc-bitvm2-tx";
         let (bits, prog) = (0x207f_ffffu32, [0x77; 32]);
@@ -1939,7 +2801,7 @@ mod tests {
             min_pow_confirmations: 6,
             challenge_blocks: 4,
             operator_ed25519_pubkey: ed.public_key_bytes(),
-            operator_pq_pubkey: pq.public_key_bytes().to_vec(),
+            operator_pq_pubkey: Vec::new(),
         };
         state
             .settlement
@@ -1967,7 +2829,6 @@ mod tests {
         };
         let claim_digest = claim.signing_digest(bv_net);
         claim.operator_ed25519_sig = ed.sign(&claim_digest).to_vec();
-        claim.operator_pq_sig = pq.sign(ctx::CROSS_DOMAIN_V1, &claim_digest).expect("pq");
         let headers = mine_bitvm_headers(bv_anchor.block_hash, bits, &claim, bv_net);
         let bv_id = AdapterId::from_name(BITVM_COVENANT_ADAPTER_NAME);
         let payload = encode_bitvm_evidence(&BitVmCovenantEvidence {
@@ -1995,7 +2856,7 @@ mod tests {
             },
             poster,
         );
-        let proof = build_bitvm_disprove_proof(bv_net, claim, chunk, sib, ed, pq);
+        let proof = build_bitvm_disprove_proof(bv_net, claim, chunk, sib, ed);
         execute_external_domain_tx(
             state,
             &ctx(challenger),
@@ -2145,7 +3006,7 @@ mod tests {
             TendermintCommitEvidence, TendermintLightParams, TendermintMisbehaviour,
             TendermintSignature, TendermintValidator, TrustedTendermintState,
         };
-        use crate::crypto::primitives::{KeyPair, PqKeyPair};
+        use crate::crypto::primitives::KeyPair;
 
         let poster = addr(0x31);
         let challenger = addr(0x32);
@@ -2158,19 +3019,14 @@ mod tests {
 
         // --- 1. Bullshark DAG-BFT double-certification equivocation ---
         let dag_net = "bullshark-fault-testnet";
-        let keys: Vec<(KeyPair, PqKeyPair)> = (0..4)
-            .map(|_| {
-                (
-                    KeyPair::generate().expect("ed25519 key"),
-                    PqKeyPair::generate(),
-                )
-            })
+        let keys: Vec<KeyPair> = (0..4)
+            .map(|_| KeyPair::generate().expect("ed25519 key"))
             .collect();
         let members: Vec<DagBftValidator> = keys
             .iter()
-            .map(|(ek, pk)| DagBftValidator {
+            .map(|ek| DagBftValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
-                pq_pubkey: pk.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
                 voting_weight: 100,
             })
             .collect();
@@ -2184,7 +3040,7 @@ mod tests {
             .iter()
             .take(3)
             .enumerate()
-            .map(|(idx, (ek, pk))| {
+            .map(|(idx, ek)| {
                 let mut cp = DagCausalParent {
                     round: 99,
                     author: ek.public_key_bytes(),
@@ -2195,9 +3051,6 @@ mod tests {
                 };
                 cp.digest = cp.compute_digest(dag_net, 1);
                 cp.author_ed25519_sig = ek.sign(&cp.digest).to_vec();
-                cp.author_pq_sig = pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &cp.digest)
-                    .expect("pq sign");
                 cp
             })
             .collect();
@@ -2227,12 +3080,10 @@ mod tests {
             let msg = dag_anchor_cert_sign_bytes(dag_net, 1, 100, digest);
             keys.iter()
                 .take(3)
-                .map(|(ek, pk)| DagBftSig {
+                .map(|ek| DagBftSig {
                     signer_pubkey: ek.public_key_bytes(),
                     ed25519_sig: ek.sign(&msg).to_vec(),
-                    pq_sig: pk
-                        .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                        .expect("pq sign"),
+                    pq_sig: Vec::new(),
                 })
                 .collect()
         };
@@ -2240,7 +3091,7 @@ mod tests {
         let voters: Vec<DagVoterVertex> = keys
             .iter()
             .take(3)
-            .map(|(ek, pk)| {
+            .map(|ek| {
                 let mut v = DagVoterVertex {
                     round: 101,
                     author: ek.public_key_bytes(),
@@ -2251,9 +3102,6 @@ mod tests {
                 };
                 v.digest = v.compute_digest(dag_net, 1);
                 v.ed25519_sig = ek.sign(&v.digest).to_vec();
-                v.pq_sig = pk
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &v.digest)
-                    .expect("pq sign");
                 v
             })
             .collect();
@@ -2702,5 +3550,466 @@ mod tests {
                 .period,
             100
         );
+    }
+
+    /// A registered domain whose version policy allows a fork grace of
+    /// `max_grace` heights, with the registry clock at `height`.
+    fn registered_for_forks(
+        request: RegistrationRequest,
+        max_grace: u64,
+        height: u64,
+    ) -> (AccountState, DomainKey) {
+        let mut state = AccountState::new();
+        state.add_balance(&request.poster, bond() * 4);
+        if let AdapterSpec::EthereumSync {
+            network,
+            committee: Some(committee),
+        } = request.spec.clone()
+        {
+            state
+                .settlement
+                .external_intake
+                .pin_ethereum_committee(network, committee);
+        }
+        let mut request = request;
+        request.versions = VersionPolicy::single(request.golden.adapter, 2, max_grace);
+        let poster = request.poster;
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::Register(Box::new(request)),
+        )
+        .expect("registers");
+        let key = *state
+            .settlement
+            .external_intake
+            .entries
+            .keys()
+            .next()
+            .expect("one entry");
+        state.settlement.external_intake.on_block_committed(height);
+        (state, key)
+    }
+
+    fn fork(key: DomainKey, fork_height: u64, grace_heights: u64) -> ExternalDomainTx {
+        ExternalDomainTx::ScheduleFork {
+            domain: key,
+            old_version: 2,
+            new_version: 3,
+            fork_height,
+            grace_heights,
+        }
+    }
+
+    #[test]
+    fn a_scheduled_fork_waits_out_its_challenge_window_before_it_activates() {
+        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+
+        let poster = addr(9);
+        let (mut state, key) = registered_for_forks(request(poster), 16, 10);
+        let before = state.settlement.external_intake.state_digest().unwrap();
+
+        execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, 500, 10))
+            .expect("the fork is queued");
+        let err =
+            execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, 600, 10)).unwrap_err();
+        assert!(matches!(err, ExternalDomainTxError::Fork(_)), "{err}");
+
+        let intake = &state.settlement.external_intake;
+        assert_ne!(intake.state_digest().unwrap(), before, "the queue is state");
+        let pending = intake.pending_fork_schedules.get(&key).expect("pending");
+        assert_eq!(pending.proposed_at_height, 10);
+        assert_eq!(pending.activates_at_height, 10 + WINDOW);
+        let versions = &intake.registry.domain(&key).expect("domain").versions;
+        assert!(versions.window(3).is_none());
+        assert_eq!(versions.window(2).and_then(|w| w.sunset_height), None);
+
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(10 + WINDOW - 1);
+        let intake = &state.settlement.external_intake;
+        assert!(intake.pending_fork_schedules.contains_key(&key));
+        let versions = &intake.registry.domain(&key).expect("domain").versions;
+        assert!(
+            versions.window(3).is_none(),
+            "one block short: still waiting"
+        );
+
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(10 + WINDOW);
+        let intake = &state.settlement.external_intake;
+        assert!(!intake.pending_fork_schedules.contains_key(&key));
+        let versions = &intake.registry.domain(&key).expect("domain").versions;
+        assert_eq!(versions.window(3).map(|w| w.valid_from_height), Some(500));
+        assert_eq!(versions.window(2).and_then(|w| w.sunset_height), Some(510));
+    }
+
+    #[test]
+    fn a_refuted_fork_is_cancelled_and_its_proposer_slashed_to_the_challenger() {
+        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+
+        let poster = addr(9);
+        let challenger = addr(77);
+        let (mut state, key) = registered_for_forks(request(poster), 16, 20);
+        state.add_balance(&challenger, 10_000);
+        execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, 500, 10))
+            .expect("the fork is queued");
+        let escrow_before = state
+            .external_bond_escrow
+            .get(&poster)
+            .copied()
+            .expect("escrowed");
+        let challenger_before = state.get_balance(&challenger);
+        let challenge = |by: Address, height: u64, root: [u8; 32]| {
+            ExternalDomainTx::ChallengeScheduledFork(Box::new(ScheduledForkChallenge {
+                domain: key,
+                refuting_evidence: evidence(by, height, root),
+                challenger: by,
+            }))
+        };
+
+        let before = state.settlement.root();
+        assert!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &challenge(poster, 520, [0x44; 32])
+            )
+            .is_err(),
+            "the proposer cannot refute its own fork"
+        );
+        assert!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(challenger),
+                &challenge(challenger, 510, [0x55; 32])
+            )
+            .is_err(),
+            "evidence at the sunset height refutes nothing"
+        );
+        assert_eq!(state.settlement.root(), before, "refusals write nothing");
+
+        state.settlement.external_intake.on_block_committed(35);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(challenger),
+            &challenge(challenger, 520, [0x66; 32]),
+        )
+        .expect("the refutation lands");
+        assert!(!state
+            .settlement
+            .external_intake
+            .pending_fork_schedules
+            .contains_key(&key));
+        let escrow_after = state
+            .external_bond_escrow
+            .get(&poster)
+            .copied()
+            .unwrap_or(0);
+        assert!(escrow_after < escrow_before, "the proposer is slashed");
+        assert!(
+            state.get_balance(&challenger) > challenger_before,
+            "and the challenger paid"
+        );
+
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(20 + WINDOW + 10);
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert!(reg.record.state.serves(), "the domain keeps serving");
+        assert!(reg.versions.window(3).is_none(), "the fork never activates");
+        assert_eq!(reg.versions.window(2).and_then(|w| w.sunset_height), None);
+    }
+
+    #[test]
+    fn a_fork_challenge_after_the_window_is_refused() {
+        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+
+        let poster = addr(9);
+        let challenger = addr(77);
+        let (mut state, key) = registered_for_forks(request(poster), 16, 20);
+        execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, 500, 10))
+            .expect("the fork is queued");
+        let pending = state.settlement.external_intake.pending_fork_schedules[&key].clone();
+        // The window has closed but the block-commit hook has not run yet: the
+        // challenge door checks the clock itself.
+        state
+            .settlement
+            .external_intake
+            .registry
+            .set_height(20 + WINDOW);
+        state
+            .settlement
+            .external_intake
+            .pending_fork_schedules
+            .insert(key, pending);
+        let err = state
+            .settlement
+            .external_intake
+            .challenge_scheduled_fork(
+                &ScheduledForkChallenge {
+                    domain: key,
+                    refuting_evidence: evidence(challenger, 520, [0x66; 32]),
+                    challenger,
+                },
+                Some(test_bls()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, IntakeError::ForkChallengeWindowClosed { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_network_fork_cannot_come_early_and_a_bonded_prover_may_queue_it() {
+        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+
+        let poster = addr(19);
+        let prover = addr(29);
+        let stranger = addr(39);
+        let committee = PinnedCommittee {
+            period: 0,
+            aggregate_pubkey: vec![0x11; 96],
+            next_committee_root: [0xbb; 32],
+        };
+        let sepolia = AdapterSpec::EthereumSync {
+            network: "sepolia".to_string(),
+            committee: Some(committee),
+        };
+        let electra_slot = sepolia.pinned_fork_height(3).expect("pinned");
+        assert_eq!(electra_slot, 222_464 * 32);
+        assert_eq!(sepolia.pinned_fork_height(2), Some(132_608 * 32));
+        assert!(
+            spec().pinned_fork_schedule().is_empty(),
+            "a private net pins nothing"
+        );
+
+        let mut req = request(poster);
+        req.golden.adapter = sepolia.build(Some(test_bls()), None).descriptor().id;
+        req.golden.network = "sepolia".to_string();
+        req.spec = sepolia;
+        let (mut state, key) = registered_for_forks(req, 64, 0);
+        state.add_balance(&prover, bond() * 4);
+
+        let err =
+            execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, electra_slot - 1, 64))
+                .unwrap_err();
+        assert!(
+            matches!(err, ExternalDomainTxError::Fork(ref msg) if msg.contains(&electra_slot.to_string())),
+            "{err}"
+        );
+        let err =
+            execute_external_domain_tx(&mut state, &ctx(stranger), &fork(key, electra_slot, 64))
+                .unwrap_err();
+        assert_eq!(err, ExternalDomainTxError::NotTheRegistrant);
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::BondProver {
+                domain: key,
+                bond_atoms: u128::from(bond()),
+            },
+        )
+        .expect("the prover bonds");
+        let err =
+            execute_external_domain_tx(&mut state, &ctx(prover), &fork(key, electra_slot + 1, 64))
+                .unwrap_err();
+        assert_eq!(
+            err,
+            ExternalDomainTxError::NotTheRegistrant,
+            "a prover may queue only the canonical slot"
+        );
+        state.settlement.external_intake.on_block_committed(50);
+        execute_external_domain_tx(&mut state, &ctx(prover), &fork(key, electra_slot, 64))
+            .expect("a bonded prover queues the canonical fork");
+        state
+            .settlement
+            .external_intake
+            .on_block_committed(50 + WINDOW);
+        let reg = state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("domain");
+        assert_eq!(
+            reg.versions.window(3).map(|w| w.valid_from_height),
+            Some(electra_slot)
+        );
+    }
+
+    #[test]
+    fn a_rollup_registers_on_its_parent_proves_a_batch_and_retires() {
+        use crate::cross_domain::external::rollup_l1::tests::{l1_fixture, u64_word};
+        use crate::cross_domain::external::rollup_l1::{
+            RollupDaBinding, RollupDomainSpec, RollupProofModel, RollupRegistrationRequest,
+            RollupStateProofSubmission,
+        };
+        use crate::unification::domain_catalog::{DomainCapability, UniversalDomainCatalog};
+
+        let (mut state, parent_key, poster) = registered();
+        let prover = addr(0x72);
+        state.add_balance(&prover, 10_000);
+
+        let contract = [0x31; 20];
+        let program = [0x99; 32];
+        let (l1_root, code_hash, account, storage) = l1_fixture(
+            contract,
+            b"VALIDITY_VERIFIER",
+            &[
+                ([0x01; 32], [0xB1; 32]),
+                ([0x02; 32], u64_word(777)),
+                ([0x03; 32], program),
+            ],
+        );
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 128, l1_root))),
+        )
+        .expect("the parent attests slot 128");
+
+        let spec = RollupDomainSpec {
+            rollup_network: "zk-rollup".to_string(),
+            parent_domain: parent_key,
+            l1_rollup_contract: contract,
+            expected_code_hash: Some(code_hash),
+            state_root_slot: [0x01; 32],
+            batch_height_slot: [0x02; 32],
+            proof_model: RollupProofModel::ValidityProof {
+                verifier_program_commitment: program,
+                program_commitment_slot: Some([0x03; 32]),
+            },
+            da_binding: RollupDaBinding::ParentL1,
+        };
+        let economics = IntakeState::conservative_economics(1_000_000);
+        let request = |spec: RollupDomainSpec| RollupRegistrationRequest {
+            spec,
+            economics,
+            bond_atoms: economics.required_bond_atoms(),
+            poster,
+        };
+
+        // An optimistic rollup needs its parent's clock; "testnet" has none.
+        let mut optimistic = spec.clone();
+        optimistic.proof_model = RollupProofModel::OptimisticFaultProof {
+            proposal_timestamp_slot: [0x03; 32],
+            challenge_window_secs: 604_800,
+        };
+        let before = state.get_balance(&poster);
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(optimistic))),
+        )
+        .is_err());
+        assert_eq!(
+            state.get_balance(&poster),
+            before,
+            "a refusal moves nothing"
+        );
+        // A rollup whose parent is not a registered domain is refused.
+        let mut orphan = spec.clone();
+        orphan.parent_domain = DomainKey([0x5E; 32]);
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(orphan))),
+        )
+        .is_err());
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(spec.clone()))),
+        )
+        .expect("the rollup registers");
+        let key = spec.domain_key();
+        assert_eq!(state.get_balance(&poster), before - bond());
+
+        let proof = RollupStateProofSubmission {
+            rollup_domain: key,
+            l1_height: 128,
+            account_proof: account,
+            state_root_proof: storage.clone(),
+            batch_height_proof: storage.clone(),
+            model_slot_proof: storage,
+            data_commitment_proof: Vec::new(),
+            da_height: None,
+            submitter: prover,
+        };
+        // Carried in someone else's name.
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof.clone())),
+            ),
+            Err(ExternalDomainTxError::SubmitterIsNotSender)
+        );
+        // A parent height the parent never attested.
+        let unattested = RollupStateProofSubmission {
+            l1_height: 129,
+            ..proof.clone()
+        };
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::SubmitRollupStateProof(Box::new(unattested)),
+        )
+        .is_err());
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof)),
+        )
+        .expect("the batch verifies against the parent's root");
+        let row = state
+            .settlement
+            .external_intake
+            .certified_rollup_row(&key)
+            .expect("a row");
+        assert!(row.both_established());
+        assert_eq!(row.state_root, [0xB1; 32]);
+        assert_eq!(row.l2_height, 777);
+        assert!(!row.composed_finality.slashable_backing);
+        let catalog = UniversalDomainCatalog::from_chain_state(&state);
+        assert!(catalog
+            .list()
+            .into_iter()
+            .any(|d| d.name == "Rollup-zk-rollup"
+                && d.capabilities
+                    .contains(&DomainCapability::OutputComposition)));
+
+        // Only the poster retires it, and the deposit comes back.
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::RetireRollup { domain: key },
+        )
+        .is_err());
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RetireRollup { domain: key },
+        )
+        .expect("the poster retires the rollup");
+        assert_eq!(state.get_balance(&poster), before);
+        assert!(state
+            .settlement
+            .external_intake
+            .certified_rollup_row(&key)
+            .is_none());
     }
 }

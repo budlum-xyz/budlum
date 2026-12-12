@@ -8,7 +8,7 @@
 //! Neither is a score. `crypto_facts` says which schemes were seen and how
 //! often, `quantum_class` says which assumption family the weakest of them
 //! rests on. What a reader makes of a classical-backed domain is theirs to
-//! decide; the Frost Alarm is what changes the chain's own reaction.
+//! decide; the quantum canary alarm is what changes the chain's own reaction.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,10 +20,22 @@ use crate::crypto::scheme::{SchemeFamily, SchemeId};
 pub enum QuantumClass {
     /// Elliptic curve or pairing based. Broken by Shor's algorithm.
     Classical,
-    /// Lattice based.
-    Lattice,
     /// Hash based. Only the hash function has to hold.
     Hash,
+}
+
+/// The quantum class of one domain by its consensus kind: the signed blocks
+/// of `PoS`, BFT and `PoA` domains rest on elliptic-curve or pairing keys and
+/// are classical, proof of work and zk proofs are hash based, and a kind the
+/// node cannot assess counts as classical (the weakest reading, never the
+/// strongest).
+#[must_use]
+pub const fn domain_quantum_class(kind: &crate::domain::types::ConsensusKind) -> QuantumClass {
+    use crate::domain::types::ConsensusKind;
+    match kind {
+        ConsensusKind::PoW | ConsensusKind::Zk => QuantumClass::Hash,
+        _ => QuantumClass::Classical,
+    }
 }
 
 impl QuantumClass {
@@ -32,7 +44,6 @@ impl QuantumClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Classical => "classical",
-            Self::Lattice => "lattice",
             Self::Hash => "hash",
         }
     }
@@ -83,11 +94,16 @@ impl ObservedScheme {
             Self::Proof(class) => class.quantum_class(),
             Self::Scheme(id) => match id.info() {
                 Some(info) => match info.family {
-                    SchemeFamily::Classical => QuantumClass::Classical,
-                    SchemeFamily::Lattice | SchemeFamily::LatticeKem | SchemeFamily::HybridKem => {
-                        QuantumClass::Lattice
-                    }
+                    // Lattice signatures and key exchange earn no post-quantum
+                    // credit: the post-quantum classes are hash-based only.
+                    SchemeFamily::Classical
+                    | SchemeFamily::Lattice
+                    | SchemeFamily::LatticeKem
+                    | SchemeFamily::HybridKem => QuantumClass::Classical,
                     SchemeFamily::Hash | SchemeFamily::Stark => QuantumClass::Hash,
+                    // A rule over both lanes has no assumption of its own;
+                    // as an observed scheme it earns no post-quantum credit.
+                    SchemeFamily::PairConsensus => QuantumClass::Classical,
                 },
                 None => QuantumClass::Classical,
             },
@@ -277,9 +293,15 @@ mod tests {
                 QuantumClass::Classical,
             ),
             (ObservedScheme::Secp256k1, QuantumClass::Classical),
+            // A lattice signature earns no post-quantum credit.
             (
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
-                QuantumClass::Lattice,
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
+                QuantumClass::Classical,
+            ),
+            // A burned identifier has no row in the table: it earns no credit.
+            (
+                ObservedScheme::Scheme(SchemeId::BURNED_0102),
+                QuantumClass::Classical,
             ),
             (
                 ObservedScheme::Scheme(SchemeId::SLH_DSA_SHAKE_256S),
@@ -310,8 +332,8 @@ mod tests {
     fn counts_accumulate_and_the_class_is_the_weakest() {
         let mut facts = CryptoFacts::new();
         assert_eq!(facts.quantum_class(), None);
-        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        facts.record(ObservedScheme::Scheme(SchemeId::LMS_SHA256));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Hash));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         facts.record(ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG));
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
@@ -342,7 +364,7 @@ mod tests {
     #[test]
     fn the_wire_form_round_trips_through_json_and_bincode() {
         let mut facts = CryptoFacts::new();
-        facts.record(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        facts.record(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         facts.record(ObservedScheme::Secp256k1);
         facts.record(ObservedScheme::Proof(AssumptionClass::Hash));
         let json = serde_json::to_string(&facts).expect("json");

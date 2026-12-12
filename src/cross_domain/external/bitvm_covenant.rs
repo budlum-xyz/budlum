@@ -10,7 +10,7 @@
 //!    the `PoW` checkpoint `(height, block_hash, bits)`, the verified guest
 //!    `program_hash`, minimum `PoW` confirmations (`>= 6`), minimum challenge
 //!    maturity (`challenge_blocks >= 1`), and the bonded operator's hybrid
-//!    `Ed25519` + FIPS 204 `ML-DSA-65` public keys.
+//!    `Ed25519` + FIPS 204 `disabled signature profile` public keys.
 //! 2. **Contiguous 80-Byte `PoW` Header Chain & SPV Inclusion:** Evidence carries
 //!    contiguous 80-byte `PoW` headers building directly on `anchor.block_hash`,
 //!    checked against compact `nBits` work target (`sha256d(hdr) <= target`),
@@ -35,7 +35,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::ctx;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 
@@ -100,7 +99,7 @@ pub struct PinnedBitVmAnchor {
     pub challenge_blocks: u64,
     /// Bonded operator `Ed25519` verifying key (`!= 0`).
     pub operator_ed25519_pubkey: [u8; 32],
-    /// Bonded operator FIPS 204 `ML-DSA-65` public key (`1952` bytes when non-empty).
+    /// Bonded operator public key for the disabled signature profile, when present.
     #[serde(default)]
     pub operator_pq_pubkey: Vec<u8>,
 }
@@ -111,7 +110,7 @@ impl PinnedBitVmAnchor {
     /// # Errors
     ///
     /// Returns [`AdapterError::ConsensusRule`] on zero roots/keys, unsafe confirmation
-    /// floors, invalid compact `nBits`, or malformed `ML-DSA-65` operator key.
+    /// floors, invalid compact `nBits`, or malformed `disabled signature profile` operator key.
     pub fn validate(&self) -> Result<Self, AdapterError> {
         if self.block_hash == [0u8; 32]
             || self.program_hash == [0u8; 32]
@@ -141,11 +140,14 @@ impl PinnedBitVmAnchor {
             });
         }
         if !self.operator_pq_pubkey.is_empty() {
-            crate::crypto::primitives::PqKeyPair::validate_public_key(&self.operator_pq_pubkey)
-                .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "BitVM2 anchor carries malformed operator ML-DSA-65 public key"
+            crate::crypto::primitives::DisabledSignatureProfile::validate_public_key(
+                &self.operator_pq_pubkey,
+            )
+            .map_err(|_| AdapterError::ConsensusRule {
+                rule:
+                    "BitVM2 anchor carries malformed operator disabled signature profile public key"
                         .to_string(),
-                })?;
+            })?;
         }
         Ok(self.clone())
     }
@@ -238,7 +240,7 @@ pub struct BitVmPegClaim {
     pub claim_pow_height: u64,
     /// Operator `Ed25519` signature over [`Self::signing_digest`].
     pub operator_ed25519_sig: Vec<u8>,
-    /// Operator `ML-DSA-65` co-signature over [`Self::signing_digest`].
+    /// Operator `disabled signature profile` co-signature over [`Self::signing_digest`].
     #[serde(default)]
     pub operator_pq_sig: Vec<u8>,
 }
@@ -634,25 +636,17 @@ fn verify_operator_claim_signature(
     .map_err(|_| AdapterError::Crypto {
         what: "invalid BitVM2 operator Ed25519 claim signature".to_string(),
     })?;
-    if anchor.operator_pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if claim.operator_pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: "missing BitVM2 operator ML-DSA-65 co-signature".to_string(),
-            });
-        }
-        crate::crypto::primitives::PqKeyPair::verify(
-            &anchor.operator_pq_pubkey,
-            ctx::CROSS_DOMAIN_V1,
-            &digest,
-            &claim.operator_pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: "invalid BitVM2 operator ML-DSA-65 co-signature".to_string(),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !anchor.operator_pq_pubkey.is_empty() || !claim.operator_pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
+            what:
+                "BitVM2 operator claim carries a co-signature in the retired post-quantum profile"
+                    .to_string(),
+        });
     }
+    Ok(false)
 }
 
 /// Verify Bitcoin `sha256d` SPV Merkle inclusion, refusing CVE-2012-2459 equal-sibling
@@ -1057,7 +1051,7 @@ impl ExternalFinalityAdapter for BitVmCovenantAdapter {
         let (att, _, used_pq) = self.verify_envelope_and_policy(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if used_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1118,7 +1112,7 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     const NET: &str = "bitcoin-bitvm2-regtest";
     const REGTEST_BITS: u32 = 0x207f_ffff;
@@ -1155,14 +1149,12 @@ mod tests {
 
     fn fixture() -> (
         KeyPair,
-        PqKeyPair,
         PinnedBitVmAnchor,
         TraceChunkStep,
         BitVmCovenantEvidence,
         RawConsensusEvidence,
     ) {
         let op_ed = KeyPair::from_seed(&[0x42; 32]).expect("ed");
-        let op_pq = PqKeyPair::generate();
         let program_hash = [0x55; 32];
         let anchor = PinnedBitVmAnchor {
             height: ANCHOR_HEIGHT,
@@ -1172,7 +1164,9 @@ mod tests {
             min_pow_confirmations: 6,
             challenge_blocks: 4,
             operator_ed25519_pubkey: op_ed.public_key_bytes(),
-            operator_pq_pubkey: op_pq.public_key_bytes().to_vec(),
+            // The post-quantum co-signature profile is retired: the operator
+            // pins no key in it.
+            operator_pq_pubkey: Vec::new(),
         }
         .validate()
         .expect("anchor");
@@ -1203,9 +1197,6 @@ mod tests {
         };
         let claim_digest = claim.signing_digest(NET);
         claim.operator_ed25519_sig = op_ed.sign(&claim_digest).to_vec();
-        claim.operator_pq_sig = op_pq
-            .sign(ctx::CROSS_DOMAIN_V1, &claim_digest)
-            .expect("pq sign");
 
         let txid = sha256d(&claim.covenant_tx_bytes(NET));
         let spv_sibling = [0x88; 32];
@@ -1248,7 +1239,7 @@ mod tests {
             declared_root,
             submitter: Address::from([0x04; 32]),
         };
-        (op_ed, op_pq, anchor, chunk0, bundle, raw)
+        (op_ed, anchor, chunk0, bundle, raw)
     }
 
     fn pow_policy() -> VerificationPolicy {
@@ -1259,7 +1250,7 @@ mod tests {
 
     #[test]
     fn bitvm_covenant_peg_admits_verifies_spv_and_maturity_window() {
-        let (_ed, _pq, anchor, _chunk0, bundle, raw) = fixture();
+        let (_ed, anchor, _chunk0, bundle, raw) = fixture();
         let adapter = BitVmCovenantAdapter::new(NET, Some(anchor.clone())).with_golden(raw.clone());
         let policy = pow_policy();
 
@@ -1275,19 +1266,36 @@ mod tests {
             .verify_observed(&raw, &policy, &mut obs)
             .expect("verify bitvm");
         assert_eq!(att.height, ANCHOR_HEIGHT + 1);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.state_root, bundle.claim.state_root);
         assert_eq!(att.attested_tx_root, Some(bundle.claim.tx_root));
         assert_eq!(att.attested_event_root, Some(bundle.claim.event_root));
         assert!(obs
             .observed()
             .iter()
-            .any(|c| c.scheme == ObservedScheme::Scheme(SchemeId::ML_DSA_65)));
+            .any(|c| c.scheme == ObservedScheme::Scheme(SchemeId::ED25519)));
+        assert!(!obs
+            .observed()
+            .iter()
+            .any(|c| c.scheme == ObservedScheme::Scheme(SchemeId::BURNED_0102)));
+        // An anchor that pins an operator key in the retired post-quantum
+        // profile is refused before it can attest anything.
+        let mut retired = anchor.clone();
+        retired.operator_pq_pubkey = vec![0x42; 2_592];
+        assert!(matches!(
+            retired.validate(),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
         assert_eq!(adapter.attested_parent(&raw), Some(anchor.block_hash));
     }
 
     #[test]
     fn bitvm_covenant_refuses_premature_window_bad_spv_and_proves_disprove_script_fraud() {
-        let (op_ed, op_pq, anchor, honest_chunk, bundle, raw) = fixture();
+        let (op_ed, anchor, honest_chunk, bundle, raw) = fixture();
         let adapter = BitVmCovenantAdapter::new(NET, Some(anchor.clone()));
         let policy = pow_policy();
 
@@ -1353,7 +1361,6 @@ mod tests {
         };
         let d = fraud_claim.signing_digest(NET);
         fraud_claim.operator_ed25519_sig = op_ed.sign(&d).to_vec();
-        fraud_claim.operator_pq_sig = op_pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq sign");
 
         let (idx, expected_post, claimed_post) = verify_disprove_script(
             NET,
@@ -1375,7 +1382,7 @@ mod tests {
 
     #[test]
     fn regression_live_clock_post_claim_depth_and_empty_network() {
-        let (op_ed, op_pq, mut anchor, _, mut bundle, raw) = fixture();
+        let (op_ed, mut anchor, _, mut bundle, raw) = fixture();
         let adapter = BitVmCovenantAdapter::new(NET, Some(anchor.clone()));
 
         // 1. IntakeState::submit sets policy.now = old_tip_time (> 0) while
@@ -1403,7 +1410,6 @@ mod tests {
         bundle.claim.claim_pow_height = ANCHOR_HEIGHT + 5;
         let d = bundle.claim.signing_digest(NET);
         bundle.claim.operator_ed25519_sig = op_ed.sign(&d).to_vec();
-        bundle.claim.operator_pq_sig = op_pq.sign(ctx::CROSS_DOMAIN_V1, &d).expect("pq sign");
         let txid = sha256d(&bundle.claim.covenant_tx_bytes(NET));
         let mut pair = [0u8; 64];
         let (left_half, right_half) = pair.split_at_mut(32);

@@ -3,12 +3,14 @@
 
 const rpcsEl = document.getElementById("rpcs");
 const headersEl = document.getElementById("headers");
+const namesEl = document.getElementById("names");
 const saveBtn = document.getElementById("save");
 const savedEl = document.getElementById("saved");
 
 async function load() {
-  const data = await chrome.storage.local.get(["rpcEndpoints", "trustedHeaders"]);
+  const data = await chrome.storage.local.get(["rpcEndpoints", "trustedHeaders", "trustedNames"]);
   rpcsEl.value = (data.rpcEndpoints || []).join("\n");
+  namesEl.value = (data.trustedNames || []).join("\n");
   headersEl.value = JSON.stringify(data.trustedHeaders || [], null, 2);
 }
 
@@ -29,7 +31,12 @@ saveBtn.addEventListener("click", async () => {
     return;
   }
 
-  await chrome.storage.local.set({ rpcEndpoints, trustedHeaders });
+  const trustedNames = namesEl.value
+    .split(/\r?\n/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  await chrome.storage.local.set({ rpcEndpoints, trustedHeaders, trustedNames });
   savedEl.textContent = "Saved";
 });
 

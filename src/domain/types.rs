@@ -2,7 +2,6 @@ use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::finality_adapter::FinalityProof;
-use crate::domain::storage_params::StorageDomainParams;
 use serde::{Deserialize, Serialize};
 
 pub type DomainId = u32;
@@ -24,15 +23,6 @@ pub const POW_HEADER_CHAIN_ADAPTER: &str = "pow-header-chain-v1";
 /// at the committed header and must be at least that deep.
 pub const BITCOIN_SPV_ADAPTER: &str = "bitcoin-spv-v1";
 
-/// Canonical name of the storage-attestation domain finality adapter.
-///
-/// Set as the `ConsensusDomain::finality_adapter` value when registering a
-/// `StorageAttestation` domain. Distinct from the `PoW` header-chain adapter
-/// (`POW_HEADER_CHAIN_ADAPTER`) because storage finality is **not** the same
-/// Shape as bounded-PoW header finality (will introduce
-/// `StorageFinalityAdapter`, vision +).
-pub const STORAGE_ATTESTATION_ADAPTER: &str = "storage-attestation-v1";
-
 /// Set as the `ConsensusDomain::finality_adapter` value when registering an
 /// `AiInference` domain.
 ///
@@ -50,16 +40,6 @@ pub enum ConsensusKind {
     Bft,
     Zk,
     Custom(String),
-    /// B.U.D. Storage `ConsensusDomain`.
-    ///
-    /// Carries the bounded `StorageDomainParams` so the type system forces
-    /// Every consumer to handle the storage-specific limits. We use a new
-    /// Enum variant (not `Custom("StorageProofOfReplication")`) because the
-    /// Parameter bundle is part of the consensus surface plan
-    /// section 3.1: "do not invent a new hash function" and "do not invent a
-    /// new bridge protocol" - but it IS a new domain kind that needs its own
-    /// typing.
-    StorageAttestation(StorageDomainParams),
     /// AI Inference Consensus Domain (Paradigma).
     ///
     /// AI Inference operates as a first-class consensus domain in the
@@ -68,8 +48,7 @@ pub enum ConsensusKind {
     /// That are committed to the `GlobalBlockHeader.ai_root`.
     ///
     /// This is NOT a separate blockchain - it's an attestation domain
-    /// Within Budlum's multi-consensus architecture, analogous to
-    /// `StorageAttestation` for B.U.D. but for AI verification.
+    /// Within Budlum's multi-consensus architecture.
     AiInference,
     Dag,
     Poh,
@@ -84,25 +63,12 @@ impl ConsensusKind {
             Self::PoA => b"poa".to_vec(),
             Self::Bft => b"bft".to_vec(),
             Self::Zk => b"zk".to_vec(),
-            Self::StorageAttestation(params) => {
-                // Tag + parameters: distinct from any `Custom(...)` string so
-                // Downstream code that already pattern-matches on `as_bytes`
-                // Can recognize storage domains unambiguously.
-                let mut out = b"storage_attestation:".to_vec();
-                out.extend_from_slice(&crate::domain::storage_params::storage_params_bytes(params));
-                out
-            }
             Self::AiInference => b"ai_inference".to_vec(),
             Self::Dag => b"dag".to_vec(),
             Self::Poh => b"poh".to_vec(),
             Self::Pospace => b"pospace".to_vec(),
             Self::Custom(name) => format!("custom:{name}").into_bytes(),
         }
-    }
-
-    /// Convenience: is this a B.U.D. storage domain?
-    pub const fn is_storage(&self) -> bool {
-        matches!(self, Self::StorageAttestation(_))
     }
 
     /// Convenience: is this an AI Inference domain?
@@ -310,6 +276,143 @@ impl ConsensusDomain {
 
 pub const MAX_STATE_UPDATES: usize = 1_000;
 
+/// A domain's echo of a hub checkpoint: the domain writes it into its next
+/// block once it verified the checkpoint's LDF certificate itself. The block
+/// commits its [`HubEcho::digest`] (`BlockHeader::hub_echo` for an in-tree
+/// domain on the hub's block type, `PoWHeader::hub_echo` for an in-tree
+/// work domain).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HubEcho {
+    /// The hub's chain id.
+    pub hub_chain_id: u64,
+    /// The echoed checkpoint height.
+    pub checkpoint_height: u64,
+    /// The echoed checkpoint block hash.
+    pub checkpoint_hash: Hash32,
+    /// The digest of the checkpoint's LDF certificate.
+    pub certificate_digest: Hash32,
+    /// The root of the hub messages the block takes in
+    /// ([`crate::settlement::delivery::delivered_root`]); zero when it takes
+    /// in none. The block's header commits it through [`HubEcho::digest`],
+    /// so the domain's finality proof binds the delivery list.
+    #[serde(default, skip_serializing_if = "is_zero_hash")]
+    pub delivered_root: Hash32,
+}
+
+fn is_zero_hash(hash: &Hash32) -> bool {
+    *hash == [0u8; 32]
+}
+
+impl HubEcho {
+    /// The 32 bytes a domain header carries for this echo.
+    #[must_use]
+    pub fn digest(&self) -> Hash32 {
+        let height = self.checkpoint_height.to_le_bytes();
+        let chain = self.hub_chain_id.to_le_bytes();
+        let mut fields: Vec<&[u8]> = vec![
+            b"BDLM_HUB_ECHO_V1",
+            &chain,
+            &height,
+            &self.checkpoint_hash,
+            &self.certificate_digest,
+        ];
+        if !is_zero_hash(&self.delivered_root) {
+            fields.push(&self.delivered_root);
+        }
+        hash_fields_bytes(&fields)
+    }
+}
+
+/// How the hub opens an echo. An in-tree domain's opening is its header:
+/// the hub recomputes the certified block hash from it and reads the echo
+/// digest out of it, and the domain's own rules have checked the echo. An
+/// external chain's opening descends from a root its finality attests to a
+/// place anyone may write the echo into; the chain does not check what is
+/// written, so only an echo that matches the hub's record counts
+/// (`crate::settlement::hub_echo`). An external echo is optional and costs
+/// a fee on that chain, paid by whoever wants it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum EchoOpening {
+    /// An in-tree domain on the hub's block type: its header.
+    BlockHeader(Box<crate::core::block::BlockHeader>),
+    /// An in-tree work domain: its target header.
+    PowHeader(crate::domain::finality_adapter::PoWHeader),
+    /// An EVM chain: the echo contract's account proof against the committed
+    /// state root and the storage proof of `echoes[checkpoint_height]`, a
+    /// Solidity `mapping(uint256 => bytes32)` at slot 0.
+    EvmStorage {
+        /// The echo contract.
+        contract: [u8; 20],
+        /// The contract's state trie proof nodes.
+        account_proof: Vec<Vec<u8>>,
+        /// The slot's storage trie proof nodes.
+        storage_proof: Vec<Vec<u8>>,
+    },
+    /// A Bitcoin-like chain: a stripped transaction with an output
+    /// `OP_RETURN "BDLMECHO" digest` and its Merkle branch to the committed
+    /// transaction root.
+    BitcoinOutput {
+        /// The transaction without witness data.
+        stripped_tx: Vec<u8>,
+        /// Its position in the block.
+        tx_index: u32,
+        /// Its Merkle branch.
+        branch: Vec<[u8; 32]>,
+    },
+    /// A Cosmos chain: an ICS-23 existence proof of the module state key
+    /// `hub_echo/<checkpoint height, big-endian>` against the committed
+    /// state root; the value is the digest.
+    Ics23(crate::execution::coordinator::migration::non_evm::Ics23ExistenceProof),
+}
+
+/// A header carries no floating point: structural equality is an equivalence.
+impl Eq for EchoOpening {}
+
+impl EchoOpening {
+    /// The echo digest this opening reads out of the header whose hash is
+    /// `block_hash` on `domain`, or `None` when the header does not hash to
+    /// it, names another height or carries no echo.
+    #[must_use]
+    pub fn open(
+        &self,
+        domain: &ConsensusDomain,
+        height: u64,
+        block_hash: &Hash32,
+    ) -> Option<Hash32> {
+        self.header_echo(domain, height, block_hash).flatten()
+    }
+
+    /// What the header says about an echo: `Some(Some(digest))` when the
+    /// header hashes to `block_hash` at `height` and carries an echo,
+    /// `Some(None)` when it hashes and carries none, `None` when it is not
+    /// the certified header.
+    #[must_use]
+    pub fn header_echo(
+        &self,
+        domain: &ConsensusDomain,
+        height: u64,
+        block_hash: &Hash32,
+    ) -> Option<Option<Hash32>> {
+        match self {
+            Self::BlockHeader(header) => (header.index == height
+                && header.calculate_hash_bytes() == *block_hash)
+                .then_some(header.hub_echo),
+            Self::PowHeader(header) => {
+                let hash = crate::domain::finality_adapter::hash_pow_header(domain, header).ok()?;
+                (header.height == height && hash == *block_hash).then_some(header.hub_echo)
+            }
+            Self::EvmStorage { .. } | Self::BitcoinOutput { .. } | Self::Ics23(_) => None,
+        }
+    }
+
+    /// Whether the domain's own rules checked the echo: true for an in-tree
+    /// header, false for an external chain, which takes whatever is written.
+    #[must_use]
+    pub const fn checked_by_domain(&self) -> bool {
+        matches!(self, Self::BlockHeader(_) | Self::PowHeader(_))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainCommitment {
     pub domain_id: DomainId,
@@ -326,6 +429,20 @@ pub struct DomainCommitment {
     pub sequence: u64,
     pub producer: Option<Address>,
     pub state_updates: std::collections::BTreeMap<Address, u64>,
+    /// The hub checkpoint the domain block echoes, if it carries an echo.
+    /// Part of the commitment digest.
+    #[serde(default)]
+    pub hub_echo: Option<HubEcho>,
+    /// How the hub opens `hub_echo` from `domain_block_hash`. Evidence, not
+    /// part of the commitment digest.
+    #[serde(default)]
+    pub echo_opening: Option<EchoOpening>,
+    /// The hub messages this domain block takes in (in-tree domains,
+    /// mandatory inclusion: see `crate::settlement::delivery`). Bound by
+    /// `hub_echo.delivered_root`, which the block header commits: the hub
+    /// checks the list against it through `echo_opening`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<crate::cross_domain::message::MessageId>,
 }
 
 impl DomainCommitment {
@@ -376,6 +493,9 @@ impl DomainCommitment {
             sequence,
             producer: block.producer,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         })
     }
 
@@ -392,8 +512,16 @@ impl DomainCommitment {
             state_updates_bytes.extend_from_slice(&nonce.to_le_bytes());
         }
 
+        let echo = self.hub_echo.map_or([0u8; 33], |echo| {
+            let mut tagged = [1u8; 33];
+            for (slot, byte) in tagged.iter_mut().skip(1).zip(echo.digest()) {
+                *slot = byte;
+            }
+            tagged
+        });
+
         hash_fields_bytes(&[
-            b"BDLM_DOMAIN_COMMITMENT_V1",
+            b"BDLM_DOMAIN_COMMITMENT_V2",
             &self.domain_id.to_le_bytes(),
             &self.domain_height.to_le_bytes(),
             &self.domain_block_hash,
@@ -408,6 +536,7 @@ impl DomainCommitment {
             &self.sequence.to_le_bytes(),
             &producer,
             &state_updates_bytes,
+            &echo,
         ])
     }
 }

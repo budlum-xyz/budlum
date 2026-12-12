@@ -32,19 +32,17 @@ mod integration_tests {
         address: Address,
         bls_secret: &bls12_381::Scalar,
         bls_public: Vec<u8>,
-        pq_public: Vec<u8>,
+        lane_public: Vec<u8>,
     ) {
-        let support_keys = ValidatorKeys::generate().unwrap();
         let pop_message = crate::chain::finality::pop_signing_message(
             crate::core::transaction::DEFAULT_CHAIN_ID,
             &address,
             &bls_public,
         );
         let validator = state.validators.get_mut(&address).unwrap();
-        validator.vrf_public_key = support_keys.vrf_key.public.to_bytes().to_vec();
         validator.bls_public_key = bls_public;
         validator.pop_signature = crate::chain::finality::sign_bls_pop(bls_secret, &pop_message);
-        validator.pq_public_key = pq_public;
+        validator.lane_key = lane_public;
         validator.active = true;
     }
 
@@ -148,6 +146,29 @@ mod integration_tests {
         vote_tx.sign(&val_kp);
 
         Executor::apply_transaction(&mut state, &vote_tx).unwrap();
+
+        // A decision needs both lanes: the work lane votes with its bond.
+        let worker_kp = KeyPair::generate().unwrap();
+        let worker = Address::from(worker_kp.public_key_bytes());
+        state.settlement.work_lane.members.insert(
+            worker.0,
+            crate::consensus::ldf::lanes::WorkMember {
+                bond: 10_000,
+                key: crate::consensus::ldf::sig::LaneKey::Lms {
+                    public_key: vec![0; 56],
+                },
+                hcle_commitment: [0; 32],
+                last_leaf: None,
+                recent_leaves: Vec::new(),
+                work_credit: 0,
+                joined_epoch: 0,
+            },
+        );
+        // The worker pays its vote's fee like any sender.
+        state.add_balance(&worker, 1_000);
+        let mut lane_b_vote = Transaction::new_vote(worker, prop_id, true, 0);
+        lane_b_vote.sign(&worker_kp);
+        Executor::apply_transaction(&mut state, &lane_b_vote).unwrap();
 
         // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
         // check before incrementing, so 11 calls reach the close of voting
@@ -444,18 +465,103 @@ mod integration_tests {
         assert!(result.is_ok());
         assert!(block.signature.is_some());
     }
+    /// Seat `member` alone in lane A with `lane_key` and a one-seat LMS
+    /// committee in lane B, so a checkpoint needs its LDF certificate.
+    fn install_ldf_lanes(
+        blockchain: &mut Blockchain,
+        member: Address,
+        lane_key: crate::consensus::ldf::sig::LaneKey,
+    ) -> Vec<([u8; 32], crate::consensus::ldf::sig::LaneSigner)> {
+        use crate::consensus::ldf::lanes::LaneMember;
+        use crate::consensus::ldf::sig::LaneSigner;
+        let ldf = &mut blockchain.state.settlement.ldf;
+        ldf.lane_a
+            .insert(LaneMember {
+                id: member.0,
+                weight: 1_000,
+                key: lane_key,
+                export_key: Vec::new(),
+            })
+            .unwrap();
+        let id = [0xB1; 32];
+        let signer = LaneSigner::lms(budlum_bpqs::lms::LmsHeight::H5, [0x51; 32], [1; 16]);
+        ldf.committee
+            .insert(LaneMember {
+                id,
+                weight: 1,
+                key: signer.key(),
+                export_key: Vec::new(),
+            })
+            .unwrap();
+        vec![(id, signer)]
+    }
+
+    /// The LDF certificate of the checkpoint at `height`, signed by the lane A
+    /// member and every committee seat over the subject the node recorded.
+    fn ldf_certificate(
+        blockchain: &Blockchain,
+        height: u64,
+        member: Address,
+        lane_signer: &mut crate::consensus::ldf::sig::LaneSigner,
+        committee: &mut [([u8; 32], crate::consensus::ldf::sig::LaneSigner)],
+    ) -> crate::consensus::ldf::certificate::LdfCertificate {
+        use crate::consensus::ldf::aggregate::{LdfAttestation, LdfRound};
+        use crate::consensus::ldf::sig::Lane;
+        let subject = blockchain.ldf_subjects.get(&height).unwrap().clone();
+        let ldf = &blockchain.state.settlement.ldf;
+        let mut round = LdfRound::new(subject.clone());
+        let lane_a = LdfAttestation {
+            lane: Lane::A,
+            checkpoint_height: height,
+            subject_digest: subject.digest(),
+            member: member.0,
+            signature: lane_signer.sign(height, &subject.message(Lane::A)).unwrap(),
+        };
+        round.add(&lane_a, &ldf.lane_a, &ldf.committee).unwrap();
+        for (seat, signer) in committee.iter_mut() {
+            let lane_b = LdfAttestation {
+                lane: Lane::B,
+                checkpoint_height: height,
+                subject_digest: subject.digest(),
+                member: *seat,
+                signature: signer.sign(height, &subject.message(Lane::B)).unwrap(),
+            };
+            round.add(&lane_b, &ldf.lane_a, &ldf.committee).unwrap();
+        }
+        round.certificate(&ldf.lane_a, &ldf.committee).unwrap()
+    }
+
+    /// The HCLE chain `keys` lead their `PoS` slots with on the development
+    /// chain, and its genesis registration: a validator without an active
+    /// registration leads no slot, and `produce_block` then yields nothing.
+    fn genesis_hcle(
+        keys: &ValidatorKeys,
+    ) -> (
+        crate::consensus::hash_chain_election::HcleChain,
+        crate::consensus::hash_chain_election::HcleRegistration,
+    ) {
+        let chain = keys.hcle_chain(45262).expect("the validator's HCLE chain");
+        let registration = crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            keys.address().0,
+            chain.commitment(),
+            chain.length(),
+        )
+        .expect("genesis HCLE registration");
+        (chain, registration)
+    }
+
     #[test]
     fn test_finality_checkpoint_enforcement() {
         use crate::chain::finality::FinalityCert;
-        use crate::consensus::qc::{sign_attestation, QcBlob};
 
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
-        let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let mut lane_signer = keys.lane_signer(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -464,6 +570,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 1000);
         validator.active = true;
+        validator.hcle = Some(hcle.clone());
 
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 42;
@@ -471,7 +578,6 @@ mod integration_tests {
         let bls_pk_point = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk);
         let bls_pk = bls_pk_point.to_compressed().to_vec();
 
-        validator.vrf_public_key = vrf_public_key;
         validator.bls_public_key = bls_pk.clone();
         // Produce a real BLS PoP. A fake zero vector used to be used here, which
         // was open to the rogue-key attack closed under item 3 of the security
@@ -487,11 +593,14 @@ mod integration_tests {
         validator.pop_signature = bls12_381::G1Affine::from(pop_sig_point)
             .to_compressed()
             .to_vec();
-        validator.pq_public_key = pq_key.public_key_bytes().to_vec();
+        validator.lane_key = lane_signer.key().to_bytes();
         blockchain.state.validators.insert(pubkey, validator);
+        let mut committee = install_ldf_lanes(&mut blockchain, pubkey, lane_signer.key());
 
         for _ in 1..=10 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
         let checkpoint_block = blockchain.chain[10].clone();
@@ -515,25 +624,12 @@ mod integration_tests {
         let msg = cert.signing_message();
         cert.agg_sig_bls = crate::chain::finality::sign_bls(&bls_sk, &msg);
 
-        let qc_blob = QcBlob::new(
-            cert.epoch,
-            cert.checkpoint_height,
-            cert.checkpoint_hash.clone(),
-            vec![sign_attestation(
-                &pq_key,
-                cert.epoch,
-                cert.checkpoint_height,
-                &cert.checkpoint_hash,
-                0,
-                pubkey.to_string(),
-            )
-            .unwrap()],
-        );
+        let ldf = ldf_certificate(&blockchain, 10, pubkey, &mut lane_signer, &mut committee);
         let pending_result = blockchain.handle_finality_cert(cert.clone());
         assert!(pending_result.is_err());
         assert!(pending_result
             .unwrap_err()
-            .contains("Missing verified QC blob"));
+            .contains("Missing verified LDF certificate"));
         assert_eq!(blockchain.finalized_height, 0);
         assert_eq!(
             blockchain
@@ -543,7 +639,7 @@ mod integration_tests {
             Some(1)
         );
 
-        blockchain.import_qc_blob(qc_blob).unwrap();
+        blockchain.import_ldf_certificate(ldf).unwrap();
         assert_eq!(blockchain.finalized_height, 10);
         assert_eq!(blockchain.finalized_hash, checkpoint_block.hash);
         assert!(!blockchain
@@ -568,16 +664,15 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_invalid_qc_blob_import_does_not_slash_validator() {
-        use crate::consensus::qc::{sign_attestation, QcBlob};
-
+    fn test_invalid_ldf_certificate_import_does_not_slash_validator() {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
-        let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let mut lane_signer = keys.lane_signer(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -586,14 +681,14 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.pq_public_key = pq_key.public_key_bytes().to_vec();
+        validator.hcle = Some(hcle.clone());
+        validator.lane_key = lane_signer.key().to_bytes();
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -610,43 +705,36 @@ mod integration_tests {
             .to_compressed()
             .to_vec();
         blockchain.state.validators.insert(pubkey, validator);
+        let mut committee = install_ldf_lanes(&mut blockchain, pubkey, lane_signer.key());
 
         for _ in 1..=10 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
-        let checkpoint_hash = blockchain.chain[10].hash.clone();
-        let mut blob = QcBlob::new(
-            1,
-            10,
-            checkpoint_hash.clone(),
-            vec![
-                sign_attestation(&pq_key, 1, 10, &checkpoint_hash, 0, pubkey.to_string()).unwrap(),
-            ],
-        );
-        blob.pq_signatures[0].pq_signature[0] ^= 0x5A;
-        blob.merkle_root = QcBlob::compute_merkle_root(&blob.pq_signatures);
+        let mut ldf = ldf_certificate(&blockchain, 10, pubkey, &mut lane_signer, &mut committee);
+        *ldf.lane_a[0].signature.last_mut().unwrap() ^= 0x5A;
 
-        let result = blockchain.import_qc_blob(blob);
+        let result = blockchain.import_ldf_certificate(ldf);
 
         assert!(result.is_err());
-        assert!(blockchain.get_qc_blob(10).is_none());
+        assert!(blockchain.get_ldf_certificate(10).is_none());
         let validator = blockchain.state.get_validator(&pubkey).unwrap();
         assert!(!validator.slashed);
         assert_eq!(validator.stake, 2_000);
     }
 
     #[test]
-    fn test_qc_blob_import_rejects_non_checkpoint_height() {
-        use crate::consensus::qc::{sign_attestation, QcBlob};
-
+    fn test_ldf_certificate_import_rejects_non_checkpoint_height() {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let sig_key = keys.sig_key.clone();
         let pubkey = Address::from(sig_key.public_key_bytes());
-        let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
+        let lane_key = keys.lane_key_bytes(45262).unwrap();
 
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
+        let (slot_chain, hcle) = genesis_hcle(&keys);
+        let consensus =
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -655,14 +743,14 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.pq_public_key = pq_key.public_key_bytes().to_vec();
+        validator.hcle = Some(hcle.clone());
+        validator.lane_key = lane_key;
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
         // + PoP the block is not accepted either; in both cases the
         // Produce_block loop below silently produces nothing and the chain index
         // Used for the checkpoint panics with index out of bounds. This mirrors
         // The setup of the passing tests in this module.
-        validator.vrf_public_key = vrf_public_key;
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 7;
         let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
@@ -681,143 +769,35 @@ mod integration_tests {
         blockchain.state.validators.insert(pubkey, validator);
 
         for _ in 1..=9 {
-            let _ = blockchain.produce_block(pubkey);
+            blockchain
+                .produce_block(pubkey)
+                .expect("the validator leads every slot");
         }
 
         let block = blockchain.chain[9].clone();
-        let blob = QcBlob::new(
-            1,
-            9,
-            block.hash.clone(),
-            vec![sign_attestation(&pq_key, 1, 9, &block.hash, 0, pubkey.to_string()).unwrap()],
-        );
+        let ldf = crate::consensus::ldf::certificate::LdfCertificate {
+            subject: crate::consensus::ldf::certificate::CheckpointSubject {
+                chain_id: 45262,
+                height: 9,
+                block_hash: hex::decode(&block.hash).unwrap().try_into().unwrap(),
+                lock_hash: [0; 32],
+                state_root: [0; 32],
+                prev_certificate: [0; 32],
+                lane_set_roots: Default::default(),
+                policy_id: crate::consensus::ldf::params::LdfParams::for_chain(45262)
+                    .finality_policy_id,
+            },
+            lane_a: Vec::new(),
+            lane_b: Vec::new(),
+        };
 
-        let result = blockchain.import_qc_blob(blob);
+        let result = blockchain.import_ldf_certificate(ldf);
 
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
             .contains("not a valid checkpoint height"));
-        assert!(blockchain.get_qc_blob(9).is_none());
-    }
-
-    #[test]
-    fn test_qc_fault_proof_on_unverifiable_signature_is_refused() {
-        use crate::chain::finality::{FinalityCert, ValidatorEntry, ValidatorSetSnapshot};
-        use crate::consensus::qc::{sign_attestation, QcBlob};
-
-        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let sig_key = keys.sig_key.clone();
-        let pq_key = keys.pq_key.clone().unwrap();
-        let vrf_public_key = keys.vrf_key.public.to_bytes().to_vec();
-        let pubkey = Address::from(sig_key.public_key_bytes());
-
-        let consensus = Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)));
-        let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain
-            .fund_development_account(&pubkey)
-            .expect("devnet faucet");
-        blockchain.state.validators.clear();
-
-        let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
-        validator.active = true;
-        validator.vrf_public_key = vrf_public_key;
-        validator.pq_public_key = pq_key.public_key_bytes().to_vec();
-
-        let mut sk_bytes = [0u8; 64];
-        sk_bytes[0] = 7;
-        let bls_sk = bls12_381::Scalar::from_bytes_wide(&sk_bytes);
-        let bls_pk_point = bls12_381::G2Affine::from(bls12_381::G2Projective::generator() * bls_sk);
-        validator.bls_public_key = bls_pk_point.to_compressed().to_vec();
-        // Produce a real BLS PoP (a fake zero vector was used before).
-        let pop_msg = crate::chain::finality::pop_signing_message(
-            crate::core::transaction::DEFAULT_CHAIN_ID,
-            &pubkey,
-            &validator.bls_public_key,
-        );
-        let h_pop = crate::chain::finality::hash_pop_to_g1(&pop_msg);
-        let pop_sig_point = bls12_381::G1Projective::from(h_pop) * bls_sk;
-        validator.pop_signature = bls12_381::G1Affine::from(pop_sig_point)
-            .to_compressed()
-            .to_vec();
-        blockchain.state.validators.insert(pubkey, validator);
-
-        for _ in 1..=10 {
-            let _ = blockchain.produce_block(pubkey);
-        }
-
-        let checkpoint_block = blockchain.chain[10].clone();
-        let mut cert = FinalityCert {
-            chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
-            epoch: 1,
-            checkpoint_height: 10,
-            checkpoint_hash: checkpoint_block.hash.clone(),
-            agg_sig_bls: Vec::new(),
-            bitmap: vec![0b0000_0001],
-            set_hash: blockchain
-                .validator_snapshots
-                .get(&1)
-                .unwrap()
-                .set_hash
-                .clone(),
-            seat_table_version: 0,
-        };
-
-        let msg = cert.signing_message();
-        cert.agg_sig_bls = crate::chain::finality::sign_bls(&bls_sk, &msg);
-
-        let valid_blob = QcBlob::new(
-            cert.epoch,
-            cert.checkpoint_height,
-            cert.checkpoint_hash.clone(),
-            vec![sign_attestation(
-                &pq_key,
-                cert.epoch,
-                cert.checkpoint_height,
-                &cert.checkpoint_hash,
-                0,
-                pubkey.to_string(),
-            )
-            .unwrap()],
-        );
-        blockchain.import_qc_blob(valid_blob.clone()).unwrap();
-        blockchain.handle_finality_cert(cert).unwrap();
-        assert_eq!(blockchain.finalized_height, 10);
-
-        let snapshot = ValidatorSetSnapshot::new(
-            1,
-            vec![ValidatorEntry {
-                address: pubkey,
-                stake: 2_000,
-                bls_public_key: bls_pk_point.to_compressed().to_vec(),
-                pop_signature: vec![0u8; 48],
-                pq_public_key: pq_key.public_key_bytes().to_vec(),
-            }],
-        );
-
-        let mut invalid_blob = valid_blob.clone();
-        invalid_blob.pq_signatures[0].pq_signature[0] ^= 0x5A;
-        invalid_blob.merkle_root = QcBlob::compute_merkle_root(&invalid_blob.pq_signatures);
-        let proof = invalid_blob.detect_fault_proofs(&snapshot).pop().unwrap();
-
-        blockchain
-            .verified_qc_blobs
-            .insert(invalid_blob.checkpoint_height, invalid_blob);
-
-        // An unverifiable signature is not evidence against the
-        // named validator - garbage bytes naming anyone are free to produce,
-        // so acting on them would make the permissionless challenge RPC a
-        // frame-up rail. The challenge is refused and neither finality nor
-        // the named validator's stake moves.
-        let err = blockchain.handle_qc_fault_proof(proof).unwrap_err();
-        assert!(
-            err.contains("not evidence"),
-            "the refusal must say why no verdict issues, got: {err}"
-        );
-
-        let validator = blockchain.state.get_validator(&pubkey).unwrap();
-        assert!(!validator.slashed);
-        assert_eq!(blockchain.finalized_height, 10);
+        assert!(blockchain.get_ldf_certificate(9).is_none());
     }
 
     #[test]
@@ -862,9 +842,9 @@ mod integration_tests {
         let mut state = AccountState::new();
         state.add_balance(&validator_addr, 10000);
         state.add_validator(validator_addr, 5000);
-        let pq_kp = ValidatorKeys::generate().unwrap().pq_key.unwrap();
-        let pq_public = pq_kp.public_key_bytes().to_vec();
-        install_finality_keys(&mut state, validator_addr, &bls_sk, bls_pk, pq_public);
+        let lane_keys = ValidatorKeys::generate().unwrap();
+        let lane_public = lane_keys.lane_key_bytes(45262).unwrap();
+        install_finality_keys(&mut state, validator_addr, &bls_sk, bls_pk, lane_public);
 
         let consensus = Arc::new(PoWEngine::new(0));
         let mut bc = Blockchain::new(consensus, None, 45262, None);
@@ -874,7 +854,7 @@ mod integration_tests {
         for _ in 1..cp_height {
             let _ = bc.produce_block(validator_addr);
         }
-        let (block, _) = bc.produce_block(validator_addr).unwrap();
+        let block = bc.produce_block(validator_addr).unwrap();
         assert_eq!(block.index, cp_height);
         assert!(is_checkpoint_height_for_chain(block.index, 45262));
 
@@ -897,8 +877,15 @@ mod integration_tests {
         vote1.auth_sig = sign_bls(&bls_sk, &vote1.auth_signing_message());
         assert!(bc.handle_prevote(vote1).is_ok());
 
-        let pq_msg = crate::consensus::qc::pq_signing_message(epoch, cp_height, &hash, 0);
-        let pq_sig = pq_kp.sign(crate::crypto::ctx::QC_V2, &pq_msg).unwrap();
+        let subject = bc.ldf_subjects.get(&cp_height).unwrap();
+        let lane_sig = lane_keys
+            .lane_signer(45262)
+            .unwrap()
+            .sign(
+                cp_height,
+                &subject.message(crate::consensus::ldf::sig::Lane::A),
+            )
+            .unwrap();
         let mut vote2 = Precommit {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch,
@@ -907,7 +894,7 @@ mod integration_tests {
             voter_id: validator_addr,
             sig_bls: vec![],
             auth_sig: Vec::new(),
-            pq_sig,
+            lane_sig,
         };
         vote2.sig_bls = sign_bls(&bls_sk, &vote2.signing_message());
         vote2.auth_sig = sign_bls(&bls_sk, &vote2.auth_signing_message());
@@ -935,13 +922,11 @@ mod integration_tests {
         let mut bc = Blockchain::new(consensus, None, 45262, None);
         bc.state.add_balance(&v_addr, 10000);
         bc.state.add_validator(v_addr, 5000);
-        let pq_public = ValidatorKeys::generate()
+        let lane_public = ValidatorKeys::generate()
             .unwrap()
-            .pq_key
-            .unwrap()
-            .public_key_bytes()
-            .to_vec();
-        install_finality_keys(&mut bc.state, v_addr, &bls_sk, bls_pk, pq_public);
+            .lane_key_bytes(45262)
+            .unwrap();
+        install_finality_keys(&mut bc.state, v_addr, &bls_sk, bls_pk, lane_public);
 
         let cp_height = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(45262);
         for _ in 1..cp_height {
@@ -999,7 +984,7 @@ mod integration_tests {
                     stake: *stake,
                     bls_public_key: bls_keys[i].public_key.clone(),
                     pop_signature: pop_sig,
-                    pq_public_key: vec![],
+                    lane_key: vec![],
                 }
             })
             .collect();
@@ -1169,7 +1154,7 @@ mod integration_tests {
                 voter_id: addrs[i].0,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
-                pq_sig: Vec::new(),
+                lane_sig: Vec::new(),
             };
             let msg = pc.signing_message();
             let sig = sign_bls(&bls_keys[i].secret_key, &msg);
@@ -1307,7 +1292,7 @@ mod integration_tests {
             voter_id: addr,
             sig_bls: vec![],
             auth_sig: Vec::new(),
-            pq_sig: Vec::new(),
+            lane_sig: Vec::new(),
         };
         let msg = pc.signing_message();
         let sig = sign_bls(&bls_key.secret_key, &msg);
@@ -1366,7 +1351,7 @@ mod integration_tests {
                 voter_id: addrs[i].0,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
-                pq_sig: Vec::new(),
+                lane_sig: Vec::new(),
             };
             let msg = pc.signing_message();
             let sig = sign_bls(&bls_keys[i].secret_key, &msg);
@@ -1741,8 +1726,7 @@ mod integration_tests {
             handle.clone(),
             libp2p::identity::Keypair::generate_ed25519(),
             true,
-            None,
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(mdns_on.mdns_enabled, cfg!(feature = "p2p-mdns"));
@@ -1751,8 +1735,7 @@ mod integration_tests {
             handle,
             libp2p::identity::Keypair::generate_ed25519(),
             false,
-            None,
-            None,
+            false,
         )
         .unwrap();
         assert!(!mdns_off.mdns_enabled);
@@ -1915,7 +1898,7 @@ mod integration_tests {
             "nothing is applied until a block is produced"
         );
 
-        let (block, _) = bc
+        let block = bc
             .produce_block(Address::from([0x77; 32]))
             .expect("a block is produced");
 

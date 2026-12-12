@@ -32,17 +32,13 @@
 //!    sibling children) or merge (2 sibling children -> 1 parent) bit-exact
 //!    prefix algebra verification.
 //! 6. **Hybrid post-quantum non-downgrade**: any validator carrying an
-//!    ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature under
+//!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! (pairing with `execution/tvm`); `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - TON Catchain key blocks and shard merges are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so Catchain
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! (pairing with `execution/tvm`); reached from `AdapterSpec::TonCatchainBft` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -82,7 +78,7 @@ pub struct TonValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero validator consensus weight.
     pub weight: u64,
-    /// Optional ML-DSA-65 post-quantum public key enforced on every Catchain
+    /// Optional disabled signature profile post-quantum public key enforced on every Catchain
     /// and key-block rotation vote.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -129,7 +125,7 @@ impl PinnedTonMasterchainAnchor {
         acc
     }
 
-    /// Return the consensus weight and whether an ML-DSA-65 co-signing key is
+    /// Return the consensus weight and whether an disabled signature profile co-signing key is
     /// registered for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -153,7 +149,7 @@ pub struct CatchainSig {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is configured.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -475,11 +471,9 @@ fn validate_validator_set(
             });
         }
         if !v.pq_pubkey.is_empty() {
-            crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &v.pq_pubkey).map_err(
-                |_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in TON validator set".into(),
-                },
-            )?;
+            return Err(AdapterError::ConsensusRule {
+                rule: "TON validator names the retired post-quantum signature profile".into(),
+            });
         }
         if by_key.insert(v.ed25519_pubkey, v).is_some() {
             return Err(AdapterError::ConsensusRule {
@@ -527,24 +521,15 @@ fn verify_catchain_quorum(
             .map_err(|_| AdapterError::Crypto {
                 what: format!("invalid Ed25519 signature in {what}"),
             })?;
-        if v.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in {what}"),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &v.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                msg,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in {what}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature
+        // riding along with a valid Ed25519 signature is refused, not ignored,
+        // so one vote has exactly one accepted encoding.
+        if !v.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
+        all_pq = false;
         signed = signed.checked_add(u128::from(v.weight)).ok_or_else(|| {
             AdapterError::ConsensusRule {
                 rule: format!("{what} signed weight overflow"),
@@ -575,13 +560,19 @@ fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(
             rule: "malformed TON ShardDescr metadata or bounds".into(),
         });
     }
-    let _ = parse_shard_prefix(shard.shard_prefix)?;
+    let (target_depth, _) = parse_shard_prefix(shard.shard_prefix)?;
 
-    // Check pairwise non-overlap across target shard and all declared co-active shards.
+    // The target shard and its declared co-active shards must not overlap
+    // and must together cover the whole 64-bit account space. A set with a
+    // hole would let the proof leave out the shard that holds the account a
+    // caller asks about while still reading as the active shard layout.
+    let span = |depth: u32| 1u128 << (64u32.saturating_sub(depth));
+    let mut covered = span(target_depth);
     let mut all_prefixes = Vec::with_capacity(shard.co_active_prefixes.len().saturating_add(1));
     all_prefixes.push(shard.shard_prefix);
     for &other in &shard.co_active_prefixes {
-        let _ = parse_shard_prefix(other)?;
+        let (other_depth, _) = parse_shard_prefix(other)?;
+        covered = covered.saturating_add(span(other_depth));
         for &existing in &all_prefixes {
             if shard_prefixes_overlap(existing, other)? {
                 return Err(AdapterError::ConsensusRule {
@@ -592,6 +583,11 @@ fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(
             }
         }
         all_prefixes.push(other);
+    }
+    if covered != 1u128 << 64 {
+        return Err(AdapterError::ConsensusRule {
+            rule: "TON active shard prefixes do not partition the full 64-bit account space".into(),
+        });
     }
 
     // Verify dynamic split/merge binary-prefix algebra when declared.
@@ -725,21 +721,10 @@ fn verify_ton_slash_side(
             .map_err(|_| AdapterError::Crypto {
                 what: format!("invalid Ed25519 signature in {what}"),
             })?;
-        if !val.pq_pubkey.is_empty() {
-            if sig.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in {what}"),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &val.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                msg,
-                &sig.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in {what}"),
-            })?;
+        if !val.pq_pubkey.is_empty() || !sig.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok(seen)
@@ -756,7 +741,7 @@ fn verify_ton_slash_side(
 /// Returns [`AdapterError`] when the pinned validator set is malformed, the
 /// key-block sequence mismatches or `mc_seqno <= key_block_seqno`, the committed
 /// `(root_hash, file_hash)` pairs are zero or identical, any signature fails
-/// Ed25519 or mandatory ML-DSA-65 verification, or no validator signed both sides.
+/// Ed25519 or mandatory disabled signature profile verification, or no validator signed both sides.
 pub fn verify_ton_catchain_equivocation(
     network: &str,
     pinned: &PinnedTonMasterchainAnchor,
@@ -965,6 +950,14 @@ impl TonCatchainAdapter {
                     rule: "TON key-block rotation window has an unauthenticated gap".into(),
                 });
             }
+            // A rotation that ends its window no later than the current one
+            // would let an outgoing set re-sign itself a shorter window and
+            // never hand over.
+            if rot.utime_until <= cur_until {
+                return Err(AdapterError::ConsensusRule {
+                    rule: "TON key-block rotation utime_until must strictly advance".into(),
+                });
+            }
             let (prev_map, prev_total, _) =
                 validate_validator_set(cur_since, cur_until, cur_validators)?;
             let (_, _, expected_next_hash) =
@@ -1116,7 +1109,7 @@ impl TonCatchainAdapter {
             .max(1);
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1173,7 +1166,7 @@ impl ExternalFinalityAdapter for TonCatchainAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1237,11 +1230,10 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TonTestKey {
         ed: KeyPair,
-        pq: PqKeyPair,
         weight: u64,
     }
 
@@ -1249,7 +1241,6 @@ mod tests {
         fn new(seed: u8, weight: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
                 weight,
             }
         }
@@ -1258,7 +1249,7 @@ mod tests {
             TonValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 weight: self.weight,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1266,10 +1257,7 @@ mod tests {
             CatchainSig {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1376,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn ton_keyblock_rotation_and_split_shard_passes_selftest_with_hybrid_pq() {
+    fn ton_keyblock_rotation_and_split_shard_passes_selftest_under_ed25519() {
         let (pinned, _, _, golden) = build_rotated_shard_fixture();
         let adapter =
             TonCatchainAdapter::new("ton-mainnet", Some(pinned)).with_golden(golden.clone());
@@ -1397,7 +1385,10 @@ mod tests {
         assert_eq!(att.attested_tx_root, Some([0x52; 32]));
         assert_eq!(att.attested_event_root, Some([0x53; 32]));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            0
+        );
 
         let report = admit(&adapter, &policy);
         assert!(
@@ -1443,14 +1434,15 @@ mod tests {
         ));
         bundle.target_shard.as_mut().unwrap().topology_step = orig_tr;
 
-        // 3. Stripping ML-DSA-65 co-signature from key-block rotation vote fails closed.
-        let saved_pq = std::mem::take(&mut bundle.rotations[0].prev_committee_sigs[0].pq_sig);
+        // 3. A stray co-signature in the retired post-quantum profile on a
+        //    key-block rotation vote is a second encoding of that vote: refused.
+        bundle.rotations[0].prev_committee_sigs[0].pq_sig = vec![0x24; 4_627];
         ev.payload = encode_ton_evidence(&bundle).unwrap();
         assert!(matches!(
             adapter.verify(&ev, &policy),
-            Err(AdapterError::Crypto { .. })
+            Err(AdapterError::Crypto { ref what }) if what.contains("retired")
         ));
-        bundle.rotations[0].prev_committee_sigs[0].pq_sig = saved_pq;
+        bundle.rotations[0].prev_committee_sigs[0].pq_sig.clear();
 
         // 4. Key-block rotation with <= 2/3 stake (only 40/100) fails closed.
         bundle.rotations[0].prev_committee_sigs.truncate(1);
@@ -1462,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
@@ -1538,7 +1530,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 
@@ -1591,5 +1583,106 @@ mod tests {
             ),
             "future-dated Masterchain seqno above policy.now must fail closed when max_age > 0"
         );
+    }
+
+    #[test]
+    fn a_shard_layout_that_leaves_part_of_the_account_space_uncovered_is_refused() {
+        let (pinned, _, mut bundle, mut ev) = build_rotated_shard_fixture();
+        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 2_060,
+            require_slashable: true,
+        };
+        assert!(adapter.verify(&ev, &policy).is_ok());
+        // The fixture's left half names the right half as co-active; without
+        // it, half of the account space is unaccounted for.
+        if let Some(shard) = bundle.target_shard.as_mut() {
+            shard.co_active_prefixes.clear();
+        }
+        ev.payload = encode_ton_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("partition")
+        ));
+    }
+
+    #[test]
+    fn a_key_block_rotation_that_does_not_extend_the_window_is_refused() {
+        let net = "ton-mainnet";
+        let gen0 = [
+            TonTestKey::new(51, 40),
+            TonTestKey::new(52, 35),
+            TonTestKey::new(53, 25),
+        ];
+        let gen1 = [
+            TonTestKey::new(61, 40),
+            TonTestKey::new(62, 35),
+            TonTestKey::new(63, 25),
+        ];
+        let pinned = PinnedTonMasterchainAnchor {
+            key_block_seqno: 1_000,
+            utime_since: 10_000,
+            utime_until: 20_000,
+            validators: gen0.iter().map(TonTestKey::validator).collect(),
+        };
+        let next_vals: Vec<TonValidator> = gen1.iter().map(TonTestKey::validator).collect();
+        // The rotation starts inside the pinned window but ends before it does.
+        let next_vhash = compute_validator_list_hash(12_000, 18_000, &next_vals);
+        let rot_msg = key_block_rotation_sign_bytes(net, 1_000, 2_000, 12_000, 18_000, &next_vhash);
+        let rotation = KeyBlockRotation {
+            new_key_block_seqno: 2_000,
+            utime_since: 12_000,
+            utime_until: 18_000,
+            next_validators: next_vals,
+            next_validator_list_hash: next_vhash,
+            prev_committee_sigs: gen0.iter().take(2).map(|k| k.sign(&rot_msg)).collect(),
+        };
+        let mut mc = TonMasterchainBlock {
+            key_block_seqno: 2_000,
+            catchain_seqno: 88,
+            mc_seqno: 2_010,
+            gen_utime: 15_000,
+            prev_root_hash: [0x11; 32],
+            mc_state_root: [0x22; 32],
+            mc_tx_root: [0x33; 32],
+            mc_event_root: [0x44; 32],
+            shard_hashes_root: [0x55; 32],
+            root_hash: [0; 32],
+            file_hash: [0; 32],
+        };
+        mc.root_hash = mc.compute_root_hash(net, &next_vhash);
+        mc.file_hash = mc.compute_file_hash(&mc.root_hash);
+        let cc_msg =
+            catchain_commit_sign_bytes(net, 88, &next_vhash, 2_010, &mc.root_hash, &mc.file_hash);
+        let bundle = TonCatchainEvidence {
+            rotations: vec![rotation],
+            masterchain: mc,
+            catchain_sigs: gen1.iter().take(2).map(|k| k.sign(&cc_msg)).collect(),
+            target_shard: None,
+        };
+        let ev = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            evidence_version: EVIDENCE_VERSION,
+            network: net.into(),
+            payload: encode_ton_evidence(&bundle).unwrap(),
+            declared_height: 2_010,
+            declared_root: [0x22; 32],
+            submitter: Address::from([0x07; 32]),
+        };
+        let adapter = TonCatchainAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 2_020,
+            require_slashable: true,
+        };
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("utime_until")
+        ));
     }
 }

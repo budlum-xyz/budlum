@@ -7,9 +7,10 @@
 //!
 //! A watch-only wallet holds no secret and derives no public key; it keeps the
 //! address list this wallet exports with [`WalletV3::address_list`].
-//! WIRING: unwired - the v3 wallet surface belongs to the custody path; in-tree readers land with it (the crate binary and SDK callers are not wired yet).
+//! The v3 wallet surface belongs to the custody path.
 
-use crate::crypto::key_derivation::{RootSecret, UserAccount, ENTROPY_LEN};
+use crate::crypto::auth_policy::DeviceRow;
+use crate::crypto::key_derivation::{PolicyAccount, RootSecret, ENTROPY_LEN};
 use crate::{entropy_to_mnemonic, mnemonic_to_entropy, normalize_mnemonic_nfkd, WalletError};
 use zeroize::Zeroizing;
 
@@ -57,6 +58,10 @@ impl WalletV3 {
     ///
     /// [`WalletError::InvalidEntropy`] unless the entropy is 32 bytes, or
     /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound.
+    ///
+    /// This constructor is exposed for wallet callers as the crate's
+    /// documented entry point: the crate-level example builds a wallet with
+    /// it.
     pub fn from_entropy(entropy: &[u8], password: &str) -> Result<Self, WalletError> {
         if entropy.len() != ENTROPY_LEN {
             return Err(WalletError::InvalidEntropy(entropy.len()));
@@ -122,14 +127,23 @@ impl WalletV3 {
         &self.mnemonic
     }
 
-    /// The keys and address of `(account, index)`.
+    /// The policy keys and Address V4 of `(account, index)` as device
+    /// `device` holds them, on the production device row, its signer resumed
+    /// at `next_leaf` (the counter the host keeps with the key file).
     ///
     /// # Errors
     ///
-    /// [`WalletError::InvalidSeed`] when a component cannot be derived.
-    pub fn account(&self, account: u32, index: u32) -> Result<UserAccount, WalletError> {
+    /// [`WalletError::InvalidSeed`] when a component cannot be derived or
+    /// `next_leaf` is past the device tree.
+    pub fn account(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        next_leaf: u32,
+    ) -> Result<PolicyAccount, WalletError> {
         self.root
-            .user_account(account, index)
+            .policy_account(account, index, device, DeviceRow::L5, next_leaf)
             .map_err(|_| WalletError::InvalidSeed)
     }
 
@@ -146,7 +160,7 @@ impl WalletV3 {
             return Err(WalletError::InvalidSeed);
         }
         (0..count)
-            .map(|index| self.account(account, index).map(|a| a.address))
+            .map(|index| self.account(account, index, 0, 0).map(|a| a.address))
             .collect()
     }
 }
@@ -166,8 +180,8 @@ mod tests {
         );
         let with_password = WalletV3::from_mnemonic(wallet.mnemonic(), "pw").unwrap();
         assert_ne!(
-            wallet.account(0, 0).unwrap().address,
-            with_password.account(0, 0).unwrap().address
+            wallet.account(0, 0, 0, 0).unwrap().address,
+            with_password.account(0, 0, 0, 0).unwrap().address
         );
     }
 
@@ -190,7 +204,9 @@ mod tests {
         let list = wallet.address_list(3, 3).unwrap();
         assert_eq!(list.len(), 3);
         assert_ne!(list[0], list[1]);
-        assert_eq!(list[1], wallet.account(3, 1).unwrap().address);
+        assert_eq!(list[1], wallet.account(3, 1, 0, 0).unwrap().address);
+        // A second device names the same address: it commits to device 0.
+        assert_eq!(list[1], wallet.account(3, 1, 1, 0).unwrap().address);
     }
 
     #[test]

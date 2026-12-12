@@ -29,6 +29,12 @@ pub const JSONRPC_OPERATOR_REQUIRED: i32 = -32001;
 pub const JSONRPC_LIMIT_EXCEEDED: i32 = -32005;
 /// JSON-RPC error code: Transaction rejected at mempool admission (`-32003`).
 pub const JSONRPC_TX_REJECTED: i32 = -32003;
+/// JSON-RPC 2.0 standard error code: Internal error.
+pub const JSONRPC_INTERNAL_ERROR: i32 = -32603;
+
+/// The wire text of a response that did not encode: a JSON-RPC internal error,
+/// written out by hand so producing it cannot fail in turn.
+const UNENCODABLE_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"the response does not encode"}}"#;
 
 /// Which listener may serve a Compatibility Lane RPC method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +214,13 @@ impl JsonRpcResponse {
                 message: message.into(),
             }),
         }
+    }
+
+    /// The response as wire text. One that does not encode goes out as an
+    /// internal error, not as an empty body a client could take for a reply.
+    #[must_use]
+    pub fn to_wire(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| String::from(UNENCODABLE_RESPONSE))
     }
 }
 

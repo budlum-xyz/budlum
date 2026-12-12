@@ -124,7 +124,7 @@ jobs:
   cosmwasm-endpoint:
     # Heavy battery: out of the pull-request path on purpose. See the note at
     # the top of the file.
-    name: CosmWasm settlement endpoint compiles
+    name: CosmWasm endpoint and wasm-ldf verifier
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -145,6 +145,20 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --manifest-path contracts/object-layer/cosmwasm/Cargo.toml --all-targets
+      # The wasm-ldf verifier against the node's own proofs, with the same
+      # BLS12-381 pairing (cosmwasm-crypto) a chain runs.
+      - name: Test the wasm-ldf verifier
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path contracts/object-layer/cosmwasm/Cargo.toml
+      # The verifier links the node's reference (budlum-types); it must
+      # build for the target a chain stores.
+      - name: Build the contract for wasm32
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          cargo build --manifest-path contracts/object-layer/cosmwasm/Cargo.toml \
+            --lib --release --target wasm32-unknown-unknown
       - name: The endpoint's interface has not drifted
         run: |
           set -euo pipefail
@@ -162,7 +176,7 @@ jobs:
   svm-endpoint:
     # Heavy battery: out of the pull-request path on purpose. See the note at
     # the top of the file.
-    name: SVM settlement endpoint compiles
+    name: SVM endpoint and its closed verifier
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -183,6 +197,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --manifest-path contracts/object-layer/svm/Cargo.toml --all-targets
+      - name: Test the closed SVM verifier
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path contracts/object-layer/svm/Cargo.toml
       - name: The endpoint's entry point is still the declared program entry
         run: |
           set -euo pipefail

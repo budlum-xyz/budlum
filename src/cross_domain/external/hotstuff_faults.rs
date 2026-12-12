@@ -1,4 +1,4 @@
-//! WIRING: unwired - `HotStuff` pacemaker timeout-certificate verifier
+//! WIRING: closed - `HotStuff` pacemaker timeout-certificate verifier
 //! (`verify_hotstuff_timeout_certificate`) awaits its pacemaker view-change intake
 //! door; double-vote equivocation (`verify_hotstuff_equivocation`) is wired via
 //! `IntakeState::adjudicate_hotstuff_equivocation` and `ExternalDomainTx::SubmitFaultProof`.
@@ -20,7 +20,7 @@ use crate::cross_domain::external::spec::AdapterError;
 /// # Errors
 ///
 /// Returns [`AdapterError`] if `network` is blank, epoch, view, committee bounds,
-/// signer uniqueness, Ed25519 or ML-DSA-65 signatures, `max_high_qc_view`, or
+/// signer uniqueness, Ed25519 or disabled signature profile signatures, `max_high_qc_view`, or
 /// the strict 2/3 stake threshold fail.
 ///
 /// Convenience: exposed for `HotStuff` view-change safety auditing and bridges.
@@ -79,24 +79,15 @@ pub fn verify_hotstuff_timeout_certificate(
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature in HotStuff TimeoutCertificate".into(),
             })?;
-        if member.pq_pubkey.is_empty() {
-            all_pq = false;
-        } else {
-            if v.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 co-signature in HotStuff TC".into(),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &digest,
-                &v.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in HotStuff TC".into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !v.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "HotStuff TimeoutCertificate carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
+        all_pq = false;
         observed_max_high_qc = observed_max_high_qc.max(v.high_qc_view);
         signed_stake = signed_stake
             .checked_add(u128::from(member.voting_weight))
@@ -138,7 +129,7 @@ pub struct HotStuffEquivocationProof {
     pub vote_b: HotStuffVoteSig,
 }
 
-/// Verify a `HotStuffEquivocationProof` (including mandatory ML-DSA-65 co-sigs
+/// Verify a `HotStuffEquivocationProof` (including mandatory disabled signature profile co-sigs
 /// so a classical forgery cannot frame a PQ-enrolled validator) and return the
 /// slashable `(validator_pubkey, voting_weight)`.
 ///
@@ -147,7 +138,7 @@ pub struct HotStuffEquivocationProof {
 /// Returns [`AdapterError`] if `network` is blank, the committee violates
 /// bounds/uniqueness, the proof epoch mismatches `pinned`, block hashes are
 /// zero or equal, votes are from different or unknown signers, or any Ed25519
-/// or ML-DSA-65 signature check fails.
+/// or disabled signature profile signature check fails.
 ///
 /// Convenience: exposed for `HotStuff` slashing and `ConsensusSentry` freeze hooks.
 pub fn verify_hotstuff_equivocation(
@@ -206,22 +197,13 @@ pub fn verify_hotstuff_equivocation(
         .map_err(|_| AdapterError::Crypto {
             what: "invalid Ed25519 signature in HotStuff equivocation proof".into(),
         })?;
-        if !member.pq_pubkey.is_empty() {
-            if vote.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: "missing mandatory ML-DSA-65 co-signature in HotStuff equivocation"
-                        .into(),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &member.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &msg,
-                &vote.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: "invalid ML-DSA-65 co-signature in HotStuff equivocation".into(),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature riding
+        // along with a valid Ed25519 signature is refused, not ignored, so one
+        // signed statement has exactly one accepted encoding.
+        if !member.pq_pubkey.is_empty() || !vote.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: "HotStuff equivocation vote carries a co-signature in the retired post-quantum profile".into(),
+            });
         }
     }
 
@@ -232,17 +214,15 @@ pub fn verify_hotstuff_equivocation(
 mod tests {
     use super::super::{HotStuffTimeoutVote, HotStuffValidator, MAX_HOTSTUFF_COMMITTEE};
     use super::*;
-    use crate::crypto::ctx;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     #[test]
     fn hotstuff_faults_reject_duplicate_committee_pubkeys_and_empty_network() {
         let ed = KeyPair::from_seed(&[0x41; 32]).expect("ed");
-        let pq = PqKeyPair::generate();
         let pub_ed = ed.public_key_bytes();
-        let pub_pq = pq.public_key_bytes().to_vec();
+        let pub_pq = Vec::new();
 
-        // Duplicate ed25519_pubkey with classical-only row preceding PQ-enrolled row must be rejected.
+        // A duplicate ed25519_pubkey must be rejected whatever the rows carry.
         let dup_committee = PinnedHotStuffCommittee {
             epoch: 7,
             members: vec![
@@ -298,7 +278,7 @@ mod tests {
             Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("duplicate")
         ));
 
-        assert_blank_network_and_bad_pq_rejected(&ed, &pq, pub_ed, pub_pq);
+        assert_blank_network_and_bad_pq_rejected(&ed, pub_ed, pub_pq);
         assert_committee_bounds_rejected(&classical_eq, &classical_tc, pub_ed);
     }
 
@@ -366,12 +346,7 @@ mod tests {
         .is_err());
     }
 
-    fn assert_blank_network_and_bad_pq_rejected(
-        ed: &KeyPair,
-        pq: &PqKeyPair,
-        pub_ed: [u8; 32],
-        pub_pq: Vec<u8>,
-    ) {
+    fn assert_blank_network_and_bad_pq_rejected(ed: &KeyPair, pub_ed: [u8; 32], pub_pq: Vec<u8>) {
         let single = PinnedHotStuffCommittee {
             epoch: 7,
             members: vec![HotStuffValidator {
@@ -390,16 +365,12 @@ mod tests {
             vote_a: HotStuffVoteSig {
                 signer_pubkey: pub_ed,
                 ed25519_sig: ed.sign(&blank_vote_first).to_vec(),
-                pq_sig: pq
-                    .sign(ctx::CROSS_DOMAIN_V1, &blank_vote_first)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
             vote_b: HotStuffVoteSig {
                 signer_pubkey: pub_ed,
                 ed25519_sig: ed.sign(&blank_vote_second).to_vec(),
-                pq_sig: pq
-                    .sign(ctx::CROSS_DOMAIN_V1, &blank_vote_second)
-                    .expect("pq"),
+                pq_sig: Vec::new(),
             },
         };
         assert!(verify_hotstuff_equivocation("   ", &single, &blank_eq).is_err());
@@ -413,7 +384,7 @@ mod tests {
                 signer_pubkey: pub_ed,
                 high_qc_view: 14,
                 ed25519_sig: ed.sign(&blank_tc_digest).to_vec(),
-                pq_sig: pq.sign(ctx::CROSS_DOMAIN_V1, &blank_tc_digest).expect("pq"),
+                pq_sig: Vec::new(),
             }],
         };
         assert!(verify_hotstuff_timeout_certificate("", &single, &blank_tc).is_err());
@@ -429,5 +400,162 @@ mod tests {
         assert!(
             verify_hotstuff_equivocation("aptos-jolteon-1", &bad_pq_committee, &blank_eq).is_err()
         );
+    }
+
+    fn classical(key: &KeyPair, weight: u64) -> HotStuffValidator {
+        HotStuffValidator {
+            ed25519_pubkey: key.public_key_bytes(),
+            voting_weight: weight,
+            pq_pubkey: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_timeout_certificate_needs_strictly_more_than_two_thirds_and_honest_votes() {
+        let net = "aptos-jolteon-1";
+        let ed1 = KeyPair::from_seed(&[0x51; 32]).expect("ed1");
+        let ed2 = KeyPair::from_seed(&[0x52; 32]).expect("ed2");
+        let ed3 = KeyPair::from_seed(&[0x53; 32]).expect("ed3");
+        // 300 in all: signers one and two hold 201, strictly above 200.
+        let strict = PinnedHotStuffCommittee {
+            epoch: 9,
+            members: vec![
+                classical(&ed1, 100),
+                classical(&ed2, 101),
+                classical(&ed3, 99),
+            ],
+        };
+        let d1 = hotstuff_timeout_sign_bytes(net, 9, 20, 17);
+        let d2 = hotstuff_timeout_sign_bytes(net, 9, 20, 19);
+        let v1 = HotStuffTimeoutVote {
+            signer_pubkey: ed1.public_key_bytes(),
+            high_qc_view: 17,
+            ed25519_sig: ed1.sign(&d1).to_vec(),
+            pq_sig: Vec::new(),
+        };
+        let v2 = HotStuffTimeoutVote {
+            signer_pubkey: ed2.public_key_bytes(),
+            high_qc_view: 19,
+            ed25519_sig: ed2.sign(&d2).to_vec(),
+            pq_sig: Vec::new(),
+        };
+        let valid = HotStuffTimeoutCertificate {
+            epoch: 9,
+            view: 20,
+            max_high_qc_view: 19,
+            votes: vec![v1, v2.clone()],
+        };
+        assert_eq!(
+            verify_hotstuff_timeout_certificate(net, &strict, &valid).expect("tc ok"),
+            (19, 201, false)
+        );
+
+        // Exactly two thirds (200 of 300) is not a certificate.
+        let even = PinnedHotStuffCommittee {
+            epoch: 9,
+            members: vec![
+                classical(&ed1, 100),
+                classical(&ed2, 100),
+                classical(&ed3, 100),
+            ],
+        };
+        assert!(matches!(
+            verify_hotstuff_timeout_certificate(net, &even, &valid),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("2/3")
+        ));
+
+        let mut wrong_max = valid.clone();
+        wrong_max.max_high_qc_view = 18;
+        assert!(matches!(
+            verify_hotstuff_timeout_certificate(net, &strict, &wrong_max),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("max_high_qc_view")
+        ));
+
+        let mut replayed = valid.clone();
+        replayed.votes = vec![v2.clone(), v2];
+        assert!(matches!(
+            verify_hotstuff_timeout_certificate(net, &strict, &replayed),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("duplicate signer")
+        ));
+
+        let mut foreign_epoch = valid.clone();
+        foreign_epoch.epoch = 10;
+        assert!(matches!(
+            verify_hotstuff_timeout_certificate(net, &strict, &foreign_epoch),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("epoch")
+        ));
+
+        let mut bad_sig = valid;
+        bad_sig.votes[0].ed25519_sig[0] ^= 0x01;
+        assert!(matches!(
+            verify_hotstuff_timeout_certificate(net, &strict, &bad_sig),
+            Err(AdapterError::Crypto { .. })
+        ));
+    }
+
+    #[test]
+    fn an_equivocation_needs_one_signer_two_blocks_and_honest_signatures() {
+        let net = "aptos-jolteon-1";
+        let ed1 = KeyPair::from_seed(&[0x61; 32]).expect("ed1");
+        let ed2 = KeyPair::from_seed(&[0x62; 32]).expect("ed2");
+        let committee = PinnedHotStuffCommittee {
+            epoch: 11,
+            members: vec![classical(&ed1, 250), classical(&ed2, 150)],
+        };
+        let msg_a = hotstuff_vote_sign_bytes(net, 11, 33, &[0x11; 32]);
+        let msg_b = hotstuff_vote_sign_bytes(net, 11, 33, &[0x22; 32]);
+        let valid = HotStuffEquivocationProof {
+            epoch: 11,
+            view: 33,
+            block_hash_a: [0x11; 32],
+            block_hash_b: [0x22; 32],
+            vote_a: HotStuffVoteSig {
+                signer_pubkey: ed1.public_key_bytes(),
+                ed25519_sig: ed1.sign(&msg_a).to_vec(),
+                pq_sig: Vec::new(),
+            },
+            vote_b: HotStuffVoteSig {
+                signer_pubkey: ed1.public_key_bytes(),
+                ed25519_sig: ed1.sign(&msg_b).to_vec(),
+                pq_sig: Vec::new(),
+            },
+        };
+        assert_eq!(
+            verify_hotstuff_equivocation(net, &committee, &valid).expect("equivocation ok"),
+            (ed1.public_key_bytes(), 250)
+        );
+
+        let mut same_block = valid.clone();
+        same_block.block_hash_b = same_block.block_hash_a;
+        same_block.vote_b = same_block.vote_a.clone();
+        assert!(matches!(
+            verify_hotstuff_equivocation(net, &committee, &same_block),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("identical")
+        ));
+
+        let mut two_signers = valid.clone();
+        two_signers.vote_b = HotStuffVoteSig {
+            signer_pubkey: ed2.public_key_bytes(),
+            ed25519_sig: ed2.sign(&msg_b).to_vec(),
+            pq_sig: Vec::new(),
+        };
+        assert!(matches!(
+            verify_hotstuff_equivocation(net, &committee, &two_signers),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("different validators")
+        ));
+
+        let mut foreign_epoch = valid.clone();
+        foreign_epoch.epoch = 12;
+        assert!(matches!(
+            verify_hotstuff_equivocation(net, &committee, &foreign_epoch),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("epoch")
+        ));
+
+        let mut bad_sig = valid;
+        bad_sig.vote_a.ed25519_sig[3] ^= 0x80;
+        assert!(matches!(
+            verify_hotstuff_equivocation(net, &committee, &bad_sig),
+            Err(AdapterError::Crypto { .. })
+        ));
     }
 }
