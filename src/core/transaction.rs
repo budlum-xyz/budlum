@@ -2253,20 +2253,50 @@ mod tests {
 
     #[test]
     fn auth_policy_encoding_is_its_bincode() {
-        use crate::account_abstraction::auth_policy::{AuthPolicyTx, PolicyChange};
-        for removed in [[0u8; 32], [4; 32]] {
-            let tx = AuthPolicyTx {
-                account: test_addr_from_byte(9),
-                opening: None,
-                change: PolicyChange::RemoveDevice(removed),
-                root_key: vec![5; 40],
-                root_signature: vec![6; 70],
-            };
-            let mut out = Vec::new();
-            encode_auth_policy_tx(&tx, &mut out);
-            let mut want = Vec::new();
-            put_bytes(&mut want, &bincode::serialize(&tx).unwrap());
-            assert_eq!(out, want);
+        use crate::account_abstraction::auth_policy::{
+            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+        };
+        let device = DeviceRecord {
+            row: 3,
+            root: [7; 32],
+        };
+        let openings = [
+            None,
+            Some(PolicyOpening {
+                ed25519: [1; 32],
+                ml_dsa_87_digest: [2; 32],
+                first_device: device,
+            }),
+        ];
+        let changes = [
+            PolicyChange::AddDevice(device),
+            PolicyChange::RemoveDevice([0; 32]),
+            PolicyChange::RemoveDevice([4; 32]),
+            PolicyChange::ReplaceKeys {
+                ed25519: [8; 32],
+                ml_dsa_87_digest: [9; 32],
+            },
+            PolicyChange::ReplaceRoot {
+                root_digest: [10; 32],
+            },
+        ];
+        for opening in &openings {
+            for change in &changes {
+                for (root_key, root_signature) in [(vec![], vec![]), (vec![5; 40], vec![6; 70])] {
+                    let tx = AuthPolicyTx {
+                        account: test_addr_from_byte(9),
+                        opening: opening.clone(),
+                        change: change.clone(),
+                        root_key,
+                        root_signature,
+                    };
+                    let mut out = Vec::new();
+                    encode_auth_policy_tx(&tx, &mut out);
+                    let mut want = Vec::new();
+                    put_bytes(&mut want, &bincode::serialize(&tx).unwrap());
+                    assert_eq!(out, want, "{tx:?}");
+                }
+            }
         }
     }
 
@@ -2542,16 +2572,30 @@ mod tests {
 // Canonical signing helpers. All variable-sized values carry a u64 LE
 // Length; enum and Option values have explicit tags.
 /// An `AuthPolicy` payload: the canonical bincode bytes of the whole record,
-/// length-prefixed. bincode writes a struct as its fields in order, so the
-/// bytes are built field by field and every field is visibly signed;
-/// `auth_policy_encoding_is_its_bincode` holds the equality.
+/// length-prefixed. The bytes are written here field by field in bincode's
+/// layout (a string and a byte vector as a `u64` length and the bytes, an
+/// option as a `0`/`1` tag, an enum as its `u32` variant index, an array as
+/// its bytes), so every field is visibly signed and no encoder can fail on
+/// the signing path; `auth_policy_encoding_is_its_bincode` holds the
+/// equality for every variant. The fields went through `bincode::serialize`
+/// with an empty `Vec` on failure: two payloads that failed would have
+/// signed alike.
 fn encode_auth_policy_tx(
     policy_tx: &crate::account_abstraction::auth_policy::AuthPolicyTx,
     out: &mut Vec<u8>,
 ) {
+    use crate::account_abstraction::auth_policy::{
+        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+    };
+    fn device(record: &DeviceRecord, body: &mut Vec<u8>) {
+        let DeviceRecord { row, root } = record;
+        put_u8(body, *row);
+        put_fixed(body, root);
+    }
     // Naming every field makes a new one a compile error here until someone
-    // decides how it is signed.
-    let crate::account_abstraction::auth_policy::AuthPolicyTx {
+    // decides how it is signed. Each is then read as `policy_tx.<field>`, so
+    // the preimage names it where the signed-fields gate reads.
+    let AuthPolicyTx {
         account: _,
         opening: _,
         change: _,
@@ -2559,18 +2603,45 @@ fn encode_auth_policy_tx(
         root_signature: _,
     } = policy_tx;
     let mut body = Vec::new();
-    for part in [
-        bincode::serialize(&policy_tx.account),
-        bincode::serialize(&policy_tx.opening),
-        bincode::serialize(&policy_tx.change),
-        bincode::serialize(&policy_tx.root_key),
-        bincode::serialize(&policy_tx.root_signature),
-    ] {
-        // Bincode cannot fail on these derived field types (no custom
-        // serializer, no unsized sequence); the fallback only keeps a panic
-        // off the signing path.
-        body.extend(part.unwrap_or_default());
+    // `Address` serializes as its lowercase hex string.
+    put_string(&mut body, &policy_tx.account.to_hex());
+    match &policy_tx.opening {
+        None => put_u8(&mut body, 0),
+        Some(PolicyOpening {
+            ed25519,
+            ml_dsa_87_digest,
+            first_device,
+        }) => {
+            put_u8(&mut body, 1);
+            put_fixed(&mut body, ed25519);
+            put_fixed(&mut body, ml_dsa_87_digest);
+            device(first_device, &mut body);
+        }
     }
+    match &policy_tx.change {
+        PolicyChange::AddDevice(record) => {
+            put_u32(&mut body, 0);
+            device(record, &mut body);
+        }
+        PolicyChange::RemoveDevice(digest) => {
+            put_u32(&mut body, 1);
+            put_fixed(&mut body, digest);
+        }
+        PolicyChange::ReplaceKeys {
+            ed25519,
+            ml_dsa_87_digest,
+        } => {
+            put_u32(&mut body, 2);
+            put_fixed(&mut body, ed25519);
+            put_fixed(&mut body, ml_dsa_87_digest);
+        }
+        PolicyChange::ReplaceRoot { root_digest } => {
+            put_u32(&mut body, 3);
+            put_fixed(&mut body, root_digest);
+        }
+    }
+    put_bytes(&mut body, &policy_tx.root_key);
+    put_bytes(&mut body, &policy_tx.root_signature);
     put_bytes(out, &body);
 }
 
