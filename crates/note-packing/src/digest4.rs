@@ -71,14 +71,22 @@ impl Digest4 {
         self.0
     }
 
-    /// True when the upper three limbs are all zero (the legacy V1 64-bit shape
-    /// refused by `no_64bit_commitments` on V2 paths unless the whole digest is
-    /// zero).
+    /// True when exactly one limb is non-zero: a 64-bit value padded to a full
+    /// digest, in whichever lane it sits (the legacy V1 shape put it in the
+    /// first; a shifted copy must not slip past the V2 gates).
     ///
     /// WIRING: exposed for V2 commitment gates that reject 64-bit truncated digests.
     #[must_use]
     pub const fn is_single_limb_truncated(&self) -> bool {
-        self.0[0] != 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+        let mut nonzero = 0u8;
+        let mut i = 0;
+        while i < 4 {
+            if self.0[i] != 0 {
+                nonzero += 1;
+            }
+            i += 1;
+        }
+        nonzero == 1
     }
 
     /// Pack the four canonical limbs into 32 little-endian bytes (`NoteHash`).
@@ -166,9 +174,14 @@ impl HashTaggedCommitment {
         let hash = CommitmentHash::from_byte(raw[0])?;
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&raw[1..]);
-        // Refuse both all-zero commitments and 64-bit single-limb zero-padded
-        // commitments (`digest[8..32] == 0`) regardless of the hash tag.
-        if digest[8..].iter().all(|&b| b == 0) {
+        // Refuse an all-zero commitment and a 64-bit commitment padded to
+        // 32 bytes in any lane, not only the first, under every hash tag: a
+        // digest with fewer than two non-zero lanes carries at most 64 bits.
+        let nonzero_lanes = digest
+            .chunks_exact(8)
+            .filter(|lane| lane.iter().any(|&b| b != 0))
+            .count();
+        if nonzero_lanes < 2 {
             return None;
         }
         if matches!(hash, CommitmentHash::PoseidonG12V1) {
