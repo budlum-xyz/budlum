@@ -1012,9 +1012,13 @@ impl Backend<'_> {
     /// seller list is public genesis input that is hashed, so the address has
     /// to exist before `bud genesis assemble` runs. A key created later could
     /// never be a seller of the chain it signs for.
+    ///
+    /// In the compose stack they live on the RPC container's own volume, not
+    /// the read-only ceremony mount: every send advances the leaf counter in
+    /// the key file before it signs.
     fn wallet_path(&self, name: &str) -> String {
         match self {
-            Self::Compose { .. } => format!("/home/budlum/ceremony/{name}.key"),
+            Self::Compose { .. } => format!("/home/budlum/data/wallets/{name}.key"),
             Self::Local { stack, .. } => stack
                 .ceremony_dir
                 .join(format!("{name}.key"))
