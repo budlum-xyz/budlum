@@ -710,6 +710,7 @@ impl PermissionlessRegistry {
         }
         let key = (role, account);
         let unbonding_epochs = self.params.unbonding_epochs;
+        let min_stake = self.params.min_stake;
         match self.registrations.get_mut(&key) {
             Some(reg) => {
                 if matches!(
@@ -731,6 +732,16 @@ impl PermissionlessRegistry {
                             release_epoch: current_epoch.saturating_add(unbonding_epochs),
                         };
                     }
+                } else if total_stake < min_stake {
+                    // Below the floor a member can neither stay Active nor
+                    // come back from Unbonding: registration demands the
+                    // floor, and a partial unstake must not keep the role.
+                    reg.stake = total_stake;
+                    if matches!(reg.status, MemberStatus::Active) {
+                        reg.status = MemberStatus::Unbonding {
+                            release_epoch: current_epoch.saturating_add(unbonding_epochs),
+                        };
+                    }
                 } else {
                     reg.stake = total_stake;
                     if matches!(reg.status, MemberStatus::Unbonding { .. }) {
@@ -739,7 +750,7 @@ impl PermissionlessRegistry {
                 }
             }
             None => {
-                if total_stake >= self.params.min_stake {
+                if total_stake >= min_stake {
                     self.registrations.insert(
                         key,
                         Registration {
@@ -1302,6 +1313,9 @@ impl PermissionlessRegistry {
         validator: Address,
         amount: u64,
     ) -> Result<(), String> {
+        if delegator == Address::zero() || validator == Address::zero() {
+            return Err("delegator and validator addresses must be non-zero".into());
+        }
         if amount == 0 {
             return Err("delegation amount must be non-zero".into());
         }
@@ -1384,8 +1398,18 @@ impl PermissionlessRegistry {
         let source = self
             .delegation_slot(delegator, from)
             .map_err(|_| "no active delegation to redelegate from".to_string())?;
-        if self.delegations[source].amount < amount {
+        let source_amount = self.delegations[source].amount;
+        if source_amount < amount {
             return Err("redelegation exceeds the active position".into());
+        }
+        // A partial move may not strand a position under the floor that
+        // creating one requires.
+        let remainder = source_amount - amount;
+        let floor = self.params.min_delegation_amount;
+        if remainder > 0 && remainder < floor {
+            return Err(format!(
+                "redelegation remainder {remainder} must be 0 or at least {floor} base units"
+            ));
         }
         match self.delegation_slot(delegator, to) {
             Ok(index) => {
@@ -1646,6 +1670,13 @@ impl PermissionlessRegistry {
         if available < amount {
             return Err(format!(
                 "delegation unbond exceeds position: requested {amount}, available {available}"
+            ));
+        }
+        let remainder = available - amount;
+        let floor = self.params.min_delegation_amount;
+        if remainder > 0 && remainder < floor {
+            return Err(format!(
+                "delegation unbond remainder {remainder} must be 0 or at least {floor} base units"
             ));
         }
         let release_epoch = current_epoch.saturating_add(self.params.delegation_unbonding_epochs);

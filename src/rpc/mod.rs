@@ -10,4 +10,4 @@ pub mod tests;
 pub mod tls;
 
 pub use api::BudlumApiServer;
-pub use server::{RpcMode, RpcSecurityConfig, RpcServer};
+pub use server::{rate_limit_bucket_key, RpcMode, RpcSecurityConfig, RpcServer};

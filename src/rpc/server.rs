@@ -356,8 +356,10 @@ const MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 16;
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) collapse to their underlying
 /// IPv4 address so dual-stack callers cannot claim a second bucket, and global
 /// IPv6 addresses collapse to their `/64` routing prefix so rotating host
-/// suffixes within one standard allocation share a single quota.
-fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
+/// suffixes within one standard allocation share a single quota. The faucet
+/// and the indexer key their per-client limits on the same value.
+#[must_use]
+pub fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {

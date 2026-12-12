@@ -52,7 +52,7 @@ fn keyfile_seal_open_round_trip() {
 #[test]
 fn keyfile_wrong_password_fails() {
     let entropy = generate_entropy();
-    let keyfile = KeyFile::seal(&entropy, "correct", 1_000).expect("seal");
+    let keyfile = KeyFile::seal(&entropy, "correct-password", 1_000).expect("seal");
     assert!(keyfile.open("wrong").is_err());
 }
 

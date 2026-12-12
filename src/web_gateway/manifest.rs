@@ -92,11 +92,14 @@ fn contains_encoded_traversal_or_nul(path: &str) -> bool {
             [b'%', a, b]
                 if matches!(
                     &[a.to_ascii_lowercase(), b.to_ascii_lowercase()],
-                    b"2e" | b"2f" | b"5c" | b"00"
+                    b"2e" | b"2f" | b"5c" | b"00" | b"25"
                 )
         )
     })
 }
+
+/// The longest route path a manifest lookup considers.
+const MAX_ROUTE_PATH_BYTES: usize = 1_024;
 
 /// Check a request path before it is used to look anything up.
 ///
@@ -107,8 +110,10 @@ fn contains_encoded_traversal_or_nul(path: &str) -> bool {
 /// been stripped by the caller.
 fn is_well_formed_path(path: &str) -> bool {
     if !path.starts_with('/')
-        || path.contains('\0')
-        || path.contains('\\')
+        || path.len() > MAX_ROUTE_PATH_BYTES
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'\\' || b == b'?' || b == b'#')
         || contains_encoded_traversal_or_nul(path)
     {
         return false;
@@ -165,7 +170,10 @@ impl SiteManifest {
             return Err(RouteError::Malformed);
         }
         let lookup = if path == "/" {
-            self.index.as_str()
+            if !is_well_formed_path(&self.index) || self.index == "/" {
+                return Err(RouteError::Malformed);
+            }
+            self.index.strip_suffix('/').unwrap_or(self.index.as_str())
         } else {
             path.strip_suffix('/').unwrap_or(path)
         };

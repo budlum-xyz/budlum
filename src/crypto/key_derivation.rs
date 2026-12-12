@@ -68,6 +68,9 @@ pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 /// The tag of a device's BPQS seed.
 const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
 
+/// The longest passphrase [`RootSecret::derive`] accepts, in bytes.
+pub const MAX_PASSPHRASE_BYTES: usize = 1_024;
+
 /// Why a derivation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -78,6 +81,9 @@ pub enum KdfError {
     Pq(PqError),
     /// A policy key failed.
     Policy(PolicyError),
+    /// The passphrase holds a NUL byte or is longer than
+    /// [`MAX_PASSPHRASE_BYTES`].
+    Passphrase,
 }
 
 impl core::fmt::Display for KdfError {
@@ -88,6 +94,10 @@ impl core::fmt::Display for KdfError {
             }
             Self::Pq(e) => write!(f, "{e}"),
             Self::Policy(e) => write!(f, "{e}"),
+            Self::Passphrase => write!(
+                f,
+                "the passphrase must hold no NUL byte and at most {MAX_PASSPHRASE_BYTES} bytes"
+            ),
         }
     }
 }
@@ -127,6 +137,12 @@ impl RootSecret {
     pub fn derive(entropy: &[u8], password: &str) -> Result<Self, KdfError> {
         if entropy.len() != ENTROPY_LEN {
             return Err(KdfError::EntropyLength(entropy.len()));
+        }
+        // A NUL byte truncates the passphrase at any C or FFI boundary, so a
+        // wallet on the other side would derive a different root; and the
+        // bound stops NFKD expansion of an arbitrarily long input.
+        if password.len() > MAX_PASSPHRASE_BYTES || password.contains('\0') {
+            return Err(KdfError::Passphrase);
         }
         let normalized: Zeroizing<String> = Zeroizing::new(password.nfkd().collect());
         Ok(Self(shake::<ROOT_LEN>(&[
@@ -361,5 +377,20 @@ mod tests {
         assert_ne!(second.signer.keys().opening_address(), second.address);
         let other = r.policy_account(0, 1, 0, DeviceRow::TestFast, 0).unwrap();
         assert_ne!(other.address, first.address);
+    }
+
+    #[test]
+    fn a_nul_or_oversized_passphrase_is_refused() {
+        assert_eq!(
+            RootSecret::derive(&[0x42; 32], "pass\0word").err(),
+            Some(KdfError::Passphrase)
+        );
+        let huge = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
+        assert_eq!(
+            RootSecret::derive(&[0x42; 32], &huge).err(),
+            Some(KdfError::Passphrase)
+        );
+        let longest = "a".repeat(MAX_PASSPHRASE_BYTES);
+        assert!(RootSecret::derive(&[0x42; 32], &longest).is_ok());
     }
 }

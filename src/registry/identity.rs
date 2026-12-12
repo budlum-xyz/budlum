@@ -245,6 +245,11 @@ impl IdentityRecord {
     ///
     /// First structural violation found.
     pub fn validate(&self) -> Result<(), IdentityError> {
+        if self.subject == Address::zero() {
+            return Err(IdentityError::BadApproval(
+                "identity subject address cannot be zero".into(),
+            ));
+        }
         if self.methods.is_empty() {
             return Err(IdentityError::NoMethods {
                 did: did_of(&self.subject),
@@ -282,6 +287,11 @@ impl IdentityRecord {
             }
         }
         for (i, guardian) in self.guardians.iter().enumerate() {
+            if *guardian == Address::zero() {
+                return Err(IdentityError::BadApproval(
+                    "guardian address cannot be zero".into(),
+                ));
+            }
             if guardian == &self.subject {
                 return Err(IdentityError::SubjectIsOwnGuardian {
                     did: did_of(&self.subject),
@@ -386,6 +396,11 @@ impl CredentialCommitment {
     /// committing to nothing (a root over an empty list is a constant, and a
     /// constant root means every such credential "matches" every other).
     pub fn validate(&self) -> Result<(), IdentityError> {
+        if self.issuer == Address::zero() || self.subject == Address::zero() {
+            return Err(IdentityError::BadApproval(
+                "credential issuer and subject addresses cannot be zero".into(),
+            ));
+        }
         if self.fields.len() > MAX_CREDENTIAL_FIELDS {
             return Err(IdentityError::TooMany {
                 did: did_of(&self.subject),
@@ -907,6 +922,7 @@ impl IdentityRegistry {
         self.records.is_empty()
             && self.credentials.is_empty()
             && self.revoked.is_empty()
+            && self.retired.is_empty()
             && self.bindings.is_empty()
     }
 
@@ -3599,5 +3615,34 @@ mod tests {
                 .is_some(),
             "original key must remain live after refused all-zero recovery"
         );
+    }
+
+    #[test]
+    fn a_zero_subject_guardian_or_key_is_refused() {
+        let key = VerificationMethod::new([0x11; 32], MethodKind::AccountPolicy);
+        let one = Address::from([1u8; 32]);
+        let two = Address::from([2u8; 32]);
+        assert!(IdentityRecord::new(Address::zero(), vec![key.clone()], vec![two], 1).is_err());
+        assert!(IdentityRecord::new(one, vec![key], vec![Address::zero()], 1).is_err());
+        assert!(IdentityRecord::new(
+            one,
+            vec![VerificationMethod::new(
+                [0u8; 32],
+                MethodKind::AccountPolicy
+            )],
+            vec![two],
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_registry_holding_only_retired_subjects_is_not_empty() {
+        let mut reg = IdentityRegistry::new();
+        let empty_root = reg.root();
+        assert!(reg.is_empty());
+        reg.retired.insert(Address::from([0x77u8; 32]));
+        assert_ne!(reg.root(), empty_root);
+        assert!(!reg.is_empty(), "emptiness must agree with the root");
     }
 }

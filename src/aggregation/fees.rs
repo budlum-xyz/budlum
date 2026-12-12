@@ -60,9 +60,18 @@ fn payout(params: &AggParams, frame: &ClaimFrame, paid: &[u64]) -> FeePayout {
         let (own, tail) = rest.split_at(count.min(rest.len()));
         rest = tail;
         let total = own.iter().fold(0u64, |acc, fee| acc.saturating_add(*fee));
-        let (aggregator, producer) = split_segment_fees(params, total);
-        out.aggregators.push((segment.aggregator, aggregator));
-        out.producer = out.producer.saturating_add(producer);
+        if segment.aggregator == Address::zero() {
+            out.aggregators.push((Address::zero(), 0));
+            out.producer = out.producer.saturating_add(total);
+        } else {
+            let (aggregator, producer) = split_segment_fees(params, total);
+            out.aggregators.push((segment.aggregator, aggregator));
+            out.producer = out.producer.saturating_add(producer);
+        }
+    }
+    if !rest.is_empty() {
+        let tail_total = rest.iter().fold(0u64, |acc, fee| acc.saturating_add(*fee));
+        out.producer = out.producer.saturating_add(tail_total);
     }
     out
 }
@@ -122,5 +131,64 @@ pub fn settle(
         charged,
         failed,
         payout: payout(params, frame, &paid),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggregation::agg_key::AGGREGATOR_PUBLIC_KEY_LEN;
+    use crate::aggregation::frame::{Segment, SegmentAttestation};
+
+    fn segment(aggregator: Address, count: u32) -> Segment {
+        Segment {
+            claims_root: [1u8; 32],
+            count,
+            aggregator,
+            attestation: SegmentAttestation {
+                public_key: [0u8; AGGREGATOR_PUBLIC_KEY_LEN],
+                signature: Vec::new(),
+            },
+        }
+    }
+
+    fn frame(segments: Vec<Segment>) -> ClaimFrame {
+        ClaimFrame {
+            segments,
+            shape: Vec::new(),
+            claims: Vec::new(),
+            proof: Vec::new(),
+        }
+    }
+
+    fn paid_out(payout: &FeePayout) -> u64 {
+        payout
+            .aggregators
+            .iter()
+            .fold(payout.producer, |acc, (_, fee)| acc + fee)
+    }
+
+    /// Every charged fee is paid to someone: fees past the last segment go
+    /// to the producer, and a segment with no aggregator address earns the
+    /// producer its whole share instead of crediting the zero address.
+    #[test]
+    fn every_charged_fee_is_paid_and_never_to_the_zero_address() {
+        let params = AggParams::default();
+        let named = Address::from([7u8; 32]);
+        let paid = [100u64, 200, 300, 400];
+
+        let short = payout(&params, &frame(vec![segment(named, 2)]), &paid);
+        assert_eq!(paid_out(&short), 1_000);
+
+        let anonymous = payout(
+            &params,
+            &frame(vec![segment(Address::zero(), 2), segment(named, 2)]),
+            &paid,
+        );
+        assert_eq!(paid_out(&anonymous), 1_000);
+        assert!(anonymous
+            .aggregators
+            .iter()
+            .all(|(who, fee)| *who != Address::zero() || *fee == 0));
     }
 }
