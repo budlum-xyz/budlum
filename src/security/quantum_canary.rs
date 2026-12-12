@@ -95,11 +95,11 @@ pub enum CanaryId {
 pub enum AlarmLevel {
     /// No classical curve has fallen.
     Clear,
-    /// Kiragi: a 192-bit curve fell. Profiles warn; classical messages wait.
+    /// A 192-bit curve fell. Profiles warn; classical messages wait.
     Watch,
-    /// Don: a 224-bit curve fell. Classical-backed domains take no new messages.
+    /// A 224-bit curve fell. Classical-backed domains take no new messages.
     Restrict,
-    /// Zemheri: a 256-bit curve fell. Classical-backed domains are isolated and
+    /// A 256-bit curve fell. Classical-backed domains are isolated and
     /// the BLS half drops out of finality.
     Isolate,
 }
@@ -107,9 +107,9 @@ pub enum AlarmLevel {
 /// Breaks that are not a curve falling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlarmKind {
-    /// The ML-DSA family is broken (Kafes).
+    /// The ML-DSA family is broken.
     LatticeBreak,
-    /// The SLH-DSA family is broken (Hash-Imza).
+    /// The SLH-DSA family is broken.
     HashSigBreak,
     /// A SHAKE/Keccak family hash collides: SHA3-256 or Keccak-256 (Hash).
     /// The lane A hash signature and SLH-DSA-SHAKE rest on this family.
@@ -553,25 +553,25 @@ pub enum CanaryError {
 }
 
 impl AlarmLevel {
-    /// The wire name of the level, with alarm names.
+    /// The wire name of the level.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Clear => "clear",
-            Self::Watch => "watch (kiragi)",
-            Self::Restrict => "restrict (don)",
-            Self::Isolate => "isolate (zemheri)",
+            Self::Watch => "watch",
+            Self::Restrict => "restrict",
+            Self::Isolate => "isolate",
         }
     }
 }
 
 impl AlarmKind {
-    /// The wire name of the break, with alarm names.
+    /// The wire name of the break.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LatticeBreak => "lattice-break (kafes)",
-            Self::HashSigBreak => "hash-signature-break (hash-imza)",
+            Self::LatticeBreak => "lattice-break",
+            Self::HashSigBreak => "hash-signature-break",
             Self::HashBreakShake => "hash-break-shake (hash)",
             Self::HashBreakSha2 => "hash-break-sha2 (hash)",
         }

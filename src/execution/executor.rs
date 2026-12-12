@@ -5151,6 +5151,7 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("external_domain_tx_failed", e.to_string())
                     })?;
+                crate::security::alarm_effects::sweep_while_isolated(state);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5183,6 +5184,7 @@ impl Executor {
                 state.useful_carriage = false;
                 crate::settlement::domains::execute_settlement_tx(state, &ctx, settlement_tx)
                     .map_err(|e| BudlumError::validation("settlement_tx_failed", e.to_string()))?;
+                crate::security::alarm_effects::sweep_while_isolated(state);
                 if std::mem::take(&mut state.useful_carriage) {
                     state.carriage_credits.insert(tx.hash.clone());
                 }
