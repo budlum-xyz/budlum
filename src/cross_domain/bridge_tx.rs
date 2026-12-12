@@ -499,6 +499,9 @@ pub fn mint_from_verified_event(
     if message.kind != MessageKind::BridgeLock {
         return Err("Verified event message is not a bridge lock message".into());
     }
+    if !message.verify_id() {
+        return Err("Verified bridge lock message id is invalid".into());
+    }
     if verified.event.payload_hash != message.payload_hash {
         return Err("Verified bridge event payload hash mismatch".into());
     }
@@ -1892,6 +1895,87 @@ mod tests {
         let req = lock_request(1_000);
         let direct = lock(&mut state, team, &req, FEE, 5);
         assert!(direct.is_err());
+    }
+
+    #[test]
+    fn a_lock_event_whose_message_id_does_not_derive_mints_nothing() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+        use crate::settlement::domains::accept_verified_commitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+        let owner = Address::from([0x41; 32]);
+        let recipient = Address::from([0x22; 32]);
+        let carrier = Address::from([0xCA; 32]);
+        state.add_balance(&owner, 10_000 + FEE);
+        state.add_balance(&carrier, FEE);
+        let (_, mut lock_event) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        // The committed event carries a message whose fields no longer
+        // derive its id: the transfer it names is the real one.
+        lock_event.message.as_mut().unwrap().nonce ^= 1;
+        let mut tree = DomainEventTree::new();
+        tree.push(lock_event.clone());
+        let hash = [0xD1; 32];
+        accept_verified_commitment(
+            &mut state,
+            DomainCommitment {
+                domain_id: 10,
+                domain_height: 1,
+                domain_block_hash: hash,
+                parent_domain_block_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0u8; 32],
+                event_root: tree.root(),
+                validator_set_hash: [0u8; 32],
+                consensus_kind: ConsensusKind::PoW,
+                finality_proof_hash: [0x22; 32],
+                timestamp_ms: 1_000,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+        )
+        .unwrap();
+        install_test_ceiling(&mut state, 10);
+        let err = execute_bridge_tx(
+            &mut state,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+                domain: 10,
+                height: 1,
+                sequence: 0,
+                expected_block_hash: hash,
+                event: lock_event,
+                proof: tree.proof(0).unwrap(),
+            })),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("message id is invalid"), "{err}");
+        assert_eq!(state.get_balance(&recipient), 0);
     }
 
     #[test]
