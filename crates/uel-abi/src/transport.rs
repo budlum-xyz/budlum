@@ -26,11 +26,17 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// The wall-clock guard on one request. It only ever trips
 /// the non-deterministic class; gas is what ends a call deterministically.
 pub const WATCHDOG: Duration = Duration::from_secs(2);
+
+/// Poll interval while a restarted worker is still binding its socket. Kept
+/// well under a supervisor's start-up grace so a 100 ms worker start costs a
+/// handful of `connect` attempts, not a spin loop.
+const DEADLINE_RETRY_STEP: Duration = Duration::from_millis(5);
 
 /// A transport failure: the non-deterministic error class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,12 +440,14 @@ impl EeClient {
     fn take_request_id(&mut self) -> u64 {
         let id = self.next_request;
         self.next_request = self.next_request.wrapping_add(1);
+        if self.next_request == 0 {
+            self.next_request = 1;
+        }
         id
     }
 
     fn connect(&mut self, deadline: Instant) -> Result<(), TransportError> {
-        let mut stream =
-            UnixStream::connect(&self.socket).map_err(|e| TransportError::Connect(e.kind()))?;
+        let mut stream = self.connect_existing(deadline)?;
         let id = self.take_request_id();
         write_frame(
             &mut DeadlineIo {
@@ -479,6 +487,37 @@ impl EeClient {
         }
         self.stream = Some(stream);
         Ok(())
+    }
+
+    /// Opens the socket and hands back a connected stream. A worker that a
+    /// supervisor has just restarted is *starting*: its socket may not exist
+    /// yet, or the bind may already be replaced but not yet listening, so
+    /// `NotFound` and `ConnectionRefused` are retried inside the same absolute
+    /// deadline as the rest of the request. Only connection *setup* is retried;
+    /// a frame that may have been written is never resent.
+    fn connect_existing(&self, deadline: Instant) -> Result<UnixStream, TransportError> {
+        loop {
+            match UnixStream::connect(&self.socket) {
+                Ok(stream) => return Ok(stream),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        // The socket never appeared: the budget ran out while
+                        // waiting for start-up, which is a timeout, not a
+                        // one-shot connect refusal.
+                        return Err(TransportError::Timeout);
+                    }
+                    let sleep = DEADLINE_RETRY_STEP.min(deadline.saturating_duration_since(now));
+                    thread::sleep(sleep);
+                }
+                Err(error) => return Err(TransportError::Connect(error.kind())),
+            }
+        }
     }
 
     /// Starts one request. An unrepresentable Instant is a timeout, not a
@@ -641,10 +680,16 @@ impl EeClient {
                         Ok(Ok(outcome.try_into()?))
                     }
                     Some(pb::execute_response::Result::Fault(fault)) => {
-                        let fault = fault.try_into()?;
+                        let fault: EeFault = fault.try_into()?;
                         // Convert before dropping: even a malformed fault is
                         // an untrustworthy connection, not a reusable stream.
                         self.stream = None;
+                        if fault.ee != self.expected {
+                            return Err(TransportError::WrongEnvironment {
+                                expected: self.expected,
+                                got: fault.ee,
+                            });
+                        }
                         Ok(Err(fault))
                     }
                     None => Err(TransportError::Protocol("empty execute response".into())),
@@ -923,7 +968,9 @@ pub fn serve_connection(
 ) -> Result<ServeEnd, TransportError> {
     let (hello, deadline) = read_worker_frame(&mut stream)?;
     match hello.body {
-        Some(pb::envelope::Body::Hello(_)) => {}
+        Some(pb::envelope::Body::Hello(h)) => {
+            u8::try_from(h.ee).map_err(|_| TransportError::Wire(WireError::BadEeId))?;
+        }
         _ => {
             return Err(TransportError::Protocol(
                 "first frame is not a hello".into(),
@@ -1013,7 +1060,10 @@ pub fn serve_connection(
                         pb::execute_response::Result::Outcome((&outcome).into()),
                         false,
                     ),
-                    Ok(Err(fault)) => (pb::execute_response::Result::Fault((&fault).into()), true),
+                    Ok(Err(mut fault)) => {
+                        fault.ee = ee_id;
+                        (pb::execute_response::Result::Fault((&fault).into()), true)
+                    }
                     Err(payload) => {
                         let fault = EeFault {
                             ee: ee_id,

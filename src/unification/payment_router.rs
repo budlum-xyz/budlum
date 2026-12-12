@@ -187,9 +187,24 @@ impl UniversalPaymentIntent {
     }
 
     fn validate(&self, now_unix_secs: u64) -> Result<(), PaymentError> {
+        if self.payer_id == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "payer_id must be non-zero",
+            )));
+        }
+        if self.merchant_id == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "merchant_id must be non-zero",
+            )));
+        }
         if self.target_domain == 0 {
             return Err(PaymentError::InvalidIntent(String::from(
                 "target_domain must be non-zero",
+            )));
+        }
+        if self.target_asset_id == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "target_asset_id must be non-zero",
             )));
         }
         if self.target_amount == 0 {
@@ -262,6 +277,7 @@ impl SplitTenderLeg {
         let dst = self.target_delivered.to_le_bytes();
         let fee = self.fee_bps.to_le_bytes();
         let direct = [u8::from(self.direct_same_domain)];
+        let qid_present = [u8::from(self.quote_id.is_some())];
         let qid = self.quote_id.unwrap_or([0u8; 32]);
         hash_domain_fields(
             b"BDLM_SPLIT_LEG_V1",
@@ -273,6 +289,7 @@ impl SplitTenderLeg {
                 &dst,
                 &fee,
                 &direct,
+                &qid_present,
                 &qid,
             ],
         )
@@ -682,8 +699,14 @@ impl UniversalPaymentRouter {
         verify_receipt_settles_intent(&receipt, intent)?;
         // Pre-validate cumulative debits per balance index AND cumulative quote
         // liquidity draws before mutating any state (atomic rollback guarantee).
-        let quotes_by_id: BTreeMap<Hash32, &LiquidityQuote> =
-            quotes.iter().map(|q| (q.quote_id, q)).collect();
+        let mut quotes_by_id: BTreeMap<Hash32, &LiquidityQuote> = BTreeMap::new();
+        for q in quotes {
+            if quotes_by_id.insert(q.quote_id, q).is_some() {
+                return Err(PaymentError::InvalidIntent(String::from(
+                    "duplicate quote_id in settlement quote set",
+                )));
+            }
+        }
         let mut provisional_quotes: BTreeMap<Hash32, u128> = BTreeMap::new();
         let mut new_quote_entries = 0usize;
         let mut cumulative_debits: BTreeMap<usize, u128> = BTreeMap::new();
@@ -1345,6 +1368,16 @@ impl AssetEquivalenceClass {
 
         let mut seen = BTreeSet::new();
         for member in &members {
+            if member.domain_id == 0 {
+                return Err(PaymentError::InvalidIntent(String::from(
+                    "equivalence member domain_id must be non-zero",
+                )));
+            }
+            if member.asset_id == [0u8; 32] {
+                return Err(PaymentError::InvalidIntent(String::from(
+                    "equivalence member asset_id must be non-zero",
+                )));
+            }
             validate_safe_label("member.symbol", &member.symbol, 32)
                 .map_err(PaymentError::InvalidIntent)?;
             if member.fee_bps > MAX_SLIPPAGE_BPS {
@@ -1462,13 +1495,57 @@ pub fn verify_split_tender_supply_conservation(
     delivered_total_value: u128,
     total_fees: u128,
 ) -> Result<(), PaymentError> {
-    let legs_delivered = receipt.legs.iter().try_fold(0u128, |acc, leg| {
-        acc.checked_add(leg.target_delivered)
-            .ok_or(PaymentError::ArithmeticOverflow)
-    })?;
+    if receipt.legs.is_empty() || receipt.legs.len() > MAX_SPLIT_TENDER_LEGS {
+        return Err(PaymentError::InvalidIntent(format!(
+            "split-tender receipt leg count ({}) must be within 1..={MAX_SPLIT_TENDER_LEGS}",
+            receipt.legs.len()
+        )));
+    }
+    if receipt.target_amount_delivered == 0 {
+        return Err(PaymentError::InvalidIntent(String::from(
+            "split-tender receipt target_amount_delivered must be non-zero",
+        )));
+    }
+    let mut legs_delivered = 0u128;
+    for leg in &receipt.legs {
+        if leg.source_debited == 0 || leg.target_delivered == 0 {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "split-tender leg source_debited and target_delivered must be non-zero",
+            )));
+        }
+        if leg.fee_bps > MAX_SLIPPAGE_BPS {
+            return Err(PaymentError::InvalidIntent(format!(
+                "split-tender leg fee_bps ({}) exceeds MAX_SLIPPAGE_BPS ({MAX_SLIPPAGE_BPS})",
+                leg.fee_bps
+            )));
+        }
+        let shape_ok = if leg.direct_same_domain {
+            leg.quote_id.is_none()
+                && leg.fee_bps == 0
+                && leg.source_domain == receipt.target_domain
+                && leg.source_asset_id == receipt.target_asset_id
+                && leg.source_debited == leg.target_delivered
+        } else {
+            matches!(leg.quote_id, Some(qid) if qid != [0u8; 32])
+        };
+        if !shape_ok {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "a direct leg moves the target asset one to one with no quote or fee; a quoted leg names a non-zero quote",
+            )));
+        }
+        legs_delivered = legs_delivered
+            .checked_add(leg.target_delivered)
+            .ok_or(PaymentError::ArithmeticOverflow)?;
+    }
     if legs_delivered != receipt.target_amount_delivered {
         return Err(PaymentError::InvalidIntent(format!(
             "split-tender leg sum ({legs_delivered}) disagrees with receipt target_amount_delivered ({})",
+            receipt.target_amount_delivered
+        )));
+    }
+    if delivered_total_value != receipt.target_amount_delivered {
+        return Err(PaymentError::InvalidIntent(format!(
+            "delivered_total_value ({delivered_total_value}) disagrees with receipt target_amount_delivered ({})",
             receipt.target_amount_delivered
         )));
     }
@@ -1576,7 +1653,10 @@ impl PaymentStatusReport {
                     "delivered status requires prior finalized checkpoint proof",
                 )));
             }
-            if d.delivery_proof_root == [0u8; 32] || d.merchant_receipt_hash == [0u8; 32] {
+            if d.target_domain == 0
+                || d.delivery_proof_root == [0u8; 32]
+                || d.merchant_receipt_hash == [0u8; 32]
+            {
                 return Err(PaymentError::InvalidIntent(String::from(
                     "delivered proof requires non-zero delivery root and merchant receipt hash",
                 )));
@@ -1624,6 +1704,9 @@ const OFFLINE_VOUCHER_TAG: &[u8] = b"BDLM_OFFLINE_VOUCHER_V1";
 
 /// Maximum offline vouchers settled in a single batch call.
 const MAX_OFFLINE_VOUCHERS_PER_BATCH: usize = 256;
+
+/// Hard ceiling on replay-tracking nonces stored per pre-authorized spend account.
+const MAX_OFFLINE_USED_NONCES: usize = 65_536;
 
 /// Pre-authorized spend account backed by an on-chain escrow cap so an offline
 /// POS terminal can verify policy-signed vouchers in sub-second latency and
@@ -1697,9 +1780,19 @@ impl SignedOfflineVoucher {
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
         now_unix_secs: u64,
     ) -> Result<(), PaymentError> {
+        if account.account_id == [0u8; 32] || account.asset_id == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "pre-authorized spend account requires non-zero account_id and asset_id",
+            )));
+        }
         if self.account_id != account.account_id {
             return Err(PaymentError::InvalidIntent(String::from(
                 "voucher account_id disagrees with pre-authorized spend account",
+            )));
+        }
+        if self.valid_until_unix_secs > account.valid_until_unix_secs {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "offline voucher valid_until_unix_secs cannot outlive its parent pre-authorized spend account",
             )));
         }
         if self.merchant_id == [0u8; 32] {
@@ -1778,6 +1871,11 @@ impl PreauthorizedSpendAccount {
         if vouchers.len() > MAX_OFFLINE_VOUCHERS_PER_BATCH {
             return Err(PaymentError::InputLimitExceeded);
         }
+        // The replay table is bounded: a batch that could take it past the
+        // ceiling is refused before any signature is checked.
+        if self.used_nonces.len().saturating_add(vouchers.len()) > MAX_OFFLINE_USED_NONCES {
+            return Err(PaymentError::InputLimitExceeded);
+        }
 
         let mut batch_nonces = BTreeSet::new();
         let mut batch_total = 0u128;
@@ -1844,11 +1942,13 @@ impl UniversalPaymentRequestUri {
             )));
         }
         if self.recipient == [0u8; 32]
+            || self.target_domain == 0
             || self.target_asset_id == [0u8; 32]
             || self.target_amount == 0
+            || self.deadline_unix_secs == 0
         {
             return Err(PaymentError::InvalidIntent(String::from(
-                "payment request requires non-zero recipient, asset, and amount",
+                "payment request requires non-zero recipient, domain, asset, amount, and deadline",
             )));
         }
         let mut out = format!(
@@ -1995,7 +2095,39 @@ impl UniversalPaymentRequestUri {
             ],
         )
     }
+
+    /// Enforce that this payment request carries a non-zero invoice commitment
+    /// and a positive deadline not yet elapsed at `now_unix_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PaymentError::InvalidIntent`] if `invoice_digest` is zero or
+    /// `deadline_unix_secs == 0`, or [`PaymentError::Expired`] when
+    /// `now_unix_secs > deadline_unix_secs`.
+    pub fn validate_not_expired(&self, now_unix_secs: u64) -> Result<(), PaymentError> {
+        if self.invoice_digest == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "payment request URI requires a non-zero invoice digest",
+            )));
+        }
+        if self.deadline_unix_secs == 0 {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "payment request URI requires a positive deadline",
+            )));
+        }
+        if now_unix_secs > self.deadline_unix_secs {
+            return Err(PaymentError::Expired {
+                now: now_unix_secs,
+                deadline: self.deadline_unix_secs,
+            });
+        }
+        Ok(())
+    }
 }
+
+/// Maximum number of single-use refund records a registry tracks, so its
+/// state cannot grow without bound.
+pub const MAX_REFUND_RECORDS: usize = 65_536;
 
 /// Reverse payment intent bound cryptographically to an original
 /// [`UniversalPaymentReceipt`] so a merchant refund can never be forged or
@@ -2074,6 +2206,9 @@ impl RefundRegistry {
         }
         if self.refunded_receipts.contains_key(&original.receipt_hash) {
             return Err(PaymentError::ReplayDetected);
+        }
+        if self.refunded_receipts.len() >= MAX_REFUND_RECORDS {
+            return Err(PaymentError::InputLimitExceeded);
         }
         let rid = refund.refund_id();
         self.refunded_receipts.insert(original.receipt_hash, rid);
@@ -2930,6 +3065,29 @@ mod tests {
             verify_leg_against_target(&feeless, Some(&quote), 1, [0x01; 32], 100, 1_500).is_err()
         );
 
+        // The predicate also refuses receipts whose shape cannot be a real
+        // settlement: no legs, a zero amount, a direct leg that charges a fee,
+        // a quoted leg without a quote, or a delivered total that is not the
+        // receipt's.
+        let mut empty = receipt.clone();
+        empty.legs.clear();
+        assert!(verify_split_tender_supply_conservation(&empty, 0, 0, 0).is_err());
+        let mut zero_leg = receipt.clone();
+        zero_leg.legs[0].source_debited = 0;
+        assert!(verify_split_tender_supply_conservation(&zero_leg, 400, 400, 0).is_err());
+        let mut unquoted = receipt.clone();
+        unquoted.legs[0].quote_id = None;
+        assert!(verify_split_tender_supply_conservation(&unquoted, 400, 400, 0).is_err());
+        let mut zero_quote = receipt.clone();
+        zero_quote.legs[0].quote_id = Some([0u8; 32]);
+        assert!(verify_split_tender_supply_conservation(&zero_quote, 400, 400, 0).is_err());
+        let mut direct_with_fee = receipt.clone();
+        direct_with_fee.legs[0].direct_same_domain = true;
+        direct_with_fee.legs[0].quote_id = None;
+        direct_with_fee.legs[0].fee_bps = 10;
+        assert!(verify_split_tender_supply_conservation(&direct_with_fee, 400, 400, 0).is_err());
+        assert!(verify_split_tender_supply_conservation(&receipt, 401, 401, 0).is_err());
+
         // A fee, source identity, or target identity that differs from the
         // quote is refused as well.
         let mut wrong_fee = leg(405);
@@ -3016,5 +3174,29 @@ mod tests {
             verify_leg_against_target(&honest_direct, None, 1, [0x01; 32], 100, 1_500),
             Ok(400)
         );
+    }
+
+    #[test]
+    fn split_tender_leg_commitment_distinguishes_none_quote_id_from_all_zero_quote_id() {
+        let base = SplitTenderLeg {
+            source_domain: 1,
+            source_asset_id: [0x01; 32],
+            source_symbol: String::from("BUD"),
+            source_debited: 500,
+            target_delivered: 500,
+            fee_bps: 10,
+            direct_same_domain: false,
+            quote_id: None,
+        };
+        let zero_some = SplitTenderLeg {
+            quote_id: Some([0u8; 32]),
+            ..base.clone()
+        };
+        let nonzero_some = SplitTenderLeg {
+            quote_id: Some([0x11; 32]),
+            ..base.clone()
+        };
+        assert_ne!(base.commitment_hash(), zero_some.commitment_hash());
+        assert_ne!(zero_some.commitment_hash(), nonzero_some.commitment_hash());
     }
 }

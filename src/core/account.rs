@@ -5293,6 +5293,14 @@ impl AccountState {
             .saturating_add(u128::from(frac))
     }
 
+    /// The storage deposit vault's spendable attoBUD balance (the escrow for UEL state growth).
+    ///
+    /// exposed for: governance probes and per-byte deposit settlement tests.
+    #[must_use]
+    pub fn storage_deposit_vault_balance(&self) -> u128 {
+        self.spendable_attos(&crate::execution::coordinator::state::storage_deposit_vault())
+    }
+
     /// Atomically transfers `attos` attoBUD from `from` to `to` under `unit`'s
     /// divisibility rule, preserving `0 <= frac_attos < 10^12` and exact supply
     /// conservation without creating or destroying a single attoBUD.

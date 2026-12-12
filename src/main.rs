@@ -551,6 +551,7 @@ async fn async_main() {
             bud: Some(network_defaults.bud_params()),
             bns_primary_sellers: network_defaults.bns_primary_sellers,
             bns_reserved_labels: network_defaults.bns_reserved_labels,
+            uel_storage_deposit_attos_per_byte: network_defaults.uel_storage_deposit_attos_per_byte,
             work_lane: network_defaults.work_lane,
         };
 

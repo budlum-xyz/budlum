@@ -46,20 +46,28 @@ fn bind_worker_socket(socket_path: &Path) -> Result<UnixListener, String> {
 
 fn parse_socket_arg() -> Result<PathBuf, String> {
     let mut args = env::args().skip(1);
+    let mut socket: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--socket" {
-            return args
+            let val = args
                 .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| "missing value after --socket".to_string());
-        }
-        if let Some(val) = arg.strip_prefix("--socket=") {
-            if !val.is_empty() {
-                return Ok(PathBuf::from(val));
+                .ok_or_else(|| "missing value after --socket".to_string())?;
+            if val.is_empty() || socket.is_some() {
+                return Err("usage: budlum-ee-budzero --socket <unix-socket-path>".into());
             }
+            socket = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--socket=") {
+            if val.is_empty() || socket.is_some() {
+                return Err("usage: budlum-ee-budzero --socket <unix-socket-path>".into());
+            }
+            socket = Some(PathBuf::from(val));
+        } else {
+            return Err(format!(
+                "unexpected argument `{arg}`; usage: budlum-ee-budzero --socket <unix-socket-path>"
+            ));
         }
     }
-    Err("usage: budlum-ee-budzero --socket <unix-socket-path>".into())
+    socket.ok_or_else(|| "usage: budlum-ee-budzero --socket <unix-socket-path>".into())
 }
 
 fn main() -> ExitCode {
@@ -83,7 +91,7 @@ fn main() -> ExitCode {
             Ok(stream) => {
                 let mut worker = BudZeroWorker;
                 if matches!(serve_connection(stream, &mut worker), Ok(ServeEnd::Faulted)) {
-                    // Engine panicked: exit cleanly so supervisor restarts fresh process state.
+                    // Engine panicked: exit with EX_TEMPFAIL so the supervisor restarts a fresh process.
                     return ExitCode::from(75);
                 }
             }

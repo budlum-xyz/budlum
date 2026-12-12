@@ -318,6 +318,15 @@ enum Command {
         #[command(subcommand)]
         action: BridgeAction,
     },
+    /// Validate a canonical `budlum:pay/v1?...` payment request URI and check expiry.
+    PaymentUri {
+        /// Canonical payment request URI string.
+        #[arg(long, required = true)]
+        uri: String,
+        /// Current Unix timestamp in seconds for deadline verification.
+        #[arg(long, required = true)]
+        now_unix_secs: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5163,8 +5172,29 @@ fn run_node_identity(
 /// Network Security Pool split. The command names and checks the three
 /// interfaces the storage-fee path reads, so a split that stops conserving
 /// the budget is refused here rather than discovered in a payout.
+/// Resolve the `--local-asset` argument to the bytes a domain operator
+/// registers under: a CAIP-19 reference is validated against the grammar and
+/// used verbatim, while anything else must be hex.
+///
+/// A reference that merely looks structured is refused here rather than hashed
+/// into an id: `for_domain` will happily digest any byte string, so the only
+/// place a malformed asset reference can be caught is before it is bound.
+fn local_asset_bytes(local_asset: &str) -> Result<Vec<u8>, String> {
+    let trimmed = local_asset.trim();
+    if trimmed.contains(':') {
+        if !budlum_core::object_layer::validate_caip19(trimmed) {
+            return Err(format!(
+                "--local-asset `{trimmed}` is not a valid CAIP-19 asset reference \
+                 (<chain_namespace>:<chain_reference>/<asset_namespace>:<asset_reference>[/<token_id>])"
+            ));
+        }
+        return Ok(trimmed.as_bytes().to_vec());
+    }
+    hex_bytes(trimmed, "--local-asset")
+}
+
 fn run_bridge_asset_id(domain: u32, local_asset: &str) -> Result<(), String> {
-    let local = hex_bytes(local_asset, "--local-asset")?;
+    let local = local_asset_bytes(local_asset)?;
     let id = budlum_core::cross_domain::AssetId::for_domain(domain, &local);
     println!("bridge asset id: 0x{}", hex::encode(id.0));
     Ok(())
@@ -5703,11 +5733,33 @@ fn main() {
             quoted_price_scaled,
             warn_bps,
         } => run_quote_check(observations, *quoted_price_scaled, *warn_bps),
+        Command::PaymentUri { uri, now_unix_secs } => run_payment_uri(uri, *now_unix_secs),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_payment_uri(uri: &str, now_unix_secs: u64) -> Result<(), String> {
+    use budlum_core::unification::UniversalPaymentRequestUri;
+    let parsed = UniversalPaymentRequestUri::decode_canonical(uri)
+        .map_err(|e| format!("invalid payment URI: {e:?}"))?;
+    parsed
+        .validate_not_expired(now_unix_secs)
+        .map_err(|e| format!("payment URI expired or unbound: {e:?}"))?;
+    let out = serde_json::json!({
+        "canonical": parsed.encode_canonical().map_err(|e| format!("{e:?}"))?,
+        "requestDigest": format!("0x{}", hex::encode(parsed.request_digest())),
+        "targetDomain": parsed.target_domain,
+        "targetAmount": parsed.target_amount.to_string(),
+        "deadlineUnixSecs": parsed.deadline_unix_secs,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| format!("{e}"))?
+    );
+    Ok(())
 }
 
 fn run_quote_check(
@@ -6493,6 +6545,35 @@ mod tests {
             "unexpected error: {err}"
         );
         server.join().expect("mock RPC thread");
+    }
+
+    /// A malformed CAIP-19 reference must be refused at the door; a valid one
+    /// is bound verbatim; a bare hex local asset keeps its old path.
+    #[test]
+    fn bridge_asset_id_refuses_a_malformed_caip19_reference_before_hashing_it() {
+        assert!(
+            local_asset_bytes("eip155:1/erc20:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48").is_ok()
+        );
+        for malformed in [
+            "",
+            "eip155:1",
+            "EIP155:1/erc20:0xabc",
+            "eip155:1/erc20:0xabc/1/extra",
+            "eip155:1/ERC20:0xabc",
+        ] {
+            let err = local_asset_bytes(malformed)
+                .expect_err("a malformed CAIP-19 reference must be refused");
+            assert!(
+                err.contains("not a valid CAIP-19"),
+                "refusal must name the grammar, got: {err}"
+            );
+        }
+        // A hex local asset (no `:`) keeps the pre-existing path.
+        assert_eq!(
+            local_asset_bytes("0xdeadbeef").expect("hex"),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert!(local_asset_bytes("zz").is_err());
     }
 }
 

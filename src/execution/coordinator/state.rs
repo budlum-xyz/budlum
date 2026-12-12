@@ -165,6 +165,17 @@ impl RootGroup {
     }
 }
 
+/// The keyless account UEL storage deposits escrow into. Its address is a
+/// domain-separated hash, not a public key anyone holds, so only the
+/// deposit settlement path (`overlay::StorageDepositQuote::settle`) moves
+/// its balance: growth pays in, deletion refunds out.
+///
+/// exposed for: per-byte state-growth pricing.
+#[must_use]
+pub fn storage_deposit_vault() -> Address {
+    Address::from(hash_fields_bytes(&[b"BDLM_STORAGE_DEPOSIT_VAULT_V1"]))
+}
+
 /// Derives `asset_id = SHA3-256("BDLM_UEL_ASSET_V1" || home_ee || len_le64 || home_ref)`.
 ///
 /// exposed for: Universal Asset Registry.
@@ -200,6 +211,12 @@ pub struct ExecutionState {
     #[serde(default)]
     pub pending_evm_migrations:
         BTreeMap<String, crate::execution::coordinator::migration::MigrationPlan>,
+    /// Per-byte storage deposit rate in attoBUD charged on UEL namespace
+    /// growth and refunded on deletion . `0` (the default) keeps
+    /// pricing off so pre-pricing execution roots are preserved bit-for-bit.
+    /// Chain parameter: genesis sets it via [`Self::set_storage_deposit_rate`].
+    #[serde(default)]
+    pub storage_deposit_attos_per_byte: u128,
 }
 
 impl ExecutionState {
@@ -218,6 +235,14 @@ impl ExecutionState {
             && self.base_fee_per_bgu_attos == 0
             && self.foreign_lane == ForeignLaneState::default()
             && self.pending_evm_migrations.is_empty()
+            && self.storage_deposit_attos_per_byte == 0
+    }
+
+    /// Sets the per-byte storage deposit rate (a chain parameter).
+    ///
+    /// exposed for: `GenesisConfig::build_state`.
+    pub fn set_storage_deposit_rate(&mut self, attos_per_byte: u128) {
+        self.storage_deposit_attos_per_byte = attos_per_byte;
     }
 
     /// Reads one raw key from a canonical UEL namespace.
@@ -439,7 +464,7 @@ impl ExecutionState {
         ];
         let base =
             fold_execution_root_v1_or_v2_or_v3(v1, expansion, self.group_root(RootGroup::Rv32));
-        if self.pending_evm_migrations.is_empty() {
+        let with_migrations = if self.pending_evm_migrations.is_empty() {
             base
         } else {
             let mut h = Sha3_256::new();
@@ -452,6 +477,17 @@ impl ExecutionState {
                 h.update(plan.commitment());
             }
             h.finalize().into()
+        };
+        if self.storage_deposit_attos_per_byte == 0 {
+            with_migrations
+        } else {
+            // The deposit rate is consensus-visible state: folding it into the
+            // root means two chains with different pricing never share a root.
+            hash_fields_bytes(&[
+                b"BDLM_UEL_DEPOSIT_RATE_V1",
+                &with_migrations,
+                &self.storage_deposit_attos_per_byte.to_le_bytes(),
+            ])
         }
     }
 }

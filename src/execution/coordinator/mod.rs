@@ -1269,14 +1269,30 @@ impl ExecutionCoordinator {
                         .min(tx.gas_limit_bgu);
                     let (status, logs, created) = match outcome.status {
                         OutcomeStatus::Success => {
-                            let logs = overlay
-                                .commit_root(&mut state.execution_state, &cache)
-                                .map_err(AttemptError::Deterministic)?;
-                            let created = match tx.action {
-                                UelAction::Deploy { .. } => target_addr,
-                                UelAction::Call { .. } => None,
-                            };
-                            (UelReceiptStatus::Success, logs, created)
+                            // State growth is priced per namespace byte.
+                            // A net deposit the sender cannot fund reverts the
+                            // transaction (writes never commit); the vault
+                            // settles refunds on deletion.
+                            let deposit = overlay.storage_deposit_quote(&state.execution_state);
+                            if deposit.net_charge_attos > 0
+                                && state.spendable_attos(&tx.sender) < deposit.net_charge_attos
+                            {
+                                overlay.rollback_root(state);
+                                registration.rollback(state);
+                                (UelReceiptStatus::Revert, Vec::new(), None)
+                            } else {
+                                let logs = overlay
+                                    .commit_root(&mut state.execution_state, &cache)
+                                    .map_err(AttemptError::Deterministic)?;
+                                deposit
+                                    .settle(state, &tx.sender)
+                                    .map_err(AttemptError::Deterministic)?;
+                                let created = match tx.action {
+                                    UelAction::Deploy { .. } => target_addr,
+                                    UelAction::Call { .. } => None,
+                                };
+                                (UelReceiptStatus::Success, logs, created)
+                            }
                         }
                         OutcomeStatus::Revert => {
                             overlay.rollback_root(state);

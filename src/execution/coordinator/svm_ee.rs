@@ -1060,6 +1060,13 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 7_000,
                             });
                         }
+                        if src_ata == dst_ata {
+                            return Ok(EeOutcome {
+                                status: OutcomeStatus::Success,
+                                output: dst_ata.to_vec(),
+                                gas_used: 10_000,
+                            });
+                        }
                         let dst_bal = dst_acc
                             .data
                             .get(..8)
@@ -1072,14 +1079,6 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 8_000,
                             });
                         };
-
-                        if src_ata == dst_ata {
-                            return Ok(EeOutcome {
-                                status: OutcomeStatus::Success,
-                                output: dst_ata.to_vec(),
-                                gas_used: 10_000,
-                            });
-                        }
 
                         src_acc.data = (src_bal - amount).to_le_bytes().to_vec();
                         write_svm_account(host, &src_ata, &src_acc).map_err(|e| EeFault {
@@ -1189,7 +1188,10 @@ impl ExecutionEnvironment for SvmEe {
                         }
                         let mut dst_acc =
                             read_svm_account(host, &dst_ata).map_err(|e| refused(&e))?;
-                        if dst_acc.lamports == 0 && dst_acc.owner == SVM_SYSTEM_PROGRAM_ID {
+                        if dst_acc.lamports == 0
+                            && dst_acc.owner == SVM_SYSTEM_PROGRAM_ID
+                            && dst_acc.data.is_empty()
+                        {
                             dst_acc.lamports = 1;
                             dst_acc.owner = src_acc.owner;
                             dst_acc.data = 0u64.to_le_bytes().to_vec();
@@ -1200,6 +1202,15 @@ impl ExecutionEnvironment for SvmEe {
                                     b"uninitialized or mismatched destination SPL token account"
                                         .to_vec(),
                                 gas_used: 7_000,
+                            });
+                        }
+                        if src_ata == dst_ata {
+                            alw_acc.data = (cur_alw - amount).to_le_bytes().to_vec();
+                            write_svm_account(host, &alw_pda, &alw_acc).map_err(|e| refused(&e))?;
+                            return Ok(EeOutcome {
+                                status: OutcomeStatus::Success,
+                                output: dst_ata.to_vec(),
+                                gas_used: 12_000,
                             });
                         }
                         let dst_bal = dst_acc
