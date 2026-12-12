@@ -624,13 +624,57 @@ fn submit_evidence(
     }
     let bls = bls_for(&entry.spec, ctx);
     let before = intake.clone();
-    match intake.submit_evidence(evidence, bls) {
-        // Accepted, or entered a quorum round that has not decided yet: both
-        // are recorded states.
-        Ok(_) | Err(IntakeError::RoundPending) => Ok(()),
+    let verdict = intake.submit_evidence(evidence, bls);
+    let recorded_refusal = verdict.is_err() && *intake != before;
+    match verdict {
+        Ok(attestation) => {
+            // The intake accepted; the bridge guard reads the backing it
+            // verified for every settlement domain bound to this key. A
+            // domain the guard does not price is left alone, and a frozen
+            // one keeps its freeze.
+            for domain_id in settlement_domains_bound_to(state, &key) {
+                let _ = state
+                    .bridge_state
+                    .economic_guard
+                    .adopt_intake_backing(domain_id, attestation.security);
+            }
+            Ok(())
+        }
+        // Entered a quorum round that has not decided yet: a recorded state.
+        Err(IntakeError::RoundPending) => Ok(()),
         // The registry recorded the refusal: an accepted transaction.
-        Err(_) if *intake != before => Ok(()),
+        Err(_) if recorded_refusal => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The settlement domains whose finality the external framework under
+/// `key` supplies: a domain bound to the external adapter carries the key as
+/// its `config_hash`, the binding the in-block verifier checks.
+fn settlement_domains_bound_to(state: &AccountState, key: &DomainKey) -> Vec<u32> {
+    state
+        .settlement
+        .domains
+        .active_domains()
+        .filter(|domain| {
+            domain.finality_adapter
+                == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER
+                && domain.config_hash == *key.as_bytes()
+        })
+        .map(|domain| domain.id)
+        .collect()
+}
+
+/// The intake proved a contradiction under `key` and slashed its carrier:
+/// the bridge guard stops the window of every settlement domain bound to the
+/// key, so no value routes on a finality shown false.
+fn freeze_bound_domains(state: &mut AccountState, key: &DomainKey, digest: [u8; 32]) {
+    let height = state.current_block_height;
+    for domain_id in settlement_domains_bound_to(state, key) {
+        state
+            .bridge_state
+            .economic_guard
+            .freeze_from_intake_contradiction(domain_id, digest, height);
     }
 }
 
@@ -685,6 +729,7 @@ fn challenge_contradiction(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, outcome.contradicted_digest);
     Ok(())
 }
 
@@ -745,6 +790,7 @@ fn challenge_ancestry(
             return Err(ExternalDomainTxError::Intake(err));
         }
     }
+    freeze_bound_domains(state, &key, refuted.contradicted_digest);
     Ok(())
 }
 
@@ -1631,6 +1677,93 @@ mod tests {
         let err = execute_external_domain_tx(&mut state, &ctx(poster), &tx).unwrap_err();
         assert!(matches!(err, ExternalDomainTxError::Fork(_)), "{err}");
         assert_eq!(state.settlement.root(), before);
+    }
+
+    /// The intake is the one place evidence is verified and contradictions
+    /// are slashed; the bridge guard reads it. A settlement domain bound to
+    /// the external key and priced by a ceiling sees the accepted
+    /// attestation's backing arrive in its policy, and sees its window stop
+    /// when the intake proves the attestation false.
+    #[test]
+    fn the_bridge_guard_reads_the_intake_backing_and_freezes_on_its_contradiction() {
+        use crate::cross_domain::economic_guard::{
+            effective_ceiling_atoms, DomainCeilingPolicy, DomainGuardStatus,
+        };
+        use crate::cross_domain::external::spec::SecurityBacking;
+        use crate::domain::ConsensusKind;
+
+        let (mut state, key, poster) = registered();
+        let mut domain = crate::domain::plugin::default_domain(
+            91,
+            ConsensusKind::Custom("external".into()),
+            9_191,
+            crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+            1,
+        );
+        domain.plugin_code_hash = Some([7; 32]);
+        domain.config_hash = *key.as_bytes();
+        state
+            .settlement
+            .domains
+            .register(domain)
+            .expect("the bound domain registers");
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(
+                91,
+                DomainCeilingPolicy {
+                    window_blocks: 100,
+                    ..DomainCeilingPolicy::default()
+                },
+                None,
+            )
+            .expect("a valid policy");
+        let record = |state: &AccountState| {
+            state
+                .bridge_state
+                .economic_guard
+                .record(91)
+                .cloned()
+                .expect("the priced domain keeps its record")
+        };
+        assert_eq!(record(&state).policy.backing, SecurityBacking::None);
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 200, [0xAA; 32]))),
+        )
+        .expect("the evidence is accepted");
+        assert!(
+            matches!(
+                record(&state).policy.backing,
+                SecurityBacking::SignatureSet { .. }
+            ),
+            "the guard reads the backing the intake verified, got {:?}",
+            record(&state).policy.backing
+        );
+        assert!(matches!(record(&state).status, DomainGuardStatus::Active));
+
+        let challenger = addr(42);
+        state.add_balance(&challenger, 10_000);
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(challenger),
+            &ExternalDomainTx::ChallengeContradiction(Box::new(evidence(
+                challenger, 200, [0xBB; 32],
+            ))),
+        )
+        .expect("the contradiction is proven");
+        assert!(
+            matches!(
+                record(&state).status,
+                DomainGuardStatus::FrozenByContradiction { .. }
+            ),
+            "got {:?}",
+            record(&state).status
+        );
+        assert_eq!(effective_ceiling_atoms(&record(&state)), 0);
     }
 
     #[test]
