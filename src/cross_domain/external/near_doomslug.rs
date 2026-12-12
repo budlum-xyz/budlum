@@ -97,6 +97,19 @@ pub struct PinnedNearEpoch {
     pub block_producers: Vec<NearBlockProducer>,
 }
 
+impl PinnedNearEpoch {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a bounded, non-empty producer table of distinct accounts and keys, each
+    /// with non-zero stake.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        validate_bp_table(&self.block_producers).map(|_| ())
+    }
+}
+
 /// Canonical commitment `next_bp_hash` over an ordered NEAR block-producer list,
 /// binding account IDs, Ed25519 keys, `u128` stakes, and PQ key commitments.
 #[must_use]
@@ -1401,5 +1414,63 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    #[test]
+    fn a_co_signature_beside_a_classical_approval_is_refused_in_bundles_and_slashes() {
+        let fx = build_near_fixture();
+        let adapter = NearDoomslugAdapter::new(NET, Some(fx.pinned.clone()));
+        let policy = VerificationPolicy {
+            require_slashable: false,
+            min_depth: 1,
+            max_age: 0,
+            now: 0,
+            require_declared_match: true,
+        };
+        assert!(adapter.verify(&fx.golden, &policy).is_ok());
+
+        let inner = NearApprovalInner::Endorsement {
+            parent_hash: fx.b2.block_hash,
+            parent_height: fx.b2.height,
+        };
+        let target = fx.b2.height + 1;
+        let mut approvals: Vec<NearApprovalSig> = (0..3)
+            .map(|i| sign_approval(&fx.ed_keys[i], &fx.pinned.epoch_id, &inner, target))
+            .collect();
+        approvals[0].pq_sig = vec![0xDE; 64];
+        let carried = RawConsensusEvidence {
+            payload: encode_near_doomslug_evidence(
+                fx.b0.clone(),
+                fx.b1.clone(),
+                fx.b2.clone(),
+                target,
+                approvals,
+            )
+            .unwrap(),
+            ..fx.golden.clone()
+        };
+        assert!(matches!(
+            adapter.verify(&carried, &policy),
+            Err(AdapterError::Crypto { .. })
+        ));
+
+        let fork_inner = NearApprovalInner::Endorsement {
+            parent_hash: [0xDD; 32],
+            parent_height: fx.b2.height,
+        };
+        let mut proof = NearApprovalSlashProof {
+            inner_a: inner,
+            target_a: target,
+            sig_a: sign_approval(&fx.ed_keys[0], &fx.pinned.epoch_id, &inner, target),
+            inner_b: fork_inner,
+            target_b: target,
+            sig_b: sign_approval(&fx.ed_keys[0], &fx.pinned.epoch_id, &fork_inner, target),
+        };
+        assert!(verify_near_approval_slash(NET, &fx.pinned, &proof).is_ok());
+        proof.sig_a.pq_sig = vec![0xAD; 64];
+        assert!(matches!(
+            verify_near_approval_slash(NET, &fx.pinned, &proof),
+            Err(AdapterError::Crypto { .. })
+        ));
     }
 }

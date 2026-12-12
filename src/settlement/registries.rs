@@ -582,6 +582,11 @@ impl SettlementRegistries {
                     guarantee.attestation,
                 ),
                 guarantee,
+                // Derived from the registered validator set, never declared:
+                // two domains with the same set share a group.
+                independence_group_id: crate::consensus::universal_finality::independence_group_of(
+                    &domain.validator_set_hash,
+                ),
                 verdict,
             });
         }

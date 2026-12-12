@@ -43,10 +43,8 @@
 //! by [`crate::cross_domain::economic_guard`] for Simplex/`MonadBFT` ceiling
 //! checks and safety-violation slashing.
 //!
-//! INTAKE: economic-guard-only - Simplex BFT notarisation and finalisation are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so Simplex
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! Reached from `AdapterSpec::SimplexBft` through `IntakeState::register_domain`,
+//! where an unpinned spec is refused with `IntakeError::CommitteeNotPinned`.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};

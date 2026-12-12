@@ -73,6 +73,17 @@ pub struct PinnedJolteonEpochState {
 }
 
 impl PinnedJolteonEpochState {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a bounded, non-empty committee of distinct non-zero keys, each with
+    /// non-zero voting power.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        AptosJolteonAdapter::build_committee_map(self).map(|_| ())
+    }
+
     /// Canonical domain-separated commitment over `(epoch, ordered validators)`.
     ///
     /// WIRING: committed in `next_epoch_validators_digest` on epoch-boundary blocks.
@@ -1013,7 +1024,15 @@ mod tests {
 
     #[test]
     fn aptos_jolteon_2chain_adapter_passes_full_selftest_admission() {
-        let (_, _, adapter, _) = sample_adapter_with_round_skip_tc();
+        let (_, _, adapter, ev) = sample_adapter_with_round_skip_tc();
+        let att = adapter
+            .verify(&ev, &VerificationPolicy::strict(0))
+            .expect("golden verifies");
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         let report = admit(&adapter, &VerificationPolicy::strict(0));
         assert!(report.admitted, "selftest failed: {report:?}");
         assert_eq!(report.probes.len(), 8);

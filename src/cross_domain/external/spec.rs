@@ -749,4 +749,32 @@ mod policy_backing_tests {
             }
         }
     }
+
+    /// An adapter that does not say it holds an anchor is read as holding
+    /// none, so the bridge refuses its evidence before reading a byte.
+    /// Silence is not a claim of trust.
+    #[test]
+    fn an_adapter_that_does_not_declare_an_anchor_is_read_as_unpinned() {
+        use super::{
+            AdapterDescriptor, ExternalFinalityAdapter, FinalityAttestation, RawConsensusEvidence,
+        };
+
+        struct Bare;
+        impl ExternalFinalityAdapter for Bare {
+            fn descriptor(&self) -> AdapterDescriptor {
+                unimplemented!("only the anchor answer is exercised")
+            }
+            fn verify(
+                &self,
+                _evidence: &RawConsensusEvidence,
+                _policy: &VerificationPolicy,
+            ) -> Result<FinalityAttestation, AdapterError> {
+                unimplemented!("only the anchor answer is exercised")
+            }
+            fn fault_probes(&self) -> Vec<crate::cross_domain::external::selftest::FaultProbe> {
+                Vec::new()
+            }
+        }
+        assert!(!Bare.has_pinned_trust_anchor());
+    }
 }

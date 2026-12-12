@@ -171,10 +171,16 @@ pub fn record_commitment_echo(
     let candidate = echo_domain(&domain, proof);
     let lane_a = ldf.lane_a.weights();
     let lane_b = ldf.committee.weights();
+    // Every echo already counted for this checkpoint, of every family: signer
+    // sets that intersect are one independence group whatever kind of
+    // consensus they run, so a second family label does not buy a second
+    // confirmation.
+    let counted_domains = ldf.counted_echo_domains(echo.checkpoint_height);
+    let counted: Vec<&EchoDomain> = counted_domains.iter().collect();
     let ctx = EchoContext {
         lane_a: &lane_a,
         lane_b: &lane_b,
-        counted_same_family: &[],
+        counted: &counted,
         current_checkpoint,
         recorded_certificate: recorded,
         params: &params,
@@ -199,7 +205,10 @@ pub fn record_commitment_echo(
         return EchoOutcome::NotCounted(format!("{refusal:?}"));
     }
     let digest = att.digest();
-    state.settlement.ldf.record_echo_attestation(&att);
+    state
+        .settlement
+        .ldf
+        .record_echo_attestation(&att, &candidate.signers);
     EchoOutcome::Recorded(digest)
 }
 

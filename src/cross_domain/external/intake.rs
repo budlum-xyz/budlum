@@ -348,9 +348,128 @@ pub enum AdapterSpec {
         pinned:
             Option<crate::cross_domain::external::stark_validity_rollup::PinnedStarkRollupConfig>,
     },
+    /// Merged-mining `AuxPoW` with a proof-of-participation signer set, bound
+    /// to a governance-pinned parent anchor (`encode_adapter_spec` tag `21`).
+    AuxPowPop {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::auxpow_pop::PinnedAuxPowAnchor>,
+    },
+    /// Based preconfirmation with `FOCIL` inclusion lists, bound to a pinned
+    /// L1 proposer committee (`encode_adapter_spec` tag `22`).
+    BasedPreconf {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::based_preconf::PinnedBasedPreconfCommittee>,
+    },
+    /// Mina-style succinct recursive finality, bound to a pinned genesis and
+    /// step program (`encode_adapter_spec` tag `23`).
+    MinaSuccinctRecursive {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::mina_recursive::PinnedSuccinctGenesis>,
+    },
+    /// Cardano Ouroboros Praos with Mithril stake certificates, bound to a
+    /// pinned per-epoch stake table (`encode_adapter_spec` tag `24`).
+    OuroborosMithril {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs>,
+    },
+    /// Restaking AVS with EOTS attribution, bound to a pinned operator and
+    /// quorum set (`encode_adapter_spec` tag `25`).
+    RestakingAvs {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::restaking_avs::PinnedRestakingAvsSet>,
+    },
+    /// Simplex two-round BFT finality, bound to a pinned epoch committee
+    /// (`encode_adapter_spec` tag `26`).
+    SimplexBft {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::simplex_bft::PinnedSimplexCommittee>,
+    },
+    /// Stellar federated Byzantine agreement (SCP), bound to a pinned quorum
+    /// tier (`encode_adapter_spec` tag `27`).
+    StellarScp {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::stellar_fba::PinnedScpTier>,
+    },
+    /// TON masterchain Catchain BFT finality, bound to a pinned key-block
+    /// validator set (`encode_adapter_spec` tag `28`).
+    TonCatchainBft {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::ton_catchain::PinnedTonMasterchainAnchor>,
+    },
 }
 
 impl AdapterSpec {
+    /// The built-in verifier family this spec is registered as.
+    ///
+    /// The spec variant is the registration decision; the descriptor a built
+    /// adapter advertises is adapter-supplied and may drift. Admission holds
+    /// the descriptor to this family (see [`Self::check_family_binding`]), so
+    /// the finality policy never prices a family other than the one that was
+    /// registered.
+    #[must_use]
+    pub(crate) const fn verifier_family(
+        &self,
+    ) -> crate::domain::finality_proof_model::ExternalVerifierFamily {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+        match self {
+            Self::EthereumSync { .. } => Family::EthereumGasperSync,
+            Self::ZkVm { .. } => Family::BudZkVmExecution,
+            Self::BitcoinSpv { .. } => Family::BitcoinNakamotoPow,
+            Self::TendermintCommit { .. } => Family::TendermintBft,
+            Self::DataAvailability { .. } => Family::CelestiaDas,
+            Self::HotStuffQc { .. } => Family::HotStuffChainedBft,
+            Self::DagCertificate { .. } => Family::BullsharkDagBft,
+            Self::CasperFfg { .. } => Family::CasperFfg,
+            Self::MysticetiDag { .. } => Family::MysticetiDag,
+            Self::BitVmCovenant { .. } => Family::BitVmCovenant,
+            Self::SolanaTowerBft { .. } => Family::SolanaTowerBft,
+            Self::PoSpaceVdf { .. } => Family::PoSpaceVdf,
+            Self::AptosJolteonBft { .. } => Family::AptosJolteonBft,
+            Self::NearDoomslugBft { .. } => Family::NearDoomslugBft,
+            Self::ChainKeyNiDkg { .. } => Family::ChainKeyNiDkg,
+            Self::BabylonEots { .. } => Family::BabylonEots,
+            Self::NipopowSuperblock { .. } => Family::NipopowSuperblock,
+            Self::Ghostdag { .. } => Family::GhostdagPow,
+            Self::HoneyBadgerBft { .. } => Family::HoneyBadgerBft,
+            Self::HeterogeneousMultiProver { .. } => Family::HeterogeneousMultiProver,
+            Self::StarkValidityRollup { .. } => Family::StarkValidityRollup,
+            Self::AuxPowPop { .. } => Family::AuxPowPop,
+            Self::BasedPreconf { .. } => Family::BasedPreconf,
+            Self::MinaSuccinctRecursive { .. } => Family::MinaSuccinctRecursive,
+            Self::OuroborosMithril { .. } => Family::OuroborosMithril,
+            Self::RestakingAvs { .. } => Family::RestakingAvs,
+            Self::SimplexBft { .. } => Family::SimplexBft,
+            Self::StellarScp { .. } => Family::StellarScp,
+            Self::TonCatchainBft { .. } => Family::TonCatchainBft,
+        }
+    }
+
+    /// Refuses a descriptor whose `consensus_kind` is not the canonical kind
+    /// of the family this spec is registered as.
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::FamilyBindingMismatch`] naming both kinds.
+    pub fn check_family_binding(&self, descriptor: &AdapterDescriptor) -> Result<(), IntakeError> {
+        let expected = self.verifier_family().consensus_kind();
+        if descriptor.consensus_kind == expected {
+            Ok(())
+        } else {
+            Err(IntakeError::FamilyBindingMismatch {
+                expected: expected.to_string(),
+                found: descriptor.consensus_kind.clone(),
+            })
+        }
+    }
+
     /// The network this spec serves. Every variant carries one; the accessor
     /// exists so the intake can index registrations without matching.
     #[must_use]
@@ -376,8 +495,57 @@ impl AdapterSpec {
             | Self::NearDoomslugBft { network, .. }
             | Self::ChainKeyNiDkg { network, .. }
             | Self::HeterogeneousMultiProver { network, .. }
-            | Self::StarkValidityRollup { network, .. } => network,
+            | Self::StarkValidityRollup { network, .. }
+            | Self::AuxPowPop { network, .. }
+            | Self::BasedPreconf { network, .. }
+            | Self::MinaSuccinctRecursive { network, .. }
+            | Self::OuroborosMithril { network, .. }
+            | Self::RestakingAvs { network, .. }
+            | Self::SimplexBft { network, .. }
+            | Self::StellarScp { network, .. }
+            | Self::TonCatchainBft { network, .. } => network,
         }
+    }
+
+    /// The canonical hard-fork activation heights this spec's network pins.
+    ///
+    /// A public Ethereum network forks at fixed epochs, so its Deneb
+    /// (evidence versions 2 and 4) and Electra (version 3) slots are part of
+    /// the adapter definition, not of anyone's say-so. A fork schedule may not
+    /// move a pinned version earlier than its slot, and a live-bonded prover
+    /// may queue the canonical transition when the registrant does not. Every
+    /// other network pins nothing.
+    #[must_use]
+    pub fn pinned_fork_schedule(&self) -> Vec<PinnedForkRule> {
+        const SLOTS_PER_EPOCH: u64 = 32;
+        let (deneb_epoch, electra_epoch) = match self {
+            Self::EthereumSync { network, .. } => match network.as_str() {
+                "mainnet" => (269_568, 364_032),
+                "sepolia" => (132_608, 222_464),
+                "holesky" => (29_696, 115_968),
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let rule = |evidence_version, epoch: u64| PinnedForkRule {
+            evidence_version,
+            activation_height: epoch * SLOTS_PER_EPOCH,
+        };
+        vec![
+            rule(2, deneb_epoch),
+            rule(3, electra_epoch),
+            rule(4, deneb_epoch),
+        ]
+    }
+
+    /// The pinned activation height of `evidence_version`, if this spec's
+    /// network pins one.
+    #[must_use]
+    pub fn pinned_fork_height(&self, evidence_version: u32) -> Option<u64> {
+        self.pinned_fork_schedule()
+            .into_iter()
+            .find(|rule| rule.evidence_version == evidence_version)
+            .map(|rule| rule.activation_height)
     }
 
     /// Builds the live adapter. `bls` is the node's pairing implementation,
@@ -569,6 +737,58 @@ impl AdapterSpec {
                 golden,
                 crate::cross_domain::external::stark_validity_rollup::StarkValidityRollupAdapter::with_golden,
             ),
+            Self::AuxPowPop { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::auxpow_pop::AuxPowPopAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::auxpow_pop::AuxPowPopAdapter::with_golden,
+            ),
+            Self::BasedPreconf { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::based_preconf::BasedPreconfAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::based_preconf::BasedPreconfAdapter::with_golden,
+            ),
+            Self::MinaSuccinctRecursive { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::with_golden,
+            ),
+            Self::OuroborosMithril { network, pinned } => box_with_golden(
+                || {
+                    // `None` is the closed admission state: `register_domain`
+                    // refuses it, and an adapter built from it holds no epoch
+                    // stake, so it certifies nothing.
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
+                                network, 0,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
+                },
+                golden,
+                crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::with_golden,
+            ),
+            Self::RestakingAvs { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::restaking_avs::RestakingAvsAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::restaking_avs::RestakingAvsAdapter::with_golden,
+            ),
+            Self::SimplexBft { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::simplex_bft::SimplexBftAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::simplex_bft::SimplexBftAdapter::with_golden,
+            ),
+            Self::StellarScp { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::stellar_fba::StellarScpAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::stellar_fba::StellarScpAdapter::with_golden,
+            ),
+            Self::TonCatchainBft { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::ton_catchain::TonCatchainAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::ton_catchain::TonCatchainAdapter::with_golden,
+            ),
         }
     }
 }
@@ -749,6 +969,21 @@ pub struct IntakeState {
     /// tombstone ledger, folded into [`Self::state_digest`].
     #[serde(default)]
     pub guard: IntakeGuard,
+    /// Evidence-format forks waiting out their challenge window before they
+    /// change a domain's version policy, folded into [`Self::state_digest`].
+    #[serde(default, with = "crate::core::map_keys")]
+    pub pending_fork_schedules: std::collections::BTreeMap<DomainKey, PendingForkSchedule>,
+    /// Governance-pinned `Ouroboros Praos` epoch stake distributions, keyed by
+    /// external network and then by epoch. Registration admits a Cardano spec
+    /// only when every epoch it carries equals the one installed here.
+    #[serde(default)]
+    pub pinned_ouroboros_epochs: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<
+            u64,
+            crate::cross_domain::external::ouroboros_mithril::EpochStake,
+        >,
+    >,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -777,6 +1012,19 @@ pub enum AnchorFamily {
     Ghostdag,
     /// Leaderless asynchronous BFT (`HoneyBadgerBFT`) epoch committee.
     HoneyBadger,
+    /// Chained `HotStuff` BFT epoch validator set.
+    HotStuff,
+    /// Stake-weighted `Bullshark` round-DAG BFT committee.
+    Dag,
+    /// Two-epoch `Casper-FFG` checkpoint validator set.
+    CasperFfg,
+    /// Uncertified three-round `Mysticeti` DAG-BFT committee.
+    Mysticeti,
+    /// `BitVM2` `PoW` checkpoint, guest program and operator key.
+    BitVm,
+    /// One epoch's registered stake distribution (`Ouroboros Praos` with
+    /// `Mithril` certificates).
+    OuroborosEpoch,
 }
 
 impl AnchorFamily {
@@ -792,6 +1040,12 @@ impl AnchorFamily {
             Self::PoWSuccinct => "pow-succinct",
             Self::Ghostdag => "ghostdag",
             Self::HoneyBadger => "honeybadger",
+            Self::HotStuff => "hotstuff",
+            Self::Dag => "dag",
+            Self::CasperFfg => "casper-ffg",
+            Self::Mysticeti => "mysticeti",
+            Self::BitVm => "bitvm",
+            Self::OuroborosEpoch => "ouroboros-epoch",
         }
     }
 }
@@ -821,6 +1075,20 @@ pub enum PinnedExternalAnchor {
     Ghostdag(crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor),
     /// Epoch committee for a leaderless asynchronous `HoneyBadgerBFT` domain.
     HoneyBadger(crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee),
+    /// Epoch validator set for a chained `HotStuff` domain.
+    HotStuff(crate::cross_domain::external::hotstuff::PinnedHotStuffCommittee),
+    /// Round-DAG committee for a `Bullshark` domain.
+    Dag(crate::cross_domain::external::dag_bft::PinnedDagCommittee),
+    /// Epoch validator set for a `Casper-FFG` checkpoint domain.
+    CasperFfg(crate::cross_domain::external::casper_ffg::PinnedFfgCommittee),
+    /// Epoch committee for a `Mysticeti` DAG domain.
+    Mysticeti(crate::cross_domain::external::mysticeti_dag::PinnedMysticetiCommittee),
+    /// `PoW` checkpoint, guest program and operator key for a `BitVM2` domain.
+    BitVm(crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor),
+    /// One epoch's registered stake distribution for an `Ouroboros Praos`
+    /// domain. Keyed by network and epoch: a late certificate of an earlier
+    /// epoch is checked against that epoch's signers, not the newest ones.
+    OuroborosEpoch(crate::cross_domain::external::ouroboros_mithril::EpochStake),
 }
 
 impl PinnedExternalAnchor {
@@ -836,6 +1104,12 @@ impl PinnedExternalAnchor {
             Self::Nipopow(_) => AnchorFamily::PoWSuccinct,
             Self::Ghostdag(_) => AnchorFamily::Ghostdag,
             Self::HoneyBadger(_) => AnchorFamily::HoneyBadger,
+            Self::HotStuff(_) => AnchorFamily::HotStuff,
+            Self::Dag(_) => AnchorFamily::Dag,
+            Self::CasperFfg(_) => AnchorFamily::CasperFfg,
+            Self::Mysticeti(_) => AnchorFamily::Mysticeti,
+            Self::BitVm(_) => AnchorFamily::BitVm,
+            Self::OuroborosEpoch(_) => AnchorFamily::OuroborosEpoch,
         }
     }
 
@@ -942,6 +1216,32 @@ impl PinnedExternalAnchor {
                 // cannot certify a single epoch.
                 committee.validate().map_err(|e| e.to_string())?;
             }
+            // The five committee and covenant families below each own the
+            // validator their adapter runs before every verification; a pin
+            // that fails it could never certify anything, so it is refused
+            // at proposal time with that validator's message.
+            Self::HotStuff(committee) => {
+                crate::cross_domain::external::hotstuff::validate_pinned_committee(committee)
+                    .map_err(|e| e.to_string())?;
+            }
+            Self::Dag(committee) => {
+                crate::cross_domain::external::dag_bft::validate_pinned_committee(committee)
+                    .map_err(|e| e.to_string())?;
+            }
+            Self::CasperFfg(committee) => {
+                committee.validate().map_err(|e| e.to_string())?;
+            }
+            Self::Mysticeti(committee) => {
+                committee.validate().map_err(|e| e.to_string())?;
+            }
+            Self::BitVm(anchor) => {
+                anchor.validate().map_err(|e| e.to_string())?;
+            }
+            Self::OuroborosEpoch(stake) => {
+                // An epoch with no signers, or whose stake sums to zero, has
+                // no threshold a certificate could clear.
+                stake.validate().map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -1045,6 +1345,61 @@ pub enum IntakeError {
     InvalidContradiction { reason: String },
     #[error(transparent)]
     Guard(#[from] IntakeGuardError),
+    #[error(
+        "a fork to version {version} at height {requested_height} comes before the pinned activation height {pinned_height}"
+    )]
+    ForkViolatesPinnedSchedule {
+        version: u32,
+        requested_height: u64,
+        pinned_height: u64,
+    },
+    #[error("the domain already has a fork waiting out its challenge window")]
+    PendingForkAlreadyScheduled,
+    #[error("the domain has no fork open for challenge")]
+    NoPendingForkSchedule,
+    #[error("the fork challenge window closed at height {closed_at}")]
+    ForkChallengeWindowClosed { closed_at: u64 },
+    #[error("refused by the version policy: {0}")]
+    Fork(#[from] crate::cross_domain::external::versioning::ForkError),
+    #[error(
+        "adapter descriptor names consensus family {found}, but the registered spec is bound to {expected}"
+    )]
+    FamilyBindingMismatch { expected: String, found: String },
+}
+
+/// How many Budlum blocks a scheduled fork waits before it changes the
+/// domain's version policy. Inside the window anyone may refute it.
+pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
+
+/// A canonical hard-fork activation an adapter definition pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedForkRule {
+    pub evidence_version: u32,
+    pub activation_height: u64,
+}
+
+/// An evidence-format fork queued by `ExternalDomainTx::ScheduleFork`,
+/// waiting out its challenge window before it reaches the version policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingForkSchedule {
+    pub proposer: Address,
+    pub old_version: u32,
+    pub new_version: u32,
+    pub fork_height: u64,
+    pub grace_heights: u64,
+    pub proposed_at_height: u64,
+    pub activates_at_height: u64,
+}
+
+/// A refutation of a pending fork: finality evidence of the outgoing version
+/// strictly past the claimed sunset height (`fork_height + grace_heights`),
+/// which shows the old format still finalizes where the proposer said it
+/// would not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledForkChallenge {
+    pub domain: DomainKey,
+    pub refuting_evidence: RawConsensusEvidence,
+    pub challenger: Address,
 }
 
 /// Verified receipt emitted by [`IntakeState::slash_on_contradiction`].
@@ -1689,6 +2044,61 @@ impl IntakeState {
         self.pinned_ghostdag_anchors.insert(network.into(), anchor);
     }
 
+    /// Installs the stake distribution of `stake.epoch` for `network` only if
+    /// it can certify anything and does not move the network's epochs back.
+    ///
+    /// # Errors
+    ///
+    /// The named defect.
+    fn install_ouroboros_epoch(
+        &mut self,
+        network: &str,
+        stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
+    ) -> Result<(), String> {
+        PinnedExternalAnchor::OuroborosEpoch(stake.clone()).validate()?;
+        // Epochs move forward. Pinning an older epoch than the newest one
+        // would rewrite a distribution certificates were already checked
+        // against while the vote's own readback named another epoch.
+        if let Some(newest) = self
+            .pinned_ouroboros_epochs
+            .get(network)
+            .and_then(|epochs| epochs.keys().next_back())
+        {
+            if stake.epoch < *newest {
+                return Err(format!(
+                    "epoch {} is older than the newest pinned epoch {newest}",
+                    stake.epoch
+                ));
+            }
+        }
+        self.pin_ouroboros_epoch(network, stake);
+        Ok(())
+    }
+
+    /// Installs the `Ouroboros Praos` stake distribution of `stake.epoch` for
+    /// `network`. WIRING: genesis/test initializer; the production door is
+    /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
+    pub fn pin_ouroboros_epoch(
+        &mut self,
+        network: impl Into<String>,
+        stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
+    ) {
+        self.pinned_ouroboros_epochs
+            .entry(network.into())
+            .or_default()
+            .insert(stake.epoch, stake);
+    }
+
+    /// The pinned stake distribution of `network`'s `epoch`, if one is.
+    #[must_use]
+    pub fn pinned_ouroboros_epoch(
+        &self,
+        network: &str,
+        epoch: u64,
+    ) -> Option<&crate::cross_domain::external::ouroboros_mithril::EpochStake> {
+        self.pinned_ouroboros_epochs.get(network)?.get(&epoch)
+    }
+
     /// Installs the GHOSTDAG pin for `network` only if it is a real trust root.
     ///
     /// The raw setter above takes whatever it is given; this is the checked
@@ -1746,9 +2156,8 @@ impl IntakeState {
     /// execution is the only production caller. The four `pin_*` helpers above
     /// remain the genesis/test initializers; anything that can be reached from
     /// an operator RPC or a node-local flag would fork the chain, because these
-    /// maps are inside `state_digest`. (`HotStuff` and DAG-BFT committees are not
-    /// yet part of `PinnedExternalAnchor`/`AnchorFamily`; they stay genesis/test
-    /// -only until their own governance door is added.)
+    /// maps are inside `state_digest`. Every committee, checkpoint and covenant
+    /// anchor map that `register_domain` reads has a variant here.
     pub fn install_pinned_anchor(&mut self, network: &str, anchor: PinnedExternalAnchor) {
         match anchor {
             PinnedExternalAnchor::Ethereum(committee) => {
@@ -1792,6 +2201,15 @@ impl IntakeState {
                     );
                 }
             }
+            PinnedExternalAnchor::OuroborosEpoch(stake) => {
+                if let Err(err) = self.install_ouroboros_epoch(network, stake) {
+                    tracing::error!(
+                        network,
+                        %err,
+                        "refused to install Ouroboros epoch stake pin"
+                    );
+                }
+            }
             PinnedExternalAnchor::HoneyBadger(committee) => {
                 if let Err(err) = self.install_honeybadger_committee(network, committee) {
                     tracing::error!(
@@ -1799,6 +2217,42 @@ impl IntakeState {
                         %err,
                         "refused to install malformed HoneyBadgerBFT committee pin"
                     );
+                }
+            }
+            anchor @ (PinnedExternalAnchor::HotStuff(_)
+            | PinnedExternalAnchor::Dag(_)
+            | PinnedExternalAnchor::CasperFfg(_)
+            | PinnedExternalAnchor::Mysticeti(_)
+            | PinnedExternalAnchor::BitVm(_)) => {
+                // Defense in depth, as for the families above: a malformed
+                // pin never overwrites an installed root.
+                if let Err(err) = anchor.validate() {
+                    tracing::error!(
+                        network,
+                        family = anchor.family().as_str(),
+                        %err,
+                        "refused to install malformed external anchor pin"
+                    );
+                    return;
+                }
+                let network = network.to_string();
+                match anchor {
+                    PinnedExternalAnchor::HotStuff(committee) => {
+                        self.pinned_hotstuff_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::Dag(committee) => {
+                        self.pinned_dag_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::CasperFfg(committee) => {
+                        self.pinned_casper_ffg_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::Mysticeti(committee) => {
+                        self.pinned_mysticeti_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::BitVm(anchor) => {
+                        self.pinned_bitvm_anchors.insert(network, anchor);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1857,6 +2311,42 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::HoneyBadger),
+            AnchorFamily::HotStuff => self
+                .pinned_hotstuff_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::HotStuff),
+            AnchorFamily::Dag => self
+                .pinned_dag_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::Dag),
+            AnchorFamily::CasperFfg => self
+                .pinned_casper_ffg_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::CasperFfg),
+            AnchorFamily::Mysticeti => self
+                .pinned_mysticeti_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::Mysticeti),
+            AnchorFamily::BitVm => self
+                .pinned_bitvm_anchors
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::BitVm),
+            // A Cardano slot is keyed by epoch as well as network: the anchor a
+            // network-keyed lookup names is the newest pinned epoch, which is
+            // what the next vote must name as the one it expected and what a
+            // new certificate answers to. An older certificate is checked
+            // with the exact `pinned_ouroboros_epoch`.
+            AnchorFamily::OuroborosEpoch => self
+                .pinned_ouroboros_epochs
+                .get(network)
+                .and_then(|epochs| epochs.values().next_back())
+                .cloned()
+                .map(PinnedExternalAnchor::OuroborosEpoch),
         }
     }
 
@@ -1884,6 +2374,7 @@ impl IntakeState {
     /// the same schedule everywhere, or the digests diverge.
     pub fn on_block_committed(&mut self, height: u64) {
         self.registry.set_height(height);
+        self.activate_matured_fork_schedules();
         self.quorum.sweep(height);
         self.guard.sweep(height);
     }
@@ -2084,6 +2575,23 @@ impl IntakeState {
                 return Err(IntakeError::CommitteeNotPinned);
             }
         }
+        // A Cardano spec carries its epochs' stake tables inline, and each one
+        // must be the table governance pinned for that network and epoch: a
+        // registrant that brought its own table would be choosing the quorum
+        // its own Mithril certificates have to clear.
+        if let AdapterSpec::OuroborosMithril {
+            network,
+            pinned: Some(pin),
+        } = &spec
+        {
+            let all_installed = pin
+                .epochs
+                .iter()
+                .all(|stake| self.pinned_ouroboros_epoch(network, stake.epoch) == Some(stake));
+            if !all_installed {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
+        }
         // Fail-closed admission for inline-pinned adapter families: each of
         // these variants carries its governance anchor in the spec itself, and
         // an omitted anchor is the closed admission state refused at the door.
@@ -2096,6 +2604,14 @@ impl IntakeState {
                 | AdapterSpec::ChainKeyNiDkg { pinned: None, .. }
                 | AdapterSpec::HeterogeneousMultiProver { pinned: None, .. }
                 | AdapterSpec::StarkValidityRollup { pinned: None, .. }
+                | AdapterSpec::AuxPowPop { pinned: None, .. }
+                | AdapterSpec::BasedPreconf { pinned: None, .. }
+                | AdapterSpec::MinaSuccinctRecursive { pinned: None, .. }
+                | AdapterSpec::OuroborosMithril { pinned: None, .. }
+                | AdapterSpec::RestakingAvs { pinned: None, .. }
+                | AdapterSpec::SimplexBft { pinned: None, .. }
+                | AdapterSpec::StellarScp { pinned: None, .. }
+                | AdapterSpec::TonCatchainBft { pinned: None, .. }
         ) {
             return Err(IntakeError::CommitteeNotPinned);
         }
@@ -2117,6 +2633,10 @@ impl IntakeState {
             });
         }
         let descriptor = adapter.descriptor();
+        // The spec variant, not the adapter's own descriptor, decides which
+        // family is admitted: a drifted descriptor naming another family
+        // would have the finality policy price the wrong risk.
+        spec.check_family_binding(&descriptor)?;
         let key = self.registry.register(
             spec.network(),
             descriptor,
@@ -2848,6 +3368,221 @@ impl IntakeState {
             .map_err(|e| e.to_string())
     }
 
+    /// Queues an evidence-format fork for [`FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`]
+    /// Budlum blocks. The fork is checked now, against the version policy as
+    /// it stands and against the spec's pinned fork schedule, but the version
+    /// policy does not change until the window has passed unrefuted
+    /// ([`Self::activate_matured_fork_schedules`]). One fork per domain waits
+    /// at a time.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or non-serving domain, a fork already waiting, a fork the
+    /// version policy refuses, or a fork height before the network's pinned
+    /// activation height.
+    pub fn propose_fork_schedule(
+        &mut self,
+        key: &DomainKey,
+        proposer: Address,
+        (old_version, new_version): (u32, u32),
+        fork_height: u64,
+        grace_heights: u64,
+    ) -> Result<PendingForkSchedule, IntakeError> {
+        let (entry, _) = self.serving_entry(key)?;
+        if self.pending_fork_schedules.contains_key(key) {
+            return Err(IntakeError::PendingForkAlreadyScheduled);
+        }
+        if let Some(pinned_height) = entry.spec.pinned_fork_height(new_version) {
+            if fork_height < pinned_height {
+                return Err(IntakeError::ForkViolatesPinnedSchedule {
+                    version: new_version,
+                    requested_height: fork_height,
+                    pinned_height,
+                });
+            }
+        }
+        let Some(reg) = self.registry.domain(key) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        // A dry run: the fork lands only on a version the adapter itself
+        // accepts, and the same check runs again when the window closes.
+        let mut dry_run = reg.versions.clone();
+        dry_run.schedule_fork(
+            old_version,
+            new_version,
+            fork_height,
+            grace_heights,
+            &reg.record.descriptor.accepted_evidence_versions,
+        )?;
+        let proposed_at_height = self.registry.height();
+        let pending = PendingForkSchedule {
+            proposer,
+            old_version,
+            new_version,
+            fork_height,
+            grace_heights,
+            proposed_at_height,
+            activates_at_height: proposed_at_height
+                .saturating_add(FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS),
+        };
+        self.pending_fork_schedules.insert(*key, pending.clone());
+        Ok(pending)
+    }
+
+    /// Moves every pending fork whose challenge window has passed into its
+    /// domain's version policy. Driven by [`Self::on_block_committed`], so
+    /// every node promotes the same forks at the same height. A fork whose
+    /// domain stopped serving in the meantime, or that the version policy no
+    /// longer takes, is dropped rather than applied.
+    pub fn activate_matured_fork_schedules(&mut self) -> usize {
+        let height = self.registry.height();
+        let matured: Vec<DomainKey> = self
+            .pending_fork_schedules
+            .iter()
+            .filter(|(_, pending)| height >= pending.activates_at_height)
+            .map(|(key, _)| *key)
+            .collect();
+        let mut activated = 0usize;
+        for key in matured {
+            let Some(pending) = self.pending_fork_schedules.remove(&key) else {
+                continue;
+            };
+            let Some(reg) = self.registry.domain(&key) else {
+                continue;
+            };
+            if !reg.record.state.serves() {
+                continue;
+            }
+            let mut versions = reg.versions.clone();
+            if versions
+                .schedule_fork(
+                    pending.old_version,
+                    pending.new_version,
+                    pending.fork_height,
+                    pending.grace_heights,
+                    &reg.record.descriptor.accepted_evidence_versions,
+                )
+                .is_ok()
+                && self.set_version_policy(&key, versions).is_ok()
+            {
+                activated = activated.saturating_add(1);
+            }
+        }
+        activated
+    }
+
+    /// Refutes a pending fork inside its challenge window. The challenger
+    /// shows finality evidence of the outgoing version strictly past the
+    /// claimed sunset height, verified by the domain's own adapter. The fork
+    /// is cancelled, the proposer's bond is slashed, and the domain keeps
+    /// serving under the version policy it had.
+    ///
+    /// # Errors
+    ///
+    /// No pending fork, a closed window, a challenge by the proposer, evidence
+    /// of another domain or version, evidence at or below the sunset height,
+    /// or evidence the adapter refuses. A refusal leaves `self` unchanged.
+    pub fn challenge_scheduled_fork(
+        &mut self,
+        challenge: &ScheduledForkChallenge,
+        bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        let evidence = &challenge.refuting_evidence;
+        if evidence.submitter != challenge.challenger {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "refuting evidence submitter must match challenger".to_string(),
+            });
+        }
+        let Some(pending) = self.pending_fork_schedules.get(&challenge.domain).cloned() else {
+            return Err(IntakeError::NoPendingForkSchedule);
+        };
+        if challenge.challenger == pending.proposer || challenge.challenger == Address::zero() {
+            return Err(IntakeError::SelfChallengeForbidden);
+        }
+        let local_height = self.registry.height();
+        if local_height >= pending.activates_at_height {
+            return Err(IntakeError::ForkChallengeWindowClosed {
+                closed_at: pending.activates_at_height,
+            });
+        }
+        let Some(entry) = self.entries.get(&challenge.domain) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        if matches!(entry.spec, AdapterSpec::EthereumSync { .. }) && bls.is_none() {
+            return Err(IntakeError::MissingBlsVerifier);
+        }
+        if DomainKey::from_parts(&evidence.adapter, &evidence.network) != challenge.domain {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "refuting evidence names another domain".to_string(),
+            });
+        }
+        if evidence.evidence_version != pending.old_version {
+            return Err(IntakeError::InvalidContradiction {
+                reason: format!(
+                    "refuting evidence carries version {}, the outgoing version is {}",
+                    evidence.evidence_version, pending.old_version
+                ),
+            });
+        }
+        let Some(sunset_height) = pending.fork_height.checked_add(pending.grace_heights) else {
+            return Err(IntakeError::InvalidContradiction {
+                reason: "the pending fork's sunset height overflows".to_string(),
+            });
+        };
+        if evidence.declared_height <= sunset_height {
+            return Err(IntakeError::InvalidContradiction {
+                reason: format!(
+                    "refuting evidence height {} does not exceed the claimed sunset height {sunset_height}",
+                    evidence.declared_height
+                ),
+            });
+        }
+        let Some(reg) = self.registry.domain(&challenge.domain) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        reg.versions
+            .gate(evidence.evidence_version, evidence.declared_height)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let adapter = entry.spec.build(bls, None);
+        let mut challenge_policy = entry.policy.clone();
+        challenge_policy.max_age = 0;
+        challenge_policy.require_declared_match = true;
+        let verified = adapter
+            .verify(evidence, &challenge_policy)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let evidence_bytes =
+            bincode::serialize(evidence).map_err(|e| IntakeError::InvalidContradiction {
+                reason: e.to_string(),
+            })?;
+        let digest = hash_fields_bytes(&[
+            b"BDLM_FORK_SCHEDULE_CHALLENGE_V1",
+            challenge.domain.as_bytes(),
+            &pending.old_version.to_le_bytes(),
+            &pending.new_version.to_le_bytes(),
+            &pending.fork_height.to_le_bytes(),
+            &pending.grace_heights.to_le_bytes(),
+            &evidence_bytes,
+        ]);
+        let (slashed_atoms, challenger_reward_atoms) = self.registry.slash_fork_proposer(
+            &challenge.domain,
+            pending.proposer,
+            digest,
+            challenge.challenger,
+        )?;
+        self.pending_fork_schedules.remove(&challenge.domain);
+        self.guard
+            .record_adverse_round(challenge.domain, local_height);
+        Ok(ContradictionSlashOutcome {
+            domain: challenge.domain,
+            slashed_prover: pending.proposer,
+            contradicted_digest: digest,
+            height: verified.height,
+            evidence_version: evidence.evidence_version,
+            slashed_atoms,
+            challenger_reward_atoms,
+        })
+    }
+
     /// The descriptor a registered domain was admitted under, for the RPC
     /// surface. Reads the stored entry rather than rebuilding the adapter:
     /// display must not require crypto to be installed.
@@ -2912,6 +3647,18 @@ impl IntakeState {
     #[must_use]
     pub fn production_bls() -> Box<dyn BlsVerifier> {
         Box::new(PairingBls)
+    }
+
+    /// Whether a quorum round of `domain` is open or disputed, which blocks
+    /// a bond exit for that domain: a prover leaving mid-round removes the
+    /// collateral behind its answer. Disputed rounds survive the sweep until
+    /// the challenge resolves them, so waiting does not open the exit.
+    #[must_use]
+    pub fn rounds_block_bond_exit(&self, domain: &DomainKey) -> bool {
+        self.quorum
+            .rounds_of(domain)
+            .iter()
+            .any(|round| matches!(round.state, RoundState::Open | RoundState::Disputed))
     }
 
     /// Default economics for a newly proposed domain: a conservative ceiling
@@ -3461,6 +4208,454 @@ impl IntakeState {
             )
             .map_err(IntakeError::Registry)?;
         Ok(verdict)
+    }
+}
+
+/// Test-only tables over every [`AdapterSpec`] variant.
+///
+/// The declared position of a variant is its bincode index in persisted
+/// consensus state and its first byte in the signed registration preimage.
+/// [`variant_table::declared_index`] matches without a wildcard, so a variant
+/// appended to the enum does not compile until it has a row here, and
+/// [`variant_table::every_variant_unpinned`] is checked against it, so the
+/// list cannot silently skip one.
+#[cfg(test)]
+pub(crate) mod variant_table {
+    use super::AdapterSpec;
+
+    /// Every variant name, in declaration order.
+    pub(crate) const VARIANT_NAMES: [&str; 29] = [
+        "EthereumSync",
+        "ZkVm",
+        "BitcoinSpv",
+        "TendermintCommit",
+        "DataAvailability",
+        "HotStuffQc",
+        "DagCertificate",
+        "CasperFfg",
+        "MysticetiDag",
+        "BitVmCovenant",
+        "SolanaTowerBft",
+        "PoSpaceVdf",
+        "AptosJolteonBft",
+        "NearDoomslugBft",
+        "ChainKeyNiDkg",
+        "BabylonEots",
+        "NipopowSuperblock",
+        "Ghostdag",
+        "HoneyBadgerBft",
+        "HeterogeneousMultiProver",
+        "StarkValidityRollup",
+        "AuxPowPop",
+        "BasedPreconf",
+        "MinaSuccinctRecursive",
+        "OuroborosMithril",
+        "RestakingAvs",
+        "SimplexBft",
+        "StellarScp",
+        "TonCatchainBft",
+    ];
+
+    /// The declared position of `spec`'s variant.
+    pub(crate) fn declared_index(spec: &AdapterSpec) -> usize {
+        match spec {
+            AdapterSpec::EthereumSync { .. } => 0,
+            AdapterSpec::ZkVm { .. } => 1,
+            AdapterSpec::BitcoinSpv { .. } => 2,
+            AdapterSpec::TendermintCommit { .. } => 3,
+            AdapterSpec::DataAvailability { .. } => 4,
+            AdapterSpec::HotStuffQc { .. } => 5,
+            AdapterSpec::DagCertificate { .. } => 6,
+            AdapterSpec::CasperFfg { .. } => 7,
+            AdapterSpec::MysticetiDag { .. } => 8,
+            AdapterSpec::BitVmCovenant { .. } => 9,
+            AdapterSpec::SolanaTowerBft { .. } => 10,
+            AdapterSpec::PoSpaceVdf { .. } => 11,
+            AdapterSpec::AptosJolteonBft { .. } => 12,
+            AdapterSpec::NearDoomslugBft { .. } => 13,
+            AdapterSpec::ChainKeyNiDkg { .. } => 14,
+            AdapterSpec::BabylonEots { .. } => 15,
+            AdapterSpec::NipopowSuperblock { .. } => 16,
+            AdapterSpec::Ghostdag { .. } => 17,
+            AdapterSpec::HoneyBadgerBft { .. } => 18,
+            AdapterSpec::HeterogeneousMultiProver { .. } => 19,
+            AdapterSpec::StarkValidityRollup { .. } => 20,
+            AdapterSpec::AuxPowPop { .. } => 21,
+            AdapterSpec::BasedPreconf { .. } => 22,
+            AdapterSpec::MinaSuccinctRecursive { .. } => 23,
+            AdapterSpec::OuroborosMithril { .. } => 24,
+            AdapterSpec::RestakingAvs { .. } => 25,
+            AdapterSpec::SimplexBft { .. } => 26,
+            AdapterSpec::StellarScp { .. } => 27,
+            AdapterSpec::TonCatchainBft { .. } => 28,
+        }
+    }
+
+    /// The variant name of `spec`.
+    pub(crate) fn variant_name(spec: &AdapterSpec) -> &'static str {
+        VARIANT_NAMES[declared_index(spec)]
+    }
+
+    /// One spec of every variant with its pin left out, in declaration order.
+    pub(crate) fn every_variant_unpinned() -> Vec<AdapterSpec> {
+        let n = |s: &str| s.to_string();
+        vec![
+            AdapterSpec::EthereumSync {
+                network: n("ethereumsync"),
+                committee: None,
+            },
+            AdapterSpec::ZkVm {
+                network: n("zkvm"),
+                program_hash: None,
+                chain_id: None,
+            },
+            AdapterSpec::BitcoinSpv {
+                network: n("bitcoinspv"),
+                anchor: None,
+            },
+            AdapterSpec::TendermintCommit {
+                network: n("tendermint"),
+                chain_id: n("chain"),
+                validator_set_hash: None,
+            },
+            AdapterSpec::DataAvailability {
+                network: n("dataavailability"),
+                committee: None,
+            },
+            AdapterSpec::HotStuffQc {
+                network: n("hotstuffqc"),
+                committee: None,
+            },
+            AdapterSpec::DagCertificate {
+                network: n("dagcertificate"),
+                committee: None,
+            },
+            AdapterSpec::CasperFfg {
+                network: n("casperffg"),
+                committee: None,
+            },
+            AdapterSpec::MysticetiDag {
+                network: n("mysticetidag"),
+                committee: None,
+            },
+            AdapterSpec::BitVmCovenant {
+                network: n("bitvmcovenant"),
+                anchor: None,
+            },
+            AdapterSpec::SolanaTowerBft {
+                network: n("solanatowerbft"),
+                pinned: None,
+            },
+            AdapterSpec::PoSpaceVdf {
+                network: n("pospacevdf"),
+                pinned: None,
+            },
+            AdapterSpec::AptosJolteonBft {
+                network: n("aptosjolteonbft"),
+                pinned: None,
+            },
+            AdapterSpec::NearDoomslugBft {
+                network: n("neardoomslugbft"),
+                pinned: None,
+            },
+            AdapterSpec::ChainKeyNiDkg {
+                network: n("chainkeynidkg"),
+                pinned: None,
+            },
+            AdapterSpec::BabylonEots {
+                network: n("babyloneots"),
+                pinned: None,
+            },
+            AdapterSpec::NipopowSuperblock {
+                network: n("nipopowsuperblock"),
+                genesis: None,
+            },
+            AdapterSpec::Ghostdag {
+                network: n("ghostdag"),
+                anchor: None,
+            },
+            AdapterSpec::HoneyBadgerBft {
+                network: n("honeybadgerbft"),
+                committee: None,
+            },
+            AdapterSpec::HeterogeneousMultiProver {
+                network: n("heterogeneousmultiprover"),
+                pinned: None,
+            },
+            AdapterSpec::StarkValidityRollup {
+                network: n("starkvalidityrollup"),
+                pinned: None,
+            },
+            AdapterSpec::AuxPowPop {
+                network: n("auxpowpop"),
+                pinned: None,
+            },
+            AdapterSpec::BasedPreconf {
+                network: n("basedpreconf"),
+                pinned: None,
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: n("minasuccinctrecursive"),
+                pinned: None,
+            },
+            AdapterSpec::OuroborosMithril {
+                network: n("ouroborosmithril"),
+                pinned: None,
+            },
+            AdapterSpec::RestakingAvs {
+                network: n("restakingavs"),
+                pinned: None,
+            },
+            AdapterSpec::SimplexBft {
+                network: n("simplexbft"),
+                pinned: None,
+            },
+            AdapterSpec::StellarScp {
+                network: n("stellarscp"),
+                pinned: None,
+            },
+            AdapterSpec::TonCatchainBft {
+                network: n("toncatchainbft"),
+                pinned: None,
+            },
+        ]
+    }
+
+    /// One pinned spec of every family whose pin travels inline in the spec,
+    /// each pin non-degenerate so the built adapter reports a trust anchor.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn inline_pinned_family_specs() -> Vec<AdapterSpec> {
+        use crate::cross_domain::external::{
+            aptos_jolteon_bft::{JolteonValidator, PinnedJolteonEpochState},
+            auxpow_pop::PinnedAuxPowAnchor,
+            based_preconf::{BasedPreconfValidator, PinnedBasedPreconfCommittee},
+            chain_key_ni_dkg::PinnedChainKeyRoot,
+            heterogeneous_multiprover::{
+                MultiProverCommitteeMember, PinnedFaultProposer, PinnedMultiProverConfig,
+            },
+            mina_recursive::PinnedSuccinctGenesis,
+            near_doomslug::{NearBlockProducer, PinnedNearEpoch},
+            ouroboros_mithril::{EpochSigner, EpochStake, PinnedPraosEpochs},
+            pospace_vdf::PinnedPoSpaceAnchor,
+            restaking_avs::{AvsQuorumMember, PinnedRestakingAvsSet, RestakedOperator},
+            simplex_bft::{PinnedSimplexCommittee, SimplexValidator},
+            solana_tower_bft::{PinnedSolEpoch, SolanaValidator},
+            stark_validity_rollup::PinnedStarkRollupConfig,
+            stellar_fba::{PinnedScpTier, ScpQuorumSet, ScpValidatorNode},
+            ton_catchain::{PinnedTonMasterchainAnchor, TonValidator},
+        };
+        let h = |b: u8| [b; 32];
+        vec![
+            AdapterSpec::SolanaTowerBft {
+                network: "solana-mainnet".to_string(),
+                pinned: Some(PinnedSolEpoch {
+                    genesis_hash_hex: "4w4".repeat(20),
+                    epoch: 1,
+                    first_slot: 0,
+                    last_slot: 432_000,
+                    has_bonded_slash_escrow: true,
+                    validators: vec![SolanaValidator {
+                        vote_account: h(1),
+                        stake_lamports: 10,
+                        ed25519_pubkey: h(2),
+                        pq_pubkey: vec![0x01],
+                    }],
+                }),
+            },
+            AdapterSpec::PoSpaceVdf {
+                network: "chia-mainnet".to_string(),
+                pinned: Some(PinnedPoSpaceAnchor {
+                    genesis_challenge: h(3),
+                    min_plot_k: 20,
+                    min_iterations_per_block: 1,
+                    max_iterations_per_block: 1_000_000,
+                    required_depth: 2000,
+                    min_cumulative_weight: 2_000,
+                    require_pq_attestation: false,
+                    pq_attestor_pubkey: None,
+                }),
+            },
+            AdapterSpec::AptosJolteonBft {
+                network: "aptos-mainnet".to_string(),
+                pinned: Some(PinnedJolteonEpochState {
+                    epoch: 5,
+                    validators: vec![JolteonValidator {
+                        ed25519_pubkey: h(4),
+                        voting_power: 1,
+                        pq_pubkey: vec![0x02],
+                    }],
+                }),
+            },
+            AdapterSpec::NearDoomslugBft {
+                network: "near-mainnet".to_string(),
+                pinned: Some(PinnedNearEpoch {
+                    epoch_id: h(5),
+                    next_epoch_id: h(6),
+                    next_bp_hash: h(7),
+                    block_producers: vec![NearBlockProducer {
+                        account_id: "prod.near".to_string(),
+                        ed25519_pubkey: h(8),
+                        stake: 100,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::ChainKeyNiDkg {
+                network: "ic-mainnet".to_string(),
+                pinned: Some(PinnedChainKeyRoot {
+                    subnet_id: h(9),
+                    root_bls_pubkey: vec![0x0a],
+                    root_pq_pubkey: vec![0x0b],
+                    dkg_interval_length: 100,
+                    min_registry_version: 1,
+                }),
+            },
+            AdapterSpec::HeterogeneousMultiProver {
+                network: "multiprover-mainnet".to_string(),
+                pinned: Some(PinnedMultiProverConfig {
+                    stark_program_hash: h(0x0d),
+                    chain_id: 1,
+                    challenge_window_secs: 3600,
+                    min_fault_bond_atoms: 100,
+                    fault_proposers: vec![PinnedFaultProposer {
+                        ed25519_pk: h(0x0e),
+                        pq_pk: vec![0x0f],
+                    }],
+                    expected_measurement: h(0x10),
+                    committee: vec![MultiProverCommitteeMember {
+                        ed25519_pk: h(0x11),
+                        pq_pk: vec![0x12],
+                        weight: 1,
+                    }],
+                    require_canonical_stark_set: true,
+                    require_pq_leg: false,
+                }),
+            },
+            AdapterSpec::StarkValidityRollup {
+                network: "starknet-mainnet".to_string(),
+                pinned: Some(PinnedStarkRollupConfig {
+                    network_id: "starknet-mainnet".to_string(),
+                    chain_id: 534_352,
+                    pinned_program_hash: h(0x16),
+                    trusted_batch_number: 100,
+                    trusted_state_root: h(0x17),
+                    expected_forced_queue_head: h(0x18),
+                    max_forced_inclusion_lag_batches: 128,
+                    require_canonical_program: true,
+                }),
+            },
+            AdapterSpec::AuxPowPop {
+                network: "auxpow-mainnet".to_string(),
+                pinned: Some(PinnedAuxPowAnchor {
+                    aux_chain_id: 1,
+                    trusted_parent_hash: h(0x21),
+                    max_target_bits: 0x1d00_ffff,
+                    min_cumulative_work: h(0x01),
+                    min_confirmations: 6,
+                    pop_signers: Vec::new(),
+                }),
+            },
+            AdapterSpec::BasedPreconf {
+                network: "based-mainnet".to_string(),
+                pinned: Some(PinnedBasedPreconfCommittee {
+                    epoch: 1,
+                    l1_chain_id: 1,
+                    require_focil: true,
+                    members: vec![BasedPreconfValidator {
+                        ed25519_pubkey: h(0x22),
+                        voting_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: "mina-mainnet".to_string(),
+                pinned: Some(PinnedSuccinctGenesis {
+                    genesis_state_hash: h(0x23),
+                    genesis_staking_ledger_root: h(0x24),
+                    step_program_hash: h(0x25),
+                    slots_per_sub_window: 7,
+                    slots_per_epoch: 7_140,
+                    min_window_density_slots: 33,
+                    aggregator_ed25519_pubkey: h(0x26),
+                }),
+            },
+            AdapterSpec::OuroborosMithril {
+                network: "cardano-mainnet".to_string(),
+                pinned: Some(PinnedPraosEpochs {
+                    chain_id: 764_824_073,
+                    epochs: vec![EpochStake {
+                        epoch: 500,
+                        signers: vec![EpochSigner {
+                            public_key: h(0x27),
+                            stake: 1_000,
+                        }],
+                    }],
+                }),
+            },
+            AdapterSpec::RestakingAvs {
+                network: "avs-mainnet".to_string(),
+                pinned: Some(PinnedRestakingAvsSet {
+                    epoch: 1,
+                    min_withdrawal_delay: 100,
+                    max_shared_avs_per_operator: 3,
+                    min_effective_restaked_stake: 1_000,
+                    native_validators: vec![AvsQuorumMember {
+                        ed25519_pubkey: h(0x28),
+                        stake_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                    restaked_operators: vec![RestakedOperator {
+                        ed25519_pubkey: h(0x29),
+                        raw_stake: 5_000,
+                        shared_avs_count: 1,
+                        pq_pubkey: Vec::new(),
+                    }],
+                    eots_providers: Vec::new(),
+                }),
+            },
+            AdapterSpec::SimplexBft {
+                network: "simplex-mainnet".to_string(),
+                pinned: Some(PinnedSimplexCommittee {
+                    epoch: 1,
+                    validators: vec![SimplexValidator {
+                        ed25519_pubkey: h(0x2a),
+                        stake_weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::StellarScp {
+                network: "stellar-pubnet".to_string(),
+                pinned: Some(PinnedScpTier {
+                    network_passphrase: "Public Global Stellar Network ; September 2015"
+                        .to_string(),
+                    has_bonded_slash_escrow: false,
+                    nodes: vec![ScpValidatorNode {
+                        ed25519_pubkey: h(0x2b),
+                        quorum_set: ScpQuorumSet {
+                            threshold: 1,
+                            validators: vec![h(0x2b)],
+                            inner_sets: Vec::new(),
+                        },
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+            AdapterSpec::TonCatchainBft {
+                network: "ton-mainnet".to_string(),
+                pinned: Some(PinnedTonMasterchainAnchor {
+                    key_block_seqno: 1,
+                    utime_since: 1_000,
+                    utime_until: 2_000,
+                    validators: vec![TonValidator {
+                        ed25519_pubkey: h(0x2c),
+                        weight: 10,
+                        pq_pubkey: Vec::new(),
+                    }],
+                }),
+            },
+        ]
     }
 }
 
@@ -4717,6 +5912,180 @@ mod tests {
             intake.state_digest().expect("digest"),
             other.state_digest().expect("digest")
         );
+    }
+
+    /// The committee, round-DAG, FFG, Mysticeti and BitVM anchor maps that
+    /// `register_domain` reads each have a governance door: a vote's
+    /// `PinnedExternalAnchor` installs into the map the registration checks,
+    /// reads back under its own family, and a malformed pin is refused at
+    /// proposal time and never overwrites an installed root.
+    #[test]
+    fn every_committee_anchor_map_has_a_governance_door() {
+        use crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor;
+        use crate::cross_domain::external::casper_ffg::{FfgValidator, PinnedFfgCommittee};
+        use crate::cross_domain::external::dag_bft::{DagBftValidator, PinnedDagCommittee};
+        use crate::cross_domain::external::hotstuff::{HotStuffValidator, PinnedHotStuffCommittee};
+        use crate::cross_domain::external::mysticeti_dag::{
+            MysticetiMember, PinnedMysticetiCommittee,
+        };
+
+        let key = crate::crypto::primitives::KeyPair::from_seed(&[0x5A; 32])
+            .expect("ed25519 key")
+            .public_key_bytes();
+        let anchors = [
+            PinnedExternalAnchor::HotStuff(PinnedHotStuffCommittee {
+                epoch: 7,
+                members: vec![HotStuffValidator {
+                    ed25519_pubkey: key,
+                    voting_weight: 10,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+            PinnedExternalAnchor::Dag(PinnedDagCommittee {
+                epoch: 7,
+                members: vec![DagBftValidator {
+                    ed25519_pubkey: key,
+                    voting_weight: 10,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+            PinnedExternalAnchor::CasperFfg(
+                PinnedFfgCommittee::new(
+                    10,
+                    vec![FfgValidator {
+                        pubkey: key,
+                        stake: 1_000,
+                        pq_pubkey: Vec::new(),
+                    }],
+                )
+                .expect("ffg committee"),
+            ),
+            PinnedExternalAnchor::Mysticeti(
+                PinnedMysticetiCommittee::new(
+                    3,
+                    vec![MysticetiMember {
+                        ed25519_pubkey: key,
+                        voting_weight: 500,
+                        pq_pubkey: Vec::new(),
+                    }],
+                )
+                .expect("mysticeti committee"),
+            ),
+            PinnedExternalAnchor::BitVm(PinnedBitVmAnchor {
+                height: 50,
+                block_hash: [0x12; 32],
+                bits: 0x207f_ffff,
+                program_hash: [0x77; 32],
+                min_pow_confirmations: 6,
+                challenge_blocks: 4,
+                operator_ed25519_pubkey: key,
+                operator_pq_pubkey: Vec::new(),
+            }),
+        ];
+        let expected_families = [
+            AnchorFamily::HotStuff,
+            AnchorFamily::Dag,
+            AnchorFamily::CasperFfg,
+            AnchorFamily::Mysticeti,
+            AnchorFamily::BitVm,
+        ];
+
+        let mut intake = IntakeState::new();
+        for (anchor, family) in anchors.iter().zip(expected_families) {
+            assert_eq!(anchor.family(), family);
+            anchor
+                .validate()
+                .unwrap_or_else(|e| panic!("{} pin must validate: {e}", family.as_str()));
+            assert_eq!(intake.pinned_anchor(family, "net"), None);
+            intake.install_pinned_anchor("net", anchor.clone());
+            assert_eq!(intake.pinned_anchor(family, "net").as_ref(), Some(anchor));
+            assert!(intake
+                .pinned_anchor_digest(family, "net")
+                .expect("digest")
+                .is_some());
+        }
+        assert_eq!(intake.pinned_hotstuff_committees.len(), 1);
+        assert_eq!(intake.pinned_dag_committees.len(), 1);
+        assert_eq!(intake.pinned_casper_ffg_committees.len(), 1);
+        assert_eq!(intake.pinned_mysticeti_committees.len(), 1);
+        assert_eq!(intake.pinned_bitvm_anchors.len(), 1);
+
+        // A zero-weight member is the shape of a committee, not one: refused
+        // at proposal time, and the install door keeps the installed root.
+        let PinnedExternalAnchor::HotStuff(mut bad_hotstuff) = anchors[0].clone() else {
+            unreachable!()
+        };
+        bad_hotstuff.members[0].voting_weight = 0;
+        let bad = PinnedExternalAnchor::HotStuff(bad_hotstuff);
+        assert!(bad.validate().is_err());
+        intake.install_pinned_anchor("net", bad);
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::HotStuff, "net").as_ref(),
+            Some(&anchors[0])
+        );
+        let PinnedExternalAnchor::Dag(mut bad_dag) = anchors[1].clone() else {
+            unreachable!()
+        };
+        bad_dag.members.clear();
+        assert!(PinnedExternalAnchor::Dag(bad_dag).validate().is_err());
+        let PinnedExternalAnchor::BitVm(mut bad_bitvm) = anchors[4].clone() else {
+            unreachable!()
+        };
+        bad_bitvm.block_hash = [0u8; 32];
+        assert!(PinnedExternalAnchor::BitVm(bad_bitvm).validate().is_err());
+    }
+
+    /// The anchor a governance vote carries is persisted and signed through
+    /// bincode: the five committee families were appended after the eight
+    /// older ones, so their variant indices are 8..=12 in both enums.
+    #[test]
+    fn appended_anchor_families_keep_their_bincode_indices() {
+        let families = [
+            (AnchorFamily::Ethereum, 0u32),
+            (AnchorFamily::HoneyBadger, 7),
+            (AnchorFamily::HotStuff, 8),
+            (AnchorFamily::Dag, 9),
+            (AnchorFamily::CasperFfg, 10),
+            (AnchorFamily::Mysticeti, 11),
+            (AnchorFamily::BitVm, 12),
+        ];
+        for (family, index) in families {
+            let bytes = bincode::serialize(&family).expect("encode family");
+            assert_eq!(
+                bytes,
+                index.to_le_bytes().to_vec(),
+                "{} moved on the wire",
+                family.as_str()
+            );
+        }
+        let bitvm = PinnedExternalAnchor::BitVm(
+            crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor {
+                height: 1,
+                block_hash: [1; 32],
+                bits: 0x207f_ffff,
+                program_hash: [2; 32],
+                min_pow_confirmations: 1,
+                challenge_blocks: 1,
+                operator_ed25519_pubkey: [3; 32],
+                operator_pq_pubkey: Vec::new(),
+            },
+        );
+        let bytes = bincode::serialize(&bitvm).expect("encode anchor");
+        assert_eq!(bytes[..4], 12u32.to_le_bytes());
+
+        assert_eq!(
+            bincode::serialize(&AnchorFamily::OuroborosEpoch).expect("encode family"),
+            13u32.to_le_bytes().to_vec(),
+            "the Cardano epoch family is appended after BitVM"
+        );
+        let cardano = PinnedExternalAnchor::OuroborosEpoch(
+            crate::cross_domain::external::ouroboros_mithril::EpochStake {
+                epoch: 1,
+                signers: Vec::new(),
+            },
+        );
+        let bytes = bincode::serialize(&cardano).expect("encode anchor");
+        assert_eq!(bytes[..4], 13u32.to_le_bytes());
     }
 
     #[test]
@@ -6335,124 +7704,9 @@ mod tests {
         );
     }
 
-    fn additional_family_specs_with_pins() -> Vec<AdapterSpec> {
-        use crate::cross_domain::external::{
-            aptos_jolteon_bft::{JolteonValidator, PinnedJolteonEpochState},
-            chain_key_ni_dkg::PinnedChainKeyRoot,
-            heterogeneous_multiprover::{
-                MultiProverCommitteeMember, PinnedFaultProposer, PinnedMultiProverConfig,
-            },
-            near_doomslug::{NearBlockProducer, PinnedNearEpoch},
-            pospace_vdf::PinnedPoSpaceAnchor,
-            solana_tower_bft::{PinnedSolEpoch, SolanaValidator},
-            stark_validity_rollup::PinnedStarkRollupConfig,
-        };
-        let h = |b: u8| [b; 32];
-        vec![
-            AdapterSpec::SolanaTowerBft {
-                network: "solana-mainnet".to_string(),
-                pinned: Some(PinnedSolEpoch {
-                    genesis_hash_hex: "4w4".repeat(20),
-                    epoch: 1,
-                    first_slot: 0,
-                    last_slot: 432_000,
-                    has_bonded_slash_escrow: true,
-                    validators: vec![SolanaValidator {
-                        vote_account: h(1),
-                        stake_lamports: 10,
-                        ed25519_pubkey: h(2),
-                        pq_pubkey: vec![0x01],
-                    }],
-                }),
-            },
-            AdapterSpec::PoSpaceVdf {
-                network: "chia-mainnet".to_string(),
-                pinned: Some(PinnedPoSpaceAnchor {
-                    genesis_challenge: h(3),
-                    min_plot_k: 20,
-                    min_iterations_per_block: 1,
-                    max_iterations_per_block: 1_000_000,
-                    required_depth: 2000,
-                    min_cumulative_weight: 2_000,
-                    require_pq_attestation: false,
-                    pq_attestor_pubkey: None,
-                }),
-            },
-            AdapterSpec::AptosJolteonBft {
-                network: "aptos-mainnet".to_string(),
-                pinned: Some(PinnedJolteonEpochState {
-                    epoch: 5,
-                    validators: vec![JolteonValidator {
-                        ed25519_pubkey: h(4),
-                        voting_power: 1,
-                        pq_pubkey: vec![0x02],
-                    }],
-                }),
-            },
-            AdapterSpec::NearDoomslugBft {
-                network: "near-mainnet".to_string(),
-                pinned: Some(PinnedNearEpoch {
-                    epoch_id: h(5),
-                    next_epoch_id: h(6),
-                    next_bp_hash: h(7),
-                    block_producers: vec![NearBlockProducer {
-                        account_id: "prod.near".to_string(),
-                        ed25519_pubkey: h(8),
-                        stake: 100,
-                        pq_pubkey: Vec::new(),
-                    }],
-                }),
-            },
-            AdapterSpec::ChainKeyNiDkg {
-                network: "ic-mainnet".to_string(),
-                pinned: Some(PinnedChainKeyRoot {
-                    subnet_id: h(9),
-                    root_bls_pubkey: vec![0x0a],
-                    root_pq_pubkey: vec![0x0b],
-                    dkg_interval_length: 100,
-                    min_registry_version: 1,
-                }),
-            },
-            AdapterSpec::HeterogeneousMultiProver {
-                network: "multiprover-mainnet".to_string(),
-                pinned: Some(PinnedMultiProverConfig {
-                    stark_program_hash: h(0x0d),
-                    chain_id: 1,
-                    challenge_window_secs: 3600,
-                    min_fault_bond_atoms: 100,
-                    fault_proposers: vec![PinnedFaultProposer {
-                        ed25519_pk: h(0x0e),
-                        pq_pk: vec![0x0f],
-                    }],
-                    expected_measurement: h(0x10),
-                    committee: vec![MultiProverCommitteeMember {
-                        ed25519_pk: h(0x11),
-                        pq_pk: vec![0x12],
-                        weight: 1,
-                    }],
-                    require_canonical_stark_set: true,
-                    require_pq_leg: false,
-                }),
-            },
-            AdapterSpec::StarkValidityRollup {
-                network: "starknet-mainnet".to_string(),
-                pinned: Some(PinnedStarkRollupConfig {
-                    network_id: "starknet-mainnet".to_string(),
-                    chain_id: 534_352,
-                    pinned_program_hash: h(0x16),
-                    trusted_batch_number: 100,
-                    trusted_state_root: h(0x17),
-                    expected_forced_queue_head: h(0x18),
-                    max_forced_inclusion_lag_batches: 128,
-                    require_canonical_program: true,
-                }),
-            },
-        ]
-    }
-
     #[test]
     fn additional_family_specs_build_report_their_network_and_roundtrip() {
-        for spec in additional_family_specs_with_pins() {
+        for spec in variant_table::inline_pinned_family_specs() {
             let expected_network = spec.network().to_string();
             let desc = spec.build(None, None).descriptor().id;
             let adapter = spec.build(None, None);
@@ -6525,10 +7779,10 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_new_adapters_report_pinned_trust_anchor_honestly() {
+    fn every_pinned_family_adapter_reports_its_trust_anchor_honestly() {
         use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
 
-        let mut pinned_specs = additional_family_specs_with_pins();
+        let mut pinned_specs = variant_table::inline_pinned_family_specs();
         pinned_specs.push(AdapterSpec::BabylonEots {
             network: babylon_ts::NETWORK.to_string(),
             pinned: Some(babylon_ts::pinned()),
@@ -6545,7 +7799,14 @@ mod tests {
             network: ghostdag_golden.network,
             anchor: Some(ghostdag_pin),
         });
-        assert_eq!(pinned_specs.len(), 10);
+        // Every spec the door builds a pin for: the inline-pinned families plus
+        // the three whose pins come from their own modules' fixtures.
+        assert_eq!(
+            pinned_specs.len(),
+            variant_table::inline_pinned_family_specs().len() + 3,
+            "every pinned family spec must be enumerated"
+        );
+        assert_eq!(pinned_specs.len(), 18);
         for spec in &pinned_specs {
             assert!(
                 spec.build(None, None).has_pinned_trust_anchor(),
@@ -6595,6 +7856,38 @@ mod tests {
                 network: "starknet-mainnet".to_string(),
                 pinned: None,
             },
+            AdapterSpec::AuxPowPop {
+                network: "auxpowpop-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::BasedPreconf {
+                network: "basedpreconf-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::MinaSuccinctRecursive {
+                network: "minasuccinctrecursive-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::OuroborosMithril {
+                network: "ouroborosmithril-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::RestakingAvs {
+                network: "restakingavs-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::SimplexBft {
+                network: "simplexbft-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::StellarScp {
+                network: "stellarscp-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::TonCatchainBft {
+                network: "toncatchainbft-mainnet".to_string(),
+                pinned: None,
+            },
         ];
         for spec in &unpinned_specs {
             assert!(
@@ -6615,5 +7908,555 @@ mod tests {
             .has_pinned_trust_anchor(),
             "BabylonEots without epoch keys must remain fail-closed"
         );
+    }
+
+    /// A spec's bincode index is its declared position, and every variant
+    /// round-trips on its own.
+    ///
+    /// `AdapterSpec` is persisted in consensus state with bincode, which
+    /// writes a variant as its declaration index. Inserting or reordering a
+    /// variant would reinterpret every registration already stored, so the
+    /// order is pinned here: index `i` is the `i`-th declared variant, with
+    /// no gap and no repeat.
+    #[test]
+    fn adapter_spec_bincode_index_is_its_declared_position() {
+        let specs = variant_table::every_variant_unpinned();
+        assert_eq!(specs.len(), variant_table::VARIANT_NAMES.len());
+        for (position, spec) in specs.iter().enumerate() {
+            assert_eq!(
+                variant_table::declared_index(spec),
+                position,
+                "{} is listed out of declaration order",
+                variant_table::variant_name(spec)
+            );
+            let bytes = bincode::serialize(spec).expect("a stored spec serializes");
+            let index = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(
+                usize::try_from(index).expect("index fits"),
+                position,
+                "{} moved to bincode index {index}: stored registrations would be reinterpreted",
+                variant_table::variant_name(spec)
+            );
+            let back: AdapterSpec =
+                bincode::deserialize(&bytes).expect("the same bytes deserialize");
+            assert_eq!(
+                &back,
+                spec,
+                "{} must round-trip on its own",
+                variant_table::variant_name(spec)
+            );
+        }
+        for spec in variant_table::inline_pinned_family_specs() {
+            let back: AdapterSpec =
+                bincode::deserialize(&bincode::serialize(&spec).expect("a pinned spec serializes"))
+                    .expect("a pinned spec deserializes");
+            assert_eq!(back, spec);
+        }
+    }
+
+    /// Every variant without its pin is refused at the door with exactly
+    /// `CommitteeNotPinned`, collected over the whole table before failing.
+    #[test]
+    fn every_variant_refuses_registration_without_its_pin() {
+        let mut leaks = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let mut state = IntakeState::new();
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let versions = versions_for(&spec);
+            let golden = golden_for(&spec);
+            let outcome = state.register_domain(
+                RegistrationRequest {
+                    spec,
+                    policy: VerificationPolicy::strict(1_000),
+                    economics,
+                    versions,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                Some(Box::new(StrictTestBls)),
+            );
+            match outcome {
+                Err(IntakeError::CommitteeNotPinned) => {}
+                other => leaks.push(format!("{name}: {other:?}")),
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "unpinned specs not refused closed: {leaks:?}"
+        );
+    }
+
+    /// A pinned spec is not refused for a missing pin: the canary above is
+    /// not red for everything.
+    #[test]
+    fn a_pinned_inline_spec_is_not_refused_for_a_missing_pin() {
+        for spec in variant_table::inline_pinned_family_specs() {
+            let name = spec.network().to_string();
+            let mut state = IntakeState::new();
+            // The Cardano family's inline tables must also be the ones
+            // governance installed.
+            if let AdapterSpec::OuroborosMithril {
+                network,
+                pinned: Some(pin),
+            } = &spec
+            {
+                for stake in &pin.epochs {
+                    state.pin_ouroboros_epoch(network.clone(), stake.clone());
+                }
+            }
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let versions = versions_for(&spec);
+            let golden = golden_for(&spec);
+            let outcome = state.register_domain(
+                RegistrationRequest {
+                    spec,
+                    policy: VerificationPolicy::strict(1_000),
+                    economics,
+                    versions,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                None,
+            );
+            assert_ne!(
+                outcome.err(),
+                Some(IntakeError::CommitteeNotPinned),
+                "{name}: a pinned spec was refused as unpinned"
+            );
+        }
+    }
+
+    /// Every live variant resolves to exactly one built-in verifier family,
+    /// the mapping is one-to-one, and an adapter built without its pin is
+    /// refused by that family before a byte of evidence is read. The one
+    /// variant whose signature profile is disabled advertises a kind no
+    /// family resolves, so the bridge refuses it on its other branch, and it
+    /// never claims a trust anchor, pinned or not.
+    #[test]
+    fn every_unpinned_adapter_is_refused_by_its_verifier_family() {
+        use crate::domain::finality_proof_model::{ExternalShapeError, ExternalVerifierFamily};
+
+        const DISABLED_PROFILES: [&str; 1] = ["HoneyBadgerBft"];
+        let mut families = std::collections::BTreeSet::new();
+        let mut disabled = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let adapter = spec.build(None, None);
+            let descriptor = adapter.descriptor();
+            assert!(
+                !adapter.has_pinned_trust_anchor(),
+                "{name}: an unpinned adapter claims a trust anchor"
+            );
+            let Some(family) =
+                ExternalVerifierFamily::from_consensus_kind(&descriptor.consensus_kind)
+            else {
+                disabled.push(name);
+                continue;
+            };
+            assert_eq!(family.consensus_kind(), descriptor.consensus_kind, "{name}");
+            assert!(
+                families.insert(family),
+                "{name}: two variants resolve to {family:?}"
+            );
+            assert!(
+                !adapter.has_pinned_trust_anchor(),
+                "{name}: an unpinned adapter claims a trust anchor"
+            );
+            assert_eq!(
+                family.verify_descriptor(&descriptor, adapter.has_pinned_trust_anchor()),
+                Err(ExternalShapeError::MissingTrustAnchor { family }),
+                "{name}: refused for the wrong reason"
+            );
+        }
+        assert_eq!(
+            disabled, DISABLED_PROFILES,
+            "a live variant names no family"
+        );
+        assert_eq!(
+            families.len() + disabled.len(),
+            variant_table::VARIANT_NAMES.len()
+        );
+    }
+
+    /// Every variant names the family its built adapter advertises, so the
+    /// binding gate in `register_domain` passes the production adapters. The
+    /// disabled HoneyBadgerBFT profile advertises a kind no family resolves,
+    /// so the gate refuses it on top of its admission refusal.
+    #[test]
+    fn every_variant_is_bound_to_the_family_its_adapter_advertises() {
+        let mut unbound = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let descriptor = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+            match spec.check_family_binding(&descriptor) {
+                Ok(()) => assert_eq!(
+                    spec.verifier_family().consensus_kind(),
+                    descriptor.consensus_kind,
+                    "{name}"
+                ),
+                Err(IntakeError::FamilyBindingMismatch { expected, found }) => {
+                    assert_eq!(expected, spec.verifier_family().consensus_kind());
+                    assert_eq!(found, descriptor.consensus_kind);
+                    unbound.push(name);
+                }
+                Err(other) => panic!("{name}: unexpected refusal {other:?}"),
+            }
+        }
+        assert_eq!(unbound, ["HoneyBadgerBft"]);
+    }
+
+    /// Every canonical verifier family has exactly one registration door.
+    ///
+    /// The match below is exhaustive over `ExternalVerifierFamily`, so a
+    /// family added without a row stops compiling. Each row names the
+    /// `AdapterSpec` variant that admits the family; the test then checks
+    /// that this variant is declared, that it binds back to the same family,
+    /// and that no two families share a door. A family with a verifier and a
+    /// profile but no variant would be unreachable from any transaction.
+    #[test]
+    fn every_verifier_family_has_exactly_one_registration_door() {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+
+        // One row per family. The macro writes the rows into an exhaustive
+        // match and into the family list, so the list cannot miss a family.
+        macro_rules! doors {
+            ($($family:ident => $door:literal,)*) => {
+                const fn door_of(family: Family) -> &'static str {
+                    match family {
+                        $(Family::$family => $door,)*
+                    }
+                }
+                const EVERY_FAMILY: &[Family] = &[$(Family::$family,)*];
+            };
+        }
+        doors! {
+            EthereumGasperSync => "EthereumSync",
+            BudZkVmExecution => "ZkVm",
+            BitcoinNakamotoPow => "BitcoinSpv",
+            TendermintBft => "TendermintCommit",
+            CelestiaDas => "DataAvailability",
+            HotStuffChainedBft => "HotStuffQc",
+            BullsharkDagBft => "DagCertificate",
+            CasperFfg => "CasperFfg",
+            MysticetiDag => "MysticetiDag",
+            BitVmCovenant => "BitVmCovenant",
+            SolanaTowerBft => "SolanaTowerBft",
+            PoSpaceVdf => "PoSpaceVdf",
+            AptosJolteonBft => "AptosJolteonBft",
+            NearDoomslugBft => "NearDoomslugBft",
+            ChainKeyNiDkg => "ChainKeyNiDkg",
+            BabylonEots => "BabylonEots",
+            NipopowSuperblock => "NipopowSuperblock",
+            GhostdagPow => "Ghostdag",
+            HoneyBadgerBft => "HoneyBadgerBft",
+            HeterogeneousMultiProver => "HeterogeneousMultiProver",
+            StarkValidityRollup => "StarkValidityRollup",
+            AuxPowPop => "AuxPowPop",
+            BasedPreconf => "BasedPreconf",
+            MinaSuccinctRecursive => "MinaSuccinctRecursive",
+            OuroborosMithril => "OuroborosMithril",
+            RestakingAvs => "RestakingAvs",
+            SimplexBft => "SimplexBft",
+            StellarScp => "StellarScp",
+            TonCatchainBft => "TonCatchainBft",
+        }
+
+        let specs = variant_table::every_variant_unpinned();
+        let mut families = std::collections::BTreeSet::new();
+        for spec in &specs {
+            let name = variant_table::variant_name(spec);
+            let family = spec.verifier_family();
+            assert_eq!(
+                Family::from_consensus_kind(family.consensus_kind()),
+                Some(family),
+                "{name}: its family kind does not resolve back to the family"
+            );
+            assert_eq!(
+                door_of(family),
+                name,
+                "{name} admits {family:?}, whose door is listed as another variant"
+            );
+            assert!(
+                families.insert(family),
+                "{name}: {family:?} has two registration doors"
+            );
+        }
+        // Every family, read from the exhaustive table, is reached by the
+        // variant its row names: a family with no declared variant has no door.
+        for family in EVERY_FAMILY {
+            let door = door_of(*family);
+            let Some(index) = variant_table::VARIANT_NAMES.iter().position(|v| *v == door) else {
+                panic!("{family:?} names {door}, which is not a declared variant");
+            };
+            assert_eq!(specs[index].verifier_family(), *family, "{door}");
+        }
+        assert_eq!(families.len(), EVERY_FAMILY.len());
+        assert_eq!(families.len(), variant_table::VARIANT_NAMES.len());
+    }
+
+    /// A door that admits a family the bridge then refuses is worse than no
+    /// door: the registrant pays a bond for a domain whose every proof is
+    /// rejected. `ExternalVerifierFamily::verify_descriptor` is the bridge's
+    /// check, so every pinned spec the door accepts must build an adapter
+    /// that reports its trust anchor and passes its own family profile.
+    #[test]
+    fn every_pinned_family_spec_passes_its_own_verifier_profile() {
+        use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
+        use crate::domain::finality_proof_model::ExternalVerifierFamily;
+
+        let mut pinned_specs = variant_table::inline_pinned_family_specs();
+        pinned_specs.push(AdapterSpec::BabylonEots {
+            network: babylon_ts::NETWORK.to_string(),
+            pinned: Some(babylon_ts::pinned()),
+        });
+        let (nipopow_pin, _, nipopow_golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::NipopowSuperblock {
+            network: nipopow_golden.network,
+            genesis: Some(nipopow_pin),
+        });
+        let (ghostdag_pin, _, ghostdag_golden) =
+            crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::Ghostdag {
+            network: ghostdag_golden.network,
+            anchor: Some(ghostdag_pin),
+        });
+
+        let mut refused = Vec::new();
+        for spec in &pinned_specs {
+            let name = variant_table::variant_name(spec);
+            let adapter = spec.build(Some(Box::new(StrictTestBls)), None);
+            let descriptor = adapter.descriptor();
+            let Some(family) =
+                ExternalVerifierFamily::from_consensus_kind(&descriptor.consensus_kind)
+            else {
+                refused.push(format!("{name}: advertises no canonical family"));
+                continue;
+            };
+            assert_eq!(family, spec.verifier_family(), "{name}");
+            if !adapter.has_pinned_trust_anchor() {
+                refused.push(format!("{name}: a pinned spec reports no trust anchor"));
+                continue;
+            }
+            if let Err(err) = family.verify_descriptor(&descriptor, true) {
+                refused.push(format!("{name}: {err}"));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "the door admits families their own profile refuses: {refused:?}"
+        );
+        assert_eq!(pinned_specs.len(), 18);
+    }
+
+    /// A descriptor that names another family, or no family at all, is
+    /// refused against the family the spec was registered as.
+    #[test]
+    fn family_binding_refuses_a_foreign_or_unknown_family_name() {
+        let spec = eth_spec();
+        let canonical = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+        assert_eq!(spec.check_family_binding(&canonical), Ok(()));
+        for kind in ["nakamoto-pow", "not-a-registered-family", ""] {
+            let mut drifted = canonical.clone();
+            drifted.consensus_kind = kind.to_string();
+            assert!(
+                matches!(
+                    spec.check_family_binding(&drifted),
+                    Err(IntakeError::FamilyBindingMismatch { ref expected, ref found })
+                        if expected == "gasper-pos" && found == kind
+                ),
+                "a descriptor naming {kind:?} must be refused"
+            );
+        }
+    }
+
+    /// The executor installs a `PinExternalAnchor` vote with
+    /// `install_pinned_anchor` and registration reads the pin back by family.
+    /// A family whose anchor lands in a map no reader looks at would leave its
+    /// door closed on a chain that voted the pin through, while the vote still
+    /// looked accepted. The disabled HoneyBadgerBFT profile is the opposite
+    /// case: its vote installs nothing.
+    #[test]
+    fn a_governance_vote_installs_each_proof_of_work_anchor_under_its_own_key() {
+        let (nipopow, _, nipopow_golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        let (ghostdag, _, ghostdag_golden) =
+            crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
+
+        let mut intake = IntakeState::new();
+        let cases = [
+            (
+                AnchorFamily::PoWSuccinct,
+                nipopow_golden.network.clone(),
+                PinnedExternalAnchor::Nipopow(nipopow),
+            ),
+            (
+                AnchorFamily::Ghostdag,
+                ghostdag_golden.network.clone(),
+                PinnedExternalAnchor::Ghostdag(ghostdag),
+            ),
+        ];
+        for (family, network, anchor) in cases {
+            assert_eq!(intake.pinned_anchor(family, &network), None);
+            let digest = anchor.digest().expect("digest");
+            intake.install_pinned_anchor(&network, anchor.clone());
+            assert_eq!(
+                intake.pinned_anchor(family, &network),
+                Some(anchor),
+                "the {} vote must reach the family-keyed readback",
+                family.as_str()
+            );
+            assert_eq!(
+                intake.pinned_anchor_digest(family, &network),
+                Ok(Some(digest)),
+                "the {} digest is what a retargeting vote binds",
+                family.as_str()
+            );
+        }
+        assert_eq!(intake.pinned_nipopow_genesis.len(), 1);
+        assert_eq!(intake.pinned_ghostdag_anchors.len(), 1);
+        assert!(intake.pinned_bitcoin_anchors.is_empty());
+
+        let honeybadger = PinnedExternalAnchor::HoneyBadger(
+            crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee {
+                network_id: "hbbft-test".into(),
+                genesis_hash: [1; 32],
+                committee_epoch: 1,
+                min_acs_epoch: 1,
+                validators: vec![
+                    crate::cross_domain::external::honeybadger_bft::HoneyBadgerValidator {
+                        validator_id: [2; 32],
+                        weight: 1,
+                    },
+                ],
+            },
+        );
+        assert!(honeybadger.validate().is_err());
+        intake.install_pinned_anchor("hbbft-test", honeybadger);
+        assert!(intake.pinned_honeybadger_committees.is_empty());
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::HoneyBadger, "hbbft-test"),
+            None
+        );
+    }
+
+    fn cardano_request(
+        pin: crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs,
+    ) -> RegistrationRequest {
+        let golden = crate::cross_domain::external::ouroboros_mithril::tests::golden_evidence();
+        let economics = IntakeState::conservative_economics(1_000);
+        let mut policy = VerificationPolicy::strict(0);
+        policy.require_slashable = false;
+        RegistrationRequest {
+            versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+            spec: AdapterSpec::OuroborosMithril {
+                network: golden.network.clone(),
+                pinned: Some(pin),
+            },
+            policy,
+            economics,
+            bond_atoms: economics.required_bond_atoms(),
+            poster: addr(9),
+            golden,
+        }
+    }
+
+    #[test]
+    fn a_cardano_registration_carries_only_epochs_governance_pinned() {
+        use crate::cross_domain::external::ouroboros_mithril::tests::{
+            stake_distribution, CHAIN_ID, EPOCH, NETWORK,
+        };
+        use crate::cross_domain::external::ouroboros_mithril::{EpochStake, PinnedPraosEpochs};
+
+        let stake = stake_distribution(EPOCH);
+        let pin = |epochs: Vec<EpochStake>| PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs,
+        };
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+
+        // Nothing pinned: the spec's own table certifies nothing.
+        assert_eq!(
+            intake
+                .register_domain(cardano_request(pin(vec![stake.clone()])), None)
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+
+        // A table with no signers, or with no stake, is not installed.
+        let empty = EpochStake {
+            epoch: EPOCH,
+            signers: Vec::new(),
+        };
+        assert!(PinnedExternalAnchor::OuroborosEpoch(empty.clone())
+            .validate()
+            .is_err_and(|e| e.contains("no signers")));
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(empty));
+        let mut broke = stake.clone();
+        for signer in &mut broke.signers {
+            signer.stake = 0;
+        }
+        assert!(PinnedExternalAnchor::OuroborosEpoch(broke.clone())
+            .validate()
+            .is_err_and(|e| e.contains("no stake")));
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(broke));
+        assert!(intake.pinned_ouroboros_epochs.is_empty());
+
+        // The vote installs the epoch; a spec that inflates one signer's stake,
+        // or that adds an epoch nobody pinned, is still refused.
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(stake.clone()));
+        let mut inflated = stake.clone();
+        inflated.signers[0].stake *= 2;
+        assert_eq!(
+            intake
+                .register_domain(cardano_request(pin(vec![inflated])), None)
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+        assert_eq!(
+            intake
+                .register_domain(
+                    cardano_request(pin(vec![stake.clone(), stake_distribution(EPOCH + 1)])),
+                    None
+                )
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+
+        // The genuine table admits.
+        intake
+            .register_domain(cardano_request(pin(vec![stake.clone()])), None)
+            .expect("the pinned epoch admits");
+
+        // The lookup is exact by epoch, the family view names the newest
+        // epoch, and an older epoch cannot be pinned behind it.
+        intake.install_pinned_anchor(
+            NETWORK,
+            PinnedExternalAnchor::OuroborosEpoch(stake_distribution(EPOCH + 1)),
+        );
+        assert_eq!(intake.pinned_ouroboros_epoch(NETWORK, EPOCH), Some(&stake));
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::OuroborosEpoch, NETWORK),
+            Some(PinnedExternalAnchor::OuroborosEpoch(stake_distribution(
+                EPOCH + 1
+            )))
+        );
+        intake.install_pinned_anchor(
+            NETWORK,
+            PinnedExternalAnchor::OuroborosEpoch(stake_distribution(EPOCH - 1)),
+        );
+        assert!(intake.pinned_ouroboros_epoch(NETWORK, EPOCH - 1).is_none());
+
+        // The governance door and the genesis initializer write the same map.
+        let mut governed = IntakeState::new();
+        governed
+            .install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(stake.clone()));
+        let mut genesis = IntakeState::new();
+        genesis.pin_ouroboros_epoch(NETWORK, stake);
+        assert_eq!(governed.state_digest(), genesis.state_digest());
     }
 }

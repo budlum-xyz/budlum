@@ -36,13 +36,9 @@
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! (pairing with `execution/tvm`); `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - TON Catchain key blocks and shard merges are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so Catchain
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! (pairing with `execution/tvm`); reached from `AdapterSpec::TonCatchainBft` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -564,13 +560,19 @@ fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(
             rule: "malformed TON ShardDescr metadata or bounds".into(),
         });
     }
-    let _ = parse_shard_prefix(shard.shard_prefix)?;
+    let (target_depth, _) = parse_shard_prefix(shard.shard_prefix)?;
 
-    // Check pairwise non-overlap across target shard and all declared co-active shards.
+    // The target shard and its declared co-active shards must not overlap
+    // and must together cover the whole 64-bit account space. A set with a
+    // hole would let the proof leave out the shard that holds the account a
+    // caller asks about while still reading as the active shard layout.
+    let span = |depth: u32| 1u128 << (64u32.saturating_sub(depth));
+    let mut covered = span(target_depth);
     let mut all_prefixes = Vec::with_capacity(shard.co_active_prefixes.len().saturating_add(1));
     all_prefixes.push(shard.shard_prefix);
     for &other in &shard.co_active_prefixes {
-        let _ = parse_shard_prefix(other)?;
+        let (other_depth, _) = parse_shard_prefix(other)?;
+        covered = covered.saturating_add(span(other_depth));
         for &existing in &all_prefixes {
             if shard_prefixes_overlap(existing, other)? {
                 return Err(AdapterError::ConsensusRule {
@@ -581,6 +583,11 @@ fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(
             }
         }
         all_prefixes.push(other);
+    }
+    if covered != 1u128 << 64 {
+        return Err(AdapterError::ConsensusRule {
+            rule: "TON active shard prefixes do not partition the full 64-bit account space".into(),
+        });
     }
 
     // Verify dynamic split/merge binary-prefix algebra when declared.
@@ -941,6 +948,14 @@ impl TonCatchainAdapter {
             if rot.utime_since < cur_since || rot.utime_since > cur_until {
                 return Err(AdapterError::ConsensusRule {
                     rule: "TON key-block rotation window has an unauthenticated gap".into(),
+                });
+            }
+            // A rotation that ends its window no later than the current one
+            // would let an outgoing set re-sign itself a shorter window and
+            // never hand over.
+            if rot.utime_until <= cur_until {
+                return Err(AdapterError::ConsensusRule {
+                    rule: "TON key-block rotation utime_until must strictly advance".into(),
                 });
             }
             let (prev_map, prev_total, _) =
@@ -1568,5 +1583,106 @@ mod tests {
             ),
             "future-dated Masterchain seqno above policy.now must fail closed when max_age > 0"
         );
+    }
+
+    #[test]
+    fn a_shard_layout_that_leaves_part_of_the_account_space_uncovered_is_refused() {
+        let (pinned, _, mut bundle, mut ev) = build_rotated_shard_fixture();
+        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 2_060,
+            require_slashable: true,
+        };
+        assert!(adapter.verify(&ev, &policy).is_ok());
+        // The fixture's left half names the right half as co-active; without
+        // it, half of the account space is unaccounted for.
+        if let Some(shard) = bundle.target_shard.as_mut() {
+            shard.co_active_prefixes.clear();
+        }
+        ev.payload = encode_ton_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("partition")
+        ));
+    }
+
+    #[test]
+    fn a_key_block_rotation_that_does_not_extend_the_window_is_refused() {
+        let net = "ton-mainnet";
+        let gen0 = [
+            TonTestKey::new(51, 40),
+            TonTestKey::new(52, 35),
+            TonTestKey::new(53, 25),
+        ];
+        let gen1 = [
+            TonTestKey::new(61, 40),
+            TonTestKey::new(62, 35),
+            TonTestKey::new(63, 25),
+        ];
+        let pinned = PinnedTonMasterchainAnchor {
+            key_block_seqno: 1_000,
+            utime_since: 10_000,
+            utime_until: 20_000,
+            validators: gen0.iter().map(TonTestKey::validator).collect(),
+        };
+        let next_vals: Vec<TonValidator> = gen1.iter().map(TonTestKey::validator).collect();
+        // The rotation starts inside the pinned window but ends before it does.
+        let next_vhash = compute_validator_list_hash(12_000, 18_000, &next_vals);
+        let rot_msg = key_block_rotation_sign_bytes(net, 1_000, 2_000, 12_000, 18_000, &next_vhash);
+        let rotation = KeyBlockRotation {
+            new_key_block_seqno: 2_000,
+            utime_since: 12_000,
+            utime_until: 18_000,
+            next_validators: next_vals,
+            next_validator_list_hash: next_vhash,
+            prev_committee_sigs: gen0.iter().take(2).map(|k| k.sign(&rot_msg)).collect(),
+        };
+        let mut mc = TonMasterchainBlock {
+            key_block_seqno: 2_000,
+            catchain_seqno: 88,
+            mc_seqno: 2_010,
+            gen_utime: 15_000,
+            prev_root_hash: [0x11; 32],
+            mc_state_root: [0x22; 32],
+            mc_tx_root: [0x33; 32],
+            mc_event_root: [0x44; 32],
+            shard_hashes_root: [0x55; 32],
+            root_hash: [0; 32],
+            file_hash: [0; 32],
+        };
+        mc.root_hash = mc.compute_root_hash(net, &next_vhash);
+        mc.file_hash = mc.compute_file_hash(&mc.root_hash);
+        let cc_msg =
+            catchain_commit_sign_bytes(net, 88, &next_vhash, 2_010, &mc.root_hash, &mc.file_hash);
+        let bundle = TonCatchainEvidence {
+            rotations: vec![rotation],
+            masterchain: mc,
+            catchain_sigs: gen1.iter().take(2).map(|k| k.sign(&cc_msg)).collect(),
+            target_shard: None,
+        };
+        let ev = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            evidence_version: EVIDENCE_VERSION,
+            network: net.into(),
+            payload: encode_ton_evidence(&bundle).unwrap(),
+            declared_height: 2_010,
+            declared_root: [0x22; 32],
+            submitter: Address::from([0x07; 32]),
+        };
+        let adapter = TonCatchainAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 2_020,
+            require_slashable: true,
+        };
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("utime_until")
+        ));
     }
 }

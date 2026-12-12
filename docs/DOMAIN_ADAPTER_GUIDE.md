@@ -76,6 +76,18 @@ admitted.
 5. A new evidence format is introduced with `ScheduleFork`; a multi-prover
    rule with `SetQuorumPolicy`. Only the registrant changes the rules.
 
+A proof-of-work domain is refuted with a work witness, by anyone.
+`SubmitFaultProof` with a `WorkReorg` proof carries the header chain an
+accepted attestation committed to and a competing chain from the same
+pinned checkpoint that leaves the attested block out. The door acts when
+the competing chain carries more work than the attested one by the
+registered confirmation depth, counted at the attested tip's difficulty:
+the out-worked attestation is withdrawn and the domain freezes. A carrier
+that waited the registered depth is not charged, and the sender is paid
+nothing. `bud domain work-witness` builds the transaction from three files
+of hex headers (the shared run, the attested tail, the competing tail) and
+refuses a run that is not whole headers before it signs.
+
 External-domain writes are refused on mainnet until the mainnet readiness
 gates are met (`docs/MAINNET_READINESS.md`).
 

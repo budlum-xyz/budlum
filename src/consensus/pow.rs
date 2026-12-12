@@ -255,6 +255,56 @@ impl PoWEngine {
         score
     }
 
+    /// The work `chain` actually proves, for fork choice.
+    ///
+    /// [`Self::accumulated_work`] reads the work the difficulty schedule asks
+    /// of each height; it never looks at a block hash. A candidate scored that
+    /// way wins by length alone, mined or not. This walk scores the same
+    /// schedule only over a chain that carries it: every block's hash must be
+    /// its recomputed hash, every block must sit at the next height and link
+    /// to its parent's hash, and every hash must meet the difficulty its
+    /// height requires. A chain that breaks any of these proves no work at all
+    /// and scores zero, so it can never outrank a mined one.
+    #[must_use]
+    pub fn verified_work(&self, chain: &[Block]) -> U256 {
+        let Some(first) = chain.first() else {
+            return U256::ZERO;
+        };
+        if first.hash.is_empty() || first.hash != first.calculate_hash() {
+            return U256::ZERO;
+        }
+        let interval = self.config.adjustment_interval as usize;
+        let mut difficulty = self.config.difficulty;
+        let mut next_boundary = interval;
+        let mut score = U256::ZERO;
+        let mut prev = first;
+        for (index, block) in chain.iter().enumerate().skip(1) {
+            if Some(block.index) != prev.index.checked_add(1)
+                || block.previous_hash != prev.hash
+                || block.hash != block.calculate_hash()
+            {
+                return U256::ZERO;
+            }
+            if interval > 0 {
+                while next_boundary < index {
+                    difficulty = self.fold_retarget_boundary(difficulty, chain, next_boundary);
+                    next_boundary = next_boundary.saturating_add(interval);
+                }
+            }
+            if !Self::meets_difficulty_at(&block.hash, difficulty) {
+                return U256::ZERO;
+            }
+            let work = U256::pow2(
+                u32::try_from(difficulty)
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(4),
+            );
+            score = score.saturating_add(work);
+            prev = block;
+        }
+        score
+    }
+
     /// Apply the retarget at `boundary` (a slice position inside `chain`) to
     /// `difficulty`, or return it unchanged when the block there is not on an
     /// adjustment height. Shared by the per-prefix and the single-pass walks
@@ -480,6 +530,16 @@ impl ConsensusEngine for PoWEngine {
             return Ok(());
         }
         if let Some(prev_block) = chain.last() {
+            let expected_index = prev_block
+                .index
+                .checked_add(1)
+                .ok_or_else(|| ConsensusError("PoW parent block index overflows u64".into()))?;
+            if block.index != expected_index {
+                return Err(ConsensusError(format!(
+                    "PoW block index {} does not follow parent index {} (expected {expected_index})",
+                    block.index, prev_block.index
+                )));
+            }
             if block.previous_hash != prev_block.hash {
                 return Err(ConsensusError(format!(
                     "Previous hash mismatch. Expected: {}, Got: {}",
@@ -570,8 +630,8 @@ impl ConsensusEngine for PoWEngine {
     }
 
     fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {
-        let current_work = self.accumulated_work(current);
-        let candidate_work = self.accumulated_work(candidate);
+        let current_work = self.verified_work(current);
+        let candidate_work = self.verified_work(candidate);
         if candidate_work != current_work {
             return candidate_work > current_work;
         }
@@ -595,6 +655,87 @@ impl ConsensusEngine for PoWEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mined_chain(engine: &PoWEngine, len: u64) -> Vec<Block> {
+        let state = AccountState::new();
+        let mut genesis = Block::new(0, "0".repeat(64), vec![]);
+        genesis.timestamp = 1_000;
+        genesis.hash = genesis.calculate_hash();
+        let mut chain = vec![genesis];
+        for index in 1..len {
+            let prev = chain.last().expect("parent").hash.clone();
+            let mut block = Block::new(index, prev, vec![]);
+            block.timestamp = 1_000 + u128::from(index) * 1_000;
+            engine.prepare_block(&mut block, &state).expect("mine");
+            chain.push(block);
+        }
+        chain
+    }
+
+    #[test]
+    fn a_mined_block_that_skips_heights_is_refused() {
+        let engine = PoWEngine::new(2);
+        let state = AccountState::new();
+        let honest = mined_chain(&engine, 2);
+        let mut skipped = Block::new(500, honest[1].hash.clone(), vec![]);
+        skipped.timestamp = 3_000;
+        engine.prepare_block(&mut skipped, &state).expect("mine");
+        let err = engine
+            .validate_block(&skipped, &honest, &state)
+            .expect_err("a block must sit at the next height");
+        assert!(err.0.contains("does not follow parent index"), "{err:?}");
+    }
+
+    #[test]
+    fn an_unmined_longer_chain_never_outranks_a_mined_one() {
+        let engine = PoWEngine::new(2);
+        let honest = mined_chain(&engine, 2);
+        assert!(engine.verified_work(&honest) > U256::ZERO);
+
+        let mut unmined = vec![honest[0].clone()];
+        for index in 1..=6u64 {
+            let prev = unmined.last().expect("parent").hash.clone();
+            let mut block = Block::new(index, prev, vec![]);
+            block.timestamp = 1_000 + u128::from(index) * 1_000;
+            block.hash = block.calculate_hash();
+            while block.hash.starts_with("00") {
+                block.nonce += 1;
+                block.hash = block.calculate_hash();
+            }
+            unmined.push(block);
+        }
+        assert!(
+            engine.accumulated_work(&unmined) > engine.accumulated_work(&honest),
+            "the schedule alone would prefer the longer chain"
+        );
+        assert_eq!(engine.verified_work(&unmined), U256::ZERO);
+        assert!(!engine.is_better_chain(&honest, &unmined));
+    }
+
+    #[test]
+    fn a_chain_with_a_broken_link_or_a_forged_hash_proves_no_work() {
+        let engine = PoWEngine::new(1);
+        let honest = mined_chain(&engine, 4);
+        assert!(engine.verified_work(&honest) > U256::ZERO);
+
+        let mut forged_hash = honest.clone();
+        // The stored hash still meets the target; it is no longer the
+        // block's own hash.
+        forged_hash[2].nonce = forged_hash[2].nonce.wrapping_add(1);
+        assert_eq!(engine.verified_work(&forged_hash), U256::ZERO);
+
+        let mut broken_link = honest.clone();
+        broken_link[3].previous_hash = "f".repeat(64);
+        assert_eq!(engine.verified_work(&broken_link), U256::ZERO);
+
+        let mut gap = honest.clone();
+        gap.remove(2);
+        assert_eq!(engine.verified_work(&gap), U256::ZERO);
+
+        let shorter = &honest[..3];
+        assert!(!engine.is_better_chain(shorter, &forged_hash));
+        assert!(!engine.is_better_chain(shorter, &broken_link));
+    }
     #[test]
     fn test_pow_mining() {
         let engine = PoWEngine::new(1);

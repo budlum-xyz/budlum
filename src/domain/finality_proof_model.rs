@@ -1214,4 +1214,53 @@ mod tests {
             Err(ExternalShapeError::SecurityBackingMismatch { .. })
         ));
     }
+
+    /// The two hand-written matches between a family and its `consensus_kind`
+    /// must stay one bijection: a family added in one direction only would
+    /// make `from_consensus_kind(consensus_kind())` return `None`, and the
+    /// bridge would silently refuse every attestation of that family.
+    #[test]
+    fn consensus_kinds_and_families_are_one_bijection() {
+        use ExternalVerifierFamily as F;
+        let families = [
+            F::AptosJolteonBft,
+            F::AuxPowPop,
+            F::BabylonEots,
+            F::BasedPreconf,
+            F::BitcoinNakamotoPow,
+            F::BitVmCovenant,
+            F::CasperFfg,
+            F::ChainKeyNiDkg,
+            F::CelestiaDas,
+            F::BullsharkDagBft,
+            F::EthereumGasperSync,
+            F::GhostdagPow,
+            F::HeterogeneousMultiProver,
+            F::HoneyBadgerBft,
+            F::HotStuffChainedBft,
+            F::MinaSuccinctRecursive,
+            F::MysticetiDag,
+            F::NearDoomslugBft,
+            F::NipopowSuperblock,
+            F::OuroborosMithril,
+            F::PoSpaceVdf,
+            F::RestakingAvs,
+            F::SimplexBft,
+            F::SolanaTowerBft,
+            F::StarkValidityRollup,
+            F::StellarScp,
+            F::TendermintBft,
+            F::TonCatchainBft,
+            F::BudZkVmExecution,
+        ];
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut discriminants = std::collections::BTreeSet::new();
+        for family in families {
+            let kind = family.consensus_kind();
+            assert_eq!(F::from_consensus_kind(kind), Some(family), "{kind}");
+            assert!(kinds.insert(kind), "{kind} names two families");
+            assert!(discriminants.insert(family as u8), "{kind}");
+        }
+        assert_eq!(F::from_consensus_kind("not-a-family"), None);
+    }
 }

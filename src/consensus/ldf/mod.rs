@@ -145,6 +145,12 @@ pub struct LdfState {
     /// and of the committee draw.
     #[serde(default)]
     pub epoch_seed: [u8; 32],
+    /// The signer set each counted echo was checked with, by
+    /// `(checkpoint, echo domain)`: what a later echo of the same checkpoint
+    /// must stay apart from, whatever its family. Pruned with `echoes`.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub echo_signers: BTreeMap<(u64, u32), Vec<([u8; 32], u128)>>,
 }
 
 /// This type is exposed for readers of the `pending_deep_lock` field(s) that carry it.
@@ -238,6 +244,7 @@ impl Default for LdfState {
             deep_lock: None,
             deep_lock_committee: None,
             echoes: BTreeMap::new(),
+            echo_signers: BTreeMap::new(),
             checkpoint_hashes: BTreeMap::new(),
             lane_a: empty_lane_a(),
             committee: empty_lane_b(),
@@ -652,21 +659,53 @@ impl LdfState {
         self.committee_seats = seats;
     }
 
-    /// Record an echo attestation that passed [`echo::check_echo`]. One
-    /// domain counts once per checkpoint: a later echo of the same
-    /// checkpoint by the same domain replaces the earlier one.
-    pub fn record_echo_attestation(&mut self, att: &EchoAttestation) {
-        self.echoes
-            .insert((att.checkpoint, att.domain_id), att.clone());
+    /// Record an echo attestation that passed [`echo::check_echo`], with the
+    /// signer set it was checked with. One domain counts once per
+    /// checkpoint: a later echo of the same checkpoint by the same domain
+    /// replaces the earlier one.
+    pub fn record_echo_attestation(
+        &mut self,
+        att: &EchoAttestation,
+        signers: &BTreeMap<[u8; 32], u128>,
+    ) {
+        let key = (att.checkpoint, att.domain_id);
+        self.echoes.insert(key, att.clone());
+        self.echo_signers
+            .insert(key, signers.iter().map(|(id, w)| (*id, *w)).collect());
         while self.echoes.len() > LDF_WINDOW {
             self.echoes.pop_first();
         }
+        let echoes = &self.echoes;
+        self.echo_signers.retain(|key, _| echoes.contains_key(key));
+    }
+
+    /// The echo domains already counted for `checkpoint`, of every family,
+    /// with the signer sets they were checked with: what
+    /// [`echo::EchoContext::counted`] holds for the next echo of that
+    /// checkpoint.
+    #[must_use]
+    pub fn counted_echo_domains(&self, checkpoint: u64) -> Vec<echo::EchoDomain> {
+        self.echoes
+            .range((checkpoint, 0)..=(checkpoint, u32::MAX))
+            .map(|(key, att)| echo::EchoDomain {
+                domain_id: att.domain_id,
+                family: att.family,
+                adapter: String::new(),
+                signers: self
+                    .echo_signers
+                    .get(key)
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default(),
+                shares_hub_engine: false,
+            })
+            .collect()
     }
 
     /// Drop every echo of `domain` from the window: the domain was frozen,
     /// and its echoes leave every grade.
     pub fn drop_domain_echoes(&mut self, domain: u32) {
         self.echoes.retain(|(_, d), _| *d != domain);
+        self.echo_signers.retain(|(_, d), _| *d != domain);
     }
 
     /// The co-finality record of `checkpoint`: the LDF leg and one leg per
@@ -1690,24 +1729,27 @@ mod tests {
         s.record_certificate(10, [1; 32]).unwrap();
         assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
         // A stake-quorum echo (BFT) adds a leg but no family.
-        s.record_echo_attestation(&echo_at(10, 3, FinalityFamily::StakeQuorum));
+        s.record_echo_attestation(
+            &echo_at(10, 3, FinalityFamily::StakeQuorum),
+            &BTreeMap::new(),
+        );
         let record = s.co_finality(10).unwrap();
         assert_eq!(record.legs.len(), 2);
         assert_eq!(record.grade, FinalityGrade::Dual);
         // With an authority echo (PoA): three consensuses, two families.
-        s.record_echo_attestation(&echo_at(10, 4, FinalityFamily::Authority));
+        s.record_echo_attestation(&echo_at(10, 4, FinalityFamily::Authority), &BTreeMap::new());
         assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Triple);
         // A second authority domain is not counted separately.
-        s.record_echo_attestation(&echo_at(10, 5, FinalityFamily::Authority));
+        s.record_echo_attestation(&echo_at(10, 5, FinalityFamily::Authority), &BTreeMap::new());
         assert_eq!(s.co_finality(10).unwrap().legs.len(), 3);
         // A work echo makes three families.
-        s.record_echo_attestation(&echo_at(10, 1, FinalityFamily::Work));
+        s.record_echo_attestation(&echo_at(10, 1, FinalityFamily::Work), &BTreeMap::new());
         assert_eq!(
             s.co_finality(10).unwrap().grade,
             FinalityGrade::TripleFamily
         );
         // Echoes of another checkpoint do not count here.
-        s.record_echo_attestation(&echo_at(15, 6, FinalityFamily::Authority));
+        s.record_echo_attestation(&echo_at(15, 6, FinalityFamily::Authority), &BTreeMap::new());
         assert_eq!(s.co_finality(10).unwrap().legs.len(), 4);
         s.drop_domain_echoes(1);
         s.drop_domain_echoes(4);
@@ -1728,7 +1770,7 @@ mod tests {
         a.record_certificate(10, [1; 32]).unwrap();
         assert_ne!(a.root(), r);
         let mut b = base.clone();
-        b.record_echo_attestation(&echo_at(10, 3, FinalityFamily::Authority));
+        b.record_echo_attestation(&echo_at(10, 3, FinalityFamily::Authority), &BTreeMap::new());
         assert_ne!(b.root(), r);
         let mut h = base.clone();
         h.checkpoint_hashes.insert(10, [4; 32]);

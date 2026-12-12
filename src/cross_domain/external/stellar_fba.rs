@@ -40,13 +40,9 @@
 //!    Budlum's bonded prover remains slashable on contradiction).
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! admission/submission/slashing; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - Stellar SCP quorum-slice intersection is verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so SCP
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! admission/submission/slashing; reached from `AdapterSpec::StellarScp` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -781,6 +777,14 @@ impl StellarScpAdapter {
                 rule: "SCP ledger_seq, state_root, and tx_set_hash must be non-zero".into(),
             });
         }
+        // Only the first ledger has no parent. A later ledger with a zero
+        // parent hash chains to nothing, so the quorum's signature would not
+        // fix which history it externalized.
+        if ledger.ledger_seq > 1 && ledger.prev_ledger_hash == [0u8; 32] {
+            return Err(AdapterError::ConsensusRule {
+                rule: "SCP post-genesis ledger prev_ledger_hash must be non-zero".into(),
+            });
+        }
 
         if policy.require_declared_match {
             if evidence.declared_height != ledger.ledger_seq {
@@ -1406,5 +1410,61 @@ mod tests {
             ),
             "future-dated SCP ledger_seq above policy.now must fail closed when max_age > 0"
         );
+    }
+
+    #[test]
+    fn a_later_ledger_with_a_zero_parent_hash_is_refused_even_when_externalized() {
+        let net = "stellar-pubnet";
+        let (pinned, nodes_raw, mut bundle, mut ev) = build_hierarchical_scp_fixture(false);
+        let net_hash = compute_network_id_hash(net, &pinned.network_passphrase);
+        let qset = pinned.nodes[0].quorum_set.clone();
+        let adapter = StellarScpAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 52_000_010,
+            require_slashable: false,
+        };
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.ledger.prev_ledger_hash = [0u8; 32];
+        bundle.ledger.header_hash = bundle.ledger.compute_hash(&net_hash);
+        bundle.envelopes = nodes_raw[0..4]
+            .iter()
+            .map(|n| {
+                n.sign_externalize(
+                    &net_hash,
+                    bundle.ledger.ledger_seq,
+                    &bundle.ledger.header_hash,
+                    &qset,
+                )
+            })
+            .collect();
+        ev.payload = encode_scp_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("prev_ledger_hash")
+        ));
+    }
+
+    #[test]
+    fn a_co_signature_beside_a_classical_externalize_is_refused() {
+        let net = "stellar-pubnet";
+        let (pinned, _, mut bundle, mut ev) = build_hierarchical_scp_fixture(false);
+        let adapter = StellarScpAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 52_000_010,
+            require_slashable: false,
+        };
+        bundle.envelopes[0].pq_sig = vec![0xBE; 64];
+        ev.payload = encode_scp_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { .. })
+        ));
     }
 }

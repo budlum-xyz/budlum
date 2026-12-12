@@ -261,6 +261,62 @@ pub struct PinnedMultiProverConfig {
     pub require_pq_leg: bool,
 }
 
+impl PinnedMultiProverConfig {
+    /// Check that the pin can carry a fault-proof anchor at all: the security
+    /// parameters the adapter requires, a non-empty set of distinct non-zero
+    /// fault proposers, and a committee of distinct non-zero keys whose
+    /// weights are all positive and sum without overflow.
+    ///
+    /// A seat that names a post-quantum key names the retired signature
+    /// profile, which the adapter refuses at verification, so such a seat
+    /// cannot sign and the pin is refused here too.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        verify_pinned_config(self)?;
+        if self.fault_proposers.is_empty() {
+            return Err(AdapterError::ConsensusRule {
+                rule: "pinned MultiProver config names no fault proposer".into(),
+            });
+        }
+        let mut proposers = BTreeSet::new();
+        for proposer in &self.fault_proposers {
+            if proposer.ed25519_pk == [0u8; 32]
+                || !proposer.pq_pk.is_empty()
+                || !proposers.insert(proposer.ed25519_pk)
+            {
+                return Err(AdapterError::ConsensusRule {
+                    rule: "pinned MultiProver fault proposer key is zero, duplicate or retired"
+                        .into(),
+                });
+            }
+        }
+        let mut members = BTreeSet::new();
+        let mut total: u64 = 0;
+        for member in &self.committee {
+            if member.ed25519_pk == [0u8; 32]
+                || member.weight == 0
+                || !member.pq_pk.is_empty()
+                || !members.insert(member.ed25519_pk)
+            {
+                return Err(AdapterError::ConsensusRule {
+                    rule: "pinned MultiProver committee seat is zero, weightless, duplicate or retired"
+                        .into(),
+                });
+            }
+            total =
+                total
+                    .checked_add(member.weight)
+                    .ok_or_else(|| AdapterError::ConsensusRule {
+                        rule: "pinned MultiProver committee weight overflows u64".into(),
+                    })?;
+        }
+        Ok(())
+    }
+}
+
 /// Deterministic fault-isolation report returned when two valid prover families
 /// certify different post-state or withdrawal roots for the exact same batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1291,6 +1347,11 @@ mod tests {
             .verify_observed(&golden, &policy, &mut facts)
             .unwrap();
         assert_eq!(att.height, BATCH_INDEX);
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.state_root, fx.claim.post_state_root);
         assert_eq!(att.attested_event_root, Some(fx.claim.withdrawal_root));
         assert_eq!(

@@ -243,3 +243,22 @@ receipt for another solver cannot be reused. On intent expiry only an awarded
 bid still live through the deadline can be slashed; unawarded or earlier-lapsed
 bids are not liveness offences. This is a consensus/protocol upgrade, so use a
 fresh testnet genesis or coordinate activation with all validators.
+
+## Reorg rule (probabilistic proof of work)
+
+Settlement is irreversible: a commitment that advanced a domain is never
+rolled back. For a `PoW` domain finality is probabilistic
+(`FinalityReversibility::ProbabilisticWork`), so when a rival root appears at
+the accepted height the domain freezes for equivocation and every later
+checkpoint certificate carries it as `Refuted` instead of `Established`: the
+domain's value path closes while all previously applied global state stays.
+Reorg probability is priced into the value threshold rather than into
+rollback: a `ProbabilisticWork` guarantee admits cross-domain value only at
+six confirmations or more, and two rival roots at one height are never
+accepted as equivalent. `tests/pow_reorg_after_settlement_tests.rs` pins each
+of these.
+
+An external proof-of-work domain follows the same rule through its own door:
+an accepted Bitcoin SPV attestation that the network out-works by the
+registered depth is withdrawn by a `WorkReorg` fault proof, and the domain
+freezes without charging the carrier.

@@ -80,7 +80,7 @@ fn echo_grade_is_open_on_testnet() {
     let ctx = EchoContext {
         lane_a: &lane_a,
         lane_b: &lane_b,
-        counted_same_family: &[],
+        counted: &[],
         current_checkpoint: 100,
         recorded_certificate: Some([7; 32]),
         params: &params,
