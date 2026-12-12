@@ -341,6 +341,18 @@ pub struct GenesisConfig {
     /// Defaults to [`crate::bns::RESERVED_LABELS`].
     #[serde(default = "default_bns_reserved_labels")]
     pub bns_reserved_labels: Vec<String>,
+
+    /// The per-byte deposit, in attoBUD, a UEL transaction pays into the
+    /// storage deposit vault for the namespace bytes it adds and is refunded
+    /// for the bytes it deletes. `0` (the default) leaves state growth
+    /// unpriced and the execution root unchanged.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uel_storage_deposit_attos_per_byte: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 fn default_bns_primary_sellers() -> Vec<Address> {
@@ -375,6 +387,7 @@ impl Default for GenesisConfig {
             bud: None,
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
+            uel_storage_deposit_attos_per_byte: 0,
             work_lane: Vec::new(),
         }
     }
@@ -1155,6 +1168,9 @@ impl GenesisConfig {
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
         state.tokenomics.block_reward = self.block_reward;
+        state
+            .execution_state
+            .set_storage_deposit_rate(u128::from(self.uel_storage_deposit_attos_per_byte));
 
         for (address, amount) in &self.allocations {
             state.add_balance(address, *amount);
@@ -1581,6 +1597,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        uel_storage_deposit_attos_per_byte: 0,
         work_lane: Vec::new(),
     }
 }
@@ -1618,6 +1635,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        uel_storage_deposit_attos_per_byte: 0,
         work_lane: Vec::new(),
     }
 }
@@ -1665,6 +1683,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         bud: None,
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
+        uel_storage_deposit_attos_per_byte: 0,
         work_lane: Vec::new(),
     }
 }
