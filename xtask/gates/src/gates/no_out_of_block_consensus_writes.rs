@@ -61,10 +61,12 @@ const CALLS: &[(&str, Class)] = &[
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
     ("apply_state_snapshot", Sync),
+    ("bridge_guard_view", Read),
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
     ("consensus", Read),
     ("credit_development_account", DevnetOnly),
+    ("domain_commitment_view", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
     ("external_domain_profile", Read),
