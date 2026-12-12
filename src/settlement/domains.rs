@@ -6442,6 +6442,120 @@ mod tests {
         );
     }
 
+    /// A relayer chooses which of two commitments arrives first, so the
+    /// verdict for every shape must be the same from both sides: two
+    /// different blocks at one height freeze the domain whichever lands
+    /// first, the same commitment twice is idempotent, and a passed height
+    /// cannot be rewritten.
+    #[test]
+    fn accept_commitment_answers_the_same_in_both_arrival_orders() {
+        #[derive(Debug, PartialEq)]
+        enum Verdict {
+            Frozen(String),
+            Idempotent,
+            Advanced,
+            Refused(String),
+        }
+
+        fn verdict(outcome: Result<CommitmentOutcome, String>) -> Verdict {
+            match outcome {
+                Ok(CommitmentOutcome::Frozen(reason)) => Verdict::Frozen(reason),
+                Ok(CommitmentOutcome::Idempotent) => Verdict::Idempotent,
+                Ok(CommitmentOutcome::Advanced) => Verdict::Advanced,
+                // A new outcome is not a pass: it fails until somebody decides
+                // what it means for ordering.
+                Ok(other) => Verdict::Frozen(format!("unclassified outcome: {other:?}")),
+                Err(err) => Verdict::Refused(err),
+            }
+        }
+
+        fn both(first: DomainCommitment, second: DomainCommitment) -> (Verdict, Verdict) {
+            let mut state = AccountState::new();
+            register_domain(&mut state, pow(79)).expect("register domain 79");
+            let a = verdict(accept_commitment(&mut state, first));
+            let b = verdict(accept_commitment(&mut state, second));
+            (a, b)
+        }
+
+        let dom = pow(79);
+        let height_one = block(1, &"00".repeat(32), 0x81);
+        let competing = block(1, &"00".repeat(32), 0x82);
+        assert_ne!(height_one.hash, competing.hash);
+
+        // Two different blocks at one height: the second freezes the domain
+        // as equivocation, in both orders.
+        let left = commitment(&dom, &height_one, 0);
+        let right = commitment(&dom, &competing, 0);
+        for (first, second) in [(left.clone(), right.clone()), (right, left)] {
+            let (a, b) = both(first, second);
+            assert_eq!(a, Verdict::Advanced);
+            match b {
+                Verdict::Frozen(reason) => assert!(reason.contains("equivocation"), "{reason}"),
+                other => panic!("a competing block must freeze the domain, got {other:?}"),
+            }
+        }
+
+        // The same commitment twice is idempotent, not a freeze.
+        let (a, b) = both(
+            commitment(&dom, &height_one, 0),
+            commitment(&dom, &height_one, 0),
+        );
+        assert_eq!(a, Verdict::Advanced);
+        assert_eq!(b, Verdict::Idempotent);
+
+        // A different block for a height the domain already passed, with the
+        // record still held, is equivocation: the past is not rewritable.
+        let mut state = AccountState::new();
+        let domain = pow(80);
+        register_domain(&mut state, domain.clone()).expect("register domain 80");
+        let mut parent = "00".repeat(32);
+        for (tag, height) in [(0x91u8, 1u64), (0x92, 2), (0x93, 3)] {
+            let blk = block(height, &parent, tag);
+            parent = blk.hash.clone();
+            accept_commitment(&mut state, commitment(&domain, &blk, 0))
+                .expect("contiguous commitments accept");
+        }
+        let rewrite = commitment(&domain, &block(1, &"00".repeat(32), 0x95), 0);
+        match verdict(accept_commitment(&mut state, rewrite)) {
+            Verdict::Frozen(reason) => assert!(reason.contains("equivocation"), "{reason}"),
+            other => panic!("rewriting a finalized height must freeze, got {other:?}"),
+        }
+
+        // With the record gone there is nothing to disagree with: the passed
+        // height is refused as stale and the domain does not move.
+        let mut restored = AccountState::new();
+        let restored_domain = pow(81);
+        register_domain(&mut restored, restored_domain.clone()).expect("register domain 81");
+        let mut parent = "00".repeat(32);
+        for (tag, height) in [(0xa1u8, 1u64), (0xa2, 2), (0xa3, 3)] {
+            let blk = block(height, &parent, tag);
+            parent = blk.hash.clone();
+            accept_commitment(&mut restored, commitment(&restored_domain, &blk, 0))
+                .expect("contiguous commitments accept");
+        }
+        for height in 1..=3u64 {
+            restored
+                .settlement
+                .commitments
+                .remove(restored_domain.id, height, 0);
+        }
+        let orphan = commitment(&restored_domain, &block(1, &"00".repeat(32), 0xa4), 0);
+        match verdict(accept_commitment(&mut restored, orphan)) {
+            Verdict::Refused(reason) => {
+                assert!(reason.contains("Stale or conflicting"), "{reason}");
+            }
+            other => panic!("a passed height with no record must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            restored
+                .settlement
+                .domains
+                .get(restored_domain.id)
+                .map(|d| d.last_committed_height),
+            Some(3)
+        );
+    }
+
     #[test]
     fn accept_commitment_refuses_quarantined_unavailable_commitment() {
         let mut state = AccountState::new();
