@@ -5811,10 +5811,21 @@ impl Executor {
                             format!("domain {domain_id} is not registered"),
                         ));
                     }
+                    // A re-installed ceiling keeps the bond already escrowed
+                    // behind the domain, and the key its prover pinned:
+                    // dropping either would strand escrowed balance or let a
+                    // pinned prover's double root go unanswered.
+                    let mut policy = policy;
+                    let existing = state.bridge_state.economic_guard.record(domain_id);
+                    let bond = existing.and_then(|r| r.prover_bond.clone());
+                    if policy.prover_ed25519_pubkey.is_none() {
+                        policy.prover_ed25519_pubkey =
+                            existing.and_then(|r| r.policy.prover_ed25519_pubkey);
+                    }
                     state
                         .bridge_state
                         .economic_guard
-                        .configure_domain(domain_id, policy, None)
+                        .configure_domain(domain_id, policy, bond)
                         .map_err(|e| BudlumError::validation("bridge_ceiling", e.to_string()))?;
                     tracing::info!(
                         "Installed bridge ceiling: domain={domain_id} justification={}",
