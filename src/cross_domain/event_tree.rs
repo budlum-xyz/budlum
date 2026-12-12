@@ -243,14 +243,21 @@ mod tests {
     fn merkle_proof_verify_refuses_path_above_max_depth() {
         let leaf = hash(b"overdeep-event-leaf");
         let siblings = vec![[0x5Au8; 32]; 65];
-        let forged_root = crate::consensus::merkle_tree::merkle_root_from_proof(
-            &leaf,
-            0,
-            &siblings,
-            crate::settlement::commitment_tree::merkle_node_hash,
-            crate::settlement::commitment_tree::merkle_odd_promote_hash,
-        )
-        .expect("raw helper walks 65 levels when index is zero");
+        // The shared helper refuses an over-deep path outright, so fold the
+        // 65 levels by hand to get the root a forger would aim at.
+        assert_eq!(
+            crate::consensus::merkle_tree::merkle_root_from_proof(
+                &leaf,
+                0,
+                &siblings,
+                crate::settlement::commitment_tree::merkle_node_hash,
+                crate::settlement::commitment_tree::merkle_odd_promote_hash,
+            ),
+            None
+        );
+        let forged_root = siblings.iter().fold(leaf, |cur, sibling| {
+            crate::settlement::commitment_tree::merkle_node_hash(&cur, sibling)
+        });
         let overdeep = MerkleProof {
             leaf,
             index: 0,

@@ -120,6 +120,7 @@
 
 pub mod aptos_jolteon_bft;
 pub mod auxpow_pop;
+pub mod avalanche_warp;
 pub mod babylon_eots;
 pub mod based_preconf;
 pub mod bitcoin_spv;
@@ -146,12 +147,14 @@ pub mod near_doomslug;
 pub mod nipopow;
 pub mod ouroboros_mithril;
 pub mod phase_a_dual;
+pub mod polkadot_grandpa;
 pub mod pospace_vdf;
 pub mod profile;
 pub mod prover;
 pub mod quorum;
 pub mod registry;
 pub mod restaking_avs;
+pub mod rollup_l1;
 pub mod selftest;
 pub mod sentry;
 pub mod simplex_bft;

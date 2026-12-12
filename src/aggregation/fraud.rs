@@ -86,6 +86,18 @@ pub const MAX_SETTLED_SEGMENT_CHALLENGES: usize = 65_536;
 /// before hashing or cryptographic verification runs.
 pub const MAX_BACKING_ENVELOPES_PER_RESPONSE: usize = WIRE_FRAME_LIMITS.max_claims;
 
+/// A segment of one chain's claim domain is evidence on that chain only.
+/// Without this, a frame attested on another network by an aggregator that
+/// also holds stake here would slash that stake.
+fn verify_chain_claim_domain(chain_id: u64, domain: DomainId) -> Result<(), String> {
+    if super::chain::claim_domain(chain_id) != Some(domain) {
+        return Err(format!(
+            "aggregator fraud: claim domain {domain} is not the claim domain of chain {chain_id}"
+        ));
+    }
+    Ok(())
+}
+
 /// Maximum cumulative payload bytes across `backing_envelopes` in a single
 /// backing response.
 pub const MAX_BACKING_RESPONSE_BYTES: usize = WIRE_FRAME_LIMITS.max_proof_bytes;
@@ -518,6 +530,7 @@ pub fn slash_unbacked_segment(
     registry: &SchemeStatusRegistry,
     challenge: &UnbackedSegmentChallenge<'_>,
 ) -> Result<SegmentFraudReport, String> {
+    verify_chain_claim_domain(challenge.chain_id, challenge.domain)?;
     if challenge.whistleblower == Address::zero()
         || state.burn_reserve_address == Some(challenge.whistleblower)
     {
@@ -630,6 +643,7 @@ pub fn slash_conflicting_segment_attestation(
     evidence: &ContradictingSegmentEvidence<'_>,
     whistleblower: Address,
 ) -> Result<SegmentFraudReport, String> {
+    verify_chain_claim_domain(chain_id, domain)?;
     let first = evidence.first_segment;
     let second = evidence.second_segment;
     if first.aggregator != second.aggregator {
@@ -637,6 +651,10 @@ pub fn slash_conflicting_segment_attestation(
     }
     if first.count == 0 || second.count == 0 {
         return Err("aggregator fraud: empty segment cannot carry a contradicting claim".into());
+    }
+    let max_claims = u32::try_from(WIRE_FRAME_LIMITS.max_claims).unwrap_or(u32::MAX);
+    if first.count > max_claims || second.count > max_claims {
+        return Err("aggregator fraud: segment claim count exceeds the wire frame limit".into());
     }
     if evidence.first_proof.segment_count != first.count
         || evidence.second_proof.segment_count != second.count
@@ -796,6 +814,7 @@ impl SegmentChallengeBook {
         registry: &SchemeStatusRegistry,
         req: &SegmentChallengeRequest<'_>,
     ) -> Result<Hash32, String> {
+        verify_chain_claim_domain(req.chain_id, req.domain)?;
         if self.open.len() >= MAX_OPEN_SEGMENT_CHALLENGES {
             return Err("aggregator fraud: challenge book is at capacity".into());
         }

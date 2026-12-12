@@ -313,6 +313,44 @@ impl UniversalDomainCatalog {
             let _ = catalog.register_domain(record);
         }
 
+        // 3. Rollups settling on a registered parent: output composition only
+        //    once a row has both its finality and its data availability.
+        for (key, rollup) in &state.settlement.external_intake.rollup_domains {
+            let mut candidate =
+                u32::from_le_bytes([key.0[0], key.0[1], key.0[2], key.0[3]]) | 0x8000_0000;
+            while catalog.domains.contains_key(&candidate) {
+                candidate = candidate.wrapping_add(1) | 0x8000_0000;
+            }
+            let mut capabilities = BTreeSet::new();
+            if state.bridge_state.has_asset_for_domain(candidate) {
+                capabilities.insert(DomainCapability::UniversalPayment);
+                capabilities.insert(DomainCapability::CrossDomainLiquidation);
+            }
+            if rollup
+                .latest_row()
+                .is_some_and(|row| row.both_established())
+            {
+                capabilities.insert(DomainCapability::OutputComposition);
+            }
+            let network = rollup.spec.rollup_network.as_str();
+            let record = UniversalDomainRecord {
+                domain_id: candidate,
+                name: format!("Rollup-{network}"),
+                caip2_reference: format!(
+                    "rollup:{network}:{}",
+                    hex::encode(key.0.get(..6).unwrap_or(&key.0))
+                ),
+                consensus_kind: ConsensusKind::Bft,
+                execution_env_id: None,
+                object_layer_family: None,
+                native_symbol: "EXT".to_string(),
+                native_decimals: 8,
+                preserves_inner_rules: true,
+                capabilities,
+            };
+            let _ = catalog.register_domain(record);
+        }
+
         catalog
     }
 

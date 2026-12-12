@@ -626,7 +626,11 @@ impl ClaimedDomainFinalityAdapter {
     }
 
     /// Registers the canonical state-transition `program_hash` for `domain_id`.
+    /// An all-zero hash names no program and is ignored.
     pub fn register_domain_program(&mut self, domain_id: DomainId, program_hash: Hash32) {
+        if program_hash == [0u8; 32] {
+            return;
+        }
         self.registered_programs.insert(domain_id, program_hash);
     }
 
@@ -635,8 +639,11 @@ impl ClaimedDomainFinalityAdapter {
     /// require `(prev_height, prev_state_root)` to connect directly to this tip.
     ///
     /// A tip never moves back: a lower height, or another root at the same
-    /// height, is ignored.
+    /// height, is ignored, and so is an all-zero root.
     pub fn record_finalized_tip(&mut self, domain_id: DomainId, height: u64, state_root: Hash32) {
+        if state_root == [0u8; 32] {
+            return;
+        }
         if let Some(&(cur_height, cur_root)) = self.finalized_tips.get(&domain_id) {
             if height < cur_height || (height == cur_height && state_root != cur_root) {
                 return;
@@ -738,7 +745,11 @@ impl ClaimedDomainFinalityAdapter {
         use crate::consensus::universal_finality::{FinalityReversibility, FINALITY_BINDS_ALL};
         use crate::crypto::facts::QuantumClass;
 
-        if let Some(c) = commitment {
+        // Only an active domain, and only a commitment of that domain, can
+        // carry the certified program claim.
+        if let Some(c) =
+            commitment.filter(|c| domain.status == DomainStatus::Active && c.domain_id == domain.id)
+        {
             if self.has_certified_claim(domain.id, c.domain_height, c.state_root) {
                 base.reversibility = FinalityReversibility::CryptographicValidity;
                 base.quantum_posture = QuantumClass::Hash;
@@ -910,5 +921,22 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
         } else {
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_program_or_zero_tip_root_is_never_recorded() {
+        let mut adapter = ClaimedDomainFinalityAdapter::new(45_262);
+        adapter.register_domain_program(7, [0u8; 32]);
+        assert!(adapter.registered_programs.get(&7).is_none());
+        adapter.record_finalized_tip(7, 3, [0u8; 32]);
+        assert!(adapter.finalized_tips.get(&7).is_none());
+        adapter.record_finalized_tip(7, 3, [0x11; 32]);
+        adapter.record_finalized_tip(7, 4, [0u8; 32]);
+        assert_eq!(adapter.finalized_tips.get(&7), Some(&(3, [0x11; 32])));
     }
 }

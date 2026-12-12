@@ -41,6 +41,12 @@ pub fn domain_plugin_for(
         .domains
         .get(domain_id)
         .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
+    if !domain.is_active() {
+        return Err(format!(
+            "Domain {domain_id} is not active ({:?}); refusing to run the plugin door for it",
+            domain.status
+        ));
+    }
     let plugin = chain.plugin_registry.get(domain_id).ok_or_else(|| {
         format!(
             "Domain {domain_id} has no plugin registered in the plugin registry; \
@@ -53,6 +59,14 @@ pub fn domain_plugin_for(
              refusing to cross-wire them",
             domain.kind,
             plugin.kind()
+        ));
+    }
+    let plugin_adapter = plugin.finality_adapter().adapter_name();
+    if plugin_adapter != domain.finality_adapter {
+        return Err(format!(
+            "Domain {domain_id} names finality adapter '{}', but its registered plugin \
+             verifies with '{plugin_adapter}'; refusing to cross-wire them",
+            domain.finality_adapter
         ));
     }
     Ok(std::sync::Arc::clone(plugin))
@@ -141,4 +155,96 @@ pub fn validate_domain_block_with_plugin(
         )));
     }
     Ok(commitment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::pow::PoWEngine;
+    use crate::core::chain_config::Network;
+    use crate::domain::plugin::{default_domain, PoWDomainPlugin};
+    use crate::domain::types::{
+        ConsensusKind, DomainStatus, BITCOIN_SPV_ADAPTER, POW_HEADER_CHAIN_ADAPTER,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn domain_plugin_for_refuses_frozen_retired_and_adapter_mismatched_domains() {
+        let mut chain = Blockchain::new(
+            Arc::new(PoWEngine::new(1)),
+            None,
+            Network::Devnet.chain_id().value(),
+            None,
+        );
+
+        let frozen = default_domain(41, ConsensusKind::PoW, 9_041, POW_HEADER_CHAIN_ADAPTER, 1);
+        chain
+            .state
+            .settlement
+            .domains
+            .register(frozen)
+            .expect("register domain 41");
+        chain
+            .state
+            .settlement
+            .domains
+            .set_status(41, DomainStatus::Frozen)
+            .expect("freeze domain 41");
+        chain
+            .plugin_registry
+            .register(
+                41,
+                Arc::new(PoWDomainPlugin::new(Arc::new(PoWEngine::new(1)))),
+            )
+            .expect("register plugin for 41");
+        assert!(
+            domain_plugin_for(&chain, 41).is_err(),
+            "frozen domain must be refused at domain_plugin_for"
+        );
+
+        let retired = default_domain(42, ConsensusKind::PoW, 9_042, POW_HEADER_CHAIN_ADAPTER, 1);
+        chain
+            .state
+            .settlement
+            .domains
+            .register(retired)
+            .expect("register domain 42");
+        chain
+            .state
+            .settlement
+            .domains
+            .set_status(42, DomainStatus::Retired)
+            .expect("retire domain 42");
+        chain
+            .plugin_registry
+            .register(
+                42,
+                Arc::new(PoWDomainPlugin::new(Arc::new(PoWEngine::new(1)))),
+            )
+            .expect("register plugin for 42");
+        assert!(
+            domain_plugin_for(&chain, 42).is_err(),
+            "retired domain must be refused at domain_plugin_for"
+        );
+
+        // Same ConsensusKind::PoW, mismatched finality adapter (`bitcoin-spv-v1` vs `pow-header-chain`).
+        let spv_domain = default_domain(43, ConsensusKind::PoW, 9_043, BITCOIN_SPV_ADAPTER, 1);
+        chain
+            .state
+            .settlement
+            .domains
+            .register(spv_domain)
+            .expect("register spv domain");
+        chain
+            .plugin_registry
+            .register(
+                43,
+                Arc::new(PoWDomainPlugin::new(Arc::new(PoWEngine::new(1)))),
+            )
+            .expect("register pow-header-chain plugin for 43");
+        assert!(
+            domain_plugin_for(&chain, 43).is_err(),
+            "adapter mismatch must be refused at domain_plugin_for"
+        );
+    }
 }
