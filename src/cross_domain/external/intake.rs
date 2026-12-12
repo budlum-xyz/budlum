@@ -421,6 +421,102 @@ pub enum AdapterSpec {
 }
 
 impl AdapterSpec {
+    /// The governance pin this spec needs when its family carries its trust
+    /// anchor inline: `None` for every other family and for an inline family
+    /// without its anchor (refused closed on its own).
+    ///
+    /// The digest covers the family byte and the whole spec encoding, so any
+    /// change to the anchor, the network or the family is a different pin.
+    #[must_use]
+    pub fn inline_spec_pin(&self) -> Option<Result<PinnedInlineSpec, String>> {
+        if !matches!(
+            self,
+            Self::SolanaTowerBft {
+                pinned: Some(_),
+                ..
+            } | Self::PoSpaceVdf {
+                pinned: Some(_),
+                ..
+            } | Self::AptosJolteonBft {
+                pinned: Some(_),
+                ..
+            } | Self::NearDoomslugBft {
+                pinned: Some(_),
+                ..
+            } | Self::ChainKeyNiDkg {
+                pinned: Some(_),
+                ..
+            } | Self::HeterogeneousMultiProver {
+                pinned: Some(_),
+                ..
+            } | Self::StarkValidityRollup {
+                pinned: Some(_),
+                ..
+            } | Self::AuxPowPop {
+                pinned: Some(_),
+                ..
+            } | Self::BasedPreconf {
+                pinned: Some(_),
+                ..
+            } | Self::MinaSuccinctRecursive {
+                pinned: Some(_),
+                ..
+            } | Self::RestakingAvs {
+                pinned: Some(_),
+                ..
+            } | Self::SimplexBft {
+                pinned: Some(_),
+                ..
+            } | Self::StellarScp {
+                pinned: Some(_),
+                ..
+            } | Self::TonCatchainBft {
+                pinned: Some(_),
+                ..
+            }
+        ) {
+            return None;
+        }
+        let family = self.verifier_family() as u8;
+        Some(
+            bincode::serialize(self)
+                .map_err(|e| e.to_string())
+                .map(|bytes| PinnedInlineSpec {
+                    family,
+                    spec_digest: crate::core::hash::hash_fields_bytes(&[
+                        b"BDLM_INLINE_SPEC_PIN_V1",
+                        &[family],
+                        &bytes,
+                    ]),
+                }),
+        )
+    }
+
+    /// Whether `family` (an `ExternalVerifierFamily` byte) is one whose trust
+    /// anchor travels inline in its spec.
+    #[must_use]
+    pub fn is_inline_pinned_family(family: u8) -> bool {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+        [
+            Family::SolanaTowerBft,
+            Family::PoSpaceVdf,
+            Family::AptosJolteonBft,
+            Family::NearDoomslugBft,
+            Family::ChainKeyNiDkg,
+            Family::HeterogeneousMultiProver,
+            Family::StarkValidityRollup,
+            Family::AuxPowPop,
+            Family::BasedPreconf,
+            Family::MinaSuccinctRecursive,
+            Family::RestakingAvs,
+            Family::SimplexBft,
+            Family::StellarScp,
+            Family::TonCatchainBft,
+        ]
+        .iter()
+        .any(|f| *f as u8 == family)
+    }
+
     /// The built-in verifier family this spec is registered as.
     ///
     /// The spec variant is the registration decision; the descriptor a built
@@ -1036,6 +1132,11 @@ pub struct IntakeState {
         DomainKey,
         crate::cross_domain::external::rollup_l1::RollupDomainEntry,
     >,
+    /// Governance pins for the inline-anchored families, keyed by external
+    /// network. Registration admits such a spec only when its
+    /// [`AdapterSpec::inline_spec_pin`] equals the pin installed here.
+    #[serde(default)]
+    pub pinned_inline_specs: std::collections::BTreeMap<String, PinnedInlineSpec>,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -1081,6 +1182,9 @@ pub enum AnchorFamily {
     Grandpa,
     /// P-Chain validator table of one Avalanche subnet (Warp signers).
     AvalancheSubnet,
+    /// The exact spec of a family whose trust anchor travels inline in its
+    /// [`AdapterSpec`] (see [`PinnedInlineSpec`]).
+    InlineSpec,
 }
 
 impl AnchorFamily {
@@ -1104,6 +1208,7 @@ impl AnchorFamily {
             Self::OuroborosEpoch => "ouroboros-epoch",
             Self::Grandpa => "polkadot-grandpa",
             Self::AvalancheSubnet => "avalanche-subnet",
+            Self::InlineSpec => "inline-spec",
         }
     }
 }
@@ -1151,6 +1256,27 @@ pub enum PinnedExternalAnchor {
     Grandpa(crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet),
     /// P-Chain validator table and quorum fraction for an Avalanche subnet.
     AvalancheSubnet(crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet),
+    /// Digest of the one inline-pinned spec a network may be registered with.
+    InlineSpec(PinnedInlineSpec),
+}
+
+/// Governance pin for a family whose trust anchor travels inline in its
+/// [`AdapterSpec`] (Solana, Chia, Aptos, NEAR, `ChainKey`, multi-prover,
+/// STARK rollup, `AuxPoW`, based rollup, Mina, restaking, Simplex, Stellar,
+/// TON).
+///
+/// Without it the registrant chose the validator set, verifying key or
+/// quorum slice the adapter then trusts: a domain whose finality is
+/// certified by keys its own registrant generated. The pin binds the whole
+/// spec, family byte included, so a vote for one family's anchor cannot
+/// admit another family's spec on the same network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedInlineSpec {
+    /// The verifier family byte of the pinned spec
+    /// (`ExternalVerifierFamily as u8`).
+    pub family: u8,
+    /// [`AdapterSpec::inline_spec_pin`] of the one spec governance admits.
+    pub spec_digest: [u8; 32],
 }
 
 impl PinnedExternalAnchor {
@@ -1174,6 +1300,7 @@ impl PinnedExternalAnchor {
             Self::OuroborosEpoch(_) => AnchorFamily::OuroborosEpoch,
             Self::Grandpa(_) => AnchorFamily::Grandpa,
             Self::AvalancheSubnet(_) => AnchorFamily::AvalancheSubnet,
+            Self::InlineSpec(_) => AnchorFamily::InlineSpec,
         }
     }
 
@@ -1311,6 +1438,17 @@ impl PinnedExternalAnchor {
             }
             Self::AvalancheSubnet(subnet) => {
                 subnet.validate().map_err(|e| e.to_string())?;
+            }
+            Self::InlineSpec(pin) => {
+                if pin.spec_digest == [0u8; 32] {
+                    return Err("the pinned inline spec digest is all zeroes".into());
+                }
+                if !AdapterSpec::is_inline_pinned_family(pin.family) {
+                    return Err(format!(
+                        "family byte {} does not carry its anchor inline",
+                        pin.family
+                    ));
+                }
             }
         }
         Ok(())
@@ -2494,6 +2632,13 @@ impl IntakeState {
                 self.pinned_avalanche_subnets
                     .insert(network.to_string(), subnet);
             }
+            PinnedExternalAnchor::InlineSpec(pin) => {
+                if let Err(err) = PinnedExternalAnchor::InlineSpec(pin.clone()).validate() {
+                    tracing::error!(network, %err, "refused to install malformed inline spec pin");
+                    return;
+                }
+                self.pinned_inline_specs.insert(network.to_string(), pin);
+            }
             PinnedExternalAnchor::HoneyBadger(committee) => {
                 if let Err(err) = self.install_honeybadger_committee(network, committee) {
                     tracing::error!(
@@ -2641,6 +2786,11 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::AvalancheSubnet),
+            AnchorFamily::InlineSpec => self
+                .pinned_inline_specs
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::InlineSpec),
         }
     }
 
@@ -2931,6 +3081,15 @@ impl IntakeState {
                 | AdapterSpec::AvalancheWarp { pinned: None, .. }
         ) {
             return Err(IntakeError::CommitteeNotPinned);
+        }
+        // An inline anchor is the registrant's word until governance pinned
+        // the same spec for this network: the registrant would otherwise pick
+        // the keys that certify its own domain's finality.
+        if let Some(pin) = spec.inline_spec_pin() {
+            let pin = pin.map_err(|_| IntakeError::CommitteeNotPinned)?;
+            if self.pinned_inline_specs.get(spec.network()) != Some(&pin) {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
         }
         // Economics under which lying pays are refused at the door. The
         // framework checks the bond amount; whether the fee/penalty shape
@@ -6760,6 +6919,7 @@ mod tests {
             (AnchorFamily::OuroborosEpoch, 13),
             (AnchorFamily::Grandpa, 14),
             (AnchorFamily::AvalancheSubnet, 15),
+            (AnchorFamily::InlineSpec, 16),
         ];
         for (family, index) in families {
             let bytes = bincode::serialize(&family).expect("encode family");
@@ -8789,6 +8949,112 @@ mod tests {
         );
     }
 
+    /// An inline anchor is the registrant's word until governance pinned the
+    /// same spec: a spec whose pin was never installed, a spec that differs
+    /// from the installed pin in one byte of its anchor, and a pin installed
+    /// for another network are each refused closed.
+    #[test]
+    fn an_inline_anchor_the_governance_did_not_pin_is_refused() {
+        let register = |state: &mut IntakeState, spec: AdapterSpec| {
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let versions = versions_for(&spec);
+            let golden = golden_for(&spec);
+            state
+                .register_domain(
+                    RegistrationRequest {
+                        spec,
+                        policy: VerificationPolicy::strict(1_000),
+                        economics,
+                        versions,
+                        bond_atoms: economics.required_bond_atoms(),
+                        poster: addr(9),
+                        golden,
+                    },
+                    None,
+                )
+                .err()
+        };
+        let mut checked = 0usize;
+        for spec in variant_table::inline_pinned_family_specs() {
+            let Some(pin) = spec.inline_spec_pin() else {
+                continue;
+            };
+            let pin = pin.expect("a pinned spec encodes");
+            let name = variant_table::variant_name(&spec);
+            assert!(
+                PinnedExternalAnchor::InlineSpec(pin.clone())
+                    .validate()
+                    .is_ok(),
+                "{name}: its own pin must validate"
+            );
+
+            let mut never_pinned = IntakeState::new();
+            assert_eq!(
+                register(&mut never_pinned, spec.clone()),
+                Some(IntakeError::CommitteeNotPinned),
+                "{name}: an uninstalled inline anchor was admitted"
+            );
+
+            let mut other_network = IntakeState::new();
+            other_network.install_pinned_anchor(
+                "some-other-network",
+                PinnedExternalAnchor::InlineSpec(pin.clone()),
+            );
+            assert_eq!(
+                register(&mut other_network, spec.clone()),
+                Some(IntakeError::CommitteeNotPinned),
+                "{name}: a pin for another network was accepted"
+            );
+
+            let mut forged = pin.clone();
+            forged.spec_digest[0] ^= 1;
+            let mut wrong_spec = IntakeState::new();
+            wrong_spec
+                .install_pinned_anchor(spec.network(), PinnedExternalAnchor::InlineSpec(forged));
+            assert_eq!(
+                register(&mut wrong_spec, spec.clone()),
+                Some(IntakeError::CommitteeNotPinned),
+                "{name}: a spec that differs from the pinned one was admitted"
+            );
+            assert_eq!(
+                wrong_spec.pinned_anchor(AnchorFamily::InlineSpec, spec.network()),
+                Some(PinnedExternalAnchor::InlineSpec({
+                    let mut f = pin.clone();
+                    f.spec_digest[0] ^= 1;
+                    f
+                })),
+                "{name}: the installed pin reads back through the family view"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 14, "every inline-anchored family is gated");
+
+        let mut zero = IntakeState::new();
+        let bad = PinnedInlineSpec {
+            family: 0,
+            spec_digest: [0u8; 32],
+        };
+        assert!(PinnedExternalAnchor::InlineSpec(bad.clone())
+            .validate()
+            .is_err());
+        zero.install_pinned_anchor("x", PinnedExternalAnchor::InlineSpec(bad));
+        assert!(
+            zero.pinned_anchor(AnchorFamily::InlineSpec, "x").is_none(),
+            "a malformed pin is never installed"
+        );
+        let not_inline = PinnedInlineSpec {
+            family: crate::domain::finality_proof_model::ExternalVerifierFamily::EthereumGasperSync
+                as u8,
+            spec_digest: [7u8; 32],
+        };
+        assert!(
+            PinnedExternalAnchor::InlineSpec(not_inline)
+                .validate()
+                .is_err(),
+            "a family with its own anchor map cannot be pinned through the inline door"
+        );
+    }
+
     /// A pinned spec is not refused for a missing pin: the canary above is
     /// not red for everything.
     #[test]
@@ -8822,6 +9088,12 @@ mod tests {
                 state.install_pinned_anchor(
                     network,
                     PinnedExternalAnchor::AvalancheSubnet(pin.clone()),
+                );
+            }
+            if let Some(pin) = spec.inline_spec_pin() {
+                state.install_pinned_anchor(
+                    spec.network(),
+                    PinnedExternalAnchor::InlineSpec(pin.expect("a pinned spec encodes")),
                 );
             }
             let economics = IntakeState::conservative_economics(1_000_000);
