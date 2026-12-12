@@ -4764,6 +4764,18 @@ fn encode_committee_rotation_proof(
             }
             encode_raw_evidence(next_golden, out);
         }
+        CommitteeRotationProof::AvalanchePChainHandoff {
+            handoff,
+            next_p_chain_height,
+            next_validators,
+            next_golden,
+        } => {
+            put_u8(out, 4);
+            put_bytes(out, handoff);
+            put_u64(out, *next_p_chain_height);
+            encode_avalanche_validators(next_validators, out);
+            encode_raw_evidence(next_golden, out);
+        }
     }
 }
 
@@ -5005,6 +5017,48 @@ fn encode_objective_fault_proof(
             encode_grandpa_signed_precommit(first, out);
             encode_grandpa_signed_precommit(second, out);
         }
+        ObjectiveFaultProof::AvalancheWarpContradiction(proof) => {
+            let crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof {
+                height,
+                first_block_hash,
+                first_sig,
+                second_block_hash,
+                second_sig,
+            } = proof.as_ref();
+            put_u8(out, 12);
+            put_u64(out, *height);
+            put_fixed(out, first_block_hash);
+            encode_avalanche_warp_signature(first_sig, out);
+            put_fixed(out, second_block_hash);
+            encode_avalanche_warp_signature(second_sig, out);
+        }
+    }
+}
+
+fn encode_avalanche_warp_signature(
+    sig: &crate::cross_domain::external::avalanche_warp::AvalancheWarpSignature,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::avalanche_warp::AvalancheWarpSignature { node_id, bls_sig } =
+        sig;
+    put_fixed(out, node_id);
+    put_bytes(out, bls_sig);
+}
+
+fn encode_avalanche_validators(
+    validators: &[crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator],
+    out: &mut Vec<u8>,
+) {
+    put_u64(out, validators.len() as u64);
+    for validator in validators {
+        let crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator {
+            node_id,
+            bls_pubkey,
+            weight,
+        } = validator;
+        put_fixed(out, node_id);
+        put_bytes(out, bls_pubkey);
+        put_u64(out, *weight);
     }
 }
 
@@ -5749,6 +5803,17 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 None => put_u8(out, 0),
             }
         }
+        AdapterSpec::AvalancheWarp { network, pinned } => {
+            put_u8(out, 30);
+            put_string(out, network);
+            match pinned {
+                Some(pin) => {
+                    put_u8(out, 1);
+                    encode_avalanche_subnet_pin(pin, out);
+                }
+                None => put_u8(out, 0),
+            }
+        }
     }
 }
 
@@ -5990,6 +6055,29 @@ fn encode_polkadot_grandpa_pin(
         put_fixed(out, ed25519_pubkey);
         put_u64(out, *weight);
     }
+}
+
+/// The signed preimage of an `AdapterSpec::AvalancheWarp` pin.
+fn encode_avalanche_subnet_pin(
+    pin: &crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet,
+    out: &mut Vec<u8>,
+) {
+    let crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet {
+        network_id,
+        subnet_id,
+        blockchain_id,
+        p_chain_height,
+        quorum_numerator,
+        quorum_denominator,
+        validators,
+    } = pin;
+    put_u32(out, *network_id);
+    put_fixed(out, subnet_id);
+    put_fixed(out, blockchain_id);
+    put_u64(out, *p_chain_height);
+    put_u64(out, *quorum_numerator);
+    put_u64(out, *quorum_denominator);
+    encode_avalanche_validators(validators, out);
 }
 
 /// An AVS quorum member list, in declaration order.

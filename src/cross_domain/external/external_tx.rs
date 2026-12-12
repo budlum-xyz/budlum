@@ -160,6 +160,18 @@ pub enum CommitteeRotationProof {
         next_authorities: Vec<crate::cross_domain::external::polkadot_grandpa::GrandpaAuthority>,
         next_golden: Box<RawConsensusEvidence>,
     },
+    /// Avalanche P-Chain validator handoff: Warp evidence by the pinned table
+    /// whose header commits to `(next_p_chain_height, next_validators)`, plus
+    /// Warp evidence by the new table that becomes each registered domain's
+    /// golden sample (`IntakeState::rotate_avalanche_subnet`).
+    /// APPENDED (tag `4`).
+    AvalanchePChainHandoff {
+        handoff: Vec<u8>,
+        next_p_chain_height: u64,
+        next_validators:
+            Vec<crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator>,
+        next_golden: Box<RawConsensusEvidence>,
+    },
 }
 
 /// Objective protocol-level cryptographic equivocation or single-step fraud
@@ -228,6 +240,12 @@ pub enum ObjectiveFaultProof {
     /// `AdapterSpec::PolkadotGrandpa` domain. APPENDED (tag `11`).
     GrandpaEquivocation(
         Box<crate::cross_domain::external::polkadot_grandpa::GrandpaEquivocationProof>,
+    ),
+    /// Objective Avalanche Warp contradiction (one P-Chain validator signing
+    /// two block hashes at the same height) for an `AdapterSpec::AvalancheWarp`
+    /// domain. Freezes the domain; no bond is charged. APPENDED (tag `12`).
+    AvalancheWarpContradiction(
+        Box<crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof>,
     ),
 }
 
@@ -1120,6 +1138,24 @@ fn rotate_committee(
             )?;
             Ok(())
         }
+        (
+            AdapterSpec::AvalancheWarp { network, .. },
+            CommitteeRotationProof::AvalanchePChainHandoff {
+                handoff,
+                next_p_chain_height,
+                next_validators,
+                next_golden,
+            },
+        ) => {
+            intake.rotate_avalanche_subnet(
+                network,
+                handoff,
+                *next_p_chain_height,
+                next_validators.clone(),
+                next_golden,
+            )?;
+            Ok(())
+        }
         _ => Err(ExternalDomainTxError::Intake(
             IntakeError::CommitteeNotPinned.to_string(),
         )),
@@ -1173,6 +1209,9 @@ fn submit_fault_proof(
             .map(|_| ()),
         ObjectiveFaultProof::GrandpaEquivocation(proof) => intake
             .adjudicate_grandpa_equivocation(domain, proof)
+            .map(|_| ()),
+        ObjectiveFaultProof::AvalancheWarpContradiction(proof) => intake
+            .adjudicate_avalanche_warp_contradiction(domain, proof)
             .map(|_| ()),
     }
     .map_err(ExternalDomainTxError::from)

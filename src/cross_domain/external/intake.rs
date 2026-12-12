@@ -411,6 +411,13 @@ pub enum AdapterSpec {
         #[serde(default)]
         pinned: Option<crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet>,
     },
+    /// Avalanche `Snowman` finality read through Warp messages, bound to a
+    /// pinned P-Chain subnet validator table (`encode_adapter_spec` tag `30`).
+    AvalancheWarp {
+        network: String,
+        #[serde(default)]
+        pinned: Option<crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet>,
+    },
 }
 
 impl AdapterSpec {
@@ -457,6 +464,7 @@ impl AdapterSpec {
             Self::StellarScp { .. } => Family::StellarScp,
             Self::TonCatchainBft { .. } => Family::TonCatchainBft,
             Self::PolkadotGrandpa { .. } => Family::PolkadotGrandpa,
+            Self::AvalancheWarp { .. } => Family::AvalancheWarp,
         }
     }
 
@@ -512,7 +520,8 @@ impl AdapterSpec {
             | Self::SimplexBft { network, .. }
             | Self::StellarScp { network, .. }
             | Self::TonCatchainBft { network, .. }
-            | Self::PolkadotGrandpa { network, .. } => network,
+            | Self::PolkadotGrandpa { network, .. }
+            | Self::AvalancheWarp { network, .. } => network,
         }
     }
 
@@ -803,6 +812,11 @@ impl AdapterSpec {
                 golden,
                 crate::cross_domain::external::polkadot_grandpa::PolkadotGrandpaAdapter::with_golden,
             ),
+            Self::AvalancheWarp { network, pinned } => box_with_golden(
+                || crate::cross_domain::external::avalanche_warp::AvalancheWarpAdapter::new(network, pinned.clone()),
+                golden,
+                crate::cross_domain::external::avalanche_warp::AvalancheWarpAdapter::with_golden,
+            ),
         }
     }
 }
@@ -1007,6 +1021,14 @@ pub struct IntakeState {
         String,
         crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet,
     >,
+    /// Governance-pinned Avalanche P-Chain subnet validator tables keyed by
+    /// external network. Registration admits an `AvalancheWarp` spec only
+    /// when its inline table equals the one installed here.
+    #[serde(default)]
+    pub pinned_avalanche_subnets: std::collections::BTreeMap<
+        String,
+        crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet,
+    >,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -1050,6 +1072,8 @@ pub enum AnchorFamily {
     OuroborosEpoch,
     /// Weighted GRANDPA authority set for a Polkadot / Substrate domain.
     Grandpa,
+    /// P-Chain validator table of one Avalanche subnet (Warp signers).
+    AvalancheSubnet,
 }
 
 impl AnchorFamily {
@@ -1072,6 +1096,7 @@ impl AnchorFamily {
             Self::BitVm => "bitvm",
             Self::OuroborosEpoch => "ouroboros-epoch",
             Self::Grandpa => "polkadot-grandpa",
+            Self::AvalancheSubnet => "avalanche-subnet",
         }
     }
 }
@@ -1117,6 +1142,8 @@ pub enum PinnedExternalAnchor {
     OuroborosEpoch(crate::cross_domain::external::ouroboros_mithril::EpochStake),
     /// Weighted authority set (`set_id` and voters) for a GRANDPA domain.
     Grandpa(crate::cross_domain::external::polkadot_grandpa::PinnedGrandpaSet),
+    /// P-Chain validator table and quorum fraction for an Avalanche subnet.
+    AvalancheSubnet(crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet),
 }
 
 impl PinnedExternalAnchor {
@@ -1139,6 +1166,7 @@ impl PinnedExternalAnchor {
             Self::BitVm(_) => AnchorFamily::BitVm,
             Self::OuroborosEpoch(_) => AnchorFamily::OuroborosEpoch,
             Self::Grandpa(_) => AnchorFamily::Grandpa,
+            Self::AvalancheSubnet(_) => AnchorFamily::AvalancheSubnet,
         }
     }
 
@@ -1273,6 +1301,9 @@ impl PinnedExternalAnchor {
             }
             Self::Grandpa(set) => {
                 set.validate().map_err(|e| e.to_string())?;
+            }
+            Self::AvalancheSubnet(subnet) => {
+                subnet.validate().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1998,6 +2029,93 @@ impl IntakeState {
         Ok(next)
     }
 
+    /// Rotate the pinned Avalanche subnet validator table for `network` to
+    /// the P-Chain set a finalized Warp header commits to, and move every
+    /// registered domain of that network onto it.
+    ///
+    /// `handoff` must be Warp evidence signed by the currently pinned table
+    /// whose header commits to `(next_p_chain_height, hash(next_validators))`.
+    /// `next_golden` must verify under the new table: it replaces each
+    /// domain's golden sample. The quorum fraction is inherited; a rotation
+    /// cannot lower its own threshold. Every domain is staged before any
+    /// write, so a refusal leaves the state as it was.
+    ///
+    /// WIRING: production door of `avalanche_warp::advance_avalanche_pchain_set`
+    /// (wired via `ExternalDomainTx::RotateCommittee`).
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::CommitteeNotPinned`] when no table is installed for
+    /// `network`; the adapter's refusal of the handoff; an admission refusal
+    /// when `next_golden` does not verify under the new table.
+    pub fn rotate_avalanche_subnet(
+        &mut self,
+        network: &str,
+        handoff: &[u8],
+        next_p_chain_height: u64,
+        next_validators: Vec<
+            crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator,
+        >,
+        next_golden: &RawConsensusEvidence,
+    ) -> Result<crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet, IntakeError>
+    {
+        let Some(current) = self.pinned_avalanche_subnets.get(network).cloned() else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let next = crate::cross_domain::external::avalanche_warp::advance_avalanche_pchain_set(
+            network,
+            &current,
+            handoff,
+            next_p_chain_height,
+            next_validators,
+        )
+        .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let mut staged = Vec::new();
+        for (key, entry) in &self.entries {
+            let AdapterSpec::AvalancheWarp {
+                network: entry_net, ..
+            } = &entry.spec
+            else {
+                continue;
+            };
+            if entry_net != network {
+                continue;
+            }
+            if next_golden.adapter != entry.golden.adapter || next_golden.network != network {
+                return Err(IntakeError::Registry(RegistryError::Adapter(
+                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
+                        rule: "Avalanche rotation golden names another adapter or network".into(),
+                    },
+                )));
+            }
+            let new_spec = AdapterSpec::AvalancheWarp {
+                network: network.to_string(),
+                pinned: Some(next.clone()),
+            };
+            let rebuilt = new_spec.build(None, Some(next_golden.clone()));
+            let new_admission = admit(rebuilt.as_ref(), &entry.policy);
+            if !new_admission.admitted {
+                return Err(IntakeError::AdmissionRefused {
+                    golden_verified: new_admission.golden_verified,
+                    passed: new_admission.passed(),
+                    total: new_admission.total(),
+                    failing: new_admission.failing_probe_names(),
+                });
+            }
+            staged.push((*key, new_spec, new_admission));
+        }
+        for (key, new_spec, new_admission) in staged {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.spec = new_spec;
+                entry.golden = next_golden.clone();
+                entry.admission = new_admission;
+            }
+        }
+        self.pinned_avalanche_subnets
+            .insert(network.to_string(), next.clone());
+        Ok(next)
+    }
+
     fn commit_rotated_tendermint_anchor(
         &mut self,
         network: &str,
@@ -2346,6 +2464,18 @@ impl IntakeState {
                 }
                 self.pinned_grandpa_sets.insert(network.to_string(), set);
             }
+            PinnedExternalAnchor::AvalancheSubnet(subnet) => {
+                if let Err(err) = subnet.validate() {
+                    tracing::error!(
+                        network,
+                        %err,
+                        "refused to install malformed Avalanche subnet validator pin"
+                    );
+                    return;
+                }
+                self.pinned_avalanche_subnets
+                    .insert(network.to_string(), subnet);
+            }
             PinnedExternalAnchor::HoneyBadger(committee) => {
                 if let Err(err) = self.install_honeybadger_committee(network, committee) {
                     tracing::error!(
@@ -2488,6 +2618,11 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::Grandpa),
+            AnchorFamily::AvalancheSubnet => self
+                .pinned_avalanche_subnets
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::AvalancheSubnet),
         }
     }
 
@@ -2744,6 +2879,16 @@ impl IntakeState {
                 return Err(IntakeError::CommitteeNotPinned);
             }
         }
+        // The same rule for an Avalanche subnet's P-Chain validator table.
+        if let AdapterSpec::AvalancheWarp {
+            network,
+            pinned: Some(pin),
+        } = &spec
+        {
+            if self.pinned_avalanche_subnets.get(network) != Some(pin) {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
+        }
         // Fail-closed admission for inline-pinned adapter families: each of
         // these variants carries its governance anchor in the spec itself, and
         // an omitted anchor is the closed admission state refused at the door.
@@ -2765,6 +2910,7 @@ impl IntakeState {
                 | AdapterSpec::StellarScp { pinned: None, .. }
                 | AdapterSpec::TonCatchainBft { pinned: None, .. }
                 | AdapterSpec::PolkadotGrandpa { pinned: None, .. }
+                | AdapterSpec::AvalancheWarp { pinned: None, .. }
         ) {
             return Err(IntakeError::CommitteeNotPinned);
         }
@@ -4277,6 +4423,58 @@ impl IntakeState {
         Ok(slashed)
     }
 
+    /// Verify an objective Avalanche Warp contradiction (one validator
+    /// signing two block hashes at one height) against the domain's pinned
+    /// P-Chain table and freeze the domain. No bond is charged: P-Chain
+    /// staking does not slash principal.
+    ///
+    /// WIRING: objective Warp contradiction door freezing
+    /// `AdapterSpec::AvalancheWarp` domains (wired via
+    /// `ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not an
+    /// `AvalancheWarp` domain, unpinned, or `proof` fails verification.
+    pub fn adjudicate_avalanche_warp_contradiction(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof,
+    ) -> Result<
+        crate::cross_domain::external::avalanche_warp::AvalancheContradictedValidator,
+        IntakeError,
+    > {
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::AvalancheWarp { network, pinned } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: crate::cross_domain::external::avalanche_warp::ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = pinned else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let offender =
+            crate::cross_domain::external::avalanche_warp::adjudicate_avalanche_warp_contradiction(
+                network, pinned, proof,
+            )
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let local_height = self.registry.height();
+        let _ = self.guard.record_adverse_round(*key, local_height);
+        self.registry
+            .mark_faulted(
+                key,
+                &format!(
+                    "Avalanche validator {} signed two Warp block hashes at height {} (weight={})",
+                    hex::encode(offender.node_id),
+                    offender.height,
+                    offender.offending_weight
+                ),
+            )
+            .map_err(IntakeError::Registry)?;
+        Ok(offender)
+    }
+
     /// Verify an objective `PoSpace+VDF` double-signage equivocation proof
     /// against the domain's network and optional pinned attestor key, then
     /// freeze the domain.
@@ -4435,7 +4633,7 @@ pub(crate) mod variant_table {
     use super::AdapterSpec;
 
     /// Every variant name, in declaration order.
-    pub(crate) const VARIANT_NAMES: [&str; 30] = [
+    pub(crate) const VARIANT_NAMES: [&str; 31] = [
         "EthereumSync",
         "ZkVm",
         "BitcoinSpv",
@@ -4466,6 +4664,7 @@ pub(crate) mod variant_table {
         "StellarScp",
         "TonCatchainBft",
         "PolkadotGrandpa",
+        "AvalancheWarp",
     ];
 
     /// The declared position of `spec`'s variant.
@@ -4501,6 +4700,7 @@ pub(crate) mod variant_table {
             AdapterSpec::StellarScp { .. } => 27,
             AdapterSpec::TonCatchainBft { .. } => 28,
             AdapterSpec::PolkadotGrandpa { .. } => 29,
+            AdapterSpec::AvalancheWarp { .. } => 30,
         }
     }
 
@@ -4635,6 +4835,10 @@ pub(crate) mod variant_table {
                 network: n("polkadotgrandpa"),
                 pinned: None,
             },
+            AdapterSpec::AvalancheWarp {
+                network: n("avalanchewarp"),
+                pinned: None,
+            },
         ]
     }
 
@@ -4645,6 +4849,7 @@ pub(crate) mod variant_table {
         use crate::cross_domain::external::{
             aptos_jolteon_bft::{JolteonValidator, PinnedJolteonEpochState},
             auxpow_pop::PinnedAuxPowAnchor,
+            avalanche_warp::{AvalancheSubnetValidator, PinnedAvalancheSubnet},
             based_preconf::{BasedPreconfValidator, PinnedBasedPreconfCommittee},
             chain_key_ni_dkg::PinnedChainKeyRoot,
             heterogeneous_multiprover::{
@@ -4883,6 +5088,22 @@ pub(crate) mod variant_table {
                         weight: 10,
                     }],
                     has_slashable_bond_escrow: false,
+                }),
+            },
+            AdapterSpec::AvalancheWarp {
+                network: "avalanche-mainnet".to_string(),
+                pinned: Some(PinnedAvalancheSubnet {
+                    network_id: 1,
+                    subnet_id: h(0x3a),
+                    blockchain_id: h(0x3b),
+                    p_chain_height: 1,
+                    quorum_numerator: 67,
+                    quorum_denominator: 100,
+                    validators: vec![AvalancheSubnetValidator {
+                        node_id: [0x3c; 20],
+                        bls_pubkey: vec![0x3d; 96],
+                        weight: 10,
+                    }],
                 }),
             },
         ]
@@ -6279,6 +6500,7 @@ mod tests {
             (AnchorFamily::BitVm, 12),
             (AnchorFamily::OuroborosEpoch, 13),
             (AnchorFamily::Grandpa, 14),
+            (AnchorFamily::AvalancheSubnet, 15),
         ];
         for (family, index) in families {
             let bytes = bincode::serialize(&family).expect("encode family");
@@ -6328,6 +6550,34 @@ mod tests {
         let bytes = bincode::serialize(&grandpa).expect("encode anchor");
         assert_eq!(bytes[..4], 14u32.to_le_bytes(), "GRANDPA is appended last");
         assert!(grandpa.validate().is_err(), "an empty set is not an anchor");
+
+        let avalanche = PinnedExternalAnchor::AvalancheSubnet(
+            crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet {
+                network_id: 1,
+                subnet_id: [1; 32],
+                blockchain_id: [2; 32],
+                p_chain_height: 1,
+                quorum_numerator: 2,
+                quorum_denominator: 3,
+                validators: vec![
+                    crate::cross_domain::external::avalanche_warp::AvalancheSubnetValidator {
+                        node_id: [3; 20],
+                        bls_pubkey: vec![4; 96],
+                        weight: 1,
+                    },
+                ],
+            },
+        );
+        let bytes = bincode::serialize(&avalanche).expect("encode anchor");
+        assert_eq!(
+            bytes[..4],
+            15u32.to_le_bytes(),
+            "Avalanche is appended last"
+        );
+        assert!(
+            avalanche.validate().is_err(),
+            "a quorum of exactly two thirds is not an anchor"
+        );
     }
 
     #[test]
@@ -8090,7 +8340,7 @@ mod tests {
             variant_table::inline_pinned_family_specs().len() + 3,
             "every pinned family spec must be enumerated"
         );
-        assert_eq!(pinned_specs.len(), 19);
+        assert_eq!(pinned_specs.len(), 20);
         for spec in &pinned_specs {
             assert!(
                 spec.build(None, None).has_pinned_trust_anchor(),
@@ -8174,6 +8424,10 @@ mod tests {
             },
             AdapterSpec::PolkadotGrandpa {
                 network: "polkadotgrandpa-mainnet".to_string(),
+                pinned: None,
+            },
+            AdapterSpec::AvalancheWarp {
+                network: "avalanchewarp-mainnet".to_string(),
                 pinned: None,
             },
         ];
@@ -8300,6 +8554,16 @@ mod tests {
             } = &spec
             {
                 state.install_pinned_anchor(network, PinnedExternalAnchor::Grandpa(pin.clone()));
+            }
+            if let AdapterSpec::AvalancheWarp {
+                network,
+                pinned: Some(pin),
+            } = &spec
+            {
+                state.install_pinned_anchor(
+                    network,
+                    PinnedExternalAnchor::AvalancheSubnet(pin.clone()),
+                );
             }
             let economics = IntakeState::conservative_economics(1_000_000);
             let versions = versions_for(&spec);
@@ -8458,6 +8722,7 @@ mod tests {
             StellarScp => "StellarScp",
             TonCatchainBft => "TonCatchainBft",
             PolkadotGrandpa => "PolkadotGrandpa",
+            AvalancheWarp => "AvalancheWarp",
         }
 
         let specs = variant_table::every_variant_unpinned();
@@ -8545,7 +8810,7 @@ mod tests {
             refused.is_empty(),
             "the door admits families their own profile refuses: {refused:?}"
         );
-        assert_eq!(pinned_specs.len(), 19);
+        assert_eq!(pinned_specs.len(), 20);
     }
 
     /// A descriptor that names another family, or no family at all, is

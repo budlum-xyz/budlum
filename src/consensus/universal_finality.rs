@@ -1155,6 +1155,28 @@ impl FinalityGuarantee {
                     fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
                 }
             }
+            AdapterSpec::AvalancheWarp { pinned, .. } => {
+                // Warp signatures by the pinned P-Chain table cover the block
+                // hash, which commits to the state root, the transactions
+                // root and the parent. P-Chain staking withholds rewards and
+                // never slashes principal, so no backing is slashable. The
+                // outbox root is attested but not claimed here.
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
+                Self {
+                    reversibility: FinalityReversibility::DeterministicQuorum,
+                    quantum_posture: QuantumClass::Classical,
+                    attestation: CommitmentAttestation {
+                        state_root: sealed,
+                        tx_root: sealed,
+                        event_root: false,
+                        parent: sealed,
+                        hub_echo: false,
+                    },
+                    slashable_backing: false,
+                    data_availability: false,
+                    fault_tolerance_bps: if sealed { BFT_FAULT_TOLERANCE_BPS } else { 0 },
+                }
+            }
         }
     }
 
@@ -3653,6 +3675,10 @@ mod external_backing_tests {
                 network: "net".into(),
                 pinned: None,
             },
+            AdapterSpec::AvalancheWarp {
+                network: "net".into(),
+                pinned: None,
+            },
             AdapterSpec::ZkVm {
                 network: "net".into(),
                 program_hash: None,
@@ -4526,7 +4552,7 @@ mod external_backing_tests {
             .into_iter()
             .filter(|spec| variant_table::declared_index(spec) >= 21)
             .collect();
-        assert_eq!(appended.len(), 9, "one pinned fixture per appended family");
+        assert_eq!(appended.len(), 10, "one pinned fixture per appended family");
         for spec in &appended {
             let name = variant_table::variant_name(spec);
             let guarantee = FinalityGuarantee::for_external_spec_declared(spec);
@@ -4586,6 +4612,9 @@ mod external_backing_tests {
                 AdapterSpec::PolkadotGrandpa {
                     pinned: Some(p), ..
                 } => p.authorities[0].weight = 0,
+                AdapterSpec::AvalancheWarp {
+                    pinned: Some(p), ..
+                } => p.validators[0].weight = 0,
                 other => panic!("unexpected fixture {other:?}"),
             }
         }

@@ -140,6 +140,7 @@ pub(crate) enum ExternalVerifierFamily {
     TonCatchainBft = 30,
     BudZkVmExecution = 31,
     PolkadotGrandpa = 32,
+    AvalancheWarp = 33,
 }
 
 /// Refusal reasons when translating an external finality attestation into
@@ -270,6 +271,7 @@ impl ExternalVerifierFamily {
             "ton-masterchain-catchain-bft" => Some(Self::TonCatchainBft),
             "zkvm-execution" => Some(Self::BudZkVmExecution),
             "polkadot-grandpa-bft" => Some(Self::PolkadotGrandpa),
+            "avalanche-snowman-warp" => Some(Self::AvalancheWarp),
             _ => None,
         }
     }
@@ -334,6 +336,7 @@ impl ExternalVerifierFamily {
             Self::TonCatchainBft => "ton-masterchain-catchain-bft",
             Self::BudZkVmExecution => "zkvm-execution",
             Self::PolkadotGrandpa => "polkadot-grandpa-bft",
+            Self::AvalancheWarp => "avalanche-snowman-warp",
         }
     }
 
@@ -405,7 +408,7 @@ impl ExternalVerifierFamily {
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::Epoch
             }
-            Self::TendermintBft => {
+            Self::TendermintBft | Self::AvalancheWarp => {
                 descriptor.finality_kind == FinalityKind::ProtocolFinality
                     && matches!(descriptor.trust_model, TrustModel::HonestMajority { .. })
                     && descriptor.time_unit == TimeUnit::UnixSeconds
@@ -559,7 +562,8 @@ impl FinalityProofShape {
                 | ExternalVerifierFamily::StellarScp
                 | ExternalVerifierFamily::TendermintBft
                 | ExternalVerifierFamily::TonCatchainBft
-                | ExternalVerifierFamily::PolkadotGrandpa => {
+                | ExternalVerifierFamily::PolkadotGrandpa
+                | ExternalVerifierFamily::AvalancheWarp => {
                     matches!(attestation.security, SecurityBacking::SignatureSet { .. })
                 }
             };
@@ -1028,9 +1032,16 @@ mod tests {
                 majority,
                 TimeUnit::Round,
             ),
+            (
+                ExternalVerifierFamily::AvalancheWarp,
+                "avalanche-snowman-warp",
+                FinalityKind::ProtocolFinality,
+                majority,
+                TimeUnit::UnixSeconds,
+            ),
         ];
 
-        assert_eq!(canonical_profiles.len(), 29);
+        assert_eq!(canonical_profiles.len(), 31);
         let mut tags = BTreeSet::new();
         for (family, kind, finality_kind, trust_model, time_unit) in canonical_profiles {
             assert!(tags.insert(family as u8), "duplicate tag for {kind}");
@@ -1263,7 +1274,7 @@ mod tests {
         }
     }
 
-    fn all_families() -> [ExternalVerifierFamily; 30] {
+    fn all_families() -> [ExternalVerifierFamily; 31] {
         use ExternalVerifierFamily as F;
         [
             F::AptosJolteonBft,
@@ -1296,6 +1307,7 @@ mod tests {
             F::TonCatchainBft,
             F::BudZkVmExecution,
             F::PolkadotGrandpa,
+            F::AvalancheWarp,
         ]
     }
 

@@ -120,6 +120,7 @@
 
 pub mod aptos_jolteon_bft;
 pub mod auxpow_pop;
+pub mod avalanche_warp;
 pub mod babylon_eots;
 pub mod based_preconf;
 pub mod bitcoin_spv;
