@@ -370,6 +370,11 @@ pub enum ChainCommand {
         oneshot::Sender<Vec<(crate::cross_domain::external::DomainProfile, String)>>,
     ),
     GetExternalIntakeDigest(oneshot::Sender<Result<[u8; 32], String>>),
+    GetDomainCommitment(
+        u32,
+        u64,
+        oneshot::Sender<Option<crate::chain::blockchain::DomainCommitmentView>>,
+    ),
     GetBridgeGuard(
         u32,
         oneshot::Sender<
@@ -1966,6 +1971,24 @@ impl ChainHandle {
     )> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBridgeGuard(domain, tx)).await;
+        rx.await.unwrap_or(None)
+    }
+
+    /// Reads one accepted domain commitment with its inclusion proof.
+    pub async fn get_domain_commitment(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Option<crate::chain::blockchain::DomainCommitmentView> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainCommitment(
+                domain_id,
+                domain_height,
+                tx,
+            ))
+            .await;
         rx.await.unwrap_or(None)
     }
 
@@ -3669,6 +3692,9 @@ impl ChainActor {
                 }
                 ChainCommand::GetExternalDomainProfiles(res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_domain_profiles());
+                }
+                ChainCommand::GetDomainCommitment(domain, height, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.domain_commitment_view(domain, height));
                 }
                 ChainCommand::GetBridgeGuard(domain, res_tx) => {
                     let _ = res_tx.send(self.blockchain.bridge_guard_view(domain));

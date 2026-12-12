@@ -330,6 +330,38 @@ impl DomainCommitmentRegistry {
     }
 
     pub fn root(&self) -> Hash32 {
+        crate::settlement::commitment_tree::merkle_root(&self.leaves())
+    }
+
+    /// An inclusion proof that the commitment of `domain_id` at
+    /// `domain_height` with `sequence` is a leaf of [`Self::root`], the root
+    /// every global header commits as `domain_commitment_root`.
+    #[must_use]
+    pub fn prove(
+        &self,
+        domain_id: DomainId,
+        domain_height: u64,
+        sequence: u64,
+    ) -> Option<CommitmentInclusionProof> {
+        let key = (domain_id, domain_height, sequence);
+        let index = self.commitments.keys().position(|k| *k == key)?;
+        let leaves = self.leaves();
+        let siblings = crate::consensus::merkle_tree::merkle_proof(
+            &leaves,
+            index,
+            crate::settlement::commitment_tree::merkle_node_hash,
+            crate::settlement::commitment_tree::merkle_odd_promote_hash,
+        )?;
+        Some(CommitmentInclusionProof {
+            leaf: leaves[index],
+            index: u64::try_from(index).ok()?,
+            siblings,
+        })
+    }
+
+    /// The leaves of [`Self::root`]: every commitment's leaf hash in key
+    /// order, then a tagged leaf per quarantined unavailable block.
+    fn leaves(&self) -> Vec<Hash32> {
         let mut leaves: Vec<Hash32> = self
             .commitments
             .values()
@@ -343,7 +375,40 @@ impl DomainCommitmentRegistry {
             h.update(block_hash);
             leaves.push(h.finalize().into());
         }
-        crate::settlement::commitment_tree::merkle_root(&leaves)
+        leaves
+    }
+}
+
+/// A leaf of the domain commitment registry and the path to its root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitmentInclusionProof {
+    /// The commitment's leaf hash ([`DomainCommitment::leaf_hash`]).
+    pub leaf: Hash32,
+    /// The leaf's position.
+    pub index: u64,
+    /// Sibling digests in layer order, a promoted step marked by the
+    /// odd-promotion sentinel.
+    pub siblings: Vec<Hash32>,
+}
+
+impl CommitmentInclusionProof {
+    /// Whether `commitment` is the proven leaf and the path rebuilds `root`.
+    #[must_use]
+    pub fn verify(&self, commitment: &DomainCommitment, root: &Hash32) -> bool {
+        if commitment.leaf_hash() != self.leaf {
+            return false;
+        }
+        let Ok(index) = usize::try_from(self.index) else {
+            return false;
+        };
+        crate::consensus::merkle_tree::merkle_root_from_proof(
+            &self.leaf,
+            index,
+            &self.siblings,
+            crate::settlement::commitment_tree::merkle_node_hash,
+            crate::settlement::commitment_tree::merkle_odd_promote_hash,
+        )
+        .is_some_and(|rebuilt| rebuilt == *root)
     }
 }
 
@@ -372,6 +437,29 @@ mod tests {
             echo_opening: None,
             delivered: Vec::new(),
         }
+    }
+
+    #[test]
+    fn every_commitment_proves_into_the_registry_root() {
+        let mut registry = DomainCommitmentRegistry::new();
+        for seq in 0..5u64 {
+            let mut c = commitment(seq, [u8::try_from(seq).unwrap_or(0) + 1; 32]);
+            c.domain_height = 10 + seq;
+            registry.insert_at_height(c, seq).expect("insert");
+        }
+        let root = registry.root();
+        for seq in 0..5u64 {
+            let c = registry.get(1, 10 + seq, seq).expect("stored").clone();
+            let proof = registry.prove(1, 10 + seq, seq).expect("proof");
+            assert!(proof.verify(&c, &root));
+            // Another commitment does not verify under this path.
+            let mut other = c.clone();
+            other.state_root = [0xEE; 32];
+            assert!(!proof.verify(&other, &root));
+            // Nor does the path against another root.
+            assert!(!proof.verify(&c, &[0u8; 32]));
+        }
+        assert!(registry.prove(1, 99, 0).is_none());
     }
 
     #[test]

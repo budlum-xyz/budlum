@@ -3277,6 +3277,41 @@ impl BudlumApiServer for RpcServer {
         ))
     }
 
+    async fn get_domain_commitment(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let view = self
+            .chain
+            .get_domain_commitment(domain_id, domain_height)
+            .await
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    -32004,
+                    format!(
+                        "no accepted commitment for domain {domain_id} at height {domain_height}"
+                    ),
+                    None::<()>,
+                )
+            })?;
+        Ok(serde_json::json!({
+            "commitment": Self::domain_commitment_to_json(view.commitment),
+            "acceptedAt": view.accepted_at,
+            "registryRoot": Self::bytes32_to_0x(view.root),
+            "proof": {
+                "leaf": Self::bytes32_to_0x(view.proof.leaf),
+                "index": view.proof.index,
+                "siblings": view
+                    .proof
+                    .siblings
+                    .iter()
+                    .map(|s| Self::bytes32_to_0x(*s))
+                    .collect::<Vec<_>>(),
+            },
+        }))
+    }
+
     async fn get_fact(&self, fact_id: String) -> Result<serde_json::Value, ErrorObjectOwned> {
         let clean = fact_id.strip_prefix("0x").unwrap_or(&fact_id);
         let id: [u8; 32] = hex::decode(clean)

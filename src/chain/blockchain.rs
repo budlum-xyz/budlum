@@ -3201,6 +3201,26 @@ impl Blockchain {
         Some((profile, entry, descriptor))
     }
 
+    /// The accepted commitment of `domain_id` at `domain_height` (its first
+    /// sequence), the settlement height it was accepted at, and its inclusion
+    /// proof against the registry root the global header commits.
+    #[must_use]
+    pub fn domain_commitment_view(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Option<DomainCommitmentView> {
+        let registry = &self.state.settlement.commitments;
+        let commitment = registry.find_by_height(domain_id, domain_height)?;
+        let proof = registry.prove(domain_id, domain_height, commitment.sequence)?;
+        Some(DomainCommitmentView {
+            accepted_at: registry.accepted_height(domain_id, domain_height, commitment.sequence),
+            root: registry.root(),
+            commitment,
+            proof,
+        })
+    }
+
     /// The bridge economic guard's record for `domain`, its ceiling in force
     /// and the blocks elapsed since its window breach, read at the tip.
     #[must_use]
@@ -15735,4 +15755,18 @@ mod bond_and_reorg_tests {
             .expect("list after restart")
             .is_empty());
     }
+}
+
+/// One accepted domain commitment as `bud_getDomainCommitment` reads it.
+#[derive(Debug, Clone)]
+pub struct DomainCommitmentView {
+    /// The commitment.
+    pub commitment: crate::domain::DomainCommitment,
+    /// The settlement height it was accepted at, when recorded.
+    pub accepted_at: Option<u64>,
+    /// Its inclusion proof.
+    pub proof: crate::domain::commitment_registry::CommitmentInclusionProof,
+    /// The registry root the proof rebuilds: the `domain_commitment_root`
+    /// of the next global header.
+    pub root: [u8; 32],
 }
