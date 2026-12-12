@@ -235,6 +235,31 @@ enum Commands {
     },
     #[command(about = "Run hardcoded smoke test of BudZKVM execution engine")]
     Test,
+    #[command(
+        about = "Prove and verify SHA256(SHA256(header)) of 80-byte Bitcoin headers in one STARK"
+    )]
+    ProveBtcHeaders {
+        #[arg(help = "80-byte headers, 160 hex characters each, in wire byte order")]
+        headers: Vec<String>,
+    },
+    #[command(about = "Prove and verify a binary Keccak-256 Merkle path in a STARK")]
+    ProveKeccakPath {
+        #[arg(long, help = "The 32-byte leaf digest, hex")]
+        leaf: String,
+        #[arg(long, help = "The leaf index")]
+        index: u64,
+        #[arg(long, help = "The sibling digests from the leaf upward, hex")]
+        siblings: Vec<String>,
+        #[arg(long, help = "The 32-byte root the path must reach, hex")]
+        root: String,
+    },
+}
+
+fn decode_hex_array<const N: usize>(what: &str, text: &str) -> Result<[u8; N], String> {
+    let bytes = hex::decode(text.trim_start_matches("0x"))
+        .map_err(|e| format!("{what} is not hex: {e}"))?;
+    <[u8; N]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("{what} must be {N} bytes, not {}", bytes.len()))
 }
 
 fn compute_keccak256(data: &[u8]) -> [u8; 32] {
@@ -1127,6 +1152,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let line = write_signed_relay_report(&req)?;
             println!("{line}");
             info!(path = %output, "relay report written");
+        }
+        Commands::ProveBtcHeaders { headers } => {
+            let headers = headers
+                .iter()
+                .enumerate()
+                .map(|(i, h)| decode_hex_array::<80>(&format!("header {i}"), h))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (proof, digests) =
+                bud_proof::chips::sha256::prove_bitcoin_double_sha256_headers(&headers)
+                    .map_err(|e| format!("prove: {e:?}"))?;
+            bud_proof::chips::sha256::verify_bitcoin_double_sha256_headers(
+                &headers, &digests, &proof,
+            )
+            .map_err(|e| format!("verify: {e:?}"))?;
+            for (i, digest) in digests.iter().enumerate() {
+                let mut display = *digest;
+                display.reverse();
+                println!(
+                    "header {i} sha256d {} block hash {}",
+                    hex::encode(digest),
+                    hex::encode(display)
+                );
+            }
+        }
+        Commands::ProveKeccakPath {
+            leaf,
+            index,
+            siblings,
+            root,
+        } => {
+            let leaf = decode_hex_array::<32>("leaf", &leaf)?;
+            let root = decode_hex_array::<32>("root", &root)?;
+            let siblings = siblings
+                .iter()
+                .enumerate()
+                .map(|(i, h)| decode_hex_array::<32>(&format!("sibling {i}"), h))
+                .collect::<Result<Vec<_>, _>>()?;
+            let index = *index;
+            let depth = siblings.len();
+            let witness = bud_proof::chips::merkle_path::MerklePathWitness {
+                leaf,
+                index,
+                siblings,
+            };
+            let (proof, computed) = bud_proof::chips::merkle_path::prove_merkle_path(&witness)
+                .map_err(|e| format!("prove: {e:?}"))?;
+            if computed != root {
+                return Err(format!(
+                    "the path reaches {}, not the root given {}",
+                    hex::encode(computed),
+                    hex::encode(root)
+                )
+                .into());
+            }
+            bud_proof::chips::merkle_path::verify_merkle_path(leaf, index, depth, root, &proof)
+                .map_err(|e| format!("verify: {e:?}"))?;
+            println!(
+                "keccak path verified: depth {depth} index {index} root {}",
+                hex::encode(root)
+            );
         }
         Commands::Test => {
             let mut vm = Vm::new(bud_compiler::MIN_VM_MEMORY_BYTES);
