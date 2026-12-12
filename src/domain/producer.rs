@@ -1217,6 +1217,98 @@ mod tests {
         assert_eq!(status, FinalityStatus::Finalized);
     }
 
+    fn pin_validator_set(spec: &mut QuorumBlockSpec, members: &[BftMember]) {
+        let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(
+            1,
+            members.iter().map(|m| m.entry.clone()).collect(),
+        );
+        spec.domain.validator_set_hash = hex::decode(&snapshot.set_hash)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+    }
+
+    #[test]
+    fn a_built_poh_commitment_finalizes() {
+        let mut spec = quorum_spec(crate::domain::ConsensusKind::Poh, "poh-hash-chain-v1");
+        let mut members = bft_members(4);
+        pin_validator_set(&mut spec, &members);
+        let hashes_per_slot = crate::consensus::poh::PohConfig::default().hashes_per_slot;
+        let built = build_poh_certificate_commitment(
+            &spec,
+            hashes_per_slot,
+            45_262,
+            1,
+            0,
+            &mut members,
+            &[0, 1, 2],
+        )
+        .expect("a PoH certificate builds");
+        let status = crate::domain::finality_adapter::PohFinalityAdapter
+            .verify_finality(&spec.domain, &built.commitment, &built.proof)
+            .expect("the adapter runs");
+        assert_eq!(status, FinalityStatus::Finalized);
+
+        // The builder derives the PoH digest itself: a supplied block hash
+        // that no hash chain produced is replaced, never signed.
+        let mut stranger = spec.clone();
+        stranger.block_hash = [0x5a; 32];
+        let rebuilt = build_poh_certificate_commitment(
+            &stranger,
+            hashes_per_slot,
+            45_262,
+            1,
+            0,
+            &mut members,
+            &[0, 1, 2],
+        )
+        .expect("the builder rewrites the hash to the PoH digest");
+        assert_ne!(rebuilt.commitment.domain_block_hash, [0x5a; 32]);
+        assert_eq!(
+            rebuilt.commitment.domain_block_hash, built.commitment.domain_block_hash,
+            "the same parent and height derive the same digest"
+        );
+
+        // A PoH builder refuses a domain of another kind.
+        let bft = quorum_spec(crate::domain::ConsensusKind::Bft, "bft-quorum-commit");
+        assert!(build_poh_certificate_commitment(
+            &bft,
+            hashes_per_slot,
+            45_262,
+            1,
+            0,
+            &mut members,
+            &[0, 1, 2],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_built_pospace_commitment_finalizes() {
+        let mut spec = quorum_spec(crate::domain::ConsensusKind::Pospace, "pospace-plot-v1");
+        let mut members = bft_members(4);
+        pin_validator_set(&mut spec, &members);
+        let built =
+            build_pospace_certificate_commitment(&spec, 45_262, 1, 0, &mut members, &[0, 1, 2])
+                .expect("a PoSpace certificate builds");
+        let status = crate::domain::finality_adapter::PospaceFinalityAdapter
+            .verify_finality(&spec.domain, &built.commitment, &built.proof)
+            .expect("the adapter runs");
+        assert_eq!(status, FinalityStatus::Finalized);
+
+        // A block hash that is not the plot response to the commitment's own
+        // parent-derived challenge is rejected by the adapter.
+        let mut forged = built.clone();
+        forged.commitment.domain_block_hash = [0x5a; 32];
+        let status = crate::domain::finality_adapter::PospaceFinalityAdapter
+            .verify_finality(&spec.domain, &forged.commitment, &forged.proof)
+            .expect("the adapter runs");
+        assert!(
+            matches!(status, FinalityStatus::Rejected(_)),
+            "a plot response that answers no challenge must be rejected, got {status:?}"
+        );
+    }
+
     #[test]
     fn a_built_poa_commitment_with_composite_signatures_finalizes() {
         let mut spec = quorum_spec(crate::domain::ConsensusKind::PoA, "poa-authority-quorum");
