@@ -774,6 +774,38 @@ enum DomainAction {
         #[arg(long, default_value_t = 0)]
         now: u64,
     },
+    /// Refute an accepted proof-of-work attestation of an external domain
+    /// with a multi-header witness: the header chain the carrier submitted
+    /// and a competing chain from the same pinned checkpoint that leaves the
+    /// attested block out. A witness the fault-proof door accepts withdraws
+    /// the attestation and freezes the domain; it charges no bond and pays
+    /// no reward. The door decides against chain state, so a witness this
+    /// command sends can still be refused.
+    WorkWitness {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The external domain key (hex, 32 bytes).
+        #[arg(long, required = true)]
+        domain: String,
+        /// External height of the accepted attestation the witness refutes.
+        #[arg(long, required = true)]
+        height: u64,
+        /// Evidence version of that attestation.
+        #[arg(long, required = true)]
+        evidence_version: u32,
+        /// A file of hex: the 80-byte headers both branches share, from the
+        /// first header above the pinned checkpoint through the fork point.
+        /// Leave it out when the branches part at the checkpoint itself.
+        #[arg(long)]
+        shared_headers: Option<std::path::PathBuf>,
+        /// A file of hex: the attested branch above the fork point, ending
+        /// at the attested block.
+        #[arg(long, required = true)]
+        attested_tail: std::path::PathBuf,
+        /// A file of hex: the competing branch above the fork point.
+        #[arg(long, required = true)]
+        witness_tail: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2413,6 +2445,60 @@ fn hex32(text: &str, what: &str) -> Result<[u8; 32], String> {
 fn hex_bytes(text: &str, what: &str) -> Result<Vec<u8>, String> {
     hex::decode(text.trim().strip_prefix("0x").unwrap_or(text.trim()))
         .map_err(|e| format!("{what} is not hex: {e}"))
+}
+
+/// A run of raw headers from a file of hex. Whitespace between bytes is
+/// ignored, so a file may hold one header per line.
+fn header_run_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let packed: String = text.split_whitespace().collect();
+    hex_bytes(&packed, &path.display().to_string())
+}
+
+/// The transaction body `bud domain work-witness` signs: the witness built
+/// from the header files, addressed to the fault-proof door of `domain`.
+///
+/// The library builder refuses a run the door would refuse on shape alone,
+/// so a malformed file costs no signature and no fee.
+fn work_witness_tx(
+    domain: &str,
+    height: u64,
+    evidence_version: u32,
+    shared_headers: Option<&std::path::Path>,
+    attested_tail: &std::path::Path,
+    witness_tail: &std::path::Path,
+) -> Result<TransactionType, String> {
+    use budlum_core::cross_domain::external::spec::DomainKey;
+    use budlum_core::cross_domain::external::work_reorg::WorkReorgProof;
+
+    let key = DomainKey(hex32(domain, "--domain")?);
+    let shared = shared_headers.map(header_run_file).transpose()?;
+    let witness = WorkReorgProof::from_header_runs(
+        height,
+        evidence_version,
+        shared.unwrap_or_default(),
+        header_run_file(attested_tail)?,
+        header_run_file(witness_tail)?,
+    )
+    .map_err(|e| format!("the witness is not well formed: {e}"))?;
+    Ok(TransactionType::ExternalDomain(
+        witness.into_fault_proof(key),
+    ))
+}
+
+/// `bud domain work-witness`: sign the witness transaction with the wallet
+/// and send it. The transaction is built before the wallet is opened, so a
+/// header file the door would refuse on shape is refused here without asking
+/// for the password.
+fn run_domain_work_witness(
+    rpc_url: &str,
+    signer: &V5Signer,
+    tx_type: Result<TransactionType, String>,
+) -> Result<(), String> {
+    let tx_type = tx_type?;
+    let key = open_wallet(signer)?;
+    send_v5(rpc_url, &key, v5_template(tx_type, 0, signer.fee), None)
 }
 
 fn evidence_file(
@@ -5223,6 +5309,26 @@ fn main() {
                 tm_pin_set_hash: tm_pin_set_hash.as_deref(),
                 now: *now,
             }),
+            DomainAction::WorkWitness {
+                signer,
+                domain,
+                height,
+                evidence_version,
+                shared_headers,
+                attested_tail,
+                witness_tail,
+            } => run_domain_work_witness(
+                &cli.rpc_url,
+                signer,
+                work_witness_tx(
+                    domain,
+                    *height,
+                    *evidence_version,
+                    shared_headers.as_deref(),
+                    attested_tail,
+                    witness_tail,
+                ),
+            ),
         },
         Command::Dev { action } => run_dev(&cli.rpc_url, action),
         Command::AppBinding { action } => run_app_binding(&cli.rpc_url, action),
@@ -6217,6 +6323,143 @@ mod tests {
 #[cfg(test)]
 mod rpc_auth_tests {
     use super::*;
+
+    /// `bud domain work-witness` reads the three header files (one header a
+    /// line or one run, the reader does not care) into the fault-proof
+    /// transaction of the named domain, and a file the door would refuse on
+    /// shape is refused here, before anything is signed.
+    #[test]
+    fn work_witness_reads_header_files_into_the_fault_proof_transaction() {
+        use budlum_core::cross_domain::external::spec::DomainKey;
+        use budlum_core::cross_domain::external::work_reorg::WorkReorgProof;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header = |byte: u8| hex::encode([byte; 80]);
+        let write = |name: &str, text: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let shared = write("shared.hex", format!("{}\n{}\n", header(1), header(2)));
+        let attested = write("attested.hex", format!("0x{}", header(3)));
+        let witness = write("witness.hex", format!("{} {}\n", header(4), header(5)));
+        let domain = hex::encode([0x7A; 32]);
+        let expected = |shared_headers: Vec<u8>| {
+            TransactionType::ExternalDomain(
+                WorkReorgProof {
+                    height: 906,
+                    evidence_version: 1,
+                    shared_headers,
+                    attested_tail: vec![3u8; 80],
+                    witness_tail: [[4u8; 80], [5u8; 80]].concat(),
+                }
+                .into_fault_proof(DomainKey([0x7A; 32])),
+            )
+        };
+
+        assert_eq!(
+            work_witness_tx(&domain, 906, 1, Some(&shared), &attested, &witness),
+            Ok(expected([[1u8; 80], [2u8; 80]].concat()))
+        );
+        // The branches may part at the checkpoint: no shared file at all.
+        assert_eq!(
+            work_witness_tx(&domain, 906, 1, None, &attested, &witness),
+            Ok(expected(Vec::new()))
+        );
+
+        let ragged = write("ragged.hex", hex::encode([6u8; 79]));
+        assert!(work_witness_tx(&domain, 906, 1, None, &attested, &ragged)
+            .unwrap_err()
+            .contains("whole number of 80-byte headers"));
+        let empty = write("empty.hex", String::new());
+        assert!(work_witness_tx(&domain, 906, 1, None, &empty, &witness)
+            .unwrap_err()
+            .contains("at least one header above the fork point"));
+        assert!(work_witness_tx("7a7a", 906, 1, None, &attested, &witness)
+            .unwrap_err()
+            .contains("--domain must be 32 bytes of hex"));
+        let absent = dir.path().join("absent.hex");
+        assert!(work_witness_tx(&domain, 906, 1, None, &attested, &absent)
+            .unwrap_err()
+            .contains("cannot read"));
+    }
+
+    /// The command line of `bud domain work-witness`: the two tails and the
+    /// attestation they refute are required, the shared run is optional.
+    #[test]
+    fn work_witness_command_requires_both_tails_and_the_attestation() {
+        let line = |extra: &[&str]| {
+            let mut args = vec![
+                "bud",
+                "domain",
+                "work-witness",
+                "--key-file",
+                "wallet.json",
+                "--domain",
+                "7a",
+                "--height",
+                "906",
+                "--evidence-version",
+                "1",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+
+        let cli = line(&[
+            "--attested-tail",
+            "attested.hex",
+            "--witness-tail",
+            "witness.hex",
+        ])
+        .expect("the two tails are a whole command line");
+        let Command::Domain {
+            action:
+                DomainAction::WorkWitness {
+                    height,
+                    evidence_version,
+                    shared_headers,
+                    attested_tail,
+                    witness_tail,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("the line names the work-witness command");
+        };
+        assert_eq!((height, evidence_version), (906, 1));
+        assert_eq!(shared_headers, None);
+        assert_eq!(attested_tail, std::path::PathBuf::from("attested.hex"));
+        assert_eq!(witness_tail, std::path::PathBuf::from("witness.hex"));
+
+        let with_shared = line(&[
+            "--shared-headers",
+            "shared.hex",
+            "--attested-tail",
+            "attested.hex",
+            "--witness-tail",
+            "witness.hex",
+        ])
+        .expect("the shared run is taken when it is given");
+        assert!(matches!(
+            with_shared.command,
+            Command::Domain {
+                action: DomainAction::WorkWitness {
+                    shared_headers: Some(_),
+                    ..
+                }
+            }
+        ));
+
+        assert!(
+            line(&["--attested-tail", "attested.hex"]).is_err(),
+            "a witness needs the competing branch"
+        );
+        assert!(
+            line(&["--witness-tail", "witness.hex"]).is_err(),
+            "a witness needs the attested branch"
+        );
+    }
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
