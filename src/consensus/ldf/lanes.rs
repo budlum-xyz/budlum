@@ -277,7 +277,7 @@ pub struct WorkMember {
     pub hcle_commitment: [u8; 32],
     /// The highest LMS leaf the chain accepted from it.
     pub last_leaf: Option<u32>,
-    /// The other leaves accepted within [`LEAF_REORDER_WINDOW`] below
+    /// The other leaves accepted within `LEAF_REORDER_WINDOW` below
     /// `last_leaf`, ascending. A lock and a checkpoint attestation of one
     /// member are signed at about the same time but land in blocks in
     /// either order, so a leaf a little below the highest is still taken
@@ -401,7 +401,7 @@ impl WorkLaneState {
     }
 
     /// Accept LMS leaf `leaf` from `member`: once only, and either above
-    /// the highest leaf taken so far or within [`LEAF_REORDER_WINDOW`] below
+    /// the highest leaf taken so far or within `LEAF_REORDER_WINDOW` below
     /// it.
     ///
     /// # Errors

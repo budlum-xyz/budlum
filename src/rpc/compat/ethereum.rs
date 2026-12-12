@@ -628,7 +628,15 @@ impl EthereumCompatGateway {
                 match state.execution_state.build_execution_proof(ns, &key_bytes) {
                     Ok(proof) => {
                         let root = state.execution_state.execution_root();
-                        let val_json = serde_json::to_value(&proof).unwrap_or_default();
+                        // A proof that does not encode is an error, not a `null`
+                        // proof inside a successful reply.
+                        let Ok(val_json) = serde_json::to_value(&proof) else {
+                            return JsonRpcResponse::err(
+                                id,
+                                crate::rpc::compat::JSONRPC_INTERNAL_ERROR,
+                                "the execution proof does not encode",
+                            );
+                        };
                         JsonRpcResponse::ok(
                             id,
                             serde_json::json!({
@@ -746,11 +754,11 @@ pub fn handle_eth_jsonrpc(state: &AccountState, peer: &str, raw_json: &str) -> S
             JSONRPC_LIMIT_EXCEEDED,
             "request payload exceeds MAX_COMPAT_REQUEST_BYTES",
         );
-        return serde_json::to_string(&resp).unwrap_or_default();
+        return resp.to_wire();
     }
     let Ok(req) = serde_json::from_str::<JsonRpcRequest>(raw_json) else {
         let resp = JsonRpcResponse::err(serde_json::Value::Null, -32700, "Parse error");
-        return serde_json::to_string(&resp).unwrap_or_default();
+        return resp.to_wire();
     };
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -762,7 +770,7 @@ pub fn handle_eth_jsonrpc(state: &AccountState, peer: &str, raw_json: &str) -> S
             JSONRPC_LIMIT_EXCEEDED,
             "compatibility gateway unavailable",
         );
-        return serde_json::to_string(&resp).unwrap_or_default();
+        return resp.to_wire();
     };
     let gw =
         guard.get_or_insert_with(|| EthereumCompatGateway::new(EthereumCompatConfig::default()));
@@ -771,5 +779,5 @@ pub fn handle_eth_jsonrpc(state: &AccountState, peer: &str, raw_json: &str) -> S
     }
     let resp = gw.handle_request(CompatListener::Public, peer, now_secs, &req, state);
     drop(guard);
-    serde_json::to_string(&resp).unwrap_or_default()
+    resp.to_wire()
 }

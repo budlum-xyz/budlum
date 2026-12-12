@@ -348,7 +348,7 @@ impl SettlementRegistries {
     /// [`Self::root`] folds, because two markers for one meaning would let a
     /// node disagree with itself.
     ///
-    /// The empty intake is decided by the caller ([`Self::has_external_intake`]):
+    /// The empty intake is decided by the caller (`Self::has_external_intake`):
     /// this function only answers what to put in the field once the intake is
     /// known to hold a record.
     ///

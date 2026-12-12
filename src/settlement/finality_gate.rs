@@ -280,7 +280,7 @@ fn evaluate_route_guarantee(
 /// into `target_domain`) using strictly the derived [`GlobalFinalityCertificate`].
 ///
 /// Fails closed if either domain is missing, `Pending`, or `Refuted`, or if
-/// [`evaluate_route_guarantee`] rejects the weakest-link composed guarantee.
+/// `evaluate_route_guarantee` rejects the weakest-link composed guarantee.
 ///
 /// # Errors
 ///

@@ -1606,7 +1606,15 @@ impl ExecutionEnvironment for WasmEe {
                     creator: sender_str,
                     label: String::from("cosmwasm"),
                 };
-                let meta_b = serde_json::to_vec(&meta).unwrap_or_default();
+                // An unencodable record must not be stored as empty bytes: the
+                // contract's metadata would then fail to decode on every read.
+                let Ok(meta_b) = serde_json::to_vec(&meta) else {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"wasm contract meta does not encode".to_vec(),
+                        gas_used: 15_000,
+                    });
+                };
                 if host
                     .write(&contract_ns, &call.target.id, Some(&meta_b))
                     .is_err()

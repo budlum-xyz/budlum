@@ -397,7 +397,7 @@ pub enum ProposalType {
     /// byte of [`crate::crypto::scheme::SchemeStatus`]. With `cutoff_epoch`
     /// the step is a forward-dated retirement: it is written when the
     /// proposal executes and takes effect at the start of that epoch, never
-    /// before; it must lie at least [`SCHEME_CUTOFF_MIN_LEAD_EPOCHS`] past the
+    /// before; it must lie at least `SCHEME_CUTOFF_MIN_LEAD_EPOCHS` past the
     /// epoch the proposal was opened in, and it never activates. The finality
     /// domain can never be disabled.
     SchemeStep {

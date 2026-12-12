@@ -4,8 +4,8 @@
 //! `budlum_types::ldf`, which link neither the node nor its storage. This
 //! module is the node's side of that contract: it turns a certificate, the
 //! two lane sets that signed it and (at a deep lock height) the deep lock
-//! record into the [`LdfCheckpointProof`] those clients read, and builds the
-//! [`LdfTrust`] a client starts from. The tests below check every digest the
+//! record into the [`LdfCheckpointProof`](budlum_types::ldf::LdfCheckpointProof) those clients read, and builds the
+//! [`LdfTrust`](budlum_types::ldf::LdfTrust) a client starts from. The tests below check every digest the
 //! client recomputes against the node's own.
 
 use budlum_types::ldf::{

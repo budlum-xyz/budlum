@@ -9,7 +9,7 @@
 //! ([`crate::domain::types::HubEcho::delivered_root`]), so the domain's
 //! finality proof, which signs the header hash, binds the list
 //! ([`check_delivery_binding`]). A message still queued
-//! [`DELIVERY_DEADLINE_CHECKPOINTS`] checkpoints after it arrived is due:
+//! `DELIVERY_DEADLINE_CHECKPOINTS` checkpoints after it arrived is due:
 //! a block of the target domain that leaves a due message out is invalid,
 //! at the hub (its commitment is refused) and under the domain's own rules
 //! ([`check_domain_block_delivery`]). Non-delivery is therefore impossible

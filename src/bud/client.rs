@@ -3,12 +3,12 @@
 //!
 //! Coding and sealing happen here, never on a node:
 //!
-//! * [`prepare_upload`] codes an object (and seals it when given a content
+//! * `prepare_upload` codes an object (and seals it when given a content
 //!   key) into its record, its symbols and its segment roots;
 //!   [`seal`] does so under a wallet's [`DataRoot`] at a derivation path.
-//! * [`share_items`] cuts one holder's share, each symbol with its custody
+//! * `share_items` cuts one holder's share, each symbol with its custody
 //!   proof, in batches the `bud_storagePutSymbols` door takes.
-//! * [`open_view`] checks fetched symbols against the record and decodes
+//! * `open_view` checks fetched symbols against the record and decodes
 //!   them, opening a sealed object with its content key.
 //! * [`prepare_upload_stream`], [`seal_stream`] and [`open_view_stream`] do
 //!   the same for content of any size with one segment in memory
@@ -136,7 +136,7 @@ pub fn record_from_answer(answer: &Value) -> Result<ObjectRecord, ClientError> {
 }
 
 /// The symbols of a `bud_storageGetSymbols` answer. They are checked later,
-/// against the record, by [`open_view`].
+/// against the record, by `open_view`.
 #[must_use]
 pub fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
     answer
@@ -241,7 +241,7 @@ fn prepare_upload(
 ///
 /// # Errors
 ///
-/// As [`prepare_upload`].
+/// As `prepare_upload`.
 pub fn seal(
     content: &[u8],
     root: &DataRoot,
@@ -259,7 +259,7 @@ pub fn seal(
     )?)
 }
 
-/// [`prepare_upload`] streamed: the source is read in passes and never held
+/// `prepare_upload` streamed: the source is read in passes and never held
 /// whole. Sealed under `key` with a fresh salt, or public; spool files go
 /// to `spool_dir`. The returned upload yields its record and, segment by
 /// segment, the symbols to cut shares from ([`cut_share`]).
@@ -322,7 +322,7 @@ pub fn seal_stream<'a>(
     )?)
 }
 
-/// [`open_view`] streamed: segment by segment, each accepted only under a
+/// `open_view` streamed: segment by segment, each accepted only under a
 /// root its path proves, its content written to `out` as it decodes.
 /// `fetch` answers one segment's candidates and claimed roots.
 ///
@@ -385,7 +385,7 @@ fn share_items(
     cut_share(&prepared.record.commitment, symbols, &path, share)
 }
 
-/// [`share_items`] for one segment a streaming upload hands over: its
+/// `share_items` for one segment a streaming upload hands over: its
 /// committed symbols in ESI order and the path from its root to the
 /// record's segments root.
 ///
@@ -466,7 +466,7 @@ where
 ///
 /// # Errors
 ///
-/// As [`prepare_upload`].
+/// As `prepare_upload`.
 pub fn prepare_derived(
     content: &[u8],
     base: (&[u8], ObjectKey),

@@ -4,13 +4,13 @@
 //! **Online seller, no board.**
 //!
 //! 1. `ListForSale`: the seller lists a sealed object with its price, the
-//!    digest of the sale key ([`sale_key_digest`]), an X-Wing receive key and
+//!    digest of the sale key ([`sale_key_digest`](crate::data_market::sale::sale_key_digest)), an X-Wing receive key and
 //!    a bond. Each sale in flight reserves its price from the bond.
 //! 2. `BuySale`: the buyer pays into the sale escrow and encapsulates a
 //!    per-sale shared secret to the receive key, drawing the encapsulation
 //!    from a seed ([`crate::crypto::hpke::encapsulate_seeded`]).
 //! 3. `AnswerSale`: the seller decapsulates the secret and writes the sale
-//!    key masked with it ([`sale_mask`]). To anyone without the secret the
+//!    key masked with it ([`sale_mask`](crate::data_market::sale::sale_mask)). To anyone without the secret the
 //!    value is noise.
 //! 4. The buyer unmasks the key, checks it against the digest and opens the
 //!    content. Once the dispute window passes, `CloseSale` pays the seller.
@@ -36,11 +36,11 @@
 //! listed. The buyer may reseal the content under their own key and keep
 //! it as their own object.
 //!
-//! WIRING: `BudRegistry` holds the [`SaleBook`] and checks objects, NFTs
+//! WIRING: `BudRegistry` holds the [`SaleBook`](crate::data_market::sale::SaleBook) and checks objects, NFTs
 //! and board grants before each step; the `ListForSale`, `BuySale`,
 //! `AnswerSale`, `DisputeSale`, `CloseSale` and `Delist` transactions drive
 //! it, and the executor moves the atoms each step returns through
-//! [`escrow_account`].
+//! [`escrow_account`](crate::bud::key_release::escrow_account).
 
 use std::collections::BTreeMap;
 
@@ -203,7 +203,8 @@ pub struct Sale {
     pub stage: Stage,
 }
 
-/// The atoms one step moves through [`escrow_account`].
+/// The atoms one step moves through
+/// [`escrow_account`](crate::bud::key_release::escrow_account).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SaleFlow {
     /// Atoms the signer pays into escrow.

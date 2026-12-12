@@ -142,6 +142,7 @@ mod gates {
     pub mod network_hardening_gate;
     pub mod nightly_workflows_are_required;
     pub mod no_conflict_markers;
+    pub mod no_constant_fallback;
     pub mod no_constant_security_verdicts;
     pub mod no_float_in_consensus_paths;
     pub mod no_idle_code;
@@ -183,6 +184,7 @@ mod gates {
     pub mod required_tests;
     pub mod rust_literals;
     pub mod rust_syntax_is_parseable;
+    pub mod scan_roots;
     pub mod scheme_is_never_inferred;
     pub mod scheme_registry_is_the_chains;
     pub mod seals_move_with_their_tree;
@@ -657,6 +659,14 @@ const GATES: &[Gate] = &[
         run: gates::no_legacy_storage::run,
         run_args: None,
         self_test: gates::no_legacy_storage::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-constant-fallback",
+        replaces: None,
+        run: gates::no_constant_fallback::run,
+        run_args: None,
+        self_test: gates::no_constant_fallback::self_test,
         run_log: None,
     },
     Gate {
