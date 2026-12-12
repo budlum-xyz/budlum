@@ -1,0 +1,3547 @@
+{
+  "domain_tag": "BDLM_FINALITY_CERT_V1",
+  "encoding": {
+    "hash": "keccak256-legacy-pad-0x01",
+    "integers": "big-endian",
+    "tree": "binary, odd tail pairs with itself at the last node of an odd level"
+  },
+  "known_answers": {
+    "keccak256(0x616263)": "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45",
+    "keccak256(empty)": "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+    "sha3_256(empty)_MUST_NOT_BE_USED": "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+  },
+  "limits": {
+    "bps_scale": 10000,
+    "max_certificate_domains": 4096,
+    "min_value_safe_pow_confirmations": 6
+  },
+  "negative": [
+    {
+      "name": "forged_fourth_leaf_on_three_row_bucket",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+        "leaf_count": 4,
+        "leaf_index": 0,
+        "siblings": [
+          "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+          "ea80410bca410e5fd874d9b4f0a554e9a392e4b69925169c589afb895b6c8a9b",
+          "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068"
+        ]
+      },
+      "why_rejected": "leaf_count is claimed as 4 while the bucket has 3 rows; the duplicated odd tail must not read as a distinct position"
+    },
+    {
+      "name": "pending_row_presented_as_established",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Pending",
+            "reason": "RuleNotSatisfied"
+          }
+        },
+        "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+        "leaf_count": 1,
+        "leaf_index": 0,
+        "siblings": []
+      },
+      "why_rejected": "the bucket field must match the row's verdict"
+    },
+    {
+      "name": "leaf_index_out_of_range",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+        "leaf_count": 3,
+        "leaf_index": 3,
+        "siblings": [
+          "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+          "ea80410bca410e5fd874d9b4f0a554e9a392e4b69925169c589afb895b6c8a9b"
+        ]
+      },
+      "why_rejected": "leaf_index >= leaf_count is a fabricated position"
+    },
+    {
+      "name": "truncated_sibling_path",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 5,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+        "leaf_count": 8,
+        "leaf_index": 4,
+        "siblings": [
+          "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982",
+          "2f99ae419abc78609113c88421a4ecbc51c81f3c8e13e22a2a1012b6e929d0dc"
+        ]
+      },
+      "why_rejected": "the sibling count must equal depth(leaf_count); a short path would otherwise be reinterpreted as a shallower tree"
+    },
+    {
+      "name": "siblings_reused_across_levels",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 5,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+        "leaf_count": 8,
+        "leaf_index": 4,
+        "siblings": [
+          "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982",
+          "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982",
+          "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982"
+        ]
+      },
+      "why_rejected": "a path where the same digest is repeated off the odd tail is the self-pairing smuggled into a full level"
+    },
+    {
+      "name": "wrong_bucket_root_target",
+      "proof": {
+        "bucket": "Established",
+        "entry": {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        "expected_bucket_root": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+        "leaf_count": 3,
+        "leaf_index": 0,
+        "siblings": [
+          "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+          "ea80410bca410e5fd874d9b4f0a554e9a392e4b69925169c589afb895b6c8a9b"
+        ]
+      },
+      "why_rejected": "opening against the Pending root must not establish a row from the Established bucket"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "established_row_claiming_a_binding_it_did_not_compute",
+      "rows": [
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 11,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        }
+      ],
+      "why_rejected": "binds is what the proof computed; the attestation may not claim more than it"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "established_row_without_event_attestation",
+      "rows": [
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": false,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        }
+      ],
+      "why_rejected": "an Established row must bind all four commitments"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "established_row_with_zero_fault_tolerance",
+      "rows": [
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 0,
+            "quantum_posture": "Hash",
+            "reversibility": {
+              "kind": "CryptographicValidity"
+            },
+            "slashable_backing": false
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        }
+      ],
+      "why_rejected": "0 bps means the domain grants no safety; it may not be certified"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "conflicting_checkpoint_heights",
+      "rows": [
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 78,
+          "domain_id": 2,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+          "height": 780,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+          "verdict": {
+            "kind": "Established"
+          }
+        }
+      ],
+      "why_rejected": "one certificate cannot seal two checkpoints"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "duplicate_domain_id",
+      "rows": [
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 770,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        },
+        {
+          "adapter_id": "tendermint-ibc",
+          "adapter_version": 3,
+          "binds": 15,
+          "bond_atoms": 1000000,
+          "checkpoint_height": 77,
+          "domain_id": 1,
+          "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+          "guarantee": {
+            "attestation": {
+              "event_root": true,
+              "parent": true,
+              "state_root": true,
+              "tx_root": true
+            },
+            "fault_tolerance_bps": 3333,
+            "quantum_posture": "Classical",
+            "reversibility": {
+              "kind": "DeterministicQuorum"
+            },
+            "slashable_backing": true
+          },
+          "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+          "height": 999,
+          "independence_group_id": null,
+          "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+          "verdict": {
+            "kind": "Established"
+          }
+        }
+      ],
+      "why_rejected": "two rows for one domain means two final heights"
+    },
+    {
+      "expect": "compose_rejects",
+      "name": "empty_row_set",
+      "rows": [],
+      "why_rejected": "an empty certificate proves nothing"
+    }
+  ],
+  "positive": [
+    {
+      "expected": {
+        "certificate_digest": "d76a08e79a8fcf72c612ab7e165b0e0a381d7ff3e9c5ff1a484a22cd68728bae",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 1,
+          "Pending": 0,
+          "Refuted": 0
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda"
+        },
+        "row_digests": {
+          "1": "e3bc7b1b6df806f88aa71c2483569b8cc61de27a9fb368a24b45e714edb89f28"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150",
+          "leaf_count": 1,
+          "leaf_index": 0,
+          "siblings": []
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          }
+        ]
+      },
+      "name": "single_established_row"
+    },
+    {
+      "expected": {
+        "certificate_digest": "b5092c56c88a9a0888af8d16d4ba00763a6af26f6ba47e3e36fe30cd074ef639",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 3,
+          "Pending": 0,
+          "Refuted": 0
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda"
+        },
+        "row_digests": {
+          "1": "e3bc7b1b6df806f88aa71c2483569b8cc61de27a9fb368a24b45e714edb89f28",
+          "2": "93209390548634400fb9e29c83a2e0f33c3b1c11c97ecd87a04a2cb99745215f",
+          "3": "85e6a07e5330d4363dfb2dbfaab8acf39fcd90652d9d7f670686595ebd2b1285"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+          "leaf_count": 3,
+          "leaf_index": 0,
+          "siblings": [
+            "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+            "ea80410bca410e5fd874d9b4f0a554e9a392e4b69925169c589afb895b6c8a9b"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+          "leaf_count": 3,
+          "leaf_index": 1,
+          "siblings": [
+            "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150",
+            "ea80410bca410e5fd874d9b4f0a554e9a392e4b69925169c589afb895b6c8a9b"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "c4717c5e427396406e7cf895eacb50ca6bb40be78edc5d07ba7fe22880c7d1f6",
+          "leaf_count": 3,
+          "leaf_index": 2,
+          "siblings": [
+            "6595f18583798503557d06207e0fb91e355685291a8a932cb46980b646aac2d0",
+            "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57"
+          ]
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          }
+        ]
+      },
+      "name": "three_rows_odd_tail"
+    },
+    {
+      "expected": {
+        "certificate_digest": "27ad0cc1448efa4af42b9180ea55d31bade0b4e0fae157c378702ffbfabb8976",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 2,
+          "Pending": 0,
+          "Refuted": 0
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda"
+        },
+        "row_digests": {
+          "1": "e3bc7b1b6df806f88aa71c2483569b8cc61de27a9fb368a24b45e714edb89f28",
+          "2": "93209390548634400fb9e29c83a2e0f33c3b1c11c97ecd87a04a2cb99745215f"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+          "leaf_count": 2,
+          "leaf_index": 0,
+          "siblings": [
+            "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+          "leaf_count": 2,
+          "leaf_index": 1,
+          "siblings": [
+            "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150"
+          ]
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          }
+        ]
+      },
+      "name": "two_rows"
+    },
+    {
+      "expected": {
+        "certificate_digest": "ac6dfb44e6af7b0cf28144fe3d1d17658f0b7beb55f5a2facfd4fdde43a2c9a1",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 8,
+          "Pending": 0,
+          "Refuted": 0
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda"
+        },
+        "row_digests": {
+          "1": "e3bc7b1b6df806f88aa71c2483569b8cc61de27a9fb368a24b45e714edb89f28",
+          "2": "93209390548634400fb9e29c83a2e0f33c3b1c11c97ecd87a04a2cb99745215f",
+          "3": "85e6a07e5330d4363dfb2dbfaab8acf39fcd90652d9d7f670686595ebd2b1285",
+          "4": "c5d990dc04df3a64929aece34c30b66951b3c9160823ee1c1e98774581f60222",
+          "5": "0d4b3fca5613e719a19866fed4b48e598ba986f610b6f97b52e643af9350714f",
+          "6": "e9d506b74b05b8c255968931a443e1bf0d1704fb80c46f196febcbaa2f8c69e5",
+          "7": "5cc8825776822d999d38a18798d85ce29dff400b0ac9eabb6735fde3a476c6dd",
+          "8": "9ec532be39a3bcd7a0eff1bd61079067c30778085f65c6d027e23413a9e5b00a"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 0,
+          "siblings": [
+            "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+            "ad99afe988db99f503ae1b3df00e6549a5d3fc2a92a4d7d66e78cd82940dfc1b",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 1,
+          "siblings": [
+            "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150",
+            "ad99afe988db99f503ae1b3df00e6549a5d3fc2a92a4d7d66e78cd82940dfc1b",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 2,
+          "siblings": [
+            "16b55a49f22b57efdeb15b99b2d12fc84cb39749956bf86b0babbc4c295f1b38",
+            "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 3,
+          "siblings": [
+            "6595f18583798503557d06207e0fb91e355685291a8a932cb46980b646aac2d0",
+            "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 5,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 4,
+          "siblings": [
+            "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982",
+            "2f99ae419abc78609113c88421a4ecbc51c81f3c8e13e22a2a1012b6e929d0dc",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 6,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb06",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc06",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa06",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 5,
+          "siblings": [
+            "c565498d3b92ac3d03acd572533191f1b1d61d2cb961d03a8069dc43bbec7f10",
+            "2f99ae419abc78609113c88421a4ecbc51c81f3c8e13e22a2a1012b6e929d0dc",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 6,
+          "siblings": [
+            "2b79cc72b146be7d0b6befac8d583421d9c3698e6ca0d784eca13fbb3dd8f37a",
+            "bb1a505794f57a4b9be5a5ef5a3e97952f43a84afd33c9a4340d6d90665edb04",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 8,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb08",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc08",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa08",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1",
+          "leaf_count": 8,
+          "leaf_index": 7,
+          "siblings": [
+            "964270ece26b641fa1708fe88ac42bfb31663f0dbf32bcc9cda08c9410196013",
+            "bb1a505794f57a4b9be5a5ef5a3e97952f43a84afd33c9a4340d6d90665edb04",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69"
+          ]
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 5,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 6,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb06",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc06",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa06",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 8,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb08",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc08",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa08",
+            "verdict": {
+              "kind": "Established"
+            }
+          }
+        ]
+      },
+      "name": "eight_rows_full_levels"
+    },
+    {
+      "expected": {
+        "certificate_digest": "a923ea550e445b84907dbb5869553b894d34d7f95e5df79325f2736e9d1516a8",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 2,
+          "Pending": 2,
+          "Refuted": 1
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "aad4fbe03fa070f0a7a3560f8a64015c4d6dd26d676d498f1cad57058a59fa96",
+          "Pending": "082fe4584fae11f090e76b917bc1f15f49803249dac475874a9f68e59f54807d",
+          "Refuted": "a024788eb6166cadbcb0e399bd0a0419c6f2d9a99a6c8706b8bef73928d75285"
+        },
+        "row_digests": {
+          "1": "e9d32a4e021be71621e89662e668b7f4af84e186880d25a9acc77f4d88772f9c",
+          "12": "4076323bde455c8ff962608a1b39331e964036a208e7f9120622afb80560f87c",
+          "4": "506e32a50eafa421d02c708d80190ceb22efe5454bebcef5d4ca50e319115d3b",
+          "7": "9e63003d9772abdf233217eed18b831f3a8762b479f2744f522835869d5d8070",
+          "9": "9296e283c0924489ec4153e294d787553af628ca59b85897475fb98badc67fc6"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": 168496141,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "aad4fbe03fa070f0a7a3560f8a64015c4d6dd26d676d498f1cad57058a59fa96",
+          "leaf_count": 2,
+          "leaf_index": 0,
+          "siblings": [
+            "ef91963276c1dcec225f608274feea73e54b7a7ab1ae0d59b457a38119c7af16"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": 168496141,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "aad4fbe03fa070f0a7a3560f8a64015c4d6dd26d676d498f1cad57058a59fa96",
+          "leaf_count": 2,
+          "leaf_index": 1,
+          "siblings": [
+            "7ed0d801c09533cb4622701a64e138ac6d78f1adc19dad37c981827fbc7ca0e5"
+          ]
+        },
+        {
+          "bucket": "Pending",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 0,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Pending",
+              "reason": "EvidenceMissing"
+            }
+          },
+          "expected_bucket_root": "082fe4584fae11f090e76b917bc1f15f49803249dac475874a9f68e59f54807d",
+          "leaf_count": 2,
+          "leaf_index": 0,
+          "siblings": [
+            "3fe8ec7285cf04cf1d276e904b268db3875a21060f510f373be4d028b1a6cdfe"
+          ]
+        },
+        {
+          "bucket": "Pending",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 9,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb09",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc09",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa09",
+            "verdict": {
+              "kind": "Pending",
+              "reason": "BondUnverified"
+            }
+          },
+          "expected_bucket_root": "082fe4584fae11f090e76b917bc1f15f49803249dac475874a9f68e59f54807d",
+          "leaf_count": 2,
+          "leaf_index": 1,
+          "siblings": [
+            "787be8eee90adc151fc13963e88ba7ec5ff74f5399cce5d004cf23c75e8fcc12"
+          ]
+        },
+        {
+          "bucket": "Refuted",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 12,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0c",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0c",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0c",
+            "verdict": {
+              "code": 4001,
+              "kind": "Refuted"
+            }
+          },
+          "expected_bucket_root": "a024788eb6166cadbcb0e399bd0a0419c6f2d9a99a6c8706b8bef73928d75285",
+          "leaf_count": 1,
+          "leaf_index": 0,
+          "siblings": []
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": 168496141,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": 168496141,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 0,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Pending",
+              "reason": "EvidenceMissing"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 9,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb09",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc09",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa09",
+            "verdict": {
+              "kind": "Pending",
+              "reason": "BondUnverified"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 12,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0c",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0c",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0c",
+            "verdict": {
+              "code": 4001,
+              "kind": "Refuted"
+            }
+          }
+        ]
+      },
+      "name": "five_rows_three_buckets"
+    },
+    {
+      "expected": {
+        "certificate_digest": "938bce82c77436d8b19fce133b60fddc5602f29dad6270796f4bd5eae6e6324f",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 16,
+          "Pending": 0,
+          "Refuted": 0
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda"
+        },
+        "row_digests": {
+          "1": "e3bc7b1b6df806f88aa71c2483569b8cc61de27a9fb368a24b45e714edb89f28",
+          "10": "29fde29c684b32190cecb7dec0c92d052264001258b585c3fbdc25f070aff786",
+          "11": "57da378f4a51bac98e015933e78b8f4ad2bdf227b9c8a46604156ff77d41fd35",
+          "12": "a01227c283e1d8bc6621a9a086c865c566fa0fffc6658b7d34b26594cb74e98d",
+          "13": "5fd6176947f4c4c3eb60d962fc80f0f1428801c6ac043f5220f4bc07b304b883",
+          "14": "2025e93670081ac4377ce416010052565d4324f9b8db03ecf454ce9d311775d2",
+          "15": "f316a965837a6bc0d3b904a7d5179e66a52511cd71757a73f347a571cc7e35fc",
+          "16": "35d4b887252c3819b3116f21e0497f5cd763d6f80222d051647d9d9f43ff51d2",
+          "2": "93209390548634400fb9e29c83a2e0f33c3b1c11c97ecd87a04a2cb99745215f",
+          "3": "85e6a07e5330d4363dfb2dbfaab8acf39fcd90652d9d7f670686595ebd2b1285",
+          "4": "c5d990dc04df3a64929aece34c30b66951b3c9160823ee1c1e98774581f60222",
+          "5": "0d4b3fca5613e719a19866fed4b48e598ba986f610b6f97b52e643af9350714f",
+          "6": "e9d506b74b05b8c255968931a443e1bf0d1704fb80c46f196febcbaa2f8c69e5",
+          "7": "5cc8825776822d999d38a18798d85ce29dff400b0ac9eabb6735fde3a476c6dd",
+          "8": "9ec532be39a3bcd7a0eff1bd61079067c30778085f65c6d027e23413a9e5b00a",
+          "9": "78c4e23beeea53479426021aff2af390b91fc894af40f70b45beeb2d1e145611"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 11,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0b",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0b",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0b",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 10,
+          "siblings": [
+            "f71bdce4a29fa80ec88c2281c10639e6c5cb2042c7b92c3b4bf46fa765e5141b",
+            "0679bd64987a5b901b49629754ed6704242d49d00931ece4ceb04d7a11fd16d7",
+            "298fa57427b7c6fe9281d878c25a9096828815e0334328e363f0073af585244a",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 2,
+          "siblings": [
+            "16b55a49f22b57efdeb15b99b2d12fc84cb39749956bf86b0babbc4c295f1b38",
+            "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 14,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0e",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0e",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0e",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 13,
+          "siblings": [
+            "1fa19b497bf7195e2ef48c0a3dbb5f41918f1a82b0fbd4b6219ddb4a0b77bdf6",
+            "975d36971a2af29809241c5e7049b0e579357b9bbefd97bbfe91f9b14bcdd141",
+            "fd7e94ab3c59ba271ef36e82d3cff4b47132fdbd38a527662089181887c1be36",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 0,
+          "siblings": [
+            "86bbdf1702adb431a9dfb53693fc0c9a676a39c8e1ee8460bca55db7dc64a068",
+            "ad99afe988db99f503ae1b3df00e6549a5d3fc2a92a4d7d66e78cd82940dfc1b",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 9,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb09",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc09",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa09",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 8,
+          "siblings": [
+            "a100d9220a4f1889219f79e9ed7aa6b61e922123913b00a2ae900a17eb0f0d20",
+            "e1a2cbd758d696c8b51e1b895fef3dd54a2e60886756248d991e82cd26dea6be",
+            "298fa57427b7c6fe9281d878c25a9096828815e0334328e363f0073af585244a",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 1,
+          "siblings": [
+            "9453811748684447e3735e2e02cb835efae95cdd1e2ac4feaf040dbe665f6150",
+            "ad99afe988db99f503ae1b3df00e6549a5d3fc2a92a4d7d66e78cd82940dfc1b",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 16,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb10",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc10",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa10",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 15,
+          "siblings": [
+            "316c475087a7454ad51916e5a85757fdfed67c49da4800cd8fbd4826fa87426c",
+            "8efa27fc188893685a992e932199c1f83f7d3e2ff491bb1e624cc78523f43b73",
+            "fd7e94ab3c59ba271ef36e82d3cff4b47132fdbd38a527662089181887c1be36",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 5,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 4,
+          "siblings": [
+            "02b554a057d90fd7e56dd9975c0051bc0a53d8edab2cda1e7f782b8481bad982",
+            "2f99ae419abc78609113c88421a4ecbc51c81f3c8e13e22a2a1012b6e929d0dc",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 12,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0c",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0c",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0c",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 11,
+          "siblings": [
+            "3398919f69f72bfae6bca5f232f1cd1486db1134f5a4dc8baa9f1bcacaaedd7a",
+            "0679bd64987a5b901b49629754ed6704242d49d00931ece4ceb04d7a11fd16d7",
+            "298fa57427b7c6fe9281d878c25a9096828815e0334328e363f0073af585244a",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 6,
+          "siblings": [
+            "2b79cc72b146be7d0b6befac8d583421d9c3698e6ca0d784eca13fbb3dd8f37a",
+            "bb1a505794f57a4b9be5a5ef5a3e97952f43a84afd33c9a4340d6d90665edb04",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 3,
+          "siblings": [
+            "6595f18583798503557d06207e0fb91e355685291a8a932cb46980b646aac2d0",
+            "ee44ed8e79ae9a9f12a378b36ee976b914403e4830aa3b924de32a754ebadb57",
+            "6357e1ddac9bc13a141657d1283f52500c8192853aa80a4997e4f3f0be247488",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 15,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0f",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0f",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0f",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 14,
+          "siblings": [
+            "ad4ec2f3e718723ad025735c4a9abe22bce0b5633bfdc8b01595eafeb61c3789",
+            "8efa27fc188893685a992e932199c1f83f7d3e2ff491bb1e624cc78523f43b73",
+            "fd7e94ab3c59ba271ef36e82d3cff4b47132fdbd38a527662089181887c1be36",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 8,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb08",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc08",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa08",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 7,
+          "siblings": [
+            "964270ece26b641fa1708fe88ac42bfb31663f0dbf32bcc9cda08c9410196013",
+            "bb1a505794f57a4b9be5a5ef5a3e97952f43a84afd33c9a4340d6d90665edb04",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 13,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0d",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0d",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0d",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 12,
+          "siblings": [
+            "87f0c187f044f473f778946db3054927029b46eb1e139003d81db5fb3884571b",
+            "975d36971a2af29809241c5e7049b0e579357b9bbefd97bbfe91f9b14bcdd141",
+            "fd7e94ab3c59ba271ef36e82d3cff4b47132fdbd38a527662089181887c1be36",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 6,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb06",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc06",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa06",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 5,
+          "siblings": [
+            "c565498d3b92ac3d03acd572533191f1b1d61d2cb961d03a8069dc43bbec7f10",
+            "2f99ae419abc78609113c88421a4ecbc51c81f3c8e13e22a2a1012b6e929d0dc",
+            "c008ac8ca786ee63849688af741e25935d35fb7141e674e0c420232ae6389f69",
+            "7961ebae893d5877b5b0436018fd2cf5e313ddce09e1e9c4f3796eae9d9a1a46"
+          ]
+        },
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 10,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0a",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0a",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0a",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "76346c0a0ffdd11599b90ea497beb9f45c86f94d00606d9060b8979a26948737",
+          "leaf_count": 16,
+          "leaf_index": 9,
+          "siblings": [
+            "b6f18d7f2f73678f162b86553b20cd3ebd71fe7bb7dcbd583af0e59253b4ff44",
+            "e1a2cbd758d696c8b51e1b895fef3dd54a2e60886756248d991e82cd26dea6be",
+            "298fa57427b7c6fe9281d878c25a9096828815e0334328e363f0073af585244a",
+            "b16f869be3a666a715f6815deacc1cb7c5c75ebe1abd9db34f67ff304677f3f1"
+          ]
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 11,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0b",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0b",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0b",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 14,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0e",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0e",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0e",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 9,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb09",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc09",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa09",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 16,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb10",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc10",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa10",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 5,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb05",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc05",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa05",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 12,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0c",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0c",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0c",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 7,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb07",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc07",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa07",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 4,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb04",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc04",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa04",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 15,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0f",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0f",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0f",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 8,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb08",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc08",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa08",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 13,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0d",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0d",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0d",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 6,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb06",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc06",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa06",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 10,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb0a",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc0a",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa0a",
+            "verdict": {
+              "kind": "Established"
+            }
+          }
+        ]
+      },
+      "name": "sixteen_rows_unsorted_input"
+    },
+    {
+      "expected": {
+        "certificate_digest": "46168526d1d39481ef367f75811fc9ef9acfa4167876415dea5faa8011a0d75c",
+        "checkpoint_height": 77,
+        "counts": {
+          "Established": 1,
+          "Pending": 0,
+          "Refuted": 2
+        },
+        "folded_guarantee": {
+          "attestation": {
+            "event_root": true,
+            "parent": true,
+            "state_root": true,
+            "tx_root": true
+          },
+          "fault_tolerance_bps": 3333,
+          "quantum_posture": "Classical",
+          "reversibility": {
+            "kind": "DeterministicQuorum"
+          },
+          "slashable_backing": true
+        },
+        "roots": {
+          "Established": "6595f18583798503557d06207e0fb91e355685291a8a932cb46980b646aac2d0",
+          "Pending": "35ce2e028e0e4f1ec101dd5b1d14bed75769805bbddb95caeb17c98540047bda",
+          "Refuted": "aa7a540a648964038b2bcd7dfcb036533de75efac10a0ef241d8c6827f15c132"
+        },
+        "row_digests": {
+          "1": "c48a9bd260b31f5513c86051b96e4bab897642fb913058ee339f2e09abb9c7c9",
+          "2": "99f0acf001dd8ab2563184ff70c1c40eb3bfe7547203455e2d95760fc4eb107b",
+          "3": "85e6a07e5330d4363dfb2dbfaab8acf39fcd90652d9d7f670686595ebd2b1285"
+        }
+      },
+      "inclusion_proofs": [
+        {
+          "bucket": "Established",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          "expected_bucket_root": "6595f18583798503557d06207e0fb91e355685291a8a932cb46980b646aac2d0",
+          "leaf_count": 1,
+          "leaf_index": 0,
+          "siblings": []
+        },
+        {
+          "bucket": "Refuted",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "code": 1,
+              "kind": "Refuted"
+            }
+          },
+          "expected_bucket_root": "aa7a540a648964038b2bcd7dfcb036533de75efac10a0ef241d8c6827f15c132",
+          "leaf_count": 2,
+          "leaf_index": 0,
+          "siblings": [
+            "c0ba2c02e82a525facf592d987da11b5e77b1be2f7fb06401c50ad94bd5dbbc0"
+          ]
+        },
+        {
+          "bucket": "Refuted",
+          "entry": {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "code": 70,
+              "kind": "Refuted"
+            }
+          },
+          "expected_bucket_root": "aa7a540a648964038b2bcd7dfcb036533de75efac10a0ef241d8c6827f15c132",
+          "leaf_count": 2,
+          "leaf_index": 1,
+          "siblings": [
+            "865fbc8f41783321dd5b6bc9f9532fb584dfebe457dd15805a39def6eb42058f"
+          ]
+        }
+      ],
+      "input": {
+        "rows": [
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 3,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb03",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc03",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa03",
+            "verdict": {
+              "kind": "Established"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 1,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb01",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc01",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa01",
+            "verdict": {
+              "code": 1,
+              "kind": "Refuted"
+            }
+          },
+          {
+            "adapter_id": "tendermint-ibc",
+            "adapter_version": 3,
+            "binds": 15,
+            "bond_atoms": 1000000,
+            "checkpoint_height": 77,
+            "domain_id": 2,
+            "finality_proof_hash": "000000000000000000000000000000000000000000000000000000000000bb02",
+            "guarantee": {
+              "attestation": {
+                "event_root": true,
+                "parent": true,
+                "state_root": true,
+                "tx_root": true
+              },
+              "fault_tolerance_bps": 3333,
+              "quantum_posture": "Classical",
+              "reversibility": {
+                "kind": "DeterministicQuorum"
+              },
+              "slashable_backing": true
+            },
+            "guarantee_backing_hash": "000000000000000000000000000000000000000000000000000000000000cc02",
+            "height": 770,
+            "independence_group_id": null,
+            "state_root": "000000000000000000000000000000000000000000000000000000000000aa02",
+            "verdict": {
+              "code": 70,
+              "kind": "Refuted"
+            }
+          }
+        ]
+      },
+      "name": "one_established_two_refuted"
+    }
+  ],
+  "tags": {
+    "empty_bucket": "BDLM_FINALITY_CERT_EMPTY_V1",
+    "leaf": "BDLM_FINALITY_CERT_LEAF_V1",
+    "node": "BDLM_FINALITY_CERT_NODE_V1",
+    "row": "BDLM_FINALITY_CERT_ROW_V1"
+  }
+}
