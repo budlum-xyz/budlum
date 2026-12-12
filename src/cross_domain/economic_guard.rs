@@ -2480,7 +2480,10 @@ impl BridgeEconomicGuard {
                     .prover_bond
                     .as_ref()
                     .is_some_and(|b| b.live_atoms() > 0);
-                if !bond_live && new_offender_keys.is_empty() {
+                // On a frozen domain, evidence that takes nothing (no live
+                // bond, no external weight not yet slashed) only grows the
+                // replay ledger.
+                if !bond_live && (new_offender_keys.is_empty() || external_slashed_weight == 0) {
                     return Err(EconomicGuardError::RedundantEvidence(evidence_digest));
                 }
             }
