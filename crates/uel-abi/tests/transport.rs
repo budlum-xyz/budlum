@@ -402,13 +402,49 @@ fn uel_abi_a_worker_on_another_abi_version_is_refused() {
 }
 
 #[test]
-fn uel_abi_no_worker_is_a_connect_error() {
+fn uel_abi_missing_worker_exhausts_the_connection_budget() {
     let path = socket_path();
-    let mut client = EeClient::new(&path, EeId::EVM);
-    assert!(matches!(
-        client.validate_deploy(b"x"),
-        Err(TransportError::Connect(_))
-    ));
+    let mut client = EeClient::new(&path, EeId::EVM).with_timeout(Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let error = client
+        .validate_deploy(b"x")
+        .expect_err("an absent worker exhausts the connection budget");
+    // A worker that never appears is a budget exhaustion, not an instant
+    // connect error: the startup wait is retried inside the deadline.
+    assert_eq!(error, TransportError::Timeout);
+    assert!(
+        started.elapsed() >= Duration::from_millis(45),
+        "the wait used the budget"
+    );
+    assert!(!client.is_connected());
+}
+
+/// A worker that a supervisor has just restarted binds its socket a moment
+/// later. The client waits for it inside the request deadline instead of
+/// failing the first call after a restart.
+#[test]
+fn uel_abi_a_restarted_worker_is_reached_once_it_binds() {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let worker_path = path.clone();
+    let worker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let listener = UnixListener::bind(&worker_path).expect("bind starting worker");
+        let (stream, _) = listener.accept().expect("accept");
+        let _ = serve_connection(stream, &mut MockEe::new(EeId::EVM));
+    });
+    let mut client = EeClient::new(&path, EeId::EVM).with_timeout(Duration::from_secs(2));
+    let result = client.validate_deploy(b"code");
+    assert!(
+        !matches!(
+            result,
+            Err(TransportError::Timeout | TransportError::Connect(_))
+        ),
+        "the restarted worker was not reached: {result:?}"
+    );
+    drop(client);
+    let _ = worker.join();
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
