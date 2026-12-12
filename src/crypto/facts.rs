@@ -16,12 +16,103 @@ use crate::crypto::scheme::{SchemeFamily, SchemeId};
 
 /// The assumption family a scheme rests on, weakest against a quantum
 /// attacker first. The order is the order of the variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// The serialized variant index is fixed by hand: `Classical` is 0 and
+/// `Hash` is 2, as they were before the lattice class was retired. Index 1
+/// is refused on read, so a value stored before the retirement never decodes
+/// as something it was not, and every stored `Hash` keeps its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QuantumClass {
     /// Elliptic curve or pairing based. Broken by Shor's algorithm.
     Classical,
     /// Hash based. Only the hash function has to hold.
     Hash,
+}
+
+impl QuantumClass {
+    /// The serialized variant index (see the type's documentation).
+    const fn wire_index(self) -> u32 {
+        match self {
+            Self::Classical => 0,
+            Self::Hash => 2,
+        }
+    }
+
+    const fn variant_name(self) -> &'static str {
+        match self {
+            Self::Classical => "Classical",
+            Self::Hash => "Hash",
+        }
+    }
+}
+
+impl Serialize for QuantumClass {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit_variant("QuantumClass", self.wire_index(), self.variant_name())
+    }
+}
+
+impl<'de> Deserialize<'de> for QuantumClass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Tag(QuantumClass);
+
+        impl<'de> Deserialize<'de> for Tag {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct TagVisitor;
+                impl serde::de::Visitor<'_> for TagVisitor {
+                    type Value = Tag;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("the QuantumClass variant 0 (Classical) or 2 (Hash)")
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Tag, E> {
+                        match v {
+                            0 => Ok(Tag(QuantumClass::Classical)),
+                            2 => Ok(Tag(QuantumClass::Hash)),
+                            other => Err(E::invalid_value(
+                                serde::de::Unexpected::Unsigned(other),
+                                &self,
+                            )),
+                        }
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Tag, E> {
+                        match v {
+                            "Classical" => Ok(Tag(QuantumClass::Classical)),
+                            "Hash" => Ok(Tag(QuantumClass::Hash)),
+                            other => Err(E::unknown_variant(other, VARIANTS)),
+                        }
+                    }
+                    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Tag, E> {
+                        match v {
+                            b"Classical" => Ok(Tag(QuantumClass::Classical)),
+                            b"Hash" => Ok(Tag(QuantumClass::Hash)),
+                            _ => Err(E::invalid_value(serde::de::Unexpected::Bytes(v), &self)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(TagVisitor)
+            }
+        }
+
+        struct EnumVisitor;
+        impl<'de> serde::de::Visitor<'de> for EnumVisitor {
+            type Value = QuantumClass;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("enum QuantumClass")
+            }
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> Result<QuantumClass, A::Error> {
+                use serde::de::VariantAccess;
+                let (tag, variant) = data.variant::<Tag>()?;
+                variant.unit_variant()?;
+                Ok(tag.0)
+            }
+        }
+
+        const VARIANTS: &[&str] = &["Classical", "Hash"];
+        deserializer.deserialize_enum("QuantumClass", VARIANTS, EnumVisitor)
+    }
 }
 
 /// The quantum class of one domain by its consensus kind: the signed blocks
@@ -280,6 +371,34 @@ impl CryptoObserver for CryptoFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The serialized index of each class is the one it had before the
+    /// lattice class was retired, and the retired index is refused.
+    #[test]
+    fn the_class_keeps_its_serialized_index_and_refuses_the_retired_one() {
+        let classical = bincode::serialize(&QuantumClass::Classical).expect("encodes");
+        let hash = bincode::serialize(&QuantumClass::Hash).expect("encodes");
+        assert_eq!(classical, 0u32.to_le_bytes());
+        assert_eq!(hash, 2u32.to_le_bytes());
+        for class in [QuantumClass::Classical, QuantumClass::Hash] {
+            let bytes = bincode::serialize(&class).expect("encodes");
+            assert_eq!(
+                bincode::deserialize::<QuantumClass>(&bytes).expect("decodes"),
+                class
+            );
+            let json = serde_json::to_string(&class).expect("json");
+            assert_eq!(
+                serde_json::from_str::<QuantumClass>(&json).expect("json decodes"),
+                class
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&QuantumClass::Hash).expect("json"),
+            "\"Hash\""
+        );
+        assert!(bincode::deserialize::<QuantumClass>(&1u32.to_le_bytes()).is_err());
+        assert!(serde_json::from_str::<QuantumClass>("\"Lattice\"").is_err());
+    }
 
     #[test]
     fn classes_follow_the_scheme_family() {
