@@ -33,6 +33,14 @@ wasmi = { version = "=2.0.3", default-features = false, features = [
     "portable-dispatch",
     "prefer-btree-collections",
 ] }
+# wasmi asks for `^2.0.3` of its own internal crates, so without a lockfile
+# (this worker keeps none) a fresh resolve takes their newest patch release:
+# wasmi_ir 2.0.6 renamed the handlers wasmi 2.0.3 dispatches to, and the
+# worker stopped compiling. They are pinned with wasmi, with no feature of
+# their own: wasmi still decides what they build with.
+wasmi_collections = { version = "=2.0.3", default-features = false }
+wasmi_core = { version = "=2.0.3", default-features = false }
+wasmi_ir = { version = "=2.0.3", default-features = false }
 
 [dev-dependencies]
 wat = "1.228.0"
@@ -42,3 +50,11 @@ overflow-checks = true
 panic = "unwind"
 lto = true
 codegen-units = 1
+
+[package.metadata.cargo-machete]
+# wasmi's internal crates are pinned to wasmi's own version (see the
+# dependency list above); the worker calls them only through wasmi.
+ignored = ["wasmi_collections", "wasmi_core", "wasmi_ir"]
+
+[package.metadata.cargo-shear]
+ignored = ["wasmi_collections", "wasmi_core", "wasmi_ir"]

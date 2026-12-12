@@ -43,10 +43,8 @@
 //! by [`crate::cross_domain::economic_guard`] for Simplex/`MonadBFT` ceiling
 //! checks and safety-violation slashing.
 //!
-//! INTAKE: economic-guard-only - Simplex BFT notarisation and finalisation are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so Simplex
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! Reached from `AdapterSpec::SimplexBft` through `IntakeState::register_domain`,
+//! where an unpinned spec is refused with `IntakeError::CommitteeNotPinned`.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
@@ -1259,6 +1257,17 @@ impl ExternalFinalityAdapter for SimplexBftAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_simplex_evidence(&evidence.payload).ok()?;
+        let parent = bundle.block.parent_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1618,5 +1627,16 @@ mod tests {
             skip_sigs: vec![vals[3].sign(&sm)],
         };
         assert!(verify_simplex_slashing(NET, &pinned, &disjoint).is_err());
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_blocks_parent() {
+        let (_, pinned, bundle, raw) = build_gap_fixture();
+        let adapter = SimplexBftAdapter::new(NET, Some(pinned));
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &raw,
+            bundle.block.parent_hash,
+        );
     }
 }

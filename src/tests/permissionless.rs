@@ -580,20 +580,24 @@ fn a_relayer_bond_can_be_unbonded_and_withdrawn() {
     assert!(state.registry.get(&relayer, roles::RELAYER).is_none());
 }
 
-/// The same exit must exist for `PROVER` and `STORAGE_OPERATOR`, which are debited
-/// By the same one-way pattern.
+/// The same exit must exist for `PROVER`, which is debited by the same
+/// one-way pattern, and for a bond recorded under a retired role id before
+/// its role was removed: retiring a role must not confiscate the bond.
 #[test]
-fn prover_and_storage_operator_bonds_can_also_be_withdrawn() {
-    for (role, bond_amount) in [
-        (roles::PROVER, 1_500u64),
-        (roles::STORAGE_OPERATOR, 3_000u64),
-    ] {
+fn prover_and_retired_role_bonds_can_also_be_withdrawn() {
+    let retired = roles::RETIRED[0];
+    for (role, bond_amount) in [(roles::PROVER, 1_500u64), (retired, 3_000u64)] {
         let account = addr(0x62);
         let mut state = funded_state(account, 10_000);
         if role == roles::PROVER {
             state.bond_prover(&account, bond_amount).unwrap();
         } else {
-            state.bond_storage_operator(&account, bond_amount).unwrap();
+            // The shape a pre-removal bond left in state: debited, registered.
+            state.get_or_create(&account).balance -= bond_amount;
+            state
+                .registry
+                .register(account, role, bond_amount, 0)
+                .unwrap();
         }
         assert_eq!(state.get_balance(&account), 10_000 - bond_amount);
 
@@ -1058,18 +1062,6 @@ fn onboarding_rejects_below_floor_as_active() {
         !bc.state.registry.is_active(&staker, roles::VALIDATOR),
         "below-floor stake must not yield Active VALIDATOR"
     );
-}
-
-#[test]
-fn storage_operator_active_members() {
-    let mut reg = PermissionlessRegistry::new();
-    let op = addr(0x55);
-    let floor = reg.params().min_stake;
-    reg.register_storage_operator(op, floor, 0).unwrap();
-    let active = reg.active_members(roles::STORAGE_OPERATOR);
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].account, op);
-    assert!(reg.is_active(&op, roles::STORAGE_OPERATOR));
 }
 
 #[test]

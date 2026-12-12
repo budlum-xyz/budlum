@@ -312,9 +312,7 @@ pub enum ChainCommand {
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
-    GetDomainCommitmentsWithGarden(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
-    GetConsensusDomainsWithGarden(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -1767,18 +1765,6 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// Canonical in-block domain commitments merged with this node's local
-    /// Garden commitments. Served only on the operator RPC listener so
-    /// public RPC callers never observe node-local Gardens.
-    pub async fn get_domain_commitments_with_garden(&self) -> Vec<crate::domain::DomainCommitment> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetDomainCommitmentsWithGarden(tx))
-            .await;
-        rx.await.unwrap_or_default()
-    }
-
     /// Query the latest committed height of `domain_id`.
     ///
     /// # Errors
@@ -1815,18 +1801,6 @@ impl ChainHandle {
     pub async fn get_consensus_domains(&self) -> Vec<crate::domain::ConsensusDomain> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetConsensusDomains(tx)).await;
-        rx.await.unwrap_or_default()
-    }
-
-    /// Canonical in-block domains merged with this node's local Garden
-    /// domains. Operator-only callers such as `GardenBudlumLink::view` use
-    /// this instead of `get_consensus_domains`, which serves public RPC.
-    pub async fn get_consensus_domains_with_garden(&self) -> Vec<crate::domain::ConsensusDomain> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetConsensusDomainsWithGarden(tx))
-            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -3553,16 +3527,10 @@ impl ChainActor {
                             .commitments_for_global_block(),
                     );
                 }
-                ChainCommand::GetDomainCommitmentsWithGarden(tx) => {
-                    let _ = tx.send(self.blockchain.domain_commitments_with_garden());
-                }
                 ChainCommand::GetConsensusDomains(tx) => {
                     // Public RPC (`bud_getConsensusDomains`) reads canonical
                     // in-block domains only.
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
-                }
-                ChainCommand::GetConsensusDomainsWithGarden(tx) => {
-                    let _ = tx.send(self.blockchain.consensus_domains_with_garden());
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));

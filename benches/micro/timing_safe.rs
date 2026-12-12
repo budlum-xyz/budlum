@@ -343,19 +343,10 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
     let slh_samples = getenv_usize("TIMING_SAFE_SLH_SAMPLES", 10).max(6);
     let mut rng = XorShift(0x5151_A11C_E5EE_D001);
     type Signer<'a> = (&'a str, usize, Box<dyn Fn(&[u8], &[u8]) + 'a>, usize);
+    // ML-DSA-87 signs only as one half of an AND signature: the standalone
+    // signer is retired and refuses. The PoA authority signer below runs that
+    // half on the same seed class, so the lattice signer is measured there.
     let signers: Vec<Signer> = vec![
-        (
-            "ml-dsa-87 sign",
-            samples,
-            Box::new(|seed: &[u8], msg: &[u8]| {
-                let seed: [u8; 32] = seed.try_into().unwrap();
-                black_box(
-                    pq::ml_dsa_sign(SchemeId::ML_DSA_87, &seed, msg, ctx::TX_V9, &[0u8; 32])
-                        .unwrap(),
-                );
-            }),
-            32,
-        ),
         (
             "PoA authority sign (Ed25519 + ML-DSA-87)",
             samples,

@@ -1071,11 +1071,23 @@ mod tests {
         );
 
         // Sentry A reports 1 connected private validator while keeping its ID
-        // hidden from Kademlia and public status.
-        let sa_status = sa_client
+        // hidden from Kademlia and public status. Each end learns of the
+        // connection on its own event loop, so the validator seeing Sentry A
+        // does not mean Sentry A has counted the validator yet.
+        let mut sa_status = sa_client
             .admin_sentry_status()
             .await
             .expect("sentry A status");
+        for _ in 0..SENTRY_FAILOVER_WAIT_STEPS {
+            if sa_status.connected_private_peer_count == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sa_status = sa_client
+                .admin_sentry_status()
+                .await
+                .expect("sentry A status");
+        }
         assert_eq!(sa_status.role, SentryRole::Sentry);
         assert_eq!(sa_status.private_peer_count, 1);
         assert_eq!(sa_status.connected_private_peer_count, 1);

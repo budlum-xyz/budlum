@@ -17,7 +17,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut meter = Meter::new(1 << 22, 1 << 14);
     if let Ok(object) = Object::decode_text(text, &mut meter) {
-        let again = object.encode_text().expect("an accepted object has a text form");
+        let again = object
+            .encode_text()
+            .expect("an accepted object has a text form");
         assert_eq!(again, text, "an accepted text is the canonical text");
     }
 });

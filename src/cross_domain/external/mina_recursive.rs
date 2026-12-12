@@ -46,13 +46,9 @@
 //!    on a quantum alarm like every other classical domain.
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! over `bud_proof::DefaultAdapter`; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - succinct recursive chain proofs are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so a
-//! recursive proof cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! over `bud_proof::DefaultAdapter`; reached from `AdapterSpec::MinaSuccinctRecursive` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -764,6 +760,16 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The previous protocol state hash the verified tip commits to, read
+    /// only from evidence this adapter re-verifies here.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_recursive_evidence(&evidence.payload).ok()?;
+        let parent = bundle.tip.previous_state_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1102,5 +1108,16 @@ mod tests {
             .unwrap()
             .attestations
             .contains_key(&(120, EVIDENCE_VERSION)));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_tips_previous_state() {
+        let (pinned, _, bundle, golden) = build_succinct_fixture([0x77; 32], None);
+        let adapter = SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned));
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &golden,
+            bundle.tip.previous_state_hash,
+        );
     }
 }

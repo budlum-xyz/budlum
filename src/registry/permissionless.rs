@@ -627,25 +627,6 @@ impl PermissionlessRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn register_storage_operator(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::STORAGE_OPERATOR,
-            stake,
-            current_epoch,
-        )
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
     pub fn register_ai_verifier(
         &mut self,
         account: Address,

@@ -18,16 +18,15 @@
         android:label="@string/app_name"
         android:supportsRtl="true">
 
-        <!-- The testnet custody screens. The Garden app (invites, messages,
-             posts, images) that used to launch from this manifest was
-             removed: it now ships as a separate release artifact, outside
-             this repository. This activity is not currently declared as a
-             launcher (no MAIN/LAUNCHER intent-filter); deciding the app's
-             entry point now that Garden is gone is a separate, deliberate
-             product decision, not made by this removal. -->
+        <!-- The testnet custody screens: the app's launcher. -->
         <activity
             android:name=".ui.MainActivity"
-            android:exported="false" />
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
 
         <service
             android:name=".service.ValidatorService"

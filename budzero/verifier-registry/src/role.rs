@@ -35,7 +35,6 @@ impl std::fmt::Display for RoleId {
             roles::ATTESTER => write!(f, "attester"),
             roles::VALIDATOR => write!(f, "validator"),
             roles::PROVER => write!(f, "prover"),
-            roles::STORAGE_OPERATOR => write!(f, "storage_operator"),
             roles::AI_VERIFIER => write!(f, "ai_verifier"),
             roles::AI_OPERATOR => write!(f, "ai_operator"),
             roles::CONTENT_VALIDATOR => write!(f, "content_validator"),
@@ -65,8 +64,10 @@ pub mod roles {
     /// ZK proof producer (reward-eligibility registration).
     pub const PROVER: RoleId = RoleId(4);
 
-    /// B.U.D. storage operator.
-    pub const STORAGE_OPERATOR: RoleId = RoleId(5);
+    /// Role ids that no longer name a role and are never issued again:
+    /// `5` was the B.U.D. storage operator, whose content is held by Full
+    /// validators drawn from the custody directory.
+    pub const RETIRED: &[RoleId] = &[RoleId(5)];
 
     /// AI Inference Verifier.
     pub const AI_VERIFIER: RoleId = RoleId(6);
@@ -101,7 +102,6 @@ mod tests {
         assert_eq!(format!("{}", roles::ATTESTER), "attester");
         assert_eq!(format!("{}", roles::VALIDATOR), "validator");
         assert_eq!(format!("{}", roles::PROVER), "prover");
-        assert_eq!(format!("{}", roles::STORAGE_OPERATOR), "storage_operator");
         assert_eq!(format!("{}", roles::AI_VERIFIER), "ai_verifier");
         assert_eq!(format!("{}", roles::AI_OPERATOR), "ai_operator");
         assert_eq!(format!("{}", roles::CONTENT_VALIDATOR), "content_validator");

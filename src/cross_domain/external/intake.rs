@@ -407,6 +407,69 @@ pub enum AdapterSpec {
 }
 
 impl AdapterSpec {
+    /// The built-in verifier family this spec is registered as.
+    ///
+    /// The spec variant is the registration decision; the descriptor a built
+    /// adapter advertises is adapter-supplied and may drift. Admission holds
+    /// the descriptor to this family (see [`Self::check_family_binding`]), so
+    /// the finality policy never prices a family other than the one that was
+    /// registered.
+    #[must_use]
+    pub(crate) const fn verifier_family(
+        &self,
+    ) -> crate::domain::finality_proof_model::ExternalVerifierFamily {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+        match self {
+            Self::EthereumSync { .. } => Family::EthereumGasperSync,
+            Self::ZkVm { .. } => Family::BudZkVmExecution,
+            Self::BitcoinSpv { .. } => Family::BitcoinNakamotoPow,
+            Self::TendermintCommit { .. } => Family::TendermintBft,
+            Self::DataAvailability { .. } => Family::CelestiaDas,
+            Self::HotStuffQc { .. } => Family::HotStuffChainedBft,
+            Self::DagCertificate { .. } => Family::BullsharkDagBft,
+            Self::CasperFfg { .. } => Family::CasperFfg,
+            Self::MysticetiDag { .. } => Family::MysticetiDag,
+            Self::BitVmCovenant { .. } => Family::BitVmCovenant,
+            Self::SolanaTowerBft { .. } => Family::SolanaTowerBft,
+            Self::PoSpaceVdf { .. } => Family::PoSpaceVdf,
+            Self::AptosJolteonBft { .. } => Family::AptosJolteonBft,
+            Self::NearDoomslugBft { .. } => Family::NearDoomslugBft,
+            Self::ChainKeyNiDkg { .. } => Family::ChainKeyNiDkg,
+            Self::BabylonEots { .. } => Family::BabylonEots,
+            Self::NipopowSuperblock { .. } => Family::NipopowSuperblock,
+            Self::Ghostdag { .. } => Family::GhostdagPow,
+            Self::HoneyBadgerBft { .. } => Family::HoneyBadgerBft,
+            Self::HeterogeneousMultiProver { .. } => Family::HeterogeneousMultiProver,
+            Self::StarkValidityRollup { .. } => Family::StarkValidityRollup,
+            Self::AuxPowPop { .. } => Family::AuxPowPop,
+            Self::BasedPreconf { .. } => Family::BasedPreconf,
+            Self::MinaSuccinctRecursive { .. } => Family::MinaSuccinctRecursive,
+            Self::OuroborosMithril { .. } => Family::OuroborosMithril,
+            Self::RestakingAvs { .. } => Family::RestakingAvs,
+            Self::SimplexBft { .. } => Family::SimplexBft,
+            Self::StellarScp { .. } => Family::StellarScp,
+            Self::TonCatchainBft { .. } => Family::TonCatchainBft,
+        }
+    }
+
+    /// Refuses a descriptor whose `consensus_kind` is not the canonical kind
+    /// of the family this spec is registered as.
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::FamilyBindingMismatch`] naming both kinds.
+    pub fn check_family_binding(&self, descriptor: &AdapterDescriptor) -> Result<(), IntakeError> {
+        let expected = self.verifier_family().consensus_kind();
+        if descriptor.consensus_kind == expected {
+            Ok(())
+        } else {
+            Err(IntakeError::FamilyBindingMismatch {
+                expected: expected.to_string(),
+                found: descriptor.consensus_kind.clone(),
+            })
+        }
+    }
+
     /// The network this spec serves. Every variant carries one; the accessor
     /// exists so the intake can index registrations without matching.
     #[must_use]
@@ -690,16 +753,18 @@ impl AdapterSpec {
                 crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::with_golden,
             ),
             Self::OuroborosMithril { network, pinned } => box_with_golden(
-                || match pinned {
-                    Some(pinned) => pinned.build_adapter(network),
+                || {
                     // `None` is the closed admission state: `register_domain`
                     // refuses it, and an adapter built from it holds no epoch
                     // stake, so it certifies nothing.
-                    None => {
-                        crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
-                            network, 0,
-                        )
-                    }
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
+                                network, 0,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
                 },
                 golden,
                 crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::with_golden,
@@ -1296,6 +1361,10 @@ pub enum IntakeError {
     ForkChallengeWindowClosed { closed_at: u64 },
     #[error("refused by the version policy: {0}")]
     Fork(#[from] crate::cross_domain::external::versioning::ForkError),
+    #[error(
+        "adapter descriptor names consensus family {found}, but the registered spec is bound to {expected}"
+    )]
+    FamilyBindingMismatch { expected: String, found: String },
 }
 
 /// How many Budlum blocks a scheduled fork waits before it changes the
@@ -2564,6 +2633,10 @@ impl IntakeState {
             });
         }
         let descriptor = adapter.descriptor();
+        // The spec variant, not the adapter's own descriptor, decides which
+        // family is admitted: a drifted descriptor naming another family
+        // would have the finality policy price the wrong risk.
+        spec.check_family_binding(&descriptor)?;
         let key = self.registry.register(
             spec.network(),
             descriptor,
@@ -2664,7 +2737,16 @@ impl IntakeState {
                 )?;
             }
         }
-        Ok(self.registry.submit(adapter.as_ref(), evidence, &policy)?)
+        let attestation = self.registry.submit(adapter.as_ref(), evidence, &policy)?;
+        // The parent this evidence binds is what tells a later reader whether
+        // the slot below it is still true (`DomainRegistration::slot_status`).
+        if let Some(parent) = adapter.attested_parent(evidence) {
+            if let Some(reg) = self.registry.domain_mut(&key) {
+                reg.attested_parents
+                    .insert((attestation.height, attestation.evidence_version), parent);
+            }
+        }
+        Ok(attestation)
     }
 
     /// Cryptographically verify a contradicting finality proof against the same
@@ -6150,8 +6232,8 @@ mod tests {
                 std::slice::from_ref(&v1),
                 &[v2],
             ),
-            declared_height: 10,
-            declared_root: [0x31; 32],
+            declared_height: 9,
+            declared_root: [0x21; 32],
             submitter: addr(1),
         };
         let ffg_spec = AdapterSpec::CasperFfg {
@@ -7268,6 +7350,48 @@ mod tests {
         }
     }
 
+    /// A pinned NIPoPoW domain takes a bonded prover's proof through the
+    /// intake door: the attestation lands in the registry at the proof's
+    /// finalized height, and the intake state digest moves with it.
+    #[test]
+    fn a_pinned_nipopow_domain_takes_evidence_and_moves_the_intake() {
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        let (pinned, bundle, golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        intake.pin_nipopow_genesis(golden.network.clone(), pinned.clone());
+        let economics = IntakeState::conservative_economics(1_000);
+        let key = intake
+            .register_domain(nipopow_request(Some(pinned), economics, addr(9)), None)
+            .expect("the governance genesis pin admits the NIPoPoW domain");
+        let before = intake.state_digest().expect("digest");
+        assert!(intake
+            .registry
+            .domain(&key)
+            .expect("domain")
+            .latest_attestation()
+            .is_none());
+
+        intake
+            .bond_prover(&key, golden.submitter, economics.required_bond_atoms())
+            .expect("bond the carrier");
+        let attestation = intake
+            .submit_evidence(&golden, None)
+            .expect("a bonded prover's NIPoPoW proof is accepted");
+        assert_eq!(attestation.height, bundle.suffix[0].height);
+        assert_eq!(attestation.state_root, bundle.suffix[0].state_root);
+        assert_eq!(
+            intake
+                .registry
+                .domain(&key)
+                .expect("domain")
+                .latest_attestation()
+                .map(|a| a.height),
+            Some(bundle.suffix[0].height)
+        );
+        assert_ne!(intake.state_digest().expect("digest"), before);
+    }
+
     #[test]
     fn nipopow_admission_requires_the_governance_genesis_pin() {
         let mut intake = IntakeState::new();
@@ -8006,6 +8130,198 @@ mod tests {
             families.len() + disabled.len(),
             variant_table::VARIANT_NAMES.len()
         );
+    }
+
+    /// Every variant names the family its built adapter advertises, so the
+    /// binding gate in `register_domain` passes the production adapters. The
+    /// disabled HoneyBadgerBFT profile advertises a kind no family resolves,
+    /// so the gate refuses it on top of its admission refusal.
+    #[test]
+    fn every_variant_is_bound_to_the_family_its_adapter_advertises() {
+        let mut unbound = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let descriptor = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+            match spec.check_family_binding(&descriptor) {
+                Ok(()) => assert_eq!(
+                    spec.verifier_family().consensus_kind(),
+                    descriptor.consensus_kind,
+                    "{name}"
+                ),
+                Err(IntakeError::FamilyBindingMismatch { expected, found }) => {
+                    assert_eq!(expected, spec.verifier_family().consensus_kind());
+                    assert_eq!(found, descriptor.consensus_kind);
+                    unbound.push(name);
+                }
+                Err(other) => panic!("{name}: unexpected refusal {other:?}"),
+            }
+        }
+        assert_eq!(unbound, ["HoneyBadgerBft"]);
+    }
+
+    /// Every canonical verifier family has exactly one registration door.
+    ///
+    /// The match below is exhaustive over `ExternalVerifierFamily`, so a
+    /// family added without a row stops compiling. Each row names the
+    /// `AdapterSpec` variant that admits the family; the test then checks
+    /// that this variant is declared, that it binds back to the same family,
+    /// and that no two families share a door. A family with a verifier and a
+    /// profile but no variant would be unreachable from any transaction.
+    #[test]
+    fn every_verifier_family_has_exactly_one_registration_door() {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+
+        // One row per family. The macro writes the rows into an exhaustive
+        // match and into the family list, so the list cannot miss a family.
+        macro_rules! doors {
+            ($($family:ident => $door:literal,)*) => {
+                const fn door_of(family: Family) -> &'static str {
+                    match family {
+                        $(Family::$family => $door,)*
+                    }
+                }
+                const EVERY_FAMILY: &[Family] = &[$(Family::$family,)*];
+            };
+        }
+        doors! {
+            EthereumGasperSync => "EthereumSync",
+            BudZkVmExecution => "ZkVm",
+            BitcoinNakamotoPow => "BitcoinSpv",
+            TendermintBft => "TendermintCommit",
+            CelestiaDas => "DataAvailability",
+            HotStuffChainedBft => "HotStuffQc",
+            BullsharkDagBft => "DagCertificate",
+            CasperFfg => "CasperFfg",
+            MysticetiDag => "MysticetiDag",
+            BitVmCovenant => "BitVmCovenant",
+            SolanaTowerBft => "SolanaTowerBft",
+            PoSpaceVdf => "PoSpaceVdf",
+            AptosJolteonBft => "AptosJolteonBft",
+            NearDoomslugBft => "NearDoomslugBft",
+            ChainKeyNiDkg => "ChainKeyNiDkg",
+            BabylonEots => "BabylonEots",
+            NipopowSuperblock => "NipopowSuperblock",
+            GhostdagPow => "Ghostdag",
+            HoneyBadgerBft => "HoneyBadgerBft",
+            HeterogeneousMultiProver => "HeterogeneousMultiProver",
+            StarkValidityRollup => "StarkValidityRollup",
+            AuxPowPop => "AuxPowPop",
+            BasedPreconf => "BasedPreconf",
+            MinaSuccinctRecursive => "MinaSuccinctRecursive",
+            OuroborosMithril => "OuroborosMithril",
+            RestakingAvs => "RestakingAvs",
+            SimplexBft => "SimplexBft",
+            StellarScp => "StellarScp",
+            TonCatchainBft => "TonCatchainBft",
+        }
+
+        let specs = variant_table::every_variant_unpinned();
+        let mut families = std::collections::BTreeSet::new();
+        for spec in &specs {
+            let name = variant_table::variant_name(spec);
+            let family = spec.verifier_family();
+            assert_eq!(
+                Family::from_consensus_kind(family.consensus_kind()),
+                Some(family),
+                "{name}: its family kind does not resolve back to the family"
+            );
+            assert_eq!(
+                door_of(family),
+                name,
+                "{name} admits {family:?}, whose door is listed as another variant"
+            );
+            assert!(
+                families.insert(family),
+                "{name}: {family:?} has two registration doors"
+            );
+        }
+        // Every family, read from the exhaustive table, is reached by the
+        // variant its row names: a family with no declared variant has no door.
+        for family in EVERY_FAMILY {
+            let door = door_of(*family);
+            let Some(index) = variant_table::VARIANT_NAMES.iter().position(|v| *v == door) else {
+                panic!("{family:?} names {door}, which is not a declared variant");
+            };
+            assert_eq!(specs[index].verifier_family(), *family, "{door}");
+        }
+        assert_eq!(families.len(), EVERY_FAMILY.len());
+        assert_eq!(families.len(), variant_table::VARIANT_NAMES.len());
+    }
+
+    /// A door that admits a family the bridge then refuses is worse than no
+    /// door: the registrant pays a bond for a domain whose every proof is
+    /// rejected. `ExternalVerifierFamily::verify_descriptor` is the bridge's
+    /// check, so every pinned spec the door accepts must build an adapter
+    /// that reports its trust anchor and passes its own family profile.
+    #[test]
+    fn every_pinned_family_spec_passes_its_own_verifier_profile() {
+        use crate::cross_domain::external::babylon_eots::test_support as babylon_ts;
+        use crate::domain::finality_proof_model::ExternalVerifierFamily;
+
+        let mut pinned_specs = variant_table::inline_pinned_family_specs();
+        pinned_specs.push(AdapterSpec::BabylonEots {
+            network: babylon_ts::NETWORK.to_string(),
+            pinned: Some(babylon_ts::pinned()),
+        });
+        let (nipopow_pin, _, nipopow_golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::NipopowSuperblock {
+            network: nipopow_golden.network,
+            genesis: Some(nipopow_pin),
+        });
+        let (ghostdag_pin, _, ghostdag_golden) =
+            crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
+        pinned_specs.push(AdapterSpec::Ghostdag {
+            network: ghostdag_golden.network,
+            anchor: Some(ghostdag_pin),
+        });
+
+        let mut refused = Vec::new();
+        for spec in &pinned_specs {
+            let name = variant_table::variant_name(spec);
+            let adapter = spec.build(Some(Box::new(StrictTestBls)), None);
+            let descriptor = adapter.descriptor();
+            let Some(family) =
+                ExternalVerifierFamily::from_consensus_kind(&descriptor.consensus_kind)
+            else {
+                refused.push(format!("{name}: advertises no canonical family"));
+                continue;
+            };
+            assert_eq!(family, spec.verifier_family(), "{name}");
+            if !adapter.has_pinned_trust_anchor() {
+                refused.push(format!("{name}: a pinned spec reports no trust anchor"));
+                continue;
+            }
+            if let Err(err) = family.verify_descriptor(&descriptor, true) {
+                refused.push(format!("{name}: {err}"));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "the door admits families their own profile refuses: {refused:?}"
+        );
+        assert_eq!(pinned_specs.len(), 18);
+    }
+
+    /// A descriptor that names another family, or no family at all, is
+    /// refused against the family the spec was registered as.
+    #[test]
+    fn family_binding_refuses_a_foreign_or_unknown_family_name() {
+        let spec = eth_spec();
+        let canonical = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+        assert_eq!(spec.check_family_binding(&canonical), Ok(()));
+        for kind in ["nakamoto-pow", "not-a-registered-family", ""] {
+            let mut drifted = canonical.clone();
+            drifted.consensus_kind = kind.to_string();
+            assert!(
+                matches!(
+                    spec.check_family_binding(&drifted),
+                    Err(IntakeError::FamilyBindingMismatch { ref expected, ref found })
+                        if expected == "gasper-pos" && found == kind
+                ),
+                "a descriptor naming {kind:?} must be refused"
+            );
+        }
     }
 
     /// The executor installs a `PinExternalAnchor` vote with

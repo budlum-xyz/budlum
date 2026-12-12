@@ -142,3 +142,21 @@ submitter cannot choose independently:
 equation proves the field is a plot commitment the block answers a challenge
 for, not that it is the domain's state root, and that flag gates external-root
 anchoring.
+
+## 6. Wire class: network or family model
+
+Every external verifier family carries a wire class
+(`cross_domain::external::spec::WireClass`), and
+`bud_getExternalDomainProfile` reports it as `wireClass`:
+
+- `network`: the adapter verifies the bytes the external network itself
+  signs, and the tree holds at least three real mainnet vectors for it,
+  re-fetchable from a public source. Today only the Ethereum sync-committee
+  adapter (`gasper-pos`) qualifies, with its vectors in `tests/vectors/ethereum`.
+- `family-model`: the adapter verifies Budlum's own encoding of the family's
+  consensus rules. Its guarantee is a model of the family, not the real
+  network's finality, and must not be presented as such.
+
+A family moves to `network` only in the change that adds its vectors; the
+test `network_wire_class_requires_three_mainnet_vectors` refuses a `network`
+class with fewer than three.

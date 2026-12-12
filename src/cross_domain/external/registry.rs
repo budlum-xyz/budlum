@@ -89,6 +89,8 @@ pub enum RegistryError {
     RetireReasonEmpty,
     #[error("the retirement reason is {len} bytes; the limit is {max}")]
     RetireReasonTooLong { len: usize, max: usize },
+    #[error("the readmission reason cannot be empty or whitespace")]
+    ReadmitReasonEmpty,
 }
 
 /// A domain's full registration.
@@ -117,6 +119,12 @@ pub struct DomainRegistration {
     #[serde(default, with = "crate::core::map_keys")]
     pub attestation_provers: BTreeMap<[u8; 32], Address>,
     pub provers: BTreeMap<Address, ProverBond>,
+    /// The parent block each accepted attestation's verified evidence binds,
+    /// keyed like `attestations`; absent where the adapter binds none. Read
+    /// by [`Self::slot_status`] to tell a live slot from one its own
+    /// successor contradicts.
+    #[serde(default, with = "crate::core::map_keys")]
+    pub attested_parents: BTreeMap<(u64, u32), [u8; 32]>,
 }
 
 impl DomainRegistration {
@@ -135,6 +143,46 @@ impl DomainRegistration {
             .keys()
             .max()
             .and_then(|k| self.attestations.get(k))
+    }
+
+    /// Whether the accepted slot `(height, version)` still reads as true:
+    /// [`SlotStatus::Superseded`] when the accepted successor of the same
+    /// version descends from another block, held when successors disagree.
+    /// A slot that is not in the book reads live; there is nothing to read.
+    ///
+    /// [`SlotStatus::Superseded`]: crate::cross_domain::external::slot_validity::SlotStatus::Superseded
+    #[must_use]
+    pub fn slot_status(
+        &self,
+        height: u64,
+        version: u32,
+    ) -> crate::cross_domain::external::slot_validity::SlotStatus {
+        let block = self
+            .attestations
+            .get(&(height, version))
+            .and_then(|att| att.attested_block_hash);
+        let successors = height.checked_add(1).and_then(|next| {
+            self.attested_parents
+                .get(&(next, version))
+                .map(|parent| (next, *parent))
+        });
+        crate::cross_domain::external::slot_validity::status_of(height, block, successors)
+    }
+
+    /// Accepted slots that no longer read live: superseded by, or held
+    /// against, an accepted successor of the same evidence version.
+    #[must_use]
+    pub fn contradicted_slots(
+        &self,
+    ) -> Vec<(
+        (u64, u32),
+        crate::cross_domain::external::slot_validity::SlotStatus,
+    )> {
+        self.attestations
+            .keys()
+            .map(|(height, version)| ((*height, *version), self.slot_status(*height, *version)))
+            .filter(|(_, status)| !status.is_live())
+            .collect()
     }
 }
 
@@ -320,6 +368,7 @@ impl ExternalDomainRegistry {
                 attestations: BTreeMap::new(),
                 attestation_provers: BTreeMap::new(),
                 provers,
+                attested_parents: BTreeMap::new(),
             },
         );
         Ok(domain)
@@ -376,6 +425,20 @@ impl ExternalDomainRegistry {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
+        // A quantum-isolated domain leaves isolation only through the
+        // protocol decision that lifts the alarm, and a retired domain does
+        // not come back: neither is reopened by an operator's re-admission.
+        if matches!(
+            reg.record.state,
+            DomainState::QuantumIsolated | DomainState::Retired
+        ) {
+            return Err(RegistryError::NotServing {
+                state: reg.record.state.as_str().to_string(),
+            });
+        }
+        if reason.trim().is_empty() {
+            return Err(RegistryError::ReadmitReasonEmpty);
+        }
         if !admission.admitted
             || !admission.golden_verified
             || admission.total() == 0
@@ -432,17 +495,19 @@ impl ExternalDomainRegistry {
         Ok(())
     }
 
-    /// Isolate every domain whose observed schemes are classical: the
-    /// quantum alarm reached Zemheri. A domain with no observation is left
-    /// alone (nothing is known about it), one already outside the serving
+    /// Isolate every serving domain that has not shown a post-quantum
+    /// scheme: the quantum alarm stands. A domain is left in service only
+    /// when every scheme observed on it is hash based; a classical domain, a
+    /// lattice one, and a domain that has shown nothing yet all fail closed
+    /// into [`DomainState::QuantumIsolated`]. One already outside the serving
     /// states keeps its state. Returns how many moved.
     pub fn isolate_classical_domains(&mut self) -> usize {
         let height = self.height;
         let mut moved = 0;
         for reg in self.domains.values_mut() {
-            let classical = reg.record.crypto_facts.quantum_class()
-                == Some(crate::crypto::facts::QuantumClass::Classical);
-            if !classical
+            let post_quantum = reg.record.crypto_facts.quantum_class()
+                == Some(crate::crypto::facts::QuantumClass::Hash);
+            if post_quantum
                 || !matches!(
                     reg.record.state,
                     DomainState::Registered | DomainState::Admitted | DomainState::Active
@@ -456,7 +521,7 @@ impl ExternalDomainRegistry {
                 at_height: height,
                 from,
                 to: DomainState::QuantumIsolated,
-                reason: "quantum alarm Isolate: the domain's observed schemes are classical"
+                reason: "quantum alarm Isolate: the domain has shown no post-quantum scheme"
                     .to_string(),
             });
             moved += 1;
@@ -1218,6 +1283,7 @@ impl ExternalDomainRegistry {
         };
         let mut withdrawn = 0usize;
         for slot in slots {
+            reg.attested_parents.remove(slot);
             if let Some(attestation) = reg.attestations.remove(slot) {
                 reg.attestation_provers.insert(
                     slashed_claim_tombstone(
@@ -1751,6 +1817,38 @@ mod tests {
         );
     }
 
+    /// Re-admission refuses a blank reason, and never reopens a domain the
+    /// quantum alarm isolated or one that retired.
+    #[test]
+    fn readmit_refuses_a_blank_reason_and_an_isolated_domain() {
+        let (mut registry, key, _att) = registered();
+        let admission = admit(&Fix, &VerificationPolicy::strict(10));
+        registry
+            .mark_faulted(&key, "blank reason check")
+            .expect("faults");
+        assert_eq!(
+            registry.readmit(&key, &admission, "  \t\n"),
+            Err(RegistryError::ReadmitReasonEmpty)
+        );
+        assert_eq!(
+            registry.isolate_classical_domains(),
+            0,
+            "a faulted domain is not serving"
+        );
+        registry
+            .readmit(&key, &admission, "reopen")
+            .expect("a faulted domain reopens");
+        assert_eq!(
+            registry.isolate_classical_domains(),
+            1,
+            "a domain that has shown no post-quantum scheme is isolated"
+        );
+        assert!(matches!(
+            registry.readmit(&key, &admission, "bypass the alarm"),
+            Err(RegistryError::NotServing { .. })
+        ));
+    }
+
     #[test]
     fn readmit_reopens_a_faulted_domain_but_is_not_an_edit() {
         let (mut registry, key, _att) = registered();
@@ -1875,6 +1973,55 @@ mod tests {
             bincode::deserialize(&bytes).expect("the current shape decodes");
         assert_eq!(state, back, "the consensus state must round trip");
         assert!(back.registry.domain(&key).is_some());
+    }
+
+    /// A slot whose accepted successor of the same version descends from
+    /// another block reads superseded; a successor built on it keeps it live;
+    /// withdrawing the successor drops its parent with it.
+    #[test]
+    fn a_slot_contradicted_by_its_successor_reads_superseded() {
+        use crate::cross_domain::external::slot_validity::SlotStatus;
+        let (mut registry, key, att) = registered();
+        let slot = (att.height, att.evidence_version);
+        let next_slot = (att.height + 1, att.evidence_version);
+        {
+            let reg = registry.domain_mut(&key).expect("domain");
+            reg.attestations
+                .get_mut(&slot)
+                .expect("slot")
+                .attested_block_hash = Some([0xA1; 32]);
+            let mut next = att.clone();
+            next.height += 1;
+            next.attested_block_hash = Some([0xB2; 32]);
+            reg.attestations.insert(next_slot, next);
+            reg.attested_parents.insert(next_slot, [0xA1; 32]);
+        }
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(reg.slot_status(slot.0, slot.1), SlotStatus::Live);
+        assert!(reg.contradicted_slots().is_empty());
+
+        registry
+            .domain_mut(&key)
+            .expect("domain")
+            .attested_parents
+            .insert(next_slot, [0xEE; 32]);
+        let reg = registry.domain(&key).expect("domain");
+        assert_eq!(
+            reg.slot_status(slot.0, slot.1),
+            SlotStatus::Superseded {
+                at_height: next_slot.0,
+                parent: [0xEE; 32]
+            }
+        );
+        assert_eq!(reg.contradicted_slots().len(), 1);
+        assert_eq!(reg.slot_status(next_slot.0, next_slot.1), SlotStatus::Live);
+
+        registry
+            .withdraw_outworked(&key, &[next_slot])
+            .expect("withdraw");
+        let reg = registry.domain(&key).expect("domain");
+        assert!(!reg.attested_parents.contains_key(&next_slot));
+        assert_eq!(reg.slot_status(slot.0, slot.1), SlotStatus::Live);
     }
 
     #[test]

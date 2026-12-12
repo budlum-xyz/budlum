@@ -131,6 +131,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -153,6 +159,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -177,6 +189,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully
@@ -201,6 +219,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # Each seat derives its lane A and LMS work-lane trees before it
+      # listens: about 70 s for one seat of a release build, several
+      # minutes for eight seats on four cores. A failed check inside this
+      # window does not count; the first passing one marks the container
+      # healthy.
+      start_period: 600s
     depends_on:
       ceremony:
         condition: service_completed_successfully

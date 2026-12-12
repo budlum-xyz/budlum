@@ -13,7 +13,7 @@
 //! section 5.2); every string here is far shorter.
 //!
 //! An empty context is refused by the verification facade
-//! ([`super::pq::verify`]) on every chain. The `pq-ctx-is-bound` gate reads
+//! ([`super::pq::verify_in`]) on every chain. The `pq-ctx-is-bound` gate reads
 //! this file: a call site must name one of these constants, never a literal.
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`

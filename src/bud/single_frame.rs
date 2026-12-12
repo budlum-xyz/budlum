@@ -1,6 +1,6 @@
 //! Single Frame: an object small enough for one QR symbol is its own picture.
 //!
-//! An object of at most [`SINGLE_FRAME_MAX_BYTES`] bytes (after its codec)
+//! An object of at most `SINGLE_FRAME_MAX_BYTES` bytes (after its codec)
 //! is written whole into one version-40 level-L symbol: `BUD:` and the
 //! object's bytes in Base45 (RFC 9285), the alphabet of the QR alphanumeric
 //! mode, so the payload grows by about 3 % in the symbol rather than the
@@ -33,7 +33,7 @@ pub enum SingleFrameError {
     /// The object is larger than one symbol carries.
     #[error("an object of {0} bytes does not fit one symbol")]
     TooLarge(usize),
-    /// The text does not start with [`SINGLE_FRAME_PREFIX`].
+    /// The text does not start with `SINGLE_FRAME_PREFIX`.
     #[error("not a Single Frame symbol")]
     NotSingleFrame,
     /// The Base45 text is malformed or not canonical.
@@ -152,7 +152,7 @@ fn single_frame_matrix(object: &Object) -> Result<QrMatrix, SingleFrameError> {
 ///
 /// # Errors
 ///
-/// As [`single_frame_matrix`], or [`SingleFrameError::Png`].
+/// As `single_frame_matrix`, or [`SingleFrameError::Png`].
 pub fn single_frame_png(object: &Object) -> Result<Vec<u8>, SingleFrameError> {
     matrix_to_png(&single_frame_matrix(object)?).map_err(SingleFrameError::Png)
 }
@@ -195,7 +195,7 @@ fn object_from_single_frame(text: &str, meter: &mut Meter) -> Result<Object, Sin
 /// # Errors
 ///
 /// [`SingleFrameError::Read`] for a picture with no readable symbol, or as
-/// [`object_from_single_frame`].
+/// `object_from_single_frame`.
 pub fn object_from_single_frame_png(
     png: &[u8],
     meter: &mut Meter,

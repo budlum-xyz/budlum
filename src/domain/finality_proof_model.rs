@@ -272,6 +272,32 @@ impl ExternalVerifierFamily {
         }
     }
 
+    /// The wire class this family has earned (see [`WireClass`]).
+    ///
+    /// Only Ethereum's sync-committee adapter verifies real mainnet bytes
+    /// with enough vectors in the tree to be classed `Network`; the vector
+    /// count is pinned by a test.
+    ///
+    /// [`WireClass`]: crate::cross_domain::external::spec::WireClass
+    #[must_use]
+    pub(crate) const fn wire_class(self) -> crate::cross_domain::external::spec::WireClass {
+        use crate::cross_domain::external::spec::WireClass;
+        match self {
+            Self::EthereumGasperSync => WireClass::Network,
+            _ => WireClass::FamilyModel,
+        }
+    }
+
+    /// The wire class label for a descriptor's `consensus_kind`; a kind that
+    /// names no built-in family is a family model.
+    #[must_use]
+    pub(crate) fn wire_class_of_kind(kind: &str) -> crate::cross_domain::external::spec::WireClass {
+        Self::from_consensus_kind(kind).map_or(
+            crate::cross_domain::external::spec::WireClass::FamilyModel,
+            Self::wire_class,
+        )
+    }
+
     /// Canonical `consensus_kind` string declared by this family's adapter.
     #[must_use]
     pub(crate) const fn consensus_kind(self) -> &'static str {
@@ -1215,14 +1241,20 @@ mod tests {
         ));
     }
 
-    /// The two hand-written matches between a family and its `consensus_kind`
-    /// must stay one bijection: a family added in one direction only would
-    /// make `from_consensus_kind(consensus_kind())` return `None`, and the
-    /// bridge would silently refuse every attestation of that family.
-    #[test]
-    fn consensus_kinds_and_families_are_one_bijection() {
+    /// Where a `Network` family's real mainnet vectors live, relative to the
+    /// repository root, and the file-name fragment that marks one vector.
+    fn network_vectors(family: ExternalVerifierFamily) -> Option<(&'static str, &'static str)> {
+        match family {
+            ExternalVerifierFamily::EthereumGasperSync => {
+                Some(("tests/vectors/ethereum", "finality-update"))
+            }
+            _ => None,
+        }
+    }
+
+    fn all_families() -> [ExternalVerifierFamily; 29] {
         use ExternalVerifierFamily as F;
-        let families = [
+        [
             F::AptosJolteonBft,
             F::AuxPowPop,
             F::BabylonEots,
@@ -1252,7 +1284,17 @@ mod tests {
             F::TendermintBft,
             F::TonCatchainBft,
             F::BudZkVmExecution,
-        ];
+        ]
+    }
+
+    /// The two hand-written matches between a family and its `consensus_kind`
+    /// must stay one bijection: a family added in one direction only would
+    /// make `from_consensus_kind(consensus_kind())` return `None`, and the
+    /// bridge would silently refuse every attestation of that family.
+    #[test]
+    fn consensus_kinds_and_families_are_one_bijection() {
+        use ExternalVerifierFamily as F;
+        let families = all_families();
         let mut kinds = std::collections::BTreeSet::new();
         let mut discriminants = std::collections::BTreeSet::new();
         for family in families {
@@ -1262,5 +1304,51 @@ mod tests {
             assert!(discriminants.insert(family as u8), "{kind}");
         }
         assert_eq!(F::from_consensus_kind("not-a-family"), None);
+    }
+
+    /// A family is classed `Network` only with at least three real mainnet
+    /// vectors in its vector directory; every other family is a family model,
+    /// and an unknown kind is never `Network`.
+    #[test]
+    fn network_wire_class_requires_three_mainnet_vectors() {
+        use crate::cross_domain::external::spec::WireClass;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut network = 0usize;
+        for family in all_families() {
+            match (family.wire_class(), network_vectors(family)) {
+                (WireClass::Network, Some((dir, marker))) => {
+                    network += 1;
+                    let count = std::fs::read_dir(root.join(dir))
+                        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_name().to_string_lossy().contains(marker))
+                        .count();
+                    assert!(
+                        count >= WireClass::NETWORK_MIN_VECTORS,
+                        "{} is classed network with {count} vectors",
+                        family.consensus_kind()
+                    );
+                }
+                (WireClass::FamilyModel, None) => {}
+                (class, vectors) => panic!(
+                    "{}: wire class {class:?} disagrees with vectors {vectors:?}",
+                    family.consensus_kind()
+                ),
+            }
+            assert_eq!(
+                ExternalVerifierFamily::wire_class_of_kind(family.consensus_kind()),
+                family.wire_class()
+            );
+        }
+        assert_eq!(
+            network, 1,
+            "only Ethereum holds three mainnet vectors today"
+        );
+        assert_eq!(
+            ExternalVerifierFamily::wire_class_of_kind("not-a-family"),
+            WireClass::FamilyModel
+        );
+        assert_eq!(WireClass::Network.as_str(), "network");
+        assert_eq!(WireClass::FamilyModel.as_str(), "family-model");
     }
 }

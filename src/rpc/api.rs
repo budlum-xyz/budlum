@@ -51,7 +51,7 @@ pub trait BudlumApi {
 
     /// Admit several transactions of one sender, all or none.
     ///
-    /// A bundle carries up to [`crate::rpc::server::MAX_BUNDLE_TXS`]
+    /// A bundle carries up to `crate::rpc::server::MAX_BUNDLE_TXS`
     /// transactions of one sender, nonces rising by one, each signed on its
     /// own. The node verifies every member before it admits anything, so a
     /// bundle the pool refuses leaves no member behind. Returns the hash of

@@ -167,14 +167,17 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
                 domain.id
             )));
         }
-        let evidence = decode_external_evidence(proof)?;
+        // The pin and family gates read only adapter-owned data, so they run
+        // before the peer-supplied carrier is decoded: an adapter with no
+        // anchor could never accept any carrier, and parsing hostile bytes for
+        // it is cost paid for nothing.
         let descriptor = self.adapter.descriptor();
         let anchor_pinned = self.adapter.has_pinned_trust_anchor();
-        if let Some(family) =
+        let known_family =
             crate::domain::finality_proof_model::ExternalVerifierFamily::from_consensus_kind(
                 &descriptor.consensus_kind,
-            )
-        {
+            );
+        if let Some(family) = known_family {
             let checked: Result<(), crate::domain::finality_proof_model::ExternalShapeError> =
                 family.verify_descriptor(&descriptor, anchor_pinned);
             if let Err(err) = checked {
@@ -182,12 +185,13 @@ impl DomainFinalityAdapter for ExternalDomainFinalityBridge {
                     "external family profile refused: {err}"
                 )));
             }
-        } else {
-            if !anchor_pinned {
-                return Ok(FinalityStatus::Rejected(
-                    "external adapter has no pinned trust anchor".to_string(),
-                ));
-            }
+        } else if !anchor_pinned {
+            return Ok(FinalityStatus::Rejected(
+                "external adapter has no pinned trust anchor".to_string(),
+            ));
+        }
+        let evidence = decode_external_evidence(proof)?;
+        if known_family.is_none() {
             if matches!(
                 descriptor.trust_model,
                 crate::cross_domain::external::spec::TrustModel::TrustedParty
@@ -929,6 +933,51 @@ mod tests {
                 FinalityStatus::Rejected(ref message) if message.contains("requires a pinned trust anchor")
             ),
             "unpinned built-in adapter must be rejected with MissingTrustAnchor: {tm_status:?}"
+        );
+    }
+
+    #[test]
+    fn unpinned_adapter_is_refused_before_the_carrier_is_decoded() {
+        let closed_tm =
+            crate::cross_domain::external::tendermint::TendermintFinalityAdapter::new_pinned(
+                "mainnet",
+                "cosmoshub-4",
+                None,
+            );
+        let tm_desc = closed_tm.descriptor();
+        let (_, mut domain, mut commitment) = fixture();
+        domain.kind = ConsensusKind::Custom(tm_desc.consensus_kind);
+        commitment.consensus_kind = domain.kind.clone();
+        // A carrier that cannot be decoded: reading it would surface a
+        // malformed-carrier error instead of the missing pin.
+        let garbage = FinalityProof::Raw(vec![0xde, 0xad, 0xbe, 0xef]);
+        let bridge =
+            ExternalDomainFinalityBridge::new(Box::new(closed_tm), VerificationPolicy::proven(100));
+        let status = bridge
+            .verify_finality(&domain, &commitment, &garbage)
+            .expect("the pin refusal is a status, not a carrier decode error");
+        assert!(
+            matches!(
+                status,
+                FinalityStatus::Rejected(ref message) if message.contains("pinned trust anchor")
+            ),
+            "an unpinned built-in adapter must be refused for the missing pin: {status:?}"
+        );
+
+        let (adapter, domain, commitment) = fixture();
+        let bridge = ExternalDomainFinalityBridge::new(
+            Box::new(ImplicitAnchorAdapter(adapter)),
+            VerificationPolicy::proven(100),
+        );
+        let status = bridge
+            .verify_finality(&domain, &commitment, &garbage)
+            .expect("the pin refusal is a status, not a carrier decode error");
+        assert!(
+            matches!(
+                status,
+                FinalityStatus::Rejected(ref message) if message.contains("no pinned trust anchor")
+            ),
+            "an unpinned custom adapter must be refused for the missing pin: {status:?}"
         );
     }
 

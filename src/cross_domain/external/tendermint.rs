@@ -2500,6 +2500,17 @@ impl ExternalFinalityAdapter for TendermintFinalityAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = TendermintCommitEvidence::decode(&evidence.payload).ok()?;
+        let parent = bundle.last_block_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 /// Whether a Tendermint commit's backing is slashable on the target chain.
@@ -4777,5 +4788,16 @@ mod tests {
         assert!(height_within_pinned_era(PIN, PIN - MAX_HEIGHT_DRIFT));
         assert!(!height_within_pinned_era(PIN, PIN - MAX_HEIGHT_DRIFT - 1));
         assert!(!height_within_pinned_era(u64::MAX, 0));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_signed_headers_last_block_id() {
+        let commit = noble_commit();
+        let golden = evidence_for(&adapter(), &commit);
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter(),
+            &golden,
+            commit.last_block_hash,
+        );
     }
 }

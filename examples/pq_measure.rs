@@ -195,19 +195,10 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Timings (median, this machine)\n\n");
     out.push_str("| Operation | Runs | Median microseconds |\n|---|---|---|\n");
     let message = b"pq-measure message of a few dozen bytes!";
-    let seed = [7u8; 32];
     let rnd = [0u8; 32];
-    let scheme = SchemeId::ML_DSA_87;
-    let name = scheme.info().map_or("ml-dsa", |i| i.short);
-    let pk = pq::ml_dsa_public_key(scheme, &seed).map_err(|e| e.to_string())?;
-    let sig =
-        pq::ml_dsa_sign(scheme, &seed, message, ctx::TX_V5, &rnd).map_err(|e| e.to_string())?;
-    timing_row(out, &format!("{name} sign"), 50, || {
-        let _ = pq::ml_dsa_sign(scheme, &seed, message, ctx::TX_V5, &rnd);
-    });
-    timing_row(out, &format!("{name} dual-library verify"), 200, || {
-        let _ = pq::verify_mathematics(scheme, &pk, message, ctx::TX_V5, &sig);
-    });
+    // ML-DSA-87 signs and verifies only as one half of an AND signature (the
+    // account policy and the PoA authority pair below); every standalone
+    // facade refuses it, so it has no row of its own.
     let slh = SchemeId::SLH_DSA_SHAKE_256S;
     let slh_seed = vec![9u8; pq::slh_dsa_seed_len(slh).map_err(|e| e.to_string())?];
     let slh_pk = pq::slh_dsa_public_key(slh, &slh_seed).map_err(|e| e.to_string())?;

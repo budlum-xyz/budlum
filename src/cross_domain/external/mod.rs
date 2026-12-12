@@ -85,8 +85,10 @@
 //! The limit that remains is *cross-slot*, and it differs by backing. A
 //! successor that descends from a different parent refutes its predecessor
 //! (`IntakeState::adjudicate_ancestry`, `ExternalDomainTx::ChallengeAncestry`)
-//! only where the adapter binds a parent hash (`attested_parent`, which Bitcoin
-//! SPV alone does) and the predecessor is not work backed. A proof-of-work
+//! only where the adapter binds a parent hash (`attested_parent`: Bitcoin SPV,
+//! BitVM, Casper FFG, Ethereum, Mysticeti, HotStuff, Aptos Jolteon, Simplex,
+//! NEAR Doomslug, Stellar SCP, Tendermint and the Mina recursive chain, each read back only from
+//! evidence the adapter re-verifies) and the predecessor is not work backed. A proof-of-work
 //! predecessor is refused on purpose: the successor is one block longer than
 //! the attested chain by construction, so every honest one-block fork descends
 //! from a different parent, and no comparison of the two windows' difficulty
@@ -153,6 +155,7 @@ pub mod restaking_avs;
 pub mod selftest;
 pub mod sentry;
 pub mod simplex_bft;
+pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
 pub mod stark_validity_rollup;

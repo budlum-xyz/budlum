@@ -1007,6 +1007,17 @@ impl ExternalFinalityAdapter for NearDoomslugAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_near_doomslug_evidence(&evidence.payload).ok()?;
+        let parent = bundle.final_block.prev_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1472,5 +1483,16 @@ mod tests {
             verify_near_approval_slash(NET, &fx.pinned, &proof),
             Err(AdapterError::Crypto { .. })
         ));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_final_blocks_parent() {
+        let fx = build_near_fixture();
+        let adapter = NearDoomslugAdapter::new(NET, Some(fx.pinned.clone()));
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &fx.golden,
+            fx.b0.prev_hash,
+        );
     }
 }

@@ -193,21 +193,25 @@ jobs:
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features \
-            --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
-          if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
+          # Guardian approvals moved to the identity registry, where each one
+          # is an account-policy signature checked at the crypto door, so the
+          # run takes its tests too.
+          cargo test --no-default-features --lib -- \
+            account_abstraction:: registry::identity::tests:: 2>&1 | tee /tmp/aa-tests.log
+          if ! grep -qE '^test account_abstraction::' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
             exit 1
           fi
-          # Name the signature-verification locks explicitly. Guardian votes
-          # without a signature, a transfer whose amount moves after signing and
-          # bytes in place of a signature must all stay rejected.
+          # Name the signature-verification locks explicitly. An approval
+          # that is not a sound signature, a recovery short of its guardian
+          # quorum, a transfer whose amount moves after committing and the
+          # closed unmasked transfer door must all stay rejected.
           for t in \
-            quantum_account::tests::unsigned_vote_records_never_finalise \
-            quantum_account::tests::only_signed_votes_from_distinct_guardians_finalise \
-            private_transfer_auth::tests::arbitrary_bytes_in_place_of_a_signature_are_refused \
-            private_transfer_auth::tests::raising_the_amount_after_signing_is_refused; do
-            grep -qE "account_abstraction::$t \.\.\. ok" /tmp/aa-tests.log \
+            registry::identity::tests::unsound_approvals_die_at_the_crypto_door_not_in_the_quorum \
+            registry::identity::tests::recovery_needs_the_quorum_it_promised \
+            account_abstraction::private_transfer_auth::tests::a_well_formed_unmasked_transfer_is_refused_as_closed \
+            account_abstraction::private_transfer_auth::tests::raising_the_amount_after_committing_is_refused; do
+            grep -qE "^test $t \.\.\. ok" /tmp/aa-tests.log \
               || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/aa-tests.log
@@ -310,6 +314,22 @@ jobs:
               exit 1
             }
           done
+      # The root `tests/` targets. Each file there (and each directory with a
+      # `main.rs`) is its own test crate, and none ran in any workflow: five
+      # of them sat red unnoticed. The target list is read from the tree, so a
+      # new file joins without editing this step; `tests/aggregation/` holds
+      # only the feature-gated devnet target, which the next step runs.
+      - name: Root integration tests
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          targets=()
+          for f in tests/*.rs; do targets+=(--test "$(basename "$f" .rs)"); done
+          for d in tests/*/main.rs; do targets+=(--test "$(basename "$(dirname "$d")")"); done
+          echo "integration targets: $(( ${#targets[@]} / 2 ))"
+          cargo test --locked "${targets[@]}" 2>&1 | tee /tmp/integration-tests.log
+          # A run that executed nothing is not a pass.
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/integration-tests.log
       # Aggregation phase 1 exit: a real node built with the native backend
       # runs a devnet whose genesis turns the layer on, takes signed
       # ML-DSA-87 transfers over JSON-RPC and carries them as claims. The

@@ -2787,7 +2787,7 @@ impl BudlumApiServer for RpcServer {
     /// Admit a bundle, all or none.
     ///
     /// The shape is checked first (one sender, nonces rising by one, at most
-    /// [`MAX_BUNDLE_TXS`] members), then every member for its own signature
+    /// `MAX_BUNDLE_TXS` members), then every member for its own signature
     /// and the transport bound: a bundle that fails any of those doors
     /// touches nothing. Only then are the members handed to the chain in one
     /// call, and a member the pool refuses takes the ones already admitted
@@ -3259,11 +3259,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = if self.mode == RpcMode::Operator {
-            self.chain.get_domain_commitments_with_garden().await
-        } else {
-            self.chain.get_domain_commitments().await
-        };
+        let commitments = self.chain.get_domain_commitments().await;
         let commitments = cap_list_response(commitments);
         Ok(serde_json::Value::Array(
             commitments
@@ -3397,11 +3393,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let domains = if self.mode == RpcMode::Operator {
-            self.chain.get_consensus_domains_with_garden().await
-        } else {
-            self.chain.get_consensus_domains().await
-        };
+        let domains = self.chain.get_consensus_domains().await;
         Ok(serde_json::Value::Array(
             domains
                 .into_iter()
@@ -3597,6 +3589,10 @@ impl BudlumApiServer for RpcServer {
             "valueOutflowOpen": value_outflow_open,
             "settlementComposition": to_val("Settlement composition", serde_json::to_value(composed_with_hub))?,
             "bottleneckReversibilityKind": reversibility_kind,
+            "wireClass": crate::domain::finality_proof_model::ExternalVerifierFamily::wire_class_of_kind(
+                &descriptor.consensus_kind,
+            )
+            .as_str(),
         }))
     }
 
@@ -4007,6 +4003,17 @@ impl BudlumApiServer for RpcServer {
                    },
                    "provers": provers,
                    "latestAttestation": to_val("Attestation", serde_json::to_value(latest))?,
+                   "latestSlotStatus": latest
+                       .map(|att| registration.slot_status(att.height, att.evidence_version).as_str()),
+                   "contradictedSlots": registration
+                       .contradicted_slots()
+                       .into_iter()
+                       .map(|((height, version), status)| serde_json::json!({
+                           "height": height,
+                           "evidenceVersion": version,
+                           "status": status.as_str(),
+                       }))
+                       .collect::<Vec<_>>(),
                    "lastBacking": to_val("Backing", serde_json::to_value(last_backing))?,
                    "attestationsHeld": registration.attestations.len(),
                    "admissionDigest": format!("0x{}", hex::encode(registration.admission_digest)),
@@ -9404,7 +9411,15 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let peer = ethereum::filters::peer_of(ext)
             .map_err(|error| ethereum::filter_error("eth_newFilter", error))?;
-        let spec = serde_json::to_string(&filter).unwrap_or_default();
+        // An empty spec would be stored as a filter that matches on nothing
+        // the caller asked for; a filter that does not encode is refused.
+        let spec = serde_json::to_string(&filter).map_err(|e| {
+            ErrorObjectOwned::owned(
+                -32602,
+                format!("the filter does not encode: {e}"),
+                None::<()>,
+            )
+        })?;
         let mut pool = self
             .eth_filters
             .lock()
