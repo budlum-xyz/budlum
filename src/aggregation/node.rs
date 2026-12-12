@@ -11,7 +11,7 @@
 //! `VerifyStark` transaction and the opening it relies on).
 //!
 //! The chain reaches this through `Blockchain`: `agg/object` lands in
-//! [`AggNode::admit`], `agg/frame` in [`AggNode::on_frame`], the tick timer
+//! [`AggNode::admit_inline`] or [`AggNode::admit_with_auth`], `agg/frame` in [`AggNode::on_frame`], the tick timer
 //! in [`AggNode::on_tick`], the block producer asks [`AggNode::block_input`]
 //! and every committed block reports through [`AggNode::on_block`].
 //!

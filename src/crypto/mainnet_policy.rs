@@ -29,7 +29,7 @@ pub const SANCTIONED_MODULE_DIGESTS: &[[u8; 32]] = &[];
 
 /// Whether `digest` is one of the module digests the release sanctions.
 ///
-/// Split from [`is_sanctioned_module_path`] so the membership rule can be
+/// Split from `is_sanctioned_module_path` so the membership rule can be
 /// tested without a module file on disk.
 #[must_use]
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).

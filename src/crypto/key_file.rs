@@ -284,7 +284,7 @@ pub fn open(text: &str, password: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, S
 }
 
 /// The node key password: the first line of the owner-only file
-/// [`KEY_PASSWORD_FILE_ENV`] names, or else [`KEY_PASSWORD_ENV`]. A password
+/// [`KEY_PASSWORD_FILE_ENV`] names, or else `KEY_PASSWORD_ENV`. A password
 /// never travels on the command line.
 ///
 /// # Errors

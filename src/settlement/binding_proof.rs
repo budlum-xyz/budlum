@@ -17,7 +17,7 @@
 //!   the first prover; the sender pays the verification through the fee
 //!   ([`attachment_fee`]);
 //! * a fact id must name a live fact; the sender pays its usage fee, and
-//!   [`crate::settlement::registries::FACT_PROVER_SHARE_BPS`] of it goes to
+//!   `crate::settlement::registries::FACT_PROVER_SHARE_BPS` of it goes to
 //!   the fact's first prover, the rest is burned.
 //!
 //! The action then reads the facts the transaction proved or named
@@ -25,7 +25,7 @@
 //! event it mints against: a value-creating fact is used once.
 //!
 //! The opening of a binding proof travels in the transaction and is bounded
-//! by [`MAX_OPENING_BYTES`]. The proof archive is public B.U.D. content: the
+//! by `MAX_OPENING_BYTES`. The proof archive is public B.U.D. content: the
 //! object named by `archive` must be a live object whose content id is the
 //! public content id of the opening bytes, so anyone can prove the fact
 //! again once it expires from the ledger.

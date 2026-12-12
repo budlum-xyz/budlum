@@ -15,7 +15,7 @@
 //!
 //! Every write here runs inside a block, in the `(state, block) -> state`
 //! transition. A slashed bond leaves the member at once and is destroyed only
-//! after [`SLASH_EXECUTION_DELAY_EPOCHS`] and once the checkpoint that carried
+//! after `SLASH_EXECUTION_DELAY_EPOCHS` and once the checkpoint that carried
 //! the evidence is LDF-final; until then it stays visible in the work-lane
 //! state.
 
@@ -58,7 +58,7 @@ pub enum LaneTx {
     /// validator; `next_key` is its BPQS-2 key for an era that starts after
     /// the current chain epoch and no later than the current key's era end,
     /// on the same row and window. The lane A set takes it at the first epoch
-    /// boundary its era covers ([`derived_lane_a_at`]), and the validator
+    /// boundary its era covers (`derived_lane_a_at`), and the validator
     /// record takes it once the era has begun ([`promote_lane_handovers`]).
     HandoverLaneA { next_key: LaneKey },
 }

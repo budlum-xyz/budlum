@@ -6,9 +6,9 @@
 //! claims of a block must look like and who pays for them.
 //!
 //! [`ChainBackend`] is the backend of a chain: the aggregator of a node
-//! proves with it and block validation verifies with it. [`claim_signature`]
-//! is where a signed transaction enters the layer: the node splits it into
-//! the object for `agg/object` and the transaction the claim stands for.
+//! proves with it and block validation verifies with it.
+//! [`account_claim_for`] is where a signed transaction enters the layer: it
+//! gives the claim the transaction stands for.
 //!
 //! Phase 1 claims ML-DSA-87 signatures of V5 transactions, and Phase 4 claims
 //! `BudZKVM` authorization programs bound via `Account.auth_program_hash`. The

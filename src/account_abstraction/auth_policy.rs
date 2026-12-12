@@ -205,7 +205,7 @@ pub enum AuthPolicyError {
     RootSignature(String),
     /// The device is already listed.
     DuplicateDevice,
-    /// The policy lists [`MAX_DEVICES`] devices.
+    /// The policy lists `MAX_DEVICES` devices.
     TooManyDevices,
     /// The last device cannot be removed.
     LastDevice,

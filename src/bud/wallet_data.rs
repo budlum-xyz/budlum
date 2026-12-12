@@ -18,9 +18,9 @@
 //! same object index under one key.
 //!
 //! **Guardian shares** guard against a lost seed: the Data Root is split
-//! `t`-of-`n` with Shamir over GF(2^8) ([`DataRoot::guardian_shares`]) and
+//! `t`-of-`n` with Shamir over GF(2^8) (`DataRoot::guardian_shares`) and
 //! handed to people and devices the user picks. `t` of them rebuild the
-//! Data Root ([`DataRoot::recover`]) and with it every data key; they never
+//! Data Root (`DataRoot::recover`) and with it every data key; they never
 //! rebuild the seed, so no guardian set can spend. Each share carries a
 //! 16-byte check of the root it came from, so shares of two roots never mix
 //! and a short set is refused rather than answered with a wrong root.
@@ -133,7 +133,7 @@ impl DataRoot {
         super::keys::derive_grant_revoke_secret(&self.0, nft_id, grant_nonce)
     }
 
-    /// The X-Wing pair others seal grants to, from [`Self::receive_seed`].
+    /// The X-Wing pair others seal grants to, from `Self::receive_seed`.
     ///
     /// # Errors
     ///
@@ -489,7 +489,7 @@ pub enum CatalogError {
     /// The plaintext is not a catalog of this version.
     #[error("the catalog bytes are malformed")]
     Malformed,
-    /// More operations than [`MAX_CATALOG_OPS`].
+    /// More operations than `MAX_CATALOG_OPS`.
     #[error("the catalog holds more operations than it may")]
     TooLarge,
 }
@@ -528,7 +528,7 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::TooLarge`] past [`MAX_CATALOG_OPS`].
+    /// [`CatalogError::TooLarge`] past `MAX_CATALOG_OPS`.
     pub fn append(&mut self, device: u32, op: CatalogOp) -> Result<(), CatalogError> {
         if self.op_count() >= MAX_CATALOG_OPS {
             return Err(CatalogError::TooLarge);
@@ -638,7 +638,7 @@ impl Catalog {
     /// # Errors
     ///
     /// [`CatalogError::Malformed`] for bytes of another shape or version,
-    /// [`CatalogError::TooLarge`] past [`MAX_CATALOG_OPS`].
+    /// [`CatalogError::TooLarge`] past `MAX_CATALOG_OPS`.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
         let catalog: Self = serde_json::from_slice(bytes).map_err(|_| CatalogError::Malformed)?;
         if catalog.version != CATALOG_VERSION {

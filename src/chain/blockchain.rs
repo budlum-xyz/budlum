@@ -10898,7 +10898,7 @@ impl Blockchain {
     ///
     /// # Errors
     ///
-    /// As [`Self::store_verified_bud_symbols`].
+    /// As `Self::store_verified_bud_symbols`.
     pub fn admit_bud_symbols(
         &mut self,
         holder: &[u8; 32],

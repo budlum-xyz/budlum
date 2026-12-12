@@ -11,7 +11,7 @@
 //!   deadline in the target's own heights. The target's receiver refuses to
 //!   take the message after that height.
 //! * **delivered.** The receiver writes the message digest at the inbox
-//!   slot of its sequence ([`inbox_slot_key`]). A live storage fact of the
+//!   slot of its sequence (`inbox_slot_key`). A live storage fact of the
 //!   target with that value pays the beneficiary.
 //! * **not delivered.** A live storage fact of the target at a height past
 //!   the deadline whose inbox slot is still empty is an absence proof: the

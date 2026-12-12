@@ -32,7 +32,7 @@ pub struct PowBlockContent {
     #[serde(default)]
     pub hub_echo: Option<crate::domain::types::HubEcho>,
     /// The hub messages the block takes in (target block only; see
-    /// [`crate::settlement::delivery::deliveries_for_block`]). The echo
+    /// `crate::settlement::delivery::deliveries_for_block`). The echo
     /// commits their root, so a block that delivers carries an echo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<crate::cross_domain::message::MessageId>,

@@ -1,6 +1,6 @@
 //! The hub side of an echo: a domain's own finality over an LDF checkpoint.
 //!
-//! An in-tree echo domain writes [`HubEcho`] into its next block after it
+//! An in-tree echo domain writes [`HubEcho`](crate::domain::types::HubEcho) into its next block after it
 //! verified the checkpoint's LDF certificate itself. The block reaches the
 //! hub as a [`DomainCommitment`] whose finality proof the hub already checks
 //! with the domain's adapter. When that commitment advances the domain, the

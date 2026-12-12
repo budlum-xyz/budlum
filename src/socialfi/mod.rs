@@ -446,7 +446,7 @@ impl NftRegistry {
     }
 
     /// The `SocialFi` id `signer` owns whose derived B.U.D. id is
-    /// `bud_nft_id`, bounded like [`Self::signer_owns_bud_nft_id`].
+    /// `bud_nft_id`, bounded like `Self::signer_owns_bud_nft_id`.
     #[must_use]
     pub fn owned_id_for_bud_nft(
         &self,
