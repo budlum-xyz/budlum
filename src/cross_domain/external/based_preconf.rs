@@ -846,6 +846,14 @@ impl BasedPreconfAdapter {
                     .into(),
             });
         }
+        // Only the first batch may start from nothing. A later batch with a
+        // zero pre-state root binds its transition to no parent state, so a
+        // signed batch could be replayed on top of any history.
+        if batch.l2_sequence > 1 && batch.pre_state_root == [0u8; 32] {
+            return Err(AdapterError::ConsensusRule {
+                rule: "based-preconf post-genesis batch pre_state_root must be non-zero".into(),
+            });
+        }
         if batch.l1_anchor_slot < batch.l1_slot || batch.l1_confirmations == 0 {
             return Err(AdapterError::ConsensusRule {
                 rule: "based-preconf L1 anchor must be at or after batch l1_slot with positive confirmations".into(),
@@ -1491,5 +1499,84 @@ mod tests {
             ),
             "future-dated l2_sequence above policy.now must fail closed when max_age > 0"
         );
+    }
+
+    /// Signs `bundle` again over its current batch with the first three
+    /// signers (85/100 of the stake).
+    fn resign(network: &str, signers: &[TestSigner], bundle: &mut BasedPreconfEvidence) {
+        let batch = &mut bundle.batch;
+        batch.digest = batch.compute_digest(network);
+        let prop = signers[0].sign(&proposal_sign_bytes(network, &batch.digest));
+        bundle.proposer_ed25519_sig = prop.ed25519_sig;
+        bundle.proposer_pq_sig = prop.pq_sig;
+        let cert = preconf_cert_sign_bytes(
+            network,
+            batch.epoch,
+            batch.l1_slot,
+            batch.l2_sequence,
+            &batch.digest,
+        );
+        let settle = l1_settle_sign_bytes(
+            network,
+            batch.l1_chain_id,
+            batch.l1_anchor_slot,
+            batch.l1_confirmations,
+            &batch.l1_anchor_root,
+            &batch.digest,
+        );
+        bundle.preconf_sigs = signers[0..3].iter().map(|s| s.sign(&cert)).collect();
+        bundle.l1_settle_sigs = signers[0..3].iter().map(|s| s.sign(&settle)).collect();
+    }
+
+    #[test]
+    fn a_later_batch_with_a_zero_pre_state_root_is_refused_even_when_signed() {
+        let net = "taiko-based-1";
+        let (pinned, signers, mut bundle, mut ev) = build_fixture(net, [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy::strict(1_510);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.batch.pre_state_root = [0u8; 32];
+        resign(net, &signers, &mut bundle);
+        ev.payload = encode_based_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("pre_state_root")
+        ));
+    }
+
+    #[test]
+    fn a_co_signature_beside_a_classical_signature_is_refused_in_batches_and_slashes() {
+        let net = "taiko-based-1";
+        let (pinned, signers, mut bundle, mut ev) = build_fixture(net, [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new(net, Some(pinned.clone()));
+        let policy = VerificationPolicy::strict(1_510);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.proposer_pq_sig = vec![0xDE; 64];
+        ev.payload = encode_based_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { .. })
+        ));
+
+        let (digest_a, digest_b) = ([0xA1; 32], [0xB2; 32]);
+        let msg_a = preconf_cert_sign_bytes(net, 5, 900, 1_500, &digest_a);
+        let msg_b = preconf_cert_sign_bytes(net, 5, 900, 1_500, &digest_b);
+        let mut proof = BasedPreconfEquivocationProof {
+            epoch: 5,
+            l1_slot: 900,
+            l2_sequence: 1_500,
+            batch_digest_a: digest_a,
+            sigs_a: vec![signers[0].sign(&msg_a)],
+            batch_digest_b: digest_b,
+            sigs_b: vec![signers[0].sign(&msg_b)],
+        };
+        assert!(verify_based_preconf_equivocation(net, &pinned, &proof).is_ok());
+        proof.sigs_a[0].pq_sig = vec![0xAD; 64];
+        assert!(matches!(
+            verify_based_preconf_equivocation(net, &pinned, &proof),
+            Err(AdapterError::Crypto { .. })
+        ));
     }
 }
