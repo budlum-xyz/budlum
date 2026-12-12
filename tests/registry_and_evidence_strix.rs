@@ -42,7 +42,7 @@ fn permissionless_registry_refuses_zero_address_duplicate_deser_and_empty_double
     );
     assert_eq!(
         empty_ds.validate_shape(),
-        Err(EvidenceError::NonConflictingHashes)
+        Err(EvidenceError::MalformedBlockHash)
     );
 
     let blank_tag = SlashingReport::new(

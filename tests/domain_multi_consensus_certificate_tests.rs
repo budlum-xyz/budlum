@@ -150,7 +150,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     })
     .unwrap();
 
-    // 2. Domain 102: BLS12-381 quorum with BPQS lane A keys (`bft-quorum-commit`)
+    // 2. Domain 102: BLS12-381 quorum with hash-based lane A keys (`bft-quorum-commit`)
     let bft_chain_id = 9_102u64;
     let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
@@ -376,20 +376,23 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     assert_eq!(state.settlement.domains.observed(101).quantum_class(), None);
     for id in 102u32..=105 {
         let facts = state.settlement.domains.observed(id);
-        // The BFT quorum names BPQS L5 beside its BLS aggregate when every
-        // signer binds a lane A key; the other families name ML-DSA-87 or the
-        // burned hybrid row. Whichever it is, a post-quantum scheme was seen.
-        assert!(
-            facts
-                .observed()
-                .iter()
-                .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical),
-            "domain {id} must record a verified post-quantum signature: {}",
+        // The BFT quorum names the hash-based lane key beside its BLS
+        // aggregate, so it records a post-quantum scheme. The other families
+        // sign with an Ed25519 + ML-DSA-87 authority pair; lattice schemes
+        // earn no post-quantum credit, so every row they record is classical.
+        let post_quantum = facts
+            .observed()
+            .iter()
+            .any(|row| row.count > 0 && row.scheme.quantum_class() != QuantumClass::Classical);
+        assert_eq!(
+            post_quantum,
+            id == 102,
+            "domain {id} post-quantum credit: {}",
             facts.summary()
         );
         // Flat multiset `CryptoFacts::quantum_class()` takes `min()` across observed
-        // schemes, so a classical scheme beside the post-quantum one (BLS12-381
-        // beside BPQS L5, Ed25519 beside ML-DSA-87) reports `Classical`.
+        // schemes, so a classical scheme beside any other one reports
+        // `Classical`.
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
     }
 

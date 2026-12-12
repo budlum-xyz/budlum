@@ -7167,6 +7167,20 @@ mod rpc_auth_tests {
         // Verify JSON proof roundtrip through `parse_and_verify_bns_proof_json`!
         let proof = state.bns_registry.prove_name("ayaz.bud", 6);
         let t = proof.entry.as_ref().unwrap();
+        // The node sends the extras pre-image beside the digest, as
+        // `bns_getProof` does: without it the address is not bound.
+        let extras_json = |e: &budlum_core::bns::types::BnsBranchExtras| {
+            serde_json::json!({
+                "address": e.address.map(|a| format!("0x{}", a.to_hex())),
+                "consensus_domain_id": e.consensus_domain_id,
+                "storage_domain_id": e.storage_domain_id,
+                "storage_root_height": e.storage_root_height,
+                "subdomains": e.subdomains.iter()
+                    .map(|(label, sub)| (label.clone(), sub.to_json()))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "records": e.records,
+            })
+        };
         let proof_json = serde_json::json!({
             "name": proof.name,
             "included": proof.included,
@@ -7184,6 +7198,7 @@ mod rpc_auth_tests {
                 "extras_digest": format!("0x{}", hex::encode(t.extras_digest)),
                 "leaf": format!("0x{}", hex::encode(t.leaf)),
                 "siblings": t.siblings.iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
+                "extras": t.extras.as_ref().map(extras_json),
             },
             "absence": serde_json::Value::Null,
         });
@@ -7222,6 +7237,7 @@ mod rpc_auth_tests {
                 "extras_digest": format!("0x{}", hex::encode(ft.extras_digest)),
                 "leaf": format!("0x{}", hex::encode(ft.leaf)),
                 "siblings": ft.siblings.iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
+                "extras": ft.extras.as_ref().map(extras_json),
             },
             "absence": serde_json::Value::Null,
         });
