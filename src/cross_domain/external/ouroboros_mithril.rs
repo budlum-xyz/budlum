@@ -5,6 +5,10 @@
 //! WIRING: live - `super::intake::AdapterSpec::OuroborosMithril` carries a
 //!   [`PinnedPraosEpochs`] and builds this adapter from it; the intake admits
 //!   it through `super::selftest::admit` and the registry records the domain.
+//!   Every epoch the spec carries must equal the stake distribution a
+//!   `PinExternalAnchor` vote installed for that network and epoch
+//!   (`IntakeState::pinned_ouroboros_epoch`): a registrant that could bring
+//!   its own table would be choosing the quorum its certificates must clear.
 //!
 //! # The two layers, and why both are here
 //!
@@ -206,6 +210,22 @@ impl EpochStake {
                 .ok_or_else(|| rule("the registered stake total overflows"))?;
         }
         Ok(total)
+    }
+
+    /// Whether this distribution can certify anything: at least one signer,
+    /// and a total that sums without overflow to more than zero.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the defect.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        if self.signers.is_empty() {
+            return Err(rule(format!("epoch {} has no signers", self.epoch)));
+        }
+        if self.total()? == 0 {
+            return Err(rule(format!("epoch {} has no stake", self.epoch)));
+        }
+        Ok(())
     }
 
     /// The stake a key holds, or `None` when the key is not registered.
@@ -630,11 +650,9 @@ impl OuroborosMithrilAdapter {
             return false;
         }
         let mut seen = std::collections::BTreeSet::new();
-        self.epochs.iter().all(|entry| {
-            seen.insert(entry.epoch)
-                && !entry.signers.is_empty()
-                && entry.total().is_ok_and(|total| total > 0)
-        })
+        self.epochs
+            .iter()
+            .all(|entry| seen.insert(entry.epoch) && entry.validate().is_ok())
     }
 
     /// The pinned stake distribution for `epoch`.
@@ -1095,13 +1113,13 @@ fn rule(reason: impl Into<String>) -> AdapterError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
 
-    const CHAIN_ID: u64 = 7_645_382;
-    const NETWORK: &str = "cardano-mainnet";
-    const EPOCH: u64 = 512;
+    pub(crate) const CHAIN_ID: u64 = 7_645_382;
+    pub(crate) const NETWORK: &str = "cardano-mainnet";
+    pub(crate) const EPOCH: u64 = 512;
     const HEIGHT: u64 = 11_204_889;
     const STATE_ROOT: [u8; 32] = [0x51; 32];
 
@@ -1115,7 +1133,7 @@ mod tests {
 
     /// Six signers holding equal stake: no single one is anywhere near the
     /// two-thirds threshold, which is the shape a whale attack needs.
-    fn stake_distribution(epoch: u64) -> EpochStake {
+    pub(crate) fn stake_distribution(epoch: u64) -> EpochStake {
         EpochStake {
             epoch,
             signers: (1u8..=6)
@@ -1136,7 +1154,7 @@ mod tests {
 
     /// A certificate signed by four of six equal signers: two thirds of the
     /// stake, 4e18 of 6e18.
-    fn golden_evidence() -> RawConsensusEvidence {
+    pub(crate) fn golden_evidence() -> RawConsensusEvidence {
         let message = mithril_certificate_message(EPOCH, HEIGHT, &STATE_ROOT);
         let signatures = (1u8..=4)
             .map(|seed| sign_certificate(seed, &message))

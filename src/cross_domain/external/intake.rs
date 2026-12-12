@@ -908,6 +908,17 @@ pub struct IntakeState {
     /// change a domain's version policy, folded into [`Self::state_digest`].
     #[serde(default, with = "crate::core::map_keys")]
     pub pending_fork_schedules: std::collections::BTreeMap<DomainKey, PendingForkSchedule>,
+    /// Governance-pinned `Ouroboros Praos` epoch stake distributions, keyed by
+    /// external network and then by epoch. Registration admits a Cardano spec
+    /// only when every epoch it carries equals the one installed here.
+    #[serde(default)]
+    pub pinned_ouroboros_epochs: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<
+            u64,
+            crate::cross_domain::external::ouroboros_mithril::EpochStake,
+        >,
+    >,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -946,6 +957,9 @@ pub enum AnchorFamily {
     Mysticeti,
     /// `BitVM2` `PoW` checkpoint, guest program and operator key.
     BitVm,
+    /// One epoch's registered stake distribution (`Ouroboros Praos` with
+    /// `Mithril` certificates).
+    OuroborosEpoch,
 }
 
 impl AnchorFamily {
@@ -966,6 +980,7 @@ impl AnchorFamily {
             Self::CasperFfg => "casper-ffg",
             Self::Mysticeti => "mysticeti",
             Self::BitVm => "bitvm",
+            Self::OuroborosEpoch => "ouroboros-epoch",
         }
     }
 }
@@ -1005,6 +1020,10 @@ pub enum PinnedExternalAnchor {
     Mysticeti(crate::cross_domain::external::mysticeti_dag::PinnedMysticetiCommittee),
     /// `PoW` checkpoint, guest program and operator key for a `BitVM2` domain.
     BitVm(crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor),
+    /// One epoch's registered stake distribution for an `Ouroboros Praos`
+    /// domain. Keyed by network and epoch: a late certificate of an earlier
+    /// epoch is checked against that epoch's signers, not the newest ones.
+    OuroborosEpoch(crate::cross_domain::external::ouroboros_mithril::EpochStake),
 }
 
 impl PinnedExternalAnchor {
@@ -1025,6 +1044,7 @@ impl PinnedExternalAnchor {
             Self::CasperFfg(_) => AnchorFamily::CasperFfg,
             Self::Mysticeti(_) => AnchorFamily::Mysticeti,
             Self::BitVm(_) => AnchorFamily::BitVm,
+            Self::OuroborosEpoch(_) => AnchorFamily::OuroborosEpoch,
         }
     }
 
@@ -1151,6 +1171,11 @@ impl PinnedExternalAnchor {
             }
             Self::BitVm(anchor) => {
                 anchor.validate().map_err(|e| e.to_string())?;
+            }
+            Self::OuroborosEpoch(stake) => {
+                // An epoch with no signers, or whose stake sums to zero, has
+                // no threshold a certificate could clear.
+                stake.validate().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1950,6 +1975,61 @@ impl IntakeState {
         self.pinned_ghostdag_anchors.insert(network.into(), anchor);
     }
 
+    /// Installs the stake distribution of `stake.epoch` for `network` only if
+    /// it can certify anything and does not move the network's epochs back.
+    ///
+    /// # Errors
+    ///
+    /// The named defect.
+    fn install_ouroboros_epoch(
+        &mut self,
+        network: &str,
+        stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
+    ) -> Result<(), String> {
+        PinnedExternalAnchor::OuroborosEpoch(stake.clone()).validate()?;
+        // Epochs move forward. Pinning an older epoch than the newest one
+        // would rewrite a distribution certificates were already checked
+        // against while the vote's own readback named another epoch.
+        if let Some(newest) = self
+            .pinned_ouroboros_epochs
+            .get(network)
+            .and_then(|epochs| epochs.keys().next_back())
+        {
+            if stake.epoch < *newest {
+                return Err(format!(
+                    "epoch {} is older than the newest pinned epoch {newest}",
+                    stake.epoch
+                ));
+            }
+        }
+        self.pin_ouroboros_epoch(network, stake);
+        Ok(())
+    }
+
+    /// Installs the `Ouroboros Praos` stake distribution of `stake.epoch` for
+    /// `network`. WIRING: genesis/test initializer; the production door is
+    /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
+    pub fn pin_ouroboros_epoch(
+        &mut self,
+        network: impl Into<String>,
+        stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
+    ) {
+        self.pinned_ouroboros_epochs
+            .entry(network.into())
+            .or_default()
+            .insert(stake.epoch, stake);
+    }
+
+    /// The pinned stake distribution of `network`'s `epoch`, if one is.
+    #[must_use]
+    pub fn pinned_ouroboros_epoch(
+        &self,
+        network: &str,
+        epoch: u64,
+    ) -> Option<&crate::cross_domain::external::ouroboros_mithril::EpochStake> {
+        self.pinned_ouroboros_epochs.get(network)?.get(&epoch)
+    }
+
     /// Installs the GHOSTDAG pin for `network` only if it is a real trust root.
     ///
     /// The raw setter above takes whatever it is given; this is the checked
@@ -2049,6 +2129,15 @@ impl IntakeState {
                         network,
                         %err,
                         "refused to install malformed GHOSTDAG anchor pin"
+                    );
+                }
+            }
+            PinnedExternalAnchor::OuroborosEpoch(stake) => {
+                if let Err(err) = self.install_ouroboros_epoch(network, stake) {
+                    tracing::error!(
+                        network,
+                        %err,
+                        "refused to install Ouroboros epoch stake pin"
                     );
                 }
             }
@@ -2178,6 +2267,17 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::BitVm),
+            // A Cardano slot is keyed by epoch as well as network: the anchor a
+            // network-keyed lookup names is the newest pinned epoch, which is
+            // what the next vote must name as the one it expected and what a
+            // new certificate answers to. An older certificate is checked
+            // with the exact `pinned_ouroboros_epoch`.
+            AnchorFamily::OuroborosEpoch => self
+                .pinned_ouroboros_epochs
+                .get(network)
+                .and_then(|epochs| epochs.values().next_back())
+                .cloned()
+                .map(PinnedExternalAnchor::OuroborosEpoch),
         }
     }
 
@@ -2403,6 +2503,23 @@ impl IntakeState {
                 return Err(IntakeError::CommitteeNotPinned);
             };
             if committee.as_ref() != Some(installed) {
+                return Err(IntakeError::CommitteeNotPinned);
+            }
+        }
+        // A Cardano spec carries its epochs' stake tables inline, and each one
+        // must be the table governance pinned for that network and epoch: a
+        // registrant that brought its own table would be choosing the quorum
+        // its own Mithril certificates have to clear.
+        if let AdapterSpec::OuroborosMithril {
+            network,
+            pinned: Some(pin),
+        } = &spec
+        {
+            let all_installed = pin
+                .epochs
+                .iter()
+                .all(|stake| self.pinned_ouroboros_epoch(network, stake.epoch) == Some(stake));
+            if !all_installed {
                 return Err(IntakeError::CommitteeNotPinned);
             }
         }
@@ -5882,6 +5999,20 @@ mod tests {
         );
         let bytes = bincode::serialize(&bitvm).expect("encode anchor");
         assert_eq!(bytes[..4], 12u32.to_le_bytes());
+
+        assert_eq!(
+            bincode::serialize(&AnchorFamily::OuroborosEpoch).expect("encode family"),
+            13u32.to_le_bytes().to_vec(),
+            "the Cardano epoch family is appended after BitVM"
+        );
+        let cardano = PinnedExternalAnchor::OuroborosEpoch(
+            crate::cross_domain::external::ouroboros_mithril::EpochStake {
+                epoch: 1,
+                signers: Vec::new(),
+            },
+        );
+        let bytes = bincode::serialize(&cardano).expect("encode anchor");
+        assert_eq!(bytes[..4], 13u32.to_le_bytes());
     }
 
     #[test]
@@ -7791,6 +7922,17 @@ mod tests {
         for spec in variant_table::inline_pinned_family_specs() {
             let name = spec.network().to_string();
             let mut state = IntakeState::new();
+            // The Cardano family's inline tables must also be the ones
+            // governance installed.
+            if let AdapterSpec::OuroborosMithril {
+                network,
+                pinned: Some(pin),
+            } = &spec
+            {
+                for stake in &pin.epochs {
+                    state.pin_ouroboros_epoch(network.clone(), stake.clone());
+                }
+            }
             let economics = IntakeState::conservative_economics(1_000_000);
             let versions = versions_for(&spec);
             let golden = golden_for(&spec);
@@ -7864,5 +8006,192 @@ mod tests {
             families.len() + disabled.len(),
             variant_table::VARIANT_NAMES.len()
         );
+    }
+
+    /// The executor installs a `PinExternalAnchor` vote with
+    /// `install_pinned_anchor` and registration reads the pin back by family.
+    /// A family whose anchor lands in a map no reader looks at would leave its
+    /// door closed on a chain that voted the pin through, while the vote still
+    /// looked accepted. The disabled HoneyBadgerBFT profile is the opposite
+    /// case: its vote installs nothing.
+    #[test]
+    fn a_governance_vote_installs_each_proof_of_work_anchor_under_its_own_key() {
+        let (nipopow, _, nipopow_golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        let (ghostdag, _, ghostdag_golden) =
+            crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
+
+        let mut intake = IntakeState::new();
+        let cases = [
+            (
+                AnchorFamily::PoWSuccinct,
+                nipopow_golden.network.clone(),
+                PinnedExternalAnchor::Nipopow(nipopow),
+            ),
+            (
+                AnchorFamily::Ghostdag,
+                ghostdag_golden.network.clone(),
+                PinnedExternalAnchor::Ghostdag(ghostdag),
+            ),
+        ];
+        for (family, network, anchor) in cases {
+            assert_eq!(intake.pinned_anchor(family, &network), None);
+            let digest = anchor.digest().expect("digest");
+            intake.install_pinned_anchor(&network, anchor.clone());
+            assert_eq!(
+                intake.pinned_anchor(family, &network),
+                Some(anchor),
+                "the {} vote must reach the family-keyed readback",
+                family.as_str()
+            );
+            assert_eq!(
+                intake.pinned_anchor_digest(family, &network),
+                Ok(Some(digest)),
+                "the {} digest is what a retargeting vote binds",
+                family.as_str()
+            );
+        }
+        assert_eq!(intake.pinned_nipopow_genesis.len(), 1);
+        assert_eq!(intake.pinned_ghostdag_anchors.len(), 1);
+        assert!(intake.pinned_bitcoin_anchors.is_empty());
+
+        let honeybadger = PinnedExternalAnchor::HoneyBadger(
+            crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee {
+                network_id: "hbbft-test".into(),
+                genesis_hash: [1; 32],
+                committee_epoch: 1,
+                min_acs_epoch: 1,
+                validators: vec![
+                    crate::cross_domain::external::honeybadger_bft::HoneyBadgerValidator {
+                        validator_id: [2; 32],
+                        weight: 1,
+                    },
+                ],
+            },
+        );
+        assert!(honeybadger.validate().is_err());
+        intake.install_pinned_anchor("hbbft-test", honeybadger);
+        assert!(intake.pinned_honeybadger_committees.is_empty());
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::HoneyBadger, "hbbft-test"),
+            None
+        );
+    }
+
+    fn cardano_request(
+        pin: crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs,
+    ) -> RegistrationRequest {
+        let golden = crate::cross_domain::external::ouroboros_mithril::tests::golden_evidence();
+        let economics = IntakeState::conservative_economics(1_000);
+        let mut policy = VerificationPolicy::strict(0);
+        policy.require_slashable = false;
+        RegistrationRequest {
+            versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+            spec: AdapterSpec::OuroborosMithril {
+                network: golden.network.clone(),
+                pinned: Some(pin),
+            },
+            policy,
+            economics,
+            bond_atoms: economics.required_bond_atoms(),
+            poster: addr(9),
+            golden,
+        }
+    }
+
+    #[test]
+    fn a_cardano_registration_carries_only_epochs_governance_pinned() {
+        use crate::cross_domain::external::ouroboros_mithril::tests::{
+            stake_distribution, CHAIN_ID, EPOCH, NETWORK,
+        };
+        use crate::cross_domain::external::ouroboros_mithril::{EpochStake, PinnedPraosEpochs};
+
+        let stake = stake_distribution(EPOCH);
+        let pin = |epochs: Vec<EpochStake>| PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs,
+        };
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+
+        // Nothing pinned: the spec's own table certifies nothing.
+        assert_eq!(
+            intake
+                .register_domain(cardano_request(pin(vec![stake.clone()])), None)
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+
+        // A table with no signers, or with no stake, is not installed.
+        let empty = EpochStake {
+            epoch: EPOCH,
+            signers: Vec::new(),
+        };
+        assert!(PinnedExternalAnchor::OuroborosEpoch(empty.clone())
+            .validate()
+            .is_err_and(|e| e.contains("no signers")));
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(empty));
+        let mut broke = stake.clone();
+        for signer in &mut broke.signers {
+            signer.stake = 0;
+        }
+        assert!(PinnedExternalAnchor::OuroborosEpoch(broke.clone())
+            .validate()
+            .is_err_and(|e| e.contains("no stake")));
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(broke));
+        assert!(intake.pinned_ouroboros_epochs.is_empty());
+
+        // The vote installs the epoch; a spec that inflates one signer's stake,
+        // or that adds an epoch nobody pinned, is still refused.
+        intake.install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(stake.clone()));
+        let mut inflated = stake.clone();
+        inflated.signers[0].stake *= 2;
+        assert_eq!(
+            intake
+                .register_domain(cardano_request(pin(vec![inflated])), None)
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+        assert_eq!(
+            intake
+                .register_domain(
+                    cardano_request(pin(vec![stake.clone(), stake_distribution(EPOCH + 1)])),
+                    None
+                )
+                .unwrap_err(),
+            IntakeError::CommitteeNotPinned
+        );
+
+        // The genuine table admits.
+        intake
+            .register_domain(cardano_request(pin(vec![stake.clone()])), None)
+            .expect("the pinned epoch admits");
+
+        // The lookup is exact by epoch, the family view names the newest
+        // epoch, and an older epoch cannot be pinned behind it.
+        intake.install_pinned_anchor(
+            NETWORK,
+            PinnedExternalAnchor::OuroborosEpoch(stake_distribution(EPOCH + 1)),
+        );
+        assert_eq!(intake.pinned_ouroboros_epoch(NETWORK, EPOCH), Some(&stake));
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::OuroborosEpoch, NETWORK),
+            Some(PinnedExternalAnchor::OuroborosEpoch(stake_distribution(
+                EPOCH + 1
+            )))
+        );
+        intake.install_pinned_anchor(
+            NETWORK,
+            PinnedExternalAnchor::OuroborosEpoch(stake_distribution(EPOCH - 1)),
+        );
+        assert!(intake.pinned_ouroboros_epoch(NETWORK, EPOCH - 1).is_none());
+
+        // The governance door and the genesis initializer write the same map.
+        let mut governed = IntakeState::new();
+        governed
+            .install_pinned_anchor(NETWORK, PinnedExternalAnchor::OuroborosEpoch(stake.clone()));
+        let mut genesis = IntakeState::new();
+        genesis.pin_ouroboros_epoch(NETWORK, stake);
+        assert_eq!(governed.state_digest(), genesis.state_digest());
     }
 }
