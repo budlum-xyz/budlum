@@ -306,11 +306,15 @@ impl LdfParams {
 
     /// Whether `height` is the last checkpoint block of its epoch, the block
     /// that carries the next epoch's set commitments.
+    ///
+    /// `height` comes from a header, so it can be any `u64`: the sum with
+    /// the checkpoint interval is taken in `u128`, where it cannot wrap.
     #[must_use]
     pub const fn is_epoch_last_checkpoint(&self, height: u64) -> bool {
         let e = self.epoch_blocks();
         e > 0
-            && (height + self.checkpoint_blocks) % e < self.checkpoint_blocks
+            && (height as u128 + self.checkpoint_blocks as u128) % (e as u128)
+                < self.checkpoint_blocks as u128
             && self.is_checkpoint(height)
     }
 }
@@ -328,6 +332,37 @@ mod tests {
         assert_eq!(t.deep_lock_interval % t.epoch_blocks(), 0);
         assert_eq!(m.deep_lock_interval % m.epoch_blocks(), 0);
         assert_eq!(t.deep_lock_interval % t.checkpoint_blocks, 0);
+    }
+
+    /// A header's height is the sender's number. The last checkpoint of an
+    /// epoch is the one `epoch - checkpoint` blocks into it; that reading must
+    /// hold at the top of the height range too, where `height + checkpoint`
+    /// no longer fits in a `u64`.
+    #[test]
+    fn the_epoch_last_checkpoint_reads_a_height_at_the_top_of_the_range() {
+        for p in [LdfParams::testnet(), LdfParams::mainnet()] {
+            let (cb, e) = (p.checkpoint_blocks, p.epoch_blocks());
+            assert_eq!(e % cb, 0, "an epoch holds whole checkpoint windows");
+            assert!(p.is_epoch_last_checkpoint(e - cb));
+            assert!(!p.is_epoch_last_checkpoint(e));
+            let top = u64::MAX - u64::MAX % cb;
+            let mut checkpoints = 0;
+            for height in (top - 2 * e..=top).step_by(usize::try_from(cb).expect("small")) {
+                checkpoints += 1;
+                assert_eq!(
+                    p.is_epoch_last_checkpoint(height),
+                    height % e == e - cb,
+                    "height {height}"
+                );
+            }
+            assert!(checkpoints > 2);
+            for height in [u64::MAX, u64::MAX - 1] {
+                assert_eq!(
+                    p.is_epoch_last_checkpoint(height),
+                    p.is_checkpoint(height) && height % e == e - cb
+                );
+            }
+        }
     }
 
     #[test]
