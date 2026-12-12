@@ -115,11 +115,45 @@ pub fn encode_plutus_blob(prog: &PlutusValidatorProgram) -> Result<Vec<u8>, EeRe
     Ok(out)
 }
 
-/// Decodes and validates a [`PlutusValidatorProgram`] from `bytes`.
-///
-/// # Errors
-///
-/// Returns [`EeRefusal`] on header, size, or AST encoding violation.
+/// Whether the validator AST stays within the depth bound and has no more
+/// nodes than the evaluator would ever be allowed to step through.
+fn validate_uplc_term(term: &UplcTerm, depth: usize, nodes: &mut usize) -> bool {
+    if depth > MAX_UPLC_DEPTH {
+        return false;
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_UPLC_STEPS {
+        return false;
+    }
+    match term {
+        UplcTerm::ConstInt(_)
+        | UplcTerm::DatumInt
+        | UplcTerm::RedeemerInt
+        | UplcTerm::RedeemerBytes
+        | UplcTerm::CtxHeight
+        | UplcTerm::Signatory
+        | UplcTerm::Owner
+        | UplcTerm::Error => true,
+        UplcTerm::ConstBytes(b) => b.len() <= MAX_PLUTUS_SCRIPT_BYTES,
+        UplcTerm::Sha256(inner) | UplcTerm::TraceUnit(inner) => {
+            validate_uplc_term(inner, depth + 1, nodes)
+        }
+        UplcTerm::Add(a, b) | UplcTerm::EqualsInt(a, b) | UplcTerm::EqualsBytes(a, b) => {
+            validate_uplc_term(a, depth + 1, nodes) && validate_uplc_term(b, depth + 1, nodes)
+        }
+        UplcTerm::IfThenElse {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            validate_uplc_term(cond, depth + 1, nodes)
+                && validate_uplc_term(then_branch, depth + 1, nodes)
+                && validate_uplc_term(else_branch, depth + 1, nodes)
+        }
+    }
+}
+
+/// Refuse a validator AST nested deeper than [`MAX_UPLC_DEPTH`].
 fn check_uplc_depth(term: &UplcTerm, depth: usize) -> Result<(), EeRefusal> {
     if depth > MAX_UPLC_DEPTH {
         return Err(EeRefusal {
@@ -155,6 +189,11 @@ fn check_uplc_depth(term: &UplcTerm, depth: usize) -> Result<(), EeRefusal> {
     }
 }
 
+/// Decodes and validates a [`PlutusValidatorProgram`] from `bytes`.
+///
+/// # Errors
+///
+/// Returns [`EeRefusal`] on header, size, or AST encoding violation.
 pub fn decode_plutus_blob(bytes: &[u8]) -> Result<PlutusValidatorProgram, EeRefusal> {
     if bytes.len() > MAX_PLUTUS_SCRIPT_BYTES {
         return Err(EeRefusal {
@@ -180,6 +219,13 @@ pub fn decode_plutus_blob(bytes: &[u8]) -> Result<PlutusValidatorProgram, EeRefu
         });
     }
     check_uplc_depth(&prog.validator, 0)?;
+    let mut nodes = 0usize;
+    if !validate_uplc_term(&prog.validator, 0, &mut nodes) {
+        return Err(EeRefusal {
+            code: RefusalCode::InvalidCode,
+            message: String::from("UPLC validator AST exceeds its size bound"),
+        });
+    }
     Ok(prog)
 }
 
@@ -1394,6 +1440,35 @@ mod tests {
             low_sha.status,
             OutcomeStatus::OutOfGas,
             "UplcTerm::Sha256 must meter input byte words instead of a flat 200 BGU fee"
+        );
+    }
+
+    #[test]
+    fn plutus_blob_rejects_empty_version_and_excessive_ast_depth() {
+        let empty_ver = encode_plutus_blob(&PlutusValidatorProgram {
+            uplc_version: String::new(),
+            initial_datum_int: 0,
+            validator: UplcTerm::ConstInt(1),
+        })
+        .unwrap();
+        assert!(
+            decode_plutus_blob(&empty_ver).is_err(),
+            "empty uplc_version must be refused"
+        );
+
+        let mut deep = UplcTerm::ConstBytes(vec![1]);
+        for _ in 0..80 {
+            deep = UplcTerm::Sha256(Box::new(deep));
+        }
+        let deep_blob = encode_plutus_blob(&PlutusValidatorProgram {
+            uplc_version: "1.1.0".into(),
+            initial_datum_int: 0,
+            validator: deep,
+        })
+        .unwrap();
+        assert!(
+            decode_plutus_blob(&deep_blob).is_err(),
+            "UPLC AST deeper than MAX_UPLC_DEPTH must be refused"
         );
     }
 }
