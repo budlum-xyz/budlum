@@ -567,6 +567,17 @@ impl ExecutionEnvironment for UtxoScriptWorker {
                 gas_used,
             });
         };
+        let load_gas = u64::try_from(blob.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(25);
+        gas_used = gas_used.saturating_add(load_gas);
+        if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            });
+        }
         let Ok(lock) = decode_utxo_script(&blob) else {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -1285,5 +1296,111 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert_eq!(ok.gas_used, expected_gas);
+    }
+
+    #[test]
+    fn utxo_call_meters_multisig_ecdsa_keys_and_script_reload_bytes() {
+        use k256::ecdsa::SigningKey;
+
+        let mut pubkeys = Vec::new();
+        for idx in 1u8..=8 {
+            let mut sk_bytes = [0u8; 32];
+            sk_bytes[31] = idx;
+            let Ok(sk) = SigningKey::from_bytes((&sk_bytes).into()) else {
+                panic!("signing key");
+            };
+            pubkeys.push(
+                sk.verifying_key()
+                    .to_encoded_point(true)
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        let lock = UtxoLockScript {
+            witness_ops: Vec::new(),
+            lock_ops: vec![ScriptOp::OpCheckMultiSigHash {
+                threshold: 1,
+                pubkeys,
+            }],
+            value_atoms: 100,
+        };
+        let Ok(blob) = encode_utxo_script(&lock) else {
+            panic!("encode");
+        };
+        let mut worker = UtxoScriptWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::UTXO, vec![0x91; 32]) else {
+            panic!("caller");
+        };
+        let Ok(dep) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob.clone(),
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x81; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::UTXO, dep.output) else {
+            panic!("target");
+        };
+        let Ok(witness) = serde_json::to_vec(&UtxoSpendWitness {
+            unlock_ops: vec![ScriptOp::PushBytes(vec![0x11; 64])],
+            recipient: [0x22; 32],
+        }) else {
+            panic!("witness");
+        };
+        let reload_only = 1_000 + (blob.len() as u64) * 25;
+        let Ok(low_reload) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: caller.clone(),
+                target: target.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: witness.clone(),
+                gas_limit: reload_only - 1,
+                depth: 0,
+                tx_hash: [0x82; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low reload");
+        };
+        assert_eq!(
+            low_reload.status,
+            OutcomeStatus::OutOfGas,
+            "UTXO Call must meter stored locking script reload bytes"
+        );
+
+        let Ok(low_ecdsa) = worker.execute(
+            &ctx(1),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: witness,
+                gas_limit: reload_only + 5_000,
+                depth: 0,
+                tx_hash: [0x83; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low ecdsa");
+        };
+        assert_eq!(
+            low_ecdsa.status,
+            OutcomeStatus::OutOfGas,
+            "OpCheckMultiSigHash must meter per-pubkey secp256k1 decompression/verification gas"
+        );
     }
 }

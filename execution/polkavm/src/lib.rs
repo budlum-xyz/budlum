@@ -482,6 +482,13 @@ impl ExecutionEnvironment for PolkaVmWorker {
             let Ok(Some(blob)) = host.read(&ns, &code_key(&target32)) else {
                 return Ok(ee_reverted(b"PolkaVM contract missing".to_vec(), gas_used));
             };
+            let load_gas = u64::try_from(blob.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(load_gas);
+            if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+                return Ok(ee_out_of_gas(call.gas_limit));
+            }
             let Ok(prog) = decode_polkavm_blob(&blob) else {
                 return Ok(ee_reverted(b"corrupt PolkaVM blob".to_vec(), gas_used));
             };
@@ -1107,5 +1114,67 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert!(ok.gas_used >= expected_base);
+    }
+
+    #[test]
+    fn polkavm_call_meters_loaded_blob_bytes() {
+        let mut worker = PolkaVmWorker::with_activation_height(Some(0));
+        let prog = PolkaVmProgram {
+            constructor: Vec::new(),
+            dispatches: vec![PolkaVmDispatch {
+                selector: [1, 2, 3, 4],
+                insns: vec![PolkaVmInsn::LoadImm { rd: 0, imm: 7 }; 40],
+            }],
+        };
+        let Ok(blob) = encode_polkavm_blob(&prog) else {
+            panic!("blob");
+        };
+        let expected_load = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::POLKAVM, vec![0x88; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(dep) = worker.execute(
+            &ctx_open(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xD1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::POLKAVM, dep.output) else {
+            panic!("target");
+        };
+
+        let Ok(low_call) = worker.execute(
+            &ctx_open(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: BudAmount(0),
+                input: vec![1, 2, 3, 4],
+                gas_limit: expected_load - 1,
+                depth: 0,
+                tx_hash: [0xD2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low call");
+        };
+        assert_eq!(
+            low_call.status,
+            OutcomeStatus::OutOfGas,
+            "PolkaVM Call must meter stored contract reload bytes"
+        );
     }
 }

@@ -434,6 +434,17 @@ impl ExecutionEnvironment for TvmWorker {
                     gas_used,
                 });
             };
+            let publish_gas = u64::try_from(call.input.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(publish_gas);
+            if gas_used > call.gas_limit || host.charge(publish_gas).is_err() {
+                return Ok(EeOutcome {
+                    status: OutcomeStatus::OutOfGas,
+                    output: Vec::new(),
+                    gas_used: call.gas_limit,
+                });
+            }
             let addr = derive_tvm_addr(&call.caller.id, &call.tx_hash);
             match host.read(&ns, &code_key(&addr)) {
                 Ok(Some(_)) => {
@@ -534,6 +545,17 @@ impl ExecutionEnvironment for TvmWorker {
                     gas_used,
                 });
             };
+            let load_gas = u64::try_from(blob.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(25);
+            gas_used = gas_used.saturating_add(load_gas);
+            if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+                return Ok(EeOutcome {
+                    status: OutcomeStatus::OutOfGas,
+                    output: Vec::new(),
+                    gas_used: call.gas_limit,
+                });
+            }
             let Ok(contract) = decode_tvm_blob(&blob) else {
                 return Ok(EeOutcome {
                     status: OutcomeStatus::Revert,
@@ -1093,6 +1115,96 @@ mod tests {
             dep_res.status,
             OutcomeStatus::Revert,
             "TVM Deploy must fail closed on code: host.read error"
+        );
+    }
+
+    #[test]
+    fn tvm_deploy_and_call_meter_per_byte_blob_bytes() {
+        let mut worker = TvmWorker::with_activation_height(Some(0));
+        let contract = TvmContract {
+            init: vec![TvmInsn::PushInt(7); 80],
+            handlers: vec![TvmMethod {
+                op: 1,
+                body: vec![TvmInsn::PushInt(9), TvmInsn::AcceptRetTop],
+            }],
+        };
+        let Ok(blob) = encode_tvm_blob(&contract) else {
+            panic!("encode tvm");
+        };
+        let expected_base = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::TVM, vec![0xA7; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+
+        let Ok(low_deploy) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob.clone(),
+                gas_limit: expected_base - 1,
+                depth: 0,
+                tx_hash: [0xE1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low deploy");
+        };
+        assert_eq!(
+            low_deploy.status,
+            OutcomeStatus::OutOfGas,
+            "TVM Deploy must charge per-byte publication gas"
+        );
+
+        let Ok(dep_ok) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob,
+                gas_limit: expected_base + 50_000,
+                depth: 0,
+                tx_hash: [0xE2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy ok");
+        };
+        assert_eq!(dep_ok.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::TVM, dep_ok.output) else {
+            panic!("target");
+        };
+        let Ok(msg) = serde_json::to_vec(&TvmInternalMsg {
+            op: 1,
+            args: Vec::new(),
+        }) else {
+            panic!("msg");
+        };
+        let Ok(low_call) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: msg,
+                gas_limit: expected_base - 1,
+                depth: 0,
+                tx_hash: [0xE3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low call");
+        };
+        assert_eq!(
+            low_call.status,
+            OutcomeStatus::OutOfGas,
+            "TVM Call must meter stored contract reload bytes"
         );
     }
 }

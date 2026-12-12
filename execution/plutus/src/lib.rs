@@ -514,6 +514,17 @@ impl ExecutionEnvironment for PlutusWorker {
                 gas_used,
             });
         };
+        let load_gas = u64::try_from(blob.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(25);
+        gas_used = gas_used.saturating_add(load_gas);
+        if gas_used > call.gas_limit || host.charge(load_gas).is_err() {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            });
+        }
         let Ok(prog) = decode_plutus_blob(&blob) else {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -1286,5 +1297,103 @@ mod tests {
         };
         assert_eq!(ok.status, OutcomeStatus::Success);
         assert_eq!(ok.gas_used, expected_gas);
+    }
+
+    #[test]
+    fn plutus_call_meters_loaded_script_bytes_and_sha256_payload_words() {
+        let mut worker = PlutusWorker::with_activation_height(Some(0));
+        let prog = PlutusValidatorProgram {
+            uplc_version: String::from("1.1.0"),
+            initial_datum_int: 1,
+            validator: UplcTerm::TraceUnit(Box::new(UplcTerm::Sha256(Box::new(
+                UplcTerm::RedeemerBytes,
+            )))),
+        };
+        let Ok(blob) = encode_plutus_blob(&prog) else {
+            panic!("blob");
+        };
+        let expected_load = 1_000 + (blob.len() as u64) * 25;
+        let Ok(alice) = EeIdentity::new(EeId::PLUTUS, vec![0xAA; 32]) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(10_000_000);
+        let Ok(dep) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: blob,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xE1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(target) = EeIdentity::new(EeId::PLUTUS, dep.output) else {
+            panic!("target");
+        };
+
+        let Ok(tiny_spend) = serde_json::to_vec(&PlutusSpendInput {
+            new_datum_int: None,
+            redeemer_int: 0,
+            redeemer_bytes: vec![1, 2, 3],
+        }) else {
+            panic!("tiny spend");
+        };
+        let Ok(low_load) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice.clone(),
+                target: target.clone(),
+                value: budlum_uel_abi::BudAmount(0),
+                input: tiny_spend,
+                gas_limit: expected_load - 1,
+                depth: 0,
+                tx_hash: [0xE2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low load");
+        };
+        assert_eq!(
+            low_load.status,
+            OutcomeStatus::OutOfGas,
+            "Plutus Call must meter stored validator reload bytes"
+        );
+
+        let Ok(big_sha_spend) = serde_json::to_vec(&PlutusSpendInput {
+            new_datum_int: None,
+            redeemer_int: 0,
+            redeemer_bytes: vec![0x5A; 65_536],
+        }) else {
+            panic!("big sha");
+        };
+        let Ok(low_sha) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target,
+                value: budlum_uel_abi::BudAmount(0),
+                input: big_sha_spend,
+                gas_limit: expected_load + 2_000,
+                depth: 0,
+                tx_hash: [0xE3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("low sha");
+        };
+        assert_eq!(
+            low_sha.status,
+            OutcomeStatus::OutOfGas,
+            "UplcTerm::Sha256 must meter input byte words instead of a flat 200 BGU fee"
+        );
     }
 }
