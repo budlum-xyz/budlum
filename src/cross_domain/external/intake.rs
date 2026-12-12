@@ -891,6 +891,16 @@ pub enum AnchorFamily {
     Ghostdag,
     /// Leaderless asynchronous BFT (`HoneyBadgerBFT`) epoch committee.
     HoneyBadger,
+    /// Chained `HotStuff` BFT epoch validator set.
+    HotStuff,
+    /// Stake-weighted `Bullshark` round-DAG BFT committee.
+    Dag,
+    /// Two-epoch `Casper-FFG` checkpoint validator set.
+    CasperFfg,
+    /// Uncertified three-round `Mysticeti` DAG-BFT committee.
+    Mysticeti,
+    /// `BitVM2` `PoW` checkpoint, guest program and operator key.
+    BitVm,
 }
 
 impl AnchorFamily {
@@ -906,6 +916,11 @@ impl AnchorFamily {
             Self::PoWSuccinct => "pow-succinct",
             Self::Ghostdag => "ghostdag",
             Self::HoneyBadger => "honeybadger",
+            Self::HotStuff => "hotstuff",
+            Self::Dag => "dag",
+            Self::CasperFfg => "casper-ffg",
+            Self::Mysticeti => "mysticeti",
+            Self::BitVm => "bitvm",
         }
     }
 }
@@ -935,6 +950,16 @@ pub enum PinnedExternalAnchor {
     Ghostdag(crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor),
     /// Epoch committee for a leaderless asynchronous `HoneyBadgerBFT` domain.
     HoneyBadger(crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee),
+    /// Epoch validator set for a chained `HotStuff` domain.
+    HotStuff(crate::cross_domain::external::hotstuff::PinnedHotStuffCommittee),
+    /// Round-DAG committee for a `Bullshark` domain.
+    Dag(crate::cross_domain::external::dag_bft::PinnedDagCommittee),
+    /// Epoch validator set for a `Casper-FFG` checkpoint domain.
+    CasperFfg(crate::cross_domain::external::casper_ffg::PinnedFfgCommittee),
+    /// Epoch committee for a `Mysticeti` DAG domain.
+    Mysticeti(crate::cross_domain::external::mysticeti_dag::PinnedMysticetiCommittee),
+    /// `PoW` checkpoint, guest program and operator key for a `BitVM2` domain.
+    BitVm(crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor),
 }
 
 impl PinnedExternalAnchor {
@@ -950,6 +975,11 @@ impl PinnedExternalAnchor {
             Self::Nipopow(_) => AnchorFamily::PoWSuccinct,
             Self::Ghostdag(_) => AnchorFamily::Ghostdag,
             Self::HoneyBadger(_) => AnchorFamily::HoneyBadger,
+            Self::HotStuff(_) => AnchorFamily::HotStuff,
+            Self::Dag(_) => AnchorFamily::Dag,
+            Self::CasperFfg(_) => AnchorFamily::CasperFfg,
+            Self::Mysticeti(_) => AnchorFamily::Mysticeti,
+            Self::BitVm(_) => AnchorFamily::BitVm,
         }
     }
 
@@ -1055,6 +1085,27 @@ impl PinnedExternalAnchor {
                 // the wrong length, zero weight). A pin that does not validate
                 // cannot certify a single epoch.
                 committee.validate().map_err(|e| e.to_string())?;
+            }
+            // The five committee and covenant families below each own the
+            // validator their adapter runs before every verification; a pin
+            // that fails it could never certify anything, so it is refused
+            // at proposal time with that validator's message.
+            Self::HotStuff(committee) => {
+                crate::cross_domain::external::hotstuff::validate_pinned_committee(committee)
+                    .map_err(|e| e.to_string())?;
+            }
+            Self::Dag(committee) => {
+                crate::cross_domain::external::dag_bft::validate_pinned_committee(committee)
+                    .map_err(|e| e.to_string())?;
+            }
+            Self::CasperFfg(committee) => {
+                committee.validate().map_err(|e| e.to_string())?;
+            }
+            Self::Mysticeti(committee) => {
+                committee.validate().map_err(|e| e.to_string())?;
+            }
+            Self::BitVm(anchor) => {
+                anchor.validate().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1860,9 +1911,8 @@ impl IntakeState {
     /// execution is the only production caller. The four `pin_*` helpers above
     /// remain the genesis/test initializers; anything that can be reached from
     /// an operator RPC or a node-local flag would fork the chain, because these
-    /// maps are inside `state_digest`. (`HotStuff` and DAG-BFT committees are not
-    /// yet part of `PinnedExternalAnchor`/`AnchorFamily`; they stay genesis/test
-    /// -only until their own governance door is added.)
+    /// maps are inside `state_digest`. Every committee, checkpoint and covenant
+    /// anchor map that `register_domain` reads has a variant here.
     pub fn install_pinned_anchor(&mut self, network: &str, anchor: PinnedExternalAnchor) {
         match anchor {
             PinnedExternalAnchor::Ethereum(committee) => {
@@ -1913,6 +1963,42 @@ impl IntakeState {
                         %err,
                         "refused to install malformed HoneyBadgerBFT committee pin"
                     );
+                }
+            }
+            anchor @ (PinnedExternalAnchor::HotStuff(_)
+            | PinnedExternalAnchor::Dag(_)
+            | PinnedExternalAnchor::CasperFfg(_)
+            | PinnedExternalAnchor::Mysticeti(_)
+            | PinnedExternalAnchor::BitVm(_)) => {
+                // Defense in depth, as for the families above: a malformed
+                // pin never overwrites an installed root.
+                if let Err(err) = anchor.validate() {
+                    tracing::error!(
+                        network,
+                        family = anchor.family().as_str(),
+                        %err,
+                        "refused to install malformed external anchor pin"
+                    );
+                    return;
+                }
+                let network = network.to_string();
+                match anchor {
+                    PinnedExternalAnchor::HotStuff(committee) => {
+                        self.pinned_hotstuff_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::Dag(committee) => {
+                        self.pinned_dag_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::CasperFfg(committee) => {
+                        self.pinned_casper_ffg_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::Mysticeti(committee) => {
+                        self.pinned_mysticeti_committees.insert(network, committee);
+                    }
+                    PinnedExternalAnchor::BitVm(anchor) => {
+                        self.pinned_bitvm_anchors.insert(network, anchor);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1971,6 +2057,31 @@ impl IntakeState {
                 .get(network)
                 .cloned()
                 .map(PinnedExternalAnchor::HoneyBadger),
+            AnchorFamily::HotStuff => self
+                .pinned_hotstuff_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::HotStuff),
+            AnchorFamily::Dag => self
+                .pinned_dag_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::Dag),
+            AnchorFamily::CasperFfg => self
+                .pinned_casper_ffg_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::CasperFfg),
+            AnchorFamily::Mysticeti => self
+                .pinned_mysticeti_committees
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::Mysticeti),
+            AnchorFamily::BitVm => self
+                .pinned_bitvm_anchors
+                .get(network)
+                .cloned()
+                .map(PinnedExternalAnchor::BitVm),
         }
     }
 
@@ -5299,6 +5410,166 @@ mod tests {
             intake.state_digest().expect("digest"),
             other.state_digest().expect("digest")
         );
+    }
+
+    /// The committee, round-DAG, FFG, Mysticeti and BitVM anchor maps that
+    /// `register_domain` reads each have a governance door: a vote's
+    /// `PinnedExternalAnchor` installs into the map the registration checks,
+    /// reads back under its own family, and a malformed pin is refused at
+    /// proposal time and never overwrites an installed root.
+    #[test]
+    fn every_committee_anchor_map_has_a_governance_door() {
+        use crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor;
+        use crate::cross_domain::external::casper_ffg::{FfgValidator, PinnedFfgCommittee};
+        use crate::cross_domain::external::dag_bft::{DagBftValidator, PinnedDagCommittee};
+        use crate::cross_domain::external::hotstuff::{HotStuffValidator, PinnedHotStuffCommittee};
+        use crate::cross_domain::external::mysticeti_dag::{
+            MysticetiMember, PinnedMysticetiCommittee,
+        };
+
+        let key = crate::crypto::primitives::KeyPair::from_seed(&[0x5A; 32])
+            .expect("ed25519 key")
+            .public_key_bytes();
+        let anchors = [
+            PinnedExternalAnchor::HotStuff(PinnedHotStuffCommittee {
+                epoch: 7,
+                members: vec![HotStuffValidator {
+                    ed25519_pubkey: key,
+                    voting_weight: 10,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+            PinnedExternalAnchor::Dag(PinnedDagCommittee {
+                epoch: 7,
+                members: vec![DagBftValidator {
+                    ed25519_pubkey: key,
+                    voting_weight: 10,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+            PinnedExternalAnchor::CasperFfg(
+                PinnedFfgCommittee::new(
+                    10,
+                    vec![FfgValidator {
+                        pubkey: key,
+                        stake: 1_000,
+                        pq_pubkey: Vec::new(),
+                    }],
+                )
+                .expect("ffg committee"),
+            ),
+            PinnedExternalAnchor::Mysticeti(
+                PinnedMysticetiCommittee::new(
+                    3,
+                    vec![MysticetiMember {
+                        ed25519_pubkey: key,
+                        voting_weight: 500,
+                        pq_pubkey: Vec::new(),
+                    }],
+                )
+                .expect("mysticeti committee"),
+            ),
+            PinnedExternalAnchor::BitVm(PinnedBitVmAnchor {
+                height: 50,
+                block_hash: [0x12; 32],
+                bits: 0x207f_ffff,
+                program_hash: [0x77; 32],
+                min_pow_confirmations: 6,
+                challenge_blocks: 4,
+                operator_ed25519_pubkey: key,
+                operator_pq_pubkey: Vec::new(),
+            }),
+        ];
+        let expected_families = [
+            AnchorFamily::HotStuff,
+            AnchorFamily::Dag,
+            AnchorFamily::CasperFfg,
+            AnchorFamily::Mysticeti,
+            AnchorFamily::BitVm,
+        ];
+
+        let mut intake = IntakeState::new();
+        for (anchor, family) in anchors.iter().zip(expected_families) {
+            assert_eq!(anchor.family(), family);
+            anchor
+                .validate()
+                .unwrap_or_else(|e| panic!("{} pin must validate: {e}", family.as_str()));
+            assert_eq!(intake.pinned_anchor(family, "net"), None);
+            intake.install_pinned_anchor("net", anchor.clone());
+            assert_eq!(intake.pinned_anchor(family, "net").as_ref(), Some(anchor));
+            assert!(intake
+                .pinned_anchor_digest(family, "net")
+                .expect("digest")
+                .is_some());
+        }
+        assert_eq!(intake.pinned_hotstuff_committees.len(), 1);
+        assert_eq!(intake.pinned_dag_committees.len(), 1);
+        assert_eq!(intake.pinned_casper_ffg_committees.len(), 1);
+        assert_eq!(intake.pinned_mysticeti_committees.len(), 1);
+        assert_eq!(intake.pinned_bitvm_anchors.len(), 1);
+
+        // A zero-weight member is the shape of a committee, not one: refused
+        // at proposal time, and the install door keeps the installed root.
+        let PinnedExternalAnchor::HotStuff(mut bad_hotstuff) = anchors[0].clone() else {
+            unreachable!()
+        };
+        bad_hotstuff.members[0].voting_weight = 0;
+        let bad = PinnedExternalAnchor::HotStuff(bad_hotstuff);
+        assert!(bad.validate().is_err());
+        intake.install_pinned_anchor("net", bad);
+        assert_eq!(
+            intake.pinned_anchor(AnchorFamily::HotStuff, "net").as_ref(),
+            Some(&anchors[0])
+        );
+        let PinnedExternalAnchor::Dag(mut bad_dag) = anchors[1].clone() else {
+            unreachable!()
+        };
+        bad_dag.members.clear();
+        assert!(PinnedExternalAnchor::Dag(bad_dag).validate().is_err());
+        let PinnedExternalAnchor::BitVm(mut bad_bitvm) = anchors[4].clone() else {
+            unreachable!()
+        };
+        bad_bitvm.block_hash = [0u8; 32];
+        assert!(PinnedExternalAnchor::BitVm(bad_bitvm).validate().is_err());
+    }
+
+    /// The anchor a governance vote carries is persisted and signed through
+    /// bincode: the five committee families were appended after the eight
+    /// older ones, so their variant indices are 8..=12 in both enums.
+    #[test]
+    fn appended_anchor_families_keep_their_bincode_indices() {
+        let families = [
+            (AnchorFamily::Ethereum, 0u32),
+            (AnchorFamily::HoneyBadger, 7),
+            (AnchorFamily::HotStuff, 8),
+            (AnchorFamily::Dag, 9),
+            (AnchorFamily::CasperFfg, 10),
+            (AnchorFamily::Mysticeti, 11),
+            (AnchorFamily::BitVm, 12),
+        ];
+        for (family, index) in families {
+            let bytes = bincode::serialize(&family).expect("encode family");
+            assert_eq!(
+                bytes,
+                index.to_le_bytes().to_vec(),
+                "{} moved on the wire",
+                family.as_str()
+            );
+        }
+        let bitvm = PinnedExternalAnchor::BitVm(
+            crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor {
+                height: 1,
+                block_hash: [1; 32],
+                bits: 0x207f_ffff,
+                program_hash: [2; 32],
+                min_pow_confirmations: 1,
+                challenge_blocks: 1,
+                operator_ed25519_pubkey: [3; 32],
+                operator_pq_pubkey: Vec::new(),
+            },
+        );
+        let bytes = bincode::serialize(&bitvm).expect("encode anchor");
+        assert_eq!(bytes[..4], 12u32.to_le_bytes());
     }
 
     #[test]
