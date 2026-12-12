@@ -360,7 +360,7 @@ impl BlockList {
     /// Whether `name` is blocked.
     #[must_use]
     pub fn is_blocked(&self, name: &str) -> bool {
-        self.names.contains(&name.to_ascii_lowercase())
+        self.names.contains(&name.trim().to_ascii_lowercase())
     }
 
     /// How many names are blocked.
@@ -634,6 +634,23 @@ mod tests {
             assert!(
                 !csp_is_at_least_as_strict(bad, DEFAULT_CSP),
                 "loosening directive value must be refused: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_list_trims_lookup_whitespace_and_headers_strip_crlf() {
+        let list = BlockList::from_names(["blocked.bud".to_string()]);
+        assert!(
+            list.is_blocked("  BLOCKED.bud \t"),
+            "is_blocked must match trimmed case-folded names symmetrically with from_names"
+        );
+        let headers = content_headers_with_csp("text/html\r\nx-injected: 1", IMMUTABLE_CACHE, None);
+        for (name, value) in &headers {
+            assert!(
+                !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    && !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+                "emitted header must never contain CR/LF/NUL bytes: {name}: {value:?}"
             );
         }
     }
