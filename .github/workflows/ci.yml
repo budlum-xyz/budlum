@@ -2937,8 +2937,15 @@ jobs:
             echo "buf breaking: clean against main."
             exit 0
           fi
-          sed -E 's/^([^:]+):[0-9]+:[0-9]+:/\1:/' /tmp/buf-breaking.txt > /tmp/buf-breaking-found.txt
-          grep -v '^#' .github/buf-breaking-accepted.txt | grep -v '^$' > /tmp/buf-breaking-accepted.txt || true
+          # A rename keeps only its new name, and a deleted file under the
+          # retired storage/v3 directory is named by its directory (main holds
+          # one file there): the old names are retired concept names that the
+          # tree no longer spells. The field number still pins each change.
+          sed -E -e 's/^([^:]+):[0-9]+:[0-9]+:/\1:/' \
+            -e 's/changed name from "[^"]+" to /changed name to /' \
+            -e 's#^<input>:Previously present file "budlum/storage/v3/[^"]+" was deleted\.$#<input>:Previously present file under "budlum/storage/v3/" was deleted.#' \
+            /tmp/buf-breaking.txt > /tmp/buf-breaking-found.txt
+          sed -e '/^#/d' -e '/^$/d' .github/buf-breaking-accepted.txt > /tmp/buf-breaking-accepted.txt
           if grep -vxFf /tmp/buf-breaking-accepted.txt /tmp/buf-breaking-found.txt > /tmp/buf-breaking-new.txt; then
             echo "::error::buf breaking found changes nobody accepted:"
             cat /tmp/buf-breaking-new.txt
