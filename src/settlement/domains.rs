@@ -3997,12 +3997,13 @@ mod tests {
             .expect("commits");
         accept_verified_commitment(&mut state, committed.clone()).expect("accepted");
 
+        // Delivery is relayer-free: the carrier holds no registry role and no
+        // bond, and the proof alone decides.
         let relayer = Address::from([0x54; 32]);
-        let stake = state.registry.params().min_stake;
-        state
+        assert!(state
             .registry
-            .register(relayer, crate::registry::role::roles::RELAYER, stake, 0)
-            .unwrap();
+            .get(&relayer, crate::registry::role::roles::RELAYER)
+            .is_none());
         let delivery = |event: DomainEvent| {
             SettlementTx::DeliverMessage(Box::new(DeliverMessage {
                 domain_id: 101,
@@ -4023,6 +4024,48 @@ mod tests {
         assert!(
             execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event)).is_err(),
             "a message is delivered once"
+        );
+    }
+
+    /// Mandatory inclusion is checked where the domain block enters the hub:
+    /// a commitment whose block leaves out a message past its deadline is
+    /// refused before its proof is even read, and naming it lets the
+    /// commitment through to the proof check.
+    #[test]
+    fn a_domain_block_that_omits_a_due_message_is_refused() {
+        let mut state = AccountState::new();
+        let domain = pow(103);
+        state.add_balance(&operator(&domain), MIN_DOMAIN_OPERATOR_BOND + FEE);
+        execute_settlement_tx(
+            &mut state,
+            &ctx(operator(&domain)),
+            &SettlementTx::RegisterDomain(Box::new(domain.clone())),
+        )
+        .unwrap();
+        let due_id = [0x7D; 32];
+        state.settlement.delivery.enqueue(103, due_id, 1);
+        state.current_block_height = 1_000_000;
+
+        let mut committed = commitment(&domain, &block(1, &"00".repeat(32), 0x71), 0);
+        let submit = |committed: &DomainCommitment| {
+            SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
+                commitment: committed.clone(),
+                proof: FinalityProof::Raw(vec![0u8; 4]),
+            }))
+        };
+        let carrier = Address::from([0xCB; 32]);
+        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
+            .expect_err("a block that omits a due message is refused");
+        assert!(err.to_string().contains("overdue"), "got: {err}");
+
+        // Naming the message moves the refusal past the inclusion check:
+        // the raw proof is what refuses it now.
+        committed.delivered = vec![due_id];
+        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
+            .expect_err("a raw proof still refuses");
+        assert!(
+            !err.to_string().to_lowercase().contains("overdue"),
+            "got: {err}"
         );
     }
 
