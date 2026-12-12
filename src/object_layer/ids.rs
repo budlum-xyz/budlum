@@ -15,24 +15,19 @@
 //! `hash_fields_bytes` already length-prefixes every field. The explicit
 //! `len(..)` fields are kept anyway so the preimage is the formula above,
 //! field for field, and a second implementation can follow the text.
-//!
-//! WIRING: closed - SettlementTx::ObjectLayer and bud_getCharter /
-//! bud_getAssetClass / bud_getAsset RPC doors land in a subsequent step; until
-//! then the state is held by `SettlementRegistries::object_layer` and closed on
-//! the testnet by `ACTIVATION`.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const CLASS_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_CLASS_V1";
-pub const ASSET_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_ASSET_V1";
-pub const DEPENDENCY_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_DEP_V1";
-pub const HOME_IDENTITY_TAG: &[u8] = b"BDLM_HOME_IDENTITY_V1";
-pub const DEPARTURE_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_DEPARTURE_V1";
-pub const ARRIVAL_KEY_TAG: &[u8] = b"BDLM_OBJECT_LAYER_ARRIVAL_V1";
-pub const SCOPED_ARRIVAL_KEY_TAG: &[u8] = b"BDLM_OBJECT_LAYER_SCOPED_ARRIVAL_V1";
+const CLASS_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_CLASS_V1";
+const ASSET_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_ASSET_V1";
+const DEPENDENCY_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_DEP_V1";
+const HOME_IDENTITY_TAG: &[u8] = b"BDLM_HOME_IDENTITY_V1";
+const DEPARTURE_ID_TAG: &[u8] = b"BDLM_OBJECT_LAYER_DEPARTURE_V1";
+const ARRIVAL_KEY_TAG: &[u8] = b"BDLM_OBJECT_LAYER_ARRIVAL_V1";
+const SCOPED_ARRIVAL_KEY_TAG: &[u8] = b"BDLM_OBJECT_LAYER_SCOPED_ARRIVAL_V1";
 
 fn len_field(bytes: &[u8]) -> [u8; 8] {
     (bytes.len() as u64).to_le_bytes()

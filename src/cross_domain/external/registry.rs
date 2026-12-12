@@ -858,7 +858,7 @@ impl ExternalDomainRegistry {
 
     /// The most bytes a retirement reason may carry. The reason is stored in
     /// the domain's history, which is consensus state.
-    pub const MAX_RETIRE_REASON_BYTES: usize = 256;
+    const MAX_RETIRE_REASON_BYTES: usize = 256;
 
     /// Starts `prover`'s exit from `domain` at `epoch`.
     ///

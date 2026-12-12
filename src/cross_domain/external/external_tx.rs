@@ -2174,7 +2174,7 @@ mod tests {
         .expect_err("the alarm refuses a domain with no post-quantum scheme");
         assert_eq!(err, ExternalDomainTxError::ClassicalUnderQuantumAlarm);
         assert_eq!(state.get_balance(&poster), bond() * 4);
-        assert!(state.external_bond_escrow.get(&poster).is_none());
+        assert!(!state.external_bond_escrow.contains_key(&poster));
         assert!(state.settlement.external_intake.entries.is_empty());
     }
 
@@ -3790,7 +3790,7 @@ mod tests {
         assert_eq!(electra_slot, 222_464 * 32);
         assert_eq!(sepolia.pinned_fork_height(2), Some(132_608 * 32));
         assert!(
-            spec().pinned_fork_schedule().is_empty(),
+            (0..=8).all(|version| spec().pinned_fork_height(version).is_none()),
             "a private net pins nothing"
         );
 

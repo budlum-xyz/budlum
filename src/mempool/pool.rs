@@ -182,11 +182,11 @@ struct PendingTx {
 
 /// How long a pending transaction may wait before block selection puts it
 /// ahead of the fee order: four slots.
-pub const OVERDUE_INCLUSION_MS: u64 = 4 * crate::core::chain_config::SLOT_MS;
+const OVERDUE_INCLUSION_MS: u64 = 4 * crate::core::chain_config::SLOT_MS;
 
 /// Overdue transactions take at most `1 / OVERDUE_RESERVE_DIVISOR` of a
 /// block, by count and by bytes, so the rest stays a fee market.
-pub const OVERDUE_RESERVE_DIVISOR: usize = 4;
+const OVERDUE_RESERVE_DIVISOR: usize = 4;
 
 #[derive(Clone)]
 pub struct Mempool {

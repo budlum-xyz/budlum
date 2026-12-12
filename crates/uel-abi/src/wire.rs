@@ -193,7 +193,7 @@ impl From<&EeRefusal> for pb::Refusal {
 }
 
 /// The longest refusal message a peer accepts.
-pub const MAX_REFUSAL_MESSAGE_BYTES: usize = 1024;
+const MAX_REFUSAL_MESSAGE_BYTES: usize = 1024;
 
 /// An honest worker's refusal must never be refused for its length, so the
 /// sending side cuts the message at a character boundary within the cap.

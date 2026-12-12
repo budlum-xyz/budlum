@@ -266,7 +266,7 @@ impl PoWEngine {
     /// height requires. A chain that breaks any of these proves no work at all
     /// and scores zero, so it can never outrank a mined one.
     #[must_use]
-    pub fn verified_work(&self, chain: &[Block]) -> U256 {
+    fn verified_work(&self, chain: &[Block]) -> U256 {
         let Some(first) = chain.first() else {
             return U256::ZERO;
         };

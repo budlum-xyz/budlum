@@ -78,7 +78,7 @@ pub const MAX_GRANDPA_AUTHORITIES: usize = 1_024;
 /// Maximum descendant headers allowed in `votes_ancestries` per justification.
 ///
 /// Exposed for relayer justification builder bounds.
-pub const MAX_GRANDPA_ANCESTRY_HEADERS: usize = 512;
+const MAX_GRANDPA_ANCESTRY_HEADERS: usize = 512;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"DOTGRPV1";
 const FIXED_WIRE_PREFIX_LEN: usize = 32;
@@ -219,6 +219,9 @@ struct GrandpaJustificationWire {
 /// Compute the canonical header hash for a [`GrandpaHeader`] bound to `network`.
 ///
 /// Exposed for relayers, justification builders, and header verification.
+///
+/// Exposed for relayers that build GRANDPA evidence; the integration test
+/// builds it the same way.
 #[must_use]
 pub fn compute_grandpa_header_hash(
     network: &str,
@@ -258,6 +261,9 @@ pub fn compute_grandpa_header_hash(
 /// domain-separated with `network`.
 ///
 /// Exposed for GRANDPA precommit signing and equivocation verification.
+///
+/// Exposed for relayers that build GRANDPA evidence; the integration test
+/// builds it the same way.
 #[must_use]
 pub fn grandpa_precommit_sign_bytes(
     network: &str,
@@ -328,6 +334,9 @@ fn parse_authority_table(
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `authorities` violates set bounds,
 /// uniqueness, or non-zero weight rules.
+///
+/// Exposed for relayers that build GRANDPA evidence; the integration test
+/// builds it the same way.
 pub fn compute_grandpa_authority_set_hash(
     set_id: u64,
     authorities: &[GrandpaAuthority],
@@ -364,6 +373,9 @@ pub fn compute_grandpa_authority_set_hash(
 ///
 /// Returns [`AdapterError::Malformed`] if serialization fails or exceeds
 /// `MAX_GRANDPA_PAYLOAD_BYTES`.
+///
+/// Exposed for relayers that build GRANDPA evidence; the integration test
+/// builds it the same way.
 pub fn encode_grandpa_justification_evidence(
     set_id: u64,
     round: u64,

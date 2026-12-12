@@ -18,7 +18,7 @@ use crate::resolve::NameResolver;
 use std::collections::BTreeMap;
 
 /// Maximum size of a single indexer JSON response body (64 KiB).
-pub const MAX_INDEXER_BODY_BYTES: usize = 64 * 1024;
+const MAX_INDEXER_BODY_BYTES: usize = 64 * 1024;
 
 /// One value of a flat JSON object.
 #[derive(Debug, Clone, PartialEq, Eq)]

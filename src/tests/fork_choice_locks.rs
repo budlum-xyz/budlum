@@ -352,7 +352,7 @@ mod pow_work_does_not_saturate {
         let short = mined_chain(&engine, 3, 0);
         let long = mined_chain(&engine, 7, 0);
         assert!(engine.fork_choice_score(&long) > engine.fork_choice_score(&short));
-        assert!(engine.verified_work(&long) > engine.verified_work(&short));
+        assert!(engine.accumulated_work(&long) > engine.accumulated_work(&short));
         assert!(engine.is_better_chain(&short, &long));
         assert!(!engine.is_better_chain(&long, &short));
     }
@@ -397,14 +397,14 @@ mod equal_weight_resolves_in_every_family {
         let b = mined_chain(&engine, 6, 7);
         assert_ne!(a.last().map(|t| &t.hash), b.last().map(|t| &t.hash));
         assert_eq!(
-            engine.verified_work(&a),
-            engine.verified_work(&b),
-            "same difficulty and length: the verified work is equal"
+            engine.accumulated_work(&a),
+            engine.accumulated_work(&b),
+            "same difficulty and length: the work is equal"
         );
-        assert!(
-            engine.verified_work(&a) > U256::ZERO,
-            "both chains are mined"
-        );
+        // Both chains carry real work: each beats an unmined chain of the
+        // same length, which scores none.
+        let unmined = chain_of(6, "cc");
+        assert!(engine.is_better_chain(&unmined, &a) && engine.is_better_chain(&unmined, &b));
         let a_beats_b = engine.is_better_chain(&a, &b);
         let b_beats_a = engine.is_better_chain(&b, &a);
         assert_ne!(

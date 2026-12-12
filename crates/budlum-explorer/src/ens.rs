@@ -67,7 +67,7 @@ pub enum ContentHash {
 
 /// Upper bound on an EIP-1577 `contenthash` byte string so hostile RPC
 /// responses cannot force unbounded allocation before protocol checks run.
-pub const MAX_CONTENTHASH_BYTES: usize = 2048;
+const MAX_CONTENTHASH_BYTES: usize = 2048;
 
 /// Read a canonical unsigned-varint: rejects trailing zero bytes (overlong
 /// encodings) and 10th-byte shifts that overflow `u64`.

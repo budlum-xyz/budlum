@@ -284,7 +284,7 @@ impl ExternalVerifierFamily {
     ///
     /// [`WireClass`]: crate::cross_domain::external::spec::WireClass
     #[must_use]
-    pub(crate) const fn wire_class(self) -> crate::cross_domain::external::spec::WireClass {
+    const fn wire_class(self) -> crate::cross_domain::external::spec::WireClass {
         use crate::cross_domain::external::spec::WireClass;
         match self {
             Self::EthereumGasperSync => WireClass::Network,

@@ -11,14 +11,14 @@ const MAX_CUSTOM_KIND_BYTES: usize = 256;
 
 /// Most messages the registry holds. Expired messages are pruned, so this
 /// bounds a burst, not the registry's lifetime.
-pub const MAX_REGISTERED_MESSAGES: usize = 65_536;
+const MAX_REGISTERED_MESSAGES: usize = 65_536;
 
 /// Most live messages one sender holds, so one sender cannot fill the
 /// registry every other sender shares.
-pub const MAX_MESSAGES_PER_SENDER: usize = 256;
+const MAX_MESSAGES_PER_SENDER: usize = 256;
 
 /// Most bytes of sender key or signature a message carries.
-pub const MAX_MESSAGE_AUTH_BYTES: usize = 8_192;
+const MAX_MESSAGE_AUTH_BYTES: usize = 8_192;
 
 /// Longest a message row may be retained. `expiry_height` and `source_height`
 /// are chosen by whoever built the message, so a row that names `u64::MAX`
