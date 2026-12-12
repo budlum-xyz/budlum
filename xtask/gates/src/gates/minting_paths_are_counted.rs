@@ -523,6 +523,26 @@ fn mint_fn_checks_headroom(account_src: &str) -> bool {
     body.contains(&format!("{HEADROOM_FN}("))
 }
 
+/// Every justified file must be present, or its rationale is stale.
+fn report_stale_justifications(sources: &[(String, String)], problems: &mut String) {
+    for (name, _, _) in TRANSFER_JUSTIFICATIONS {
+        if !sources.iter().any(|(rel, _)| rel == name) {
+            let _ = write!(
+                problems,
+                "\n  {name}: listed in the justifications but not found."
+            );
+        }
+    }
+    for (name, _, _) in DIRECT_BALANCE_JUSTIFICATIONS {
+        if !sources.iter().any(|(rel, _)| rel == name) {
+            let _ = write!(
+                problems,
+                "\n  {name}: listed in the direct-balance justifications but not found."
+            );
+        }
+    }
+}
+
 /// # Errors
 ///
 /// If the number of balance-adding calls differs from the justified count.
@@ -541,23 +561,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    // Every justified file must be present, or its rationale is stale.
-    for (name, _, _) in TRANSFER_JUSTIFICATIONS {
-        if !sources.iter().any(|(rel, _)| rel == name) {
-            let _ = write!(
-                problems,
-                "\n  {name}: listed in the justifications but not found."
-            );
-        }
-    }
-    for (name, _, _) in DIRECT_BALANCE_JUSTIFICATIONS {
-        if !sources.iter().any(|(rel, _)| rel == name) {
-            let _ = write!(
-                problems,
-                "\n  {name}: listed in the direct-balance justifications but not found."
-            );
-        }
-    }
+    report_stale_justifications(&sources, &mut problems);
 
     for (source, text) in &sources {
         let lines = production_lines(text);

@@ -361,7 +361,10 @@ fn destructured_fields(text: &str, type_name: &str) -> BTreeSet<String> {
             }
             let (field, binding) = part.split_once(':').unwrap_or((part, part));
             let field = field.trim();
-            let binding = binding.trim().trim_start_matches("ref ").trim_start_matches("mut ");
+            let binding = binding
+                .trim()
+                .trim_start_matches("ref ")
+                .trim_start_matches("mut ");
             if field.bytes().all(is_ident_byte)
                 && binding.bytes().all(is_ident_byte)
                 && word_in(after, binding)
