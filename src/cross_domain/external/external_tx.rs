@@ -123,6 +123,19 @@ pub enum ExternalDomainTx {
     /// height. Cancels the fork and slashes the proposer's bond.
     /// APPENDED LAST (tag `13`).
     ChallengeScheduledFork(Box<ScheduledForkChallenge>),
+    /// Register a rollup settling on a serving Ethereum parent domain,
+    /// escrowing a deposit (`IntakeState::register_rollup_domain`).
+    /// APPENDED LAST (tag `14`).
+    RegisterRollup(Box<crate::cross_domain::external::rollup_l1::RollupRegistrationRequest>),
+    /// Prove one rollup batch against a finalized parent height with account
+    /// and storage proofs (`IntakeState::submit_rollup_state_proof`).
+    /// APPENDED LAST (tag `15`).
+    SubmitRollupStateProof(
+        Box<crate::cross_domain::external::rollup_l1::RollupStateProofSubmission>,
+    ),
+    /// Remove a rollup domain; its poster gets the deposit back.
+    /// APPENDED LAST (tag `16`).
+    RetireRollup { domain: DomainKey },
 }
 
 /// Cryptographic proof authorizing a permissionless committee or validator-set
@@ -354,6 +367,15 @@ fn uses_ethereum_sync(state: &AccountState, tx: &ExternalDomainTx) -> bool {
         | ExternalDomainTx::Withdraw { domain }
         | ExternalDomainTx::Retire { domain, .. } => entry_is_sync(domain),
         ExternalDomainTx::ChallengeScheduledFork(challenge) => entry_is_sync(&challenge.domain),
+        ExternalDomainTx::RegisterRollup(request) => entry_is_sync(&request.spec.parent_domain),
+        ExternalDomainTx::SubmitRollupStateProof(proof) => state
+            .settlement
+            .external_intake
+            .rollup_domains
+            .get(&proof.rollup_domain)
+            .is_some_and(|rollup| entry_is_sync(&rollup.spec.parent_domain)),
+        // A deposit can always leave.
+        ExternalDomainTx::RetireRollup { .. } => false,
     }
 }
 
@@ -440,7 +462,70 @@ pub fn execute_external_domain_tx(
         ExternalDomainTx::ChallengeScheduledFork(challenge) => {
             challenge_scheduled_fork(state, ctx, challenge)
         }
+        ExternalDomainTx::RegisterRollup(request) => register_rollup(state, ctx, request),
+        ExternalDomainTx::SubmitRollupStateProof(proof) => {
+            if proof.submitter != ctx.sender {
+                return Err(ExternalDomainTxError::SubmitterIsNotSender);
+            }
+            state
+                .settlement
+                .external_intake
+                .submit_rollup_state_proof(proof)
+                .map(|_| ())
+                .map_err(ExternalDomainTxError::from)
+        }
+        ExternalDomainTx::RetireRollup { domain } => retire_rollup(state, ctx, domain),
     }
+}
+
+/// Lock the deposit, then register; a refused registration hands it back.
+fn register_rollup(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    request: &crate::cross_domain::external::rollup_l1::RollupRegistrationRequest,
+) -> Result<(), ExternalDomainTxError> {
+    if request.poster != ctx.sender {
+        return Err(ExternalDomainTxError::PosterIsNotSender);
+    }
+    let bond = fundable_bond(state, ctx, request.bond_atoms)?;
+    state
+        .lock_external_bond(&ctx.sender, bond)
+        .map_err(ExternalDomainTxError::Intake)?;
+    if let Err(err) = state
+        .settlement
+        .external_intake
+        .register_rollup_domain(request.clone())
+    {
+        state
+            .release_external_bond(&ctx.sender, bond)
+            .map_err(ExternalDomainTxError::Intake)?;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Remove the rollup and release its deposit; a failed release restores it.
+fn retire_rollup(
+    state: &mut AccountState,
+    ctx: &ExternalDomainTxContext,
+    domain: &DomainKey,
+) -> Result<(), ExternalDomainTxError> {
+    let intake_before = state.settlement.external_intake.clone();
+    let freed = state
+        .settlement
+        .external_intake
+        .retire_rollup_domain(domain, &ctx.sender)?;
+    let Ok(atoms) = u64::try_from(freed) else {
+        state.settlement.external_intake = intake_before;
+        return Err(ExternalDomainTxError::BondTooLarge(freed));
+    };
+    if atoms > 0 {
+        if let Err(err) = state.release_external_bond(&ctx.sender, atoms) {
+            state.settlement.external_intake = intake_before;
+            return Err(ExternalDomainTxError::Intake(err));
+        }
+    }
+    Ok(())
 }
 
 /// Begins the sender's exit from `domain`. Moves no atoms: the bond stays
@@ -3760,5 +3845,169 @@ mod tests {
             reg.versions.window(3).map(|w| w.valid_from_height),
             Some(electra_slot)
         );
+    }
+
+    #[test]
+    fn a_rollup_registers_on_its_parent_proves_a_batch_and_retires() {
+        use crate::cross_domain::external::rollup_l1::tests::{l1_fixture, u64_word};
+        use crate::cross_domain::external::rollup_l1::{
+            RollupDaBinding, RollupDomainSpec, RollupProofModel, RollupRegistrationRequest,
+            RollupStateProofSubmission,
+        };
+        use crate::unification::domain_catalog::{DomainCapability, UniversalDomainCatalog};
+
+        let (mut state, parent_key, poster) = registered();
+        let prover = addr(0x72);
+        state.add_balance(&prover, 10_000);
+
+        let contract = [0x31; 20];
+        let program = [0x99; 32];
+        let (l1_root, code_hash, account, storage) = l1_fixture(
+            contract,
+            b"VALIDITY_VERIFIER",
+            &[
+                ([0x01; 32], [0xB1; 32]),
+                ([0x02; 32], u64_word(777)),
+                ([0x03; 32], program),
+            ],
+        );
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::SubmitEvidence(Box::new(evidence(poster, 128, l1_root))),
+        )
+        .expect("the parent attests slot 128");
+
+        let spec = RollupDomainSpec {
+            rollup_network: "zk-rollup".to_string(),
+            parent_domain: parent_key,
+            l1_rollup_contract: contract,
+            expected_code_hash: Some(code_hash),
+            state_root_slot: [0x01; 32],
+            batch_height_slot: [0x02; 32],
+            proof_model: RollupProofModel::ValidityProof {
+                verifier_program_commitment: program,
+                program_commitment_slot: Some([0x03; 32]),
+            },
+            da_binding: RollupDaBinding::ParentL1,
+        };
+        let economics = IntakeState::conservative_economics(1_000_000);
+        let request = |spec: RollupDomainSpec| RollupRegistrationRequest {
+            spec,
+            economics,
+            bond_atoms: economics.required_bond_atoms(),
+            poster,
+        };
+
+        // An optimistic rollup needs its parent's clock; "testnet" has none.
+        let mut optimistic = spec.clone();
+        optimistic.proof_model = RollupProofModel::OptimisticFaultProof {
+            proposal_timestamp_slot: [0x03; 32],
+            challenge_window_secs: 604_800,
+        };
+        let before = state.get_balance(&poster);
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(optimistic))),
+        )
+        .is_err());
+        assert_eq!(
+            state.get_balance(&poster),
+            before,
+            "a refusal moves nothing"
+        );
+        // A rollup whose parent is not a registered domain is refused.
+        let mut orphan = spec.clone();
+        orphan.parent_domain = DomainKey([0x5E; 32]);
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(orphan))),
+        )
+        .is_err());
+
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RegisterRollup(Box::new(request(spec.clone()))),
+        )
+        .expect("the rollup registers");
+        let key = spec.domain_key();
+        assert_eq!(state.get_balance(&poster), before - bond());
+
+        let proof = RollupStateProofSubmission {
+            rollup_domain: key,
+            l1_height: 128,
+            account_proof: account,
+            state_root_proof: storage.clone(),
+            batch_height_proof: storage.clone(),
+            model_slot_proof: storage,
+            data_commitment_proof: Vec::new(),
+            da_height: None,
+            submitter: prover,
+        };
+        // Carried in someone else's name.
+        assert_eq!(
+            execute_external_domain_tx(
+                &mut state,
+                &ctx(poster),
+                &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof.clone())),
+            ),
+            Err(ExternalDomainTxError::SubmitterIsNotSender)
+        );
+        // A parent height the parent never attested.
+        let unattested = RollupStateProofSubmission {
+            l1_height: 129,
+            ..proof.clone()
+        };
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::SubmitRollupStateProof(Box::new(unattested)),
+        )
+        .is_err());
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof)),
+        )
+        .expect("the batch verifies against the parent's root");
+        let row = state
+            .settlement
+            .external_intake
+            .certified_rollup_row(&key)
+            .expect("a row");
+        assert!(row.both_established());
+        assert_eq!(row.state_root, [0xB1; 32]);
+        assert_eq!(row.l2_height, 777);
+        assert!(!row.composed_finality.slashable_backing);
+        let catalog = UniversalDomainCatalog::from_chain_state(&state);
+        assert!(catalog
+            .list()
+            .into_iter()
+            .any(|d| d.name == "Rollup-zk-rollup"
+                && d.capabilities
+                    .contains(&DomainCapability::OutputComposition)));
+
+        // Only the poster retires it, and the deposit comes back.
+        assert!(execute_external_domain_tx(
+            &mut state,
+            &ctx(prover),
+            &ExternalDomainTx::RetireRollup { domain: key },
+        )
+        .is_err());
+        execute_external_domain_tx(
+            &mut state,
+            &ctx(poster),
+            &ExternalDomainTx::RetireRollup { domain: key },
+        )
+        .expect("the poster retires the rollup");
+        assert_eq!(state.get_balance(&poster), before);
+        assert!(state
+            .settlement
+            .external_intake
+            .certified_rollup_row(&key)
+            .is_none());
     }
 }

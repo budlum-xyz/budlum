@@ -1029,6 +1029,13 @@ pub struct IntakeState {
         String,
         crate::cross_domain::external::avalanche_warp::PinnedAvalancheSubnet,
     >,
+    /// Rollups settling on a registered Ethereum parent domain, keyed by
+    /// [`crate::cross_domain::external::rollup_l1::RollupDomainSpec::domain_key`].
+    #[serde(default, with = "crate::core::map_keys")]
+    pub rollup_domains: std::collections::BTreeMap<
+        DomainKey,
+        crate::cross_domain::external::rollup_l1::RollupDomainEntry,
+    >,
 }
 
 /// Which anchor map an external-domain adapter family reads.
@@ -1428,6 +1435,17 @@ pub enum IntakeError {
         "adapter descriptor names consensus family {found}, but the registered spec is bound to {expected}"
     )]
     FamilyBindingMismatch { expected: String, found: String },
+    #[error("rollup domain {0:?} is already registered")]
+    DuplicateRollupDomain(DomainKey),
+    #[error("parent domain {parent_domain:?} holds no attestation at height {l1_height}")]
+    UnattestedParentL1Height {
+        parent_domain: DomainKey,
+        l1_height: u64,
+    },
+    #[error(transparent)]
+    Rollup(#[from] crate::cross_domain::external::rollup_l1::RollupVerifyError),
+    #[error("only the poster of a rollup domain may retire it")]
+    NotTheRollupPoster,
 }
 
 /// How many Budlum blocks a scheduled fork waits before it changes the
@@ -3988,6 +4006,247 @@ impl IntakeState {
             },
             unbonding_heights: 1000,
         }
+    }
+
+    /// The registration of `key` when it serves, or the refusal.
+    fn serving_registration(
+        &self,
+        key: &DomainKey,
+    ) -> Result<
+        (
+            &IntakeEntry,
+            &crate::cross_domain::external::registry::DomainRegistration,
+        ),
+        IntakeError,
+    > {
+        let (Some(entry), Some(reg)) = (self.entries.get(key), self.registry.domain(key)) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        if !reg.record.state.serves() {
+            return Err(IntakeError::Registry(RegistryError::NotServing {
+                state: format!("{:?}", reg.record.state),
+            }));
+        }
+        Ok((entry, reg))
+    }
+
+    /// Register a rollup settling on a serving Ethereum parent domain.
+    ///
+    /// The parent must be an `EthereumSync` domain with a pinned committee:
+    /// it is the one family here that attests an execution state root, the
+    /// root a settlement contract lives under. An optimistic rollup also
+    /// needs the parent's clock, so its network must be a known Ethereum
+    /// network. An external DA binding must name a serving, pinned
+    /// data-availability domain that samples at least as much as the rollup
+    /// asks for.
+    ///
+    /// WIRING: production door of `rollup_l1` (wired via
+    /// `ExternalDomainTx::RegisterRollup`).
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError`] naming the refused spec, bond, economics, parent or DA
+    /// binding.
+    pub fn register_rollup_domain(
+        &mut self,
+        request: crate::cross_domain::external::rollup_l1::RollupRegistrationRequest,
+    ) -> Result<DomainKey, IntakeError> {
+        use crate::cross_domain::external::rollup_l1::{
+            RollupDaBinding, RollupDomainEntry, RollupProofModel, RollupVerifyError,
+        };
+
+        request.spec.validate()?;
+        let need = request.economics.required_bond_atoms().max(1);
+        if request.bond_atoms < need {
+            return Err(IntakeError::Registry(RegistryError::InsufficientBond {
+                posted: request.bond_atoms,
+                required: need,
+            }));
+        }
+        if !honesty_is_cheaper_across_the_range(&request.economics) {
+            return Err(IntakeError::DishonestEconomics);
+        }
+        let (parent_entry, _) = self.serving_registration(&request.spec.parent_domain)?;
+        let AdapterSpec::EthereumSync {
+            network: parent_network,
+            committee: Some(_),
+        } = &parent_entry.spec
+        else {
+            return Err(RollupVerifyError::ParentL1MissingStateRootAttestation.into());
+        };
+        if matches!(
+            request.spec.proof_model,
+            RollupProofModel::OptimisticFaultProof { .. }
+        ) && crate::cross_domain::external::rollup_l1::ethereum_genesis_time(parent_network)
+            .is_none()
+        {
+            return Err(RollupVerifyError::ParentClockUnknown.into());
+        }
+        if let RollupDaBinding::ExternalDaDomain {
+            da_domain,
+            min_samples,
+            ..
+        } = &request.spec.da_binding
+        {
+            let (da_entry, _) = self.serving_registration(da_domain)?;
+            if !matches!(
+                &da_entry.spec,
+                AdapterSpec::DataAvailability { committee: Some(c), .. } if c.min_samples >= *min_samples
+            ) {
+                return Err(RollupVerifyError::InvalidDaBinding.into());
+            }
+        }
+        let key = request.spec.domain_key();
+        if self.rollup_domains.contains_key(&key) || self.entries.contains_key(&key) {
+            return Err(IntakeError::DuplicateRollupDomain(key));
+        }
+        self.rollup_domains.insert(
+            key,
+            RollupDomainEntry {
+                spec: request.spec,
+                economics: request.economics,
+                bond_atoms: request.bond_atoms,
+                poster: request.poster,
+                latest_established_l2_height: None,
+                rows_by_l2_height: std::collections::BTreeMap::new(),
+            },
+        );
+        Ok(key)
+    }
+
+    /// Verify one rollup batch against the parent's accepted attestation at
+    /// `proof.l1_height` and record the row.
+    ///
+    /// WIRING: production door of `rollup_l1::verify_rollup_state_proof`
+    /// (wired via `ExternalDomainTx::SubmitRollupStateProof`).
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError`] when the rollup or its parent is unknown or not
+    /// serving, the parent holds no attestation at that height, a proof
+    /// fails, or the row would regress or contradict an established root.
+    pub fn submit_rollup_state_proof(
+        &mut self,
+        proof: &crate::cross_domain::external::rollup_l1::RollupStateProofSubmission,
+    ) -> Result<crate::cross_domain::external::rollup_l1::CertifiedRollupRow, IntakeError> {
+        use crate::consensus::universal_finality::FinalityGuarantee;
+        use crate::cross_domain::external::rollup_l1::{
+            ExternalDaSnapshot, ParentL1Snapshot, RollupDaBinding,
+        };
+
+        let Some(rollup) = self.rollup_domains.get(&proof.rollup_domain) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        let parent_key = rollup.spec.parent_domain;
+        let (parent_entry, parent_reg) = self.serving_registration(&parent_key)?;
+        let Some(l1_att) = parent_reg
+            .attestations
+            .range((proof.l1_height, 0)..=(proof.l1_height, u32::MAX))
+            .next_back()
+            .map(|(_, att)| att)
+        else {
+            return Err(IntakeError::UnattestedParentL1Height {
+                parent_domain: parent_key,
+                l1_height: proof.l1_height,
+            });
+        };
+        let l1_unix_time = match &parent_entry.spec {
+            AdapterSpec::EthereumSync { network, .. } => {
+                crate::cross_domain::external::rollup_l1::ethereum_slot_time(network, l1_att.height)
+            }
+            _ => None,
+        };
+        let parent = ParentL1Snapshot {
+            parent_domain: parent_key,
+            l1_height: proof.l1_height,
+            l1_state_root: l1_att.state_root,
+            l1_unix_time,
+            parent_finality: FinalityGuarantee::for_external_spec_with_backing(
+                &parent_entry.spec,
+                Some(&l1_att.security),
+            ),
+            parent_live_ceiling_atoms: parent_reg.economics.routing_ceiling_atoms,
+        };
+        let external_da = match &rollup.spec.da_binding {
+            RollupDaBinding::ParentL1 => Ok(None),
+            RollupDaBinding::ExternalDaDomain { da_domain, .. } => match proof.da_height {
+                None => Ok(None),
+                Some(da_height) => match self.serving_registration(da_domain) {
+                    Err(err) => Err(err.to_string()),
+                    Ok((da_entry, da_reg)) => {
+                        let att = da_reg
+                            .attestations
+                            .range((da_height, 0)..=(da_height, u32::MAX))
+                            .next_back()
+                            .map(|(_, att)| att);
+                        match (&da_entry.spec, att) {
+                            (
+                                AdapterSpec::DataAvailability {
+                                    committee: Some(committee),
+                                    ..
+                                },
+                                Some(att),
+                            ) => Ok(Some(ExternalDaSnapshot {
+                                da_domain: *da_domain,
+                                da_height,
+                                data_root: att.state_root,
+                                attested_min_samples: committee.min_samples,
+                                da_guarantee: FinalityGuarantee::for_external_spec_with_backing(
+                                    &da_entry.spec,
+                                    Some(&att.security),
+                                ),
+                            })),
+                            (_, None) => Err(format!("no DA attestation at height {da_height}")),
+                            _ => Err("the bound DA domain is not a pinned DA adapter".into()),
+                        }
+                    }
+                },
+            },
+        };
+        let row = crate::cross_domain::external::rollup_l1::verify_rollup_state_proof(
+            &rollup.spec,
+            rollup.economics.routing_ceiling_atoms,
+            &parent,
+            proof,
+            external_da,
+        )?;
+        if let Some(entry) = self.rollup_domains.get_mut(&proof.rollup_domain) {
+            entry.record_verified_row(row.clone())?;
+        }
+        Ok(row)
+    }
+
+    /// Remove a rollup domain and hand back its deposit.
+    ///
+    /// WIRING: wired via `ExternalDomainTx::RetireRollup`.
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::UnknownDomain`] or [`IntakeError::NotTheRollupPoster`].
+    pub fn retire_rollup_domain(
+        &mut self,
+        key: &DomainKey,
+        sender: &Address,
+    ) -> Result<u128, IntakeError> {
+        let Some(entry) = self.rollup_domains.get(key) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        if entry.poster != *sender {
+            return Err(IntakeError::NotTheRollupPoster);
+        }
+        Ok(self
+            .rollup_domains
+            .remove(key)
+            .map_or(0, |entry| entry.bond_atoms))
+    }
+
+    /// The row at the highest proven L2 height of `rollup_domain`.
+    #[must_use]
+    pub fn certified_rollup_row(
+        &self,
+        rollup_domain: &DomainKey,
+    ) -> Option<&crate::cross_domain::external::rollup_l1::CertifiedRollupRow> {
+        self.rollup_domains.get(rollup_domain)?.latest_row()
     }
 
     fn serving_entry(&self, key: &DomainKey) -> Result<(&IntakeEntry, &str), IntakeError> {

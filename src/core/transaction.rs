@@ -2149,8 +2149,13 @@ impl Transaction {
             // registry write. The policy and bond doors are registry writes.
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::Register(_)
+                | crate::cross_domain::external::ExternalDomainTx::RegisterRollup(_)
                 | crate::cross_domain::external::ExternalDomainTx::Readmit { .. },
             ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
+            // Five trie walks against the parent's root.
+            TransactionType::ExternalDomain(
+                crate::cross_domain::external::ExternalDomainTx::SubmitRollupStateProof(_),
+            ) => schedule.contract_call_gas * 4,
             TransactionType::ExternalDomain(
                 crate::cross_domain::external::ExternalDomainTx::SubmitEvidence(_)
                 | crate::cross_domain::external::ExternalDomainTx::ChallengeContradiction(_)
@@ -4668,6 +4673,127 @@ fn encode_external_domain_tx(
             encode_raw_evidence(&challenge.refuting_evidence, out);
             put_fixed(out, challenge.challenger.as_bytes());
         }
+        // Tag 14: rollup registration on an Ethereum parent domain.
+        ExternalDomainTx::RegisterRollup(request) => {
+            let crate::cross_domain::external::rollup_l1::RollupRegistrationRequest {
+                spec,
+                economics,
+                bond_atoms,
+                poster,
+            } = request.as_ref();
+            put_u8(out, 14);
+            encode_rollup_domain_spec(spec, out);
+            encode_domain_economics(economics, out);
+            put_u128(out, *bond_atoms);
+            put_fixed(out, poster.as_bytes());
+        }
+        // Tag 15: one rollup batch proven against a finalized parent height.
+        ExternalDomainTx::SubmitRollupStateProof(proof) => {
+            let crate::cross_domain::external::rollup_l1::RollupStateProofSubmission {
+                rollup_domain,
+                l1_height,
+                account_proof,
+                state_root_proof,
+                batch_height_proof,
+                model_slot_proof,
+                data_commitment_proof,
+                da_height,
+                submitter,
+            } = proof.as_ref();
+            put_u8(out, 15);
+            put_fixed(out, &rollup_domain.0);
+            put_u64(out, *l1_height);
+            for nodes in [
+                account_proof,
+                state_root_proof,
+                batch_height_proof,
+                model_slot_proof,
+                data_commitment_proof,
+            ] {
+                put_u64(out, nodes.len() as u64);
+                for node in nodes {
+                    put_bytes(out, node);
+                }
+            }
+            match da_height {
+                Some(height) => {
+                    put_u8(out, 1);
+                    put_u64(out, *height);
+                }
+                None => put_u8(out, 0),
+            }
+            put_fixed(out, submitter.as_bytes());
+        }
+        // Tag 16: rollup retirement.
+        ExternalDomainTx::RetireRollup { domain } => {
+            put_u8(out, 16);
+            put_fixed(out, &domain.0);
+        }
+    }
+}
+
+/// The signed preimage of a rollup domain spec.
+fn encode_rollup_domain_spec(
+    spec: &crate::cross_domain::external::rollup_l1::RollupDomainSpec,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::rollup_l1::{RollupDaBinding, RollupProofModel};
+    let crate::cross_domain::external::rollup_l1::RollupDomainSpec {
+        rollup_network,
+        parent_domain,
+        l1_rollup_contract,
+        expected_code_hash,
+        state_root_slot,
+        batch_height_slot,
+        proof_model,
+        da_binding,
+    } = spec;
+    put_string(out, rollup_network);
+    put_fixed(out, &parent_domain.0);
+    put_fixed(out, l1_rollup_contract);
+    put_option_fixed32(out, *expected_code_hash);
+    put_fixed(out, state_root_slot);
+    put_fixed(out, batch_height_slot);
+    match proof_model {
+        RollupProofModel::OptimisticFaultProof {
+            proposal_timestamp_slot,
+            challenge_window_secs,
+        } => {
+            put_u8(out, 0);
+            put_fixed(out, proposal_timestamp_slot);
+            put_u64(out, *challenge_window_secs);
+        }
+        RollupProofModel::ValidityProof {
+            verifier_program_commitment,
+            program_commitment_slot,
+        } => {
+            put_u8(out, 1);
+            put_fixed(out, verifier_program_commitment);
+            put_option_fixed32(out, *program_commitment_slot);
+        }
+        RollupProofModel::MultiProver {
+            required_provers,
+            total_provers,
+            attestation_bitmap_slot,
+        } => {
+            put_u8(out, 2);
+            put_u8(out, *required_provers);
+            put_u8(out, *total_provers);
+            put_fixed(out, attestation_bitmap_slot);
+        }
+    }
+    match da_binding {
+        RollupDaBinding::ParentL1 => put_u8(out, 0),
+        RollupDaBinding::ExternalDaDomain {
+            da_domain,
+            min_samples,
+            data_commitment_slot,
+        } => {
+            put_u8(out, 1);
+            put_fixed(out, &da_domain.0);
+            put_fixed(out, &min_samples.to_le_bytes());
+            put_fixed(out, data_commitment_slot);
+        }
     }
 }
 
@@ -6277,6 +6403,108 @@ mod v29_signing_tests {
         let mut other = base;
         other.challenger = test_addr_from_byte(4);
         assert_ne!(hash(other), base_hash, "the challenger is signed");
+    }
+
+    #[test]
+    fn rollup_doors_keep_their_wire_tags_and_sign_every_field() {
+        use crate::cross_domain::external::rollup_l1::{
+            RollupDaBinding, RollupDomainSpec, RollupProofModel, RollupRegistrationRequest,
+            RollupStateProofSubmission,
+        };
+        use crate::cross_domain::external::{DomainEconomics, DomainKey, ExternalDomainTx};
+
+        let poster = test_addr_from_byte(5);
+        let request = RollupRegistrationRequest {
+            spec: RollupDomainSpec {
+                rollup_network: "op-rollup".to_string(),
+                parent_domain: DomainKey([0x44; 32]),
+                l1_rollup_contract: [0x22; 20],
+                expected_code_hash: Some([0x33; 32]),
+                state_root_slot: [0x01; 32],
+                batch_height_slot: [0x02; 32],
+                proof_model: RollupProofModel::OptimisticFaultProof {
+                    proposal_timestamp_slot: [0x03; 32],
+                    challenge_window_secs: 604_800,
+                },
+                da_binding: RollupDaBinding::ExternalDaDomain {
+                    da_domain: DomainKey([0x55; 32]),
+                    min_samples: 16,
+                    data_commitment_slot: [0x04; 32],
+                },
+            },
+            economics: DomainEconomics::default(),
+            bond_atoms: 250_000,
+            poster,
+        };
+        let proof = RollupStateProofSubmission {
+            rollup_domain: DomainKey([0x77; 32]),
+            l1_height: 100,
+            account_proof: vec![vec![1, 2, 3]],
+            state_root_proof: vec![vec![4, 5]],
+            batch_height_proof: vec![vec![6, 7]],
+            model_slot_proof: vec![vec![8, 9]],
+            data_commitment_proof: vec![vec![10]],
+            da_height: Some(50),
+            submitter: poster,
+        };
+        let txs = [
+            (
+                ExternalDomainTx::RegisterRollup(Box::new(request.clone())),
+                14u8,
+            ),
+            (
+                ExternalDomainTx::SubmitRollupStateProof(Box::new(proof.clone())),
+                15,
+            ),
+            (
+                ExternalDomainTx::RetireRollup {
+                    domain: DomainKey([0x77; 32]),
+                },
+                16,
+            ),
+        ];
+        for (tx, tag) in &txs {
+            let wire = bincode::serialize(tx).expect("serializes");
+            assert_eq!(wire[..4], u32::from(*tag).to_le_bytes(), "bincode index");
+            let mut bytes = Vec::new();
+            encode_external_domain_tx(tx, &mut bytes);
+            assert_eq!(bytes[0], *tag, "signing preimage tag");
+        }
+
+        let reg_hash = |r: RollupRegistrationRequest| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::RegisterRollup(Box::new(r)),
+            ))
+            .signing_hash()
+        };
+        let base = reg_hash(request.clone());
+        let mut other = request.clone();
+        other.spec.da_binding = RollupDaBinding::ExternalDaDomain {
+            da_domain: DomainKey([0x55; 32]),
+            min_samples: 16,
+            data_commitment_slot: [0x05; 32],
+        };
+        assert_ne!(reg_hash(other), base, "the DA commitment slot is signed");
+        let mut other = request;
+        other.bond_atoms += 1;
+        assert_ne!(reg_hash(other), base, "the deposit is signed");
+
+        let proof_hash = |p: RollupStateProofSubmission| {
+            signed_variant(TransactionType::ExternalDomain(
+                ExternalDomainTx::SubmitRollupStateProof(Box::new(p)),
+            ))
+            .signing_hash()
+        };
+        let base = proof_hash(proof.clone());
+        let mut other = proof.clone();
+        other.da_height = Some(51);
+        assert_ne!(proof_hash(other), base, "the DA height is signed");
+        let mut other = proof.clone();
+        other.data_commitment_proof = vec![vec![11]];
+        assert_ne!(proof_hash(other), base, "the DA commitment proof is signed");
+        let mut other = proof;
+        other.model_slot_proof.clear();
+        assert_ne!(proof_hash(other), base, "the model slot proof is signed");
     }
 
     #[test]

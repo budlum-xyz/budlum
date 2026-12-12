@@ -154,6 +154,7 @@ pub mod prover;
 pub mod quorum;
 pub mod registry;
 pub mod restaking_avs;
+pub mod rollup_l1;
 pub mod selftest;
 pub mod sentry;
 pub mod simplex_bft;
