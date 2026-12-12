@@ -48,8 +48,9 @@
 //!    prover remains slashable on contradiction).
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! admission/submission/slashing; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
+//! admission/submission/slashing; reached from `AdapterSpec::SolanaTowerBft`
+//! through `IntakeState::register_domain`, where an unpinned spec is refused
+//! with `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;

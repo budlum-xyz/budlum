@@ -690,16 +690,18 @@ impl AdapterSpec {
                 crate::cross_domain::external::mina_recursive::SuccinctRecursiveAdapter::with_golden,
             ),
             Self::OuroborosMithril { network, pinned } => box_with_golden(
-                || match pinned {
-                    Some(pinned) => pinned.build_adapter(network),
+                || {
                     // `None` is the closed admission state: `register_domain`
                     // refuses it, and an adapter built from it holds no epoch
                     // stake, so it certifies nothing.
-                    None => {
-                        crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
-                            network, 0,
-                        )
-                    }
+                    pinned.as_ref().map_or_else(
+                        || {
+                            crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::new(
+                                network, 0,
+                            )
+                        },
+                        |pin| pin.build_adapter(network),
+                    )
                 },
                 golden,
                 crate::cross_domain::external::ouroboros_mithril::OuroborosMithrilAdapter::with_golden,
