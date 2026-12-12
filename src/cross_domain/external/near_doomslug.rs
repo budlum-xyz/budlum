@@ -97,6 +97,19 @@ pub struct PinnedNearEpoch {
     pub block_producers: Vec<NearBlockProducer>,
 }
 
+impl PinnedNearEpoch {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a bounded, non-empty producer table of distinct accounts and keys, each
+    /// with non-zero stake.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        validate_bp_table(&self.block_producers).map(|_| ())
+    }
+}
+
 /// Canonical commitment `next_bp_hash` over an ordered NEAR block-producer list,
 /// binding account IDs, Ed25519 keys, `u128` stakes, and PQ key commitments.
 #[must_use]

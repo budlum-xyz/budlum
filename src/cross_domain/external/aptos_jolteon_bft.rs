@@ -73,6 +73,17 @@ pub struct PinnedJolteonEpochState {
 }
 
 impl PinnedJolteonEpochState {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a bounded, non-empty committee of distinct non-zero keys, each with
+    /// non-zero voting power.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        AptosJolteonAdapter::build_committee_map(self).map(|_| ())
+    }
+
     /// Canonical domain-separated commitment over `(epoch, ordered validators)`.
     ///
     /// WIRING: committed in `next_epoch_validators_digest` on epoch-boundary blocks.

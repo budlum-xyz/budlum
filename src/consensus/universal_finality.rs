@@ -733,7 +733,10 @@ impl FinalityGuarantee {
             // `for_external_spec_with_backing` still lowers this ceiling to
             // the observed backing of the last accepted attestation.
             AdapterSpec::SolanaTowerBft { pinned, .. } => {
-                let sealed = pinned.is_some();
+                // A pin is sound only when the adapter would accept it: an
+                // empty or degenerate roster carries no quorum to tolerate
+                // anything with.
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     quantum_posture: QuantumClass::Classical,
@@ -774,7 +777,7 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::AptosJolteonBft { pinned, .. } => {
-                let sealed = pinned.is_some();
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     quantum_posture: QuantumClass::Classical,
@@ -791,7 +794,7 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::NearDoomslugBft { pinned, .. } => {
-                let sealed = pinned.is_some();
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     quantum_posture: QuantumClass::Classical,
@@ -810,7 +813,14 @@ impl FinalityGuarantee {
             AdapterSpec::ChainKeyNiDkg { pinned, .. } => {
                 // A root that pins a key in the retired post-quantum profile
                 // attests nothing, so it seals nothing either.
-                let sealed = pinned.as_ref().is_some_and(|p| p.root_pq_pubkey.is_empty());
+                // A root with no subnet, no threshold key or no DKG interval
+                // names no committee, so it seals nothing either.
+                let sealed = pinned.as_ref().is_some_and(|p| {
+                    p.root_pq_pubkey.is_empty()
+                        && p.subnet_id != [0u8; 32]
+                        && !p.root_bls_pubkey.is_empty()
+                        && p.dkg_interval_length > 0
+                });
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     quantum_posture: QuantumClass::Classical,
@@ -827,8 +837,9 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::HeterogeneousMultiProver { pinned, .. } => {
-                let sealed = pinned.is_some();
-                let pq = pinned.as_ref().is_some_and(|p| p.require_pq_leg);
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
+                // A posture is claimed only for a pin that can seal at all.
+                let pq = sealed && pinned.as_ref().is_some_and(|p| p.require_pq_leg);
                 Self {
                     reversibility: FinalityReversibility::DeterministicQuorum,
                     quantum_posture: if pq {
@@ -849,7 +860,7 @@ impl FinalityGuarantee {
                 }
             }
             AdapterSpec::StarkValidityRollup { pinned, .. } => {
-                let sealed = pinned.is_some();
+                let sealed = pinned.as_ref().is_some_and(|p| p.validate().is_ok());
                 Self {
                     reversibility: if sealed {
                         FinalityReversibility::CryptographicValidity
@@ -3375,6 +3386,189 @@ mod external_backing_tests {
                         | FinalityReversibility::DeterministicQuorum
                 ),
                 "{name}: an unpinned declaration must not claim a strong class"
+            );
+        }
+    }
+
+    #[test]
+    fn a_degenerate_pin_declares_no_fault_tolerance() {
+        use crate::cross_domain::external::aptos_jolteon_bft::{
+            JolteonValidator, PinnedJolteonEpochState,
+        };
+        use crate::cross_domain::external::chain_key_ni_dkg::PinnedChainKeyRoot;
+        use crate::cross_domain::external::heterogeneous_multiprover::{
+            MultiProverCommitteeMember, PinnedFaultProposer, PinnedMultiProverConfig,
+        };
+        use crate::cross_domain::external::near_doomslug::{NearBlockProducer, PinnedNearEpoch};
+        use crate::cross_domain::external::solana_tower_bft::{PinnedSolEpoch, SolanaValidator};
+        use crate::cross_domain::external::stark_validity_rollup::PinnedStarkRollupConfig;
+        use crate::cross_domain::external::AdapterSpec;
+
+        let advertised = |spec: &AdapterSpec| {
+            FinalityGuarantee::for_external_spec_declared(spec).fault_tolerance_bps
+        };
+        let sol_validator = |seed: u8, stake: u64| SolanaValidator {
+            vote_account: [seed; 32],
+            stake_lamports: stake,
+            ed25519_pubkey: [seed.wrapping_add(100); 32],
+            pq_pubkey: Vec::new(),
+        };
+        let sol_epoch = |first_slot: u64, last_slot: u64, validators: Vec<SolanaValidator>| {
+            AdapterSpec::SolanaTowerBft {
+                network: "solana".into(),
+                pinned: Some(PinnedSolEpoch {
+                    genesis_hash_hex: "4w4".repeat(20),
+                    epoch: 1,
+                    first_slot,
+                    last_slot,
+                    has_bonded_slash_escrow: false,
+                    validators,
+                }),
+            }
+        };
+
+        // The sound pin keeps its ceiling, so the guard cannot pass by
+        // refusing everything.
+        let sound = sol_epoch(0, 432_000, vec![sol_validator(1, 10), sol_validator(2, 20)]);
+        assert_eq!(advertised(&sound), BFT_FAULT_TOLERANCE_BPS);
+
+        let empty_roster = sol_epoch(0, 432_000, Vec::new());
+        let inverted = sol_epoch(900, 100, vec![sol_validator(1, 10)]);
+        let duplicate = sol_epoch(0, 432_000, vec![sol_validator(1, 10), sol_validator(1, 10)]);
+        let weightless = sol_epoch(0, 432_000, vec![sol_validator(1, 0)]);
+
+        let jolteon = |validators: Vec<JolteonValidator>| AdapterSpec::AptosJolteonBft {
+            network: "aptos".into(),
+            pinned: Some(PinnedJolteonEpochState {
+                epoch: 1,
+                validators,
+            }),
+        };
+        let sound_jolteon = jolteon(vec![JolteonValidator {
+            ed25519_pubkey: [3; 32],
+            voting_power: 10,
+            pq_pubkey: Vec::new(),
+        }]);
+        assert_eq!(advertised(&sound_jolteon), BFT_FAULT_TOLERANCE_BPS);
+        let empty_jolteon = jolteon(Vec::new());
+        let zero_power = jolteon(vec![JolteonValidator {
+            ed25519_pubkey: [3; 32],
+            voting_power: 0,
+            pq_pubkey: Vec::new(),
+        }]);
+
+        let near = |ed25519_pubkey: [u8; 32]| AdapterSpec::NearDoomslugBft {
+            network: "near".into(),
+            pinned: Some(PinnedNearEpoch {
+                epoch_id: [1; 32],
+                next_epoch_id: [2; 32],
+                next_bp_hash: [3; 32],
+                block_producers: vec![NearBlockProducer {
+                    account_id: "node0".into(),
+                    ed25519_pubkey,
+                    stake: 10,
+                    pq_pubkey: Vec::new(),
+                }],
+            }),
+        };
+        assert_eq!(advertised(&near([4; 32])), BFT_FAULT_TOLERANCE_BPS);
+        let zero_key_near = near([0; 32]);
+
+        let chain_key =
+            |subnet_id: [u8; 32], dkg_interval_length: u64| AdapterSpec::ChainKeyNiDkg {
+                network: "ic".into(),
+                pinned: Some(PinnedChainKeyRoot {
+                    subnet_id,
+                    root_bls_pubkey: vec![2; 96],
+                    root_pq_pubkey: Vec::new(),
+                    dkg_interval_length,
+                    min_registry_version: 1,
+                }),
+            };
+        assert_eq!(
+            advertised(&chain_key([5; 32], 400)),
+            BFT_FAULT_TOLERANCE_BPS
+        );
+        let zero_subnet = chain_key([0; 32], 400);
+        let no_interval = chain_key([5; 32], 0);
+
+        let multi_prover = |fault_proposers: Vec<PinnedFaultProposer>,
+                            committee: Vec<MultiProverCommitteeMember>| {
+            AdapterSpec::HeterogeneousMultiProver {
+                network: "rollup".into(),
+                pinned: Some(PinnedMultiProverConfig {
+                    stark_program_hash: [6; 32],
+                    chain_id: 1,
+                    challenge_window_secs: 60,
+                    min_fault_bond_atoms: 1,
+                    fault_proposers,
+                    expected_measurement: [7; 32],
+                    committee,
+                    require_canonical_stark_set: false,
+                    require_pq_leg: true,
+                }),
+            }
+        };
+        let proposer = PinnedFaultProposer {
+            ed25519_pk: [8; 32],
+            pq_pk: Vec::new(),
+        };
+        let member = |weight: u64| MultiProverCommitteeMember {
+            ed25519_pk: [9; 32],
+            pq_pk: Vec::new(),
+            weight,
+        };
+        let sound_multi = multi_prover(vec![proposer.clone()], vec![member(10)]);
+        assert_eq!(advertised(&sound_multi), BFT_FAULT_TOLERANCE_BPS);
+        let no_proposer = multi_prover(Vec::new(), vec![member(10)]);
+        let weightless_seat = multi_prover(vec![proposer], vec![member(0)]);
+        assert_eq!(
+            FinalityGuarantee::for_external_spec_declared(&no_proposer).quantum_posture,
+            QuantumClass::Classical,
+            "a pin that cannot seal claims no post-quantum posture"
+        );
+
+        let rollup = |pinned_program_hash: [u8; 32]| AdapterSpec::StarkValidityRollup {
+            network: "starknet".into(),
+            pinned: Some(PinnedStarkRollupConfig {
+                network_id: "starknet".into(),
+                chain_id: 1,
+                pinned_program_hash,
+                trusted_batch_number: 0,
+                trusted_state_root: [1; 32],
+                expected_forced_queue_head: [2; 32],
+                max_forced_inclusion_lag_batches: 1,
+                require_canonical_program: false,
+            }),
+        };
+        assert_eq!(
+            advertised(&rollup([3; 32])),
+            VALIDITY_PROOF_FAULT_TOLERANCE_BPS
+        );
+        let zero_program = rollup([0; 32]);
+
+        for (name, spec) in [
+            ("empty Solana roster", empty_roster),
+            ("inverted Solana slot range", inverted),
+            ("duplicate Solana key", duplicate),
+            ("zero Solana stake", weightless),
+            ("empty Jolteon committee", empty_jolteon),
+            ("zero Jolteon voting power", zero_power),
+            ("all-zero NEAR producer key", zero_key_near),
+            ("zero chain-key subnet", zero_subnet),
+            ("zero chain-key DKG interval", no_interval),
+            ("no multi-prover proposer", no_proposer),
+            ("weightless multi-prover seat", weightless_seat),
+            ("zero rollup program hash", zero_program),
+        ] {
+            let guarantee = FinalityGuarantee::for_external_spec_declared(&spec);
+            assert_eq!(
+                guarantee.fault_tolerance_bps, 0,
+                "{name}: a degenerate pin advertised fault tolerance"
+            );
+            assert!(
+                !guarantee.attestation.state_root,
+                "{name}: a degenerate pin attests to no state"
             );
         }
     }
