@@ -1354,6 +1354,17 @@ pub fn line_value(output: &str, prefix: &str) -> Option<String> {
         .map(|rest| rest.trim().to_string())
 }
 
+/// The hash `bud tx send` printed for the transaction it signed, from its
+/// `tx hash (signed, version N): <hash>` line.
+fn signed_tx_hash(output: &str) -> Option<String> {
+    line_value(output, "tx hash (signed, version ")
+        .and_then(|rest| {
+            rest.split_once("): ")
+                .map(|(_, hash)| hash.trim().to_string())
+        })
+        .filter(|hash| !hash.is_empty())
+}
+
 /// The address a rehearsal key file holds, without its `0x`.
 ///
 /// The ceremony creates `alice` and `bob` before the genesis is assembled, so
@@ -1527,9 +1538,7 @@ fn scenario_transfer(backend: &Backend<'_>, wallets: &Wallets) -> Result<String,
         "--fee",
         "1000",
     ])?;
-    let hash = line_value(&output, "tx hash (signed, V7):")
-        .or_else(|| line_value(&output, "tx hash (signed, V5):"))
-        .ok_or("tx send printed no hash")?;
+    let hash = signed_tx_hash(&output).ok_or("tx send printed no hash")?;
     wait_for(60, || (balance(&wallets.bob) >= AMOUNT).then_some(()))
         .ok_or("the transfer did not land within 120 s")?;
     let path = format!("/v1/txs/{}", hash.trim_start_matches("0x"));
@@ -2801,6 +2810,14 @@ mod tests {
         let output = "address: 0xabc\nkey file: /tmp/x\n";
         assert_eq!(line_value(output, "address: 0x"), Some("abc".into()));
         assert_eq!(line_value(output, "missing"), None);
+    }
+
+    #[test]
+    fn reads_the_signed_hash_bud_tx_send_prints() {
+        let output = "tx hash (signed, version 7): 0xab12\nsent - node tx hash: 0xab12\n";
+        assert_eq!(signed_tx_hash(output), Some("0xab12".into()));
+        assert_eq!(signed_tx_hash("tx hash (signed, V7): 0xab12\n"), None);
+        assert_eq!(signed_tx_hash("tx hash (signed, version 7): \n"), None);
     }
 
     #[test]
