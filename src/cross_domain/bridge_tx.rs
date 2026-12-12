@@ -2479,4 +2479,20 @@ mod tests {
         )
         .is_err());
     }
+
+    /// A relay mint credits the recipient and then the relayer with no
+    /// rollback between, so the pre-check is what keeps a mint from landing
+    /// half: when both credits go to one account, each fits alone and only
+    /// their sum overflows, and the sum is what is refused.
+    #[test]
+    fn the_relay_credit_pre_check_catches_the_sum() {
+        let mut state = AccountState::new();
+        let both = Address::from([0x31; 32]);
+        let other = Address::from([0x32; 32]);
+        state.add_balance(&both, u64::MAX - 10);
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (other, 6)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 4)).is_ok());
+        assert!(ensure_relay_credits_fit(&state, (both, 6), (both, 6)).is_err());
+        assert!(ensure_relay_credits_fit(&state, (both, 11), (other, 0)).is_err());
+    }
 }

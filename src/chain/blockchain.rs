@@ -3201,6 +3201,24 @@ impl Blockchain {
         Some((profile, entry, descriptor))
     }
 
+    /// The bridge economic guard's record for `domain`, its ceiling in force
+    /// and the blocks elapsed since its window breach, read at the tip.
+    #[must_use]
+    pub fn bridge_guard_view(
+        &self,
+        domain: u32,
+    ) -> Option<(
+        crate::cross_domain::economic_guard::DomainEconomicRecord,
+        u128,
+        Option<u64>,
+    )> {
+        let guard = &self.state.bridge_state.economic_guard;
+        let record = guard.record(domain)?.clone();
+        let ceiling = crate::cross_domain::economic_guard::effective_ceiling_atoms(&record);
+        let tip = self.chain.last().map_or(0, |b| b.index);
+        Some((record, ceiling, guard.window_breach_block_lag(domain, tip)))
+    }
+
     /// Every registered external domain's profile, with the summary line the
     /// RPC surface prints. The profile module is deliberately judgement-free;
     /// this is the one place production iterates it.

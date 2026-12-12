@@ -3596,6 +3596,61 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn get_bridge_guard(&self, domain: u32) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::cross_domain::economic_guard::DomainGuardStatus;
+        let Some((record, ceiling, lag)) = self.chain.get_bridge_guard(domain).await else {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "No bridge ceiling is installed for this domain",
+                None::<()>,
+            ));
+        };
+        let status = match record.status {
+            DomainGuardStatus::Active => serde_json::json!({ "state": "active" }),
+            DomainGuardStatus::FrozenByContradiction {
+                frozen_at_height,
+                evidence_digest,
+            } => serde_json::json!({
+                "state": "frozen",
+                "frozenAtHeight": frozen_at_height,
+                "evidenceDigest": format!("0x{}", hex::encode(evidence_digest)),
+            }),
+        };
+        let bond = record.prover_bond.as_ref().map(|b| {
+            serde_json::json!({
+                "prover": b.prover.to_hex(),
+                "liveAtoms": b.live_atoms().to_string(),
+                "slashedAtoms": b.slashed_atoms.to_string(),
+                "unbondingEpoch": b.unbonding_epoch,
+            })
+        });
+        let breach = record.window_breach.as_ref().map(|w| {
+            serde_json::json!({
+                "height": w.height,
+                "window": w.window,
+                "requestedAtoms": w.requested_atoms.to_string(),
+                "usedAtoms": w.used_atoms.to_string(),
+                "ceilingAtoms": w.ceiling_atoms.to_string(),
+                "singleAttemptOverCeiling": w.single_attempt_over_ceiling,
+            })
+        });
+        Ok(serde_json::json!({
+            "domain": domain,
+            "status": status,
+            "ceilingAtoms": ceiling.to_string(),
+            "windowBlocks": record.policy.window_blocks,
+            "activeWindow": record.active_window,
+            "windowUsedAtoms": record.window_used_atoms.to_string(),
+            "proverBond": bond,
+            "pinnedProverKey": record
+                .policy
+                .prover_ed25519_pubkey
+                .map(|k| format!("0x{}", hex::encode(k))),
+            "windowBreach": breach,
+            "breachLagBlocks": lag,
+        }))
+    }
+
     async fn get_external_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let profiles = self.chain.get_external_domain_profiles().await;
         let items: Vec<serde_json::Value> = profiles

@@ -299,6 +299,12 @@ pub trait BudlumApi {
     #[method(name = "bud_getExternalDomains")]
     async fn get_external_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Reads the bridge economic guard for one settlement domain: its
+    /// status, the ceiling in force, the window spent, the prover bond and
+    /// pinned key, and the last window breach with the blocks elapsed since.
+    #[method(name = "bud_getBridgeGuard")]
+    async fn get_bridge_guard(&self, domain: u32) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The deterministic digest of the external-intake state. Two nodes that
     /// applied the same registrations and attestations return the same value;
     /// this is the cross-node commitment until the header earns a root (see

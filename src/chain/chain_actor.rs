@@ -370,6 +370,16 @@ pub enum ChainCommand {
         oneshot::Sender<Vec<(crate::cross_domain::external::DomainProfile, String)>>,
     ),
     GetExternalIntakeDigest(oneshot::Sender<Result<[u8; 32], String>>),
+    GetBridgeGuard(
+        u32,
+        oneshot::Sender<
+            Option<(
+                crate::cross_domain::economic_guard::DomainEconomicRecord,
+                u128,
+                Option<u64>,
+            )>,
+        >,
+    ),
     GetExternalQuorumRound(
         crate::cross_domain::external::DomainKey,
         u64,
@@ -1942,6 +1952,20 @@ impl ChainHandle {
             .tx
             .send(ChainCommand::GetExternalDomainProfile(key, tx))
             .await;
+        rx.await.unwrap_or(None)
+    }
+
+    /// Reads the bridge economic guard's record for one domain.
+    pub async fn get_bridge_guard(
+        &self,
+        domain: u32,
+    ) -> Option<(
+        crate::cross_domain::economic_guard::DomainEconomicRecord,
+        u128,
+        Option<u64>,
+    )> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetBridgeGuard(domain, tx)).await;
         rx.await.unwrap_or(None)
     }
 
@@ -3645,6 +3669,9 @@ impl ChainActor {
                 }
                 ChainCommand::GetExternalDomainProfiles(res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_domain_profiles());
+                }
+                ChainCommand::GetBridgeGuard(domain, res_tx) => {
+                    let _ = res_tx.send(self.blockchain.bridge_guard_view(domain));
                 }
                 ChainCommand::GetExternalIntakeDigest(res_tx) => {
                     let _ = res_tx.send(self.blockchain.state.settlement.external_intake_digest());

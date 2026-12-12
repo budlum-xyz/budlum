@@ -1380,6 +1380,18 @@ impl BridgeEconomicGuard {
         self.domains.get(&domain_id)
     }
 
+    /// Blocks elapsed since `domain`'s recorded window breach, at
+    /// `now_height`: the detection delay a monitor reads, `None` when the
+    /// domain has no breach on record.
+    #[must_use]
+    pub fn window_breach_block_lag(&self, domain: DomainId, now_height: u64) -> Option<u64> {
+        self.domains
+            .get(&domain)?
+            .window_breach
+            .as_ref()
+            .map(|breach| now_height.saturating_sub(breach.height))
+    }
+
     /// Every domain whose last refused flow exceeded its window ceiling,
     /// paired with the witness of that refusal.
     ///
@@ -4369,6 +4381,26 @@ mod tests {
             Err(EconomicGuardError::RedundantEvidence(_))
         ));
         assert_eq!(guard.root(), before);
+    }
+
+    /// A breach leaves a lag a monitor reads in blocks: the detection
+    /// delay, not only the fact that a ceiling exists.
+    #[test]
+    fn a_window_breach_reads_as_blocks_elapsed() {
+        let mut guard = BridgeEconomicGuard::new();
+        guard
+            .configure_domain(77, signature_set_policy(3_000, 100), None)
+            .unwrap();
+        assert_eq!(guard.window_breach_block_lag(77, 25), None);
+        let ceiling = effective_ceiling_atoms(guard.record(77).unwrap());
+        assert!(ceiling > 0);
+        guard.check_and_record_flow(77, ceiling, 10).unwrap();
+        assert!(matches!(
+            guard.check_and_record_flow(77, 1, 20),
+            Err(EconomicGuardError::CeilingExceeded { .. })
+        ));
+        assert_eq!(guard.window_breach_block_lag(77, 25), Some(5));
+        assert_eq!(guard.window_breach_block_lag(78, 25), None);
     }
 
     fn refusal_test_certificate(
