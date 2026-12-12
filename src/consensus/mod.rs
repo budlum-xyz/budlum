@@ -542,6 +542,18 @@ pub trait ConsensusEngine: Send + Sync {
                 block.transactions.len()
             )));
         }
+        // Every transaction honours the per-transaction ceiling the gossip
+        // and RPC doors enforce (`MAX_TX_BYTES` over the protobuf encoding).
+        // The whole-block JSON cap below does not: one transaction could
+        // take most of the block and still pass it.
+        for tx in &block.transactions {
+            crate::network::protocol::NetworkMessage::validate_tx_size(tx).map_err(|e| {
+                ConsensusError(format!(
+                    "Block carries a transaction over MAX_TX_BYTES ({}): {e:?}",
+                    crate::consensus::budget::MAX_TX_BYTES
+                ))
+            })?;
+        }
         // The LDF certificate the block carries is bounded on its own (its
         // wire size, by the attestation count), not against the
         // transactions: a large lane A set must not crowd them out or make
@@ -678,6 +690,32 @@ pub trait ConsensusEngine: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_carrying_a_transaction_over_the_ceiling_is_refused() {
+        let engine = crate::consensus::pow::PoWEngine::new(0);
+        let tx = |len: usize| {
+            crate::core::transaction::Transaction::new_with_chain_id(
+                crate::core::address::Address::from([1u8; 32]),
+                crate::core::address::Address::zero(),
+                1,
+                0,
+                0,
+                vec![0u8; len],
+                45262,
+                crate::core::transaction::TransactionType::Transfer,
+            )
+        };
+        let small = Block::new(1, "0".repeat(64), vec![tx(64)]);
+        engine
+            .validate_block_size(&small)
+            .expect("a block of small transactions passes");
+        let heavy = Block::new(1, "0".repeat(64), vec![tx(budget::MAX_TX_BYTES + 1)]);
+        let refused = engine
+            .validate_block_size(&heavy)
+            .expect_err("one transaction over MAX_TX_BYTES must refuse the block");
+        assert!(refused.0.contains("MAX_TX_BYTES"), "{}", refused.0);
+    }
 
     /// A claim is priced from the parent's stamp, which every node reads the
     /// same way, and the ladder still walks in real time.

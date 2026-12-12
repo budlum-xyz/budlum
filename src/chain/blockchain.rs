@@ -7823,26 +7823,7 @@ impl Blockchain {
                     block.state_root, computed_root
                 ));
             }
-            if self.sharding.is_active_at(block.index) {
-                let expected_shards =
-                    crate::sharding::shards_commitment(&commit_state, self.sharding.num_shards);
-                match block.shards_root {
-                    Some(actual) if actual == expected_shards => {}
-                    Some(actual) => {
-                        return Err(format!(
-                            "Shards commitment mismatch: expected {}, got {}",
-                            hex::encode(expected_shards),
-                            hex::encode(actual)
-                        ));
-                    }
-                    None => {
-                        return Err(format!(
-                            "Block {} is missing the shards commitment required from height {}",
-                            block.index, self.sharding.activation_height
-                        ));
-                    }
-                }
-            }
+            self.validate_shards_root(&commit_state, &block)?;
         }
 
         // Commit durably to database first, ensuring fail-closed security
@@ -8177,9 +8158,40 @@ impl Blockchain {
                     block.index
                 ));
             }
+            self.validate_shards_root(&next_state, block)
+                .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
             state = next_state;
         }
         Ok(state)
+    }
+
+    /// The shards commitment rule, the same on the tip and on a reorg
+    /// candidate: while sharding is active the block carries the commitment
+    /// recomputed over `state`; while it is not, the block carries none, so an
+    /// unchecked value cannot ride inside `Block::hash`.
+    fn validate_shards_root(&self, state: &AccountState, block: &Block) -> Result<(), String> {
+        if self.sharding.is_active_at(block.index) {
+            let expected = crate::sharding::shards_commitment(state, self.sharding.num_shards);
+            match block.shards_root {
+                Some(actual) if actual == expected => Ok(()),
+                Some(actual) => Err(format!(
+                    "Shards commitment mismatch: expected {}, got {}",
+                    hex::encode(expected),
+                    hex::encode(actual)
+                )),
+                None => Err(format!(
+                    "Block {} is missing the shards commitment required from height {}",
+                    block.index, self.sharding.activation_height
+                )),
+            }
+        } else if block.shards_root.is_some() {
+            Err(format!(
+                "Block {} carries a shards commitment while sharding is inactive",
+                block.index
+            ))
+        } else {
+            Ok(())
+        }
     }
     /// Entries in a locator. The protocol accepts
     /// `MAX_HEADER_LOCATOR_HASHES`; the power-of-two stride below reaches
@@ -13900,6 +13912,22 @@ mod tests {
             bc.early_finality_votes.precommits.is_empty(),
             "every precommit for the round's (epoch, height) is replayed"
         );
+    }
+
+    #[test]
+    fn a_shards_commitment_is_refused_while_sharding_is_inactive() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let bc = Blockchain::new(consensus, None, 45262, None);
+        assert!(!bc.sharding.is_active_at(1));
+        let mut block =
+            crate::core::block::Block::new_with_chain_id(1, "0".repeat(64), Vec::new(), 45262);
+        bc.validate_shards_root(&bc.state, &block)
+            .expect("no commitment while inactive is the rule");
+        block.shards_root = Some([0x22; 32]);
+        let refused = bc
+            .validate_shards_root(&bc.state, &block)
+            .expect_err("an unchecked commitment must not ride in the block hash");
+        assert!(refused.contains("while sharding is inactive"), "{refused}");
     }
 
     #[test]
