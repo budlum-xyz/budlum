@@ -253,7 +253,7 @@ const MAX_MERKLE_PROOF_DEPTH: usize = 64;
 /// the last node. It can be promoted again or paired with a left sibling,
 /// but it can never have a right sibling, and the layer it lands on cannot
 /// already be the root. Proofs that break either constraint, or that run
-/// past [`MAX_MERKLE_PROOF_DEPTH`], are refused rather than folded into a
+/// past `MAX_MERKLE_PROOF_DEPTH`, are refused rather than folded into a
 /// root that some honest tree also commits to.
 #[must_use]
 pub fn merkle_root_from_proof(

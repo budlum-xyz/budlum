@@ -82,7 +82,7 @@ pub enum KdfError {
     /// A policy key failed.
     Policy(PolicyError),
     /// The passphrase holds a NUL byte or is longer than
-    /// [`MAX_PASSPHRASE_BYTES`].
+    /// `MAX_PASSPHRASE_BYTES`.
     Passphrase,
 }
 

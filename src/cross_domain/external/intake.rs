@@ -1132,7 +1132,7 @@ pub struct IntakeState {
     >,
     /// Governance pins for the inline-anchored families, keyed by external
     /// network. Registration admits such a spec only when its
-    /// [`AdapterSpec::inline_spec_pin`] equals the pin installed here.
+    /// `AdapterSpec::inline_spec_pin` equals the pin installed here.
     #[serde(default)]
     pub pinned_inline_specs: std::collections::BTreeMap<String, PinnedInlineSpec>,
 }
@@ -1276,7 +1276,7 @@ pub struct PinnedInlineSpec {
     /// The verifier family byte of the pinned spec
     /// (`ExternalVerifierFamily as u8`).
     pub family: u8,
-    /// [`AdapterSpec::inline_spec_pin`] of the one spec governance admits.
+    /// `AdapterSpec::inline_spec_pin` of the one spec governance admits.
     pub spec_digest: [u8; 32],
 }
 
@@ -3861,7 +3861,7 @@ impl IntakeState {
     /// Budlum blocks. The fork is checked now, against the version policy as
     /// it stands and against the spec's pinned fork schedule, but the version
     /// policy does not change until the window has passed unrefuted
-    /// ([`Self::activate_matured_fork_schedules`]). One fork per domain waits
+    /// (`activate_matured_fork_schedules`). One fork per domain waits
     /// at a time.
     ///
     /// # Errors

@@ -27,9 +27,12 @@
 //!    external domain fails closed on overflow, zero ceiling, or freeze.
 //! 3. **Admin-keyless contradiction breaker & prover slashing
 //!    ([`BridgeEconomicGuard::submit_contradiction`])**: accepts either a
-//!    hybrid-signed dual-root statement or verified protocol-level slashing
-//!    evidence from [`RestakingAvsAdapter`], [`AuxPowPopAdapter`], or
-//!    [`SimplexBftAdapter`], atomically freezes the domain in
+//!    dual-root statement signed with the prover's Ed25519 key or verified
+//!    protocol-level slashing evidence from
+//!    [`RestakingAvsAdapter`](crate::cross_domain::external::restaking_avs::RestakingAvsAdapter),
+//!    [`AuxPowPopAdapter`](crate::cross_domain::external::auxpow_pop::AuxPowPopAdapter),
+//!    or [`SimplexBftAdapter`](crate::cross_domain::external::simplex_bft::SimplexBftAdapter),
+//!    atomically freezes the domain in
 //!    [`DomainGuardStatus::FrozenByContradiction`], rejects evidence replay,
 //!    and invokes [`ProverBond::slash`] to cut the bonded prover and compute
 //!    the challenger reward.

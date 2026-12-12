@@ -860,7 +860,7 @@ impl Mempool {
     /// bounded.
     ///
     /// Overdue transactions go first. A transaction that has waited
-    /// [`OVERDUE_INCLUSION_MS`] or longer is put ahead of the fee order,
+    /// `OVERDUE_INCLUSION_MS` or longer is put ahead of the fee order,
     /// oldest first, within a quarter of the block (by count and by bytes):
     /// a stream of higher bids can delay a transaction, but it cannot keep it
     /// out of every block while the producer follows this order. The rest of
