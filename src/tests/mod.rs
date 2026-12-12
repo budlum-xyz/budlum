@@ -11,6 +11,8 @@ pub mod bridge_lifecycle;
 #[cfg(test)]
 pub mod conformance_locks;
 #[cfg(test)]
+pub mod finality_write_path;
+#[cfg(test)]
 pub mod global_header_sequence;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
