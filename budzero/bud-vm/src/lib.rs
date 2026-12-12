@@ -779,9 +779,11 @@ impl Vm {
                         ((u128::from(self.context.block_height) % p + u128::from(src1_val) % p) % p)
                             as u64
                     }
-                    10..=13 if self.mainnet_mode || self.context.sender_words != [0u64; 4] => {
+                    bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST
+                        if self.mainnet_mode || self.context.sender_words != [0u64; 4] =>
+                    {
                         let words = self.context.effective_sender_words();
-                        let idx = (inst.imm - 10) as usize;
+                        let idx = (inst.imm - bud_isa::SYSCALL_SENDER_WORD_FIRST) as usize;
                         words.get(idx).copied().unwrap_or(0)
                     }
                     _ => 0,
