@@ -407,6 +407,69 @@ pub enum AdapterSpec {
 }
 
 impl AdapterSpec {
+    /// The built-in verifier family this spec is registered as.
+    ///
+    /// The spec variant is the registration decision; the descriptor a built
+    /// adapter advertises is adapter-supplied and may drift. Admission holds
+    /// the descriptor to this family (see [`Self::check_family_binding`]), so
+    /// the finality policy never prices a family other than the one that was
+    /// registered.
+    #[must_use]
+    pub(crate) const fn verifier_family(
+        &self,
+    ) -> crate::domain::finality_proof_model::ExternalVerifierFamily {
+        use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
+        match self {
+            Self::EthereumSync { .. } => Family::EthereumGasperSync,
+            Self::ZkVm { .. } => Family::BudZkVmExecution,
+            Self::BitcoinSpv { .. } => Family::BitcoinNakamotoPow,
+            Self::TendermintCommit { .. } => Family::TendermintBft,
+            Self::DataAvailability { .. } => Family::CelestiaDas,
+            Self::HotStuffQc { .. } => Family::HotStuffChainedBft,
+            Self::DagCertificate { .. } => Family::BullsharkDagBft,
+            Self::CasperFfg { .. } => Family::CasperFfg,
+            Self::MysticetiDag { .. } => Family::MysticetiDag,
+            Self::BitVmCovenant { .. } => Family::BitVmCovenant,
+            Self::SolanaTowerBft { .. } => Family::SolanaTowerBft,
+            Self::PoSpaceVdf { .. } => Family::PoSpaceVdf,
+            Self::AptosJolteonBft { .. } => Family::AptosJolteonBft,
+            Self::NearDoomslugBft { .. } => Family::NearDoomslugBft,
+            Self::ChainKeyNiDkg { .. } => Family::ChainKeyNiDkg,
+            Self::BabylonEots { .. } => Family::BabylonEots,
+            Self::NipopowSuperblock { .. } => Family::NipopowSuperblock,
+            Self::Ghostdag { .. } => Family::GhostdagPow,
+            Self::HoneyBadgerBft { .. } => Family::HoneyBadgerBft,
+            Self::HeterogeneousMultiProver { .. } => Family::HeterogeneousMultiProver,
+            Self::StarkValidityRollup { .. } => Family::StarkValidityRollup,
+            Self::AuxPowPop { .. } => Family::AuxPowPop,
+            Self::BasedPreconf { .. } => Family::BasedPreconf,
+            Self::MinaSuccinctRecursive { .. } => Family::MinaSuccinctRecursive,
+            Self::OuroborosMithril { .. } => Family::OuroborosMithril,
+            Self::RestakingAvs { .. } => Family::RestakingAvs,
+            Self::SimplexBft { .. } => Family::SimplexBft,
+            Self::StellarScp { .. } => Family::StellarScp,
+            Self::TonCatchainBft { .. } => Family::TonCatchainBft,
+        }
+    }
+
+    /// Refuses a descriptor whose `consensus_kind` is not the canonical kind
+    /// of the family this spec is registered as.
+    ///
+    /// # Errors
+    ///
+    /// [`IntakeError::FamilyBindingMismatch`] naming both kinds.
+    pub fn check_family_binding(&self, descriptor: &AdapterDescriptor) -> Result<(), IntakeError> {
+        let expected = self.verifier_family().consensus_kind();
+        if descriptor.consensus_kind == expected {
+            Ok(())
+        } else {
+            Err(IntakeError::FamilyBindingMismatch {
+                expected: expected.to_string(),
+                found: descriptor.consensus_kind.clone(),
+            })
+        }
+    }
+
     /// The network this spec serves. Every variant carries one; the accessor
     /// exists so the intake can index registrations without matching.
     #[must_use]
@@ -1298,6 +1361,10 @@ pub enum IntakeError {
     ForkChallengeWindowClosed { closed_at: u64 },
     #[error("refused by the version policy: {0}")]
     Fork(#[from] crate::cross_domain::external::versioning::ForkError),
+    #[error(
+        "adapter descriptor names consensus family {found}, but the registered spec is bound to {expected}"
+    )]
+    FamilyBindingMismatch { expected: String, found: String },
 }
 
 /// How many Budlum blocks a scheduled fork waits before it changes the
@@ -2566,6 +2633,10 @@ impl IntakeState {
             });
         }
         let descriptor = adapter.descriptor();
+        // The spec variant, not the adapter's own descriptor, decides which
+        // family is admitted: a drifted descriptor naming another family
+        // would have the finality policy price the wrong risk.
+        spec.check_family_binding(&descriptor)?;
         let key = self.registry.register(
             spec.network(),
             descriptor,
@@ -8008,6 +8079,54 @@ mod tests {
             families.len() + disabled.len(),
             variant_table::VARIANT_NAMES.len()
         );
+    }
+
+    /// Every variant names the family its built adapter advertises, so the
+    /// binding gate in `register_domain` passes the production adapters. The
+    /// disabled HoneyBadgerBFT profile advertises a kind no family resolves,
+    /// so the gate refuses it on top of its admission refusal.
+    #[test]
+    fn every_variant_is_bound_to_the_family_its_adapter_advertises() {
+        let mut unbound = Vec::new();
+        for spec in variant_table::every_variant_unpinned() {
+            let name = variant_table::variant_name(&spec);
+            let descriptor = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+            match spec.check_family_binding(&descriptor) {
+                Ok(()) => assert_eq!(
+                    spec.verifier_family().consensus_kind(),
+                    descriptor.consensus_kind,
+                    "{name}"
+                ),
+                Err(IntakeError::FamilyBindingMismatch { expected, found }) => {
+                    assert_eq!(expected, spec.verifier_family().consensus_kind());
+                    assert_eq!(found, descriptor.consensus_kind);
+                    unbound.push(name);
+                }
+                Err(other) => panic!("{name}: unexpected refusal {other:?}"),
+            }
+        }
+        assert_eq!(unbound, ["HoneyBadgerBft"]);
+    }
+
+    /// A descriptor that names another family, or no family at all, is
+    /// refused against the family the spec was registered as.
+    #[test]
+    fn family_binding_refuses_a_foreign_or_unknown_family_name() {
+        let spec = eth_spec();
+        let canonical = spec.build(Some(Box::new(StrictTestBls)), None).descriptor();
+        assert_eq!(spec.check_family_binding(&canonical), Ok(()));
+        for kind in ["nakamoto-pow", "not-a-registered-family", ""] {
+            let mut drifted = canonical.clone();
+            drifted.consensus_kind = kind.to_string();
+            assert!(
+                matches!(
+                    spec.check_family_binding(&drifted),
+                    Err(IntakeError::FamilyBindingMismatch { ref expected, ref found })
+                        if expected == "gasper-pos" && found == kind
+                ),
+                "a descriptor naming {kind:?} must be refused"
+            );
+        }
     }
 
     /// The executor installs a `PinExternalAnchor` vote with
