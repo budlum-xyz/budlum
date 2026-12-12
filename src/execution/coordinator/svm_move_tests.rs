@@ -774,3 +774,167 @@ fn a_move_transfer_fails_closed_on_a_refused_write_or_an_unreadable_balance() {
         "an unreadable balance was read as zero: {result:?}"
     );
 }
+
+/// A Move transfer to oneself read the same balance twice and wrote the debit
+/// then the credit, so the credit overwrote the debit and minted `amount`.
+/// Neither a transfer nor a delegated transfer may change a balance when the
+/// source and the destination are one account; the delegated one still spends
+/// the allowance.
+#[test]
+fn a_move_self_transfer_mints_nothing_and_still_spends_the_allowance() {
+    use crate::execution::coordinator::assets::{MovePointerFlavor, MovePointerOp};
+    use crate::execution::coordinator::move_ee::state_key_resource;
+    use crate::execution::coordinator::state::NS_MOVE_STATE;
+    use budlum_uel_abi::{HostApi, HostRead};
+
+    let home = [0x51u8; 32];
+    let owner = [0x52u8; 32];
+    let spender = [0x53u8; 32];
+    let ns = budlum_uel_abi::Namespace::new(NS_MOVE_STATE).expect("namespace");
+    let bal_k = state_key_resource(&home, &format!("fa:bal:{}", hex::encode(owner)));
+    let alw_k = state_key_resource(
+        &home,
+        &format!("fa:alw:{}:{}", hex::encode(owner), hex::encode(spender)),
+    );
+    let read = |host: &budlum_uel_abi::mock::MemoryHost, key: &[u8]| -> u128 {
+        let raw = host.read(&ns, key).expect("read").expect("present");
+        u128::from_le_bytes(raw.as_slice().try_into().expect("16 bytes"))
+    };
+
+    for start in [500u128, u128::MAX] {
+        let mut host = budlum_uel_abi::mock::MemoryHost::new(10_000_000);
+        host.write(&ns, &bal_k, Some(&start.to_le_bytes()))
+            .expect("seed balance");
+        host.write(&ns, &alw_k, Some(&300u128.to_le_bytes()))
+            .expect("seed allowance");
+        let mut move_ee = MoveEe::new();
+
+        let transfer = serde_json::to_vec(&MovePointerOp::Transfer {
+            flavor: MovePointerFlavor::FungibleAsset,
+            to: owner,
+            amount: 200,
+        })
+        .expect("json");
+        let result = move_ee.execute(
+            &sample_ctx(),
+            &ee_call(EeId::MOVE, &owner, &home, transfer),
+            &mut host,
+        );
+        assert!(succeeded(&result), "{result:?}");
+        assert_eq!(read(&host, &bal_k), start, "a self transfer minted");
+
+        let transfer_from = serde_json::to_vec(&MovePointerOp::TransferFrom {
+            flavor: MovePointerFlavor::FungibleAsset,
+            owner,
+            to: owner,
+            amount: 120,
+        })
+        .expect("json");
+        let result = move_ee.execute(
+            &sample_ctx(),
+            &ee_call(EeId::MOVE, &spender, &home, transfer_from),
+            &mut host,
+        );
+        assert!(succeeded(&result), "{result:?}");
+        assert_eq!(read(&host, &bal_k), start, "a self transfer_from minted");
+        assert_eq!(read(&host, &alw_k), 180, "the allowance was not spent");
+    }
+}
+
+/// The SVM counterpart: an SPL transfer or a delegated transfer whose source
+/// and destination token accounts are one account changes no balance, and the
+/// delegated one still spends the allowance.
+#[test]
+fn an_svm_self_transfer_mints_nothing_and_still_spends_the_allowance() {
+    let mut svm = SvmEe::new();
+    let owner = [0x61u8; 32];
+    let delegate = [0x62u8; 32];
+    let mint_seed = [0x63u8; 32];
+    let mint = derive_spl_mint_address(&owner, &mint_seed).expect("mint address");
+    let mut host = budlum_uel_abi::mock::MemoryHost::new(10_000_000);
+    let run = |svm: &mut SvmEe,
+               host: &mut budlum_uel_abi::mock::MemoryHost,
+               caller: [u8; 32],
+               ix: SvmInstructionEnvelope| {
+        let input = serde_json::to_vec(&ix).expect("json");
+        let result = svm.execute(
+            &sample_ctx(),
+            &ee_call(EeId::SVM, &caller, &SVM_SPL_TOKEN_PROGRAM_ID, input),
+            host,
+        );
+        assert!(succeeded(&result), "{result:?}");
+        result.expect("outcome").output
+    };
+    let as_u128 = |out: Vec<u8>| u128::from_le_bytes(out.as_slice().try_into().expect("16 bytes"));
+
+    run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplInitializeMint {
+            mint_seed,
+            decimals: 6,
+            mint_authority: owner,
+            is_token_2022: false,
+        },
+    );
+    run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplMintTo {
+            mint,
+            dest_owner: owner,
+            amount: 500,
+        },
+    );
+    run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplApprove {
+            mint,
+            delegate,
+            amount: 300,
+        },
+    );
+    run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplTransfer {
+            mint,
+            to_owner: owner,
+            amount: 200,
+        },
+    );
+    run(
+        &mut svm,
+        &mut host,
+        delegate,
+        SvmInstructionEnvelope::SplTransferFrom {
+            mint,
+            owner,
+            to_owner: owner,
+            amount: 120,
+        },
+    );
+    let balance = run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplBalanceOf { mint, owner },
+    );
+    assert_eq!(as_u128(balance), 500, "a self transfer minted");
+    let allowance = run(
+        &mut svm,
+        &mut host,
+        owner,
+        SvmInstructionEnvelope::SplAllowance {
+            mint,
+            owner,
+            delegate,
+        },
+    );
+    assert_eq!(as_u128(allowance), 180, "the allowance was not spent");
+}

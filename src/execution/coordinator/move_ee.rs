@@ -571,6 +571,13 @@ fn execute_move_home_asset_op(
                     gas_used: base_bgu,
                 };
             }
+            if src_k == dst_k {
+                return EeOutcome {
+                    status: OutcomeStatus::Success,
+                    output: amount.to_le_bytes().to_vec(),
+                    gas_used: base_bgu,
+                };
+            }
             let Ok(dst_bal) = read_move_u128(host, move_ns, &dst_k) else {
                 return refused(base_bgu, "unreadable Move amount");
             };
@@ -631,6 +638,19 @@ fn execute_move_home_asset_op(
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
                     output: b"insufficient Move owner balance".to_vec(),
+                    gas_used: base_bgu,
+                };
+            }
+            if src_k == dst_k {
+                if host
+                    .write(move_ns, &alw_k, Some(&(cur_alw - *amount).to_le_bytes()))
+                    .is_err()
+                {
+                    return refused(base_bgu, "Move asset write refused");
+                }
+                return EeOutcome {
+                    status: OutcomeStatus::Success,
+                    output: amount.to_le_bytes().to_vec(),
                     gas_used: base_bgu,
                 };
             }
