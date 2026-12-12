@@ -1011,6 +1011,35 @@ fn apply_relay_effects(
     relayer: Address,
     height: u64,
 ) -> Result<(), String> {
+    // A relayed lock or burn moves value exactly as a proven mint or unlock
+    // does: its id must re-derive from its preimage, and its source domain
+    // must pass the shared finality and Sentry doors, before any effect.
+    let gate = match message.kind {
+        MessageKind::BridgeLock => crate::settlement::finality_gate::ValueGate::BridgeMint,
+        MessageKind::BridgeBurn => crate::settlement::finality_gate::ValueGate::BridgeUnlock,
+        _ => {
+            return Err(format!(
+                "Unsupported relay message kind: {:?}",
+                message.kind
+            ))
+        }
+    };
+    if !message.verify_id() {
+        return Err("Relayed bridge message id does not match its preimage".into());
+    }
+    crate::settlement::finality_gate::enforce_domain_not_refuted(
+        &state.settlement,
+        height,
+        gate,
+        message.source_domain,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::settlement::finality_gate::enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        gate,
+        message.source_domain,
+    )
+    .map_err(|e| e.to_string())?;
     match message.kind {
         MessageKind::BridgeLock => {
             let transfer = state
@@ -2301,6 +2330,87 @@ mod tests {
             .expect_err("externally claimed burn must not unlock through relay");
         assert!(cerr.contains("claim"), "got: {cerr}");
         assert_eq!(state.get_balance(&owner), owner_before);
+    }
+
+    #[test]
+    fn a_relay_from_a_frozen_domain_moves_nothing() {
+        use crate::cross_domain::event_tree::DomainEventTree;
+        use crate::domain::types::DomainCommitment;
+
+        let mut state = AccountState::new();
+        let d10 = default_domain(10, ConsensusKind::PoW, 45270, POW_HEADER_CHAIN_ADAPTER, 1);
+        let d11 = default_domain(11, ConsensusKind::PoW, 45271, POW_HEADER_CHAIN_ADAPTER, 1);
+        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
+        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
+        register_asset(&mut state, ASSET, 10).unwrap();
+
+        let owner = Address::from([0x71; 32]);
+        let recipient = Address::from([0x72; 32]);
+        let relayer = Address::from([0x73; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let (_, lock_ev) = lock(
+            &mut state,
+            owner,
+            &LockRequest {
+                source_domain: 10,
+                target_domain: 11,
+                source_height: 1,
+                event_index: 0,
+                asset_id: ASSET,
+                recipient,
+                amount: 1_000,
+                expiry_height: 500,
+            },
+            FEE,
+            1,
+        )
+        .unwrap();
+        let lock_id = lock_ev.message.as_ref().unwrap().message_id;
+
+        let mut tree_a = DomainEventTree::new();
+        tree_a.push(lock_ev);
+        let proof_a = tree_a.proof(0).unwrap();
+
+        let comm_a = DomainCommitment {
+            domain_id: 10,
+            domain_height: 1,
+            domain_block_hash: [0xA1; 32],
+            parent_domain_block_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0u8; 32],
+            event_root: tree_a.root(),
+            validator_set_hash: [0u8; 32],
+            consensus_kind: ConsensusKind::PoW,
+            finality_proof_hash: [0x21; 32],
+            timestamp_ms: 1_000,
+            sequence: 1,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        state
+            .settlement
+            .commitments
+            .insert_at_height(comm_a, 1)
+            .unwrap();
+        if let Some(d) = state.settlement.domains.get_mut(10) {
+            d.last_committed_height = 1;
+            d.last_committed_hash = [0xA1; 32];
+            d.status = crate::domain::types::DomainStatus::Frozen;
+        }
+        let supply_before = state.bridge_state.root();
+
+        let err = submit_relay_proof(&mut state, lock_id, relayer, &proof_a, 10, 2)
+            .expect_err("a frozen source domain relays nothing");
+        assert!(!err.is_empty());
+        assert_eq!(state.get_balance(&recipient), 0);
+        assert_eq!(state.bridge_state.root(), supply_before);
+        assert!(
+            state.settlement.relayer.pending_relay(&lock_id).is_some(),
+            "the refused relay stays queued"
+        );
     }
 
     #[test]
