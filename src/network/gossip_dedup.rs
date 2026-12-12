@@ -886,8 +886,9 @@ mod tests {
                 std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10_000));
         }
         let _ = dedup.check_and_record(b"seed", &attacker);
-        assert!(
-            !(dedup.peer_score(&attacker) > MIN_PEER_SCORE),
+        assert_ne!(
+            dedup.peer_score(&attacker).partial_cmp(&MIN_PEER_SCORE),
+            Some(std::cmp::Ordering::Greater),
             "clamped duplicate flood laundered invalid-message ban to score {}",
             dedup.peer_score(&attacker)
         );
@@ -906,8 +907,9 @@ mod tests {
                 std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10_000));
         }
         let _ = dedup.check_and_record(b"seed", &spammer);
-        assert!(
-            !(dedup.peer_score(&spammer) > 0.0),
+        assert_ne!(
+            dedup.peer_score(&spammer).partial_cmp(&0.0),
+            Some(std::cmp::Ordering::Greater),
             "duplicate-only spammer farmed positive score {}",
             dedup.peer_score(&spammer)
         );

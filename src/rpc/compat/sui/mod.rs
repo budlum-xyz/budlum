@@ -56,6 +56,21 @@ impl SuiRpcResponse {
         }
     }
 
+    /// The envelope as JSON text. Built from `Value`s, whose `Display`
+    /// cannot fail, so no response is ever replaced by an empty body.
+    fn to_json(&self) -> String {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("jsonrpc".to_string(), Value::String(self.jsonrpc.clone()));
+        envelope.insert("id".to_string(), self.id.clone());
+        if let Some(result) = &self.result {
+            envelope.insert("result".to_string(), result.clone());
+        }
+        if let Some(error) = &self.error {
+            envelope.insert("error".to_string(), error.clone());
+        }
+        Value::Object(envelope).to_string()
+    }
+
     fn err(id: Value, code: i64, msg: &str) -> Self {
         Self {
             jsonrpc: "2.0".to_string(),
@@ -100,14 +115,14 @@ pub fn handle_sui_jsonrpc(
             -32005,
             "request payload exceeds MAX_SUI_RPC_REQUEST_BYTES",
         );
-        return serde_json::to_string(&resp).unwrap_or_default();
+        return resp.to_json();
     }
     let Ok(req) = serde_json::from_str::<SuiRpcRequest>(raw_json) else {
         let resp = SuiRpcResponse::err(Value::Null, -32700, "Parse error");
-        return serde_json::to_string(&resp).unwrap_or_default();
+        return resp.to_json();
     };
     let resp = handle_sui_rpc(state, policy, req);
-    serde_json::to_string(&resp).unwrap_or_default()
+    resp.to_json()
 }
 
 /// Handle a read-only or height-gated Sui JSON-RPC 2.0 request.

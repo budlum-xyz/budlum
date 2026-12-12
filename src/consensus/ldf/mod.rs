@@ -150,8 +150,11 @@ pub struct LdfState {
     /// must stay apart from, whatever its family. Pruned with `echoes`.
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
-    pub echo_signers: BTreeMap<(u64, u32), Vec<([u8; 32], u128)>>,
+    pub echo_signers: BTreeMap<(u64, u32), Vec<EchoSigner>>,
 }
+
+/// One signer of a counted echo: its member id and the weight it carried.
+type EchoSigner = ([u8; 32], u128);
 
 /// This type is exposed for readers of the `pending_deep_lock` field(s) that carry it.
 ///

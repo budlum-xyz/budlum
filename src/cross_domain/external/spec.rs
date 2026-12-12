@@ -465,6 +465,9 @@ pub enum WireClass {
 
 impl WireClass {
     /// Real mainnet vectors a family needs before it is classed `Network`.
+    ///
+    /// Public: exposed for the test that counts each `Network` family's vectors; the
+    /// class of a family is fixed in code.
     pub const NETWORK_MIN_VECTORS: usize = 3;
 
     /// The label RPC and docs carry.

@@ -4732,7 +4732,7 @@ fn encode_external_domain_tx(
 }
 
 /// The signed preimage of a rollup domain spec.
-fn encode_rollup_domain_spec(
+pub(crate) fn encode_rollup_domain_spec(
     spec: &crate::cross_domain::external::rollup_l1::RollupDomainSpec,
     out: &mut Vec<u8>,
 ) {

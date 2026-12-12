@@ -37,30 +37,24 @@
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::external::auxpow_pop::{
-    verify_pop_equivocation, AuxPowPopAdapter, PinnedAuxPowAnchor, PopEquivocationProof,
+    verify_pop_equivocation, PinnedAuxPowAnchor, PopEquivocationProof,
 };
 use crate::cross_domain::external::based_preconf::{
-    verify_based_preconf_equivocation, BasedPreconfAdapter, BasedPreconfEquivocationProof,
-    PinnedBasedPreconfCommittee,
+    verify_based_preconf_equivocation, BasedPreconfEquivocationProof, PinnedBasedPreconfCommittee,
 };
 use crate::cross_domain::external::prover::{ProverBond, Slashing, BPS_DEN};
 use crate::cross_domain::external::restaking_avs::{
-    verify_restaking_slashing, PinnedRestakingAvsSet, RestakingAvsAdapter, RestakingSlashingProof,
+    verify_restaking_slashing, PinnedRestakingAvsSet, RestakingSlashingProof,
 };
 use crate::cross_domain::external::simplex_bft::{
-    verify_simplex_slashing, PinnedSimplexCommittee, SimplexBftAdapter, SimplexSlashingProof,
+    verify_simplex_slashing, PinnedSimplexCommittee, SimplexSlashingProof,
 };
-use crate::cross_domain::external::spec::{
-    ExternalFinalityAdapter, FinalityAttestation, RawConsensusEvidence, SecurityBacking,
-    VerificationPolicy,
-};
+use crate::cross_domain::external::spec::SecurityBacking;
 use crate::cross_domain::external::stellar_fba::{
     verify_stellar_ballot_equivocation, PinnedScpTier, StellarBallotEquivocationProof,
-    StellarScpAdapter,
 };
 use crate::cross_domain::external::ton_catchain::{
-    verify_ton_catchain_equivocation, PinnedTonMasterchainAnchor, TonCatchainAdapter,
-    TonCatchainEquivocationProof,
+    verify_ton_catchain_equivocation, PinnedTonMasterchainAnchor, TonCatchainEquivocationProof,
 };
 use crate::crypto::facts::AssumptionClass;
 use crate::crypto::primitives::verify_signature;
@@ -173,8 +167,8 @@ pub struct DomainCeilingPolicy {
     /// Optional prover key authorized to sign state statements for this domain.
     pub prover_ed25519_pubkey: Option<[u8; 32]>,
     /// Governance-pinned external finality adapter and committee configuration
-    /// required by [`BridgeEconomicGuard::refresh_backing_from_adapter`] and
-    /// external-adapter variants of [`BridgeEconomicGuard::submit_contradiction`].
+    /// required by the external-adapter variants of
+    /// [`BridgeEconomicGuard::submit_contradiction`].
     #[serde(default)]
     pub pinned_adapter: Option<GuardedExternalAdapter>,
 }
@@ -362,8 +356,9 @@ pub struct WindowBreach {
 }
 
 /// Governance-pinned external adapter configuration enforced by
-/// [`BridgeEconomicGuard::refresh_backing_from_adapter`] and
 /// [`BridgeEconomicGuard::submit_contradiction`].
+///
+/// Public: exposed for `DomainCeilingPolicy::pinned_adapter`, which carries it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuardedExternalAdapter {
     /// Dual-quorum restaking AVS + Babylon-class EOTS adapter.
@@ -1521,71 +1516,6 @@ impl BridgeEconomicGuard {
                 };
             }
         }
-    }
-
-    /// Verify a raw external consensus evidence bundle through one of the
-    /// supported consensus adapters and update `domain_id`'s [`SecurityBacking`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `domain_id` is unconfigured, frozen, or the
-    /// adapter rejects `evidence` under `verification_policy`.
-    pub fn refresh_backing_from_adapter(
-        &mut self,
-        domain_id: DomainId,
-        adapter_cfg: &GuardedExternalAdapter,
-        evidence: &RawConsensusEvidence,
-        verification_policy: &VerificationPolicy,
-    ) -> Result<FinalityAttestation, EconomicGuardError> {
-        let Some(existing) = self.domains.get(&domain_id) else {
-            return Err(EconomicGuardError::UnknownDomain(domain_id));
-        };
-        if let DomainGuardStatus::FrozenByContradiction {
-            evidence_digest, ..
-        } = existing.status
-        {
-            return Err(EconomicGuardError::DomainFrozen {
-                domain_id,
-                evidence_digest,
-            });
-        }
-        verify_domain_adapter_pin(
-            domain_id,
-            existing.policy.pinned_adapter.as_ref(),
-            adapter_cfg,
-        )?;
-        let attestation = match adapter_cfg {
-            GuardedExternalAdapter::RestakingAvs { network, pinned } => {
-                RestakingAvsAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::AuxPowPop { network, pinned } => {
-                AuxPowPopAdapter::new(network.clone(), Some((**pinned).clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::SimplexBft { network, pinned } => {
-                SimplexBftAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::BasedPreconf { network, pinned } => {
-                BasedPreconfAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::TonCatchain { network, pinned } => {
-                TonCatchainAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-            GuardedExternalAdapter::StellarScp { network, pinned } => {
-                StellarScpAdapter::new(network.clone(), Some(pinned.clone()))
-                    .verify(evidence, verification_policy)
-            }
-        }
-        .map_err(|e| EconomicGuardError::InvalidEvidence(e.to_string()))?;
-
-        if let Some(rec) = self.domains.get_mut(&domain_id) {
-            rec.policy.backing = attestation.security;
-        }
-        Ok(attestation)
     }
 
     /// Ensure `domain_id` is not frozen by a verified contradiction proof and,
@@ -3213,41 +3143,6 @@ mod tests {
             .unwrap();
         assert!(matches!(
             guard.submit_contradiction(51, &synthetic_fault, Address::from([0xAA; 32]), 11),
-            Err(EconomicGuardError::AdapterPinMismatch { domain_id: 51, .. })
-        ));
-        let dummy_raw = RawConsensusEvidence {
-            adapter: crate::cross_domain::external::spec::AdapterId::from_name("restaking-avs-v1"),
-            evidence_version: 1,
-            network: net.into(),
-            payload: Vec::new(),
-            declared_height: 100,
-            declared_root: [0x11; 32],
-            submitter: Address::from([0x51; 32]),
-        };
-        let strict_policy = VerificationPolicy::strict(1_700_000_000);
-        assert!(matches!(
-            guard.refresh_backing_from_adapter(
-                51,
-                &GuardedExternalAdapter::RestakingAvs {
-                    network: net.into(),
-                    pinned: synthetic_pinned,
-                },
-                &dummy_raw,
-                &strict_policy,
-            ),
-            Err(EconomicGuardError::AdapterPinMismatch { domain_id: 51, .. })
-        ));
-        // Even with identical committee keys, a mismatched network name is rejected.
-        assert!(matches!(
-            guard.refresh_backing_from_adapter(
-                51,
-                &GuardedExternalAdapter::RestakingAvs {
-                    network: "wrong-network".into(),
-                    pinned: honest_pinned,
-                },
-                &dummy_raw,
-                &strict_policy,
-            ),
             Err(EconomicGuardError::AdapterPinMismatch { domain_id: 51, .. })
         ));
         assert_eq!(guard.record(51).unwrap().status, DomainGuardStatus::Active);

@@ -14,7 +14,7 @@ use std::path::Path;
 pub const SCHEMA_VERSION: &str = "2026-08-15-v1";
 
 /// Maximum cache file size loaded or written (16 MiB) to bound memory usage.
-pub const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a regular, non-symlink file into UTF-8 text up to `max_bytes`.
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {

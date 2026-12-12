@@ -267,26 +267,11 @@ fn strip_ref_type(mut ty: &str) -> &str {
     ty
 }
 
-/// Extract `(param_name, last_type_segment)` bindings from a function header
-/// spanning `lines[start..]` up to the opening `{` of the body.
-fn parse_fn_params(lines: &[&str], start: usize) -> HashMap<String, String> {
-    let mut header = String::new();
-    for line in lines.iter().skip(start).take(12) {
-        let code = line.split("//").next().unwrap_or(line);
-        header.push(' ');
-        if let Some(brace) = code.find('{') {
-            header.push_str(&code[..brace]);
-            break;
-        }
-        header.push_str(code);
-    }
-    let Some(fn_pos) = header.find("fn ") else {
-        return HashMap::new();
-    };
+/// The text between the parentheses of the first `fn` signature in `header`.
+fn fn_param_list(header: &str) -> Option<&str> {
+    let fn_pos = header.find("fn ")?;
     let after_fn = &header[fn_pos + 3..];
-    let Some((_name, rest)) = ident_start(after_fn.trim_start()) else {
-        return HashMap::new();
-    };
+    let (_name, rest) = ident_start(after_fn.trim_start())?;
     let mut rest = rest.trim_start();
     if let Some(after_lt) = rest.strip_prefix('<') {
         let mut depth = 1i64;
@@ -304,14 +289,10 @@ fn parse_fn_params(lines: &[&str], start: usize) -> HashMap<String, String> {
                 _ => {}
             }
         }
-        let Some(end_idx) = end else {
-            return HashMap::new();
-        };
+        let end_idx = end?;
         rest = after_lt[end_idx..].trim_start();
     }
-    let Some(in_parens) = rest.strip_prefix('(') else {
-        return HashMap::new();
-    };
+    let in_parens = rest.strip_prefix('(')?;
     let mut paren_depth = 1i64;
     let mut close_idx = None;
     for (i, c) in in_parens.char_indices() {
@@ -327,12 +308,13 @@ fn parse_fn_params(lines: &[&str], start: usize) -> HashMap<String, String> {
             _ => {}
         }
     }
-    let Some(close) = close_idx else {
-        return HashMap::new();
-    };
-    let params_str = &in_parens[..close];
+    let close = close_idx?;
+    Some(&in_parens[..close])
+}
 
-    // Split top-level comma-separated parameters (ignoring commas inside `<..>` or `(..)`).
+/// Split a parameter list at its top-level commas (ignoring commas inside
+/// `<..>` or `(..)`).
+fn split_top_level_params(params_str: &str) -> Vec<&str> {
     let mut parts: Vec<&str> = Vec::new();
     let mut angle = 0i64;
     let mut paren = 0i64;
@@ -351,6 +333,26 @@ fn parse_fn_params(lines: &[&str], start: usize) -> HashMap<String, String> {
         }
     }
     parts.push(&params_str[seg_start..]);
+    parts
+}
+
+/// Extract `(param_name, last_type_segment)` bindings from a function header
+/// spanning `lines[start..]` up to the opening `{` of the body.
+fn parse_fn_params(lines: &[&str], start: usize) -> HashMap<String, String> {
+    let mut header = String::new();
+    for line in lines.iter().skip(start).take(12) {
+        let code = line.split("//").next().unwrap_or(line);
+        header.push(' ');
+        if let Some(brace) = code.find('{') {
+            header.push_str(&code[..brace]);
+            break;
+        }
+        header.push_str(code);
+    }
+    let Some(params_str) = fn_param_list(&header) else {
+        return HashMap::new();
+    };
+    let parts = split_top_level_params(params_str);
 
     let mut out = HashMap::new();
     for raw in parts {
@@ -658,25 +660,26 @@ fn collect_findings(root: &Path) -> Result<(Vec<Finding>, usize), String> {
     Ok((findings, scanned))
 }
 
-/// Analyse one `.rs` file: build the module-scoped declaration and alias
-/// tables from the scrubbed view, then walk hashing function bodies on the
-/// raw lines looking for unordered iteration.
-fn scan_file(path: &std::path::Path, rel: &str) -> Result<Vec<Finding>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut findings: Vec<Finding> = Vec::new();
+/// Scope-keyed declaration tables of one file.
+type ScopedTable = HashMap<(Vec<String>, String), String>;
 
-    // Module-scoped declared types and aliases, from the scrubbed view so
-    // braces inside comments/strings cannot move scope.
-    let scrubbed = rust_literals::scrub(&text);
-    let scrubbed_lines: Vec<&str> = scrubbed.lines().collect();
-    let mut declared: HashMap<(Vec<String>, String), String> = HashMap::new();
-    let mut aliases: HashMap<(Vec<String>, String), String> = HashMap::new();
+/// The module-scoped declared types and aliases of one file, and the module
+/// scope of every line.
+struct ModuleTables {
+    declared: ScopedTable,
+    aliases: ScopedTable,
+    line_scopes: Vec<Vec<String>>,
+}
+
+/// Build [`ModuleTables`] from the scrubbed view, so braces inside
+/// comments or strings cannot move scope.
+fn module_tables(scrubbed_lines: &[&str]) -> ModuleTables {
+    let mut declared: ScopedTable = HashMap::new();
+    let mut aliases: ScopedTable = HashMap::new();
     let mut module_stack: Vec<(String, i64)> = Vec::new();
     let mut block_depth = 0i64;
-    let mut line_scopes: Vec<Vec<String>> = Vec::with_capacity(lines.len());
-    for sline in &scrubbed_lines {
+    let mut line_scopes: Vec<Vec<String>> = Vec::with_capacity(scrubbed_lines.len());
+    for sline in scrubbed_lines {
         if let Some(name) = module_name(sline) {
             module_stack.push((
                 name,
@@ -701,6 +704,44 @@ fn scan_file(path: &std::path::Path, rel: &str) -> Result<Vec<Finding>, String> 
             module_stack.pop();
         }
     }
+    ModuleTables {
+        declared,
+        aliases,
+        line_scopes,
+    }
+}
+
+/// A trait method declaration ending in `;` before any `{` has no body.
+fn is_signature_only(scrubbed_lines: &[&str], idx: usize) -> bool {
+    for ahead in scrubbed_lines.iter().skip(idx).take(12) {
+        if ahead.contains('{') {
+            return false;
+        }
+        if ahead.trim_end().ends_with(';') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Analyse one `.rs` file: build the module-scoped declaration and alias
+/// tables from the scrubbed view, then walk hashing function bodies on the
+/// raw lines looking for unordered iteration.
+fn scan_file(path: &std::path::Path, rel: &str) -> Result<Vec<Finding>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut findings: Vec<Finding> = Vec::new();
+
+    // Module-scoped declared types and aliases, from the scrubbed view so
+    // braces inside comments/strings cannot move scope.
+    let scrubbed = rust_literals::scrub(&text);
+    let scrubbed_lines: Vec<&str> = scrubbed.lines().collect();
+    let ModuleTables {
+        declared,
+        aliases,
+        line_scopes,
+    } = module_tables(&scrubbed_lines);
 
     // Walk function bodies on the raw lines, like the shell gate, plus
     // parameter and local-binding tracking so passing `&HashMap<K, V>` or
@@ -714,26 +755,13 @@ fn scan_file(path: &std::path::Path, rel: &str) -> Result<Vec<Finding>, String> 
     for (idx, line) in lines.iter().enumerate() {
         let sline = scrubbed_lines.get(idx).copied().unwrap_or(line);
         if let Some(name) = is_hashing_fn(sline) {
-            if !inside {
-                // Trait method declarations ending in `;` without `{` have no body.
-                let mut sig_only = false;
-                for ahead in scrubbed_lines.iter().skip(idx).take(12) {
-                    if ahead.contains('{') {
-                        break;
-                    }
-                    if ahead.trim_end().ends_with(';') {
-                        sig_only = true;
-                        break;
-                    }
-                }
-                if !sig_only {
-                    inside = true;
-                    opened_body = false;
-                    depth = 0;
-                    fname = name;
-                    start = idx;
-                    fn_locals = parse_fn_params(&scrubbed_lines, idx);
-                }
+            if !inside && !is_signature_only(&scrubbed_lines, idx) {
+                inside = true;
+                opened_body = false;
+                depth = 0;
+                fname = name;
+                start = idx;
+                fn_locals = parse_fn_params(&scrubbed_lines, idx);
             }
         }
         if !inside {
@@ -801,10 +829,8 @@ fn scan_file(path: &std::path::Path, rel: &str) -> Result<Vec<Finding>, String> 
                 }
             }
         }
-        if opened_body && depth <= 0 {
-            inside = false;
-            fn_locals.clear();
-        } else if !opened_body && idx > start + 12 {
+        // A body that closed, or a signature that never opened one in time.
+        if (opened_body && depth <= 0) || (!opened_body && idx > start + 12) {
             inside = false;
             fn_locals.clear();
         }
@@ -856,6 +882,75 @@ fn fixture_passes(dir: &std::path::Path, src: &str) -> Result<bool, String> {
     Ok(run(dir).is_ok())
 }
 
+/// Canaries for aliases and module scope: every alias shape, shadowing and
+/// stray braces in comments, strings and char literals.
+fn alias_and_scope_canaries(dir: &Path, failures: &mut Vec<String>) -> Result<(), String> {
+    // Lowercase alias.
+    let lower_alias = "type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
+    if fixture_passes(dir, lower_alias)? {
+        failures.push(String::from(
+            "a lowercase alias hiding a hashed HashMap was accepted",
+        ));
+    }
+
+    // Generic alias.
+    let generic_alias = "type Entries<K, V> = HashMap<K, V>;\npub struct Registry {\n    rows: Entries<u64, u64>,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
+    if fixture_passes(dir, generic_alias)? {
+        failures.push(String::from(
+            "a generic alias hiding a hashed HashMap was accepted",
+        ));
+    }
+
+    // Nested generic application.
+    let nested_generic = "type Entries<K, V> = HashMap<K, V>;\npub struct Registry {\n    rows: Entries<HashMap<u64, u64>, u64>,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
+    if fixture_passes(dir, nested_generic)? {
+        failures.push(String::from(
+            "a nested generic alias hiding a hashed HashMap was accepted",
+        ));
+    }
+
+    // Path-qualified alias use.
+    let path_qualified = "type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: super::entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
+    if fixture_passes(dir, path_qualified)? {
+        failures.push(String::from(
+            "a path-qualified alias hiding a hashed HashMap was accepted",
+        ));
+    }
+
+    // Path-qualified visibility.
+    let vis_qualified = "pub(in crate::m) type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
+    if fixture_passes(dir, vis_qualified)? {
+        failures.push(String::from(
+            "a visibility-qualified alias hiding a hashed HashMap was accepted",
+        ));
+    }
+
+    // Shadowed alias inside a module must not be masked by a safe outer one.
+    let shadowed = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
+    if fixture_passes(dir, shadowed)? {
+        failures.push(String::from(
+            "an inner module shadowing an outer alias was accepted",
+        ));
+    }
+
+    // A stray `}` in a comment or string must not pop the module scope.
+    let comment_brace = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n        // }  this brace is inside a comment\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let marker = \"}\";  // and this one inside a string\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
+    if fixture_passes(dir, comment_brace)? {
+        failures.push(String::from(
+            "comment/string braces popping module scope early was accepted",
+        ));
+    }
+
+    // A `}` inside a char literal must not pop the module scope.
+    let char_brace = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    const CLOSER: char = '}';\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
+    if fixture_passes(dir, char_brace)? {
+        failures.push(String::from(
+            "a char literal brace popping module scope early was accepted",
+        ));
+    }
+    Ok(())
+}
+
 /// # Errors
 ///
 /// Returns a finding when a `HashMap` hashed into a root passes, or when an
@@ -891,69 +986,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    // Lowercase alias.
-    let lower_alias = "type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
-    if fixture_passes(&dir, lower_alias)? {
-        failures.push(String::from(
-            "a lowercase alias hiding a hashed HashMap was accepted",
-        ));
-    }
-
-    // Generic alias.
-    let generic_alias = "type Entries<K, V> = HashMap<K, V>;\npub struct Registry {\n    rows: Entries<u64, u64>,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
-    if fixture_passes(&dir, generic_alias)? {
-        failures.push(String::from(
-            "a generic alias hiding a hashed HashMap was accepted",
-        ));
-    }
-
-    // Nested generic application.
-    let nested_generic = "type Entries<K, V> = HashMap<K, V>;\npub struct Registry {\n    rows: Entries<HashMap<u64, u64>, u64>,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
-    if fixture_passes(&dir, nested_generic)? {
-        failures.push(String::from(
-            "a nested generic alias hiding a hashed HashMap was accepted",
-        ));
-    }
-
-    // Path-qualified alias use.
-    let path_qualified = "type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: super::entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
-    if fixture_passes(&dir, path_qualified)? {
-        failures.push(String::from(
-            "a path-qualified alias hiding a hashed HashMap was accepted",
-        ));
-    }
-
-    // Path-qualified visibility.
-    let vis_qualified = "pub(in crate::m) type entries = HashMap<u64, u64>;\npub struct Registry {\n    rows: entries,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in &self.rows {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";
-    if fixture_passes(&dir, vis_qualified)? {
-        failures.push(String::from(
-            "a visibility-qualified alias hiding a hashed HashMap was accepted",
-        ));
-    }
-
-    // Shadowed alias inside a module must not be masked by a safe outer one.
-    let shadowed = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
-    if fixture_passes(&dir, shadowed)? {
-        failures.push(String::from(
-            "an inner module shadowing an outer alias was accepted",
-        ));
-    }
-
-    // A stray `}` in a comment or string must not pop the module scope.
-    let comment_brace = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n        // }  this brace is inside a comment\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let marker = \"}\";  // and this one inside a string\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
-    if fixture_passes(&dir, comment_brace)? {
-        failures.push(String::from(
-            "comment/string braces popping module scope early was accepted",
-        ));
-    }
-
-    // A `}` inside a char literal must not pop the module scope.
-    let char_brace = "use std::collections::{BTreeMap, HashMap};\nuse sha2::{Digest, Sha256};\n\ntype Entries = BTreeMap<u64, u64>;\n\npub(crate) mod attacker {\n    use super::*;\n    const CLOSER: char = '}';\n    type Entries = HashMap<u64, u64>;\n    pub struct Registry {\n        rows: Entries,\n    }\n    impl Registry {\n        pub fn root(&self) -> [u8; 32] {\n            let mut hasher = Sha256::new();\n            for (k, v) in &self.rows {\n                hasher.update(k.to_le_bytes());\n                hasher.update(v.to_le_bytes());\n            }\n            hasher.finalize().into()\n        }\n    }\n}\n";
-    if fixture_passes(&dir, char_brace)? {
-        failures.push(String::from(
-            "a char literal brace popping module scope early was accepted",
-        ));
-    }
+    alias_and_scope_canaries(&dir, &mut failures)?;
 
     // The same shape wrapped across lines by the formatter.
     let wrapped = "pub struct Registry {\n    entries: HashMap<u64, u64>,\n}\nimpl Registry {\n    pub fn root(&self) -> [u8; 32] {\n        let mut hasher = Sha256::new();\n        for (k, v) in self\n            .entries\n            .iter()\n        {\n            hasher.update(k.to_le_bytes());\n            hasher.update(v.to_le_bytes());\n        }\n        hasher.finalize().into()\n    }\n}\n";

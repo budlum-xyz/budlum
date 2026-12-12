@@ -194,86 +194,97 @@ pub fn evaluate(
             ));
         }
         BnsInclusionProof::Registry { base_cost, entries } => {
-            let Some(expected) = expected_bns_root else {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::RpcClaimOnly,
-                    "a registry was presented, but no bns_v1 root was given to compare it against",
-                ));
-                return evidence;
-            };
-            // The on-chain registry iterates its names in ascending order, so
-            // a faithful registry is strictly ascending: no duplicate names,
-            // no reordering, and no entry without a name or an owner.
-            let ascending = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
-            if !ascending {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the presented registry has duplicate or unsorted name entries and is ambiguous",
-                ));
-                return evidence;
-            }
-            if entries
-                .iter()
-                .any(|e| e.name.is_empty() || e.owner == [0u8; 32])
-            {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the presented registry holds an entry with an empty name or a zero owner",
-                ));
-                return evidence;
-            }
-            let found = entries.iter().find(|e| {
-                e.name == resolved.name
-                    && e.owner == resolved.owner
-                    && e.content_id == resolved.content_id
-                    && e.storage_root == resolved.storage_root
-            });
-            let Some(entry) = found else {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the resolved record is not in the presented registry; the answer contradicts it",
-                ));
-                return evidence;
-            };
-            if entry.expires_at <= current_epoch {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the proven entry has expired at the current epoch, whatever the resolver \
-                     reported, and an expired name binds to no content",
-                ));
-                return evidence;
-            }
-            let computed = partial_registry_root(*base_cost, entries);
-            if computed == expected {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Verified,
-                    "the registry reproduced the bns_v1 root, and the record is in it",
-                ));
-            } else {
-                // This is the expected case: this version does not carry all
-                // of `root()`'s fields. What is wrong is the proof format, not
-                // the registry.
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::RpcClaimOnly,
-                    "the presented registry did not reproduce the bns_v1 root. On its own \
-                     that is not a sign of lying: BnsRegistry::root() also writes the \
-                     resolver, address, consensus_domain_id, storage_root, \
-                     storage_domain_id, storage_root_height and subdomains fields, and \
-                     this proof format does not carry them. The proof format is \
-                     incomplete, so the answer is not verified",
-                ));
-            }
+            evidence.push(evaluate_registry_claim(
+                resolved,
+                *base_cost,
+                entries,
+                expected_bns_root,
+                current_epoch,
+            ));
         }
     }
 
     evidence
+}
+
+/// The claim a whole presented registry earns for `resolved`.
+fn evaluate_registry_claim(
+    resolved: &ResolvedName,
+    base_cost: u64,
+    entries: &[RegistryEntry],
+    expected_bns_root: Option<[u8; 32]>,
+    current_epoch: u64,
+) -> Claim {
+    let Some(expected) = expected_bns_root else {
+        return Claim::new(
+            "bns-resolution",
+            Strength::RpcClaimOnly,
+            "a registry was presented, but no bns_v1 root was given to compare it against",
+        );
+    };
+    // The on-chain registry iterates its names in ascending order, so a
+    // faithful registry is strictly ascending: no duplicate names, no
+    // reordering, and no entry without a name or an owner.
+    let ascending = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
+    if !ascending {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the presented registry has duplicate or unsorted name entries and is ambiguous",
+        );
+    }
+    if entries
+        .iter()
+        .any(|e| e.name.is_empty() || e.owner == [0u8; 32])
+    {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the presented registry holds an entry with an empty name or a zero owner",
+        );
+    }
+    let found = entries.iter().find(|e| {
+        e.name == resolved.name
+            && e.owner == resolved.owner
+            && e.content_id == resolved.content_id
+            && e.storage_root == resolved.storage_root
+    });
+    let Some(entry) = found else {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the resolved record is not in the presented registry; the answer contradicts it",
+        );
+    };
+    if entry.expires_at <= current_epoch {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the proven entry has expired at the current epoch, whatever the resolver \
+             reported, and an expired name binds to no content",
+        );
+    }
+    if partial_registry_root(base_cost, entries) == expected {
+        Claim::new(
+            "bns-resolution",
+            Strength::Verified,
+            "the registry reproduced the bns_v1 root, and the record is in it",
+        )
+    } else {
+        // This is the expected case: this version does not carry all of
+        // `root()`'s fields. What is wrong is the proof format, not the
+        // registry.
+        Claim::new(
+            "bns-resolution",
+            Strength::RpcClaimOnly,
+            "the presented registry did not reproduce the bns_v1 root. On its own \
+             that is not a sign of lying: BnsRegistry::root() also writes the \
+             resolver, address, consensus_domain_id, storage_root, \
+             storage_domain_id, storage_root_height and subdomains fields, and \
+             this proof format does not carry them. The proof format is \
+             incomplete, so the answer is not verified",
+        )
+    }
 }
 
 fn evaluate_per_name_claim(

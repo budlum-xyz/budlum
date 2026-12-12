@@ -8375,7 +8375,11 @@ impl Blockchain {
         use crate::consensus::ldf::lock::{fork_choice, ForkTip};
         let ladder = |chain: &[Block]| chain.last().map_or(0, |b| b.ladder_index);
         if ladder(&self.chain) == 0 && ladder(candidate) == 0 {
-            return self.consensus.is_better_chain(&self.chain, candidate);
+            return self.consensus.is_better_chain_under(
+                &self.state.scheme_registry,
+                &self.chain,
+                candidate,
+            );
         }
         let ldf = &self.state.settlement.ldf;
         if let Some(fork_point) = self.find_fork_point(candidate) {

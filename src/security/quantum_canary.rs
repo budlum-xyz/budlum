@@ -667,8 +667,9 @@ impl QuantumAlarmState {
     }
 
     /// The lifts the protocol decided, oldest first.
+    #[cfg(test)]
     #[must_use]
-    pub fn lifts(&self) -> &[(AlarmLevel, u64)] {
+    pub(crate) fn lifts(&self) -> &[(AlarmLevel, u64)] {
         &self.lifts
     }
 
@@ -1056,8 +1057,9 @@ impl<'de> Deserialize<'de> for CanaryBook {
         // Replay solves and lifts in height order; a lift adopted at the
         // height a canary was solved comes after it. The solved map keeps
         // its key order whatever the replay order is.
-        let mut events: Vec<(u64, u8, Option<(CanaryId, CanaryClaim)>, Option<AlarmLevel>)> =
-            Vec::with_capacity(wire.solved.len() + wire.lifts.len());
+        // `(height, order, solved canary, lifted level)`.
+        type ReplayEvent = (u64, u8, Option<(CanaryId, CanaryClaim)>, Option<AlarmLevel>);
+        let mut events: Vec<ReplayEvent> = Vec::with_capacity(wire.solved.len() + wire.lifts.len());
         for (code, commit_height, claimer, accepted_height) in wire.solved {
             let id = CanaryId::from_code(code)
                 .ok_or_else(|| serde::de::Error::custom("unknown canary code"))?;

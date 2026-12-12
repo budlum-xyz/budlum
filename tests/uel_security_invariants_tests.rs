@@ -69,7 +69,7 @@ fn funded(addrs: &[Address]) -> AccountState {
 fn signed_tx(seed: &[u8; 32], nonce: u64, ee: EeId, action: UelAction) -> UelTx {
     UelTx {
         tx_hash: [nonce as u8; 32],
-        sender: UelTx::signer_address_from_seed(seed).expect("sender"),
+        sender: UelTx::signer_address_from_seed(seed).unwrap_or_else(|e| panic!("sender: {e}")),
         nonce,
         ee,
         action,
@@ -80,7 +80,7 @@ fn signed_tx(seed: &[u8; 32], nonce: u64, ee: EeId, action: UelAction) -> UelTx 
         auth: UelTxAuth::default(),
     }
     .signed_with_seed(BUDLUM_EVM_CHAIN_ID, seed)
-    .expect("sign uel tx")
+    .unwrap_or_else(|e| panic!("sign uel tx: {e}"))
 }
 
 // ---------------------------------------------------------------------------

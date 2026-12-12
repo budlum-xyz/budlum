@@ -69,7 +69,7 @@ pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
 
 /// The longest passphrase [`RootSecret::derive`] accepts, in bytes.
-pub const MAX_PASSPHRASE_BYTES: usize = 1_024;
+const MAX_PASSPHRASE_BYTES: usize = 1_024;
 
 /// Why a derivation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,15 +381,15 @@ mod tests {
 
     #[test]
     fn a_nul_or_oversized_passphrase_is_refused() {
-        assert_eq!(
-            RootSecret::derive(&[0x42; 32], "pass\0word").err(),
-            Some(KdfError::Passphrase)
-        );
+        assert!(matches!(
+            RootSecret::derive(&[0x42; 32], "pass\0word"),
+            Err(KdfError::Passphrase)
+        ));
         let huge = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
-        assert_eq!(
-            RootSecret::derive(&[0x42; 32], &huge).err(),
-            Some(KdfError::Passphrase)
-        );
+        assert!(matches!(
+            RootSecret::derive(&[0x42; 32], &huge),
+            Err(KdfError::Passphrase)
+        ));
         let longest = "a".repeat(MAX_PASSPHRASE_BYTES);
         assert!(RootSecret::derive(&[0x42; 32], &longest).is_ok());
     }

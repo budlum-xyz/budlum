@@ -20,11 +20,11 @@ use std::collections::BTreeMap;
 pub struct AssetId(#[serde(with = "asset_id_serde")] pub [u8; 32]);
 
 /// Most assets the bridge registers. Each row is hashed into the bridge root.
-pub const MAX_BRIDGE_ASSETS: usize = 65_536;
+const MAX_BRIDGE_ASSETS: usize = 65_536;
 
 /// Most live transfer rows. Settled rows are pruned after their retention
 /// window, so this bounds a burst of locks, not the bridge's lifetime.
-pub const MAX_BRIDGE_TRANSFERS: usize = 262_144;
+const MAX_BRIDGE_TRANSFERS: usize = 262_144;
 
 impl AssetId {
     /// Performs the requested operation.

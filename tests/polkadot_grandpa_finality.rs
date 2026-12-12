@@ -28,7 +28,7 @@ struct VoterKeys {
 impl VoterKeys {
     fn classical(weight: u64) -> Self {
         Self {
-            ed: KeyPair::generate().expect("Ed25519 keygen"),
+            ed: KeyPair::generate().unwrap_or_else(|e| panic!("Ed25519 keygen: {e}")),
             weight,
         }
     }
@@ -541,7 +541,7 @@ fn justification_by(
             .map(|v| v.sign_precommit(NET, set_id, round, header.block_hash, header.number))
             .collect(),
     )
-    .expect("encodes")
+    .unwrap_or_else(|e| panic!("encodes: {e}"))
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! PulAir: the statement-bound sponge of a PUL stamp batch.
+//! The statement-bound sponge of a stamp batch.
 //!
 //! A stamp claims, for a batch of transactions, that each `(txid,
 //! from_address, suite_id)` carries a valid signature of its suite. This
@@ -9,7 +9,7 @@
 //! * [`absorb_states`]: the FIPS-202 `Keccak-f[1600]` absorptions of the
 //!   sponge over the encoded batch (rate 136 bytes, `pad10*1` with domain byte
 //!   `0x01`);
-//! * [`PulSpongeAir`]: the Keccak AIR with every permutation's input and output
+//! * [`StampSpongeAir`]: the Keccak AIR with every permutation's input and output
 //!   state in preprocessed columns the verifier rebuilds from the statements,
 //!   and the statement count, block count and squeezed 256-bit digest as public
 //!   values constrained against the trace;
@@ -55,8 +55,8 @@ const COL_PREP_IS_ACTIVE: usize = BOUND_STATE_WORDS;
 /// Preprocessed column marking the single final squeeze row (`24 * (K - 1) + 23`).
 const COL_PREP_IS_FINAL_SQUEEZE: usize = BOUND_STATE_WORDS + 1;
 
-/// Total width of [`PulSpongeAir`]'s preprocessed trace.
-const PUL_PREPROCESSED_WIDTH: usize = BOUND_STATE_WORDS + 2;
+/// Total width of [`StampSpongeAir`]'s preprocessed trace.
+const SPONGE_PREPROCESSED_WIDTH: usize = BOUND_STATE_WORDS + 2;
 
 /// First-round step-flag column index in `KeccakCols`.
 const COL_STEP_FLAG_FIRST: usize = 0;
@@ -69,11 +69,11 @@ const COL_STEP_FLAG_FINAL: usize = NUM_ROUNDS - 1;
 /// Layout:
 /// - `[0..2]`:   `statement_count` (`lo`, `hi` `u32` halves)
 /// - `[2]`:      `block_count` (`K`)
-/// - `[3]`:      `mode_tag` (`PUL_MODE_BATCH`)
+/// - `[3]`:      `mode_tag` (`BATCH_MODE_TAG`)
 /// - `[4..12]`:  8 `u32` little-endian words of `Keccak256(encode_batch(statements))`
 const BATCH_PUBLIC_VALUES: usize = 12;
 
-const PUL_MODE_BATCH: u64 = 1;
+const BATCH_MODE_TAG: u64 = 1;
 
 mod air_cols {
     use super::*;
@@ -250,13 +250,13 @@ fn keccak_f(a: &mut [u64; 25]) {
 
 /// The statement-bound Keccak sponge AIR behind [`prove_batch`].
 #[derive(Clone, Debug)]
-struct PulSpongeAir {
+struct StampSpongeAir {
     inputs: Vec<[u64; 25]>,
     outputs: Vec<[u64; 25]>,
     num_public_values: usize,
 }
 
-impl PulSpongeAir {
+impl StampSpongeAir {
     fn new(inputs: Vec<[u64; 25]>, outputs: Vec<[u64; 25]>) -> Result<Self, KeccakChipError> {
         if inputs.is_empty() {
             return Err(KeccakChipError::Empty);
@@ -291,7 +291,7 @@ impl PulSpongeAir {
     }
 }
 
-impl<F: PrimeCharacteristicRing + Clone + Send + Sync> BaseAir<F> for PulSpongeAir {
+impl<F: PrimeCharacteristicRing + Clone + Send + Sync> BaseAir<F> for StampSpongeAir {
     fn width(&self) -> usize {
         NUM_KECCAK_COLS
     }
@@ -305,23 +305,23 @@ impl<F: PrimeCharacteristicRing + Clone + Send + Sync> BaseAir<F> for PulSpongeA
             return None;
         }
         let num_rows = (self.inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
-        let mut values = vec![F::ZERO; num_rows * PUL_PREPROCESSED_WIDTH];
+        let mut values = vec![F::ZERO; num_rows * SPONGE_PREPROCESSED_WIDTH];
         let last_perm = self.inputs.len().saturating_sub(1);
 
         for (i, (input, output)) in self.inputs.iter().zip(self.outputs.iter()).enumerate() {
             let base_row = i * ROWS_PER_PERMUTATION;
             for r in 0..ROWS_PER_PERMUTATION {
-                let row_offset = (base_row + r) * PUL_PREPROCESSED_WIDTH;
+                let row_offset = (base_row + r) * SPONGE_PREPROCESSED_WIDTH;
                 if let Some(active) = values.get_mut(row_offset + COL_PREP_IS_ACTIVE) {
                     *active = F::ONE;
                 }
             }
-            let first_offset = base_row * PUL_PREPROCESSED_WIDTH;
+            let first_offset = base_row * SPONGE_PREPROCESSED_WIDTH;
             if let Some(slice) = values.get_mut(first_offset..first_offset + BOUND_STATE_WORDS) {
                 Self::write_packed_state(slice, input);
             }
             let final_row = base_row + (ROWS_PER_PERMUTATION - 1);
-            let final_offset = final_row * PUL_PREPROCESSED_WIDTH;
+            let final_offset = final_row * SPONGE_PREPROCESSED_WIDTH;
             if let Some(slice) = values.get_mut(final_offset..final_offset + BOUND_STATE_WORDS) {
                 Self::write_packed_state(slice, output);
             }
@@ -332,11 +332,11 @@ impl<F: PrimeCharacteristicRing + Clone + Send + Sync> BaseAir<F> for PulSpongeA
                 }
             }
         }
-        Some(RowMajorMatrix::new(values, PUL_PREPROCESSED_WIDTH))
+        Some(RowMajorMatrix::new(values, SPONGE_PREPROCESSED_WIDTH))
     }
 }
 
-impl<AB: AirBuilder> Air<AB> for PulSpongeAir
+impl<AB: AirBuilder> Air<AB> for StampSpongeAir
 where
     AB::F: Send + Sync,
 {
@@ -359,7 +359,7 @@ where
             let local = main.current_slice();
             let pre = builder.preprocessed();
             let pre_cur = pre.current_slice();
-            if local.len() < NUM_KECCAK_COLS || pre_cur.len() < PUL_PREPROCESSED_WIDTH {
+            if local.len() < NUM_KECCAK_COLS || pre_cur.len() < SPONGE_PREPROCESSED_WIDTH {
                 return;
             }
 
@@ -471,7 +471,7 @@ where
             );
         }
         if let Some(pv_mode) = pv.get(3) {
-            first_row.assert_eq(pv_mode.clone(), AB::Expr::from_u64(PUL_MODE_BATCH));
+            first_row.assert_eq(pv_mode.clone(), AB::Expr::from_u64(BATCH_MODE_TAG));
         }
         // Lane 0 of `encode_batch`: `statement_count` (`u64` LE) == `pv[0..2]`.
         if let (Some(cnt_lo), Some(cnt_hi)) = (pv.first(), pv.get(1)) {
@@ -523,7 +523,7 @@ fn build_batch_public_values(
     let mut pv = Vec::with_capacity(BATCH_PUBLIC_VALUES);
     push_u64_halves(&mut pv, statement_count as u64);
     pv.push(Goldilocks::new(block_count as u64));
-    pv.push(Goldilocks::new(PUL_MODE_BATCH));
+    pv.push(Goldilocks::new(BATCH_MODE_TAG));
     push_bytes32_u32_words(&mut pv, digest);
     pv
 }
@@ -550,13 +550,13 @@ pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, Kecca
     let final_state = outputs.last().ok_or(KeccakChipError::Empty)?;
     let digest = squeeze_digest_from_state(final_state);
     let pv = build_batch_public_values(statements.len(), inputs.len(), &digest);
-    let air = PulSpongeAir::new(inputs, outputs)?;
+    let air = StampSpongeAir::new(inputs, outputs)?;
     let keccak =
         prove_chip_with_preprocessed(&air, trace, &pv).map_err(KeccakChipError::Rejected)?;
     Ok(PulBatchProof { statements, keccak })
 }
 
-/// Verify a batch proof against its statement list inside [`PulSpongeAir`].
+/// Verify a batch proof against its statement list inside [`StampSpongeAir`].
 ///
 /// # Errors
 ///
@@ -575,7 +575,7 @@ pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
     let pv = build_batch_public_values(proof.statements.len(), inputs.len(), &digest);
     let expected_rows = (inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
     let expected_degree_bits = expected_rows.trailing_zeros() as usize;
-    let air = PulSpongeAir::new(inputs, outputs)?;
+    let air = StampSpongeAir::new(inputs, outputs)?;
     verify_chip_with_preprocessed(&air, &proof.keccak, expected_degree_bits, &pv)
         .map_err(KeccakChipError::Rejected)
 }
@@ -623,28 +623,25 @@ mod tests {
         let honest = prove_batch(vec![statement(1), statement(2)]).expect("proves");
         assert_eq!(verify_batch(&honest), Ok(()));
 
-        let replayed = PulBatchProof {
-            statements: vec![statement(9), statement(2)],
-            keccak: honest.keccak.clone(),
+        let with_statements = |statements| {
+            let mut proof = honest.clone();
+            proof.statements = statements;
+            proof
         };
+
+        let replayed = with_statements(vec![statement(9), statement(2)]);
         assert!(matches!(
             verify_batch(&replayed),
             Err(KeccakChipError::Rejected(_))
         ));
 
-        let swapped = PulBatchProof {
-            statements: vec![statement(2), statement(1)],
-            keccak: honest.keccak.clone(),
-        };
+        let swapped = with_statements(vec![statement(2), statement(1)]);
         assert!(matches!(
             verify_batch(&swapped),
             Err(KeccakChipError::Rejected(_))
         ));
 
-        let truncated = PulBatchProof {
-            statements: vec![statement(1)],
-            keccak: honest.keccak.clone(),
-        };
+        let truncated = with_statements(vec![statement(1)]);
         assert!(matches!(
             verify_batch(&truncated),
             Err(KeccakChipError::Rejected(_))
@@ -652,10 +649,7 @@ mod tests {
 
         let mut from_mutated = honest.statements.clone();
         from_mutated[1].from_address[31] ^= 0x80;
-        let mutated_from_proof = PulBatchProof {
-            statements: from_mutated,
-            keccak: honest.keccak.clone(),
-        };
+        let mutated_from_proof = with_statements(from_mutated);
         assert!(matches!(
             verify_batch(&mutated_from_proof),
             Err(KeccakChipError::Rejected(_))
@@ -663,10 +657,7 @@ mod tests {
 
         let mut suite_mutated = honest.statements.clone();
         suite_mutated[0].suite_id ^= 1;
-        let mutated_suite_proof = PulBatchProof {
-            statements: suite_mutated,
-            keccak: honest.keccak,
-        };
+        let mutated_suite_proof = with_statements(suite_mutated);
         assert!(matches!(
             verify_batch(&mutated_suite_proof),
             Err(KeccakChipError::Rejected(_))
@@ -683,7 +674,7 @@ mod tests {
             .collect();
         let digest = squeeze_digest_from_state(outputs.last().expect("non-empty"));
         let pv = build_batch_public_values(stmts.len(), inputs.len(), &digest);
-        let air = PulSpongeAir::new(inputs.clone(), outputs.clone()).expect("air");
+        let air = StampSpongeAir::new(inputs.clone(), outputs.clone()).expect("air");
         let expected_rows = (inputs.len() * ROWS_PER_PERMUTATION).next_power_of_two();
         let deg = expected_rows.trailing_zeros() as usize;
 
@@ -719,7 +710,7 @@ mod tests {
         let forged_digest = squeeze_digest_from_state(forged_outputs.last().expect("non-empty"));
         let forged_matching_pv =
             build_batch_public_values(stmts.len(), inputs.len(), &forged_digest);
-        let mismatched_in_air = PulSpongeAir::new(inputs.clone(), forged_outputs).expect("air");
+        let mismatched_in_air = StampSpongeAir::new(inputs.clone(), forged_outputs).expect("air");
         let forged_in_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             prove_chip_with_preprocessed(&mismatched_in_air, forged_trace, &forged_matching_pv)
         }));

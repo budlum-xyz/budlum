@@ -2278,7 +2278,7 @@ impl JoinWork {
     /// a `ceil(2n/3)` quorum: `n - ceil(2n/3) + 1`, which is `floor(n/3) + 1`.
     /// Zero for an empty set.
     #[must_use]
-    pub const fn breaks_at(validators: u64) -> u64 {
+    const fn breaks_at(validators: u64) -> u64 {
         if validators == 0 {
             0
         } else {

@@ -200,8 +200,9 @@ const FAMILIES: &[Family] = &[
             Sibling {
                 name: "poa",
                 file: "src/consensus/poa.rs",
-                start:
-                    "fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {",
+                // PoA scores authorities under the chain's scheme registry, so
+                // its fork choice lives in the registry-aware form.
+                start: "fn is_better_chain_under(",
             },
             Sibling {
                 name: "pos",

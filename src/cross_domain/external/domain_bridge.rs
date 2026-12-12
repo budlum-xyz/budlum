@@ -533,7 +533,7 @@ mod tests {
     fn assert_refused_before_carrier_decode(
         adapter: Box<dyn ExternalFinalityAdapter>,
         expected_reason: &str,
-    ) {
+    ) -> Result<FinalityStatus, FinalityError> {
         let (_, domain, mut commitment) = fixture();
         let proof = FinalityProof::Raw(vec![0xde, 0xad, 0xbe, 0xef]);
         commitment.finality_proof_hash = crate::domain::hash_finality_proof(&proof).unwrap();
@@ -543,22 +543,26 @@ mod tests {
             matches!(&result, Ok(FinalityStatus::Rejected(reason)) if reason.contains(expected_reason)),
             "a declaration-only refusal must precede carrier decoding: {result:?}"
         );
+        result
     }
 
     #[test]
     fn an_unpinned_custom_adapter_is_refused_before_carrier_decode() {
         let (adapter, _, _) = fixture();
-        assert_refused_before_carrier_decode(
+        let result = assert_refused_before_carrier_decode(
             Box::new(ImplicitAnchorAdapter(adapter)),
             "no pinned trust anchor",
         );
+        assert!(matches!(result, Ok(FinalityStatus::Rejected(_))));
     }
 
     #[test]
     fn a_trusted_party_adapter_is_refused_before_carrier_decode() {
         let (mut adapter, _, _) = fixture();
         adapter.descriptor.trust_model = TrustModel::TrustedParty;
-        assert_refused_before_carrier_decode(Box::new(adapter), "TrustModel::TrustedParty");
+        let result =
+            assert_refused_before_carrier_decode(Box::new(adapter), "TrustModel::TrustedParty");
+        assert!(matches!(result, Ok(FinalityStatus::Rejected(_))));
     }
 
     #[test]

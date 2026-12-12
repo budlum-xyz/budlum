@@ -279,6 +279,24 @@ const BUDGETS: &[Budget] = &[
         reason: "a serde `with` helper writing a u128 as a decimal string: serde calls it with `&T`, so the signature is the contract, not a choice",
     },
     Budget {
+        file: "src/chain/genesis.rs",
+        lint: "clippy::trivially_copy_pass_by_ref",
+        count: 1,
+        reason: "a serde `skip_serializing_if` predicate: serde calls it with `&T`, so the signature is the contract, not a choice",
+    },
+    Budget {
+        file: "src/cross_domain/external/intake.rs",
+        lint: "clippy::too_many_lines",
+        count: 1,
+        reason: "the governance-pinned inline family specs are one data table, a spec literal per family; splitting it would scatter the pins a reviewer compares side by side",
+    },
+    Budget {
+        file: "src/registry/mobile_runtime.rs",
+        lint: "clippy::cast_possible_truncation",
+        count: 2,
+        reason: "two `const` thresholds read from the validator class table, whose hours are far below u32::MAX; `u32::try_from` is not usable in a const item",
+    },
+    Budget {
         file: "src/cross_domain/bridge.rs",
         lint: "clippy::too_many_arguments",
         count: 1,

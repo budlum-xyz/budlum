@@ -94,6 +94,13 @@ pub struct PoAEngine {
     round_prices: RoundPriceBook,
 }
 
+/// The statuses the registry-less trait methods score under. The chain never
+/// takes that path: its fork choice calls
+/// [`ConsensusEngine::is_better_chain_under`] with its own registry.
+fn standalone_registry() -> crate::crypto::scheme::SchemeStatusRegistry {
+    crate::crypto::scheme::SchemeStatusRegistry::genesis()
+}
+
 impl PoAEngine {
     #[must_use]
     pub fn new(config: PoAConfig, keypair: Option<KeyPair>) -> Self {
@@ -137,6 +144,47 @@ impl PoAEngine {
     pub fn with_authorities(mut self, authorities: Vec<Address>) -> Self {
         self.authorities = authorities;
         self
+    }
+
+    /// The length of a chain that carries authority under `registry`, zero
+    /// for anything else. See [`ConsensusEngine::fork_choice_score`] for the
+    /// rules every block above genesis must meet.
+    fn authority_score(
+        &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        chain: &[Block],
+    ) -> u128 {
+        let Some(first) = chain.first() else {
+            return 0;
+        };
+        if first.hash.is_empty() || first.hash != first.calculate_hash() {
+            return 0;
+        }
+        let mut prev = first;
+        for block in chain.iter().skip(1) {
+            if block.hash != block.calculate_hash()
+                || Some(block.index) != prev.index.checked_add(1)
+                || block.previous_hash != prev.hash
+                || block.timestamp < prev.timestamp.saturating_add(MIN_BLOCK_INTERVAL_MS)
+                || !block.domain_digest.is_empty()
+                || !block.domain_witness.is_empty()
+                || block.hcle_reveal != [0u8; 32]
+                || block.nonce > MAX_LEADER_ROUNDS
+            {
+                return 0;
+            }
+            let Some(producer) = block.producer.as_ref() else {
+                return 0;
+            };
+            if !self.authorities.is_empty() && !self.authorities.contains(producer) {
+                return 0;
+            }
+            if !block.verify_signature_with_pubkey_in(registry, producer) {
+                return 0;
+            }
+            prev = block;
+        }
+        chain.len() as u128
     }
 
     /// Validators allowed to lead or validate in this `PoA` domain right now.
@@ -668,43 +716,21 @@ impl ConsensusEngine for PoAEngine {
     /// cap, and be signed by a producer the engine's authority list admits.
     /// A chain that fails any of these proves no authority and scores zero.
     fn fork_choice_score(&self, chain: &[Block]) -> u128 {
-        let Some(first) = chain.first() else {
-            return 0;
-        };
-        if first.hash.is_empty() || first.hash != first.calculate_hash() {
-            return 0;
-        }
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        let mut prev = first;
-        for block in chain.iter().skip(1) {
-            if block.hash != block.calculate_hash()
-                || Some(block.index) != prev.index.checked_add(1)
-                || block.previous_hash != prev.hash
-                || block.timestamp < prev.timestamp.saturating_add(MIN_BLOCK_INTERVAL_MS)
-                || !block.domain_digest.is_empty()
-                || !block.domain_witness.is_empty()
-                || block.hcle_reveal != [0u8; 32]
-                || block.nonce > MAX_LEADER_ROUNDS
-            {
-                return 0;
-            }
-            let Some(producer) = block.producer.as_ref() else {
-                return 0;
-            };
-            if !self.authorities.is_empty() && !self.authorities.contains(producer) {
-                return 0;
-            }
-            if !block.verify_signature_with_pubkey_in(&registry, producer) {
-                return 0;
-            }
-            prev = block;
-        }
-        chain.len() as u128
+        self.authority_score(&standalone_registry(), chain)
     }
 
     fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {
-        let current_score = self.fork_choice_score(current);
-        let candidate_score = self.fork_choice_score(candidate);
+        self.is_better_chain_under(&standalone_registry(), current, candidate)
+    }
+
+    fn is_better_chain_under(
+        &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        current: &[Block],
+        candidate: &[Block],
+    ) -> bool {
+        let current_score = self.authority_score(registry, current);
+        let candidate_score = self.authority_score(registry, candidate);
         if candidate_score != current_score {
             return candidate_score > current_score;
         }

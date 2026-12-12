@@ -428,7 +428,7 @@ impl AdapterSpec {
     /// The digest covers the family byte and the whole spec encoding, so any
     /// change to the anchor, the network or the family is a different pin.
     #[must_use]
-    pub fn inline_spec_pin(&self) -> Option<Result<PinnedInlineSpec, String>> {
+    fn inline_spec_pin(&self) -> Option<Result<PinnedInlineSpec, String>> {
         if !matches!(
             self,
             Self::SolanaTowerBft {
@@ -495,7 +495,7 @@ impl AdapterSpec {
     /// Whether `family` (an `ExternalVerifierFamily` byte) is one whose trust
     /// anchor travels inline in its spec.
     #[must_use]
-    pub fn is_inline_pinned_family(family: u8) -> bool {
+    fn is_inline_pinned_family(family: u8) -> bool {
         use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
         [
             Family::SolanaTowerBft,
@@ -525,9 +525,7 @@ impl AdapterSpec {
     /// the finality policy never prices a family other than the one that was
     /// registered.
     #[must_use]
-    pub(crate) const fn verifier_family(
-        &self,
-    ) -> crate::domain::finality_proof_model::ExternalVerifierFamily {
+    const fn verifier_family(&self) -> crate::domain::finality_proof_model::ExternalVerifierFamily {
         use crate::domain::finality_proof_model::ExternalVerifierFamily as Family;
         match self {
             Self::EthereumSync { .. } => Family::EthereumGasperSync,
@@ -570,7 +568,7 @@ impl AdapterSpec {
     /// # Errors
     ///
     /// [`IntakeError::FamilyBindingMismatch`] naming both kinds.
-    pub fn check_family_binding(&self, descriptor: &AdapterDescriptor) -> Result<(), IntakeError> {
+    fn check_family_binding(&self, descriptor: &AdapterDescriptor) -> Result<(), IntakeError> {
         let expected = self.verifier_family().consensus_kind();
         if descriptor.consensus_kind == expected {
             Ok(())
@@ -630,7 +628,7 @@ impl AdapterSpec {
     /// may queue the canonical transition when the registrant does not. Every
     /// other network pins nothing.
     #[must_use]
-    pub fn pinned_fork_schedule(&self) -> Vec<PinnedForkRule> {
+    fn pinned_fork_schedule(&self) -> Vec<PinnedForkRule> {
         const SLOTS_PER_EPOCH: u64 = 32;
         let (deneb_epoch, electra_epoch) = match self {
             Self::EthereumSync { network, .. } => match network.as_str() {
@@ -1270,6 +1268,9 @@ pub enum PinnedExternalAnchor {
 /// certified by keys its own registrant generated. The pin binds the whole
 /// spec, family byte included, so a vote for one family's anchor cannot
 /// admit another family's spec on the same network.
+///
+/// Public: exposed for `IntakeState::pinned_inline_specs` and the
+/// `PinnedExternalAnchor::InlineSpec` row, which carry it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedInlineSpec {
     /// The verifier family byte of the pinned spec
@@ -1588,17 +1589,22 @@ pub enum IntakeError {
 
 /// How many Budlum blocks a scheduled fork waits before it changes the
 /// domain's version policy. Inside the window anyone may refute it.
+///
+/// Public: exposed for the fork-schedule tests in `external_tx`, which wait the
+/// window out before activation.
 pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
 
 /// A canonical hard-fork activation an adapter definition pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedForkRule {
+struct PinnedForkRule {
     pub evidence_version: u32,
     pub activation_height: u64,
 }
 
 /// An evidence-format fork queued by `ExternalDomainTx::ScheduleFork`,
 /// waiting out its challenge window before it reaches the version policy.
+///
+/// Public: exposed for `IntakeState::pending_fork_schedules`, which carries it in state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingForkSchedule {
     pub proposer: Address,
@@ -2490,7 +2496,7 @@ impl IntakeState {
 
     /// The pinned stake distribution of `network`'s `epoch`, if one is.
     #[must_use]
-    pub fn pinned_ouroboros_epoch(
+    fn pinned_ouroboros_epoch(
         &self,
         network: &str,
         epoch: u64,
@@ -3836,14 +3842,12 @@ impl IntakeState {
         self.quorum.rounds.get(round_key)
     }
 
-    /// Replaces one domain's version policy after a scheduled fork. Thin
-    /// delegation, kept on the intake so `Blockchain` talks to one surface.
+    /// Replaces one domain's version policy after a scheduled fork.
     ///
     /// # Errors
     ///
-    /// The registry's refusals, stringified at this boundary like the
-    /// blockchain's other actor-facing methods.
-    pub fn set_version_policy(
+    /// The registry's refusals, stringified.
+    fn apply_version_policy(
         &mut self,
         key: &DomainKey,
         versions: VersionPolicy,
@@ -3919,7 +3923,7 @@ impl IntakeState {
     /// every node promotes the same forks at the same height. A fork whose
     /// domain stopped serving in the meantime, or that the version policy no
     /// longer takes, is dropped rather than applied.
-    pub fn activate_matured_fork_schedules(&mut self) -> usize {
+    fn activate_matured_fork_schedules(&mut self) -> usize {
         let height = self.registry.height();
         let matured: Vec<DomainKey> = self
             .pending_fork_schedules
@@ -3948,7 +3952,7 @@ impl IntakeState {
                     &reg.record.descriptor.accepted_evidence_versions,
                 )
                 .is_ok()
-                && self.set_version_policy(&key, versions).is_ok()
+                && self.apply_version_policy(&key, versions).is_ok()
             {
                 activated = activated.saturating_add(1);
             }
@@ -4400,8 +4404,9 @@ impl IntakeState {
     }
 
     /// The row at the highest proven L2 height of `rollup_domain`.
+    #[cfg(test)]
     #[must_use]
-    pub fn certified_rollup_row(
+    pub(crate) fn certified_rollup_row(
         &self,
         rollup_domain: &DomainKey,
     ) -> Option<&crate::cross_domain::external::rollup_l1::CertifiedRollupRow> {

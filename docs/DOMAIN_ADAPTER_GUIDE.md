@@ -99,7 +99,7 @@ tolerance and a closed value outflow. The bridge guard of every settlement
 domain bound to it is frozen by the same proof, and a lock toward it returns
 to its owner at the lock's own expiry.
 
-While the quantum alarm stands at Isolate, only a domain that has shown a
+While the quantum alarm stands at Isolate, only a domain that has shown a <!-- claim:L-ALARM-01 -->
 hash-based scheme serves. The rule holds for as long as the alarm stands, not
 only in the block it was raised: `Register` refuses any other domain before
 its bond moves, `Readmit` refuses one ahead of the resolution period

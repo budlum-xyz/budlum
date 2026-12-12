@@ -295,10 +295,10 @@ fn digest_of(map: &Value, domain_id: u32) -> Result<[u8; 32], String> {
         .get(&key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("no published row digest for domain {domain_id}"))?;
-    Ok(hex::decode(raw)
+    hex::decode(raw)
         .map_err(|e| format!("{key}: {e}"))?
         .try_into()
-        .map_err(|_| format!("{key}: row digest is not 32 bytes"))?)
+        .map_err(|_| format!("{key}: row digest is not 32 bytes"))
 }
 
 /// The producer's own proofs must open, and the published forgeries must not.

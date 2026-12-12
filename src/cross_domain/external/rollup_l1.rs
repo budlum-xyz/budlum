@@ -159,10 +159,13 @@ impl RollupDomainSpec {
         }
     }
 
-    /// Digest over every field of the spec.
+    /// Digest over every field of the spec, in the encoding the signing
+    /// preimage of a registration uses. That encoding cannot fail, so no two
+    /// specs share a digest through a fallback.
     #[must_use]
     pub fn spec_digest(&self) -> [u8; 32] {
-        let bytes = bincode::serialize(self).unwrap_or_default();
+        let mut bytes = Vec::new();
+        crate::core::transaction::encode_rollup_domain_spec(self, &mut bytes);
         hash_fields_bytes(&[b"BDLM_ROLLUP_SPEC_V1", &bytes])
     }
 
@@ -383,9 +386,10 @@ impl CertifiedRollupRow {
         self.finality_verdict.is_established() && self.da_verdict.is_established()
     }
 
-    /// `finality=<..>|da=<..>`, for logs and RPC.
+    /// `finality=<..>|da=<..>`, for test assertions.
+    #[cfg(test)]
     #[must_use]
-    pub fn verdict_summary(&self) -> String {
+    pub(crate) fn verdict_summary(&self) -> String {
         let fin = match &self.finality_verdict {
             RollupFinalityVerdict::Established => "finality=established",
             RollupFinalityVerdict::PendingChallengeWindow { .. } => {
@@ -852,7 +856,8 @@ pub(crate) mod tests {
             ]));
         }
         let mut branches: Vec<Item> = (0..16).map(|_| Item::String(Vec::new())).collect();
-        let mut buckets: BTreeMap<u8, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
+        type Pair = (Vec<u8>, Vec<u8>);
+        let mut buckets: BTreeMap<u8, Vec<Pair>> = BTreeMap::new();
         for (n, v) in items {
             buckets
                 .entry(n[0])
@@ -883,13 +888,16 @@ pub(crate) mod tests {
         w
     }
 
-    /// An L1 state with one contract holding `slots`: the state root, the
-    /// code hash, the account proof and the storage proof.
+    /// The state root, the code hash, the account proof and the storage
+    /// proof of an L1 fixture.
+    pub(crate) type L1Fixture = ([u8; 32], [u8; 32], Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+    /// An L1 state with one contract holding `slots`.
     pub(crate) fn l1_fixture(
         contract: [u8; 20],
         code: &[u8],
         slots: &[([u8; 32], [u8; 32])],
-    ) -> ([u8; 32], [u8; 32], Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    ) -> L1Fixture {
         let storage: Vec<([u8; 32], Vec<u8>)> = slots
             .iter()
             .map(|(slot, word)| {

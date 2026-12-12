@@ -35,8 +35,10 @@ fn signature_envelope_with_zero_scheme_is_refused_on_decode() {
 
 #[test]
 fn unverified_waiting_spam_cannot_consume_entire_ready_pool_budget() {
-    let mut params = AggParams::default();
-    params.pool_max_bytes = 2_000;
+    let params = AggParams {
+        pool_max_bytes: 2_000,
+        ..AggParams::default()
+    };
     let mut pool = ObjectPool::new(params, 1);
     let txs = MapTxs(BTreeMap::new());
     let reg = SchemeStatusRegistry::genesis();

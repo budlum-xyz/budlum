@@ -156,7 +156,7 @@ def dump(path: pathlib.Path, obj: dict) -> None:
 def cert_vectors() -> dict:
     cases = {
         "single_established_row": [row(1)],
-        "three_rows_odd_tail": [row(1), row(2), row(3)],
+        "odd_tail_of_three_rows": [row(1), row(2), row(3)],
         "two_rows": [row(1), row(2)],
         "eight_rows_full_levels": [row(i) for i in range(1, 9)],
         "five_rows_three_buckets": [
@@ -193,7 +193,7 @@ def cert_vectors() -> dict:
 
     # Negative cases: a mutation of a real, otherwise-valid certificate. Each one is the
     # forgery a specific rule in the document exists to stop.
-    base = cases["three_rows_odd_tail"]
+    base = cases["odd_tail_of_three_rows"]
     cert = spec.certificate_digest(base)
     proof0 = spec.build_proof(base, base[0]["domain_id"])
     pending_only = [row(1, verdict={"kind": "Pending", "reason": "RuleNotSatisfied"})]

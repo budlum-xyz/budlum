@@ -8,7 +8,7 @@ const ANCHOR: [u8; 32] = [0xaa; 32];
 const M: usize = 3;
 
 fn params() -> SecurityParams {
-    SecurityParams::new(M, 2, 6).expect("valid params")
+    SecurityParams::new(M, 2, 6).unwrap_or_else(|| panic!("valid params"))
 }
 
 /// Forty headers, every fourth at level 6: a chain with real work in it.

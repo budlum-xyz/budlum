@@ -31,6 +31,9 @@ pub enum Preferred {
 /// A proof that does not verify never wins. Of two verifying proofs, the
 /// challenger wins only with strictly more work after the last header both
 /// proofs carry, so a tie keeps what the verifier already holds.
+///
+/// Public: exposed for light clients that hold a proof and are offered another;
+/// the node itself does not link this crate.
 #[must_use]
 pub fn prefer(
     incumbent: &NipopowProof,
