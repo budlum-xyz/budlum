@@ -14,11 +14,16 @@
 //! 3. a domain that shares the hub's own engine (the in-tree PoS domain) is
 //!    not an echo domain;
 //! 4. a domain whose signer set intersects lane A, lane B or an already
-//!    counted domain of the same family above
+//!    counted domain of **any** family above
 //!    [`super::params::LdfParams::overlap_cap_bps`] is not counted
-//!    separately;
+//!    separately: signer sets that intersect are one independence group,
+//!    whatever families their consensus kinds derive to, and one group is
+//!    one confirmation;
 //! 5. an echo older than [`super::params::LdfParams::echo_stale_checkpoints`]
-//!    checkpoints is stale.
+//!    checkpoints is stale;
+//! 6. a stake-quorum or authority domain whose signer set cannot be derived
+//!    (no signer, or no weight) has no group of its own: it falls into the
+//!    local lanes' group and adds nothing, so it is not counted.
 //!
 //! The echo window's root is the header's `echo_root`.
 
@@ -115,6 +120,10 @@ pub enum EchoRefusal {
     CertificateMismatch,
     /// The domain's signers overlap another set above the cap.
     Overlap { bps: u16, cap: u16 },
+    /// A signed family whose signer set could not be derived: its
+    /// independence from the lanes cannot be shown, so it counts as their
+    /// group and adds nothing.
+    NoSignerSet,
 }
 
 /// The sets an echo domain must stay apart from.
@@ -124,8 +133,8 @@ pub struct EchoContext<'a> {
     pub lane_a: &'a BTreeMap<[u8; 32], u128>,
     /// Lane B weights.
     pub lane_b: &'a BTreeMap<[u8; 32], u128>,
-    /// Echo domains of the same family already counted for the checkpoint.
-    pub counted_same_family: &'a [&'a EchoDomain],
+    /// Echo domains of every family already counted for the checkpoint.
+    pub counted: &'a [&'a EchoDomain],
     /// The current checkpoint height.
     pub current_checkpoint: u64,
     /// The certificate digest recorded for the echoed checkpoint.
@@ -169,10 +178,17 @@ pub fn check_echo(
     if ctx.recorded_certificate != Some(att.certificate_digest) {
         return Err(EchoRefusal::CertificateMismatch);
     }
+    let signed = matches!(
+        domain.family,
+        FinalityFamily::StakeQuorum | FinalityFamily::Authority
+    );
+    if signed && domain.signers.values().all(|weight| *weight == 0) {
+        return Err(EchoRefusal::NoSignerSet);
+    }
     let cap = ctx.params.overlap_cap_bps;
     let mut others: Vec<&BTreeMap<[u8; 32], u128>> = vec![ctx.lane_a, ctx.lane_b];
     others.extend(
-        ctx.counted_same_family
+        ctx.counted
             .iter()
             .filter(|d| d.domain_id != domain.domain_id)
             .map(|d| &d.signers),
@@ -223,7 +239,7 @@ mod tests {
         let ctx = EchoContext {
             lane_a: &lane_a,
             lane_b: &lane_b,
-            counted_same_family: &[],
+            counted: &[],
             current_checkpoint: 100,
             recorded_certificate: Some([7; 32]),
             params: &p,
@@ -259,7 +275,7 @@ mod tests {
         let twin = domain(6, FinalityFamily::StakeQuorum, &[(10, 5), (12, 5)]);
         let counted = [&bft];
         let ctx2 = EchoContext {
-            counted_same_family: &counted,
+            counted: &counted,
             ..ctx
         };
         assert!(matches!(
@@ -274,5 +290,43 @@ mod tests {
             Err(EchoRefusal::CertificateMismatch)
         );
         assert_ne!(att(3, 100, 0).digest(), att(3, 100, 1).digest());
+    }
+
+    #[test]
+    fn echoes_that_share_signers_are_one_group_across_families() {
+        let p = LdfParams::testnet();
+        let lane_a: BTreeMap<[u8; 32], u128> = [([1; 32], 10)].into_iter().collect();
+        let lane_b: BTreeMap<[u8; 32], u128> = [([2; 32], 10)].into_iter().collect();
+        let stake = domain(3, FinalityFamily::StakeQuorum, &[(10, 5), (11, 5)]);
+        let counted = [&stake];
+        let ctx = EchoContext {
+            lane_a: &lane_a,
+            lane_b: &lane_b,
+            counted: &counted,
+            current_checkpoint: 100,
+            recorded_certificate: Some([7; 32]),
+            params: &p,
+        };
+        // The same signers under an authority kind are not a second
+        // confirmation: the family label does not make them independent.
+        let mut authority_twin = domain(4, FinalityFamily::Authority, &[(10, 1), (11, 1)]);
+        let mut twin_att = att(4, 100, 0);
+        twin_att.family = FinalityFamily::Authority;
+        assert!(matches!(
+            check_echo(&twin_att, &authority_twin, &ctx),
+            Err(EchoRefusal::Overlap { bps: 10_000, .. })
+        ));
+        // Disjoint signers of another family still count.
+        authority_twin.signers = [([20; 32], 1), ([21; 32], 1)].into_iter().collect();
+        check_echo(&twin_att, &authority_twin, &ctx).unwrap();
+        // A signed family with no derivable signer set adds nothing.
+        authority_twin.signers.clear();
+        assert_eq!(
+            check_echo(&twin_att, &authority_twin, &ctx),
+            Err(EchoRefusal::NoSignerSet)
+        );
+        // A work echo carries no signer set and needs none.
+        let work = domain(1, FinalityFamily::Work, &[]);
+        check_echo(&att(1, 100, 6), &work, &ctx).unwrap();
     }
 }

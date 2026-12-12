@@ -464,6 +464,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
                 guarantee.attestation,
             ),
             guarantee,
+            independence_group_id: None,
             verdict,
         });
     }

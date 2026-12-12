@@ -1377,7 +1377,11 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
 
     fn has_pinned_trust_anchor(&self) -> bool {
         self.pinned.as_ref().is_some_and(|p| {
-            p.aux_chain_id >= 1 && p.trusted_parent_hash != [0u8; 32] && p.min_confirmations >= 1
+            p.aux_chain_id >= 1
+                && !bool::from(p.trusted_parent_hash.ct_eq(&[0u8; 32]))
+                && p.min_confirmations >= 1
+                && expand_compact_bits(p.max_target_bits).is_ok()
+                && (p.pop_signers.is_empty() || index_pop_signers(&p.pop_signers).is_ok())
         })
     }
 
@@ -1403,6 +1407,12 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
     }
 
     fn fault_probes(&self) -> Vec<FaultProbe> {
+        // Payload magic, the fixed-width aux block commitment, the outer and
+        // inner bincode vector lengths, then the parent header's version and
+        // previous-block hash precede its merkle root.
+        const AUX_BLOCK_BYTES: usize = 4 + 8 + 8 + 32 * 4;
+        const PARENT0_MERKLE_ROOT_OFFSET: usize =
+            PAYLOAD_MAGIC.len() + AUX_BLOCK_BYTES + 8 + 8 + 4 + 32;
         let sig_tail = self
             .golden
             .as_ref()
@@ -1412,11 +1422,43 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
             .as_ref()
             .and_then(|g| g.payload.get(8).copied())
             .map_or(0xFE, |b| b ^ 0xFF);
-        let flipped_sig = self
-            .golden
+        // A pure AuxPoW pin (no bonded PoP committee) carries no PoP
+        // signatures to corrupt, so the tail probe instead corrupts the
+        // carrier parent header's merkle root, which must fail the coinbase
+        // inclusion rule.
+        let tail_probe = if self
+            .pinned
             .as_ref()
-            .and_then(|g| g.payload.get(sig_tail).copied())
-            .map_or(0xCA, |b| b ^ 0xFF);
+            .is_some_and(|p| p.pop_signers.is_empty())
+        {
+            let flipped_root = self
+                .golden
+                .as_ref()
+                .and_then(|g| g.payload.get(PARENT0_MERKLE_ROOT_OFFSET).copied())
+                .map_or(0xCA, |b| b ^ 0xFF);
+            FaultProbe {
+                name: "refuses corrupted carrier parent merkle root".into(),
+                patch: BytePatch::InPayload {
+                    offset: PARENT0_MERKLE_ROOT_OFFSET,
+                    bytes: vec![flipped_root],
+                },
+                expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
+            }
+        } else {
+            let flipped_sig = self
+                .golden
+                .as_ref()
+                .and_then(|g| g.payload.get(sig_tail).copied())
+                .map_or(0xCA, |b| b ^ 0xFF);
+            FaultProbe {
+                name: "refuses corrupted PoP anchor signature".into(),
+                patch: BytePatch::InPayload {
+                    offset: sig_tail,
+                    bytes: vec![flipped_sig],
+                },
+                expect: ExpectedRefusal::Kind(RefusalKind::Crypto),
+            }
+        };
         vec![
             FaultProbe {
                 name: "refuses unsupported auxpow-pop evidence version".into(),
@@ -1456,14 +1498,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
                 },
                 expect: ExpectedRefusal::Kind(RefusalKind::ConsensusRule),
             },
-            FaultProbe {
-                name: "refuses corrupted PoP anchor signature".into(),
-                patch: BytePatch::InPayload {
-                    offset: sig_tail,
-                    bytes: vec![flipped_sig],
-                },
-                expect: ExpectedRefusal::Kind(RefusalKind::Crypto),
-            },
+            tail_probe,
             FaultProbe {
                 name: "refuses truncated auxpow-pop payload".into(),
                 patch: BytePatch::TruncatePayload { keep: 4 },
@@ -1886,6 +1921,137 @@ mod tests {
         assert!(
             matches!(att.security, SecurityBacking::Work { .. }),
             "the non-PoP path must report Work backing, not a bonded signature set"
+        );
+    }
+    fn build_no_committee_fixture(
+        clear_pop_sigs: bool,
+    ) -> (PinnedAuxPowAnchor, AuxPowPopEvidence, RawConsensusEvidence) {
+        let (_, mut pinned, mut bundle, mut raw) = build_fixture();
+        pinned.pop_signers.clear();
+        if clear_pop_sigs {
+            bundle.pop_sigs.clear();
+        }
+        raw.payload = encode_auxpow_evidence(&bundle).expect("encode no-committee bundle");
+        (pinned, bundle, raw)
+    }
+
+    fn no_committee_policy(require_slashable: bool) -> VerificationPolicy {
+        VerificationPolicy {
+            min_depth: 6,
+            max_age: 1_000,
+            now: 88_100,
+            require_declared_match: true,
+            require_slashable,
+        }
+    }
+
+    #[test]
+    fn committee_less_pin_refuses_evidence_that_carries_pop_signatures() {
+        let (pinned, _bundle, raw) = build_no_committee_fixture(false);
+        let adapter = AuxPowPopAdapter::new(NET, Some(pinned));
+        for require_slashable in [false, true] {
+            let err = adapter
+                .verify(&raw, &no_committee_policy(require_slashable))
+                .expect_err("PoP signatures without a pinned committee must fail closed");
+            assert!(
+                matches!(
+                    &err,
+                    AdapterError::ConsensusRule { rule }
+                        if rule == "unexpected PoP signatures without pinned PoP committee"
+                ),
+                "require_slashable={require_slashable}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn committee_less_auxpow_passes_selftest_admission() {
+        let (pinned, bundle, raw) = build_no_committee_fixture(true);
+        let policy = no_committee_policy(false);
+        let adapter = AuxPowPopAdapter::new(NET, Some(pinned.clone())).with_golden(raw.clone());
+        let (report, facts) = admit_observed(&adapter, &policy);
+        assert!(report.golden_verified);
+        assert!(
+            report.admitted,
+            "committee-less AuxPoW adapter must pass selftest admission: {report:?}"
+        );
+        assert!(
+            facts.is_empty(),
+            "pure SHA-256d AuxPoW observes no signature scheme"
+        );
+
+        // Single-leaf aux tree (depth 0) must also be admitted.
+        let mut single_leaf_cb = Vec::new();
+        single_leaf_cb.extend_from_slice(b"\x01\x00\x00\x00coinbase-single:");
+        single_leaf_cb.extend_from_slice(&AUXPOW_COINBASE_MAGIC);
+        single_leaf_cb.extend_from_slice(&bundle.aux_block.digest);
+        single_leaf_cb.extend_from_slice(&1u32.to_le_bytes());
+        single_leaf_cb.extend_from_slice(&0u32.to_le_bytes());
+        let cb_hash = sha256d(&single_leaf_cb);
+        let other_tx = [0x99u8; 32];
+        let parent_mr = dsha_pair(&cb_hash, &other_tx);
+        let mut single_headers = Vec::new();
+        let mut prev = pinned.trusted_parent_hash;
+        for i in 0u8..6 {
+            let mr = if i == 0 { parent_mr } else { [0x70 + i; 32] };
+            let (hdr, h) = mine_header(prev, mr, 1_750_100_000 + u32::from(i) * 60, EASY_BITS);
+            single_headers.push(hdr);
+            prev = h;
+        }
+        let single_bundle = AuxPowPopEvidence {
+            aux_block: bundle.aux_block,
+            parent_headers: single_headers,
+            coinbase_tx: single_leaf_cb,
+            coinbase_index: 0,
+            coinbase_branch: vec![other_tx],
+            aux_slot_index: 0,
+            aux_branch: Vec::new(),
+            pop_sigs: Vec::new(),
+        };
+        let mut single_raw = raw;
+        single_raw.payload = encode_auxpow_evidence(&single_bundle).unwrap();
+        let single_adapter = AuxPowPopAdapter::new(NET, Some(pinned)).with_golden(single_raw);
+        let (single_report, _) = admit_observed(&single_adapter, &policy);
+        assert!(
+            single_report.admitted,
+            "single-leaf committee-less AuxPoW must pass selftest admission: {single_report:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_pins_report_no_trust_anchor() {
+        let (_, committee_pin, _, _) = build_fixture();
+        let (empty_pin, _, _) = build_no_committee_fixture(true);
+
+        assert!(!AuxPowPopAdapter::new(NET, None).has_pinned_trust_anchor());
+
+        let mut zero_chain = empty_pin.clone();
+        zero_chain.aux_chain_id = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_chain)).has_pinned_trust_anchor());
+
+        let mut zero_parent = empty_pin.clone();
+        zero_parent.trusted_parent_hash = [0u8; 32];
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_parent)).has_pinned_trust_anchor());
+
+        let mut bad_bits = empty_pin.clone();
+        bad_bits.max_target_bits = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(bad_bits)).has_pinned_trust_anchor());
+
+        let mut zero_bond = committee_pin.clone();
+        zero_bond.pop_signers[0].bond_weight = 0;
+        assert!(!AuxPowPopAdapter::new(NET, Some(zero_bond)).has_pinned_trust_anchor());
+
+        let mut duplicate_signer = committee_pin.clone();
+        let first = duplicate_signer.pop_signers[0].clone();
+        duplicate_signer.pop_signers[1] = first;
+        assert!(!AuxPowPopAdapter::new(NET, Some(duplicate_signer)).has_pinned_trust_anchor());
+
+        assert!(AuxPowPopAdapter::new(NET, Some(committee_pin.clone())).has_pinned_trust_anchor());
+        assert!(AuxPowPopAdapter::new(NET, Some(empty_pin.clone())).has_pinned_trust_anchor());
+        assert_ne!(
+            committee_pin.canonical_pin_digest(),
+            empty_pin.canonical_pin_digest(),
+            "empty and populated PoP committees must commit to distinct pin digests"
         );
     }
 }

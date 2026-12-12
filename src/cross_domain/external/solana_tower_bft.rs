@@ -114,6 +114,19 @@ pub struct PinnedSolEpoch {
     pub validators: Vec<SolanaValidator>,
 }
 
+impl PinnedSolEpoch {
+    /// Check the pin the way the adapter checks it before verifying evidence:
+    /// a non-empty genesis, an ordered slot range and a roster of distinct,
+    /// non-zero, stake-carrying keys.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::ConsensusRule`] naming the first degenerate field.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        SolanaTowerBftAdapter::validate_pinned(self).map(|_| ())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SolBankHeader {
     epoch: u64,

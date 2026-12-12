@@ -28,8 +28,7 @@
 //!   checkpoint is never chosen.
 //! * **Penalties.** Two locks by one leader for one `(height, round)` with
 //!   different commitments are lock equivocation ([`LockEquivocation`]):
-//!   the work bond is slashed at the registry's double-sign ratio and burned
-//!   after the slash delay.
+//!   [`LOCK_EQUIVOCATION_SLASH_BPS`] of the bond is burned.
 //! * **Size and pruning.** A lock record is about 2.4 KB, nearly all of it
 //!   the LMS signature. The block that carries it charges it to the witness
 //!   budget ([`crate::consensus::budget::WITNESS_BUDGET_BYTES`]). Once the

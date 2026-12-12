@@ -18,9 +18,12 @@ use crate::core::transaction::Transaction;
 use crate::cross_domain::{BridgeState, CrossDomainMessageRegistry};
 #[cfg(test)]
 use crate::cross_domain::{DomainEvent, MerkleProof};
+use crate::domain::{
+    ConsensusDomain, ConsensusDomainRegistry, DomainCommitment, DomainCommitmentRegistry, DomainId,
+    DomainPluginRegistry,
+};
 #[cfg(test)]
-use crate::domain::{ConsensusDomain, FinalityProof, Hash32};
-use crate::domain::{DomainCommitment, DomainId, DomainPluginRegistry};
+use crate::domain::{FinalityProof, Hash32};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
@@ -233,6 +236,21 @@ pub struct Blockchain {
         ),
     >,
     pub plugin_registry: DomainPluginRegistry,
+    /// Node-local registry for sovereign, bridgeless `PoA` Garden domains.
+    /// Kept outside `self.state` and outside the state root so a private
+    /// Garden observed by one node never diverges Budlum's consensus state
+    /// from peers (G-1).
+    pub garden_domains: ConsensusDomainRegistry,
+    /// Node-local commitments verified for Garden domains through
+    /// `PoAFinalityAdapter`, kept outside `self.state`.
+    pub garden_commitments: DomainCommitmentRegistry,
+    /// Insertion-ordered `(height, sequence)` keys retained per Garden domain
+    /// so `garden_commitments` stays bounded to a sliding window and drains
+    /// cleanly when a Garden retires.
+    garden_commitment_keys: BTreeMap<DomainId, std::collections::VecDeque<(u64, u64)>>,
+    /// Garden domains frozen for equivocation; the operator cannot reactivate
+    /// them.
+    pub garden_quarantined: BTreeSet<DomainId>,
     /// Durable alarm & quarantine ledger. Node-local and persisted
     /// through the storage layer; deliberately not folded into the state root
     /// (see `registry/quarantine_ledger.rs`).
@@ -1357,6 +1375,10 @@ impl Blockchain {
             global_header_openings,
             app_binding_payment_windows: BTreeMap::new(),
             plugin_registry: DomainPluginRegistry::new(),
+            garden_domains: ConsensusDomainRegistry::new(),
+            garden_commitments: DomainCommitmentRegistry::new(),
+            garden_commitment_keys: BTreeMap::new(),
+            garden_quarantined: BTreeSet::new(),
             quarantine_ledger,
             quarantine_dirty: false,
             pending_slashing_evidence: Vec::new(),
@@ -1568,6 +1590,35 @@ impl Blockchain {
         ))
     }
 
+    /// Canonical in-block domains together with this node's local Garden
+    /// domains (which live outside `self.state` and never alter consensus
+    /// roots). When a local Garden domain exists, it always takes precedence
+    /// over any canonical row sharing the id.
+    pub fn consensus_domains_with_garden(&self) -> Vec<ConsensusDomain> {
+        let mut out: Vec<ConsensusDomain> = self
+            .state
+            .settlement
+            .domains
+            .domains()
+            .into_iter()
+            .filter(|d| self.garden_domains.get(d.id).is_none())
+            .collect();
+        out.extend(self.garden_domains.domains());
+        out
+    }
+
+    /// Canonical in-block domain commitments together with verified
+    /// commitments for this node's local Garden domains.
+    pub fn domain_commitments_with_garden(&self) -> Vec<DomainCommitment> {
+        let mut out = self
+            .state
+            .settlement
+            .commitments
+            .commitments_for_global_block();
+        out.extend(self.garden_commitments.commitments_for_global_block());
+        out
+    }
+
     /// Fail-closed domain block validation and commitment extraction through
     /// [`DomainPluginRegistry`]: resolves the registered consensus
     /// plugin for `domain_id`, checks its consensus kind and finality adapter
@@ -1593,6 +1644,7 @@ impl Blockchain {
             .settlement
             .domains
             .get(domain_id)
+            .or_else(|| self.garden_domains.get(domain_id))
             .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
         if !domain.is_active() {
             return Err(format!("Consensus domain {domain_id} is not active"));
@@ -8597,15 +8649,19 @@ impl Blockchain {
     where
         F: FnMut(&Block, &AccountState) -> Result<(), String>,
     {
-        let mut current_state = if fork_point > 0 {
-            Self::rebuild_state(
-                &chain[..fork_point],
-                &self.genesis_config,
-                self.consensus.domain_kind(),
-            )?
-        } else {
-            AccountState::new()
-        };
+        // A replay never starts at the configured genesis: `try_reorg` refuses
+        // a candidate that would replace it before it gets here, and a fresh
+        // `AccountState::new()` is not the genesis state (`build_state` seeds
+        // the chain-keyed parameters, allocations and validators), so a
+        // replay from it could only disagree with every committed root.
+        if fork_point == 0 {
+            return Err("Reorg replay cannot start at the configured genesis".into());
+        }
+        let mut current_state = Self::rebuild_state(
+            &chain[..fork_point],
+            &self.genesis_config,
+            self.consensus.domain_kind(),
+        )?;
         // The rebuild starts from a fresh state; carry the engine's
         // domain over before re-executing blocks, or a reorg after an
         // identity write would replay it as a refusal and fork the node
@@ -10898,7 +10954,7 @@ impl Blockchain {
     ///
     /// # Errors
     ///
-    /// As `Self::store_verified_bud_symbols`.
+    /// As [`Self::store_verified_bud_symbols`].
     pub fn admit_bud_symbols(
         &mut self,
         holder: &[u8; 32],
@@ -11209,6 +11265,10 @@ impl Clone for Blockchain {
             global_header_openings: self.global_header_openings.clone(),
             app_binding_payment_windows: self.app_binding_payment_windows.clone(),
             plugin_registry: DomainPluginRegistry::new(),
+            garden_domains: self.garden_domains.clone(),
+            garden_commitments: self.garden_commitments.clone(),
+            garden_commitment_keys: self.garden_commitment_keys.clone(),
+            garden_quarantined: self.garden_quarantined.clone(),
             quarantine_ledger: self.quarantine_ledger.clone(),
             quarantine_dirty: self.quarantine_dirty,
             pending_slashing_evidence: self.pending_slashing_evidence.clone(),
@@ -14064,6 +14124,25 @@ mod bond_and_reorg_tests {
             right.produce_block(Address::from([3u8; 32])).unwrap();
         }
         (left, right)
+    }
+
+    /// A replay asked to start at the configured genesis is refused before it
+    /// touches a block: `try_reorg` never asks for it, and a fresh state is
+    /// not the genesis state, so the only honest answer is no.
+    #[test]
+    fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
+        let (left, right) = build_divergent_pow_chains();
+        let chain_before = left.chain.clone();
+        let mut seen = 0usize;
+        let error = left
+            .replay_reorg_blocks(&right.chain, 0, |_, _| {
+                seen += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("configured genesis"), "unexpected: {error}");
+        assert_eq!(seen, 0);
+        assert_eq!(left.chain, chain_before);
     }
 
     /// Two validators that both produce block 1 share nothing but genesis.

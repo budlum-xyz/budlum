@@ -397,7 +397,7 @@ pub enum ProposalType {
     /// byte of [`crate::crypto::scheme::SchemeStatus`]. With `cutoff_epoch`
     /// the step is a forward-dated retirement: it is written when the
     /// proposal executes and takes effect at the start of that epoch, never
-    /// before; it must lie at least `SCHEME_CUTOFF_MIN_LEAD_EPOCHS` past the
+    /// before; it must lie at least [`SCHEME_CUTOFF_MIN_LEAD_EPOCHS`] past the
     /// epoch the proposal was opened in, and it never activates. The finality
     /// domain can never be disabled.
     SchemeStep {
@@ -1063,11 +1063,9 @@ impl GovernanceState {
             .ok_or_else(|| "Proposal end_epoch overflow".to_string())?;
 
         let id = self.next_proposal_id;
-        // Checked before anything is written. `+= 1` at `u64::MAX` panics,
-        // and the release profile pins overflow checks under panic=abort, so
-        // every node executing the proposal would abort on it: a halt, not a
-        // refusal. A wrapping step would instead point old ballots, which
-        // name a proposal by its id alone, at new proposals.
+        // Checked before anything is written: a release build wraps `+= 1`
+        // back to 0, and a vote names a proposal by its id alone, so a
+        // wrapped counter would point old ballots at new proposals.
         let next_proposal_id = self
             .next_proposal_id
             .checked_add(1)

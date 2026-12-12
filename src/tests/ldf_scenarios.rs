@@ -180,7 +180,10 @@ fn an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() 
     let (mut s, mut w) = state_with(&l);
     let c1 = cert(&mut l, 10, 1, 2, 2);
     let d1 = s.apply_certificate(&c1, &mut w, P).unwrap();
-    s.record_echo_attestation(&echo(10, c1.subject.block_hash, d1, 4));
+    s.record_echo_attestation(
+        &echo(10, c1.subject.block_hash, d1, 4),
+        &std::collections::BTreeMap::new(),
+    );
     assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::DualFamily);
 
     // The domain stops: the next checkpoint gets no echo and stays at the
@@ -408,13 +411,13 @@ fn echo_eligibility_matches_its_golden_vectors() {
     let alone = EchoContext {
         lane_a: &lane_a,
         lane_b: &lane_b,
-        counted_same_family: &[],
+        counted: &[],
         current_checkpoint: 100,
         recorded_certificate: Some([7; 32]),
         params: &testnet,
     };
     let with_apart = EchoContext {
-        counted_same_family: &counted,
+        counted: &counted,
         ..alone
     };
     let on_mainnet = EchoContext {

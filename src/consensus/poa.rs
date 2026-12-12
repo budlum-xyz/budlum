@@ -658,7 +658,47 @@ impl ConsensusEngine for PoAEngine {
         )
     }
 
+    /// The length of a chain that carries authority, zero for anything else.
+    ///
+    /// Length alone let a candidate win by being long: an unsigned run of
+    /// blocks with valid hashes, or garbage with no links at all, outranked a
+    /// signed chain. Every block above genesis must therefore be its own
+    /// hash, sit at the next height, link to its parent, respect the parent's
+    /// timestamp floor, carry no election fields and no leader round past the
+    /// cap, and be signed by a producer the engine's authority list admits.
+    /// A chain that fails any of these proves no authority and scores zero.
     fn fork_choice_score(&self, chain: &[Block]) -> u128 {
+        let Some(first) = chain.first() else {
+            return 0;
+        };
+        if first.hash.is_empty() || first.hash != first.calculate_hash() {
+            return 0;
+        }
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let mut prev = first;
+        for block in chain.iter().skip(1) {
+            if block.hash != block.calculate_hash()
+                || Some(block.index) != prev.index.checked_add(1)
+                || block.previous_hash != prev.hash
+                || block.timestamp < prev.timestamp.saturating_add(MIN_BLOCK_INTERVAL_MS)
+                || !block.domain_digest.is_empty()
+                || !block.domain_witness.is_empty()
+                || block.hcle_reveal != [0u8; 32]
+                || block.nonce > MAX_LEADER_ROUNDS
+            {
+                return 0;
+            }
+            let Some(producer) = block.producer.as_ref() else {
+                return 0;
+            };
+            if !self.authorities.is_empty() && !self.authorities.contains(producer) {
+                return 0;
+            }
+            if !block.verify_signature_with_pubkey_in(&registry, producer) {
+                return 0;
+            }
+            prev = block;
+        }
         chain.len() as u128
     }
 
@@ -687,6 +727,76 @@ mod tests {
     use crate::core::account::{AccountState, Validator};
     use crate::core::address::Address;
     use crate::crypto::primitives::KeyPair;
+
+    #[test]
+    fn an_unsigned_unlinked_or_unauthorised_chain_never_outranks_a_signed_one() {
+        let alice = KeyPair::generate().expect("keygen");
+        let alice_addr = Address::from(alice.public_key_bytes());
+        let mallory = KeyPair::generate().expect("keygen");
+        let mallory_addr = Address::from(mallory.public_key_bytes());
+        let engine = PoAEngine::new(PoAConfig::default(), None).with_authorities(vec![alice_addr]);
+
+        let mut genesis = Block::new(0, "0".repeat(64), vec![]);
+        genesis.timestamp = 1_000_000;
+        genesis.hash = genesis.calculate_hash();
+        let signed = |index: u64, parent: &Block, key: &KeyPair, who: Address| {
+            let mut block = Block::new(index, parent.hash.clone(), vec![]);
+            block.timestamp = parent.timestamp + MIN_BLOCK_INTERVAL_MS;
+            block.producer = Some(who);
+            block.sign(key);
+            block
+        };
+        let b1 = signed(1, &genesis, &alice, alice_addr);
+        let honest = vec![genesis.clone(), b1.clone()];
+        assert_eq!(engine.fork_choice_score(&honest), 2);
+
+        // A longer run with valid hashes and links but no signature.
+        let mut unsigned = vec![genesis.clone()];
+        for index in 1..=3u64 {
+            let parent = unsigned.last().expect("parent").clone();
+            let mut block = Block::new(index, parent.hash.clone(), vec![]);
+            block.timestamp = parent.timestamp + MIN_BLOCK_INTERVAL_MS;
+            block.hash = block.calculate_hash();
+            unsigned.push(block);
+        }
+        assert_eq!(engine.fork_choice_score(&unsigned), 0);
+        assert!(!engine.is_better_chain(&honest, &unsigned));
+
+        // A longer run signed by a key the authority list does not hold.
+        let mut outsider = vec![genesis.clone()];
+        for index in 1..=3u64 {
+            let parent = outsider.last().expect("parent").clone();
+            outsider.push(signed(index, &parent, &mallory, mallory_addr));
+        }
+        assert_eq!(engine.fork_choice_score(&outsider), 0);
+        assert!(!engine.is_better_chain(&honest, &outsider));
+
+        // A signed block that does not link to its parent.
+        let mut stray_parent = b1.clone();
+        stray_parent.hash = "ff".repeat(32);
+        let unlinked = signed(2, &stray_parent, &alice, alice_addr);
+        let broken = vec![genesis.clone(), b1.clone(), unlinked];
+        assert_eq!(engine.fork_choice_score(&broken), 0);
+        assert!(!engine.is_better_chain(&honest, &broken));
+
+        // A signed block stamped before its parent's floor.
+        let mut early = Block::new(2, b1.hash.clone(), vec![]);
+        early.timestamp = b1.timestamp;
+        early.producer = Some(alice_addr);
+        early.sign(&alice);
+        assert_eq!(
+            engine.fork_choice_score(&[genesis.clone(), b1.clone(), early]),
+            0
+        );
+
+        // Hash spam with no links scores nothing.
+        let spam = vec![Block::new(1, String::new(), vec![]); 5];
+        assert_eq!(engine.fork_choice_score(&spam), 0);
+
+        // The honest chain grown by one signed block still wins.
+        let b2 = signed(2, &b1, &alice, alice_addr);
+        assert!(engine.is_better_chain(&honest, &[genesis, b1, b2]));
+    }
 
     #[test]
     fn test_proposer_rotation() {

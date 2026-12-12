@@ -845,6 +845,15 @@ impl ExternalFinalityAdapter for BullsharkDagAdapter {
     }
 }
 
+/// Check a pinned committee with the same rule every verification runs:
+/// bounded size, no zero key or weight, no duplicate member.
+///
+/// WIRING: `PinnedExternalAnchor::validate` refuses a governance pin that
+/// fails this before it can be installed.
+pub(super) fn validate_pinned_committee(pinned: &PinnedDagCommittee) -> Result<(), AdapterError> {
+    canonical_committee_map(pinned).map(|_| ())
+}
+
 type CommitteeIndex<'a> = (BTreeMap<[u8; 32], &'a DagBftValidator>, u128, Hash32);
 
 fn canonical_committee_map(

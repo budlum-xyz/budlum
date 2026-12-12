@@ -327,13 +327,13 @@ pub fn handle_solana_jsonrpc(state: &AccountState, raw_json: &str) -> String {
             crate::rpc::compat::JSONRPC_LIMIT_EXCEEDED,
             "request payload exceeds MAX_COMPAT_REQUEST_BYTES",
         );
-        return resp.to_wire();
+        return serde_json::to_string(&resp).unwrap_or_default();
     }
     let Ok(req) = serde_json::from_str::<JsonRpcRequest>(raw_json) else {
         let resp = JsonRpcResponse::err(serde_json::Value::Null, -32700, "Parse error");
-        return resp.to_wire();
+        return serde_json::to_string(&resp).unwrap_or_default();
     };
     let mut gw = SolanaCompatGateway::new(SolanaCompatConfig::default(), 0, [0u8; 32]);
     let resp = gw.handle_request(&req, state);
-    resp.to_wire()
+    serde_json::to_string(&resp).unwrap_or_default()
 }

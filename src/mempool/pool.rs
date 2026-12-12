@@ -458,12 +458,7 @@ impl Mempool {
         // here. A blanket zero-address exemption would let an attacker mint
         // unsigned transactions from 0x00..00.
         let registry_commitment = self.scheme_registry.commitment();
-        // The authorization is part of the cache key. Folded into empty bytes on
-        // an encode failure, two transactions that differ only in it would share
-        // one verified entry, and the second would skip its own check.
-        let authorization = bincode::serialize(&tx.authorization).map_err(|e| {
-            MempoolError::InvalidTransaction(format!("authorization does not encode: {e}"))
-        })?;
+        let authorization = bincode::serialize(&tx.authorization).unwrap_or_default();
         let digest = crate::mempool::authority_cache::authorization_digest(&[
             tx.hash.as_bytes(),
             &tx.signing_hash(),

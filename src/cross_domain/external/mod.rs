@@ -92,11 +92,21 @@
 //! from a different parent, and no comparison of the two windows' difficulty
 //! tells a reorg from a race. The same-slot door treats an equal-work sibling
 //! as a tie and slashes nobody; only a proof carrying strictly more difficulty
-//! slashes. The Bitcoin reorg case is therefore still open: refuting work needs
-//! a witness that out-works the attested branch by a margin, which today's
-//! one-successor transaction cannot carry, and until it lands the honest claim
-//! for a proof-of-work domain is "refutable by strictly more work at its own
-//! slot", not "refutable".
+//! slashes.
+//!
+//! A reorganised proof-of-work block is refuted by a witness instead
+//! ([`work_reorg`], `ObjectiveFaultProof::WorkReorg` through
+//! `ExternalDomainTx::SubmitFaultProof`). The challenger resupplies the header
+//! chain the accepted attestation committed to and a competing chain from the
+//! same pinned checkpoint; the door recomputes both in exact 256-bit work and
+//! acts only when the competing branch leaves the attested block out and
+//! carries at least the registered confirmation depth more work than the
+//! attested branch. That is a fault of the external network, not of the
+//! carrier who waited the depth: the attestation is withdrawn, the domain is
+//! frozen, and no bond moves. A tie, a one-block race and anything short of
+//! the margin change nothing. The limit that remains is the size of one
+//! transaction: both branches above the fork point and the shared prefix have
+//! to fit in it.
 //!
 //! # The rule underneath all six
 //!
@@ -150,6 +160,7 @@ pub mod stellar_fba;
 pub mod tendermint;
 pub mod ton_catchain;
 pub mod versioning;
+pub mod work_reorg;
 pub mod zkvm_proof;
 
 pub use aptos_jolteon_bft::{
@@ -227,7 +238,8 @@ pub use hotstuff::{
 pub(crate) use intake::live_policy_clock;
 pub use intake::{
     AdapterSpec, ContradictionSlashOutcome, IntakeEntry, IntakeError, IntakeState,
-    RegistrationRequest,
+    PendingForkSchedule, PinnedForkRule, RegistrationRequest, ScheduledForkChallenge,
+    FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS,
 };
 pub use intake_guard::{ContradictedClaim, DomainGuardRecord, IntakeGuard, IntakeGuardError};
 pub use intake_quorum::{
@@ -253,7 +265,8 @@ pub use nipopow::{
 pub use ouroboros_mithril::{
     mithril_certificate_message, mithril_threshold, praos_vote_message, proof_of_equivocation,
     EpochSigner, EpochStake, MithrilEvidence, MithrilSignature, OuroborosMithrilAdapter,
-    PraosEquivocationProof, PraosSlotProof, EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
+    PinnedPraosEpochs, PraosEquivocationProof, PraosSlotProof,
+    EVIDENCE_VERSION as PRAOS_EVIDENCE_VERSION,
 };
 pub use pospace_vdf::{
     verify_double_signage_equivocation, PinnedPoSpaceAnchor, PoSpaceEquivocationProof,
@@ -955,6 +968,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         assert!(economics.admits(&bond));
 
@@ -975,6 +989,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let taken = bond.slash(1, [1; 32], 1_000, addr(2), 0);
         assert_eq!(taken, 10, "the taken amount is what was actually there");
@@ -1034,6 +1049,7 @@ mod tests {
             slashings: Vec::new(),
             accepted: 0,
             refused: 0,
+            unbonding_epoch: None,
         };
         let challenger = Address([2; 32]);
         let taken = bond.slash(5, [0; 32], 10, challenger, 1_000);

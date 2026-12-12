@@ -49,7 +49,7 @@ fn hub() -> (AccountState, FactId) {
     let ldf = &mut state.settlement.ldf;
     ldf.record_certificate(CHECKPOINT, [0xCE; 32]).unwrap();
     ldf.checkpoint_hashes.insert(CHECKPOINT, [0xC4; 32]);
-    ldf.record_echo_attestation(&echo());
+    ldf.record_echo_attestation(&echo(), &std::collections::BTreeMap::new());
     let fact = Fact {
         domain: DOMAIN,
         height: 3,

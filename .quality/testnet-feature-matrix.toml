@@ -300,3 +300,12 @@ id = "verify_merkle"
 state = "closed"
 evidence = "verify_merkle_is_closed_on_testnet"
 
+[[feature]]
+id = "work_reorg_witness"
+state = "open"
+evidence = "work_reorg_witness_is_open_on_testnet"
+gates = [
+    "a_work_witness_past_the_registered_depth_freezes_the_domain_and_slashes_nobody",
+    "an_equal_work_fork_at_the_same_height_neither_freezes_nor_slashes_through_a_work_witness",
+    "a_real_stale_bitcoin_block_is_withdrawn_once_the_canonical_chain_outgrows_it_by_the_depth",
+]

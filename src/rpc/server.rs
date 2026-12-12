@@ -2787,7 +2787,7 @@ impl BudlumApiServer for RpcServer {
     /// Admit a bundle, all or none.
     ///
     /// The shape is checked first (one sender, nonces rising by one, at most
-    /// `MAX_BUNDLE_TXS` members), then every member for its own signature
+    /// [`MAX_BUNDLE_TXS`] members), then every member for its own signature
     /// and the transport bound: a bundle that fails any of those doors
     /// touches nothing. Only then are the members handed to the chain in one
     /// call, and a member the pool refuses takes the ones already admitted
@@ -3259,7 +3259,11 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = self.chain.get_domain_commitments().await;
+        let commitments = if self.mode == RpcMode::Operator {
+            self.chain.get_domain_commitments_with_garden().await
+        } else {
+            self.chain.get_domain_commitments().await
+        };
         let commitments = cap_list_response(commitments);
         Ok(serde_json::Value::Array(
             commitments
@@ -3393,7 +3397,11 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let domains = self.chain.get_consensus_domains().await;
+        let domains = if self.mode == RpcMode::Operator {
+            self.chain.get_consensus_domains_with_garden().await
+        } else {
+            self.chain.get_consensus_domains().await
+        };
         Ok(serde_json::Value::Array(
             domains
                 .into_iter()
@@ -9396,15 +9404,7 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let peer = ethereum::filters::peer_of(ext)
             .map_err(|error| ethereum::filter_error("eth_newFilter", error))?;
-        // An empty spec would be stored as a filter that matches on nothing
-        // the caller asked for; a filter that does not encode is refused.
-        let spec = serde_json::to_string(&filter).map_err(|e| {
-            ErrorObjectOwned::owned(
-                -32602,
-                format!("the filter does not encode: {e}"),
-                None::<()>,
-            )
-        })?;
+        let spec = serde_json::to_string(&filter).unwrap_or_default();
         let mut pool = self
             .eth_filters
             .lock()

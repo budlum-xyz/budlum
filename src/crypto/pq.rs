@@ -1,8 +1,7 @@
 //! Post-quantum verification facade.
 //!
-//! One entry point, [`verify_in`], for every ML-DSA and SLH-DSA signature the node
-//! checks: `verify_in(registry, scheme, pk, msg, ctx, sig)` under the chain's scheme
-//! statuses. The scheme is named by the
+//! One entry point, [`verify`], for every ML-DSA and SLH-DSA signature the node
+//! checks: `verify(scheme, pk, msg, ctx, sig)`. The scheme is named by the
 //! caller and is never recovered from a length. The context string is part of
 //! the signed message (FIPS 204 section 5.2, FIPS 205 section 10.2); an empty
 //! context is refused on every chain, and a context longer than 255 bytes is
@@ -239,10 +238,7 @@ pub fn verify(
 ///
 /// # Errors
 ///
-/// [`PqError`] when the context is empty or too long, the scheme is unknown,
-/// reserved, deprecated past use or has no implementation here, a length is
-/// wrong, the signature is invalid, or the two ML-DSA libraries disagree. A
-/// scheme the registry does not mark verifiable is refused
+/// See [`verify`]. A scheme the registry does not mark verifiable is refused
 /// with [`PqError::SchemeNotVerifiable`] before any key is decoded.
 pub fn verify_in(
     registry: &SchemeStatusRegistry,
