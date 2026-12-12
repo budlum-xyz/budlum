@@ -123,6 +123,19 @@ pub enum Instruction {
     },
 }
 
+/// Read a program-owned state account. Accounts are allocated at a fixed
+/// size, so the Borsh value is a prefix followed by zero padding:
+/// `try_from_slice` refuses the padding, and falling back to `Default` on that
+/// refusal would reset the state (a nonce back to zero) on every call. Only
+/// an empty account is fresh; any other bytes must decode, or the
+/// instruction fails.
+fn load_state<T: BorshDeserialize + Default>(data: &[u8]) -> Result<T, ProgramError> {
+    if data.is_empty() {
+        return Ok(T::default());
+    }
+    T::deserialize(&mut &data[..]).map_err(|_| ProgramError::InvalidAccountData)
+}
+
 fn emit<E: BorshSerialize>(name: &str, event: &E) -> ProgramResult {
     let disc = hash(format!("event:{name}").as_bytes());
     let mut data = disc.to_bytes()[..8].to_vec();
@@ -249,8 +262,7 @@ pub fn process_instruction(
             if *nonce_account.key != expected || nonce_account.owner != program_id {
                 return Err(ProgramError::InvalidSeeds);
             }
-            let mut state =
-                NonceState::try_from_slice(&nonce_account.try_borrow_data()?).unwrap_or_default();
+            let mut state = load_state::<NonceState>(&nonce_account.try_borrow_data()?)?;
             let nonce = state.next;
             state.next = nonce
                 .checked_add(1)
@@ -274,8 +286,7 @@ pub fn process_instruction(
                 return Err(ProgramError::InvalidSeeds);
             }
             let mut vstate =
-                verifier::VerifierState::try_from_slice(&verifier_account.try_borrow_data()?)
-                    .unwrap_or_default();
+                load_state::<verifier::VerifierState>(&verifier_account.try_borrow_data()?)?;
             verifier::submit(&mut vstate, &proof)
         }
         Instruction::AcceptHeader { height } => {
@@ -289,14 +300,12 @@ pub fn process_instruction(
             if *verifier_account.key != expected_verifier || verifier_account.owner != program_id {
                 return Err(ProgramError::InvalidSeeds);
             }
-            let mut state = EndpointState::try_from_slice(&state_account.try_borrow_data()?)
-                .unwrap_or_default();
+            let mut state = load_state::<EndpointState>(&state_account.try_borrow_data()?)?;
             if height <= state.last_accepted_height {
                 return Err(ProgramError::Custom(NOT_NEWER));
             }
             let vstate =
-                verifier::VerifierState::try_from_slice(&verifier_account.try_borrow_data()?)
-                    .unwrap_or_default();
+                load_state::<verifier::VerifierState>(&verifier_account.try_borrow_data()?)?;
             if !verifier::height_final(&vstate, height) {
                 return Err(ProgramError::Custom(NOT_FINAL));
             }
@@ -355,5 +364,22 @@ mod tests {
                 Err(ProgramError::Custom(NOT_OPEN))
             );
         }
+    }
+
+    #[test]
+    fn a_padded_state_account_keeps_its_value_and_garbage_fails_closed() {
+        // A fixed-size account: the 8-byte nonce, then zero padding.
+        let mut data = vec![0u8; 64];
+        NonceState { next: 7 }
+            .serialize(&mut &mut data[..])
+            .expect("fits");
+        let read = load_state::<NonceState>(&data).expect("a padded account decodes");
+        assert_eq!(read.next, 7, "padding must not reset the nonce to zero");
+        assert_eq!(load_state::<NonceState>(&[]).expect("fresh").next, 0);
+        assert_eq!(
+            load_state::<NonceState>(&[1, 2, 3]).map(|s| s.next),
+            Err(ProgramError::InvalidAccountData),
+            "a short account is not a fresh one"
+        );
     }
 }
