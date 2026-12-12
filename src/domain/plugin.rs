@@ -53,6 +53,12 @@ pub trait ConsensusDomainPlugin: Send + Sync {
         block: &Block,
         ctx: DomainContext<'_>,
     ) -> Result<(), DomainError> {
+        if block.chain_id != 0 && block.chain_id != ctx.domain.domain_chain_id {
+            return Err(DomainError(format!(
+                "Domain block chain_id {} does not match domain chain_id {}",
+                block.chain_id, ctx.domain.domain_chain_id
+            )));
+        }
         self.consensus()
             .full_validate(block, ctx.chain, ctx.state)
             .map_err(DomainError::from)
@@ -308,6 +314,25 @@ impl ConsensusDomainPlugin for DagDomainPlugin {
                 ctx.domain.id
             )));
         }
+        let parents = crate::consensus::dag::parse_parent_hashes(&block.previous_hash);
+        if block.index > 0 && parents.is_empty() {
+            return Err(DomainError(
+                "Non-genesis DAG block must reference at least one parent".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for parent in &parents {
+            if parent == &block.hash {
+                return Err(DomainError(
+                    "DAG block cannot reference itself as a parent".into(),
+                ));
+            }
+            if !seen.insert(parent.as_str()) {
+                return Err(DomainError(format!(
+                    "DAG block references duplicate parent {parent}"
+                )));
+            }
+        }
         // `from_block` derives the parent from the block's own parent pointer;
         // for a DAG block that is its first parent, and the remaining parents
         // stay in the DAG's own edge set rather than in the commitment.
@@ -319,16 +344,14 @@ impl ConsensusDomainPlugin for DagDomainPlugin {
             ctx.sequence,
         )
         .map_err(DomainError)?;
-        let parents = crate::consensus::dag::parse_parent_hashes(&block.previous_hash);
         if let Some(first_parent) = parents.first() {
-            if let Ok(h) = crate::domain::types::normalize_hash32(
+            commitment.parent_domain_block_hash = crate::domain::types::normalize_hash32(
                 b"parent_domain_block_hash",
                 ctx.domain.id,
                 &ctx.domain.block_hash_scheme,
                 first_parent.as_bytes(),
-            ) {
-                commitment.parent_domain_block_hash = h;
-            }
+            )
+            .map_err(DomainError)?;
         }
         Ok(commitment)
     }
@@ -467,5 +490,78 @@ pub fn default_domain(
         tx_root_scheme: RootScheme::BudlumBlockV2,
         last_committed_height: 0,
         last_committed_hash: [0u8; 32],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::dag::{DAGConfig, DagEngine};
+    use crate::consensus::pow::PoWEngine;
+    use crate::core::account::AccountState;
+
+    #[test]
+    fn default_plugin_validation_refuses_foreign_nonzero_block_chain_id() {
+        let engine = Arc::new(PoWEngine::new(1));
+        let engine_dyn: Arc<dyn ConsensusEngine> = engine.clone();
+        let plugin = PoWDomainPlugin::new(engine_dyn);
+        let domain = default_domain(11, ConsensusKind::PoW, 91_011, "pow-header-chain", 1);
+        let state = AccountState::default();
+        let mut genesis = Block::new(0, "0".repeat(64), Vec::new());
+        genesis.chain_id = 99_999;
+        engine
+            .prepare_block(&mut genesis, &state)
+            .expect("mine pow genesis");
+        let ctx = DomainContext {
+            domain: &domain,
+            chain: &[],
+            state: &state,
+            sequence: 0,
+        };
+        assert!(
+            plugin.validate_domain_block(&genesis, ctx).is_err(),
+            "block stamped with foreign chain_id must be refused"
+        );
+    }
+
+    #[test]
+    fn dag_extract_commitment_refuses_empty_duplicate_and_self_parents() {
+        let plugin = DagDomainPlugin::new(Arc::new(DagEngine::new(DAGConfig::default())));
+        let domain = default_domain(12, ConsensusKind::Dag, 91_012, "dag-tip-vote-v1", 1);
+        let state = AccountState::default();
+
+        let p1 = "11".repeat(32);
+        let p2 = "22".repeat(32);
+        let mut multi_parent = Block::new(1, format!("{p1},{p2}"), Vec::new());
+        multi_parent.chain_id = domain.domain_chain_id;
+        multi_parent.state_root = "33".repeat(32);
+        multi_parent.tx_root = multi_parent.calculate_tx_root();
+        multi_parent.hash = multi_parent.calculate_hash();
+        let ctx = DomainContext {
+            domain: &domain,
+            chain: &[],
+            state: &state,
+            sequence: 1,
+        };
+        let extracted = plugin
+            .extract_commitment(&multi_parent, ctx.clone())
+            .expect("valid multi-parent DAG block extracts first parent");
+        assert_eq!(extracted.parent_domain_block_hash, [0x11; 32]);
+
+        let mut dup_parent = multi_parent.clone();
+        dup_parent.previous_hash = format!("{p1},{p1}");
+        assert!(
+            plugin.extract_commitment(&dup_parent, ctx.clone()).is_err(),
+            "duplicate parent in DAG block must fail closed in extract_commitment"
+        );
+
+        let mut parentless_non_genesis = multi_parent;
+        parentless_non_genesis.previous_hash = " , , ".to_string();
+        assert!(
+            plugin
+                .extract_commitment(&parentless_non_genesis, ctx)
+                .is_err(),
+            "non-genesis DAG block with empty parent list must fail closed"
+        );
     }
 }

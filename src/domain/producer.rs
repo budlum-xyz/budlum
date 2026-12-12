@@ -107,6 +107,20 @@ pub fn mine_pow_header(
 /// An empty block list, a difficulty outside the domain's registered range,
 /// a domain without `PoW` parameters, or a header that cannot be mined.
 pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitment, String> {
+    if spec.domain.kind != crate::domain::ConsensusKind::PoW {
+        return Err(format!(
+            "PoW header-chain commitment requires ConsensusKind::PoW, found {:?}",
+            spec.domain.kind
+        ));
+    }
+    if spec.domain.finality_adapter != crate::domain::types::POW_HEADER_CHAIN_ADAPTER {
+        return Err(format!(
+            "domain {} uses adapter {}, expected {}",
+            spec.domain.id,
+            spec.domain.finality_adapter,
+            crate::domain::types::POW_HEADER_CHAIN_ADAPTER
+        ));
+    }
     let params = spec
         .domain
         .pow_parameters
@@ -425,14 +439,69 @@ pub fn build_bft_commitment(
     members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
+    if !matches!(
+        spec.domain.kind,
+        crate::domain::ConsensusKind::Bft | crate::domain::ConsensusKind::PoS
+    ) {
+        return Err(format!(
+            "BFT commitment requires ConsensusKind::Bft or ConsensusKind::PoS, found {:?}",
+            spec.domain.kind
+        ));
+    }
+    build_quorum_certificate_commitment(spec, chain_id, epoch, round, members, signers)
+}
+
+fn build_quorum_certificate_commitment(
+    spec: &QuorumBlockSpec,
+    chain_id: u64,
+    epoch: u64,
+    round: u64,
+    members: &mut [BftMember],
+    signers: &[usize],
+) -> Result<VerifiedDomainCommitment, String> {
     use bls12_381::{G1Affine, G1Projective};
+    if spec.domain.domain_chain_id != 0 && chain_id != spec.domain.domain_chain_id {
+        return Err(format!(
+            "certificate chain_id {chain_id} does not match domain_chain_id {}",
+            spec.domain.domain_chain_id
+        ));
+    }
+    if members.is_empty() {
+        return Err("a BFT validator set cannot be empty".into());
+    }
+    let mut seen_members = std::collections::BTreeSet::new();
+    for member in members.iter() {
+        if !seen_members.insert(member.entry.address) {
+            return Err(format!(
+                "duplicate validator address {} in BFT member set",
+                member.entry.address
+            ));
+        }
+    }
     if signers.is_empty() {
         return Err("a BFT certificate needs at least one signer".into());
+    }
+    let mut seen_signers = std::collections::BTreeSet::new();
+    for &index in signers {
+        if !seen_signers.insert(index) {
+            return Err(format!("duplicate signer index {index} in BFT certificate"));
+        }
     }
     let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(
         epoch,
         members.iter().map(|m| m.entry.clone()).collect(),
     );
+    let set_hash: Hash32 = hex::decode(&snapshot.set_hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "the snapshot set hash is not 32 bytes".to_string())?;
+    if spec.domain.validator_set_hash != [0u8; 32] && spec.domain.validator_set_hash != set_hash {
+        return Err(format!(
+            "validator set hash {} does not match registered domain validator_set_hash {}",
+            hex::encode(set_hash),
+            hex::encode(spec.domain.validator_set_hash)
+        ));
+    }
     let checkpoint_hash = hex::encode(spec.block_hash);
     let message = crate::chain::finality::checkpoint_signing_message(
         chain_id,
@@ -466,10 +535,6 @@ pub fn build_bft_commitment(
         set_hash: snapshot.set_hash.clone(),
         seat_table_version: 0,
     };
-    let set_hash: Hash32 = hex::decode(&snapshot.set_hash)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| "the snapshot set hash is not 32 bytes".to_string())?;
     // The hash-signature half: every signer's lane key over the same
     // checkpoint, when every signer holds one.
     let lane_message = crate::domain::finality_adapter::domain_lane_message(&cert);
@@ -551,9 +616,15 @@ pub fn build_poh_certificate_commitment(
     members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
+    if spec.domain.kind != crate::domain::ConsensusKind::Poh {
+        return Err(format!(
+            "PoH certificate commitment requires ConsensusKind::Poh, found {:?}",
+            spec.domain.kind
+        ));
+    }
     let mut sealed = spec.clone();
     sealed.block_hash = poh_commitment_block_hash(spec, hashes_per_slot);
-    build_bft_commitment(&sealed, chain_id, epoch, round, members, signers)
+    build_quorum_certificate_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
 /// Build a PoSpace commitment whose quorum certificate seals the plot response
@@ -577,9 +648,15 @@ pub fn build_pospace_certificate_commitment(
     members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
+    if spec.domain.kind != crate::domain::ConsensusKind::Pospace {
+        return Err(format!(
+            "PoSpace certificate commitment requires ConsensusKind::Pospace, found {:?}",
+            spec.domain.kind
+        ));
+    }
     let mut sealed = spec.clone();
     sealed.block_hash = pospace_commitment_block_hash(spec);
-    build_bft_commitment(&sealed, chain_id, epoch, round, members, signers)
+    build_quorum_certificate_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
 /// Build a `PoA` commitment with authority signatures
@@ -1330,5 +1407,56 @@ mod tests {
             )
             .expect("pospace adapter");
         assert_eq!(pospace_status, FinalityStatus::Finalized);
+    }
+
+    #[test]
+    fn bft_and_pow_builders_refuse_duplicate_signers_and_domain_mismatches() {
+        let mut members = bft_members(4);
+        let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(
+            1,
+            members.iter().map(|m| m.entry.clone()).collect(),
+        );
+        let vset_hash: [u8; 32] = hex::decode(&snapshot.set_hash)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+        let mut bft_spec = quorum_spec(crate::domain::ConsensusKind::Bft, "bft-quorum-commit");
+        bft_spec.domain.validator_set_hash = vset_hash;
+
+        // Duplicate signer index must fail closed rather than double-adding BLS points.
+        assert!(
+            build_bft_commitment(&bft_spec, 45_262, 1, 0, &mut members, &[0, 0, 1]).is_err(),
+            "duplicate BFT signer index must fail closed"
+        );
+
+        // Wrong chain_id vs domain_chain_id must fail closed.
+        assert!(
+            build_bft_commitment(&bft_spec, 45_263, 1, 0, &mut members, &[0, 1, 2]).is_err(),
+            "BFT chain_id mismatch against domain_chain_id must fail closed"
+        );
+
+        // Pinned domain validator_set_hash mismatch must fail closed.
+        let mut wrong_vset = bft_spec.clone();
+        wrong_vset.domain.validator_set_hash = [0xAA; 32];
+        assert!(
+            build_bft_commitment(&wrong_vset, 45_262, 1, 0, &mut members, &[0, 1, 2]).is_err(),
+            "BFT validator_set_hash mismatch must fail closed"
+        );
+
+        // Wrong ConsensusKind on BFT builder must fail closed.
+        let mut wrong_kind = bft_spec;
+        wrong_kind.domain.kind = crate::domain::ConsensusKind::PoA;
+        assert!(
+            build_bft_commitment(&wrong_kind, 45_262, 1, 0, &mut members, &[0, 1, 2]).is_err(),
+            "non-BFT ConsensusKind must fail closed in build_bft_commitment"
+        );
+
+        // Wrong ConsensusKind or adapter on PoW header-chain builder must fail closed.
+        let mut pow_bad_adapter = spec(2);
+        pow_bad_adapter.domain.finality_adapter = crate::domain::BITCOIN_SPV_ADAPTER.to_string();
+        assert!(
+            build_pow_commitment(&pow_bad_adapter).is_err(),
+            "build_pow_commitment must refuse non-pow-header-chain adapter"
+        );
     }
 }
