@@ -99,6 +99,16 @@ tolerance and a closed value outflow. The bridge guard of every settlement
 domain bound to it is frozen by the same proof, and a lock toward it returns
 to its owner at the lock's own expiry.
 
+While the quantum alarm stands at Isolate, only a domain that has shown a
+hash-based scheme serves. The rule holds for as long as the alarm stands, not
+only in the block it was raised: `Register` refuses any other domain before
+its bond moves, `Readmit` refuses one ahead of the resolution period
+(`ClassicalUnderQuantumAlarm`), and the isolation sweep runs again behind every
+accepted settlement and external-domain transaction, so a domain that shows a
+classical scheme in later evidence is isolated by that transaction. Only a
+governance decision (`LiftQuantumAlarm`) lowers the alarm; the domains it
+isolated then become faulted and return through `Readmit`.
+
 External-domain writes are refused on mainnet until the mainnet readiness
 gates are met (`docs/MAINNET_READINESS.md`).
 
