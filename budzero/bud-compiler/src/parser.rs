@@ -61,13 +61,31 @@ const MAX_EXPR_TREE_HEIGHT: u32 = 128;
 /// front end, and the message says so.
 pub const MAX_NESTING_DEPTH: u32 = 32;
 
+/// The largest source the front end accepts (2 MiB).
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// The most tokens the front end accepts.
+const MAX_TOKENS: usize = 500_000;
+
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Result<Self, CompileError> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(CompileError::ParserError(format!(
+                "source of {} bytes exceeds the {MAX_SOURCE_BYTES} byte limit",
+                source.len()
+            )));
+        }
         let mut lexer = Token::lexer(source);
         let mut tokens = Vec::new();
         while let Some(res) = lexer.next() {
             match res {
-                Ok(tok) => tokens.push(tok),
+                Ok(tok) => {
+                    if tokens.len() >= MAX_TOKENS {
+                        return Err(CompileError::ParserError(format!(
+                            "source exceeds the {MAX_TOKENS} token limit"
+                        )));
+                    }
+                    tokens.push(tok);
+                }
                 Err(()) => {
                     let span = lexer.span();
                     let line = source[..span.start].lines().count().saturating_add(1);
@@ -998,5 +1016,19 @@ mod tests {
         let source = format!("contract T {{ pub fn main() {{ let x = {sum}; }} }}");
         let res = crate::compile(&source, bud_isa::IsaProfile::Production);
         assert!(res.is_ok(), "{:?}", res.err());
+    }
+
+    #[test]
+    fn an_oversized_source_or_token_bomb_is_refused() {
+        let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(matches!(
+            Parser::new(&oversized),
+            Err(CompileError::ParserError(_))
+        ));
+        let bomb = ";".repeat(MAX_TOKENS + 1);
+        assert!(matches!(
+            Parser::new(&bomb),
+            Err(CompileError::ParserError(_))
+        ));
     }
 }

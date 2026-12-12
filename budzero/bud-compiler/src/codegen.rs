@@ -40,6 +40,9 @@ pub struct Codegen {
     function_returns: std::collections::HashMap<String, String>,
     /// Byte offsets under [`crate::WITNESS_BASE`] for declared private witness fields.
     witness_offsets: std::collections::HashMap<String, i32>,
+    /// The declared parameter count of every function, so a call with the
+    /// wrong number of arguments cannot unbalance the VM stack.
+    function_arities: std::collections::HashMap<String, usize>,
 }
 
 impl Default for Codegen {
@@ -61,6 +64,7 @@ impl Codegen {
             struct_field_types: std::collections::HashMap::new(),
             function_returns: std::collections::HashMap::new(),
             witness_offsets: std::collections::HashMap::new(),
+            function_arities: std::collections::HashMap::new(),
         }
     }
 
@@ -78,6 +82,7 @@ impl Codegen {
             struct_field_types: std::collections::HashMap::new(),
             function_returns: std::collections::HashMap::new(),
             witness_offsets: std::collections::HashMap::new(),
+            function_arities: std::collections::HashMap::new(),
         }
     }
 
@@ -93,18 +98,48 @@ impl Codegen {
             let offset = crate::WITNESS_BASE + (idx as i32) * 8;
             self.witness_offsets.insert(w.name.clone(), offset);
         }
-        // Populate struct layouts
+        // Populate struct layouts, refusing a repeated struct or field name:
+        // the second declaration would silently replace the first layout.
         for s in &contract.structs {
             let mut fields = Vec::new();
             let mut types = std::collections::HashMap::new();
             for f in &s.fields {
                 fields.push(f.name.clone());
-                types.insert(f.name.clone(), f.ty.clone());
+                if types.insert(f.name.clone(), f.ty.clone()).is_some() {
+                    return Err(CompileError::CodegenError(format!(
+                        "duplicate field '{}' in struct '{}'",
+                        f.name, s.name
+                    )));
+                }
             }
-            self.struct_layouts.insert(s.name.clone(), fields);
+            if self.struct_layouts.insert(s.name.clone(), fields).is_some() {
+                return Err(CompileError::CodegenError(format!(
+                    "duplicate struct '{}'",
+                    s.name
+                )));
+            }
             self.struct_field_types.insert(s.name.clone(), types);
         }
+        let mut seen_storage = std::collections::HashSet::new();
+        for field in &contract.storage {
+            if !seen_storage.insert(field.name.as_str()) {
+                return Err(CompileError::CodegenError(format!(
+                    "duplicate storage field '{}'",
+                    field.name
+                )));
+            }
+        }
         for f in &contract.functions {
+            if self
+                .function_arities
+                .insert(f.name.clone(), f.params.len())
+                .is_some()
+            {
+                return Err(CompileError::CodegenError(format!(
+                    "duplicate function '{}'",
+                    f.name
+                )));
+            }
             if let Some(ret) = &f.return_type {
                 self.function_returns.insert(f.name.clone(), ret.clone());
             }
@@ -587,7 +622,12 @@ impl Codegen {
         if self.error.is_some() {
             return;
         }
-        let inst_raw = self.instructions[idx];
+        let Some(&inst_raw) = self.instructions.get(idx) else {
+            self.error = Some(CompileError::CodegenError(format!(
+                "patch_jump: instruction index {idx} out of bounds"
+            )));
+            return;
+        };
         let mut inst = match Instruction::decode_any(inst_raw) {
             Ok(i) => i,
             Err(_) => {
@@ -600,7 +640,14 @@ impl Codegen {
             }
         };
         inst.imm = offset;
-        self.instructions[idx] = inst.encode();
+        match inst.try_encode() {
+            Ok(encoded) => self.instructions[idx] = encoded,
+            Err(e) => {
+                self.error = Some(CompileError::CodegenError(format!(
+                    "patch_jump: failed to encode instruction: {e}"
+                )));
+            }
+        }
     }
 
     /// Best-effort static resolution of the struct type an expression
@@ -1031,6 +1078,17 @@ impl Codegen {
                     self.emit(Opcode::VerifyMerkle, res, 0, 0, path_addr as i32);
                     res
                 } else {
+                    if let Some(&expected) = self.function_arities.get(name) {
+                        if args.len() != expected {
+                            if self.error.is_none() {
+                                self.error = Some(CompileError::CodegenError(format!(
+                                    "function '{name}' expects {expected} arguments, got {}",
+                                    args.len()
+                                )));
+                            }
+                            return 0;
+                        }
+                    }
                     let saved_next_reg = self.next_reg;
                     for r in 1..saved_next_reg {
                         self.emit(Opcode::Push, 0, r, 0, 0);
@@ -1106,6 +1164,18 @@ impl Codegen {
             rs2,
             imm,
         };
-        self.instructions.push(inst.encode());
+        match inst.try_encode() {
+            Ok(encoded) => self.instructions.push(encoded),
+            Err(e) => {
+                // Never emit the all-ones sentinel `encode` falls back to: a
+                // program word nobody can decode is a compile error.
+                if self.error.is_none() {
+                    self.error = Some(CompileError::CodegenError(format!(
+                        "failed to encode {opcode:?}: {e}"
+                    )));
+                }
+                self.instructions.push(0);
+            }
+        }
     }
 }

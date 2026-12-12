@@ -109,6 +109,29 @@ mod tests {
         }
     }
 
+    /// Codegen refuses on its own what sema would also refuse, so a caller
+    /// that drives it directly cannot emit an unbalanced call or a layout one
+    /// declaration silently replaced.
+    #[test]
+    fn codegen_refuses_duplicates_and_a_user_call_of_the_wrong_arity() {
+        let generate = |src: &str| {
+            let contract = parser::Parser::new(src)
+                .and_then(|mut p| p.parse_contract())
+                .expect("parses");
+            codegen::Codegen::new().generate(&contract)
+        };
+        for src in [
+            "contract D { fn f(a: u64) -> u64 { return a; } fn f(a: u64) -> u64 { return a; } pub fn main() { constrain(1 == 1); } }",
+            "contract D { fn f(a: u64) -> u64 { return a; } pub fn main() { let x = f(1, 2); constrain(x == x); } }",
+            "contract D { struct P { x: u64, x: u64 } pub fn main() { constrain(1 == 1); } }",
+        ] {
+            assert!(
+                matches!(generate(src), Err(CompileError::CodegenError(_))),
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn witness_declaration_compiles_and_rejects_reassignment() {
         let src = r#"
