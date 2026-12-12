@@ -481,12 +481,14 @@ impl LocalStack {
         }
     }
 
+    /// One seat's ceremony output: its validator key and record, its p2p
+    /// identity and its work-lane member. Returns the seat's bootnode.
     fn init_validator_seat(
-        &mut self,
+        &self,
         root: &Path,
         operators_dir: &Path,
         seat: usize,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
         let rec_file = operators_dir.join(format!("validator{seat}.json"));
         let moniker = format!("validator{seat}");
@@ -527,14 +529,14 @@ impl LocalStack {
         let boot = line_value(&id_out, "bootnode (config [p2p] bootnodes): ")
             .map(|raw| raw.trim_matches('"').to_string())
             .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))?;
-        self.bootnodes.push(boot);
-        self.init_work_member(root, seat)
+        self.init_work_member(root, seat)?;
+        Ok(boot)
     }
 
     /// The seat's work-lane member (lane B): a wallet for the member account
     /// and the LMS key the seat locks and attests with, recorded for the
     /// ceremony.
-    fn init_work_member(&mut self, root: &Path, seat: usize) -> Result<(), String> {
+    fn init_work_member(&self, root: &Path, seat: usize) -> Result<(), String> {
         let work_dir = self.ceremony_dir.join("work");
         fs::create_dir_all(&work_dir)
             .map_err(|e| format!("cannot create {}: {e}", work_dir.display()))?;
@@ -570,8 +572,31 @@ impl LocalStack {
 
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
-        for seat in 1..=self.seats {
-            self.init_validator_seat(root, &operators_dir, seat)?;
+        // Each seat's keys are minutes of one core (a hash-based validator
+        // tree and a work-lane LMS tree) and no seat reads another's, so the
+        // seats are made side by side: one after another, eight seats took
+        // most of the native job's time limit before a node had started.
+        let this = &*self;
+        let seats: Vec<Result<String, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=this.seats)
+                .map(|seat| {
+                    let operators_dir = &operators_dir;
+                    scope.spawn(move || this.init_validator_seat(root, operators_dir, seat))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(1..)
+                .map(|(handle, seat)| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(format!("validator{seat} ceremony panicked")))
+                })
+                .collect()
+        });
+        // Bootnodes keep seat order: the chordal ring is drawn over it.
+        for boot in seats {
+            self.bootnodes.push(boot?);
         }
 
         let faucet_key = self.ceremony_dir.join("faucet.key");
