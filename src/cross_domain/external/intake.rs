@@ -6232,8 +6232,8 @@ mod tests {
                 std::slice::from_ref(&v1),
                 &[v2],
             ),
-            declared_height: 10,
-            declared_root: [0x31; 32],
+            declared_height: 9,
+            declared_root: [0x21; 32],
             submitter: addr(1),
         };
         let ffg_spec = AdapterSpec::CasperFfg {

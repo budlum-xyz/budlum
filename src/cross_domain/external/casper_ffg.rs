@@ -5,7 +5,10 @@
 //! A Casper FFG chain calls a checkpoint *justified* when strictly more than
 //! two thirds of the active stake voted for `(source, target)` with
 //! `target.epoch == source.epoch + 1`, and *final* when two adjacent
-//! checkpoints are justified. Because external Casper FFG validator stake is
+//! checkpoints are justified. The evidence carries the two links
+//! `parent -> source` and `source -> target`, so what it proves final is the
+//! source: the attestation reports the source checkpoint, and the target is
+//! only justified. Because external Casper FFG validator stake is
 //! held on the remote chain rather than escrowed locally on Budlum, this
 //! adapter reports [`SecurityBacking::SignatureSet`] with `slashable: false`
 //! and refuses policies that set `require_slashable: true` unless paired with
@@ -276,6 +279,15 @@ pub fn verify_ffg_slashing_evidence(
         });
     };
     for v in [a, b] {
+        // A committee pinned for epoch N judges votes from N on; it cannot
+        // confiscate over votes cast before it was elected.
+        if v.target_epoch < canonical.epoch {
+            return Err(AdapterError::ConsensusRule {
+                rule:
+                    "FFG equivocation vote pre-dates the epoch the pinned committee was elected for"
+                        .to_string(),
+            });
+        }
         if v.target_epoch <= v.source_epoch
             || v.source_root == [0u8; 32]
             || v.target_root == [0u8; 32]
@@ -699,9 +711,13 @@ impl CasperFfgAdapter {
                 rule: "a checkpoint root is unset".to_string(),
             });
         }
+        // Two links finalise the source, not the target: `parent -> source`
+        // justifies the source, and `source -> target` from a justified source
+        // to its direct child finalises the source and only justifies the
+        // target. The declaration is checked against what is final.
         if policy.require_declared_match
-            && (evidence.declared_height != parsed.target_epoch
-                || evidence.declared_root != parsed.target_root)
+            && (evidence.declared_height != parsed.source_epoch
+                || evidence.declared_root != parsed.source_root)
         {
             return Err(AdapterError::DeclarationMismatch {
                 field: "checkpoint",
@@ -758,9 +774,9 @@ impl CasperFfgAdapter {
         let attestation = FinalityAttestation {
             adapter: self.descriptor.id,
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
-            height: parsed.target_epoch,
-            state_root: parsed.target_root,
-            finalized_at: parsed.target_epoch,
+            height: parsed.source_epoch,
+            state_root: parsed.source_root,
+            finalized_at: parsed.source_epoch,
             time_unit: TimeUnit::Epoch,
             security: SecurityBacking::SignatureSet {
                 scheme,
@@ -772,7 +788,7 @@ impl CasperFfgAdapter {
             evidence_digest: evidence.digest(),
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
-            attested_block_hash: None,
+            attested_block_hash: Some(parsed.source_root),
             attested_event_root: None,
             attested_tx_root: None,
         };
@@ -855,10 +871,15 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
         self.golden.clone()
     }
 
+    /// The checkpoint the finalised source was justified from, read only
+    /// from evidence this adapter re-verifies here.
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
         parse_payload(&evidence.payload)
             .ok()
             .map(|parsed| parsed.parent_root)
+            .filter(|parent| *parent != [0u8; 32])
     }
 }
 
@@ -1028,8 +1049,8 @@ mod tests {
             evidence_version: FFG_EVIDENCE_VERSION,
             network: NETWORK.to_string(),
             payload,
-            declared_height: TARGET_EPOCH,
-            declared_root: TARGET_ROOT,
+            declared_height: SOURCE_EPOCH,
+            declared_root: SOURCE_ROOT,
             submitter: Address::from([0x09; 32]),
         }
     }
@@ -1045,14 +1066,30 @@ mod tests {
         p
     }
 
+    /// The second link finalises the source and only justifies the target:
+    /// evidence that declares the target final is refused.
+    #[test]
+    fn two_links_do_not_finalize_the_justified_target() {
+        let (signers, committee) = signers();
+        let adapter = adapter_with(&signers, &committee);
+        let mut evidence = evidence_with(&signers, 3, 3);
+        evidence.declared_height = TARGET_EPOCH;
+        evidence.declared_root = TARGET_ROOT;
+        assert!(matches!(
+            adapter.verify(&evidence, &policy()),
+            Err(AdapterError::DeclarationMismatch { .. })
+        ));
+    }
+
     #[test]
     fn a_two_checkpoint_chain_with_two_thirds_stake_finalises() {
         let (signers, committee) = signers();
         let adapter = adapter_with(&signers, &committee);
         let evidence = evidence_with(&signers, 3, 3);
         let attestation = adapter.verify(&evidence, &policy()).expect("finalises");
-        assert_eq!(attestation.height, TARGET_EPOCH);
-        assert_eq!(attestation.state_root, TARGET_ROOT);
+        assert_eq!(attestation.height, SOURCE_EPOCH);
+        assert_eq!(attestation.state_root, SOURCE_ROOT);
+        assert_eq!(attestation.attested_block_hash, Some(SOURCE_ROOT));
         assert_eq!(attestation.time_unit, TimeUnit::Epoch);
         assert_eq!(
             attestation.security.observed_scheme(),
@@ -1458,6 +1495,39 @@ mod tests {
             att.security.observed_scheme(),
             Some(ObservedScheme::Scheme(SchemeId::ED25519))
         );
+    }
+
+    /// A committee pinned for epoch N cannot slash over votes whose target
+    /// precedes N; a double vote inside its epoch still slashes.
+    #[test]
+    fn slashing_verifier_refuses_votes_before_the_pinned_committee_epoch() {
+        let (signers, committee) = signers();
+        let offender = signers.first().expect("offender");
+        let past_a = vote(offender, 7, [0x61; 32], 8, [0x71; 32]);
+        let past_b = vote(offender, 7, [0x61; 32], 8, [0x72; 32]);
+        assert!(matches!(
+            verify_ffg_slashing_evidence(
+                NETWORK,
+                &committee,
+                &FfgEquivocationProof {
+                    vote_a: past_a,
+                    vote_b: past_b,
+                },
+            ),
+            Err(AdapterError::ConsensusRule { .. })
+        ));
+        let ok_a = vote(offender, 10, [0x21; 32], 11, [0x31; 32]);
+        let ok_b = vote(offender, 10, [0x21; 32], 11, [0x32; 32]);
+        let (kind, _) = verify_ffg_slashing_evidence(
+            NETWORK,
+            &committee,
+            &FfgEquivocationProof {
+                vote_a: ok_a,
+                vote_b: ok_b,
+            },
+        )
+        .expect("a double vote inside the committee epoch still slashes");
+        assert_eq!(kind, FfgSlashingKind::DoubleVote);
     }
 
     #[test]
