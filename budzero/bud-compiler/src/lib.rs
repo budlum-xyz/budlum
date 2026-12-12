@@ -86,6 +86,29 @@ pub fn compile(source: &str, profile: IsaProfile) -> Result<Vec<u64>, CompileErr
 mod tests {
     use super::*;
 
+    /// A builtin called with the wrong number of arguments is an error from
+    /// the compiler, never a panic.
+    #[test]
+    fn a_builtin_with_the_wrong_arity_is_a_compile_error() {
+        for call in [
+            "poseidon(1)",
+            "poseidon()",
+            "poseidon(1, 2, 3)",
+            "msg::sender(1)",
+            "block::number(7)",
+            "verify_merkle_proof()",
+        ] {
+            let src = format!(
+                "contract Arity {{ pub fn main() {{ let x = {call}; constrain(x == x); }} }}"
+            );
+            let outcome = std::panic::catch_unwind(|| compile(&src, IsaProfile::Production));
+            assert!(
+                matches!(outcome, Ok(Err(_))),
+                "{call} must be refused without a panic"
+            );
+        }
+    }
+
     #[test]
     fn witness_declaration_compiles_and_rejects_reassignment() {
         let src = r#"
