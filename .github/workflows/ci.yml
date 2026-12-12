@@ -2787,6 +2787,13 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share
+      # New supply has one door, `try_mint_balance`, which checks the ceiling.
+      # Every other balance credit (transfer calls and direct `.balance`
+      # writes) is counted per file against a written justification.
+      - name: are minting paths counted + canary
+        run: |
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- minting-paths-are-counted --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- minting-paths-are-counted
       # The Dockerfile said it had been moved to 1.94.0 and was still on
       # 1.97.1 - tag *and* digest, verified against the registry. Codegen
       # differs between releases, so the shipped container was outside the
