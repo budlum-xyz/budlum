@@ -1182,8 +1182,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             siblings,
             root,
         } => {
-            let leaf = decode_hex_array::<32>("leaf", &leaf)?;
-            let root = decode_hex_array::<32>("root", &root)?;
+            let leaf = decode_hex_array::<32>("leaf", leaf)?;
+            let root = decode_hex_array::<32>("root", root)?;
             let siblings = siblings
                 .iter()
                 .enumerate()
