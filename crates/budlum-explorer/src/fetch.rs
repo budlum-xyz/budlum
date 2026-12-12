@@ -119,8 +119,13 @@ fn validate_https_url(url: &str) -> Result<(), String> {
         return Err(format!("Target::Https URL is malformed: {url:?}"));
     }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if rest[..authority_end].is_empty() {
-        return Err(format!("Target::Https URL has an empty host: {url:?}"));
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.starts_with(':')
+    {
+        return Err(format!("Target::Https URL has an invalid host: {url:?}"));
     }
     Ok(())
 }
@@ -401,5 +406,20 @@ mod tests {
         let tz = Table::with(&hex::encode(&zero_tx), b"permaweb");
         let zero_got = fetch_and_verify(&tz, &Target::Arweave(zero_tx)).unwrap();
         assert_eq!(zero_got.evidence.weakest(), Strength::Refused);
+    }
+
+    #[test]
+    fn an_https_target_refuses_userinfo_an_empty_host_and_backslashes() {
+        for bad_url in [
+            "https://user:pass@example.com/page",
+            "https://:443/page",
+            "https://example.com\\evil/page",
+        ] {
+            let t = Table::with(bad_url, b"<html></html>");
+            assert!(
+                fetch_and_verify(&t, &Target::Https(bad_url.to_string())).is_err(),
+                "{bad_url:?} must be refused"
+            );
+        }
     }
 }
