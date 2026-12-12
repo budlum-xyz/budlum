@@ -581,3 +581,196 @@ fn an_svm_mint_belongs_to_the_account_that_initializes_it() {
         .expect("second block");
     assert_eq!(again[0].status, UelReceiptStatus::Revert);
 }
+
+/// A host that refuses writes to one key and otherwise behaves like memory.
+struct RefusingHost {
+    inner: budlum_uel_abi::mock::MemoryHost,
+    refused_key: Vec<u8>,
+}
+
+impl budlum_uel_abi::HostRead for RefusingHost {
+    fn read(
+        &self,
+        ns: &budlum_uel_abi::Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, budlum_uel_abi::HostError> {
+        self.inner.read(ns, key)
+    }
+
+    fn bud_balance(
+        &self,
+        who: &budlum_uel_abi::EeIdentity,
+    ) -> Result<budlum_uel_abi::BudAmount, budlum_uel_abi::HostError> {
+        self.inner.bud_balance(who)
+    }
+}
+
+impl budlum_uel_abi::HostApi for RefusingHost {
+    fn write(
+        &mut self,
+        ns: &budlum_uel_abi::Namespace,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), budlum_uel_abi::HostError> {
+        if key == self.refused_key.as_slice() {
+            return Err(budlum_uel_abi::HostError::Denied(String::from(
+                "this key is refused",
+            )));
+        }
+        self.inner.write(ns, key, value)
+    }
+
+    fn universal_call(
+        &mut self,
+        call: budlum_uel_abi::UniversalCall,
+    ) -> Result<budlum_uel_abi::UniversalResult, budlum_uel_abi::HostError> {
+        self.inner.universal_call(call)
+    }
+
+    fn emit_log(&mut self, log: budlum_uel_abi::EeLog) -> Result<(), budlum_uel_abi::HostError> {
+        self.inner.emit_log(log)
+    }
+
+    fn charge(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        self.inner.charge(bgu)
+    }
+
+    fn bud_transfer(
+        &mut self,
+        from: &budlum_uel_abi::EeIdentity,
+        to: &budlum_uel_abi::EeIdentity,
+        attos: u128,
+    ) -> Result<(), budlum_uel_abi::HostError> {
+        self.inner.bud_transfer(from, to, attos)
+    }
+}
+
+fn ee_call(ee: EeId, caller: &[u8], target: &[u8], input: Vec<u8>) -> budlum_uel_abi::EeCall {
+    budlum_uel_abi::EeCall {
+        kind: budlum_uel_abi::EeCallKind::Call,
+        caller: budlum_uel_abi::EeIdentity {
+            ee,
+            id: caller.to_vec(),
+        },
+        target: budlum_uel_abi::EeIdentity {
+            ee,
+            id: target.to_vec(),
+        },
+        value: budlum_uel_abi::BudAmount(0),
+        input,
+        gas_limit: 1_000_000,
+        depth: 0,
+        tx_hash: [0x5A; 32],
+    }
+}
+
+fn succeeded(result: &Result<budlum_uel_abi::EeOutcome, budlum_uel_abi::EeFault>) -> bool {
+    matches!(result, Ok(outcome) if outcome.status == budlum_uel_abi::OutcomeStatus::Success)
+}
+
+/// A mint stages two writes, the supply and the holder's balance. When the
+/// host refuses the second, the call must not report success: that success
+/// was a supply raised with no holder credited.
+#[test]
+fn an_svm_mint_whose_balance_write_is_refused_does_not_succeed() {
+    let mut svm = SvmEe::new();
+    let issuer = [0x31u8; 32];
+    let mint_seed = [0x32u8; 32];
+    let mint = derive_spl_mint_address(&issuer, &mint_seed).expect("mint address");
+    let ata = derive_associated_token_address(&issuer, &mint).expect("ata");
+
+    let mut memory = budlum_uel_abi::mock::MemoryHost::new(10_000_000);
+    let init = serde_json::to_vec(&SvmInstructionEnvelope::SplInitializeMint {
+        mint_seed,
+        decimals: 6,
+        mint_authority: issuer,
+        is_token_2022: false,
+    })
+    .expect("json");
+    let init_result = svm.execute(
+        &sample_ctx(),
+        &ee_call(EeId::SVM, &issuer, &SVM_SPL_TOKEN_PROGRAM_ID, init),
+        &mut memory,
+    );
+    assert!(succeeded(&init_result), "{init_result:?}");
+
+    let mut host = RefusingHost {
+        inner: memory,
+        refused_key: ata.to_vec(),
+    };
+    let mint_to = serde_json::to_vec(&SvmInstructionEnvelope::SplMintTo {
+        mint,
+        dest_owner: issuer,
+        amount: 500,
+    })
+    .expect("json");
+    let result = svm.execute(
+        &sample_ctx(),
+        &ee_call(EeId::SVM, &issuer, &SVM_SPL_TOKEN_PROGRAM_ID, mint_to),
+        &mut host,
+    );
+    assert!(
+        !succeeded(&result),
+        "a mint that credited no holder reported success: {result:?}"
+    );
+}
+
+/// A Move asset transfer debits one balance and credits another. A refused
+/// credit must not leave a successful burn behind, and a stored balance that
+/// does not decode must not be read as zero and overwritten.
+#[test]
+fn a_move_transfer_fails_closed_on_a_refused_write_or_an_unreadable_balance() {
+    use crate::execution::coordinator::assets::{MovePointerFlavor, MovePointerOp};
+    use crate::execution::coordinator::move_ee::state_key_resource;
+    use crate::execution::coordinator::state::NS_MOVE_STATE;
+    use budlum_uel_abi::HostApi;
+
+    let home = [0x41u8; 32];
+    let sender = [0x42u8; 32];
+    let recipient = [0x43u8; 32];
+    let ns = budlum_uel_abi::Namespace::new(NS_MOVE_STATE).expect("namespace");
+    let src_k = state_key_resource(&home, &format!("fa:bal:{}", hex::encode(sender)));
+    let dst_k = state_key_resource(&home, &format!("fa:bal:{}", hex::encode(recipient)));
+    let transfer = serde_json::to_vec(&MovePointerOp::Transfer {
+        flavor: MovePointerFlavor::FungibleAsset,
+        to: recipient,
+        amount: 40,
+    })
+    .expect("json");
+
+    // The credit is refused.
+    let mut memory = budlum_uel_abi::mock::MemoryHost::new(10_000_000);
+    memory
+        .write(&ns, &src_k, Some(&100u128.to_le_bytes()))
+        .expect("seed");
+    let mut host = RefusingHost {
+        inner: memory,
+        refused_key: dst_k.clone(),
+    };
+    let mut move_ee = MoveEe::new();
+    let result = move_ee.execute(
+        &sample_ctx(),
+        &ee_call(EeId::MOVE, &sender, &home, transfer.clone()),
+        &mut host,
+    );
+    assert!(
+        !succeeded(&result),
+        "a transfer that credited nobody reported success: {result:?}"
+    );
+
+    // The recipient's stored balance is not 16 bytes.
+    let mut memory = budlum_uel_abi::mock::MemoryHost::new(10_000_000);
+    memory
+        .write(&ns, &src_k, Some(&100u128.to_le_bytes()))
+        .expect("seed");
+    memory.write(&ns, &dst_k, Some(&[7u8, 7, 7])).expect("seed");
+    let result = move_ee.execute(
+        &sample_ctx(),
+        &ee_call(EeId::MOVE, &sender, &home, transfer),
+        &mut memory,
+    );
+    assert!(
+        !succeeded(&result),
+        "an unreadable balance was read as zero: {result:?}"
+    );
+}
