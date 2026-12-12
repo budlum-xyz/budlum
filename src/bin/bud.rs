@@ -318,6 +318,15 @@ enum Command {
         #[command(subcommand)]
         action: BridgeAction,
     },
+    /// Validate a canonical `budlum:pay/v1?...` payment request URI and check expiry.
+    PaymentUri {
+        /// Canonical payment request URI string.
+        #[arg(long, required = true)]
+        uri: String,
+        /// Current Unix timestamp in seconds for deadline verification.
+        #[arg(long, required = true)]
+        now_unix_secs: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5703,11 +5712,33 @@ fn main() {
             quoted_price_scaled,
             warn_bps,
         } => run_quote_check(observations, *quoted_price_scaled, *warn_bps),
+        Command::PaymentUri { uri, now_unix_secs } => run_payment_uri(uri, *now_unix_secs),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_payment_uri(uri: &str, now_unix_secs: u64) -> Result<(), String> {
+    use budlum_core::unification::UniversalPaymentRequestUri;
+    let parsed = UniversalPaymentRequestUri::decode_canonical(uri)
+        .map_err(|e| format!("invalid payment URI: {e:?}"))?;
+    parsed
+        .validate_not_expired(now_unix_secs)
+        .map_err(|e| format!("payment URI expired or unbound: {e:?}"))?;
+    let out = serde_json::json!({
+        "canonical": parsed.encode_canonical().map_err(|e| format!("{e:?}"))?,
+        "requestDigest": format!("0x{}", hex::encode(parsed.request_digest())),
+        "targetDomain": parsed.target_domain,
+        "targetAmount": parsed.target_amount.to_string(),
+        "deadlineUnixSecs": parsed.deadline_unix_secs,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| format!("{e}"))?
+    );
+    Ok(())
 }
 
 fn run_quote_check(

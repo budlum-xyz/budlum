@@ -2095,7 +2095,39 @@ impl UniversalPaymentRequestUri {
             ],
         )
     }
+
+    /// Enforce that this payment request carries a non-zero invoice commitment
+    /// and a positive deadline not yet elapsed at `now_unix_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PaymentError::InvalidIntent`] if `invoice_digest` is zero or
+    /// `deadline_unix_secs == 0`, or [`PaymentError::Expired`] when
+    /// `now_unix_secs > deadline_unix_secs`.
+    pub fn validate_not_expired(&self, now_unix_secs: u64) -> Result<(), PaymentError> {
+        if self.invoice_digest == [0u8; 32] {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "payment request URI requires a non-zero invoice digest",
+            )));
+        }
+        if self.deadline_unix_secs == 0 {
+            return Err(PaymentError::InvalidIntent(String::from(
+                "payment request URI requires a positive deadline",
+            )));
+        }
+        if now_unix_secs > self.deadline_unix_secs {
+            return Err(PaymentError::Expired {
+                now: now_unix_secs,
+                deadline: self.deadline_unix_secs,
+            });
+        }
+        Ok(())
+    }
 }
+
+/// Maximum number of single-use refund records a registry tracks, so its
+/// state cannot grow without bound.
+pub const MAX_REFUND_RECORDS: usize = 65_536;
 
 /// Reverse payment intent bound cryptographically to an original
 /// [`UniversalPaymentReceipt`] so a merchant refund can never be forged or
@@ -2174,6 +2206,9 @@ impl RefundRegistry {
         }
         if self.refunded_receipts.contains_key(&original.receipt_hash) {
             return Err(PaymentError::ReplayDetected);
+        }
+        if self.refunded_receipts.len() >= MAX_REFUND_RECORDS {
+            return Err(PaymentError::InputLimitExceeded);
         }
         let rid = refund.refund_id();
         self.refunded_receipts.insert(original.receipt_hash, rid);
