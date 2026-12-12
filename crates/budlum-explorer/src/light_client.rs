@@ -125,6 +125,11 @@ impl HeaderStore {
     /// or a different hash at an index already held. The last is a sign of a
     /// fork, and is never quietly overwritten.
     pub fn accept(&mut self, header: TrackedHeader) -> Result<(), String> {
+        if header.hash.is_empty() || header.state_root.is_empty() {
+            return Err(String::from(
+                "header hash and state_root must both be non-empty",
+            ));
+        }
         if !header.is_epoch_boundary() {
             return Err(format!(
                 "header {} is not an epoch boundary (EPOCH_LENGTH={EPOCH_LENGTH}); \
@@ -445,6 +450,18 @@ mod tests {
         twin.hash = String::from("different");
         let err = store.accept(twin).unwrap_err();
         assert!(err.contains("a sign of a fork"), "{err}");
+    }
+
+    #[test]
+    fn a_header_with_an_empty_hash_or_state_root_is_refused() {
+        let mut store = HeaderStore::new();
+        let mut no_hash = header(10);
+        no_hash.hash.clear();
+        assert!(store.accept(no_hash).is_err());
+        let mut no_root = header(10);
+        no_root.state_root.clear();
+        assert!(store.accept(no_root).is_err());
+        assert!(store.accept(header(10)).is_ok(), "nothing was held");
     }
 
     #[test]
