@@ -1410,12 +1410,12 @@ fn scenario_live(backend: &Backend<'_>) -> Result<String, String> {
             let zero_obj = format!("0x{}", "00".repeat(32));
             let storage_body = rpc::call(
                 RPC_PORT,
-                "bud_storageListViewGrants",
-                &format!("[\"{zero_obj}\"]"),
+                "bud_storageGetObject",
+                &format!("[{{\"object\":\"{zero_obj}\"}}]"),
                 Duration::from_secs(5),
             )?;
             if storage_body.contains("-32601") {
-                return Err("public RPC does not serve bud_storageListViewGrants".into());
+                return Err("public RPC does not serve bud_storageGetObject".into());
             }
         }
     }
