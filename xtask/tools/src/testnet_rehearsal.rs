@@ -838,22 +838,7 @@ impl LocalStack {
         let faucet_err = faucet_log
             .try_clone()
             .map_err(|e| format!("cannot clone faucet.log: {e}"))?;
-        let mut faucet_cmd = Command::new(self.bin_dir.join("budlum-faucet"));
-        faucet_cmd
-            .arg("serve")
-            .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
-            .arg(format!(
-                "--key-file={}",
-                self.ceremony_dir.join("faucet.key").display()
-            ))
-            .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
-            // The faucet refuses to start without its allowance ledger: a
-            // restart must not forget who was already paid.
-            .arg(format!(
-                "--state-file={}",
-                self.work_dir.join("faucet-state.json").display()
-            ))
-            .arg("--allow-direct");
+        let mut faucet_cmd = faucet_command(&self.bin_dir, &self.ceremony_dir, &self.work_dir);
         let faucet_child = faucet_cmd
             .current_dir(root)
             .stdout(Stdio::from(faucet_log))
@@ -884,13 +869,23 @@ impl LocalStack {
                 .ok()
                 .filter(rpc::Reply::is_success)
         })
-        .ok_or("local budlum-faucet /health did not come up within 40 s")?;
+        .ok_or_else(|| {
+            format!(
+                "local budlum-faucet /health did not come up within 40 s; faucet.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/faucet.log"), 20)
+            )
+        })?;
         wait_for(20, || {
             rpc::request("GET", INDEXER_PORT, "/health", None, Duration::from_secs(3))
                 .ok()
                 .filter(rpc::Reply::is_success)
         })
-        .ok_or("local budlum-indexer /health did not come up within 40 s")?;
+        .ok_or_else(|| {
+            format!(
+                "local budlum-indexer /health did not come up within 40 s; indexer.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/indexer.log"), 20)
+            )
+        })?;
         Ok(())
     }
 
@@ -1103,6 +1098,49 @@ fn wait_for<T>(tries: u32, mut check: impl FnMut() -> Option<T>) -> Option<T> {
         std::thread::sleep(PAUSE);
     }
     None
+}
+
+/// The native faucet's command line: the ceremony's sealed faucet key, its
+/// allowance ledger in the work directory, and the wallet password the key
+/// was sealed with.
+fn faucet_command(bin_dir: &Path, ceremony_dir: &Path, work_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin_dir.join("budlum-faucet"));
+    cmd.arg("serve")
+        .arg(format!("--rpc-url=http://127.0.0.1:{RPC_PORT}"))
+        .arg(format!(
+            "--key-file={}",
+            ceremony_dir.join("faucet.key").display()
+        ))
+        .arg(format!("--listen=127.0.0.1:{FAUCET_PORT}"))
+        // The faucet refuses to start without its allowance ledger: a
+        // restart must not forget who was already paid.
+        .arg(format!(
+            "--state-file={}",
+            work_dir.join("faucet-state.json").display()
+        ))
+        .arg("--allow-direct")
+        // The faucet key file is a password-sealed policy key, sealed in
+        // the ceremony with the rehearsal wallet password (the compose
+        // stack passes the same variable).
+        .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD);
+    cmd
+}
+
+/// The last `lines` lines of the log at `path`, for a service that did not
+/// come up: its own words say why, where a timeout alone does not.
+fn log_tail(path: &Path, lines: usize) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let all: Vec<&str> = text.lines().collect();
+            let from = all.len().saturating_sub(lines);
+            if all.is_empty() {
+                "(empty)".to_string()
+            } else {
+                all[from..].join("\n")
+            }
+        }
+        Err(e) => format!("(cannot read {}: {e})", path.display()),
+    }
 }
 
 /// The text after `prefix` on the first line that starts with it.
@@ -2413,6 +2451,40 @@ mod tests {
                 "malformed or missing block must not be treated as another producer"
             );
         }
+    }
+
+    #[test]
+    fn the_native_faucet_opens_its_sealed_key_with_the_wallet_password() {
+        let dir = Path::new("/rehearsal");
+        let cmd = faucet_command(dir, &dir.join("ceremony"), dir);
+        let password = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "BUD_WALLET_PASSWORD")
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            password,
+            Some(std::ffi::OsStr::new(WALLET_PASSWORD)),
+            "the faucet key is sealed in the ceremony with the wallet password"
+        );
+        assert!(cmd
+            .get_args()
+            .any(|a| a == "--key-file=/rehearsal/ceremony/faucet.key"));
+    }
+
+    #[test]
+    fn a_service_that_did_not_come_up_reports_the_end_of_its_log() {
+        let dir = std::env::temp_dir().join(format!("rehearsal-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("faucet.log");
+        let text: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        fs::write(&log, text.join("\n")).unwrap();
+        let tail = log_tail(&log, 20);
+        assert!(tail.starts_with("line 11\n"));
+        assert!(tail.ends_with("line 30"));
+        fs::write(&log, "").unwrap();
+        assert_eq!(log_tail(&log, 20), "(empty)");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(log_tail(&log, 20).starts_with("(cannot read"));
     }
 
     #[test]
