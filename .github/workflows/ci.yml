@@ -1951,7 +1951,7 @@ jobs:
             cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
-      - name: Crash artifact (varsa)
+      - name: Crash artifact (if any)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2204,7 +2204,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
-      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 kur (sha256 pinli)
+      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 install (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/clcov.tar.gz \
@@ -2282,7 +2282,7 @@ jobs:
       - name: Build repository gates
         id: build
         run: cargo build --release --manifest-path xtask/gates/Cargo.toml
-      - name: actionlint v1.7.12 kur (sha256 pinli)
+      - name: actionlint v1.7.12 install (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/actionlint.tar.gz \
@@ -2803,7 +2803,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin
-      # The nextest step was named "(sha256 pinli)" and fetched the .sha256
+      # The nextest step was named "(sha256 pinned)" and fetched the .sha256
       # from the same release as the tarball. Whoever can replace one can
       # replace the other, so it verified transit and not provenance.
       - name: are download pins actually pins + canary
