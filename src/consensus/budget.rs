@@ -6,11 +6,11 @@
 //! a consensus fact before then.
 
 /// The body budget in bytes (transactions, evidence, headers).
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+/// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
 pub const BODY_BUDGET_BYTES: usize = 1_000_000;
 
-/// The witness budget in bytes (composite signatures and their witnesses).
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+/// The witness budget in bytes (transaction witnesses and the lock record).
+/// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
 pub const WITNESS_BUDGET_BYTES: usize = 2_000_000;
 
 /// The largest single transaction, in binary bytes.
@@ -28,7 +28,7 @@ pub enum Section {
 
 /// Why an item was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
+/// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
 pub enum BudgetError {
     /// One transaction is larger than [`MAX_TX_BYTES`].
     TxTooLarge(usize),
