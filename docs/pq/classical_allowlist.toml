@@ -59,6 +59,12 @@ pq_companion = "lane A (BPQS L5) key of the same validator key set"
 category = "b"
 
 [[entry]]
+path = "src/cross_domain/bridge_tx.rs"
+function = "pin_prover"
+pq_companion = "none: the bonded prover's statement key for an external network's state roots; it moves nothing, a signed double root only slashes the prover's bond, and classical-class bridge operations stop under the quantum alarm"
+category = "d"
+
+[[entry]]
 path = "src/cross_domain/evm/sync_committee.rs"
 function = "*"
 pq_companion = "none: an Ethereum sync committee proof of an external network, shown as classical in the domain profile"
