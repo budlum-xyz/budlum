@@ -156,6 +156,7 @@ fn health_name(health: ShareHealth) -> &'static str {
         ShareHealth::Healthy => "healthy",
         ShareHealth::Suspect => "suspect",
         ShareHealth::Lost => "lost",
+        ShareHealth::Gone => "gone",
     }
 }
 
@@ -266,6 +267,7 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
                 fold(&[b"suspect", h, &since.to_le_bytes(), &misses.to_le_bytes()])
             }
             HolderFlag::Lost { since } => fold(&[b"lost", h, &since.to_le_bytes()]),
+            HolderFlag::Gone { since } => fold(&[b"gone", h, &since.to_le_bytes()]),
         }
     }
     for (h, a) in &c.audits {
@@ -1238,7 +1240,10 @@ impl BudRegistry {
                 view.directory
                     .get_custodian(h)
                     .is_some_and(|c| c.class == Class::Full)
-                    && !matches!(entry.custody.flags.get(h), Some(HolderFlag::Lost { .. }))
+                    && !matches!(
+                        entry.custody.flags.get(h),
+                        Some(HolderFlag::Lost { .. } | HolderFlag::Gone { .. })
+                    )
             })
             .collect();
         super::reference::retire_worker(dependent, &holders, elapsed_blocks)
@@ -4038,11 +4043,17 @@ impl BudRegistry {
                     n += 1;
                 }
             }
+            let took_renewal = !renewals.is_empty();
             for i in renewals {
                 if let Some(r) = obj.custody.renewals.get_mut(i) {
                     r.acked = true;
                     n += 1;
                 }
+            }
+            // A holder gone from this object that takes a renewal holds a
+            // share again.
+            if took_renewal && obj.custody.is_gone(holder) {
+                obj.custody.flags.remove(holder);
             }
             public_digest = (obj.record.content_id.kind == ContentIdKind::Public)
                 .then_some(obj.record.content_id.digest);
@@ -4092,10 +4103,12 @@ impl BudRegistry {
         })
     }
 
-    /// Drop the flag of every lost holder of `key` that no longer holds a
-    /// live share: every share it had was renewed and acknowledged.
+    /// Mark gone every lost holder of `key` that no longer holds a live
+    /// share: every share it had was renewed and acknowledged. Its audits
+    /// end; the mark keeps the object's next renewals off it while a
+    /// validator in good standing can take them.
     fn settle_lost(&mut self, key: &ObjectKey) {
-        let gone: Vec<Address> = {
+        let gone: Vec<(Address, u64)> = {
             let Some(obj) = self.objects.get(key) else {
                 return;
             };
@@ -4106,13 +4119,15 @@ impl BudRegistry {
             obj.custody
                 .flags
                 .iter()
-                .filter(|(h, f)| matches!(f, HolderFlag::Lost { .. }) && !live.contains_key(*h))
-                .map(|(h, _)| *h)
+                .filter_map(|(h, f)| match f {
+                    HolderFlag::Lost { since } if !live.contains_key(h) => Some((*h, *since)),
+                    _ => None,
+                })
                 .collect()
         };
         if let Some(obj) = self.objects.get_mut(key) {
-            for h in gone {
-                obj.custody.flags.remove(&h);
+            for (h, since) in gone {
+                obj.custody.flags.insert(h, HolderFlag::Gone { since });
                 obj.custody.audits.remove(&h);
             }
         }
@@ -4565,7 +4580,7 @@ impl BudRegistry {
             };
             obj.custody.audits.remove(&h);
             let next = match obj.custody.flags.get(&h) {
-                Some(HolderFlag::Lost { .. }) => continue,
+                Some(HolderFlag::Lost { .. } | HolderFlag::Gone { .. }) => continue,
                 Some(HolderFlag::Suspect { since, misses }) => HolderFlag::Suspect {
                     since: *since,
                     misses: misses.saturating_add(1),
@@ -4668,7 +4683,11 @@ impl BudRegistry {
             .objects
             .iter()
             .filter(|(_, o)| {
-                !o.custody.flags.is_empty() || o.custody.renewals.iter().any(|r| !r.acked)
+                o.custody
+                    .flags
+                    .values()
+                    .any(|f| !matches!(f, HolderFlag::Gone { .. }))
+                    || o.custody.renewals.iter().any(|r| !r.acked)
             })
             .map(|(k, _)| *k)
             .collect();
@@ -4723,14 +4742,31 @@ impl BudRegistry {
     }
 
     /// The holders a renewal of `segment` must avoid: the segment's live
-    /// holders, holders of renewals waiting, and validators that declined
-    /// the content.
-    fn renewal_exclusions(&self, obj: &ObjectEntry, view: &View<'_>, segment: u64) -> Vec<Address> {
+    /// holders, holders of renewals waiting, holders this object flags as
+    /// missing audits or lost (a lost holder's share replaced in this
+    /// segment no longer makes it a live holder here, and it is the last
+    /// validator fresh symbols of this object should go to), and validators
+    /// that declined the content. With `gone_too`, also the holders lost
+    /// here and replaced everywhere.
+    fn renewal_exclusions(
+        &self,
+        obj: &ObjectEntry,
+        view: &View<'_>,
+        segment: u64,
+        gone_too: bool,
+    ) -> Vec<Address> {
         let mut exclude: Vec<Address> = view
             .live_shares(segment)
             .iter()
             .map(|s| s.share.validator)
             .collect();
+        exclude.extend(
+            obj.custody
+                .flags
+                .iter()
+                .filter(|(_, f)| gone_too || !matches!(f, HolderFlag::Gone { .. }))
+                .map(|(h, _)| *h),
+        );
         exclude.extend(
             obj.custody
                 .renewals
@@ -4772,6 +4808,33 @@ impl BudRegistry {
         })
     }
 
+    /// The holder a renewal of `segment` replacing `replaces` goes to: a
+    /// validator in good standing first and, when none is left, one lost
+    /// here before and replaced everywhere (it may be back; a renewal it
+    /// does not acknowledge moves on at the deadline).
+    fn draw_renewal_holder(
+        &self,
+        obj: &ObjectEntry,
+        view: &View<'_>,
+        segment: u64,
+        class: Class,
+        replaces: &Address,
+    ) -> Option<super::placement::Holder> {
+        let draw = |gone_too: bool| {
+            let mut exclude = self.renewal_exclusions(obj, view, segment, gone_too);
+            exclude.push(*replaces);
+            renewal_holder(
+                &self.selection_seed,
+                &obj.record.commitment,
+                segment,
+                &self.directory,
+                class,
+                &exclude,
+            )
+        };
+        draw(true).or_else(|| draw(false))
+    }
+
     /// Renew one live share of `key` on a new holder with fresh symbols. A
     /// segment whose space ran out is marked for a new space.
     fn renew_share(&mut self, key: &ObjectKey, lost: &LiveShare, epoch: u64) {
@@ -4783,21 +4846,18 @@ impl BudRegistry {
                 return;
             };
             let segment = lost.segment;
-            let mut exclude = self.renewal_exclusions(obj, &view, segment);
-            exclude.push(lost.share.validator);
             let Some(start) = Self::fresh_range(&view, segment, lost.share.symbols) else {
                 if let Some(obj) = self.objects.get_mut(key) {
                     obj.custody.exhausted.insert(segment);
                 }
                 return;
             };
-            let Some(next) = renewal_holder(
-                &self.selection_seed,
-                &obj.record.commitment,
+            let Some(next) = self.draw_renewal_holder(
+                obj,
+                &view,
                 segment,
-                &self.directory,
                 lost.share.class,
-                &exclude,
+                &lost.share.validator,
             ) else {
                 return;
             };
@@ -4853,16 +4913,7 @@ impl BudRegistry {
             let Some(r) = obj.custody.renewals.get(index).copied() else {
                 return;
             };
-            let mut exclude = self.renewal_exclusions(obj, &view, r.segment);
-            exclude.push(r.replaces);
-            renewal_holder(
-                &self.selection_seed,
-                &obj.record.commitment,
-                r.segment,
-                &self.directory,
-                r.share.class,
-                &exclude,
-            )
+            self.draw_renewal_holder(obj, &view, r.segment, r.share.class, &r.replaces)
         };
         if let (Some(next), Some(obj)) = (next, self.objects.get_mut(key)) {
             if let Some(r) = obj.custody.renewals.get_mut(index) {

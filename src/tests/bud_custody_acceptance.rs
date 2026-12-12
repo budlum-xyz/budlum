@@ -39,13 +39,18 @@ fn snapshot() -> Directory {
 }
 
 fn with_newcomer() -> Directory {
+    with_newcomers(1)
+}
+
+/// The snapshot and `n` newcomers, `[20; 32]` first.
+fn with_newcomers(n: u8) -> Directory {
     let mut holders = snapshot().holders().to_vec();
-    holders.push(Holder {
-        address: [20; 32],
+    holders.extend((0..n).map(|i| Holder {
+        address: [20 + i; 32],
         class: Class::Full,
         quota_bytes: 1 << 40,
-        domain: 9,
-    });
+        domain: 9 + u32::from(i),
+    }));
     Directory::new(holders)
 }
 
@@ -54,6 +59,8 @@ struct Run {
     up: PreparedUpload,
     key: ObjectKey,
     placed_at: u64,
+    /// The directory every epoch boundary installs.
+    joined: Directory,
 }
 
 /// An object placed at its seed epoch on the seven-holder snapshot, every
@@ -93,6 +100,7 @@ fn place(up: PreparedUpload) -> Run {
         up,
         key,
         placed_at,
+        joined: with_newcomer(),
     }
 }
 
@@ -107,10 +115,29 @@ impl Run {
     }
 
     /// The epoch boundary of `epoch`, under the directory that includes the
-    /// newcomer.
+    /// newcomers.
     fn step(&mut self, epoch: u64) {
         let seed = [u8::try_from(epoch % 251).unwrap(); 32];
-        self.reg.begin_epoch(epoch, seed, seed, with_newcomer());
+        self.reg.begin_epoch(epoch, seed, seed, self.joined.clone());
+    }
+
+    /// Every renewal holder of the object outside `away` acknowledges.
+    /// Returns who did.
+    fn ack_renewals(&mut self, away: &[Address]) -> BTreeSet<Address> {
+        let renewal_holders: BTreeSet<Address> = self
+            .reg
+            .object_view(&self.key)
+            .unwrap()
+            .custody
+            .renewals
+            .iter()
+            .map(|r| r.share.validator)
+            .filter(|h| !away.contains(h))
+            .collect();
+        for holder in &renewal_holders {
+            self.reg.ack(&self.key, holder).unwrap();
+        }
+        renewal_holders
     }
 
     fn proof_for(&self, audit: &crate::bud::custody::Audit) -> crate::bud::custody::CustodyProof {
@@ -171,6 +198,17 @@ impl Run {
                     self.answer(&h, epoch);
                 }
             }
+        }
+    }
+
+    /// Run the epochs `from..=to` as [`Self::run_without`] does, every
+    /// renewal holder outside `away` also acknowledging its renewals as
+    /// they come: a holder present on the network takes its repair when it
+    /// is assigned.
+    fn run_acking(&mut self, from: u64, to: u64, away: &[Address]) {
+        for epoch in from..=to {
+            self.run_without(epoch, epoch, away);
+            self.ack_renewals(away);
         }
     }
 
@@ -337,60 +375,80 @@ fn incompressible(len: usize) -> Vec<u8> {
 
 /// The real size on the network profile: an object of 64 MiB and one byte,
 /// public and sealed, is placed on seven holders and audited; `f` holders
-/// stay away for a day, the loss is final, the repair takes fresh symbols on
-/// the newcomer and is acknowledged, and the content reads back byte for
-/// byte from the survivors and the repair alone.
+/// stay away for a day, the loss is final, each repair takes fresh symbols
+/// on a newcomer and is acknowledged, and the content reads back byte for
+/// byte from the survivors and the repairs alone.
 #[test]
 #[ignore = "real size: the bud-real-size CI job runs it in release on every change"]
 fn real_size_an_object_of_64_mib_and_one_byte_survives_f_losses_through_repair() {
+    let content = incompressible(64 * 1024 * 1024 + 1);
+    survives_f_losses_through_repair(&content, &Profile::P0);
+}
+
+/// The same run on a small profile, so every change runs it: an object of
+/// several segments and a short last one, public and sealed.
+#[test]
+fn a_multi_segment_object_survives_f_losses_through_repair() {
+    let segment = usize::try_from(P.segment_bytes()).unwrap();
+    let content = incompressible(5 * segment + segment / 3 + 1);
+    survives_f_losses_through_repair(&content, &P);
+}
+
+fn survives_f_losses_through_repair(content: &[u8], profile: &Profile) {
     use crate::bud::content_id::ContentKey;
     use crate::bud::pipeline::{prepare_sealed_upload, view_sealed};
 
-    let content = incompressible(64 * 1024 * 1024 + 1);
     let limits = BudLimits::default();
-    let space = committed_symbols(&Profile::P0, &BudParams::default()).unwrap();
+    let space = committed_symbols(profile, &BudParams::default()).unwrap();
     let content_key = ContentKey([0x5C; 32]);
-    let public = prepare_public_upload(&content, &Profile::P0, &limits, space).unwrap();
-    let sealed = prepare_sealed_upload(
-        &content,
-        &content_key,
-        [0xA7; 32],
-        &Profile::P0,
-        &limits,
-        space,
-    )
-    .unwrap();
+    let public = prepare_public_upload(content, profile, &limits, space).unwrap();
+    let sealed =
+        prepare_sealed_upload(content, &content_key, [0xA7; 32], profile, &limits, space).unwrap();
     for (up, key) in [(public, None), (sealed, Some(&content_key))] {
-        assert!(up.record.object_len > 64 * 1024 * 1024);
+        assert!(up.record.object_len >= u64::try_from(content.len()).unwrap());
         let mut run = place(up);
         let view = run.reg.object_view(&run.key).unwrap();
-        assert!(view.segments() > 1, "a real-size object spans segments");
+        let segments = usize::try_from(view.segments()).unwrap();
+        assert!(segments > 1, "the object spans segments");
         let holders = run.holders();
         assert_eq!(holders.len(), 7);
         let f = usize::try_from(view.first_placement(0).unwrap().faults).unwrap();
         assert_eq!(f, 2);
         let away: Vec<Address> = holders.iter().take(f).copied().collect();
 
-        // A day and an hour unseen: both losses are final and repaired.
+        // A day and an hour unseen: both losses are final. One newcomer
+        // can take one share of a segment: the first loss is repaired on
+        // it and the holder is gone from the object; the second loss has no
+        // validator in good standing to go to, so its repair waits on the
+        // gone holder and every segment stays at risk.
         let start = run.placed_at + 1;
         let gone = start + epochs(25 * 3600);
-        run.run_without(start, gone, &away);
+        run.run_acking(start, gone, &away);
+        assert_eq!(run.health(&away[0]), ShareHealth::Gone);
+        assert_eq!(run.health(&away[1]), ShareHealth::Lost);
+        let renewal_holders = run.ack_renewals(&away);
+        assert_eq!(
+            renewal_holders,
+            BTreeSet::from([[20; 32]]),
+            "the first repair is placed on the newcomer"
+        );
+        assert_eq!(run.reg.repairs_due(&run.key).len(), segments);
+        assert_eq!(
+            run.reg.segments_at_risk(&run.key),
+            segments,
+            "a loss no present holder took stays at risk"
+        );
+
+        // A second holder joins: the waiting repair moves to it at once,
+        // past its deadline, and it acknowledges.
+        run.joined = with_newcomers(2);
+        run.run_acking(gone + 1, gone + 1, &away);
+        let renewal_holders = run.ack_renewals(&away);
+        assert_eq!(renewal_holders, BTreeSet::from([[20; 32], [21; 32]]));
+        assert!(run.reg.repairs_due(&run.key).is_empty());
+        assert_eq!(run.reg.segments_at_risk(&run.key), 0);
         for holder in &away {
-            assert_eq!(run.health(holder), ShareHealth::Lost);
-        }
-        assert!(!run.reg.repairs_due(&run.key).is_empty());
-        let renewal_holders: BTreeSet<Address> = run
-            .reg
-            .object_view(&run.key)
-            .unwrap()
-            .custody
-            .renewals
-            .iter()
-            .map(|r| r.share.validator)
-            .collect();
-        assert!(!renewal_holders.is_empty(), "the repair is placed");
-        for holder in &renewal_holders {
-            run.reg.ack(&run.key, holder).unwrap();
+            assert_eq!(run.health(holder), ShareHealth::Gone);
         }
 
         // Read back from the live shares only: the lost holders are gone.
@@ -419,5 +477,56 @@ fn real_size_an_object_of_64_mib_and_one_byte_survives_f_losses_through_repair()
             Some(key) => view_sealed(&run.up.record, key, verified).unwrap(),
         };
         assert!(read == content, "the content reads back byte for byte");
+    }
+}
+
+/// A holder lost on an object takes none of its renewals while it is
+/// flagged: one of its shares replaced in a segment leaves it no live share
+/// there, and the next loss in that segment must still go elsewhere.
+#[test]
+fn a_holder_lost_on_an_object_takes_none_of_its_renewals() {
+    let segment = usize::try_from(P.segment_bytes()).unwrap();
+    let content = incompressible(5 * segment + 1);
+    let space = committed_symbols(&P, &BudParams::default()).unwrap();
+    let up = prepare_public_upload(&content, &P, &BudLimits::default(), space).unwrap();
+    let mut run = place(up);
+    run.joined = with_newcomers(2);
+    let lost = [10; 32];
+    let start = run.placed_at + 1;
+    let gone = start + epochs(25 * 3600);
+    run.run_without(start, gone, &[lost]);
+    assert_eq!(run.health(&lost), ShareHealth::Lost);
+
+    // Only `[20; 32]` acknowledges: the lost holder is replaced in its
+    // segments and still holds the ones renewed on `[21; 32]`.
+    run.reg.ack(&run.key, &[20; 32]).unwrap();
+    let view = run.reg.object_view(&run.key).unwrap();
+    let replaced: Vec<u64> = view
+        .custody
+        .renewals
+        .iter()
+        .filter(|r| r.acked && r.replaces == lost)
+        .map(|r| r.segment)
+        .collect();
+    assert!(!replaced.is_empty());
+    assert!(
+        view.custody.renewals.iter().any(|r| !r.acked),
+        "the lost holder still holds a share"
+    );
+    assert_eq!(run.health(&lost), ShareHealth::Lost);
+
+    // A holder releases its share in every segment the lost holder left:
+    // each renewal goes to a validator in good standing.
+    let before = view.custody.renewals.len();
+    for seg in &replaced {
+        run.reg
+            .release_shares(&[11; 32], &run.key, Some(*seg), 0, gone + 1)
+            .unwrap();
+    }
+    let view = run.reg.object_view(&run.key).unwrap();
+    let fresh = &view.custody.renewals[before..];
+    assert_eq!(fresh.len(), replaced.len());
+    for r in fresh {
+        assert_ne!(r.share.validator, lost, "segment {}", r.segment);
     }
 }

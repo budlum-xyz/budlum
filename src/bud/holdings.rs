@@ -5,8 +5,9 @@
 //! * where its placement was drawn: the epoch, the epoch seed and the digest
 //!   of the directory snapshot ([`Placement`]);
 //! * one acknowledgment bit per snapshot holder;
-//! * the exceptions: holders that missed audits ([`HolderFlag::Suspect`]) or
-//!   are lost ([`HolderFlag::Lost`]), the open audit of each audited holder,
+//! * the exceptions: holders that missed audits ([`HolderFlag::Suspect`]),
+//!   are lost ([`HolderFlag::Lost`]) or were lost and replaced everywhere
+//!   ([`HolderFlag::Gone`]), the open audit of each audited holder,
 //!   the shares renewed after a loss ([`Renewal`]), and the symbol spaces
 //!   opened after the first ran out ([`SegmentSpace`]).
 //!
@@ -47,6 +48,14 @@ pub enum HolderFlag {
         /// Epoch the loss became final.
         since: u64,
     },
+    /// Lost, and every share it had renewed and acknowledged elsewhere: no
+    /// live share of the object is its own. Kept so the object's later renewals go
+    /// to validators in good standing first; acknowledging a renewal it is
+    /// assigned anyway clears it.
+    Gone {
+        /// Epoch the loss became final.
+        since: u64,
+    },
 }
 
 /// What the chain reports for one holder of one object.
@@ -60,6 +69,8 @@ pub enum ShareHealth {
     Suspect,
     /// Lost; being renewed.
     Lost,
+    /// Lost and replaced everywhere; no live share is its own.
+    Gone,
 }
 
 /// An audit waiting for its answer.
@@ -252,6 +263,12 @@ impl Custody {
     #[must_use]
     pub fn is_lost(&self, holder: &Address) -> bool {
         matches!(self.flags.get(holder), Some(HolderFlag::Lost { .. }))
+    }
+
+    /// Whether `holder` was lost in this object and replaced everywhere.
+    #[must_use]
+    pub fn is_gone(&self, holder: &Address) -> bool {
+        matches!(self.flags.get(holder), Some(HolderFlag::Gone { .. }))
     }
 
     /// Whether `holder` missed audits in this object.
@@ -561,6 +578,7 @@ impl View<'_> {
     pub fn health(&self, holder: &Address) -> ShareHealth {
         match self.custody.flag(holder) {
             Some(HolderFlag::Lost { .. }) => ShareHealth::Lost,
+            Some(HolderFlag::Gone { .. }) => ShareHealth::Gone,
             Some(HolderFlag::Suspect { .. }) => ShareHealth::Suspect,
             None => {
                 let first = self
