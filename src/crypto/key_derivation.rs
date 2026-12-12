@@ -381,15 +381,15 @@ mod tests {
 
     #[test]
     fn a_nul_or_oversized_passphrase_is_refused() {
-        assert_eq!(
-            RootSecret::derive(&[0x42; 32], "pass\0word").err(),
-            Some(KdfError::Passphrase)
-        );
+        assert!(matches!(
+            RootSecret::derive(&[0x42; 32], "pass\0word"),
+            Err(KdfError::Passphrase)
+        ));
         let huge = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
-        assert_eq!(
-            RootSecret::derive(&[0x42; 32], &huge).err(),
-            Some(KdfError::Passphrase)
-        );
+        assert!(matches!(
+            RootSecret::derive(&[0x42; 32], &huge),
+            Err(KdfError::Passphrase)
+        ));
         let longest = "a".repeat(MAX_PASSPHRASE_BYTES);
         assert!(RootSecret::derive(&[0x42; 32], &longest).is_ok());
     }
