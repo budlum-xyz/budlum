@@ -13,6 +13,7 @@
 use crate::Address;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Quorum numerator: strictly more than `2/3` of stake, `ceil(2n/3)` of signers.
@@ -101,6 +102,27 @@ impl ValidatorSetSnapshot {
     ///
     /// Returns a descriptive mismatch error if either field disagrees.
     pub fn validate_metadata(&self) -> Result<(), String> {
+        if self.validators.is_empty() {
+            return Err("ValidatorSetSnapshot validator set is empty".into());
+        }
+        let mut seen = BTreeSet::new();
+        for v in &self.validators {
+            if v.address == Address::zero() {
+                return Err("ValidatorSetSnapshot contains the zero address".into());
+            }
+            if v.stake == 0 {
+                return Err(format!(
+                    "ValidatorSetSnapshot validator {} has zero stake",
+                    v.address
+                ));
+            }
+            if !seen.insert(v.address) {
+                return Err(format!(
+                    "ValidatorSetSnapshot contains duplicate validator {}",
+                    v.address
+                ));
+            }
+        }
         let computed_hash = Self::compute_hash(&self.validators);
         if self.set_hash != computed_hash {
             return Err(format!(
@@ -322,5 +344,33 @@ mod tests {
         let mut forged = honest;
         forged.total_stake = 10;
         assert!(forged.validate_metadata().is_err());
+    }
+
+    #[test]
+    fn snapshot_metadata_refuses_empty_zero_and_duplicate_validators() {
+        let entry = |address: Address, stake: u64| ValidatorEntry {
+            address,
+            stake,
+            bls_public_key: vec![2; 96],
+            pop_signature: vec![3; 48],
+            lane_key: vec![4; 32],
+        };
+        assert!(ValidatorSetSnapshot::new(1, Vec::new())
+            .validate_metadata()
+            .is_err());
+        assert!(
+            ValidatorSetSnapshot::new(1, vec![entry(Address::zero(), 100)])
+                .validate_metadata()
+                .is_err()
+        );
+        let addr = Address::from([0x33; 32]);
+        assert!(ValidatorSetSnapshot::new(1, vec![entry(addr, 0)])
+            .validate_metadata()
+            .is_err());
+        assert!(
+            ValidatorSetSnapshot::new(1, vec![entry(addr, 50), entry(addr, 50)])
+                .validate_metadata()
+                .is_err()
+        );
     }
 }
