@@ -7892,6 +7892,98 @@ mod v29_signing_tests {
             );
         }
     }
+
+    /// Every field of a pinned Solana epoch is consensus state, so each one
+    /// must reach the Register payload: a relay that could rewrite one field
+    /// without breaking the signature could swap the stake table a domain is
+    /// verified against.
+    #[test]
+    fn solana_registration_payload_covers_every_pin_field() {
+        use crate::cross_domain::external::solana_tower_bft::{PinnedSolEpoch, SolanaValidator};
+        use crate::cross_domain::external::{
+            AdapterId, AdapterSpec, ExternalDomainTx, IntakeState, RawConsensusEvidence,
+            RegistrationRequest, VerificationPolicy, VersionPolicy,
+        };
+        let pin = PinnedSolEpoch {
+            genesis_hash_hex: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".into(),
+            epoch: 700,
+            first_slot: 100,
+            last_slot: 200,
+            has_bonded_slash_escrow: true,
+            validators: vec![SolanaValidator {
+                vote_account: [0x11; 32],
+                stake_lamports: 5_000,
+                ed25519_pubkey: [0x12; 32],
+                pq_pubkey: Vec::new(),
+            }],
+        };
+        let payload = |pinned: PinnedSolEpoch| {
+            let golden = RawConsensusEvidence {
+                adapter: AdapterId::from_name("sol"),
+                evidence_version: 2,
+                network: "solana-mainnet".to_string(),
+                payload: vec![1, 2, 3],
+                declared_height: 100,
+                declared_root: [9u8; 32],
+                submitter: test_addr_from_byte(1u8),
+            };
+            let economics = IntakeState::conservative_economics(1_000_000);
+            let request = RegistrationRequest {
+                spec: AdapterSpec::SolanaTowerBft {
+                    network: "solana-mainnet".to_string(),
+                    pinned: Some(pinned),
+                },
+                policy: VerificationPolicy::strict(1_000),
+                economics,
+                versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+                bond_atoms: economics.required_bond_atoms(),
+                poster: test_addr_from_byte(1u8),
+                golden,
+            };
+            let mut out = Vec::new();
+            encode_external_domain_tx(&ExternalDomainTx::Register(Box::new(request)), &mut out);
+            out
+        };
+        let base = payload(pin.clone());
+        assert_eq!(base, payload(pin.clone()), "the payload is deterministic");
+
+        let mut genesis = pin.clone();
+        genesis.genesis_hash_hex.push('x');
+        let mut epoch = pin.clone();
+        epoch.epoch += 1;
+        let mut first_slot = pin.clone();
+        first_slot.first_slot += 1;
+        let mut last_slot = pin.clone();
+        last_slot.last_slot += 1;
+        let mut escrow = pin.clone();
+        escrow.has_bonded_slash_escrow = false;
+        let mut vote_account = pin.clone();
+        vote_account.validators[0].vote_account = [0x14; 32];
+        let mut stake = pin.clone();
+        stake.validators[0].stake_lamports += 1;
+        let mut ed25519 = pin.clone();
+        ed25519.validators[0].ed25519_pubkey = [0x15; 32];
+        let mut dropped = pin.clone();
+        dropped.validators.clear();
+
+        for (field, variant) in [
+            ("genesis_hash_hex", genesis),
+            ("epoch", epoch),
+            ("first_slot", first_slot),
+            ("last_slot", last_slot),
+            ("has_bonded_slash_escrow", escrow),
+            ("validator vote account", vote_account),
+            ("validator stake", stake),
+            ("validator ed25519 key", ed25519),
+            ("validator set", dropped),
+        ] {
+            assert_ne!(
+                payload(variant),
+                base,
+                "{field} is not in the Register payload: a relay could rewrite it"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
