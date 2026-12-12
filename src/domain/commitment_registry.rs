@@ -115,6 +115,31 @@ impl DomainCommitmentRegistry {
         self.commitments.values().cloned().collect()
     }
 
+    /// Commitments accepted at or before `checkpoint_height`.
+    ///
+    /// A finality certificate for height `H` must not stand on a commitment
+    /// that only arrived after `H`: the checkpoint would be described as final
+    /// before the evidence that made it final existed, and its digest would
+    /// change afterwards. A row whose acceptance height is unknown (persisted
+    /// before the field existed) is kept: a missing record is not proof of
+    /// lateness.
+    #[must_use]
+    pub fn commitments_accepted_at_or_before(
+        &self,
+        checkpoint_height: u64,
+    ) -> Vec<DomainCommitment> {
+        self.commitments
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    self.accepted_at_height.get(*key),
+                    Some(&accepted) if accepted > checkpoint_height
+                )
+            })
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
     #[must_use]
     pub fn get(
         &self,
@@ -347,6 +372,18 @@ mod tests {
             echo_opening: None,
             delivered: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_commitment_accepted_after_the_checkpoint_cannot_finalise_it() {
+        let mut registry = DomainCommitmentRegistry::new();
+        registry
+            .insert_at_height(commitment(0, [1u8; 32]), 9)
+            .expect("late commitment stored");
+        assert!(registry.commitments_accepted_at_or_before(5).is_empty());
+        assert_eq!(registry.commitments_accepted_at_or_before(9).len(), 1);
+        // The registry still holds the row; only the view is filtered.
+        assert_eq!(registry.commitments_for_global_block().len(), 1);
     }
 
     #[test]
