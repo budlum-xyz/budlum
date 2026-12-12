@@ -620,6 +620,23 @@ impl OuroborosMithrilAdapter {
         &self.network
     }
 
+    /// Whether the pinned epoch table is a usable trust anchor: at least one
+    /// epoch, no epoch listed twice, and every epoch carrying a non-empty
+    /// signer set with a positive, non-overflowing total stake. One bad
+    /// epoch spoils the whole pin rather than being skipped, so a
+    /// half-malformed registration cannot pass as anchored.
+    fn epoch_table_is_well_formed(&self) -> bool {
+        if self.epochs.is_empty() {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.epochs.iter().all(|entry| {
+            seen.insert(entry.epoch)
+                && !entry.signers.is_empty()
+                && entry.total().is_ok_and(|total| total > 0)
+        })
+    }
+
     /// The pinned stake distribution for `epoch`.
     #[must_use]
     pub fn epoch_stake(&self, epoch: u64) -> Option<&EpochStake> {
@@ -667,6 +684,14 @@ impl OuroborosMithrilAdapter {
             return Err(AdapterError::UnsupportedEvidenceVersion {
                 version: evidence.evidence_version,
                 accepted: EVIDENCE_VERSION.to_string(),
+            });
+        }
+        // Refuse before decoding untrusted bytes when no usable stake table
+        // is pinned: there is nothing to certify against.
+        if !self.epoch_table_is_well_formed() {
+            return Err(AdapterError::Unavailable {
+                reason: "no well-formed Praos epoch stake table is pinned for this Cardano domain"
+                    .into(),
             });
         }
         if policy.min_depth > self.descriptor.required_depth {
@@ -893,7 +918,7 @@ impl ExternalFinalityAdapter for OuroborosMithrilAdapter {
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
-        self.epochs.iter().any(|e| !e.signers.is_empty())
+        self.epoch_table_is_well_formed()
     }
 
     fn verify(
@@ -1231,6 +1256,59 @@ mod tests {
         .build_adapter(NETWORK);
         assert!(!empty.has_pinned_trust_anchor());
         assert!(empty.verify(&evidence, &policy()).is_err());
+    }
+
+    /// A pin whose epoch table is partly malformed is not a trust anchor:
+    /// an epoch with no signers or an epoch listed twice spoils the whole
+    /// pin, and the adapter refuses as unavailable before decoding evidence.
+    #[test]
+    fn a_partly_malformed_epoch_table_is_not_a_trust_anchor() {
+        let evidence = golden_evidence();
+        let unpinned = OuroborosMithrilAdapter::new(NETWORK, CHAIN_ID);
+        assert!(!unpinned.has_pinned_trust_anchor());
+        assert!(matches!(
+            unpinned.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
+
+        let with_empty_epoch = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![
+                stake_distribution(EPOCH),
+                EpochStake {
+                    epoch: EPOCH + 1,
+                    signers: Vec::new(),
+                },
+            ],
+        }
+        .build_adapter(NETWORK);
+        assert!(!with_empty_epoch.has_pinned_trust_anchor());
+        assert!(matches!(
+            with_empty_epoch.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
+
+        let mut zero_stake = stake_distribution(EPOCH + 1);
+        for signer in &mut zero_stake.signers {
+            signer.stake = 0;
+        }
+        let with_zero_stake = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH), zero_stake],
+        }
+        .build_adapter(NETWORK);
+        assert!(!with_zero_stake.has_pinned_trust_anchor());
+
+        let duplicated = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH), stake_distribution(EPOCH)],
+        }
+        .build_adapter(NETWORK);
+        assert!(!duplicated.has_pinned_trust_anchor());
+        assert!(matches!(
+            duplicated.verify(&evidence, &policy()),
+            Err(AdapterError::Unavailable { .. })
+        ));
     }
 
     #[test]
