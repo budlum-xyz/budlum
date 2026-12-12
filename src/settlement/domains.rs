@@ -440,6 +440,69 @@ pub fn check_ingest_garden_domain_reservation(
     Ok(())
 }
 
+/// Put a freshly registered domain in front of the Sentry at once.
+///
+/// The Sentry is otherwise filled at block end
+/// (`AccountState::refresh_consensus_sentry`), but a domain registered by a
+/// transaction can reach a value door in that same block, where the circuit
+/// check would read "no record" as clear. The record seeded here carries the
+/// same family and the same conservative posture the block-end pass gives a
+/// domain nothing has been observed for, so that pass finds it and leaves it.
+/// A full Sentry is left to the block-end pass to report: a capacity limit
+/// never turns into a registration failure.
+fn seed_sentry_for_registered_domain(state: &mut AccountState, domain: &ConsensusDomain) {
+    use crate::cross_domain::external::sentry::{
+        ConsensusSentry, DomainQuantumPosture, SentryDomainPolicy, DEFAULT_MAX_RESTAKE_SHARE_PPM,
+    };
+    let key = ConsensusSentry::domain_key_for_id(domain.id);
+    if state.bridge_state.consensus_sentry.domain(&key).is_some() {
+        return;
+    }
+    let mut posture = match domain.kind {
+        ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,
+        _ => DomainQuantumPosture::ClassicalOnly,
+    };
+    let mut consensus_family = if domain.finality_adapter.is_empty() {
+        "consensus-domain".to_owned()
+    } else {
+        domain.finality_adapter.clone()
+    };
+    // A domain bound to an external intake record reads its posture from the
+    // backing that record carries, as the block-end pass does.
+    if domain.finality_adapter == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER {
+        use crate::cross_domain::external::spec::{AssumptionClass, SecurityBacking};
+        if let Some(reg) = state.settlement.external_intake.registry.domain(
+            &crate::cross_domain::external::DomainKey(domain.config_hash),
+        ) {
+            posture = match &reg.record.last_backing {
+                Some(SecurityBacking::Work { .. }) => DomainQuantumPosture::PurePostQuantum,
+                Some(SecurityBacking::Zk { system, .. })
+                    if system.assumption_class() == AssumptionClass::Hash =>
+                {
+                    DomainQuantumPosture::PurePostQuantum
+                }
+                _ => DomainQuantumPosture::ClassicalOnly,
+            };
+            if !reg.record.descriptor.name.is_empty() {
+                consensus_family = reg.record.descriptor.name.clone();
+            }
+        }
+    }
+    let _ = state.bridge_state.consensus_sentry.register_domain(
+        key,
+        SentryDomainPolicy {
+            consensus_family,
+            quantum_posture: posture,
+            max_finality_stall_secs: 3_600,
+            min_trusting_window_secs: 600,
+            max_reorg_blocks: 6,
+            max_consecutive_proof_failures: 3,
+            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            recovery_cooldown_secs: 3_600,
+        },
+    );
+}
+
 /// Register a consensus domain in the settlement registry.
 ///
 /// # Errors
@@ -2059,7 +2122,9 @@ pub fn execute_settlement_tx(
             // beside the other settlement bonds.
             state
                 .lock_external_bond(&ctx.sender, domain.operator_bond)
-                .map_err(SettlementTxError::Refused)
+                .map_err(SettlementTxError::Refused)?;
+            seed_sentry_for_registered_domain(state, domain);
+            Ok(())
         }
         SettlementTx::SubmitCommitment(payload) => {
             refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
@@ -3487,6 +3552,35 @@ mod tests {
             chain_id: Some(987),
         };
         assert!(validate_external_spec_chain(&domain, &spec).is_ok());
+    }
+
+    #[test]
+    fn a_registered_domain_is_in_front_of_the_sentry_in_the_same_block() {
+        use crate::cross_domain::external::sentry::{ConsensusSentry, DomainQuantumPosture};
+        let mut state = AccountState::new();
+        let domain = pow(43);
+        let operator = operator(&domain);
+        state.add_balance(&operator, MIN_DOMAIN_OPERATOR_BOND + FEE);
+        let key = ConsensusSentry::domain_key_for_id(43);
+        assert!(state.bridge_state.consensus_sentry.domain(&key).is_none());
+        execute_settlement_tx(
+            &mut state,
+            &ctx(operator),
+            &SettlementTx::RegisterDomain(Box::new(domain)),
+        )
+        .expect("register domain 43");
+        // No block end has run: the record is there already, so the value
+        // doors read a real circuit instead of none.
+        let watched = state
+            .bridge_state
+            .consensus_sentry
+            .domain(&key)
+            .expect("the registration seeds the sentry");
+        assert_eq!(
+            watched.policy.quantum_posture,
+            DomainQuantumPosture::PurePostQuantum
+        );
+        assert!(watched.circuit.accepts_settlement());
     }
 
     #[test]
