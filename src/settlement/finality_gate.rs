@@ -981,6 +981,44 @@ mod tests {
         );
     }
 
+    /// A frozen domain is the one state the certificate builder maps to
+    /// `Refuted`, so every door refuses it, whatever its commitment shows.
+    #[test]
+    fn a_frozen_domain_cannot_anchor_value() {
+        use crate::domain::plugin::default_domain;
+        use crate::domain::types::{ConsensusKind, DomainStatus};
+        use crate::settlement::registries::SettlementRegistries;
+
+        let mut regs = SettlementRegistries::new();
+        let mut dom = default_domain(78, ConsensusKind::PoS, 78, "pos", 0);
+        dom.last_committed_height = 3;
+        dom.last_committed_hash = [0x78; 32];
+        regs.domains.register(dom).expect("register");
+        assert_eq!(
+            regs.domains.get(78).map(|d| d.status),
+            Some(DomainStatus::Active)
+        );
+        regs.domains.get_mut(78).expect("domain").status = DomainStatus::Frozen;
+
+        for gate in [
+            ValueGate::BridgeMint,
+            ValueGate::BridgeUnlock,
+            ValueGate::RelayerIntentSettle,
+            ValueGate::AppBindingClaim,
+            ValueGate::ObjectLayerArrive,
+            ValueGate::UniversalPayment,
+        ] {
+            assert_eq!(
+                enforce_domain_not_refuted(&regs, 10, gate, 78),
+                Err(ValueGateRefusal::DomainRefuted {
+                    domain_id: 78,
+                    code: 1,
+                }),
+                "{gate:?} must refuse a frozen domain"
+            );
+        }
+    }
+
     #[test]
     fn evaluate_route_guarantee_refuses_weak_or_unslashable_target_domain() {
         let strong_source = FinalityGuarantee {
