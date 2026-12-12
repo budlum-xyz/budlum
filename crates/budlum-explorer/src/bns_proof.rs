@@ -160,6 +160,14 @@ pub fn evaluate(
         ));
         return evidence;
     }
+    if resolved.name.is_empty() || resolved.owner == [0u8; 32] {
+        evidence.push(Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the resolved record carries an empty name or zero owner address",
+        ));
+        return evidence;
+    }
 
     match proof {
         BnsInclusionProof::None => {
@@ -194,12 +202,26 @@ pub fn evaluate(
                 ));
                 return evidence;
             };
-            let mut seen_names = std::collections::BTreeSet::new();
-            if entries.iter().any(|e| !seen_names.insert(e.name.as_str())) {
+            // The on-chain registry iterates its names in ascending order, so
+            // a faithful registry is strictly ascending: no duplicate names,
+            // no reordering, and no entry without a name or an owner.
+            let ascending = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
+            if !ascending {
                 evidence.push(Claim::new(
                     "bns-resolution",
                     Strength::Refused,
-                    "the presented registry contains duplicate name entries and is ambiguous",
+                    "the presented registry has duplicate or unsorted name entries and is ambiguous",
+                ));
+                return evidence;
+            }
+            if entries
+                .iter()
+                .any(|e| e.name.is_empty() || e.owner == [0u8; 32])
+            {
+                evidence.push(Claim::new(
+                    "bns-resolution",
+                    Strength::Refused,
+                    "the presented registry holds an entry with an empty name or a zero owner",
                 ));
                 return evidence;
             }
@@ -731,5 +753,37 @@ mod tests {
         let dup = evaluate(&resolved(), &dup_proof, Some(dup_root), 10);
         assert_eq!(dup.weakest(), Strength::Refused);
         assert!(dup.badge().contains("duplicate"), "{}", dup.badge());
+    }
+
+    #[test]
+    fn evaluate_refuses_zero_owner_and_unsorted_or_duplicate_registry_entries() {
+        let mut zero_owner = resolved();
+        zero_owner.owner = [0u8; 32];
+        let ev_zero = evaluate(&zero_owner, &BnsInclusionProof::None, None, 5);
+        assert_eq!(
+            ev_zero.weakest(),
+            Strength::Refused,
+            "zero-owner BNS record must be refused"
+        );
+
+        let entry_a = RegistryEntry {
+            name: String::from("ayaz.bud"),
+            owner: [1u8; 32],
+            expires_at: 20,
+            content_id: resolved().content_id,
+            storage_root: None,
+        };
+        let dup_entries = vec![entry_a.clone(), entry_a];
+        let dup_root = partial_registry_root(100, &dup_entries);
+        let dup_proof = BnsInclusionProof::Registry {
+            base_cost: 100,
+            entries: dup_entries,
+        };
+        let ev_dup = evaluate(&resolved(), &dup_proof, Some(dup_root), 5);
+        assert_eq!(
+            ev_dup.weakest(),
+            Strength::Refused,
+            "duplicate/unsorted RegistryEntry list must be refused"
+        );
     }
 }
