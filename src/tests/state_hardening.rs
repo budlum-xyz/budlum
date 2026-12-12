@@ -109,7 +109,8 @@ fn v2_snapshot_from_bytes_verifies_digest_and_saves_atomically() {
 #[test]
 fn cross_shard_transfer_enforces_vesting_and_checked_cost() {
     let num_shards = 4;
-    let sender = Address::from([0u8; 32]);
+    // The zero address is refused as a sender; any other one will do.
+    let sender = Address::from([0xA0u8; 32]);
     let receiver = (1u8..=255)
         .map(|b| Address::from([b; 32]))
         .find(|cand| {
