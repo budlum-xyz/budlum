@@ -515,7 +515,7 @@ jobs:
       - name: Clippy (lib only - no test target to prop dead code up)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --lib -- -D warnings
-      - name: Clippy pedantic/nursery ratchet (izleme modu)
+      - name: Clippy pedantic/nursery ratchet (monitoring)
         if: always() && steps.rust.outcome == 'success'
         # Warning visibility + ratchet against count growth (baseline 191,
         # evidence .github/clippy-extra-baseline.txt). Driving to zero is gradual and deliberate.
@@ -724,12 +724,12 @@ jobs:
       # The gates crate is its own cargo workspace, so no root `--workspace` clippy
       # ever saw it, and the pedantic debt it carries is invisible: measured 2026-09-10
       # only after a build failure in it red six jobs' canaries at once. This step is
-      # monitoring, not enforcement - the same `izleme modu` shape the pedantic ratchet
+      # monitoring, not enforcement - the same monitoring shape the pedantic ratchet
       # uses in `budlum` - because making a lint surface visible and enforcing it in the
       # same commit is how a repo ends up reverting the visibility. The count is an
       # annotation, so the number survives a log host nobody can reach.
       - name: Clippy (gates workspace)
-        # Graduated from izleme modu (monitoring) on 2026-09-11: the step's own
+        # Graduated from monitoring on 2026-09-11: the step's own
         # surface annotation measured `0 warning/error headline line(s)` in the run
         # for aaf491e, three denied lints in dead_pub_api.rs fixed and nothing else
         # outstanding. It refuses now. Enforcing it is only safe because every step
@@ -1333,7 +1333,7 @@ jobs:
       - name: Clippy (pedantic, -D warnings)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/budlum-explorer/Cargo.toml --all-targets -- -D warnings
-      - name: budlum-explorer testleri
+      - name: budlum-explorer tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budlum-explorer/Cargo.toml
       - name: budlum-explorer own canaries

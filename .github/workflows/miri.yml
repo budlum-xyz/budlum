@@ -461,7 +461,7 @@ jobs:
             exit 1
           fi
 
-      - name: ASan + debug std (lib testleri)
+      - name: ASan + debug std (lib tests)
         run: |
           set -euo pipefail
           export RUSTFLAGS="-Zsanitizer=address -Cdebug-assertions=on -Copt-level=1"
