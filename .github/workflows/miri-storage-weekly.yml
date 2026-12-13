@@ -83,7 +83,10 @@ jobs:
             2>&1 | tee /tmp/miri-storage-list.txt
           mapfile -t tests < <(sed -n 's/: test$//p' /tmp/miri-storage-list.txt)
           total_listed=${#tests[@]}
-          if [ "$total_listed" -lt 100 ]; then
+          # The floor is one test per shard: the storage filter lists 62 tests
+          # since the retired storage shapes were removed (2026-12-13), under
+          # the old floor of 100, so every shard refused to start.
+          if [ "$total_listed" -lt "$shards" ]; then
             echo "::error::Miri storage test enumeration found only $total_listed tests; refusing to call a shard complete."
             exit 1
           fi
@@ -125,8 +128,10 @@ jobs:
             with_storage_refuses_unreadable_accounts
             pruning_witnesses_keeps_the_block_hash_and_happens_once
             ldf_certificate_storage_round_trips_and_refuses_another_height
-            # Reaches `zstd-safe` (`ZSTD_createCCtx`), which Miri cannot call.
+            # Reach `zstd-safe` (`ZSTD_createCCtx`), which Miri cannot call.
             paid_view_receipts_cap_per_payer_and_reap_stale_entries
+            bud_storage_get_content_blocks_paid_view_receipt_replay
+            bud_storage_get_placement_and_fetch_bundle_follow_replace_redirect
             # RPC server tests construct TLS/rcgen fixtures via C `aws-lc-sys`
             # (`EVP_PKEY_CTX_new_id`), libp2p node tests invoke OS socket FFI,
             # and codec vector harnesses call C `zstd-sys` (`ZSTD_createCStream`);
@@ -158,7 +163,7 @@ jobs:
             fi
           done
           total_pure=${#pure_tests[@]}
-          if [ "$total_pure" -lt 64 ]; then
+          if [ "$total_pure" -lt "$shards" ]; then
             echo "::error::Only $total_pure pure storage tests survived FFI filtering (from $total_listed listed)."
             exit 1
           fi
