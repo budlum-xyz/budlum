@@ -1416,7 +1416,9 @@ mod tests {
         let Ok(big_sha_spend) = serde_json::to_vec(&PlutusSpendInput {
             new_datum_int: None,
             redeemer_int: 0,
-            redeemer_bytes: vec![0x5A; 65_536],
+            // 256 SHA-256 blocks (3,072 gas, over the 2,000 of headroom
+            // below) in a JSON input that stays under the 64 KiB input cap.
+            redeemer_bytes: vec![0x5A; 16_384],
         }) else {
             panic!("big sha");
         };
