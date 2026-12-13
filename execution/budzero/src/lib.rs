@@ -653,6 +653,21 @@ impl ExecutionEnvironment for BudZeroWorker {
                 }
                 if !receipt.success {
                     let _ = host.checkpoint_rollback(call_cp);
+                    // A VM that stopped for gas ran out of the budget the
+                    // call left it (the limit less the universal call's
+                    // gas): that is out of gas, charged in full like every
+                    // other out-of-gas exit, not a revert. The VM reports
+                    // the trace cap with the same error; a run that reached
+                    // the cap stays a revert, since more gas would not help.
+                    let hit_trace_cap = usize::try_from(receipt.trace_len)
+                        .map_or(true, |rows| rows >= bud_vm::MAX_CONTRACT_TRACE_STEPS);
+                    if matches!(receipt.error, Some(bud_vm::VmError::OutOfGas)) && !hit_trace_cap {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::OutOfGas,
+                            output: Vec::new(),
+                            gas_used: call.gas_limit,
+                        });
+                    }
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: Vec::new(),
