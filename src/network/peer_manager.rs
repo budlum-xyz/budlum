@@ -73,7 +73,73 @@ fn charge_rate_overrun(score: &mut PeerScore, penalty: i32, authored_by_peer: bo
 }
 pub const MAX_MSG_BURST: f64 = 20.0;
 pub const MSG_REFILL_RATE: f64 = 5.0;
+
+/// One set of a peer's rate budgets: the general, vote, blob and
+/// aggregation-frame buckets.
+///
+/// A peer holds two sets. Messages it authored, and its own `/sync`
+/// requests, spend [`PeerScore::own`]; gossip it forwards for other peers
+/// spends [`PeerScore::relayed`]. Both bound what the peer costs this node.
+/// Kept apart, a relayed burst cannot spend the peer's own budget: with one
+/// shared set, an honest validator relaying the whole mesh to a node with one
+/// peer drained it, and its own sync requests and attestations then counted
+/// as its own overruns until it was banned and the node was cut off.
 #[derive(Debug, Clone)]
+struct TokenBuckets {
+    rate_tokens: f64,
+    rate_last_refill: Instant,
+    /// Last refill of the vote, blob and frame buckets. Separate from
+    /// `rate_last_refill`, which every general message resets.
+    aux_last_refill: Instant,
+    vote_tokens: f64,
+    blob_tokens: f64,
+    agg_frame_tokens: f64,
+}
+impl Default for TokenBuckets {
+    fn default() -> Self {
+        Self {
+            rate_tokens: MAX_MSG_BURST,
+            rate_last_refill: Instant::now(),
+            aux_last_refill: Instant::now(),
+            vote_tokens: 10.0,
+            blob_tokens: 5.0,
+            agg_frame_tokens: 10.0,
+        }
+    }
+}
+impl TokenBuckets {
+    /// Refill the vote, blob and frame buckets. The general bucket is
+    /// refilled by `consume_rate`, so its clock is not shared with these.
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.aux_last_refill).as_secs_f64();
+
+        self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
+
+        self.blob_tokens = (self.blob_tokens + elapsed * 0.5).min(10.0);
+
+        self.agg_frame_tokens = (self.agg_frame_tokens + elapsed * 2.0).min(20.0);
+
+        self.aux_last_refill = now;
+    }
+
+    /// Take one general token, refilling at `refill_rate` tokens a second
+    /// (the network profile's rate).
+    fn consume_rate(&mut self, refill_rate: f64) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.rate_last_refill).as_secs_f64();
+        self.rate_tokens = (self.rate_tokens + elapsed * refill_rate).min(MAX_MSG_BURST);
+        self.rate_last_refill = now;
+        if self.rate_tokens >= 1.0 {
+            self.rate_tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PeerScore {
     pub score: i32,
     pub banned_until: Option<Instant>,
@@ -88,14 +154,10 @@ pub struct PeerScore {
     /// this peer. Unlike `last_seen`, penalty and rate-limit paths never
     /// advance it, so non-banning faults cannot extend an idle inbound slot.
     pub last_valid_at: Option<Instant>,
-    pub rate_tokens: f64,
-    pub rate_last_refill: Instant,
-    /// Last refill of the vote and blob buckets. Separate from
-    /// `rate_last_refill`, which every inbound message resets.
-    pub aux_last_refill: Instant,
-    pub vote_tokens: f64,
-    pub blob_tokens: f64,
-    pub agg_frame_tokens: f64,
+    /// The budgets of what the peer sends on its own account.
+    own: TokenBuckets,
+    /// The budgets of gossip the peer forwards for others.
+    relayed: TokenBuckets,
     pub handshaked: bool,
     pub unanswered_sync_strikes: u32,
     /// Until when this peer is not asked for sync data. Only the choice of
@@ -105,30 +167,6 @@ pub struct PeerScore {
     /// How many times in a row the peer was set aside without delivering
     /// sync data in between; the next rest is that much longer.
     pub sync_rests: u32,
-}
-impl Default for PeerScore {
-    fn default() -> Self {
-        Self {
-            score: 0,
-            banned_until: None,
-            ban_expires_unix: None,
-            invalid_blocks: 0,
-            invalid_txs: 0,
-            valid_contributions: 0,
-            last_seen: None,
-            last_valid_at: None,
-            rate_tokens: MAX_MSG_BURST,
-            rate_last_refill: Instant::now(),
-            aux_last_refill: Instant::now(),
-            vote_tokens: 10.0,
-            blob_tokens: 5.0,
-            agg_frame_tokens: 10.0,
-            handshaked: false,
-            unanswered_sync_strikes: 0,
-            sync_rest_until: None,
-            sync_rests: 0,
-        }
-    }
 }
 impl PeerScore {
     #[must_use]
@@ -143,35 +181,13 @@ impl PeerScore {
             false
         }
     }
-    /// Refill the vote and blob buckets. The general bucket is refilled by
-    /// `consume_token_with_rate`, so its clock is not shared with these two.
-    pub fn refill_tokens(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.aux_last_refill).as_secs_f64();
-
-        self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
-
-        self.blob_tokens = (self.blob_tokens + elapsed * 0.5).min(10.0);
-
-        self.agg_frame_tokens = (self.agg_frame_tokens + elapsed * 2.0).min(20.0);
-
-        self.aux_last_refill = now;
-    }
-    pub fn consume_token(&mut self) -> bool {
-        self.consume_token_with_rate(MSG_REFILL_RATE)
-    }
-
-    /// Refill using an explicit tokens/sec rate (network profile).
-    pub fn consume_token_with_rate(&mut self, refill_rate: f64) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.rate_last_refill).as_secs_f64();
-        self.rate_tokens = (self.rate_tokens + elapsed * refill_rate).min(MAX_MSG_BURST);
-        self.rate_last_refill = now;
-        if self.rate_tokens >= 1.0 {
-            self.rate_tokens -= 1.0;
-            true
+    /// The budgets a message is counted in: the peer's own, or those of
+    /// gossip it relays.
+    fn buckets(&mut self, authored_by_peer: bool) -> &mut TokenBuckets {
+        if authored_by_peer {
+            &mut self.own
         } else {
-            false
+            &mut self.relayed
         }
     }
     #[must_use]
@@ -673,7 +689,7 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
-        if !score.consume_token_with_rate(refill) {
+        if !score.buckets(authored_by_peer).consume_rate(refill) {
             if charge_rate_overrun(score, RATE_LIMIT_PENALTY, authored_by_peer) {
                 self.ban_peer(peer_id);
             }
@@ -705,9 +721,10 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
-        score.refill_tokens();
-        if score.vote_tokens >= 1.0 {
-            score.vote_tokens -= 1.0;
+        let buckets = score.buckets(authored_by_peer);
+        buckets.refill();
+        if buckets.vote_tokens >= 1.0 {
+            buckets.vote_tokens -= 1.0;
             true
         } else {
             if charge_rate_overrun(score, -1, authored_by_peer) {
@@ -738,9 +755,10 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
-        score.refill_tokens();
-        if score.blob_tokens >= 1.0 {
-            score.blob_tokens -= 1.0;
+        let buckets = score.buckets(authored_by_peer);
+        buckets.refill();
+        if buckets.blob_tokens >= 1.0 {
+            buckets.blob_tokens -= 1.0;
             true
         } else {
             if charge_rate_overrun(score, -5, authored_by_peer) {
@@ -774,14 +792,15 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return false;
         };
-        score.refill_tokens();
+        let buckets = score.buckets(authored_by_peer);
+        buckets.refill();
         let capped_units = u32::try_from(objects.max(1)).unwrap_or(u32::MAX);
         let cost = (f64::from(capped_units) / 16.0).max(1.0);
         // Admit when accrued tokens cover `cost`, or allow a single large frame
         // when the peer holds at least its fresh 10-token burst while recording
         // the full unclamped cooldown debt (bounded to 128s at 2 tokens/s).
-        if score.agg_frame_tokens >= cost || score.agg_frame_tokens >= 10.0 {
-            score.agg_frame_tokens = (score.agg_frame_tokens - cost).max(-256.0);
+        if buckets.agg_frame_tokens >= cost || buckets.agg_frame_tokens >= 10.0 {
+            buckets.agg_frame_tokens = (buckets.agg_frame_tokens - cost).max(-256.0);
             true
         } else {
             if charge_rate_overrun(score, -5, authored_by_peer) {
@@ -1177,8 +1196,8 @@ mod tests {
             return;
         };
         if let Some(s) = manager.peers.get_mut(&peer) {
-            s.aux_last_refill = back;
-            s.rate_last_refill = back;
+            s.own.aux_last_refill = back;
+            s.own.rate_last_refill = back;
         }
         assert!(manager.check_rate_limit(&peer));
         assert!(manager.check_vote_rate_limit(&peer));
@@ -2288,25 +2307,35 @@ mod tests {
         pm.msg_refill_rate = 0.0;
         let validator = test_peer_id();
         // The validator relays the whole mesh to a node that has one peer:
-        // the shared bucket runs dry and the score sinks to the floor.
+        // the relayed buckets run dry and the score sinks to the floor.
         for _ in 0..500 {
             let _ = pm.check_rate_limit_from(&validator, false);
+            let _ = pm.check_vote_rate_limit_from(&validator, false);
             let _ = pm.check_blob_rate_limit_from(&validator, false);
+            let _ = pm.charge_agg_frame_from(&validator, false, 160);
             pm.report_slow_sync(&validator);
         }
         assert_eq!(pm.get_score(&validator), DEMOTION_FLOOR);
-        // Its own prevote, precommit and attestation then meet an empty
-        // bucket: dropped and charged, but not a ban.
+        assert!(!pm.check_rate_limit_from(&validator, false));
+        // Its own sync requests, votes, locks, attestations and frames are
+        // counted in its own budget, which the relayed burst never touched.
+        for _ in 0..MAX_MSG_BURST as usize {
+            assert!(pm.check_rate_limit_from(&validator, true));
+        }
+        for _ in 0..10 {
+            assert!(pm.check_vote_rate_limit_from(&validator, true));
+        }
+        for _ in 0..5 {
+            assert!(pm.check_blob_rate_limit_from(&validator, true));
+        }
+        assert!(pm.charge_agg_frame_from(&validator, true, 160));
+        assert!(!pm.is_banned(&validator));
+        assert_eq!(pm.get_score(&validator), DEMOTION_FLOOR);
+        // Its own budget spent, its own overrun is charged below the floor,
+        // and a relayed overrun never raises that score again.
         assert!(!pm.check_rate_limit_from(&validator, true));
-        assert!(!pm.check_rate_limit_from(&validator, true));
-        assert!(!pm.check_blob_rate_limit_from(&validator, true));
-        assert!(
-            !pm.is_banned(&validator),
-            "a few over-budget messages of its own must not ban a relaying validator"
-        );
         let lowered = pm.get_score(&validator);
         assert!(lowered < DEMOTION_FLOOR);
-        // A relayed overrun never raises a score its own overruns lowered.
         assert!(!pm.check_rate_limit_from(&validator, false));
         assert_eq!(pm.get_score(&validator), lowered);
         // A sustained flood of its own still bans it.
@@ -2314,6 +2343,37 @@ mod tests {
             let _ = pm.check_rate_limit_from(&validator, true);
         }
         assert!(pm.is_banned(&validator), "an authored flood must still ban");
+    }
+
+    #[test]
+    fn relayed_traffic_never_spends_the_budget_that_can_ban() {
+        // The rehearsal halt: the RPC node's only peer relayed every
+        // validator's attestations and locks, and then its own sync requests
+        // met the bucket that relaying had drained. Each counted as its own
+        // overrun, it was banned, and the RPC node's transactions never
+        // reached a producer. No amount of relayed traffic may make a peer's
+        // own messages over budget.
+        let mut pm = PeerManager::new();
+        pm.msg_refill_rate = 0.0;
+        let only_peer = test_peer_id();
+        for _ in 0..10_000 {
+            let _ = pm.check_rate_limit_from(&only_peer, false);
+            let _ = pm.check_blob_rate_limit_from(&only_peer, false);
+            let _ = pm.check_vote_rate_limit_from(&only_peer, false);
+        }
+        assert!(
+            pm.check_rate_limit(&only_peer),
+            "its own sync request is admitted"
+        );
+        assert!(
+            pm.check_blob_rate_limit(&only_peer),
+            "its own lock is admitted"
+        );
+        assert!(
+            pm.check_vote_rate_limit(&only_peer),
+            "its own vote is admitted"
+        );
+        assert!(!pm.is_banned(&only_peer));
     }
 
     #[test]
@@ -2441,7 +2501,7 @@ mod tests {
         // would already admit another 160-unit frame; without clamping, 30 tokens
         // of debt dropped to -18, so another frame must still be rejected.
         if let Some(score) = pm.peers.get_mut(&flooder) {
-            score.aux_last_refill = Instant::now()
+            score.own.aux_last_refill = Instant::now()
                 .checked_sub(Duration::from_secs(6))
                 .expect("6s back");
         }
@@ -2451,7 +2511,7 @@ mod tests {
         );
         // After 25 seconds (+50 tokens from -30 -> capped at 20), budget recovers.
         if let Some(score) = pm.peers.get_mut(&flooder) {
-            score.aux_last_refill = Instant::now()
+            score.own.aux_last_refill = Instant::now()
                 .checked_sub(Duration::from_secs(25))
                 .expect("25s back");
         }
