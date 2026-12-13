@@ -195,91 +195,144 @@ jobs:
           # where UB would actually hide - be inspected for the first time. The
           # skipped behaviour is still covered by the normal (non-Miri) test
           # run in CI; only the UB inspection of them is impossible.
-          set +e
-          timeout 2400 cargo +nightly-2026-07-19 miri test -p budlum-core --lib -- storage \
-            --skip startup_loads_consensus_state_from_storage \
-            --skip test_durable_commit_batch_and_recovery \
-            --skip a_commit_without_bridge_state_carries_the_live_snapshot_forward \
-            --skip corrupt_height_markers_are_reported_not_read_as_zero \
-            --skip backup_restore_roundtrip_is_integrity_checked_and_non_destructive \
-            --skip load_mempool_txs_drops_corrupt_entries_without_aborting_startup \
-            --skip content_store_roundtrip_and_rejects_wrong_cid \
-            --skip sled_open_with_retry_waits_for_lock_release \
-            --skip sled_open_with_retry_reports_persistent_contention \
-            --skip json_is_no_longer_accepted_where_only_bincode_is_written \
-            --skip removing_the_fallback_does_not_make_bincode_strict \
-            --skip a_corrupt_schema_version_refuses_to_boot \
-            --skip test_chaos_settlement_state_survives_storage_reload \
-            --skip storage_reload_skips_global_headers_with_broken_hash_chain \
-            --skip bridge_state_roots_round_trip_through_storage_after_lock \
-            --skip get_content_refuses_a_row_that_no_longer_hashes_to_its_key \
-            --skip snapshot_is_refused_while_a_commit_is_in_flight \
-            --skip corrupt_tx_index_row_is_an_error_not_a_miss \
-            --skip load_all_seen_blocks_skips_corrupt_records \
-            --skip repair_index_fails_on_gap \
-            --skip repair_index_ok_on_intact_chain \
-            --skip a_recommit_of_a_committed_height_needs_no_progress_marker \
-            --skip a_previous_hash_cycle_is_an_error_not_a_loop \
-            --skip a_record_under_the_wrong_hash_is_refused \
-            --skip delete_block_removes_its_tx_index_rows \
-            --skip check_integrity_accepts_a_pruned_prefix_but_not_a_gap \
-            --skip load_chain_reports_a_missing_indexed_parent \
-            --skip a_newer_schema_version_refuses_to_open \
-            --skip with_storage_refuses_unreadable_accounts \
-            --skip pruning_witnesses_keeps_the_block_hash_and_happens_once \
-            --skip ldf_certificate_storage_round_trips_and_refuses_another_height \
-            2>&1 | tee /tmp/miri-storage.txt
-          # BOUNDED WINDOW, and the bound is the point (see timeout-minutes).
-          # At 148 s/test the 646-test suite needs ~26.5 h, which is over four
-          # times the hard 6 h ceiling on a hosted job. Left unbounded the step
-          # does not fail - it gets the whole JOB cancelled, which is worse: it
-          # discards the crypto and bud-zero results that already passed and
-          # leaves no summary at all. Bounded, the job completes, reports how
-          # far the inspection actually got, and the shortfall is visible.
-          # Exit 124 is `timeout` hitting the cap: a measured partial, not a
-          # failure. Any other non-zero exit is still a real failure.
-          rc=${PIPESTATUS[0]}
-          set -e
-          # A Miri run that passes ZERO tests is indistinguishable from a Miri
-          # run that never executed one: both print a green step. So the number
-          # inspected is counted, printed, and floored - and with the window
-          # bounded it is also the honest coverage figure, not a formality.
-          # `grep -c` exits 1 when it matches nothing and >1 when it could not
-          # read the file at all; the second is a missing measurement, not a
-          # zero, so the two are kept apart.
-          set +e
-          n=$(grep -c '^test .* \.\.\. ok$' /tmp/miri-storage.txt)
-          grep_status=$?
-          total=$(sed -n 's/^running \([0-9]*\) tests$/\1/p' /tmp/miri-storage.txt | head -1)
-          set -e
-          if [ "$grep_status" -gt 1 ]; then
-            echo "::error::could not read /tmp/miri-storage.txt (grep exit $grep_status) - the Miri storage count is missing, not zero."
+          #
+          # One process per test (2026-12-13). The skip list above did not end
+          # the aborts: a new test reaching `zstd-safe` (`ZSTD_createCCtx`)
+          # aborted the whole binary four minutes in and the step reported
+          # nothing. Each selected test now runs in its own process, as in
+          # miri-storage-weekly.yml, so an FFI abort is charged to that test,
+          # recorded by name, and the window goes on. A test that fails for a
+          # reason Miri would also see natively (UB, an assertion, a panic)
+          # still fails the step. The named list stays so the window is not
+          # spent on tests already known to abort.
+          cargo +nightly-2026-07-19 test -p budlum-core --lib -- storage --list \
+            2>&1 | tee /tmp/miri-storage-list.txt
+          mapfile -t tests < <(sed -n 's/: test$//p' /tmp/miri-storage-list.txt)
+          total=${#tests[@]}
+          if [ "$total" -lt 1 ]; then
+            echo "::error::Miri storage enumeration found no tests; refusing to call the step complete."
             exit 1
           fi
+          ffi_skip=(
+            startup_loads_consensus_state_from_storage
+            test_durable_commit_batch_and_recovery
+            a_commit_without_bridge_state_carries_the_live_snapshot_forward
+            corrupt_height_markers_are_reported_not_read_as_zero
+            backup_restore_roundtrip_is_integrity_checked_and_non_destructive
+            load_mempool_txs_drops_corrupt_entries_without_aborting_startup
+            content_store_roundtrip_and_rejects_wrong_cid
+            sled_open_with_retry_waits_for_lock_release
+            sled_open_with_retry_reports_persistent_contention
+            json_is_no_longer_accepted_where_only_bincode_is_written
+            removing_the_fallback_does_not_make_bincode_strict
+            a_corrupt_schema_version_refuses_to_boot
+            test_chaos_settlement_state_survives_storage_reload
+            storage_reload_skips_global_headers_with_broken_hash_chain
+            bridge_state_roots_round_trip_through_storage_after_lock
+            get_content_refuses_a_row_that_no_longer_hashes_to_its_key
+            snapshot_is_refused_while_a_commit_is_in_flight
+            corrupt_tx_index_row_is_an_error_not_a_miss
+            load_all_seen_blocks_skips_corrupt_records
+            repair_index_fails_on_gap
+            repair_index_ok_on_intact_chain
+            a_recommit_of_a_committed_height_needs_no_progress_marker
+            a_previous_hash_cycle_is_an_error_not_a_loop
+            a_record_under_the_wrong_hash_is_refused
+            delete_block_removes_its_tx_index_rows
+            check_integrity_accepts_a_pruned_prefix_but_not_a_gap
+            load_chain_reports_a_missing_indexed_parent
+            a_newer_schema_version_refuses_to_open
+            with_storage_refuses_unreadable_accounts
+            pruning_witnesses_keeps_the_block_hash_and_happens_once
+            ldf_certificate_storage_round_trips_and_refuses_another_height
+            # Reach `zstd-safe` (`ZSTD_createCCtx`), which Miri cannot call.
+            bud_storage_get_content_blocks_paid_view_receipt_replay
+            bud_storage_get_placement_and_fetch_bundle_follow_replace_redirect
+            # TLS fixtures (`aws-lc-sys`), OS sockets and C `zstd-sys`, as in
+            # miri-storage-weekly.yml.
+            rpc::tests::
+            network::node::
+            test_bns_full_resolve_with_storage
+          )
+          selected=()
+          for name in "${tests[@]}"; do
+            keep=1
+            for forced in "${ffi_skip[@]}"; do
+              if [[ "$name" == *"$forced"* ]]; then
+                keep=0
+                break
+              fi
+            done
+            if [ "$keep" -eq 1 ]; then
+              selected+=("$name")
+            fi
+          done
+          echo "Miri storage: ${#selected[@]} of $total listed tests selected."
+
+          : > /tmp/miri-storage.txt
+          : > /tmp/miri-storage-ffi.txt
+          n=0
+          unrun=0
+          real_failures=0
+          reached=0
+          window=2400
+          deadline=$((SECONDS + window))
+          for name in "${selected[@]}"; do
+            left=$((deadline - SECONDS))
+            if [ "$left" -le 0 ]; then
+              break
+            fi
+            set +e
+            timeout "$left" cargo +nightly-2026-07-19 miri test -p budlum-core --lib -- \
+              --exact --test-threads=1 "$name" > /tmp/miri-storage-one.txt 2>&1
+            rc=$?
+            set -e
+            cat /tmp/miri-storage-one.txt >> /tmp/miri-storage.txt
+            if [ "$rc" -eq 124 ]; then
+              break
+            fi
+            reached=$((reached + 1))
+            if [ "$rc" -eq 0 ]; then
+              n=$((n + 1))
+            elif grep -q "unsupported operation" /tmp/miri-storage-one.txt; then
+              unrun=$((unrun + 1))
+              echo "cannot run under Miri (FFI): $name" | tee -a /tmp/miri-storage-ffi.txt
+            else
+              real_failures=$((real_failures + 1))
+              echo "::error::Miri storage: $name failed under Miri (exit $rc)."
+            fi
+          done
+          # BOUNDED WINDOW, and the bound is the point (see timeout-minutes).
+          # Left unbounded the step does not fail - it gets the whole JOB
+          # cancelled, which discards the crypto and bud-zero results that
+          # already passed and leaves no summary at all. Bounded, the job
+          # completes and reports how far the inspection actually got; the
+          # full sweep runs in miri-storage-weekly.yml.
           {
             echo "### Miri storage UB inspection"
             echo ""
             echo "| measured | value |"
             echo "| :-- | --: |"
-            echo "| tests inspected under Miri | ${n:-0} |"
-            echo "| tests in the suite | ${total:-unknown} |"
-            echo "| window | 2400 s |"
+            echo "| tests inspected under Miri | $n |"
+            echo "| tests Miri cannot run (FFI) | $unrun |"
+            echo "| tests reached in the window | $reached |"
+            echo "| tests selected | ${#selected[@]} |"
+            echo "| tests listed | $total |"
+            echo "| window | $window s |"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Miri storage: ${n:-0} of ${total:-unknown} tests inspected"
+          echo "Miri storage: $n passed, $unrun cannot run (FFI), $reached of ${#selected[@]} selected reached"
 
-          if [ "$rc" -eq 124 ]; then
-            # The expected outcome today, and it is reported as a shortfall
-            # rather than dressed up: at ~148 s/test the suite needs ~26.5 h
-            # against a 6 h hard ceiling. This is a NOTICE, not a silent pass -
-            # the number above is the coverage claim, and it is a partial one.
-            echo "::warning::Miri storage inspection hit its 2400 s window after ${n:-0} of ${total:-unknown} tests. This is a measured shortfall, not a clean run: the full suite needs roughly 26.5 h and a hosted job is capped at 6 h. Weekly sharded storage Miri now carries that full-cost sweep on schedule/workflow_dispatch."
-          elif [ "$rc" -ne 0 ]; then
-            echo "::error::Miri storage inspection failed with exit $rc - this is a real failure, not the time bound."
-            exit "$rc"
+          if [ "$real_failures" -gt 0 ]; then
+            echo "::error::Miri storage: $real_failures test(s) failed for a reason Miri would also see natively."
+            exit 1
           fi
-
-          if [ "${n:-0}" -lt 1 ]; then
-            echo "::error::Miri storage inspected ${n:-0} tests - a UB gate that inspects nothing is not a pass."
+          if [ "$reached" -lt "${#selected[@]}" ]; then
+            # A measured shortfall, reported rather than dressed up: the
+            # number above is the coverage claim, and it is a partial one.
+            echo "::warning::Miri storage inspection hit its $window s window after $reached of ${#selected[@]} selected tests. The weekly sharded workflow carries the full sweep."
+          fi
+          if [ "$n" -lt 1 ]; then
+            echo "::error::Miri storage inspected $n tests - a UB gate that inspects nothing is not a pass."
             exit 1
           fi
         env:
