@@ -1704,6 +1704,24 @@ impl Node {
         error.contains("no validator set recorded for epoch")
     }
 
+    /// A certificate bound to a validator set hash this node's snapshot no
+    /// longer (or not yet) carries.
+    ///
+    /// The epoch snapshot is re-recorded after every block, so a stake
+    /// change inside an epoch (a delegation, an unbond) moves the epoch's set
+    /// hash. An honest certificate for an earlier checkpoint of that epoch
+    /// then fails the binding check, and so does a certificate for a later
+    /// checkpoint on a node that has not applied the change yet. The
+    /// mismatch says which set this node holds, not what the peer did: the
+    /// testnet rehearsal measured an RPC node banning a validator after five
+    /// such answers to its own certificate requests, once a delegation had
+    /// landed mid-epoch. The check is a string compare that runs before any
+    /// pairing, so excusing it buys a peer no verification work. Such a
+    /// certificate is neither credited nor charged and opens no sync round.
+    fn finality_cert_names_a_validator_set_we_lack(error: &str) -> bool {
+        error.contains("Validator set hash mismatch")
+    }
+
     /// A certificate whose seat table this node cannot derive yet.
     ///
     /// The seat table of a checkpoint follows from the participation records
@@ -1916,6 +1934,11 @@ impl Node {
                     Err(e) if Self::finality_cert_missing_validator_set(&e) => {
                         warn!(
                             "Synced FinalityCert from {peer} names a validator epoch this node no longer retains; ignoring without sync credit"
+                        );
+                    }
+                    Err(e) if Self::finality_cert_names_a_validator_set_we_lack(&e) => {
+                        warn!(
+                            "Synced FinalityCert from {peer} is bound to a validator set this node does not hold (height={checkpoint_height}); ignoring without sync credit"
                         );
                     }
                     Err(e)
@@ -6650,6 +6673,11 @@ impl Node {
                                                         self.trigger_fork_sync(peer_id).await;
                                                     }
                                                     self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                } else if Self::finality_cert_names_a_validator_set_we_lack(&e) {
+                                                    warn!(
+                                                        "FinalityCert from {peer_id} is bound to a validator set this node does not hold (height={checkpoint_height}); ignoring"
+                                                    );
+                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 } else if Self::finality_cert_names_a_seat_table_we_lack(
                                                     &e,
                                                     self.chain.get_height().await,
@@ -9699,6 +9727,36 @@ mod finality_publish_tests {
                 |_| false,
             ),
             Some(ahead),
+        );
+    }
+
+    #[test]
+    fn a_validator_set_this_node_does_not_hold_is_not_charged_to_the_peer() {
+        assert!(super::Node::finality_cert_names_a_validator_set_we_lack(
+            "Validator set hash mismatch"
+        ));
+        for other in [
+            "Invalid aggregated BLS signature",
+            "Epoch mismatch",
+            "Certificate names seat table version 15, the verifier holds 0",
+            "Height 33 is not a valid checkpoint height",
+        ] {
+            assert!(!super::Node::finality_cert_names_a_validator_set_we_lack(
+                other
+            ));
+        }
+        // The text is the one both verifiers produce.
+        assert!(include_str!("../chain/finality.rs")
+            .contains("Err(\"Validator set hash mismatch\".into())"));
+        assert!(include_str!("../chain/blockchain.rs")
+            .contains("Err(\"Validator set hash mismatch\".into())"));
+        // Both doors of a certificate take the excuse before the charge.
+        let prod = production_source();
+        assert_eq!(
+            prod.matches("Self::finality_cert_names_a_validator_set_we_lack(")
+                .count(),
+            2,
+            "the gossip arm and the sync response both classify the refusal"
         );
     }
 
