@@ -1012,11 +1012,8 @@ impl LdfState {
             // wait for, but the block is no less unlocked.
             if block.height > 1 {
                 if self.locks_active() {
-                    let parent = parent.ok_or(E::MissingParent)?;
-                    let round =
-                        u32::try_from(block.slot.saturating_sub(parent.slot).saturating_sub(1))
-                            .unwrap_or(u32::MAX);
-                    lock::block_status(round, None, params).map_err(E::Lock)?;
+                    parent.ok_or(E::MissingParent)?;
+                    lock::block_status(block.round, None, params).map_err(E::Lock)?;
                 }
                 if !flags.has(F::PROVISIONAL) {
                     return Err(E::StatusFlags("a block without a lock is provisional"));
@@ -1169,8 +1166,7 @@ impl LdfState {
     }
 
     /// The header lock fields the next block carries on top of this state,
-    /// given the lock over its parent (if the producer holds one) and the
-    /// parent's slot.
+    /// given the lock over its parent (if the producer holds one).
     #[must_use]
     pub fn header_lock_fields(
         &self,
@@ -1388,7 +1384,7 @@ mod tests {
         fn view<'a>(
             l: &Lanes,
             height: u64,
-            slot: u64,
+            round: u32,
             lock: Option<&'a BlockLock>,
         ) -> BlockLockView<'a> {
             let sets = next(l, height);
@@ -1396,7 +1392,7 @@ mod tests {
             BlockLockView {
                 chain_id: DEV,
                 height,
-                slot,
+                round,
                 parent_lock_hash: f.parent_lock_hash,
                 ladder: f.ladder,
                 lane_flags: f.lane_flags,
@@ -1407,10 +1403,9 @@ mod tests {
             }
         }
 
-        fn parent(height: u64, slot: u64, commit: [u8; 32]) -> ParentView {
+        fn parent(height: u64, commit: [u8; 32]) -> ParentView {
             ParentView {
                 height,
-                slot,
                 proposal_commit: commit,
             }
         }
@@ -1419,10 +1414,10 @@ mod tests {
         fn a_block_carrying_its_parents_lock_is_locked_and_moves_the_ladder() {
             let mut l = lanes_with_seats();
             let lock = sign_lock(&mut l, 2, [0x22; 32]);
-            let v = view(&l, 3, 3, Some(&lock));
+            let v = view(&l, 3, 0, Some(&lock));
             assert!(v.lane_flags.has(F::LOCKED));
             let leader = lock.leader;
-            let status = apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))).unwrap();
+            let status = apply(&mut l, &v, Some(&parent(2, [0x22; 32]))).unwrap();
             assert_eq!(status, Some(LockStatus::Locked));
             assert_eq!(l.ldf.last_lock_hash(), lock.hash());
             assert_eq!(l.ldf.ladder, (lock.ladder_index, lock.ladder_value));
@@ -1435,23 +1430,23 @@ mod tests {
         fn a_lock_over_another_proposal_or_a_foreign_header_is_refused() {
             let mut l = lanes_with_seats();
             let lock = sign_lock(&mut l, 2, [0x22; 32]);
-            let v = view(&l, 3, 3, Some(&lock));
+            let v = view(&l, 3, 0, Some(&lock));
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(2, 2, [0x99; 32]))),
+                apply(&mut l, &v, Some(&parent(2, [0x99; 32]))),
                 Err(E::WrongSubject)
             );
             assert_eq!(apply(&mut l, &v, None), Err(E::MissingParent));
             let mut wrong_hash = v;
             wrong_hash.parent_lock_hash = [0; 32];
             assert_eq!(
-                apply(&mut l, &wrong_hash, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &wrong_hash, Some(&parent(2, [0x22; 32]))),
                 Err(E::HeaderMismatch("parent_lock_hash"))
             );
             let mut forged = lock.clone();
             forged.signature[0] ^= 1;
-            let v = view(&l, 3, 3, Some(&forged));
+            let v = view(&l, 3, 0, Some(&forged));
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &v, Some(&parent(2, [0x22; 32]))),
                 Err(E::Lock(LockError::BadSignature))
             );
             // Nothing was written by the refusals.
@@ -1468,14 +1463,14 @@ mod tests {
             assert_eq!(pruned.record_hash(), lock.hash());
             assert!(pruned.record_bytes() < 256);
 
-            let v = view(&signed, 3, 3, Some(&lock));
-            apply(&mut signed, &v, Some(&parent(2, 2, [0x22; 32]))).unwrap();
-            let vp = view(&replay, 3, 3, Some(&pruned));
+            let v = view(&signed, 3, 0, Some(&lock));
+            apply(&mut signed, &v, Some(&parent(2, [0x22; 32]))).unwrap();
+            let vp = view(&replay, 3, 0, Some(&pruned));
             assert_eq!(vp.parent_lock_hash, v.parent_lock_hash);
             assert_eq!(vp.ladder, v.ladder);
             assert_eq!(vp.lane_flags, v.lane_flags);
             assert_eq!(
-                apply(&mut replay, &vp, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut replay, &vp, Some(&parent(2, [0x22; 32]))),
                 Ok(Some(LockStatus::Locked))
             );
             assert_eq!(replay.ldf.last_lock_hash(), signed.ldf.last_lock_hash());
@@ -1502,7 +1497,7 @@ mod tests {
                 Err(E::Lock(LockError::BadSignature))
             );
             // A kept hash other than the header's is refused.
-            let header = view(&l, 3, 3, Some(&pruned));
+            let header = view(&l, 3, 0, Some(&pruned));
             let mut forged = pruned.clone();
             forged.pruned = pruned
                 .pruned
@@ -1513,7 +1508,7 @@ mod tests {
             let mut v = header;
             v.parent_lock = Some(&forged);
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &v, Some(&parent(2, [0x22; 32]))),
                 Err(E::HeaderMismatch("parent_lock_hash"))
             );
             // A leader the lock order does not rank is refused.
@@ -1521,28 +1516,28 @@ mod tests {
             stranger.leader = [0xee; 32];
             let mut v = header;
             v.parent_lock = Some(&stranger);
-            assert!(apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))).is_err());
+            assert!(apply(&mut l, &v, Some(&parent(2, [0x22; 32]))).is_err());
             assert_eq!(l.ldf.last_lock_hash(), [0; 32]);
         }
 
         #[test]
         fn a_block_without_a_lock_is_provisional_only_from_the_minimum_round() {
             let mut l = lanes_with_seats();
-            let early = view(&l, 3, 3, None);
+            let early = view(&l, 3, 0, None);
             assert!(early.lane_flags.has(F::PROVISIONAL));
             assert_eq!(
-                apply(&mut l, &early, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &early, Some(&parent(2, [0x22; 32]))),
                 Err(E::Lock(LockError::MissingLock { round: 0 }))
             );
-            let late = view(&l, 3, 5, None);
+            let late = view(&l, 3, 2, None);
             assert_eq!(
-                apply(&mut l, &late, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &late, Some(&parent(2, [0x22; 32]))),
                 Ok(Some(LockStatus::Provisional))
             );
             let mut unflagged = late;
             unflagged.lane_flags = F(0);
             assert!(matches!(
-                apply(&mut l, &unflagged, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &unflagged, Some(&parent(2, [0x22; 32]))),
                 Err(E::StatusFlags(_))
             ));
         }
@@ -1551,22 +1546,22 @@ mod tests {
         fn a_lock_after_a_provisional_run_carries_the_catch_up_flag() {
             let mut l = lanes_with_seats();
             let first = sign_lock(&mut l, 2, [0x22; 32]);
-            let v = view(&l, 3, 3, Some(&first));
-            apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))).unwrap();
+            let v = view(&l, 3, 0, Some(&first));
+            apply(&mut l, &v, Some(&parent(2, [0x22; 32]))).unwrap();
             // Block 4 is provisional; block 5 carries the lock over block 4.
-            let v4 = view(&l, 4, 6, None);
-            apply(&mut l, &v4, Some(&parent(3, 3, [0x33; 32]))).unwrap();
+            let v4 = view(&l, 4, 2, None);
+            apply(&mut l, &v4, Some(&parent(3, [0x33; 32]))).unwrap();
             let lock4 = sign_lock(&mut l, 4, [0x44; 32]);
-            let v5 = view(&l, 5, 7, Some(&lock4));
+            let v5 = view(&l, 5, 0, Some(&lock4));
             assert!(v5.lane_flags.has(F::CATCH_UP));
             let mut without = v5;
             without.lane_flags = F(F::LOCKED);
             assert_eq!(
-                apply(&mut l, &without, Some(&parent(4, 6, [0x44; 32]))),
+                apply(&mut l, &without, Some(&parent(4, [0x44; 32]))),
                 Err(E::StatusFlags("catch-up flag"))
             );
             assert_eq!(
-                apply(&mut l, &v5, Some(&parent(4, 6, [0x44; 32]))),
+                apply(&mut l, &v5, Some(&parent(4, [0x44; 32]))),
                 Ok(Some(LockStatus::Locked))
             );
         }
@@ -1574,27 +1569,27 @@ mod tests {
         #[test]
         fn flags_echo_and_next_sets_follow_the_height() {
             let mut l = lanes_with_seats();
-            let mut v = view(&l, 4, 6, None);
+            let mut v = view(&l, 4, 2, None);
             assert!(v.lane_flags.has(F::CHECKPOINT));
             v.lane_flags = F(F::PROVISIONAL);
             assert!(matches!(
-                apply(&mut l, &v, Some(&parent(3, 3, [1; 32]))),
+                apply(&mut l, &v, Some(&parent(3, [1; 32]))),
                 Err(E::PositionalFlags { .. })
             ));
-            let mut v = view(&l, 4, 6, None);
+            let mut v = view(&l, 4, 2, None);
             v.lane_flags = F(v.lane_flags.0 | 0x80);
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(3, 3, [1; 32]))),
+                apply(&mut l, &v, Some(&parent(3, [1; 32]))),
                 Err(E::UnknownFlags(0x80))
             );
-            let mut v = view(&l, 4, 6, None);
+            let mut v = view(&l, 4, 2, None);
             v.hub_echo = Some([1; 32]);
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(3, 3, [1; 32]))),
+                apply(&mut l, &v, Some(&parent(3, [1; 32]))),
                 Err(E::HubEchoOnHub)
             );
             // Height 8 is the last checkpoint of the devnet epoch.
-            let v8 = view(&l, 8, 10, None);
+            let v8 = view(&l, 8, 2, None);
             assert!(v8.lane_flags.has(F::EPOCH_LAST));
             // The next committee is drawn from the epoch seed, so the header
             // commits the prospective sets, not the current ones.
@@ -1605,17 +1600,17 @@ mod tests {
             let mut missing = v8;
             missing.next_lane_set_root = None;
             assert_eq!(
-                apply(&mut l, &missing, Some(&parent(7, 7, [1; 32]))),
+                apply(&mut l, &missing, Some(&parent(7, [1; 32]))),
                 Err(E::NextSets)
             );
-            let mut off_epoch = view(&l, 6, 9, None);
+            let mut off_epoch = view(&l, 6, 3, None);
             off_epoch.next_lane_set_root = Some([1; 32]);
             assert_eq!(
-                apply(&mut l, &off_epoch, Some(&parent(5, 5, [1; 32]))),
+                apply(&mut l, &off_epoch, Some(&parent(5, [1; 32]))),
                 Err(E::NextSets)
             );
             assert_eq!(
-                apply(&mut l, &v8, Some(&parent(7, 7, [1; 32]))),
+                apply(&mut l, &v8, Some(&parent(7, [1; 32]))),
                 Ok(Some(LockStatus::Provisional))
             );
         }
@@ -1627,7 +1622,7 @@ mod tests {
             // next epoch installs it without waiting for finality.
             let mut l = lanes_with_seats();
             l.ldf = LdfState::default();
-            let v8 = view(&l, 8, 8, None);
+            let v8 = view(&l, 8, 0, None);
             assert!(v8.next_lane_set_root.is_some());
             apply(&mut l, &v8, None).unwrap();
             assert!(l.ldf.pending_sets.is_some());
@@ -1661,16 +1656,16 @@ mod tests {
             let lock = sign_lock(&mut l, 2, [0x22; 32]);
             l.ldf.committee_seats.clear();
             assert!(!l.ldf.locks_active());
-            let mut v = view(&l, 3, 3, Some(&lock));
+            let mut v = view(&l, 3, 0, Some(&lock));
             v.lane_flags = F(F::LOCKED);
             assert_eq!(
-                apply(&mut l, &v, Some(&parent(2, 2, [0x22; 32]))),
+                apply(&mut l, &v, Some(&parent(2, [0x22; 32]))),
                 Err(E::LocksInactive)
             );
             // No lane B member can lock, so the block is provisional - and
             // a producer that leaves the flag off is refused: an unlocked
             // block never passes as a locked one.
-            let plain = view(&l, 3, 3, None);
+            let plain = view(&l, 3, 0, None);
             assert_eq!(plain.lane_flags, F(F::PROVISIONAL));
             assert_eq!(
                 apply(&mut l, &plain, None),

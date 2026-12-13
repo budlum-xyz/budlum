@@ -30,6 +30,20 @@ const MEMBER: [u8; 32] = [0xB7; 32];
 /// every committee seat. `leader` gives the engine the member's lane B key
 /// and HCLE chain.
 fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
+    chain_as(keys, if leader { Role::Leader } else { Role::Follower })
+}
+
+/// What the node's engine holds.
+enum Role {
+    /// The validator keys and the work-lane member's lane B key.
+    Leader,
+    /// The validator keys only: it produces, but no lane B member locks.
+    ProducerOnly,
+    /// No key at all.
+    Follower,
+}
+
+fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
     let pubkey = Address::from(keys.sig_key.public_key_bytes());
     let signer = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
     let lane_key = signer.key();
@@ -38,12 +52,14 @@ fn chain(keys: &ValidatorKeys, leader: bool) -> (Blockchain, Address) {
     // The validator leads its lane A slots with the HCLE chain of its keys,
     // registered at genesis so that it is active from the first block.
     let slot_chain = || keys.hcle_chain(DEV).expect("the validator's HCLE chain");
-    let engine = if leader {
-        PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
+    let engine = match role {
+        Role::Leader => PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
             .with_lane_b_signer(MEMBER, signer, hcle)
-            .with_hcle_chain(slot_chain())
-    } else {
-        PoSEngine::new(PoSConfig::default(), None)
+            .with_hcle_chain(slot_chain()),
+        Role::ProducerOnly => {
+            PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chain(slot_chain())
+        }
+        Role::Follower => PoSEngine::new(PoSConfig::default(), None),
     };
     let mut blockchain = Blockchain::new(Arc::new(engine), None, DEV, None);
     blockchain
@@ -140,6 +156,68 @@ fn a_lock_leader_locks_the_tip_and_a_follower_accepts_the_locked_chain() {
         follower.state.settlement.ldf.last_lock_hash(),
         leader.state.settlement.ldf.last_lock_hash()
     );
+}
+
+/// No lane B member locks the tip (in the compose rehearsal the only lock
+/// leader had locked the losing sibling of a fork and would not lock a
+/// second proposal at that height). The producer waits out the rounds the
+/// lock leaders get, then claims a later leader round and goes on with a
+/// provisional block that a follower accepts. Before, the round was read from
+/// the slot distance to the parent, which is always one on the PoS chain, so
+/// no unlocked block ever qualified and the chain stopped.
+#[test]
+fn without_a_lock_over_the_parent_the_chain_goes_on_provisionally() {
+    use crate::consensus::{MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS};
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut producer_chain, producer) = chain_as(&keys, Role::ProducerOnly);
+    let (mut follower, _) = chain(&keys, false);
+    assert!(producer_chain.state.settlement.ldf.locks_active());
+
+    // Height 1 never needs a lock.
+    let first = producer_chain.produce_block(producer).expect("block 1");
+    follower.validate_and_add_block(first).unwrap();
+    let adopted = std::time::Instant::now();
+
+    // Nothing locks block 1: no block before the provisional round.
+    assert!(producer_chain.produce_block(producer).is_none());
+
+    let min_round = LdfParams::for_chain(DEV).provisional_min_round;
+    let wait = MIN_BLOCK_INTERVAL_MS + ROUND_TIMEOUT_MS * u128::from(min_round);
+    let deadline = adopted + std::time::Duration::from_secs(30);
+    let second = loop {
+        if let Some(block) = producer_chain.produce_block(producer) {
+            break block;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the chain stopped without a lock over its parent"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    assert!(adopted.elapsed().as_millis() >= wait);
+    assert!(second.parent_lock.is_none());
+    assert!(second.lane_flags.has(LaneFlags::PROVISIONAL));
+    assert!(
+        second.nonce >= u64::from(min_round),
+        "round {}",
+        second.nonce
+    );
+    follower
+        .validate_and_add_block(second.clone())
+        .unwrap_or_else(|e| panic!("follower refused the provisional block: {e}"));
+
+    // A round below the minimum is refused without a lock, so a producer
+    // cannot skip the lock leaders' rounds by claiming an early one.
+    let (mut fresh, _) = chain(&keys, false);
+    fresh
+        .validate_and_add_block(producer_chain.chain[1].clone())
+        .unwrap();
+    let mut early = second;
+    early.nonce = 0;
+    early.proposal_commit = early.proposal_commitment();
+    early.sign(&keys.sig_key);
+    let refused = fresh.validate_and_add_block(early).unwrap_err();
+    assert!(refused.contains("MissingLock { round: 0 }"), "{refused}");
 }
 
 #[test]
