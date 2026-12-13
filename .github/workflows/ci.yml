@@ -1871,10 +1871,14 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Covers all active fuzz targets including consensus, relayer, and zk.
     # Long runs are handled by fuzz-nightly.yml (schedule, 4h/target, corpus cache).
-    # Quick: 60s/target (10 targets x 60s ~ 10min + build; timeout-minutes 60).
-    name: Fuzz Quick (60s x 12 targets)
+    # Quick: 60 s per target. The build cache is cold on every run ("No cache
+    # found"): in the passing runs the first target's build took about 23
+    # minutes and the whole job 36 to 43, and one run hit the old 60 minute
+    # limit before it finished. 90 minutes leaves room for a slow runner
+    # without hiding a hang.
+    name: Fuzz Quick (60s x 13 targets)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1896,12 +1900,12 @@ jobs:
       # an empty corpus, so the same 60 seconds re-explores the same shallow
       # surface each time and the gate never gets deeper. `fuzz-nightly.yml`
       # already caches per target; this is the same pattern for the quick set,
-      # in one entry because the quick job runs all nine in a single job.
+      # in one entry because the quick job runs every target in a single job.
       #
       # `restore-keys` is the part that matters: the exact key contains the
       # run id and will never hit, so the prefix match is what pulls the most
       # recent corpus forward.
-      - name: Corpus cache (rolling, nine targets together)
+      - name: Corpus cache (rolling, all quick targets together)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
