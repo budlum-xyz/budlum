@@ -201,7 +201,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
+          # The digest test lives in the library, so `--lib` reuses the binary
+          # the step above built. Without it cargo built every integration
+          # target in release as well; on macOS that second build took 81
+          # minutes and, on a slower runner, pushed the job past its limit.
+          cargo test --release --lib -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
           grep -E "^CONSENSUS_DIGEST=[0-9a-f]{64}$" digest-${{ matrix.os }}.txt \
             | tail -1 | cut -d= -f2 > digest-${{ matrix.os }}.hex
           test -s digest-${{ matrix.os }}.hex
