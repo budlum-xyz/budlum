@@ -178,14 +178,14 @@ jobs:
           # layout can be silently wrong (the first attempt missed the extra
           # `::tests::` inline module on the storage_economics cases, so that
           # test was never skipped and the step aborted on it anyway). Each of
-          # the 37 names was checked to resolve to exactly one `fn` in src/.
+          # the 31 names was checked to resolve to exactly one `fn` in src/.
           # The list grew on 2026-10-20: the PR run aborted at
           # `a_failed_persist_propagates_out_of_the_accounting_paths` with the
           # same `getrlimit` error, and scanning the filtered set for the same
           # `Storage::new` shape found the rest before Miri could abort on
           # them one run at a time.
           #
-          # Skipping the 37 FFI-bound tests lets the rest of the storage module
+          # Skipping the 31 FFI-bound tests lets the rest of the storage module
           # - the pure serialization, hashing and state-machine logic, which is
           # where UB would actually hide - be inspected for the first time. The
           # skipped behaviour is still covered by the normal (non-Miri) test
@@ -193,8 +193,6 @@ jobs:
           set +e
           timeout 2400 cargo +nightly-2026-07-19 miri test -p budlum-core --lib -- storage \
             --skip startup_loads_consensus_state_from_storage \
-            --skip test_storage_maintenance_fail_closed_regression \
-            --skip storage_economics_state_persists_across_restart \
             --skip test_durable_commit_batch_and_recovery \
             --skip a_commit_without_bridge_state_carries_the_live_snapshot_forward \
             --skip corrupt_height_markers_are_reported_not_read_as_zero \
@@ -207,13 +205,8 @@ jobs:
             --skip removing_the_fallback_does_not_make_bincode_strict \
             --skip a_corrupt_schema_version_refuses_to_boot \
             --skip test_chaos_settlement_state_survives_storage_reload \
-            --skip multi_consensus_settlement_state_round_trips_through_storage \
-            --skip storage_reload_skips_malformed_consensus_domains \
-            --skip storage_reload_skips_commitments_for_unknown_or_mismatched_domains \
             --skip storage_reload_skips_global_headers_with_broken_hash_chain \
             --skip bridge_state_roots_round_trip_through_storage_after_lock \
-            --skip a_failed_persist_propagates_out_of_the_accounting_paths \
-            --skip storage_registry_row_needs_its_version_tag \
             --skip get_content_refuses_a_row_that_no_longer_hashes_to_its_key \
             --skip snapshot_is_refused_while_a_commit_is_in_flight \
             --skip corrupt_tx_index_row_is_an_error_not_a_miss \
@@ -228,12 +221,8 @@ jobs:
             --skip load_chain_reports_a_missing_indexed_parent \
             --skip a_newer_schema_version_refuses_to_open \
             --skip with_storage_refuses_unreadable_accounts \
-            --skip nft_burn_prunes_matching_storage_manifest_on_produce \
-            --skip a_storage_registry_row_from_before_the_tag_still_loads \
             --skip pruning_witnesses_keeps_the_block_hash_and_happens_once \
             --skip ldf_certificate_storage_round_trips_and_refuses_another_height \
-            --skip corrupted_local_bytes_are_refused \
-            --skip honest_local_bytes_are_returned \
             2>&1 | tee /tmp/miri-storage.txt
           # BOUNDED WINDOW, and the bound is the point (see timeout-minutes).
           # At 148 s/test the 646-test suite needs ~26.5 h, which is over four
