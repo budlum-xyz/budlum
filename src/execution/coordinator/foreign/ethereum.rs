@@ -1,9 +1,9 @@
 //! Ethereum foreign transaction envelope decoding and secp256k1 recovery.
 //!
-//! Implements section 8.6.2 (`Foreign::Ethereum`):
+//! Implements `Foreign::Ethereum`:
 //! - Canonical RLP decoding (`cross_domain::evm::rlp`).
 //! - EIP-155 chain ID `45261` strictly required across types `0`, `1`, `2`, `4`.
-//! - Type `3` (EIP-4844 blob transactions) explicitly refused (section 8.15).
+//! - Type `3` (EIP-4844 blob transactions) explicitly refused.
 //! - Low-`s` (EIP-2) secp256k1 sender recovery (`crypto::secp256k1_recover`).
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
@@ -13,7 +13,7 @@ use crate::crypto::secp256k1_recover::recover_address;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
-/// Canonical Budlum EVM chain identifier (section 8.6.2).
+/// Canonical Budlum EVM chain identifier.
 pub const BUDLUM_EVM_CHAIN_ID: u64 = 45_261;
 
 /// EIP-2930 / EIP-1559 access list entry.

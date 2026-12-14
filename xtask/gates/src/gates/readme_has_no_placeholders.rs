@@ -2,7 +2,7 @@
 //!
 //! # What this protects
 //!
-//! The directive writes each README as a target text with `{{...}}` slots for
+//! A README may be drafted as a target text with `{{...}}` slots for
 //! numbers only a CI run or a rehearsal can produce: the test count, a gas
 //! figure, a measured throughput. Until the slot is filled the README says "we
 //! do not know" in a shape that reads like a value, and a reader who sees

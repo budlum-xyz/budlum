@@ -228,7 +228,7 @@ impl StorageStatus {
         self.bud_available() >= 1_073_741_824 // 1 GB
     }
 
-    /// Convenience: R-34 threshold (2 GiB free) below which mobile custody releases shares.
+    /// Convenience: threshold (2 GiB free) below which mobile custody releases shares.
     #[must_use]
     pub const fn must_release_shares(&self) -> bool {
         self.available_bytes < MOBILE_LOW_SPACE_RELEASE_BYTES
@@ -241,7 +241,7 @@ pub const ANDROID_15_DATASYNC_LIMIT_MINUTES_PER_24H: u32 = 360;
 /// Convenience: `WorkManager` unmetered fallback period when foreground service stops.
 pub const MOBILE_WORKMANAGER_PERIOD_MINUTES: u32 = 15;
 
-/// Convenience: free-space floor (2 GiB, R-34) triggering `ReleaseShares`.
+/// Convenience: free-space floor (2 GiB) triggering `ReleaseShares`.
 pub const MOBILE_LOW_SPACE_RELEASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Convenience: Android foreground service type modeled for mobile validator duty.
@@ -271,7 +271,7 @@ impl AndroidForegroundKind {
     }
 }
 
-/// Convenience: platform-aware mobile validator policy (R-33, R-34, R-35).
+/// Convenience: platform-aware mobile validator policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileValidatorRuntimePolicy {
     pub wifi_only: bool,
@@ -290,7 +290,7 @@ impl Default for MobileValidatorRuntimePolicy {
 }
 
 impl MobileValidatorRuntimePolicy {
-    /// Convenience: R-35 invariant - thermal pause is non-disablable in every policy.
+    /// Convenience: thermal pause is non-disablable in every policy.
     #[must_use]
     pub const fn thermal_pause_enabled(&self) -> bool {
         true
@@ -987,8 +987,11 @@ mod peer_budget_tests {
     #[test]
     fn android_15_datasync_rejected_for_24h_validator_duty() {
         let default_policy = MobileValidatorRuntimePolicy::default();
-        assert!(default_policy.wifi_only, "R-33 default must be Wi-Fi only");
-        assert!(default_policy.thermal_pause_enabled(), "R-35 thermal pause");
+        assert!(default_policy.wifi_only, "default must be Wi-Fi only");
+        assert!(
+            default_policy.thermal_pause_enabled(),
+            "thermal pause must stay enabled"
+        );
         assert!(default_policy.validate().is_ok());
 
         let datasync_policy = MobileValidatorRuntimePolicy {

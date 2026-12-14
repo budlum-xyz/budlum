@@ -1,7 +1,7 @@
 //! Lazy repair scheduling and Instant Duty Handover for B.U.D. segments.
 //!
 //! A segment enters repair when lost shares reach at least `max(1, floor(f / 2))`
-//! (`BudRegistry::repairs_due`). Only Full validators take repair tasks (`V-2`
+//! (`BudRegistry::repairs_due`). Only Full validators take repair tasks (the
 //! / storage class rule: Mobile validators hold shares and answer audits, never
 //! decode/re-encode whole segments). If the assigned Full validator does not
 //! land `RecordRepair` within [`REPAIR_TASK_HANDOVER_BLOCKS`] (20 blocks), the

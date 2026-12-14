@@ -312,8 +312,8 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     // WebSocket subscriptions: read-only feeds (src/rpc/subscriptions.rs).
     row("bud_subscribe", Public, Read),
     row("bud_unsubscribe", Public, Read),
-    // The Ethereum JSON-RPC compatibility gateway . Section 8.11.2
-    // names the methods; `src/rpc/compat/ethereum/opening.rs` says what each one
+    // The Ethereum JSON-RPC compatibility gateway.
+    // `src/rpc/compat/ethereum/opening.rs` says what each one
     // answers. A row here is a read of chain state or a refusal that names the
     // Budlum door, so nothing in this namespace changes consensus state.
     row("web3_clientVersion", Public, Read),
@@ -354,7 +354,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("eth_accounts", Public, Read),
     row("debug_traceTransaction", Operator, Refused),
     row("debug_traceCall", Operator, Refused),
-    // Section 8.10.6: the Budlum state root is not an MPT root, so the MPT
+    // The Budlum state root is not an MPT root, so the MPT
     // proof method answers `-32601` for good at the opening layer.
     row("eth_getProof", Public, Refused),
     // Solana compatibility: four chain reads, one bounded slot feed, generated
@@ -985,7 +985,7 @@ mod tests {
             .collect()
     }
 
-    /// . Every row of the table has a test that answers it and a test
+    /// Every row of the table has a test that answers it and a test
     /// that refuses it, except a `Refused` row, which has no success answer to
     /// give. The gaps this delivery cannot close are recorded in the baseline
     /// file, and that file is a ratchet in the same shape as the concept-name

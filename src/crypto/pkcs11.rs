@@ -12,8 +12,8 @@ const BLS_DATA_LABEL: &str = DEFAULT_BLS_KEY_LABEL;
 /// HSM belongs to the public key that was read.
 const ED25519_BINDING_TEST_MESSAGE: &[u8] = b"BUDLUM_PKCS11_ED25519_BINDING_V1";
 
-/// A post-quantum signing key that lives in an HSM and never leaves it
-///. Operator keys that must stay in a token sit on this trait; the
+/// A post-quantum signing key that lives in an HSM and never leaves it.
+/// Operator keys that must stay in a token sit on this trait; the
 /// PKCS#11 3.2 implementation is `Pkcs11PqKey`.
 pub trait HsmPqKey: Send + Sync {
     /// The raw public key of the token object (ML-DSA-87 or
@@ -324,7 +324,7 @@ impl Pkcs11Signer {
     /// Returns an error if the operation fails.
     pub fn verify_consensus_key_bindings(&self) -> Result<(), CryptoError> {
         const BINDING_MSG: &[u8] = b"BUDLUM_HSM_CONSENSUS_KEY_BINDING_V1";
-        // , the second half: a vendor mechanism signs through whichever
+        // The second half: a vendor mechanism signs through whichever
         // object carries the label the signer names. When the operator set a
         // key label and the mechanism is configured, the two must be the same
         // binding or the startup test below would prove a pairing between the

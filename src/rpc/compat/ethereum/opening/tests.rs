@@ -2,9 +2,9 @@
 mod ethereum_compat_tests {
     use crate::rpc::compat::ethereum::opening::{proof_is_not_an_mpt_proof, row, Answer, METHODS};
 
-    /// Section 8.11.2, verbatim and in its order, without `eth_getProof`
-    /// (which Section 8.10.6 adds to this gateway on purpose).
-    const DIRECTIVE_METHODS: &[&str] = &[
+    /// The public method list, verbatim and in its order, without
+    /// `eth_getProof` (which is added to this gateway on purpose).
+    const GATEWAY_METHODS: &[&str] = &[
         "web3_clientVersion",
         "net_version",
         "net_listening",
@@ -122,25 +122,25 @@ mod ethereum_compat_tests {
         assert_eq!(unique.len(), listed.len(), "a method has two rows");
 
         let mut missing: Vec<&str> = Vec::new();
-        for name in DIRECTIVE_METHODS {
+        for name in GATEWAY_METHODS {
             if !listed.contains(name) {
                 missing.push(*name);
             }
         }
         assert!(
             missing.is_empty(),
-            "Section 8.11.2 names methods the gateway table does not: {missing:?}"
+            "the gateway method list names methods the table does not: {missing:?}"
         );
 
-        // The table is the directive list plus `eth_getProof`, and nothing
-        // else: an extra row would be a method the directive never gave this
+        // The table is the public method list plus `eth_getProof`, and
+        // nothing else: an extra row would be a method never given to this
         // gateway.
-        assert_eq!(listed.len(), DIRECTIVE_METHODS.len() + 1);
+        assert_eq!(listed.len(), GATEWAY_METHODS.len() + 1);
         assert_eq!(listed.last().copied(), Some("eth_getProof"));
 
-        // The directive names these in this order, so a reader can walk both
+        // The list names these in this order, so a reader can walk both
         // side by side.
-        assert_eq!(&listed[..DIRECTIVE_METHODS.len()], DIRECTIVE_METHODS);
+        assert_eq!(&listed[..GATEWAY_METHODS.len()], GATEWAY_METHODS);
     }
 
     #[test]

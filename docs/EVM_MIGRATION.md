@@ -1,13 +1,13 @@
-# EVM Migration Kit (`the implementation track`, Directive Section 8.12)
+# EVM Migration Kit
 
 The EVM Migration Kit imports deployed contracts from Ethereum Mainnet (`1`) or
 Sepolia (`11155111`) into Budlum's EVM Execution Environment at their **exact
 20-byte contract address**, with cryptographically verified bytecode and storage
-slots, **without migrating source-chain ETH balance** (`8.12.2` item 7).
+slots, **without migrating source-chain ETH balance**.
 
 ## 1. Security Model and Authority Rules
 
-1. **Deployment authority (`8.12.2` item 2):**
+1. **Deployment authority:**
  - **Direct `CREATE` (`to = nil`):** The caller verifies an MPT transaction
  proof against `transactionsRoot` and a status-1 receipt proof against
  `receiptsRoot`. The recovered sender is the deployment authority and the
@@ -29,12 +29,12 @@ slots, **without migrating source-chain ETH balance** (`8.12.2` item 7).
    refused whatever the request says
    (`a_signature_for_another_chain_is_refused_whatever_the_request_says`).
  - Must recover to the proven deployment authority (`uel_migration_requires_deployer_authorization`).
-3. **Finalized account and storage MPT proofs (`8.12.2` items 3-5):**
+3. **Finalized account and storage MPT proofs:**
  - `account_proof::verify_account` verifies `[nonce, balance, storageRoot, codeHash]`
  against the finalized source `stateRoot` (preserving full 256-bit source
  wei balances so whale contracts never fail decoding).
  - `MigrationTx::ImportEvmStorageChunk` proves up to `4,096` slots per chunk
- atomically (`G-4`: if any slot proof fails, zero slots or fee counters are
+ atomically (if any slot proof fails, zero slots or fee counters are
  mutated).
  - `MigrationTx::FinalizeEvmImport` recomputes the full Ethereum storage MPT
  root from the staged non-zero slots (`storage_root::compute_storage_root`)
@@ -44,17 +44,17 @@ slots, **without migrating source-chain ETH balance** (`8.12.2` item 7).
  - Deployment transaction/receipt roots belong to `deployment_block`; account
  and storage state belong to the later `source_block`. The authorization
  binds `source_block`, and a deployment after that state is refused.
-4. **Target occupation & zero-ETH rule (`8.12.2` items 6-7):**
+4. **Target occupation & zero-ETH rule:**
  - Refuses if the 20-byte address is already occupied in `ee/evm/account`,
  collides with a registered native alias or `0x...B001` precompile, has a
  pending import, or already holds native BUD balance (`migration_refuses_occupied_address`).
  - Source-chain ETH is **not** minted or bridged; the installed contract starts
  with `0` BUD balance and records `imported_from: { domain, block, address }`
  queryable via `bud_getImportedContract`.
-5. **Fee settlement (`8.12.2` item 8):**
+5. **Fee settlement:**
  - Verification BGU (`proof_nodes`, `code_bytes`, `storage_slots`) plus storage
  byte deposit is charged in `attoBUD` from the migrator to `reward_pool_account`
- before any namespace write commits (`G-3` supply conservation, `G-4` refusal
+ before any namespace write commits (supply conservation and refusal
  atomicity). The quote separately reports `verification_attos`,
  `storage_deposit_attos` and their checked `total_attos` sum.
 

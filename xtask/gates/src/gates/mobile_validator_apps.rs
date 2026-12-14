@@ -29,7 +29,7 @@ fn check(root: &Path) -> Result<String, String> {
     let manifest = read_rel(root, "mobile/android/app/src/main/AndroidManifest.xml")?;
     if manifest.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") {
         return Err(String::from(
-            "`AndroidManifest.xml` must never declare `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (Section 7.9.11)",
+            "`AndroidManifest.xml` must never declare `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`",
         ));
     }
     for required in [

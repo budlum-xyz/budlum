@@ -1,5 +1,5 @@
 //! `CometBFT` RPC (`127.0.0.1:18550`) & Cosmos LCD (`127.0.0.1:18551`) gateway
-//! ( & section 8.11.5) supporting `CosmJS` `SigningCosmWasmClient`.
+//! supporting `CosmJS` `SigningCosmWasmClient`.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::account::{AccountState, ATTOS_PER_ATOM};
@@ -22,7 +22,7 @@ const fn row(name: &'static str, effect: CompatEffect) -> CompatMethodClass {
     CompatMethodClass::new(name, CompatListener::Public, effect)
 }
 
-/// Complete `CometBFT` JSON-RPC method table (section 8.11.5 item 1, all 12 methods).
+/// Complete `CometBFT` JSON-RPC method table (all 12 methods).
 pub const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
     row("status", CompatEffect::Read),
     row("abci_info", CompatEffect::Read),
@@ -38,7 +38,7 @@ pub const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
     row("validators", CompatEffect::Read),
 ];
 
-/// Supported `abci_query` gRPC query paths (section 8.11.5 item 2, all 10 paths).
+/// Supported `abci_query` gRPC query paths (all 10 paths).
 pub const ABCI_QUERY_PATHS: &[&str] = &[
     "/cosmos.auth.v1beta1.Query/Account",
     "/cosmos.bank.v1beta1.Query/Balance",

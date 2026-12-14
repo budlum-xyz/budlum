@@ -6,7 +6,7 @@
 //! (d) proofs of external networks, marked in the profile, and (f) the UEL foreign
 //! Compatibility Lane (`src/execution/coordinator/foreign/`), where a
 //! classical foreign account is tagged `Classical`, may only move its own
-//! classical holdings (K-3), and closes under Quantum Alert Levels 2 and 3.
+//! classical holdings, and closes under Quantum Alert Levels 2 and 3.
 //!
 //! This gate reads production Rust for the classical crates and protocols
 //! (`ed25519_dalek`, `schnorrkel`, `bls12_381`, `x25519`, `libp2p::noise`) and
@@ -55,7 +55,7 @@ const CLASSICAL_TOKENS: &[&str] = &[
 /// attestation, which the tree no longer has; it is not reused.
 const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "f"];
 
-/// Path prefix within which category `f` (UEL Compatibility Lane, K-3) is allowed.
+/// Path prefix within which category `f` (UEL Compatibility Lane) is allowed.
 const FOREIGN_LANE_PREFIX: &str = "src/execution/coordinator/foreign/";
 
 /// A classical use: a file and the function it sits in.

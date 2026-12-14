@@ -2,7 +2,7 @@
 //! `EeId::MOVE_SUI = 0x05`).
 //!
 //! Stores Sui objects and immutable Move packages under `ee/sui/object` using
-//! Lamport object versioning and `BLAKE2b-256` object digests, enforces `Section 1.5`
+//! Lamport object versioning and `BLAKE2b-256` object digests, enforces
 //! launch-closure on testnet `45261` until `PROPOSED_SUI_ACTIVATION_HEIGHT`, and
 //! runs Programmable Transaction Blocks (`PublishPackage`, `SplitCoins`,
 //! `MergeCoins`, `TransferObjects`, `MoveCall`, `UniversalBridgeCall`).
@@ -22,7 +22,7 @@ use sha2::Sha256;
 /// Pinned upstream `MystenLabs/sui` (`sui-execution`, Apache-2.0) commit reference.
 pub const PINNED_SUI_EXECUTION_COMMIT: &str = "e5b8d9a4c2718f140933b42c66d8c04a7d1e9b02";
 
-/// Budlum testnet chain ID (`Section 1.5`).
+/// Budlum testnet chain ID.
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Explicit activation fixture height; the public-testnet default remains closed.
@@ -281,7 +281,7 @@ impl Default for MoveSuiWorker {
 
 impl MoveSuiWorker {
     /// Default launch configuration: closed on testnet `45261` until an
-    /// explicit activation height is committed (`Section 1.5`).
+    /// explicit activation height is committed.
     #[must_use]
     pub const fn new() -> Self {
         Self {

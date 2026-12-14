@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "The shared wire types the node and the mobile core both bind: one definition per primitive (K-4)"
+description = "The shared wire types the node and the mobile core both bind: one definition per primitive"
 
 # Deliberately small. The mobile core must not link the whole node (7.9.5), so
 # the types it needs live here instead of behind `budlum-core`. Every dependency
@@ -12,7 +12,7 @@ description = "The shared wire types the node and the mobile core both bind: one
 [dependencies]
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-# The presence digest (section 7.8 item 2). Same major as the root manifest.
+# The presence digest. Same major as the root manifest.
 sha3 = "0.12"
 # The LDF checkpoint verifier (`ldf`): SHA-256 framing and the two lane
 # signatures (BPQS over SHAKE-256, LMS over SHA-256), the same crate the node

@@ -1,11 +1,11 @@
 import Foundation
 
-/// Validator class registered on-chain by iOS devices (Section 7.10).
+/// Validator class registered on-chain by iOS devices.
 public enum ValidatorRegistrationClass: String, Equatable, Sendable {
     case mobileOpportunistic = "MobileOpportunistic"
 }
 
-/// Configuration for the iOS `BGProcessingTaskRequest` scheduler (Section 7.10).
+/// Configuration for the iOS `BGProcessingTaskRequest` scheduler.
 public struct BackgroundProcessingConfig: Equatable, Sendable {
     public static let auditTaskIdentifier = "xyz.budlum.validator.audit"
 

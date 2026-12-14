@@ -245,7 +245,7 @@ pub struct Blockchain {
     pub local_invalid_votes: crate::registry::InvalidVoteTracker,
     pub finality_aggregator: Option<FinalityAggregator>,
     /// The participation record of the last round this node concluded, kept for
-    /// the next checkpoint block it produces (section 7.5.1). A producer hint,
+    /// the next checkpoint block it produces. A producer hint,
     /// not consensus state: the live seat table is derived from the canonical
     /// finalized prefix, never from this field, so losing it on restart only
     /// costs one record and the handover skips that pair.
@@ -280,7 +280,7 @@ pub struct Blockchain {
     /// Signature checks that run on behalf of the chain read it through
     /// `crypto::pq::verify_in`.
     pub scheme_registry: crate::crypto::scheme::SchemeStatusRegistry,
-    /// Node-local disaster recovery tracker (Section 7.7: eight chain-specific
+    /// Node-local disaster recovery tracker (eight chain-specific
     /// checkpoint intervals, `budlum_finality_stalled`, and 1-epoch recovery).
     pub recovery_tracker: crate::validators::handover::RecoveryTracker,
     /// Rolling post-end-of-block state checkpoints so candidate-chain validation
@@ -479,7 +479,7 @@ impl Blockchain {
                 .set(i64::try_from(self.state.bridge_state.transfer_count()).unwrap_or(i64::MAX));
             m.bns_name_rows
                 .set(i64::try_from(self.state.bns_registry.names().len()).unwrap_or(i64::MAX));
-            // B15: the two gauges the directive names beside the row count.
+            // B15: the two gauges kept beside the row count.
             let epoch = self.state.epoch_index;
             m.bns_names_in_grace.set(
                 i64::try_from(
@@ -3091,7 +3091,7 @@ impl Blockchain {
             |addr| participated.contains(addr),
             &params,
         );
-        // V-4 / liveness tracking: absence suspends, it never slashes. The tracker
+        // Liveness tracking: absence suspends, it never slashes. The tracker
         // records the suspension; `apply_epoch_close_liveness` is the path
         // that also removes the validator from the active set.
         suspended.len()
@@ -5929,9 +5929,9 @@ impl Blockchain {
     }
 
     /// Hand the producer the frame of its next block and the transactions
-    /// that use its claims (block producer, aggregation directive 6.4, steps
-    /// 3 to 5). The frame was verified by the aggregator that built it; the
-    /// block built from it is checked again in full before it is committed.
+    /// that use its claims (block producer). The frame was verified by the
+    /// aggregator that built it; the block built from it is checked again in
+    /// full before it is committed.
     ///
     /// The frame waits for one block. If the block cannot carry it (a
     /// transaction no longer valid, a rule broken), the frame is dropped and
@@ -6335,7 +6335,7 @@ impl Blockchain {
             &params,
         );
 
-        // V-4 / liveness tracking: absence is a suspension, never a slash. The validator
+        // Liveness tracking: absence is a suspension, never a slash. The validator
         // takes no new duty (`active = false`); its stake is untouched and
         // `slashed` stays false. `ResumeValidator` lifts it one epoch later.
         // Because the validator leaves the active quorum denominator, any vote
@@ -7175,7 +7175,7 @@ impl Blockchain {
             }
         }
         // A checkpoint block carries the participation record for the previous
-        // checkpoint (section 7.5.1): the seats whose precommits this proposer
+        // checkpoint: the seats whose precommits this proposer
         // collected. An honest proposer records every vote it saw. It is set
         // before the roots and the hash, because the next seat table is derived
         // from it and the block hash must seal it.
@@ -7534,7 +7534,7 @@ impl Blockchain {
         self.require_checkpoint_epoch(cert.epoch, cert.checkpoint_height, "Segment certificate")?;
         let snapshot = self.require_validator_snapshot(cert.epoch)?;
         // Count under the table the round used, so a certificate produced after
-        // an Instant Seat Handover verifies (section 7.5).
+        // an Instant Seat Handover verifies.
         let committee = self.derive_seat_table_for_checkpoint(
             cert.epoch,
             cert.checkpoint_height,
@@ -10109,7 +10109,7 @@ impl Blockchain {
         Ok(Some(cert))
     }
 
-    /// Sequential finality (section 7.4.5): a validator votes for `h_{j+1}`
+    /// Sequential finality: a validator votes for `h_{j+1}`
     /// only after `h_j` is final. The seat table is derived from finalized
     /// participation records (7.5.1), so a vote cast ahead of the finalized
     /// prefix would be weighed against a table this node cannot derive yet -
@@ -10489,7 +10489,7 @@ impl Blockchain {
         // The table carries Instant Seat Handover: seats missing from the two
         // previous finalized participation records have already moved to their
         // standbys, so this round counts the votes of the validators that
-        // actually hold the seats now (section 7.5.1).
+        // actually hold the seats now.
         let committee = match self.seat_table_for_checkpoint(
             epoch,
             checkpoint_height,
@@ -10516,7 +10516,7 @@ impl Blockchain {
         self.replay_early_prevotes(epoch, checkpoint_height, &round_hash);
     }
 
-    /// The participation record a block at `height` carries (section 7.5.1).
+    /// The participation record a block at `height` carries.
     ///
     /// A checkpoint block reports the seats whose precommits for the PREVIOUS
     /// checkpoint this node collected. `None` on a non-checkpoint height, and
@@ -10541,7 +10541,7 @@ impl Blockchain {
             .cloned()
     }
 
-    /// The live round-start door for a checkpoint's seat table (section 7.5.1).
+    /// The live round-start door for a checkpoint's seat table.
     /// The checkpoint must be the lowest unfinalized one before the pure archive
     /// replay runs. A future round is refused even when a peer has already sent
     /// its block; a missing checkpoint archive is refused as well.
@@ -13200,7 +13200,7 @@ mod tests {
         );
     }
 
-    /// Sequential finality (section 7.4.5): a validator signs for `h_{j+1}`
+    /// Sequential finality: a validator signs for `h_{j+1}`
     /// only once `h_j` is final. The guard sits in the signing path, so no
     /// caller can produce a vote ahead of the finalized prefix even if it
     /// names a height the chain has not reached.

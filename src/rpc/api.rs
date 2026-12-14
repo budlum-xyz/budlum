@@ -102,8 +102,8 @@ pub trait BudlumApi {
     #[method(name = "bud_getGlobalHeader")]
     async fn get_global_header(&self, height: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// One named root of the committed global header at global height `key`
-    ///, with what ties it to a finalized block: the checkpoint block
+    /// One named root of the committed global header at global height `key`,
+    /// with what ties it to a finalized block: the checkpoint block
     /// hash and state root, and the state root opening. A light client
     /// checks `root_from_opening(stateRootBody, header.hash) == stateRoot`
     /// against a block its finality certificate covers. Null when the header
@@ -535,10 +535,9 @@ pub trait BudlumApi {
         domain: crate::domain::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    // Security review section 3: `bud_lockBridgeTransfer` was removed from
+    // Security review: `bud_lockBridgeTransfer` was removed from
     // the RPC because it created locks without authentication. A lock is a
-    // signed `Bridge` transaction from the owner it debits
-    //.
+    // signed `Bridge` transaction from the owner it debits.
 
     /// Refused: a bonded RELAYER mints with a signed `Bridge`
     /// transaction (`BridgeTx::Mint`) carrying the verified lock event.
@@ -1719,7 +1718,7 @@ pub trait BudlumApi {
 
     // ---- Ethereum JSON-RPC compatibility gateway ----
     //
-    // Section 8.11.2 names every method of this gateway. The table in
+    // The table in
     // `src/rpc/compat/ethereum/opening.rs` says what each one answers, the class
     // rows in `src/rpc/method_class.rs` say on which listener, and
     // `docs/RPC_COMPAT.md` says why every EVM-state method refuses today: the
@@ -1807,7 +1806,7 @@ pub trait BudlumApi {
         block: Option<String>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// `eth_gasPrice`: the base fee in wei per gas unit (Section 8.9.7).
+    /// `eth_gasPrice`: the base fee in wei per gas unit.
     #[method(name = "eth_gasPrice")]
     async fn eth_gas_price(&self) -> Result<String, ErrorObjectOwned>;
 
@@ -1961,7 +1960,7 @@ pub trait BudlumApi {
         options: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// `eth_getProof`: `-32601` on purpose (Section 8.10.6). The Budlum
+    /// `eth_getProof`: `-32601` on purpose. The Budlum
     /// native proof is `bud_getAccountProof`.
     #[method(name = "eth_getProof")]
     async fn eth_get_proof(
@@ -1973,7 +1972,7 @@ pub trait BudlumApi {
 
     // ---- Solana JSON-RPC compatibility gateway ----
     //
-    // Section 8.11.3 names every method of this gateway. The table in
+    // The table in
     // `src/rpc/compat/solana.rs` says what each one answers, the class
     // rows in `src/rpc/method_class.rs` declare listener and effect.
     // State-dependent methods refuse until their production mapping is wired;

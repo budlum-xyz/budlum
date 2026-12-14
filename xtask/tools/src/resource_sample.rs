@@ -1,5 +1,4 @@
-//! `resource-sample`: measure one running validator (
-//! item 10). It reads `/proc` and the data directory of a live process and
+//! `resource-sample`: measure one running validator. It reads `/proc` and the data directory of a live process and
 //! prints CPU, memory, disk and network figures. It writes no number of its
 //! own: every row comes from the process it watched, so the table in the
 //! docs can only be filled from a real run.

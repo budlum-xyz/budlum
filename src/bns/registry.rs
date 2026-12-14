@@ -487,7 +487,7 @@ impl BnsRegistry {
         Ok(())
     }
 
-    /// B12: replace the renewal base cost under the directive's two bounds.
+    /// B12: replace the renewal base cost under its two bounds.
     ///
     /// The price moves and nothing else does. No record is re-priced, no term
     /// is shortened and no offer is rewritten: a registration keeps the

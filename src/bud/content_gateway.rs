@@ -1,4 +1,4 @@
-//! B.U.D. content gateway (`bud::content_gateway`,  item 8).
+//! B.U.D. content gateway (`bud::content_gateway`).
 //! exposed for HTTP/RPC content gateway endpoints and symbol exchange handlers.
 //!
 //! Replaces legacy gateway serving with B.U.D.'s two-mode delivery:

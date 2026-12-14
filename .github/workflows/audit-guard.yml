@@ -78,6 +78,10 @@ jobs:
   # `zizmor` and `actionlint` exist to reject.
   merge-block-default-branch:
     name: merge-block-default-branch
+    # The gate decides a pull request's merge and reads the pull request from
+    # the event payload. A push to `main` or a scheduled run carries none, so
+    # running it there could only fail.
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

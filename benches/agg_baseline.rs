@@ -44,7 +44,7 @@ use prost::Message;
 /// Distinct signers a block is built from. Sizes do not depend on the count;
 /// more signers only make key generation slower.
 const SIGNERS: u32 = 8;
-/// Block sizes the directive asks for.
+/// Block sizes measured.
 const BLOCK_SIZES: [usize; 2] = [100, 1000];
 /// Messages signed for the hash-based scheme: one signature costs seconds
 /// there, and the verification time is what is measured.

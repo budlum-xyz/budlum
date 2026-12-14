@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use hyper::{Method, StatusCode};
 use jsonrpsee::server::{HttpBody, HttpRequest};
 
-const DIRECTIVE_ROUTES: &[(Verb, &str)] = &[
+const GATEWAY_ROUTES: &[(Verb, &str)] = &[
     (Verb::Get, "/v1"),
     (Verb::Get, "/v1/-/healthy"),
     (Verb::Get, "/v1/accounts/{addr}"),
@@ -59,7 +59,7 @@ fn aptos_rest_route_table_is_complete_and_ordered() {
         .iter()
         .map(|endpoint| (endpoint.verb, endpoint.pattern))
         .collect();
-    assert_eq!(actual, DIRECTIVE_ROUTES);
+    assert_eq!(actual, GATEWAY_ROUTES);
     assert_eq!(ENDPOINTS.len(), 18);
     check_routes().expect("the production route table is valid");
 }

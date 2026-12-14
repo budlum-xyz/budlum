@@ -475,8 +475,7 @@ impl ExternalDomainRegistry {
         // digest already on record. For a healthy domain an equal digest means
         // nothing changed and the call is refused. A Faulted domain has no
         // other way out (a dispute is not a probe set change), so for it the
-        // operator's explicit re-admission is accepted with the same digest
-        //.
+        // operator's explicit re-admission is accepted with the same digest.
         if digest == reg.admission_digest && reg.record.state != DomainState::Faulted {
             return Err(RegistryError::AdmissionDigestMismatch {
                 expected: hex(&reg.admission_digest),

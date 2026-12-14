@@ -50,7 +50,7 @@ use crate::crypto::ctx::DATA_PURCHASE_V1;
 /// Domain tag binding a Data Market purchase authorization.
 pub const DOMAIN_DATA_MARKET_PURCHASE: &[u8] = b"BDLM_BUD_DATA_MARKET_PURCHASE_V1";
 
-/// Canonical `bud_dataMarket*` JSON-RPC method names ( item 3).
+/// Canonical `bud_dataMarket*` JSON-RPC method names.
 pub const DATA_MARKET_RPC_METHODS: &[&str] = &[
     "bud_dataMarketGetListing",
     "bud_dataMarketGetDataAssets",
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(bud.state_root(), before_bud);
         assert_eq!(market.receipts.len(), before_receipts);
 
-        // Wrong chain_id must be refused with zero balance mutation (`G-4`).
+        // Wrong chain_id must be refused with zero balance mutation.
         let mut wrong_chain = auth.clone();
         wrong_chain.chain_id = 1;
         assert!(market

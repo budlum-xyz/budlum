@@ -1,4 +1,4 @@
-//! EVM migration dependency report (directive 8.12.2 item 8).
+//! EVM migration dependency report.
 //!
 //! Combines static EVM bytecode disassembly (`PUSH20` and 12-zero-prefixed
 //! `PUSH32` address constants across all basic blocks up to the Solidity CBOR

@@ -1,11 +1,11 @@
-//! EVM Migration Kit verification core and state-installing door (directive 8.12).
+//! EVM Migration Kit verification core and state-installing door.
 //!
-//! 1. **Authorization (`8.12.2 item 2`):** Proven deployment transaction and receipt
+//! 1. **Authorization:** Proven deployment transaction and receipt
 //!    (direct `CREATE`; factory calls fail closed) plus EIP-712 `MigrationAuthorization`.
-//! 2. **Account proof (`8.12.2 item 3`):** MPT state proof at finalized `source_block`.
-//! 3. **Storage chunks (`8.12.2 item 4`):** `MigrationTx::ImportEvmStorageChunk`
-//!    proving slots against `storageRoot` atomically (`G-4`).
-//! 4. **Finalization (`8.12.2 items 5-9`):** `MigrationTx::FinalizeEvmImport` rebuilds
+//! 2. **Account proof:** MPT state proof at finalized `source_block`.
+//! 3. **Storage chunks:** `MigrationTx::ImportEvmStorageChunk`
+//!    proving slots against `storageRoot` atomically (all or nothing).
+//! 4. **Finalization:** `MigrationTx::FinalizeEvmImport` rebuilds
 //!    the complete storage trie, refuses occupied targets, charges the migration fee to
 //!    the migrator, leaves native ETH balance at `0`, and installs the contract at its
 //!    exact 20-byte address into `ee/evm/{account,code,storage}` with `imported_from`.
@@ -324,7 +324,7 @@ pub struct StorageEntry {
     pub proof_nodes: Vec<Vec<u8>>,
 }
 
-/// Payload of `MigrationTx::ImportEvmStorageChunk` (8.12.2 item 4).
+/// Payload of `MigrationTx::ImportEvmStorageChunk`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportEvmStorageChunk {
     pub contract: [u8; 20],
@@ -346,7 +346,7 @@ pub struct MigrationRequest {
     pub occupied: bool,
 }
 
-/// Proven provenance recorded on the migrated EVM account (`imported_from`, 8.12.2 item 5).
+/// Proven provenance recorded on the migrated EVM account (`imported_from`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSource {
     pub domain: String,
@@ -392,7 +392,7 @@ pub struct MigrationPlan {
     created_epoch: u64,
 }
 
-/// Consensus-level EVM & non-EVM migration transaction variants (`8.12.2` & `8.12.3`).
+/// Consensus-level EVM & non-EVM migration transaction variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MigrationTx {
     /// Verifies deployment authority + account proof and stages a [`MigrationPlan`].
@@ -401,11 +401,11 @@ pub enum MigrationTx {
     ImportEvmStorageChunk(ImportEvmStorageChunk),
     /// Verifies complete `storage_root`, charges migration fee, and installs EVM state.
     FinalizeEvmImport { contract: [u8; 20] },
-    /// Verifies `CosmWasm` bytecode, Cosmos creator signature, and ICS-23 proofs, and installs WASM state (`8.12.3`).
+    /// Verifies `CosmWasm` bytecode, Cosmos creator signature, and ICS-23 proofs, and installs WASM state.
     ImportWasmContract(Box<WasmMigrationRequest>),
-    /// Verifies Solana account Merkle proof and Ed25519 authority signature, and installs SVM state (`8.12.3`).
+    /// Verifies Solana account Merkle proof and Ed25519 authority signature, and installs SVM state.
     ImportSvmAccount(Box<SvmMigrationRequest>),
-    /// Verifies Aptos Move module/resource proofs and Ed25519 signature, and installs Move state (`8.12.3`).
+    /// Verifies Aptos Move module/resource proofs and Ed25519 signature, and installs Move state.
     ImportMoveResource(Box<MoveMigrationRequest>),
 }
 
@@ -588,7 +588,7 @@ impl MigrationPlan {
         &self.source
     }
 
-    /// Atomically verifies and imports one chunk of storage slots (`G-4`: all or nothing).
+    /// Atomically verifies and imports one chunk of storage slots (all or nothing).
     ///
     /// # Errors
     ///
@@ -713,7 +713,7 @@ pub(crate) fn is_native_contract_account_occupied(
 }
 
 /// Returns `true` when `addr20` is occupied in UEL EVM state, collides with a native alias
-/// or precompile, or its derived native account has active chain state (`8.12.2 item 6`).
+/// or precompile, or its derived native account has active chain state.
 ///
 /// Unsolicited native dust balance parked on the derived contract account does
 /// not count as occupancy, so a third party cannot permanently grief a contract's
@@ -982,7 +982,7 @@ pub fn apply_migration_tx(
             let acct_bytes = serde_json::to_vec(&acct_rec)
                 .map_err(|e| ImportError::StateError(e.to_string()))?;
 
-            // Charge migrator BEFORE mutating execution namespaces (`G-4` atomicity).
+            // Charge migrator BEFORE mutating execution namespaces (atomicity).
             if record.fee.total_attos > 0 {
                 let pool = reward_pool_account();
                 state

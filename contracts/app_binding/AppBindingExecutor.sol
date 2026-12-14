@@ -216,6 +216,17 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
         fields[8] = bytes.concat(budlumSolver);
         return BudlumHash.hashFields(fields);
     }
+
+    /// @notice Withdraw Ether that was force-sent to this contract.
+    function withdrawEther(address payable to, uint256 amount) external {
+        if (msg.sender != authority) {
+            revert NotAuthority(msg.sender);
+        }
+        (bool ok,) = to.call{value: amount}("");
+        if (!ok) {
+            revert CallFailed(bytes32(0), "withdraw failed");
+        }
+    }
 }
 
 /// @title BudlumAppBindingClaimer

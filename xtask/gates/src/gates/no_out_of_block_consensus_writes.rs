@@ -1,5 +1,4 @@
-//! Consensus state is written only by block execution (
-//! item 7).
+//! Consensus state is written only by block execution.
 //!
 //! The account state is what the state root commits. A write to it that runs
 //! outside the block transition (an operator RPC, a chain-actor command, a
@@ -40,8 +39,7 @@ enum Class {
     BlockPath,
     /// Replaces the state with a verified snapshot.
     Sync,
-    /// Credits a development account; refused outside the devnet chain id
-    ///.
+    /// Credits a development account; refused outside the devnet chain id.
     DevnetOnly,
 }
 

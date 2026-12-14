@@ -1,4 +1,4 @@
-//! B.U.D. Education Domain (Section 5.6).
+//! B.U.D. Education Domain.
 //!
 //! Educational and research artifacts carry a B.U.D. [`ContentId`] and
 //! register on-chain exclusively through [`BudTx::RegisterObject`].

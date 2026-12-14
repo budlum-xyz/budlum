@@ -1,16 +1,15 @@
-//! The presence message and signal, defined once (directive section 7.8).
+//! The presence message and signal, defined once.
 //!
 //! A validator proves it is online by BLS-signing one message per presence
 //! window. The node verifies and aggregates that signature; the mobile core
 //! produces it. Built separately on each side, a one-byte drift would make
 //! every phone look absent and suspend it, and nothing would fail at compile
-//! time. So the message and the signal live in the crate both sides bind
-//! (K-4).
+//! time. So the message and the signal live in the crate both sides bind.
 //!
 //! # The bytes
 //!
-//! Section 7.8 item 2 names the fields: `SHA3-256(BDLM_PRESENCE_V1 || chain_id
-//! || window || class)`. Invariant G-5 sits above every package and says every
+//! The message covers four fields: `SHA3-256(BDLM_PRESENCE_V1 || chain_id
+//! || window || class)`. A workspace-wide invariant says every
 //! hash input is length-prefixed, the domain tag included, so each of the four
 //! fields is preceded by its byte length as a little-endian `u64`:
 //!
@@ -30,14 +29,14 @@
 //!
 //!
 //! The class is inside the signed bytes on purpose: two signatures for one
-//! window under two classes are a provable double sign (section 7.8 item 8).
+//! window under two classes are a provable double sign.
 //! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
 
 use crate::{Address, ValidatorClass};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-/// The gossipsub topic presence signals travel on (section 7.8 item 3).
+/// The gossipsub topic presence signals travel on.
 pub const PRESENCE_TOPIC: &str = "/budlum/presence/1";
 
 /// The domain tag of the presence message. Listed in the inventory at
@@ -51,7 +50,7 @@ pub const PRESENCE_HINT_DOMAIN_TAG: &[u8] = b"BDLM_PRESENCE_HINT_V1";
 /// bytes, a 16-byte tag, two `u64` fields and the class byte.
 pub const PRESENCE_PREIMAGE_LEN: usize = 8 + 16 + 8 + 8 + 8 + 8 + 8 + 1;
 
-/// The bytes [`presence_message`] hashes, each field length-prefixed (G-5).
+/// The bytes [`presence_message`] hashes, each field length-prefixed.
 #[must_use]
 pub fn presence_preimage(
     chain_id: u64,
@@ -76,8 +75,8 @@ pub fn presence_preimage(
     out
 }
 
-/// The 32-byte message a validator BLS-signs for `window` (section 7.8
-/// item 2): SHA3-256 of [`presence_preimage`].
+/// The 32-byte message a validator BLS-signs for `window`:
+/// SHA3-256 of [`presence_preimage`].
 #[must_use]
 pub fn presence_message(chain_id: u64, window: u64, class: ValidatorClass) -> [u8; 32] {
     Sha3_256::digest(presence_preimage(chain_id, window, class)).into()
@@ -96,8 +95,8 @@ pub const fn first_epoch_of_window(window: u64, class: ValidatorClass) -> u64 {
     window.saturating_mul(class.presence_window_epochs())
 }
 
-/// The network hint of an IPv4 address: a digest of its /24 prefix (section
-/// 7.8 item 1), length-prefixed like the message.
+/// The network hint of an IPv4 address: a digest of its /24 prefix,
+/// length-prefixed like the message.
 #[must_use]
 pub fn network_hint_ipv4(addr: [u8; 4]) -> [u8; 32] {
     hint_digest(&addr[..3])
@@ -118,8 +117,8 @@ fn hint_digest(prefix: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// `PresenceSignal { validator, window, class, network_hint, sig_bls }`
-/// (section 7.8 item 1). The field order and types are the node's (#70), so
+/// `PresenceSignal { validator, window, class, network_hint, sig_bls }`.
+/// The field order and types are the node's (#70), so
 /// the serde form is the same on both sides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceSignal {
@@ -177,7 +176,7 @@ impl PresenceSignal {
     }
 
     /// Two signals of one validator for one window under different classes
-    /// are a double sign (section 7.8 item 8).
+    /// are a double sign.
     #[must_use]
     pub fn is_double_sign_with(&self, other: &Self) -> bool {
         !self.validator.as_bytes().iter().all(|&b| b == 0)

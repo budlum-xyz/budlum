@@ -1,19 +1,18 @@
 // The B.U.D. symbol protocol and upload stream.
 //
-// Directive section 6.4 (Y1 to Y16) is the upload, section 6.5 (G1 to G8) is the
-// view, and section 6.13 is the repair exchange. This file is the wire contract
+// It covers the upload, the view and the repair exchange. This file is the wire contract
 // between a client, a gateway and a custody holder. It is deliberately smaller
 // than the object it describes: an object travels as symbols, and the object's
 // own header is BOF-1 in `src/bud/bof1.rs`, not a protobuf message.
 //
 // # Why no message here repeats a BOF-1 field
 //
-// BOF-1 is the canonical object format (section 6.3.2), and its header is
+// BOF-1 is the canonical object format, and its header is
 // covered by the object commitment. A protobuf `ObjectHeader` beside it would be
 // a second encoding of the same fields, and the first time the two disagreed the
 // network would have two objects with one name. What crosses this wire is the
 // object's *bytes*, as symbols, and the commitments that let a reader check
-// them. Fields are added, never removed or renumbered (section 6.10.1).
+// them. Fields are added, never removed or renumbered.
 //
 // # Framing
 //
@@ -25,7 +24,7 @@
 // # Testnet closures
 //
 // Bit 1 (live) and bit 3 (context manifest) of the BOF-1 flags are refused at
-// testnet activation (section 6.3.2 and 6.17). The corresponding messages here
+// testnet activation. The corresponding messages here
 // carry no field for them: a closed feature has no wire shape, so it cannot be
 // re-enabled by a client that ignores a flag.
 syntax = "proto3";
@@ -41,7 +40,7 @@ enum ProtocolVersion {
   PROTOCOL_VERSION_V1 = 1;
 }
 
-// The profile an object is coded with (section 6.17). P0 is the canonical
+// The profile an object is coded with. P0 is the canonical
 // profile; P1 is the optical profile and is derived per request, never stored.
 message Profile {
   // The registered profile id. P0 = 0.
@@ -57,7 +56,7 @@ message Profile {
 }
 
 // One coded symbol of one segment: the unit a custody holder stores and the
-// payload of one QR frame (section 6.2, "Sembol").
+// payload of one QR frame ("Sembol").
 message Symbol {
   // Segment index in the object.
   uint64 segment = 1;
@@ -68,12 +67,12 @@ message Symbol {
   bytes data = 3;
 }
 
-// What the chain records for one object (section 6.4 Y15). It is the object's
+// What the chain records for one object. It is the object's
 // identity and its placement, never its bytes: no field here is variable with
 // the content's length except the roots, one per segment.
 message ObjectRecord {
   // SHA-256 and length for public content, keyed HMAC-SHA-256 and length for
-  // sealed content (section 6.2).
+  // sealed content.
   bytes content_id = 1;
   // The object length in bytes, header included.
   uint64 object_len = 2;
@@ -81,7 +80,7 @@ message ObjectRecord {
   bytes commitment = 3;
   // The profile the object is coded with.
   Profile profile = 4;
-  // The A0 codec id the payload carries (section 6.6).
+  // The A0 codec id the payload carries.
   uint32 codec = 5;
   // Symbols per segment the placement holds, at least `k + 2`.
   uint32 symbols_per_segment = 6;
@@ -102,8 +101,8 @@ message CustodyShare {
   bytes symbol_root = 4;
 }
 
-// The placement of one segment: who holds it and how deep the durability runs
-// (section 6.9.3). The bucket is a governance input, so it is read from genesis
+// The placement of one segment: who holds it and how deep the durability runs.
+// The bucket is a governance input, so it is read from genesis
 // rather than computed on the consensus path.
 message PlacementGroup {
   // Segment index in the object.
@@ -123,7 +122,7 @@ message PlacementGroup {
 }
 
 // ---------------------------------------------------------------------------
-// Upload stream (section 6.4, Y1 to Y16)
+// Upload stream (Y1 to Y16)
 // ---------------------------------------------------------------------------
 
 message UploadOpenRequest {
@@ -144,7 +143,7 @@ message UploadOpenResponse {
   bytes session_id = 1;
   // Bytes the session may still append before the daily limit refuses it.
   uint64 remaining_bytes = 2;
-  // Unix seconds after which the session is refused (section 6.21.1).
+  // Unix seconds after which the session is refused.
   uint64 expires_at = 3;
 }
 
@@ -156,7 +155,7 @@ message UploadAppendRequest {
   // session is a byte stream, not a set of pieces.
   uint64 offset = 2;
   // The chunk. Large files are sent as consecutive appends; the memory ceiling
-  // of section 6.4 rule 1 is two segments.
+  // of an upload session is two segments.
   bytes chunk = 3;
 }
 
@@ -183,7 +182,7 @@ message UploadFinishResponse {
 }
 
 // Accepting a share: the holder names the segments it took and the roots it
-// holds them against (section 6.22.1, `CustodyAck`).
+// holds them against (`CustodyAck`).
 message CustodyAckRequest {
   // The protocol version the holder speaks.
   ProtocolVersion version = 1;
@@ -228,8 +227,8 @@ message SymbolResponse {
   repeated Symbol symbols = 3;
 }
 
-// A repair: the repairer names the new ESI range and the root it folds to
-// (section 6.13). Repair symbols are never written in the object.
+// A repair: the repairer names the new ESI range and the root it folds to.
+// Repair symbols are never written in the object.
 message RecordRepairRequest {
   // The protocol version the repairer speaks.
   ProtocolVersion version = 1;
@@ -253,7 +252,7 @@ message RecordRepairResponse {
 
 // Y10 and Y11 at the edge: the client states the object it wrote from the video
 // so the node can compare it with the one its own encoder wrote. A mismatch is
-// refused, not reconciled (section 6.4 rule 2).
+// refused, not reconciled.
 message TwoPathCheckRequest {
   // The protocol version the client speaks.
   ProtocolVersion version = 1;
@@ -261,7 +260,7 @@ message TwoPathCheckRequest {
   bytes commitment = 2;
   // The commitment the video path produced.
   bytes from_video_commitment = 3;
-  // The video commitment the encoder path produced (section 6.15).
+  // The video commitment the encoder path produced.
   bytes from_encoder_commitment = 4;
   // The frame rate the commitment was folded at.
   uint32 fps = 5;
@@ -276,7 +275,7 @@ message TwoPathCheckResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Custody proofs (section 6.11.2)
+// Custody proofs
 // ---------------------------------------------------------------------------
 
 // One proof: the leaf, the path to the symbol root, and the sibling hashes.
@@ -325,7 +324,7 @@ message CustodyProofBatchResponse {
 }
 
 // ---------------------------------------------------------------------------
-// View (section 6.5, G1 to G8)
+// View (G1 to G8)
 // ---------------------------------------------------------------------------
 
 message OpenRevealRequest {

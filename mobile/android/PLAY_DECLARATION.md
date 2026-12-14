@@ -5,7 +5,7 @@
 > protocol are not connected. Text below describes intended behavior, not a
 > completed device/testnet capability.
 
-## 1. Official Android & Google Play Policy Verification (Section 7.9.2 & 7.9.3)
+## 1. Official Android & Google Play Policy Verification
 
 ### 1.1 Target API Level Requirement
 - Verified against Google Play's target API level policy: newly submitted apps and
@@ -26,8 +26,7 @@
  foreground service from a `BOOT_COMPLETED` (or `LOCKED_BOOT_COMPLETED` /
  `MY_PACKAGE_REPLACED`) receiver; doing so throws
  `ForegroundServiceStartNotAllowedException`.
-- Implementation rule enforced in `BootCompletedReceiver.kt` (matching Directive
- Section 7.9.3 item 5 & 6):
+- Implementation rule enforced in `BootCompletedReceiver.kt`:
  1. The current build does not start a working `ValidatorService`. Any future
  start flow must require the app to be open in the foreground.
  2. On `ACTION_BOOT_COMPLETED`, `BootCompletedReceiver` **never** calls

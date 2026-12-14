@@ -1,6 +1,6 @@
 //! Cosmos (`cosmos.tx.v1beta1.TxRaw`) foreign envelope decoding and verification.
 //!
-//! Implements section 8.6.2 (`Foreign::Cosmos`) and  item 4:
+//! Implements `Foreign::Cosmos`:
 //! - Protobuf `TxRaw`, `TxBody`, `AuthInfo`, `SignDoc` (`SIGN_MODE_DIRECT` = 1).
 //! - Chain ID `budlum-testnet-1`, `account_number`, and `sequence` replay checks.
 //! - Secp256k1 ECDSA verification (`k256`, EIP-2 low-`s`) and canonical 20-byte
@@ -14,7 +14,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Canonical Cosmos Compatibility Lane chain ID (section 8.6.2).
+/// Canonical Cosmos Compatibility Lane chain ID.
 pub const BUDLUM_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
 
 /// Protobuf `SIGN_MODE_DIRECT` enum constant (`cosmos.tx.signing.v1beta1.SignMode`).

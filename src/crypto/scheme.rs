@@ -216,7 +216,7 @@ impl SchemeStatus {
 pub struct SchemeInfo {
     /// Wire identifier.
     pub id: SchemeId,
-    /// Canonical string (section 6.5).
+    /// Canonical string.
     pub canonical: &'static str,
     /// Short name used in genesis files.
     pub short: &'static str,
@@ -232,7 +232,7 @@ pub struct SchemeInfo {
     pub signature_len: Option<usize>,
 }
 
-/// The scheme table of section 6.5. Sorted by identifier.
+/// The scheme table. Sorted by identifier.
 ///
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const SCHEMES: &[SchemeInfo] = &[
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn genesis_statuses_follow_section_6_5() {
+    fn genesis_statuses_follow_the_scheme_table() {
         let reg = SchemeStatusRegistry::genesis();
         assert_eq!(
             reg.scheme_status(SchemeId::ML_DSA_87),

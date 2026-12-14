@@ -7,7 +7,7 @@
 //! | site | order |
 //! |---|---|
 //! | `record_block` on a double sign | `seen_blocks` then `slashing_evidence` |
-//! | `record_block` on a first boundary sighting ( parking) | `seen_blocks` then `pending_checkpoints` |
+//! | `record_block` on a first boundary sighting (parking) | `seen_blocks` then `pending_checkpoints` |
 //! | `serialize_state` | `checkpoints` then `slashing_evidence` |
 //!
 //! Read those three as edges and they form a total order:

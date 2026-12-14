@@ -1,10 +1,10 @@
 //! `PoA` domain membership - the *deliberate, isolated permissioned exception*.
 //!
-//! Master-context rule: the `PoA` domain exists only for institutional / regulated
-//! Parties (banks, participation-bank pilot, ...). Entry is by **KYC / identity
-//! Verification + approval**, NOT by staking. This is a conscious permissioned
-//! Sub-domain that does not break the network-wide permissionless proposition
-//! Because its scope is narrow and explicitly bounded.
+//! Rule: the `PoA` domain exists only for institutional / regulated
+//! parties (banks, participation-bank pilot, ...). Entry is by **KYC / identity
+//! verification + approval**, NOT by staking. This is a conscious permissioned
+//! sub-domain that does not break the network-wide permissionless proposition
+//! because its scope is narrow and explicitly bounded.
 //!
 //! ## Isolation guarantees (enforced by construction)
 //! - This registry is a **completely separate data structure** from

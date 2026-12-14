@@ -1,4 +1,4 @@
-//! AI Verification Layer (Section 10.6).
+//! AI Verification Layer.
 //!
 //! Implements the post-launch verification pipeline above `AiRegistry`:
 //! 1. `ModelRecordV2` binding `weights_root` and a Deterministic Inference
@@ -92,7 +92,7 @@ pub enum VerificationLayerError {
     HostGuestMismatch,
 }
 
-/// Deterministic Inference Profile (DIP, Section 10.6 item 5).
+/// Deterministic Inference Profile (DIP).
 ///
 /// Captures every parameter that affects numerical bit-exactness across
 /// `x86_64` and `aarch64`. Host hardware vendor strings are intentionally
@@ -362,7 +362,7 @@ fn sample_uniform_u128(modulus: u128, mut draw_digest: impl FnMut(u64) -> [u8; 3
 }
 
 /// Draw a stake-weighted committee using integer arithmetic from epoch `e + 1`
-/// randomness (Section 10.6 item 4).
+/// randomness.
 ///
 /// # Errors
 ///
@@ -1179,7 +1179,7 @@ pub fn is_valid_small_model_bound_proof(
 }
 
 /// Deferred assumption emitted by `VerifyInference` until recursive aggregation
-/// discharges it (Step 6, Section 10.6 item 8).
+/// discharges it (Step 6).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InferenceAssumption {
     pub request_id: AiRequestId,

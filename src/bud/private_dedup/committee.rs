@@ -81,7 +81,7 @@ pub enum PrivateDedupError {
     InsufficientFeeBalance,
 }
 
-/// Padme padded byte bucket (Section 6.21.4 item 1), floored at
+/// Padme padded byte bucket, floored at
 /// [`MIN_SEALED_BUCKET_BYTES`].
 #[must_use]
 pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
@@ -301,7 +301,7 @@ pub struct PublicSealedNftView {
     pub fee_charged: u64,
 }
 
-/// Epoch-batched public summary emitted at epoch boundary (Section 6.20.2 item 6).
+/// Epoch-batched public summary emitted at epoch boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicEpochDedupSummary {
     /// Epoch number.

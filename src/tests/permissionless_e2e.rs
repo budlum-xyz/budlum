@@ -32,7 +32,7 @@ fn test_multi_validator_permissionless_lifecycle_and_suspension() {
     assert!(bc.state.registry.is_active(&v2, roles::VALIDATOR));
     assert!(bc.state.registry.is_active(&absentee, roles::VALIDATOR));
 
-    // Low liveness threshold so the absentee crosses it. V-4 / liveness tracking:
+    // Low liveness threshold so the absentee crosses it. Liveness tracking:
     // absence suspends, it never slashes.
     bc.state.registry.set_params(RegistryParams {
         liveness_max_missed_epochs: 1,
@@ -51,7 +51,7 @@ fn test_multi_validator_permissionless_lifecycle_and_suspension() {
     let absentee_reg = bc.state.registry.get(&absentee, roles::VALIDATOR).unwrap();
     assert_eq!(
         absentee_reg.stake, 20_000,
-        "absence must never slash the stake (V-4)"
+        "absence must never slash the stake"
     );
     let suspended = bc
         .state

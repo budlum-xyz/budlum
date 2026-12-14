@@ -1,8 +1,8 @@
 //! Validator presence protocol, non-slashing suspension, and single-pairing BLS
-//! aggregate verification (Section 7.8, Section 6.21.3, Section 11.7).
+//! aggregate verification.
 //! exposed for budlum-mobile-core, consensus block proposer, and handover coordinator.
 //!
-//! Offline validators are suspended (`Suspended`), never slashed (invariant V-4).
+//! Offline validators are suspended (`Suspended`), never slashed.
 //! Equivocating across distinct [`PresenceClass`] tags in the
 //! same presence window is a provable double-sign slashed at 1% of stake.
 
@@ -13,25 +13,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::chain::finality::{sign_bls, verify_bls_sig};
 use crate::core::address::Address;
 
-/// Gossip topic for validator presence signals (Section 7.8 item 3).
+/// Gossip topic for validator presence signals.
 pub const PRESENCE_GOSSIP_TOPIC: &str = "/budlum/presence/1";
 
 /// Domain separation tag for validator presence digests (`BDLM_PRESENCE_V1`).
 pub(crate) const PRESENCE_DOMAIN_TAG: &[u8] = b"BDLM_PRESENCE_V1";
 
-/// Full-class presence window length in epochs (Section 7.8 item 1).
+/// Full-class presence window length in epochs.
 pub const FULL_PRESENCE_WINDOW_EPOCHS: u64 = 1;
 
-/// Mobile-class presence window length in epochs (Section 7.8 item 1: 4 epochs).
+/// Mobile-class presence window length in epochs (4 epochs).
 pub const MOBILE_PRESENCE_WINDOW_EPOCHS: u64 = 4;
 
-/// Offline hours before a Full validator is suspended (Section 7.2: 1 day).
+/// Offline hours before a Full validator is suspended (1 day).
 pub const FULL_SUSPENSION_HOURS: u64 = 24;
 
-/// Offline hours before an Android Mobile validator is suspended (Section 7.2: 72 hours).
+/// Offline hours before an Android Mobile validator is suspended (72 hours).
 pub const MOBILE_SUSPENSION_HOURS: u64 = 72;
 
-/// Offline hours before an iOS opportunistic Mobile validator is suspended (Section 7.2: 7 days).
+/// Offline hours before an iOS opportunistic Mobile validator is suspended (7 days).
 pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS: u64 = 168;
 
 /// Stake slash ratio in parts-per-million for a presence double-sign (1% = 10,000 PPM).
@@ -46,12 +46,12 @@ pub const RESUME_ACTIVATION_DELAY_EPOCHS: u64 = 1;
 /// Maximum deduplicated presence signals retained in [`PresenceGossipInbox`].
 pub const MAX_PRESENCE_INBOX_ENTRIES: usize = 65_536;
 
-/// The one validator-class definition shared by the node and phone (K-4).
+/// The one validator-class definition shared by the node and phone.
 /// The alias keeps existing node call sites source-compatible.
 pub use budlum_types::ValidatorClass as PresenceClass;
 const _: &[u8] = PRESENCE_DOMAIN_TAG;
 
-/// Convert an offline duration in hours to a ceiling epoch count (Section 6.21.3):
+/// Convert an offline duration in hours to a ceiling epoch count:
 /// `ceil(hours * 3600 / (slot_secs * epoch_len_blocks))`.
 /// Convenience: exposed for validator class and governance parameter checks.
 ///
@@ -75,9 +75,9 @@ pub fn hours_to_epochs(
     u64::try_from(ceil_epochs).map_err(|_| PresenceError::EpochOverflow)
 }
 
-/// Canonical 32-byte signing digest for a presence window (Section 7.8 item 2).
+/// Canonical 32-byte signing digest for a presence window.
 ///
-/// All four fields, including the domain tag, are length-prefixed under G-5.
+/// All four fields, including the domain tag, are length-prefixed.
 /// The shared definition is the same function the mobile core signs.
 #[must_use]
 pub fn presence_signing_digest(chain_id: u64, window: u64, class: PresenceClass) -> [u8; 32] {
@@ -114,7 +114,7 @@ fn verify_presence_signal(
 }
 
 /// Provable equivocation when a validator signs two different [`PresenceClass`] values
-/// in the same `window` (Section 7.8 item 8; 1% stake slash).
+/// in the same `window` (1% stake slash).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceDoubleSignEvidence {
     pub first: PresenceSignal,
@@ -199,7 +199,7 @@ impl PresenceGossipInbox {
     }
 }
 
-/// Block-embedded aggregate presence proof verified with a single BLS pairing (Section 7.8 item 4).
+/// Block-embedded aggregate presence proof verified with a single BLS pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceAggregate {
     pub window: u64,
@@ -377,7 +377,7 @@ pub struct ValidatorPresenceState {
     pub slashed_double_sign: bool,
 }
 
-/// On-chain presence state machine enforcing non-slashing suspension (V-4),
+/// On-chain presence state machine enforcing non-slashing suspension,
 /// `ResumeValidator` 1-epoch delay, 1% double-sign slash, and reward multipliers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceTracker {
@@ -499,7 +499,7 @@ impl PresenceTracker {
         Ok(present)
     }
 
-    /// Full-class finalized `SeatParticipation` also counts as presence (Section 7.8 item 5).
+    /// Full-class finalized `SeatParticipation` also counts as presence.
     /// Convenience: exposed for finalized checkpoint participation hook.
     pub fn record_full_seat_participation(&mut self, validator: &Address, current_epoch: u64) {
         if let Some(st) = self.validators.get_mut(validator) {
@@ -518,7 +518,7 @@ impl PresenceTracker {
     }
 
     /// Synchronize consecutive epoch-miss tracking from [`crate::registry::LivenessTracker`]
-    /// into non-slashing suspension notices (V-4).
+    /// into non-slashing suspension notices.
     /// Convenience: exposed for epoch-close suspension transition.
     pub fn sync_liveness_suspensions<F>(
         &mut self,
@@ -542,7 +542,7 @@ impl PresenceTracker {
 
     /// Advance to `current_epoch`: activate pending `ResumeValidator` requests whose
     /// 1-epoch delay has elapsed, and suspend validators exceeding their offline threshold.
-    /// Stake is NEVER reduced by suspension (invariant V-4).
+    /// Stake is NEVER reduced by suspension.
     /// Convenience: exposed for epoch boundary transition.
     ///
     /// # Errors
@@ -583,7 +583,7 @@ impl PresenceTracker {
         Ok(newly_suspended)
     }
 
-    /// Submit `ResumeValidator` (Section 7.8 item 7): reactivates after 1 full epoch.
+    /// Submit `ResumeValidator`: reactivates after 1 full epoch.
     /// Convenience: exposed for `ResumeValidator` transaction execution.
     ///
     /// # Errors
@@ -615,7 +615,7 @@ impl PresenceTracker {
     }
 
     /// Verify and apply a 1% stake slash for signing two different [`PresenceClass`]
-    /// tags in the same presence window (Section 7.8 item 8, Section 11.7).
+    /// tags in the same presence window.
     /// Convenience: exposed for equivocation evidence processing.
     ///
     /// # Errors
@@ -672,7 +672,7 @@ impl PresenceTracker {
     }
 
     /// Reward multiplier in parts-per-million (`[0, 1_000_000]`) equal to the
-    /// fraction of expected windows observed during the reward period (Section 7.8 item 9).
+    /// fraction of expected windows observed during the reward period.
     /// Convenience: exposed for epoch custody reward distribution.
     #[must_use]
     pub fn reward_multiplier_ppm(&self, validator: &Address, expected_windows: u64) -> u32 {
@@ -831,7 +831,7 @@ mod tests {
         assert!(tracker.advance_epoch(1_727).unwrap().is_empty());
         assert!(!tracker.state_of(&mobile).unwrap().suspended);
 
-        // At epoch 1,728, validator is suspended with ZERO stake cut (V-4).
+        // At epoch 1,728, validator is suspended with ZERO stake cut.
         let suspended = tracker.advance_epoch(1_728).unwrap();
         assert!(suspended.contains(&mobile));
         let st = tracker.state_of(&mobile).unwrap();

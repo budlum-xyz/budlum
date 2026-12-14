@@ -1,4 +1,4 @@
-//! The node's post-quantum signature code, mounted by path (K-4).
+//! The node's post-quantum signature code, mounted by path.
 //!
 //! The mobile core mounts the node's shared cryptographic sources. `ctx`,
 //! `scheme`, `pq` and `auth_policy` have no dependency on the rest of the

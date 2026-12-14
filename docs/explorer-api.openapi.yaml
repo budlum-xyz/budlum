@@ -3,8 +3,7 @@ info:
   title: Budlum explorer API
   version: "1.0.0"
   description: |
-    Read-only JSON API served by `budlum-indexer`.
-    item 6). The indexer follows a node's finalized chain and stores every
+    Read-only JSON API served by `budlum-indexer`. The indexer follows a node's finalized chain and stores every
     finalized block, so nothing this API has returned is taken back by a
     reorg. History (blocks, transactions, address histories, block producer
     records) comes from the index; current state (domains, global headers,

@@ -1,4 +1,4 @@
-//! Runtime policy of a mobile validator (section 7.9.4).
+//! Runtime policy of a mobile validator.
 
 use crate::error::CoreError;
 use crate::quota::{QUOTA_DEFAULT_BYTES, QUOTA_MAX_BYTES, QUOTA_MIN_BYTES};

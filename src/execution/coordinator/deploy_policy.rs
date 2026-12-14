@@ -1,6 +1,6 @@
 //! Per-environment contract deployment policy (`--enable-ee-deploy`).
 //!
-//! Section 8.15.2 freezes new contract deployments on `WASM`, `SVM`, and `Move`
+//! New contract deployments are frozen on `WASM`, `SVM`, and `Move`
 //! in Phase 1 unless explicitly enabled via `--enable-ee-deploy=wasm,svm,move`,
 //! while `EVM` and `BudZero` deployments are open and existing contracts in all
 //! environments continue to execute normally.

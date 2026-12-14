@@ -1,6 +1,6 @@
 //! The wire types the node and the mobile core share, defined once.
 //!
-//! K-4 says every cryptographic primitive has a single definition that the
+//! The rule is that every cryptographic primitive has a single definition that the
 //! wallet, the chain and the VM all call. The mobile core makes that rule load
 //! bearing in a new direction: a phone must verify the same addresses, sign the
 //! same transactions and follow the same checkpoints as a validator, but it
@@ -23,7 +23,7 @@
 //! The first slice carried the address. The second carries what the mobile
 //! core needs to sign its first message: the validator class with its per-class
 //! windows ([`class`]) and the presence preimage, message, signal and network
-//! hint ([`presence`], section 7.8).
+//! hint ([`presence`]).
 //! The transaction, signature, checkpoint-certificate and
 //! B.U.D. symbol/share/proof types follow in later slices of the same
 //! package; each move has to keep the wire shape byte-identical, so they move

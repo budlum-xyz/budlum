@@ -710,7 +710,7 @@ pub struct FinalityAggregator {
     /// aggregator without a snapshot used to skip membership and BLS checks
     /// and could still emit consensus-verified equivocation reports.
     pub validator_snapshot: ValidatorSetSnapshot,
-    /// The seat table this round counts quorum against (section 7.4). Derived
+    /// The seat table this round counts quorum against. Derived
     /// once from the snapshot, so every vote is weighed in seats, not in raw
     /// stake or a validator head count.
     pub committee: crate::validators::committee::CommitteeTable,
@@ -745,7 +745,7 @@ impl FinalityAggregator {
     ) -> Self {
         // The seat table is a pure function of the snapshot and the epoch, so
         // every node that holds this snapshot derives the same committee and
-        // weighs the same quorum (section 7.4.2, V-3).
+        // weighs the same quorum.
         let committee = crate::validators::committee::CommitteeTable::for_snapshot(
             &validator_snapshot,
             0,
@@ -761,7 +761,7 @@ impl FinalityAggregator {
     }
 
     /// Start a round under a seat table the caller already derived, so Instant
-    /// Seat Handover (section 7.5) is reflected in the quorum. The live path
+    /// Seat Handover is reflected in the quorum. The live path
     /// uses this; [`Self::new`] derives the base table for callers that hold
     /// only a snapshot.
     #[must_use]
@@ -1184,7 +1184,7 @@ impl FinalityCert {
         }
 
         // The quorum is counted in seats, exactly as the aggregator that
-        // produced this certificate counted it (section 7.4.3). The table must
+        // produced this certificate counted it. The table must
         // be the one the certificate names: counting a handed-over round
         // against the base table would credit the wrong validators.
         if committee.epoch != self.epoch {

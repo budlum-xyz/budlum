@@ -80,7 +80,7 @@ pub struct Metrics {
     pub consensus_round_seconds: Histogram,
     pub finality_lag: IntGauge,
     /// 1 when the recovery tracker is stalled or finality lag reaches the
-    /// chain-specific eight-checkpoint recovery threshold (Section 7.7).
+    /// chain-specific eight-checkpoint recovery threshold.
     pub finality_stalled: IntGauge,
     pub storage_db_size_bytes: IntGauge,
     pub storage_write_seconds: Histogram,
@@ -208,7 +208,7 @@ pub struct Metrics {
     pub bns_name_rows: IntGauge,
     /// B15: names currently inside their grace window.
     ///
-    /// The gauge the directive asks for beside the name count: a registry can
+    /// The gauge kept beside the name count: a registry can
     /// look healthy by row count while a large share of it is only waiting to
     /// be reclaimed, and an owner in grace can still rescue the name.
     pub bns_names_in_grace: IntGauge,
@@ -278,7 +278,7 @@ pub struct Metrics {
     ///
     /// `finality_lag` counts blocks, so the same one-checkpoint delay reads
     /// as `5` on the testnet (5-block checkpoints) and `10` on mainnet. The
-    /// recovery threshold in Section 7.7 is stated in checkpoints, and an
+    /// recovery threshold (eight intervals) is stated in checkpoints, and an
     /// operator should not have to divide by the interval at the alert. This
     /// gauge is that division.
     pub finality_lag_checkpoints: IntGauge,

@@ -14,13 +14,13 @@ import java.security.MessageDigest
  * The production Android UI does not instantiate this simulated state machine;
  * its wallet and duty paths fail closed until native/on-chain integration.
  *
- * Models Section 7.9 invariants:
+ * Models these invariants:
  * - `TESTNET_CHAIN_ID = 45261`
- * - Default network policy: `NetworkPolicy.UnmeteredOnly` (Wi-Fi only, R-33)
- * - Thermal pause: non-disablable (`thermalPause == true`, R-35)
+ * - Default network policy: `NetworkPolicy.UnmeteredOnly` (Wi-Fi only)
+ * - Thermal pause: non-disablable (`thermalPause == true`)
  * - Custody quota: `[1 GiB, 64 GiB]`, default `4 GiB`
- * - Low free-space floor: `< 2 GiB` emits `DutyTx.ReleaseShares` (R-34)
- * - Graceful leave: releases all custody shares and initiates stake unbonding (V-1)
+ * - Low free-space floor: `< 2 GiB` emits `DutyTx.ReleaseShares`
+ * - Graceful leave: releases all custody shares and initiates stake unbonding
  */
 object MobileConstants {
     const val TESTNET_CHAIN_ID: Long = 45_261L
@@ -55,7 +55,7 @@ object ValidatorOnboardingGate {
 private fun littleEndianU64(value: Long): ByteArray =
     ByteBuffer.allocate(Long.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()
 
-/** SHA3-256 over the four length-prefixed fields in presence/v1 (G-5). */
+/** SHA3-256 over the four length-prefixed fields in presence/v1. */
 internal fun presenceSigningDigest(chainId: Long, window: Long, classTag: Byte): ByteArray {
     require(chainId >= 0L) { "chain id must be an unsigned 64-bit value" }
     require(window >= 0L) { "presence window must be non-negative" }
@@ -119,7 +119,7 @@ data class Policy(
         return copy(thermalPause = true)
     }
 
-    /** Storage reward multiplier in basis points (halved when symbol serving is off, Section 7.9.4). */
+    /** Storage reward multiplier in basis points (halved when symbol serving is off). */
     fun symbolRewardWeightBps(): Int = if (serveSymbols) 10_000 else 5_000
 }
 
@@ -178,7 +178,7 @@ sealed interface DutyTx {
 }
 
 /**
- * Manages `noBackupFilesDir/bud/` segment share files (Section 7.9.5).
+ * Manages `noBackupFilesDir/bud/` segment share files.
  */
 class ShareCustodyDirectory(
     private val rootDir: File,

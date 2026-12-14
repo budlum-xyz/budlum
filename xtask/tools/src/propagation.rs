@@ -1,5 +1,4 @@
-//! `propagation-sim`: the block propagation measurement of
-//!.
+//! `propagation-sim`: the block propagation measurement.
 //!
 //! A deterministic discrete-event simulation of store-and-forward gossip:
 //! `nodes` nodes, each linked to `degree` random peers, every link with its

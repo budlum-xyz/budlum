@@ -1,4 +1,4 @@
-//! Access tiering and temperature observation log (Section 6.14 items 8-9).
+//! Access tiering and temperature observation log.
 //! exposed for RPC access telemetry and archival tier monitoring.
 //!
 //! On testnet (`45261`), `SlowY` archival codecs are open and [`AccessTierTracker`]
@@ -26,7 +26,7 @@ pub const COLD_MAX_ACCESSES: usize = 1;
 /// Additional seconds (`30` days) an object must remain [`AccessTier::Cold`] before archival eligibility.
 pub const COLD_DWELL_FOR_ARCHIVE_SECS: u64 = 30 * 86_400;
 
-/// Observed access temperature tier (Section 6.14 item 8).
+/// Observed access temperature tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccessTier {
     Hot,
@@ -52,7 +52,7 @@ struct ObjectAccessLog {
     recent_access_secs: Vec<u64>,
 }
 
-/// Node-local access estimator recording temperature transitions (Section 6.14 item 8).
+/// Node-local access estimator recording temperature transitions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccessTierTracker {
     #[serde(with = "crate::core::map_keys")]
@@ -184,7 +184,7 @@ impl AccessTierTracker {
     }
 
     /// Return public objects eligible for archival `SlowY` / Codec `13` conversion
-    /// when expansion-tier conversion is enabled (`Section 6.14 item 8`).
+    /// when expansion-tier conversion is enabled.
     ///
     /// Active on testnet (`AccessTierTracker::testnet_converts_objects() == true`);
     /// returns an empty list when `expansion_enabled == false` and never

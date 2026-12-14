@@ -27,7 +27,7 @@ jobs:
     # the top of the file.
     # CI Expansion item 10: performance regression tracking.
     # It runs the Criterion benchmarks and stores the results as an artifact.
-    name: Benchmark Regression (item 10)
+    name: Benchmark Regression
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

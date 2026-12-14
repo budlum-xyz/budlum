@@ -1,6 +1,6 @@
 //! Static gate: dependent application modules (BNS, `SocialFi`, Data Market, and
 //! the Education Domain) bind B.U.D. `ContentRef` / `ContentId` and never use
-//! retired 2.0 `RegisterManifest` registration (Section 5.6).
+//! retired 2.0 `RegisterManifest` registration.
 
 use std::path::Path;
 

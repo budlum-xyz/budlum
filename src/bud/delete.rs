@@ -1,5 +1,5 @@
 //! Reference dependencies, cryptographic shredding (`SocialDelete`), and DAO
-//! public content deletion (Section 6.8.2 & Section 6.8.3).
+//! public content deletion.
 //!
 //! exposed for `BudRegistry`, `BudTx::SocialDelete`, and governance takedown.
 //!
@@ -114,7 +114,7 @@ pub struct ShredOutcome {
     pub object_deleted: bool,
 }
 
-/// Check the Section 6.8.2.3 same-owner rule before registering or transferring
+/// Check the same-owner rule before registering or transferring
 /// a dependent delta/derived object.
 #[must_use]
 pub fn check_same_owner_dependency(dependent_owner: &Address, base_owner: &Address) -> bool {

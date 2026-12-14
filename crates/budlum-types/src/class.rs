@@ -1,16 +1,16 @@
 //! The validator class and the per-class parameters both sides read.
 //!
-//! `ValidatorClass` moved here verbatim from `src/validators/mod.rs` (directive
-//! section 7.2); the node re-exports it, so every existing path keeps working.
+//! `ValidatorClass` moved here verbatim from `src/validators/mod.rs`; the node
+//! re-exports it, so every existing path keeps working.
 //! It moved because the mobile core has to put the class tag into the presence
-//! message it signs (section 7.8) and pick its audit deadline from the class,
-//! and it must not link the node to do so (section 7.9.5). A second enum on the
+//! message it signs and pick its audit deadline from the class,
+//! and it must not link the node to do so. A second enum on the
 //! phone would agree with the node on every input until somebody reordered a
 //! variant.
 //!
-//! The per-class windows below are written in hours where the directive writes
-//! them in hours, and converted to epochs with section 6.21.3's formula, so no
-//! consensus decision reads a wall clock (G-2, section 6.21.3 item 1).
+//! The per-class windows below are written in hours where the parameter is
+//! stated in hours, and converted to epochs with [`hours_to_epochs`], so no
+//! consensus decision reads a wall clock.
 //! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
 
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,7 @@ impl ValidatorClass {
         }
     }
 
-    /// The presence window, in epochs (section 7.8 item 1): one epoch for a
+    /// The presence window, in epochs: one epoch for a
     /// Full validator, four for both phone classes (ten minutes on testnet).
     #[must_use]
     pub const fn presence_window_epochs(self) -> u64 {
@@ -92,7 +92,7 @@ impl ValidatorClass {
     }
 
     /// How long a validator may stay unseen before it is suspended (section
-    /// 7.2): one day, 72 hours, seven days. Suspension is not a slash (V-4).
+    /// 7.2): one day, 72 hours, seven days. Suspension is not a slash.
     #[must_use]
     pub const fn suspension_hours(self) -> u64 {
         match self {
@@ -102,7 +102,7 @@ impl ValidatorClass {
         }
     }
 
-    /// The suspension threshold in epochs (section 6.21.3).
+    /// The suspension threshold in epochs.
     pub fn suspension_threshold_epochs(
         self,
         slot_ms: u64,
@@ -111,7 +111,7 @@ impl ValidatorClass {
         hours_to_epochs(self.suspension_hours(), slot_ms, epoch_len)
     }
 
-    /// The custody audit answer window (section 7.2): two epochs for a Full
+    /// The custody audit answer window: two epochs for a Full
     /// validator, 24 hours for an Android phone, 48 hours for an iPhone.
     #[must_use]
     pub const fn audit_window(self) -> AuditWindow {
@@ -122,7 +122,7 @@ impl ValidatorClass {
         }
     }
 
-    /// The audit answer window in epochs (section 6.21.3).
+    /// The audit answer window in epochs.
     pub fn audit_window_epochs(
         self,
         slot_ms: u64,
@@ -148,8 +148,8 @@ impl ValidatorClass {
     }
 }
 
-/// How the directive states an audit window: Full validators in epochs,
-/// phones in hours (section 7.2).
+/// How an audit window is stated: Full validators in epochs,
+/// phones in hours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditWindow {
     Epochs(u64),
@@ -157,11 +157,11 @@ pub enum AuditWindow {
 }
 
 /// Convert a window written in hours to epochs:
-/// `ceil(hours * 3600 / (slot * epoch length))` (section 6.21.3 item 2).
+/// `ceil(hours * 3600 / (slot * epoch length))`.
 ///
 /// `slot_ms` is the slot in milliseconds, as the node's consensus parameters
 /// carry it, so the division is exact for every profile. Integer arithmetic
-/// only (G-2). Invalid zero parameters and an unrepresentable result are
+/// only. Invalid zero parameters and an unrepresentable result are
 /// errors; silently substituting one would invent a consensus schedule.
 ///
 /// # Errors
@@ -221,7 +221,7 @@ mod tests {
         assert!(!ValidatorClass::MobileOpportunistic.holds_seat());
     }
 
-    /// Section 7.8 item 1: the Mobile window is four epochs, ten minutes on
+    /// The Mobile window is four epochs, ten minutes on
     /// testnet.
     #[test]
     fn mobile_presence_window_is_ten_minutes_on_testnet() {
@@ -231,9 +231,9 @@ mod tests {
         assert_eq!(ValidatorClass::Full.presence_window_epochs(), 1);
     }
 
-    /// Section 7.2 thresholds, converted on the testnet profile.
+    /// The per-class suspension thresholds, converted on the testnet profile.
     #[test]
-    fn suspension_thresholds_follow_section_7_2() {
+    fn suspension_thresholds_follow_the_class_table() {
         assert_eq!(
             ValidatorClass::Full.suspension_threshold_epochs(SLOT_MS, EPOCH_LEN),
             Ok(576)
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_windows_follow_section_7_2() {
+    fn audit_windows_follow_the_class_table() {
         assert_eq!(ValidatorClass::Full.audit_window(), AuditWindow::Epochs(2));
         assert_eq!(
             ValidatorClass::Full.audit_window_epochs(SLOT_MS, EPOCH_LEN),

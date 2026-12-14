@@ -40,7 +40,7 @@ jobs:
     # Note: src/ and budzero carry `#![forbid(unsafe_code)]` and a clean 0-unsafe
     # base; this gate is an early warning for UB surfacing through the
     # dependency chain and for MIR-level errors.
-    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19) (item 4)
+    name: Miri UB Inspection (crypto + budzero, nightly-2026-07-19)
     runs-on: ubuntu-latest
     # Raising this number is not what fixes the storage step, and the two
     # previous attempts to fix it that way are why the measurement is written

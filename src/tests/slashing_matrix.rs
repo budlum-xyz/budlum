@@ -1,7 +1,7 @@
 //! Slashing test matrix.
 //!
 //! Separate test scenarios: double-sign, non-slashing downtime evidence and
-//! invalid attestation spam. Absence is suspension-only under invariant V-4.
+//! invalid attestation spam. Absence is suspension-only.
 
 #[cfg(test)]
 mod tests {

@@ -27,7 +27,7 @@ pub const MAX_MOVE_KNOWN_EE_ID: u8 = 0x0C;
 /// (`types/src/transaction/authenticator.rs`, `Scheme` enum) and recorded in `deny.toml`.
 pub const APTOS_PINNED_COMMIT: &str = "81d89f428fe8e4b69d53b4916993e9a930afc37c";
 
-/// Reserved Budlum Move local-alias authentication-key scheme byte (Section 8.4.2 rule 2).
+/// Reserved Budlum Move local-alias authentication-key scheme byte.
 pub const BUDLUM_MOVE_ALIAS_SCHEME_BYTE: u8 = 0xBD;
 
 /// Complete list of `Scheme` discriminant bytes defined in pinned `aptos-core`
@@ -81,8 +81,7 @@ pub fn is_scheme_byte_unused_in_pinned_aptos(scheme_byte: u8) -> bool {
     !APTOS_USED_SCHEME_BYTES.contains(&scheme_byte)
 }
 
-/// Derive the canonical 32-byte Move local alias `SHA3-256(local32 || 0xBD)`
-/// (Section 8.4.2).
+/// Derive the canonical 32-byte Move local alias `SHA3-256(local32 || 0xBD)`.
 #[must_use]
 pub fn derive_move_alias(local_address: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();

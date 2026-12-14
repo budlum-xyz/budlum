@@ -1,5 +1,5 @@
 //! Acceptance-criteria tests for the permissionless participation model and the
-//! Isolation of the permissioned `PoA` domain (master-context Section 2).
+//! Isolation of the permissioned `PoA` domain.
 //!
 //! These tests are the executable form of the instruction set's acceptance
 //! Criteria:

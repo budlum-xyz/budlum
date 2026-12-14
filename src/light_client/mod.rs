@@ -179,7 +179,7 @@ pub struct VerifiedUniversalRoute {
     pub route_digest: crate::domain::types::Hash32,
 }
 
-/// Trust anchor and verified checkpoint shared with `budlum-mobile-core` (K-4, K-G.6).
+/// Trust anchor and verified checkpoint shared with `budlum-mobile-core` (K-G.6).
 pub use budlum_types::checkpoint::{TrustedCheckpoint, VerifiedCheckpoint};
 
 /// Why a checkpoint failed light-client verification.
@@ -276,8 +276,8 @@ pub struct LightClient {
         Option<Box<crate::consensus::universal_finality::GlobalFinalityCertificate>>,
 }
 
-/// What a light client's verified checkpoints rest on (Section 6.2 of the PQ
-///). Shown to the user beside every answer.
+/// What a light client's verified checkpoints rest on. Shown to the user
+/// beside every answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// WIRING: light-client surface - the sync doors that read it land with their wiring.
 pub enum TrustMode {

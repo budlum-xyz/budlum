@@ -25,8 +25,8 @@
 //! the gate complete without an exemption list, and forces every new
 //! `BUDLUM_*` literal through review in all cases.
 
-/// The FIPS 204 and FIPS 205 context strings of (section 6.5 of the
-///), registered here so the whole separation surface is read in one
+/// The FIPS 204 and FIPS 205 context strings (the frozen context table),
+/// registered here so the whole separation surface is read in one
 /// place. They are not `BDLM_*` hash tags: a context string rides inside the
 /// ML-DSA or SLH-DSA signature, under the hash tags. The constants live in
 /// [`super::ctx`] so `crates/wallet-core` can mount the same file.

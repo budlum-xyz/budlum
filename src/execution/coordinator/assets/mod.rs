@@ -1,7 +1,7 @@
 //! Universal Asset Registry (`uel/assets`) and zero-balance cross-EE pointers.
 //!
-//! Implements section 8.8 and  items 5-6:
-//! - Every asset lives exclusively in its home environment (`Y-5`).
+//! Implements:
+//! - Every asset lives exclusively in its home environment.
 //! - `asset_id = SHA3-256("BDLM_UEL_ASSET_V1" || home_ee || len_le64 || home_ref)`.
 //! - Permissionless `RegisterAsset` reads metadata from the home EE.
 //! - `CreatePointer` deploys an immutable deterministic pointer contract in the
@@ -34,7 +34,7 @@ pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 /// Bytecode magic identifying an immutable UEL pointer contract in EVM, WASM, SVM, or Move.
 pub const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
 
-/// Canonical stateless SPL Token pointer operations (`EeId::SVM = 0x03`, section 8.8).
+/// Canonical stateless SPL Token pointer operations (`EeId::SVM = 0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplPointerOp {
@@ -68,7 +68,7 @@ pub enum MovePointerFlavor {
     Coin,
 }
 
-/// Canonical stateless Move asset pointer operations (`EeId::MOVE = 0x04`, section 8.8).
+/// Canonical stateless Move asset pointer operations (`EeId::MOVE = 0x04`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MovePointerOp {
@@ -132,7 +132,7 @@ pub fn resolve_pointer_party_for_home(
     }
 }
 
-/// Token standard classification in `uel/assets` (section 8.8 item 2).
+/// Token standard classification in `uel/assets`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetStandard {
     /// Fungible token (`ERC-20` on EVM, `CW20` on WASM).
@@ -235,7 +235,7 @@ pub fn verify_canonical_pointer_bytecode(
     Ok(Some(desc))
 }
 
-/// Derives the deterministic pointer address for `(asset_id, target_ee)` (8.8 item 5).
+/// Derives the deterministic pointer address for `(asset_id, target_ee)`.
 ///
 /// - `EeId::EVM`: 20-byte `keccak256("BDLM_UEL_POINTER_V1" || asset_id || 0x01)[12..32]`.
 /// - `EeId::WASM`: bech32 `bud1...` over `SHA3-256("BDLM_UEL_POINTER_V1" || asset_id || 0x02)`.

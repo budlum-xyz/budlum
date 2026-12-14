@@ -1,6 +1,5 @@
 //! B.U.D. CLI command builders and handlers (`bud storage *`, `bud validator *`,
-//! `bud alias show`, `bud faucet request`, and network base-fee default resolution;
-//! Section 6.22, Section 7.3).
+//! `bud alias show`, `bud faucet request`, and network base-fee default resolution).
 //! exposed for CLI binary subcommands, wallet SDK scripts, and integration tests.
 
 use serde::{Deserialize, Serialize};
@@ -342,7 +341,7 @@ pub const fn cli_storage_revoke(grant_tag: [u8; 32], revoke_secret: [u8; 32]) ->
     }
 }
 
-/// Validated `bud validator register --class full|mobile` descriptor (Section 7.3).
+/// Validated `bud validator register --class full|mobile` descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorRegisterSpec {
     pub validator: Address,

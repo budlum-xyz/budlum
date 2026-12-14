@@ -9,7 +9,7 @@
 //! `epoch_transition_does_not_mint_validator_yield`. A chain pays only when
 //! its profile enables a pool (`Network::reward_pool`).
 //!
-//! # The three shares (directive section 11.4)
+//! # The three shares
 //!
 //! One epoch budget is split into three shares: 40 percent consensus, 50
 //! percent storage and 10 percent repair and relay ([`RewardPoolSplit`]). The
@@ -30,7 +30,7 @@ pub const DEFAULT_VALIDATION_REWARD_POOL: u64 = bud(10_000_000);
 pub const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
 pub const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
 
-/// TESTNET-DEFAULT: the epoch budget is split 40 / 50 / 10 (section 11.4).
+/// TESTNET-DEFAULT: the epoch budget is split 40 / 50 / 10.
 /// The three parts are whole tenths; the storage part carries the remainder,
 /// so the parts always add up to the budget with no rounding drift.
 const POOL_TENTHS_CONSENSUS: u64 = 4;
@@ -53,7 +53,7 @@ const DEFAULT_POOL_SCHEDULE: RewardPoolSchedule = RewardPoolSchedule {
 /// `consensus` pays the seats named in finalized participation records,
 /// `storage` pays custody shares that passed their audits, and
 /// `repair_and_relay` pays approved repair symbols and active relay
-/// reservations (section 11.4). Nothing here mints: the split only divides
+/// reservations. Nothing here mints: the split only divides
 /// the pool account's own pre-funded balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewardPoolSplit {

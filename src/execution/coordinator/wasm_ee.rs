@@ -33,12 +33,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
 
-/// Maximum WASM linear memory in 64 KiB pages (`1024 * 64 KiB = 64 MiB`, 8.3.5 item 1).
+/// Maximum WASM linear memory in 64 KiB pages (`1024 * 64 KiB = 64 MiB`).
 pub const MAX_WASM_MEMORY_PAGES: u32 = 1_024;
 /// Maximum `CosmWasm` module bytecode size (2 MiB).
 pub const MAX_WASM_CODE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Forbidden `CosmWasm` IBC export symbols (section 8.15 WASM row).
+/// Forbidden `CosmWasm` IBC export symbols.
 pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
     "ibc_channel_open",
     "ibc_channel_connect",
@@ -48,7 +48,7 @@ pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
     "ibc_packet_timeout",
 ];
 
-/// Forbidden Cosmos / `CosmWasm` message families refused at runtime (section 8.15).
+/// Forbidden Cosmos / `CosmWasm` message families refused at runtime.
 pub const FORBIDDEN_COSMOS_SUBMSG_KEYS: &[&str] = &["staking", "distribution", "gov", "ibc"];
 
 fn read_leb_u32(buf: &[u8], cur: &mut usize) -> Result<u32, String> {

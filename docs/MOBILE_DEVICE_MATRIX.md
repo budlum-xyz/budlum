@@ -13,7 +13,7 @@ rules, and JSONL telemetry format validated by `budlum::registry::rehearsal::ana
 
 ## 2. Mandatory Operating Invariants
 
-1. **Non-slashing offline policy (`V-4`):** Going offline, losing Wi-Fi, or pausing on low
+1. **Non-slashing offline policy:** Going offline, losing Wi-Fi, or pausing on low
  battery transitions the validator to `Suspended` after the class-specific absence
  threshold: 24 hours for Full, 72 hours for Mobile, or 168 hours for
  MobileOpportunistic, converted to epochs with checked integer arithmetic.

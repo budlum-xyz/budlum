@@ -1583,7 +1583,7 @@ fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, Stri
     // linear in blocks, so a four-digit epoch is a few minutes of chain time.
     // The value stays inside the listing TTL ceiling the market enforces.
     const EXPIRES_AT_EPOCH: &str = "100000";
-    // There is no direct registration door: the BNS directive removed
+    // There is no direct registration door: the BNS design removed
     // `BnsRegister`, so a name exists only after a `Primary` offer from an
     // authorized seller is settled by a buyer. The ceremony names alice as the
     // seller, so this is the same two transactions a user makes.
@@ -1691,7 +1691,7 @@ fn scenario_app_binding(backend: &Backend<'_>, wallets: &Wallets) -> Result<Stri
     let before_tip = tip();
     // Remote app binding (`app_binding`) is closed on public testnet (45261)
     // and mainnet (45260); only devnet (45262) keeps the door open. Verify the
-    // live fail-closed boundary (G-7): registration must either be refused at
+    // live fail-closed boundary: registration must either be refused at
     // submission or dropped in execution without creating a binding row or
     // crediting the mirror account.
     let register_result = backend.bud(&[

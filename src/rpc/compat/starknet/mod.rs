@@ -1,9 +1,9 @@
-//! Starknet JSON-RPC v0.7 read-only compatibility subset (`Section 8.11`).
+//! Starknet JSON-RPC v0.7 read-only compatibility subset.
 //!
 //! Serves Starknet read methods (`starknet_specVersion`, `starknet_chainId`,
 //! `starknet_blockNumber`, `starknet_getNonce`, `starknet_getStorageAt`,
 //! `starknet_getClassHashAt`) without mutating consensus state, and enforces
-//! `Section 1.5` launch-closure on testnet `45261` until activation.
+//! launch-closure on testnet `45261` until activation.
 //! WIRING: closed - the Starknet JSON-RPC listener answers "not supported"
 //! until Cairo execution is activated.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
@@ -26,7 +26,7 @@ pub const MAX_STARKNET_RPC_REQUEST_BYTES: usize = 1 << 20;
 /// Convenience: returned by `starknet_specVersion`.
 pub const STARKNET_SPEC_VERSION: &str = "0.7.1";
 
-/// Height-gated activation policy for Starknet JSON-RPC (`Section 1.5`).
+/// Height-gated activation policy for Starknet JSON-RPC.
 ///
 /// Convenience: passed to `handle_starknet_rpc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

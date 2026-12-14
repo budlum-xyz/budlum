@@ -160,7 +160,7 @@ pub struct RegistryParams {
     /// True, which made a passed proposal fail at execution with "governance
     /// Parameter is not whitelisted".
     pub max_invalid_votes_per_epoch: u64,
-    /// Deprecated compatibility flag. Absence is suspension-only under V-4;
+    /// Deprecated compatibility flag. Absence is suspension-only;
     /// setting this never enables liveness slashing. It remains in the
     /// snapshot/governance schema so historical parameter updates decode.
     pub liveness_slashing_enabled: bool,
@@ -645,7 +645,7 @@ pub const MAX_BNS_BASE_COST: u64 = 1_000_000;
 /// Governance is not a rubber stamp: a single vote may not multiply the price
 /// by more than this (or divide it by more than this), so a compromised or
 /// mistaken proposal cannot reprice the whole namespace in one step. Ten is the
-/// directive's bound; a larger move needs a second proposal, which is a second
+/// bound; a larger move needs a second proposal, which is a second
 /// chance to see it.
 pub const BNS_BASE_COST_MAX_STEP_FACTOR: u64 = 10;
 

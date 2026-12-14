@@ -683,7 +683,7 @@ impl GenesisConfig {
     /// The reward pool flag is consistent with the chain it is written into.
     ///
     /// A mainnet genesis may not turn the pool on: there is no mainnet
-    /// schedule yet ( is Ayaz's), and a flag with no schedule would fund
+    /// schedule yet, and a flag with no schedule would fund
     /// nothing while telling operators the pool is live. Refusing names the
     /// owner instead of failing later as an empty epoch payout.
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
@@ -1351,8 +1351,8 @@ impl GenesisConfig {
         }
 
         // The bootstrap consensus domains are genesis state, written into
-        // the settlement registry here and nowhere else (
-        //): every node that builds this genesis holds the same domains,
+        // the settlement registry here and nowhere else:
+        // every node that builds this genesis holds the same domains,
         // and a restart replays them instead of rewriting their status. A PoA
         // domain with a ceremony authority set is ready at genesis; a PoA
         // domain without one starts frozen and opens only through governance,

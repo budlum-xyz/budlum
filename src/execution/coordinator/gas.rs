@@ -1,6 +1,6 @@
 //! Budlum Gas Unit (BGU) budgets, soft per-EE limits, and EIP-1559 fee split.
 //!
-//! Implements section 8.9 and section 11.3:
+//! Implements:
 //! - Block limit: `60_000_000` BGU (TESTNET-DEFAULT).
 //! - Soft per-environment limits: EVM `30_000_000`, WASM `24_000_000`,
 //!   SVM `24_000_000`, Move `24_000_000` (`1 Move unit = 100 BGU`),
@@ -20,7 +20,7 @@ use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Hard block-wide BGU ceiling (section 8.9 item 2).
+/// Hard block-wide BGU ceiling.
 pub const BLOCK_BGU_LIMIT: u64 = 60_000_000;
 
 const _: () = assert!(
@@ -35,7 +35,7 @@ pub const BASE_FEE_MAX_CHANGE_DENOM: u128 = 8;
 /// Genesis floor for UEL base fee: 1,000,000 attoBUD/BGU (`10^-6` atom/BGU).
 pub const MIN_UEL_BASE_FEE_ATTOS: u128 = 1_000_000;
 
-/// Soft per-environment BGU limits within a single block (section 8.9 item 3).
+/// Soft per-environment BGU limits within a single block.
 pub const EVM_SOFT_BGU_LIMIT: u64 = 30_000_000;
 pub const WASM_SOFT_BGU_LIMIT: u64 = 24_000_000;
 pub const SVM_SOFT_BGU_LIMIT: u64 = 24_000_000;
@@ -65,7 +65,7 @@ pub const fn soft_limit_for_ee(ee: EeId) -> Option<u64> {
     }
 }
 
-/// Converts environment-native gas units to BGU (section 8.9 item 3).
+/// Converts environment-native gas units to BGU.
 ///
 /// exposed for: UEL environment adapters and gas calibration (..).
 ///
@@ -167,7 +167,7 @@ const fn mul_div_floor_u128(base: u128, factor: u128, denom: u128) -> u128 {
         .saturating_add((r * factor) / denom)
 }
 
-/// Computes the next block's UEL base fee in attoBUD per BGU (section 8.9 item 5).
+/// Computes the next block's UEL base fee in attoBUD per BGU.
 #[must_use]
 pub fn next_uel_base_fee_attos(current_base_fee_attos: u128, block_gas_used_bgu: u64) -> u128 {
     let base = current_base_fee_attos.max(MIN_UEL_BASE_FEE_ATTOS);

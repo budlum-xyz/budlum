@@ -1,4 +1,4 @@
-//! Canonical AI inference layer types (section 1).
+//! Canonical AI inference layer types.
 //!
 //! Provides deterministic model registry specifications, bounded execution reference
 //! Payloads, attestation request/result primitives, and consensus agreement outcomes.
@@ -1696,7 +1696,7 @@ mod permyriad_tests {
         assert_eq!(rep.trust_score_permyriad(), 4_550);
     }
 
-    /// G-2: the same counters give the same score on every node, and the
+    /// Determinism: the same counters give the same score on every node, and the
     /// score never leaves `0..=10_000`.
     #[test]
     fn permyriad_scores_are_total_over_extreme_counters() {

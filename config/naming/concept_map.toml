@@ -282,7 +282,7 @@ allow_paths = ["xtask/gates/src/gates/bud_forbidden_phrases.rs"]
 [[concept]]
 old = ["Sera", "Greenhouse", "Floem", "Phloem", "Ksilem", "Xylem", "Genotip", "Genotype", "Fenotip", "Phenotype", "Tomurcuk", "Çiçek", "Meyve", "Kök Sözleşmesi", "Yuva", "Nakil"]
 patterns = ['(?i)(^|[^a-z])sera($|[^a-z])', '(?i)greenhouse', '(?i)floem', '(?i)phloem', '(?i)ksilem', '(?i)xylem', '(?i)genotip', '(?i)genotype', '(?i)fenotip', '(?i)phenotype', '(?i)tomurcuk', '\bÇiçek\b', '\bMeyve\b', '(?i)kök sözleşmesi', '\bYuva\b', '\bNakil\b']
-new_code = "object_layer and Section 2.2 object layer terms"
+new_code = "object_layer terms"
 term_en = "Universal Object Layer (UOL) terms"
 term_tr = "Evrensel Nesne Katmanı (UOL) terimleri"
 area = "object layer"

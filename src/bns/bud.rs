@@ -1,4 +1,4 @@
-//! B.U.D. content binding and view resolution for BNS (Section 5.6).
+//! B.U.D. content binding and view resolution for BNS.
 //! exposed for BNS RPC handlers, `BudContentGateway`, and dApp resolution.
 //!
 //! Each BNS name binding carries a B.U.D. [`ContentRef`] (`ContentId`,

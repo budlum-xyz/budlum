@@ -20,8 +20,8 @@
 //! that computes a commitment the proof system cannot open loses the note without
 //! any single crate's tests noticing.
 //!
-//! An algebraic hash is never the hash of a long-lived signature or commitment
-//!; this one lives inside the VM, where the
+//! An algebraic hash is never the hash of a long-lived signature or commitment;
+//! this one lives inside the VM, where the
 //! proof system needs a hash that is cheap to arithmetise.
 //!
 //! WIRING: the reference definition of the set. Today the VM, the AIR and the

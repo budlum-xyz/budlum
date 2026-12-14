@@ -1,7 +1,6 @@
 import Foundation
 
-/// Bilingual localization bundle (EN and TR) for the iOS `MobileOpportunistic` app
-/// (Section 7.10,  item 5).
+/// Bilingual localization bundle (EN and TR) for the iOS `MobileOpportunistic` app.
 ///
 /// Turkish codepoints are represented with explicit Unicode scalar escapes so source
 /// files remain pure ASCII across repository-wide lint gates.

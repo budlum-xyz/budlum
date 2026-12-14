@@ -1,4 +1,4 @@
-//! Duty engine: the production path of the mobile core (section 7.9.1).
+//! Duty engine: the production path of the mobile core.
 
 use crate::custody::{Audit, CustodyProofBatch};
 use crate::error::CoreError;
@@ -9,7 +9,7 @@ use crate::quota::{below_floor, QUOTA_MIN_BYTES};
 use crate::relay::{RelayOffer, RelayPool};
 use crate::store::{AssignedShare, ShareId, ShareStore};
 
-/// Testnet chain id (section 1.5).
+/// Testnet chain id.
 pub const TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// A duty-lane transaction this core wants the host to submit.
@@ -55,7 +55,7 @@ pub enum Connection {
     Relay(RelayOffer),
 }
 
-/// Snapshot for the persistent notification (section 7.9.3).
+/// Snapshot for the persistent notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreStatus {
     /// Whether the duty loop is running.
@@ -143,7 +143,7 @@ impl MobileCore {
     /// # Errors
     ///
     /// [`CoreError`] when the quota is out of range, or above the class cap
-    /// (8 GiB for an opportunistic validator, section 7.2).
+    /// (8 GiB for an opportunistic validator).
     pub fn set_policy(&mut self, policy: Policy) -> Result<(), CoreError> {
         if !policy.thermal_pause {
             return Err(CoreError::new(

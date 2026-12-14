@@ -1,7 +1,7 @@
 //! B.U.D. video commitment over logical frames.
 //! exposed for upload commitment binding and client-side frame verification.
 //!
-//! Per Section 6.15:
+//! Construction:
 //! 1. Each segment folds its ordered logical frame digests via [`fold_frame_digests`].
 //! 2. Segment results chain sequentially into one 32-byte video commitment.
 //! 3. The video commitment is never stored inside a BOF-1 object; it is derived

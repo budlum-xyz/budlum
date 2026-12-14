@@ -31,21 +31,16 @@ library BudlumLms {
     uint256 private constant CHAIN_TMP_AT = 23;
     uint256 private constant KC_HEADER_LEN = 22;
 
-    /// The tree height of an `LMS_SHA256_M32_H*` type code, 0 when unknown.
-    function height(uint32 lmsType) internal pure returns (uint256) {
-        if (lmsType == 5) return 5;
-        if (lmsType == 6) return 10;
-        if (lmsType == 7) return 15;
-        return 0;
-    }
-
     /// Whether `sig` is an LMS signature of `message` under `pk` (the 56-byte
     /// RFC 8554 public key).
     function verify(bytes calldata pk, bytes memory message, bytes calldata sig) internal view returns (bool) {
         if (pk.length != PUBLIC_KEY_LEN) return false;
         uint32 lmsType = uint32(bytes4(pk[0:4]));
         if (uint32(bytes4(pk[4:8])) != LMOTS_SHA256_N32_W4) return false;
-        uint256 h = height(lmsType);
+        uint256 h;
+        if (lmsType == 5) h = 5;
+        else if (lmsType == 6) h = 10;
+        else if (lmsType == 7) h = 15;
         if (h == 0 || sig.length != SIG_FIXED + h * N) return false;
         uint32 q = uint32(bytes4(sig[0:4]));
         if (uint32(bytes4(sig[4:8])) != LMOTS_SHA256_N32_W4) return false;

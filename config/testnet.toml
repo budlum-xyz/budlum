@@ -32,7 +32,7 @@ identity_file = "./secrets/testnet-node-id.key"
 #   seeds.<TESTNET_DOMAIN> A 203.0.113.7
 #   seeds.<TESTNET_DOMAIN> A 198.51.100.4
 # The node does not read libp2p `_dnsaddr` TXT records. The real
-# addresses come from the operators (DECISIONS.md, section 10.3).
+# addresses come from the operators.
 bootnodes = []
 dns_seeds = []
 max_peers = 75

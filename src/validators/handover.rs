@@ -1,7 +1,7 @@
-//! Instant Duty Handover (Section 7.6) and Disaster Recovery Mode (Section 7.7).
+//! Instant Duty Handover and Disaster Recovery Mode.
 //!
-//! Budlum validators never forfeit stake merely for going offline (`V-4`), and
-//! Mobile / `MobileOpportunistic` validators never sit on the finality path (`V-2`).
+//! Budlum validators never forfeit stake merely for going offline, and
+//! Mobile / `MobileOpportunistic` validators never sit on the finality path.
 //! Every protocol duty therefore defines a deterministic, bounded-latency
 //! handover rule when its current holder fails to respond, alongside a bounded
 //! disaster recovery mode when more than one third of active finality seats go
@@ -47,42 +47,41 @@ pub const PROPOSER_ROUND_TIMEOUT_MS: u64 = 3_000;
 const _: () = assert!((PROPOSER_ROUND_TIMEOUT_MS as u128) == ROUND_TIMEOUT_MS);
 
 /// Consecutive missed `SeatParticipation` checkpoints before an active finality
-/// seat hands over to the standby Full queue (Section 7.6, Row 2).
+/// seat hands over to the standby Full queue.
 pub const SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER: u32 = 2;
 
 /// Divisor capping per-checkpoint seat handovers to `ceil(S / 10)` so seat
-/// turnover stays gradual under correlated jitter (Section 7.6, Row 2).
+/// turnover stays gradual under correlated jitter.
 pub const SEAT_MAX_HANDOVER_DIVISOR: usize = 10;
 
 /// Testnet checkpoint interval in blocks (`I = 5`).
 pub const TESTNET_CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
 /// Unseen Full validator window before its custody shares enter lazy repair
-/// (24 hours, Section 7.6, Row 4).
+/// (24 hours).
 pub const FULL_DURABILITY_UNSEEN_HOURS: u64 = 24;
 
 /// Unseen Mobile validator window before its custody shares enter lazy repair
-/// (7 days = 168 hours, Section 7.6, Row 4).
+/// (7 days = 168 hours).
 pub const MOBILE_DURABILITY_UNSEEN_HOURS: u64 = 168;
 
 /// Maximum block delay when a proposer omits a ready `PresenceAggregate`
-/// (next block proposer includes it: 1 block, Section 7.6, Row 9).
+/// (next block proposer includes it: 1 block).
 pub const PRESENCE_FALLBACK_MAX_BLOCKS: u64 = 1;
 
-/// Checkpoint intervals without finality before entering disaster recovery mode
-/// (Section 7.7).
+/// Checkpoint intervals without finality before entering disaster recovery mode.
 pub const FINALITY_STALL_CHECKPOINTS: u64 = 8;
 
 /// Blocks without finality before `budlum_finality_stalled` becomes `1` and the
-/// node enters disaster recovery mode (`8 * 5 = 40` blocks, Section 7.7).
+/// node enters disaster recovery mode (`8 * 5 = 40` blocks).
 pub const FINALITY_STALL_BLOCKS: u64 =
     FINALITY_STALL_CHECKPOINTS * TESTNET_CHECKPOINT_INTERVAL_BLOCKS;
 
 /// Full epochs spent in disaster recovery mode before deriving a recovery
-/// committee from the available chain's presence records (Section 7.7).
+/// committee from the available chain's presence records.
 pub const RECOVERY_COMMITTEE_WAIT_EPOCHS: u64 = 1;
 
-/// Every protocol duty governed by Section 7.6 Instant Duty Handover.
+/// Every protocol duty governed by Instant Duty Handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DutyKind {
     /// Block proposal (1 round / 3 s).
@@ -105,7 +104,7 @@ pub enum DutyKind {
     PresenceAggregation,
 }
 
-/// Canonical latency ceiling unit for one row of the Section 7.6 handover table.
+/// Canonical latency ceiling unit for one row of the handover table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoverBound {
     /// Immediate client/peer failover with zero block wait and an optional
@@ -124,18 +123,18 @@ pub enum HandoverBound {
     UnseenHours { full_hours: u64, mobile_hours: u64 },
 }
 
-/// Specification of one row in the Section 7.6 Instant Duty Handover table.
+/// Specification of one row in the Instant Duty Handover table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DutyHandoverSpec {
     /// Duty identifier.
     pub duty: DutyKind,
     /// Deterministic handover bound.
     pub bound: HandoverBound,
-    /// Whether only `ValidatorClass::Full` may receive this duty (`V-2`).
+    /// Whether only `ValidatorClass::Full` may receive this duty.
     pub full_only: bool,
 }
 
-/// Complete 9-row Section 7.6 Instant Duty Handover specification table.
+/// Complete 9-row Instant Duty Handover specification table.
 pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     DutyHandoverSpec {
         duty: DutyKind::BlockProposal,
@@ -190,7 +189,7 @@ pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     },
 ];
 
-/// Convenience: look up the canonical Section 7.6 specification for `duty`.
+/// Convenience: look up the canonical handover specification for `duty`.
 #[must_use]
 pub fn handover_spec(duty: DutyKind) -> DutyHandoverSpec {
     for spec in HANDOVER_TABLE {
@@ -228,7 +227,7 @@ pub fn select_round_proposer(slot: u64, round: u64, active_full: &[Address]) -> 
 }
 
 /// Convenience: immediate client/peer failover for custody share reads, upload
-/// gateways, and relay reservations (Section 7.6, Rows 3, 7, 8).
+/// gateways, and relay reservations (Rows 3, 7, 8).
 #[must_use]
 pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Option<Address> {
     candidates
@@ -238,14 +237,12 @@ pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Optio
 }
 
 /// Convenience: hand every custody assignment not acknowledged within the
-/// ack deadline to the next holder the placement rule draws (Section 7.6,
-/// Row 5). Returns how many assignments moved.
+/// ack deadline to the next holder the placement rule draws. Returns how many assignments moved.
 pub fn handover_custody_assignments(registry: &mut BudRegistry, current_epoch: u64) -> usize {
     registry.handover_unacked(current_epoch)
 }
 
-/// Convenience: coordinate 20-block repair task handover on `scheduler`
-/// (Section 7.6, Row 6).
+/// Convenience: coordinate 20-block repair task handover on `scheduler`.
 pub fn handover_repair_tasks(
     scheduler: &mut RepairScheduler,
     current_height: u64,
@@ -254,7 +251,7 @@ pub fn handover_repair_tasks(
     scheduler.handover_expired(current_height, full_candidates)
 }
 
-/// One pending `PresenceAggregate` payload awaiting block inclusion (Section 7.6, Row 9).
+/// One pending `PresenceAggregate` payload awaiting block inclusion.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingPresenceAggregate {
     /// Presence window identifier.
@@ -314,9 +311,9 @@ impl PresenceAggregateQueue {
     }
 }
 
-/// Finality seat handover tracker implementing Section 7.6 Row 2 (`Instant Seat Handover`).
+/// Finality seat handover tracker implementing `Instant Seat Handover`.
 ///
-/// Invariant `V-2` is enforced at construction and registration: only
+/// The Full-only invariant is enforced at construction and registration: only
 /// [`ValidatorClass::Full`] validators can enter `active_seats` or `standby_queue`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeatHandoverTracker {
@@ -328,7 +325,7 @@ pub struct SeatHandoverTracker {
 
 impl SeatHandoverTracker {
     /// Convenience: build an epoch's seat tracker from candidate `(address, class)`
-    /// entries, filtering strictly to `ValidatorClass::Full` (`V-2`).
+    /// entries, filtering strictly to `ValidatorClass::Full`.
     #[must_use]
     pub fn from_epoch_candidates(
         max_seats: usize,
@@ -464,7 +461,7 @@ pub const fn is_finality_stalled(head_height: u64, finalized_height: u64) -> boo
     )
 }
 
-/// Node-level disaster recovery tracker implementing Section 7.7.
+/// Node-level disaster recovery tracker.
 ///
 /// Tracks when finality stalls (`lag >= 40` blocks), drives the
 /// `budlum_finality_stalled` Prometheus gauge (`0` or `1`), and enables
@@ -580,7 +577,7 @@ impl RecoveryTracker {
     /// records `(address, class, present_on_available_chain)` once at least 1
     /// epoch has elapsed in recovery mode.
     ///
-    /// Preserves invariant `V-2`: Mobile and `MobileOpportunistic` validators are
+    /// Preserves the invariant that Mobile and `MobileOpportunistic` validators are
     /// never admitted to the recovery committee. See module docs for residual
     /// partition risk `R-03`.
     #[must_use]
@@ -621,7 +618,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duty_rule_table_matches_section_7_6() {
+    fn duty_rule_table_matches_the_handover_rules() {
         let expected = [
             (
                 DutyKind::BlockProposal,

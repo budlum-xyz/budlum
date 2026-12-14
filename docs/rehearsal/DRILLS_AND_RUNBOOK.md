@@ -1,6 +1,6 @@
 # Ceremony Rehearsal, Multi-Region Topology, and Drill Suite
 
-## 1. Rehearsal Ceremony Artifact (`R-09`)
+## 1. Rehearsal Ceremony Artifact
 
 - **Fixture**: `config/ceremony-rehearsal-genesis.json`
 - **Chain ID**: `45261`
@@ -24,7 +24,7 @@ The rehearsal manifest defines the target topology required before external 72-h
 
 ## 3. Drill Matrix (`T-1` through `T-7`)
 
-Per Directive Section `0.1.3` (no fabricated external hardware measurements), deterministic in-repository protocol drills are locked by automated Rust tests in `src/tests/ceremony_and_drills.rs` and `tests/churn/main.rs`, while external multi-region / physical-phone soak runs record live telemetry into `target/testnet-rehearsal.md` when executed on provisioned infrastructure:
+No external hardware measurement is fabricated: deterministic in-repository protocol drills are locked by automated Rust tests in `src/tests/ceremony_and_drills.rs` and `tests/churn/main.rs`, while external multi-region / physical-phone soak runs record live telemetry into `target/testnet-rehearsal.md` when executed on provisioned infrastructure:
 
 | Drill | Scenario | In-Repository Deterministic Verification | External 72h Fleet Runbook Step |
 |---|---|---|---|

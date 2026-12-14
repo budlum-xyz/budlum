@@ -1,4 +1,4 @@
-//! The Ethereum JSON-RPC compatibility gateway (Section 8.11).
+//! The Ethereum JSON-RPC compatibility gateway.
 //!
 //! # What this gateway is
 //!
@@ -18,7 +18,7 @@
 //!
 //! Every method that needs the EVM state answers `-32004` and names the
 //! Budlum door for the same fact. The reason is not caution, it is the
-//! dependency order of Section 15.7: the Ethereum compatibility gateway depends on the EVM execution environment, and this opening
+//! dependency order: the Ethereum compatibility gateway depends on the EVM execution environment, and this opening
 //! RPC surface does not expose a validated end-to-end EVM execution
 //! environment. An answer invented from
 //! the Budlum account ledger would report a balance for an address whose EVM
@@ -26,7 +26,7 @@
 //! a transaction the chain refuses. A refusal that names the door is true; a
 //! plausible number is not.
 //!
-//! `eth_getProof` is not a refusal and not a wait: Section 8.10.6 makes it
+//! `eth_getProof` is not a refusal and not a wait: it is
 //! `-32601` for good at the opening layer, because the Budlum state root is not an
 //! MPT root and an MPT proof over it would be a false proof. The Budlum
 //! native proof is `bud_getAccountProof`.
@@ -79,7 +79,7 @@ enum Answer {
     /// Read from chain state. No execution environment is involved, so the
     /// answer is the same on every node at the same block.
     ChainRead,
-    /// `-32601` on purpose (Section 8.10.6: `eth_getProof`).
+    /// `-32601` on purpose (`eth_getProof`).
     MethodNotFound,
     /// `-32004`, naming the Budlum door that replaces the method.
     EeUnavailable {
@@ -114,8 +114,7 @@ struct MethodRow {
     answer: Answer,
 }
 
-/// The Ethereum subset of Section 8.11.2, in the order that section lists
-/// it, then `eth_getProof` (Section 8.10.6) and the two operator methods.
+/// The Ethereum public method subset, in its canonical order, then `eth_getProof` and the two operator methods.
 const METHODS: &[MethodRow] = &[
     MethodRow {
         name: "web3_clientVersion",
@@ -401,10 +400,10 @@ pub(crate) fn filter_error(method: &str, error: filters::FilterError) -> ErrorOb
     )
 }
 
-/// The `-32601` answer Section 8.10.6 requires for `eth_getProof`: the Budlum
+/// The `-32601` answer for `eth_getProof`: the Budlum
 /// state root is not an MPT root, so an MPT proof over it would prove nothing.
 pub(crate) fn proof_is_not_an_mpt_proof() -> ErrorObjectOwned {
-    let message = "eth_getProof: not an MPT proof (Section 8.10.6); use bud_getAccountProof";
+    let message = "eth_getProof: not an MPT proof; use bud_getAccountProof";
     ErrorObjectOwned::owned(
         METHOD_NOT_FOUND,
         message,

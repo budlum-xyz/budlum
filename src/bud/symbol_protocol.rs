@@ -2,7 +2,7 @@
 //! `/budlum/bud/custody/1`) and Mobile Wi-Fi-by-default serving policy.
 //! exposed for libp2p symbol protocol handlers, `BudContentGateway`, and `BudRpcService`.
 //!
-//! Per Section 6.11.3:
+//! Protocols and bounds:
 //! * `/budlum/bud/symbols/1`: client requests an ESI range from a segment
 //!   (capped at `64` symbols per request and `16` requests/second per peer);
 //!   holder responds with symbols and sub-block/root Merkle proofs.
@@ -21,10 +21,10 @@ use super::fountain::Symbol;
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots, SymbolRoot, View};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// libp2p protocol identifier for client symbol reads (Section 6.11.3).
+/// libp2p protocol identifier for client symbol reads.
 pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/1";
 
-/// libp2p protocol identifier for pushing custody shares to holders (Section 6.11.3).
+/// libp2p protocol identifier for pushing custody shares to holders.
 pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/1";
 
 /// Maximum symbols a peer may request in one `/budlum/bud/symbols/1` message.
@@ -51,7 +51,7 @@ pub enum LinkMetering {
     MeteredCellular,
 }
 
-/// Mobile validator serving policy (Section 6.11.3).
+/// Mobile validator serving policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MobileServePolicy {
     /// Optional user-configured daily cellular serving cap in bytes (`0` = Wi-Fi only).
@@ -138,7 +138,7 @@ pub enum SymbolProtocolError {
     BadMerkleProof,
 }
 
-/// Per-peer rate and stream limiter enforcing Section 6.11.3 bounds.
+/// Per-peer rate and stream limiter enforcing the symbol protocol bounds.
 #[derive(Debug, Default)]
 pub struct SymbolPeerLimiter {
     window_sec: BTreeMap<[u8; 32], (u64, u32)>,

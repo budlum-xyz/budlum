@@ -1,4 +1,4 @@
-//! Compatibility Lane RPC and REST gateways (section 8.11):
+//! Compatibility Lane RPC and REST gateways:
 //! - Ethereum JSON-RPC (`127.0.0.1:18547`)
 //! - Solana JSON-RPC (`127.0.0.1:18548`)
 //! - Aptos REST (`127.0.0.1:18549`)

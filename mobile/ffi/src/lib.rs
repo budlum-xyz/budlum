@@ -10,8 +10,8 @@
 //! so it may call back into the node.
 //!
 //! Duties the core produces (share releases, resume requests) wait in an
-//! outbox until the network layer of the core submits them on the duty lane
-//!. [`MobileNode::pending_duties`] reports how many wait; none
+//! outbox until the network layer of the core submits them on the duty lane.
+//! [`MobileNode::pending_duties`] reports how many wait; none
 //! is dropped.
 //!
 //! The only `unsafe` in this crate is the FFI scaffolding that
@@ -34,7 +34,7 @@ use budlum_mobile_core::{
 use budlum_types::class::AuditWindow;
 use sha3::{Digest, Sha3_256};
 
-/// The class a phone registers as (section 7.2). A phone is never `Full`.
+/// The class a phone registers as. A phone is never `Full`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PhoneClass {
     /// Android: 24 h audit window, suspended after 72 h without a passed audit.
@@ -69,12 +69,12 @@ pub enum AuditSpan {
 
 /// The consensus parameters of a phone class and the core's storage limits,
 /// read from `budlum-types` and the core so the apps keep no copy of the
-/// section 7.2 table (K-4).
+/// class table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ClassParameters {
     /// Epochs per presence window.
     pub presence_window_epochs: u64,
-    /// Hours unseen before suspension. Suspension is not a slash (V-4).
+    /// Hours unseen before suspension. Suspension is not a slash.
     pub suspension_hours: u64,
     /// The custody audit answer window.
     pub audit_window: AuditSpan,
@@ -191,7 +191,7 @@ pub fn verify_owner_wallet_proof(
 type OwnerWalletProofFn = fn(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) -> Result<bool, MobileError>;
 const _: OwnerWalletProofFn = verify_owner_wallet_proof;
 
-/// A relay the phone reaches the network through (section 7.9.3).
+/// A relay the phone reaches the network through.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Relay {
     /// libp2p multiaddress of the relay.
@@ -218,7 +218,7 @@ impl From<RelayOffer> for Relay {
     }
 }
 
-/// Which networks the node may use (section 7.9.4).
+/// Which networks the node may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NetworkUse {
     /// Wi-Fi or another unmetered network only. The default.
@@ -230,7 +230,7 @@ pub enum NetworkUse {
     },
 }
 
-/// When the node may run (section 7.9.4).
+/// When the node may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PowerUse {
     /// While charging, or on battery above 50 percent. The default.
@@ -312,7 +312,7 @@ impl From<LastAudit> for AuditState {
     }
 }
 
-/// The panel snapshot (section 7.9.5).
+/// The panel snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NodeStatus {
     /// Whether the duty loop runs.
@@ -887,7 +887,7 @@ impl MobileNode {
         relay
     }
 
-    /// Queue a resume request after a suspension (section 7.8: it takes
+    /// Queue a resume request after a suspension (it takes
     /// effect one epoch after inclusion). A resume already queued is not
     /// queued twice.
     pub fn resume(&self) {
@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn mobile_ffi_class_parameters_are_the_section_7_2_table() {
+    fn mobile_ffi_class_parameters_are_the_class_table() {
         let android = class_parameters(PhoneClass::Mobile);
         assert_eq!(android.presence_window_epochs, 4);
         assert_eq!(android.suspension_hours, 72);

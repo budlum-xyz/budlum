@@ -1,7 +1,6 @@
 //! Solidity ABI codec for the UEL Universal Call precompile at
-//! `0x000000000000000000000000000000000000B001` (`Section 8.7.2`) and the
-//! Universal Object Layer precompile at `0x000000000000000000000000000000000000B002`
-//! (`Section 9.4`).
+//! `0x000000000000000000000000000000000000B001` and the
+//! Universal Object Layer precompile at `0x000000000000000000000000000000000000B002`.
 
 use revm::primitives::{address, keccak256, Address};
 
