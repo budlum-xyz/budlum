@@ -119,6 +119,21 @@ impl QrMatrix {
         )
     }
 
+    /// Encode `payload` in byte mode at exactly ISO `version`.
+    ///
+    /// # Errors
+    ///
+    /// Empty, or a payload `version` does not hold.
+    pub fn encode_version(payload: &[u8], version: u8) -> Result<Self, QrMatrixError> {
+        if payload.is_empty() {
+            return Err(QrMatrixError::Empty);
+        }
+        Self::from_encoded(
+            &qr_encode::encode_at_version(payload, version).map_err(QrMatrixError::Encode)?,
+            BUD_QR_EC,
+        )
+    }
+
     /// Encode `text` in the alphanumeric mode, the 45 characters Base45
     /// writes: the mode a Single Frame symbol uses.
     ///

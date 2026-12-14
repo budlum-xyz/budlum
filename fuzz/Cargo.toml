@@ -225,6 +225,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_qr_layout_read"
+path = "fuzz_targets/bud_qr_layout_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_text_decode"
 path = "fuzz_targets/bud_text_decode.rs"
 test = false

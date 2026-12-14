@@ -15,6 +15,7 @@ use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
 use super::limits::{OpticalProfile, Profile};
 use super::meter::Meter;
 pub mod encode;
+pub mod layout;
 pub mod matrix;
 pub mod optical;
 pub mod png;
