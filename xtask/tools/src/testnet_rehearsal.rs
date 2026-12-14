@@ -21,6 +21,9 @@
 //! report still records what passed before it.
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
+
+#[path = "testnet_rehearsal_storage.rs"]
+mod storage;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -581,6 +584,18 @@ impl LocalStack {
         Ok(())
     }
 
+    /// Create the ceremony wallet `<name>.key` and return its address.
+    fn ceremony_wallet(&self, root: &Path, name: &str) -> Result<String, String> {
+        let key = self.ceremony_dir.join(format!("{name}.key"));
+        let out = self.run_bin(
+            root,
+            "bud",
+            &["wallet", "create", "--key-file", &key.to_string_lossy()],
+        )?;
+        line_value(&out, "address: 0x")
+            .ok_or_else(|| format!("bud wallet create printed no address for {name}"))
+    }
+
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
         // Each seat's keys are minutes of one core (a hash-based validator
@@ -621,25 +636,8 @@ impl LocalStack {
         // The rehearsal wallets are ceremony output for the reason
         // `Backend::wallet_path` gives: alice is a `.bud` primary seller, and
         // that list is a genesis field.
-        let alice_key = self.ceremony_dir.join("alice.key");
-        let alice_out = self.run_bin(
-            root,
-            "bud",
-            &[
-                "wallet",
-                "create",
-                "--key-file",
-                &alice_key.to_string_lossy(),
-            ],
-        )?;
-        let alice_addr = line_value(&alice_out, "address: 0x")
-            .ok_or("bud wallet create printed no address for alice")?;
-        let bob_key = self.ceremony_dir.join("bob.key");
-        self.run_bin(
-            root,
-            "bud",
-            &["wallet", "create", "--key-file", &bob_key.to_string_lossy()],
-        )?;
+        let alice_addr = self.ceremony_wallet(root, "alice")?;
+        self.ceremony_wallet(root, "bob")?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -688,6 +686,12 @@ impl LocalStack {
                 "7373737373737373737373737373737373737373737373737373737373737373",
                 "--bft-validator",
                 "7474747474747474747474747474747474747474747474747474747474747474",
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[0],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[1],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[2],
                 "--out",
                 &genesis_out.to_string_lossy(),
             ],
@@ -708,7 +712,8 @@ impl LocalStack {
         let quoted: Vec<String> = peers.iter().map(|b| format!("\"{b}\"")).collect();
         let toml_path = seat_dir.join("node.toml");
         let toml_body = format!(
-            "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n",
+            "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n\n\
+             [custody]\nenabled = true\n",
             quoted.join(", "),
             seat_dir.join("vote-history.json").display(),
             seat_dir.join("banned-peers.json").display()
@@ -987,15 +992,21 @@ impl LocalStack {
 
     fn stop_last_validator(&mut self) -> Result<usize, String> {
         let seat = self.seats;
-        let slot = self
-            .validators
-            .get_mut(seat - 1)
-            .ok_or("missing last validator slot")?;
+        self.stop_seat(seat)?;
+        Ok(seat)
+    }
+
+    /// Stop the validator of `seat` (from 1); its data stays for a restart.
+    fn stop_seat(&mut self, seat: usize) -> Result<(), String> {
+        let slot = seat
+            .checked_sub(1)
+            .and_then(|index| self.validators.get_mut(index))
+            .ok_or_else(|| format!("no validator seat {seat}"))?;
         if let Some(mut child) = slot.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        Ok(seat)
+        Ok(())
     }
 }
 
@@ -2048,7 +2059,45 @@ fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
         )
         && push("10. load", scenario_load(backend, &wallets))
         && push("11. validator loss and rejoin", scenario_chaos(backend));
+    if matches!(backend, Backend::Local { .. }) && verdicts.iter().all(|v| v.result.is_ok()) {
+        run_storage(backend, &wallets, &mut verdicts);
+    }
     verdicts
+}
+
+/// The B.U.D. storage steps, in order; each stops the run when it fails.
+fn run_storage(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
+    let mut push = |name: &'static str, result: Result<String, String>| -> bool {
+        let ok = result.is_ok();
+        verdicts.push(Verdict { name, result });
+        ok
+    };
+    let uploads = match storage::scenario_put(backend, wallets) {
+        Ok((uploads, detail)) => {
+            push(storage::STORAGE_STEPS[0], Ok(detail));
+            uploads
+        }
+        Err(error) => {
+            push(storage::STORAGE_STEPS[0], Err(error));
+            return;
+        }
+    };
+    let _ = push(
+        storage::STORAGE_STEPS[1],
+        storage::scenario_read(backend, wallets, &uploads),
+    ) && push(storage::STORAGE_STEPS[2], storage::scenario_audit(backend))
+        && push(
+            storage::STORAGE_STEPS[3],
+            storage::scenario_repair(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[4],
+            storage::scenario_delete(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[5],
+            storage::scenario_handover(backend, wallets, &uploads),
+        );
 }
 
 fn report_text(verdicts: &[Verdict]) -> String {
@@ -2153,6 +2202,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
 
+    let expected = match options.mode {
+        Mode::Local => SCENARIOS + storage::STORAGE_SCENARIOS,
+        Mode::Preflight | Mode::Compose => SCENARIOS,
+    };
     let verdicts = match options.mode {
         Mode::Preflight => Vec::new(),
         Mode::Compose => run_compose(root, &options)?,
@@ -2182,9 +2235,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         .filter(|verdict| verdict.result.is_err())
         .map(|verdict| verdict.name)
         .collect();
-    if failed.is_empty() && verdicts.len() == SCENARIOS {
+    if failed.is_empty() && verdicts.len() == expected {
         Ok(format!(
-            "testnet rehearsal passed: {SCENARIOS} of {SCENARIOS} scenarios; report at {}",
+            "testnet rehearsal passed: {expected} of {expected} scenarios; report at {}",
             path.display()
         ))
     } else {

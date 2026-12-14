@@ -694,6 +694,12 @@ enum GenesisAction {
         /// least four on a testnet or mainnet genesis.
         #[arg(long)]
         bft_validator: Vec<String>,
+        /// A B.U.D. parameter of the chain, `<governance key>=<value>`
+        /// (for example `bud.audit.full_ppm=1000000`); repeatable, applied
+        /// in order over the network's set and checked as governance checks
+        /// a change.
+        #[arg(long)]
+        bud_param: Vec<String>,
         /// Where to write the genesis file.
         #[arg(long, required = true)]
         out: std::path::PathBuf,
@@ -3169,7 +3175,22 @@ fn run_genesis_assemble(
             .map(|entry| parse_address(entry.strip_prefix("0x").unwrap_or(entry)))
             .collect::<Result<_, _>>()?,
     };
-    let genesis = assemble(network, inputs)?;
+    let mut genesis = assemble(network, inputs)?;
+    if !grants.bud_params.is_empty() {
+        let mut params = genesis.bud.unwrap_or_default();
+        for entry in grants.bud_params {
+            let (key, value) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("--bud-param {entry}: write <key>=<value>"))?;
+            params = params
+                .with_update(key.trim(), value.trim())
+                .map_err(|e| format!("--bud-param {entry}: {e}"))?;
+        }
+        genesis.bud = Some(params);
+        genesis
+            .validate_consensus_ceremony(network)
+            .map_err(|e| format!("--bud-param: {e}"))?;
+    }
     // The ceremony publishes the audit report beside the file
     // and its hash, so every operator can repeat the same `u128` sum.
     let audit: SupplyAudit = supply_audit(&genesis)?;
@@ -3191,6 +3212,8 @@ fn run_genesis_assemble(
 struct GenesisGrantInputs<'a> {
     fund: &'a [String],
     bns_primary_seller: &'a [String],
+    /// `<governance key>=<value>` changes to the network's B.U.D. set.
+    bud_params: &'a [String],
 }
 
 /// The lane and echo-domain inputs of `bud genesis assemble`.
@@ -5753,6 +5776,7 @@ fn main() {
                 work_members,
                 poa_authority,
                 bft_validator,
+                bud_param,
                 out,
             } => run_genesis_assemble(
                 network,
@@ -5762,6 +5786,7 @@ fn main() {
                 &GenesisGrantInputs {
                     fund,
                     bns_primary_seller,
+                    bud_params: bud_param,
                 },
                 &GenesisLaneInputs {
                     work_members: work_members.as_deref(),

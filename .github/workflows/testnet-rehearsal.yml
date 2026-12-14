@@ -3,7 +3,8 @@ name: Testnet Rehearsal
 # The full local testnet rehearsal on chain 45261:
 # - `testnet-native-e2e` (`budlum-tools testnet-rehearsal --local`) boots the
 #   PoS validator ring, RPC listener, faucet, explorer indexer, and CLI module
-#   scenarios natively on Ubuntu.
+#   scenarios natively on Ubuntu, then the B.U.D. storage steps (upload and
+#   custody, read and grant, audit, loss and repair, deletion, handover).
 # - `rehearsal` (`budlum-tools testnet-rehearsal --compose`) boots the full
 #   Docker Compose + Prometheus + Grafana stack from ops/testnet-local.yml.
 
@@ -46,7 +47,11 @@ jobs:
     # Build about 10 min, ceremony about 7, the eight debug validators
     # deriving their lane A and LMS trees about 7.5 before the chain can
     # start, then the scenarios (the chaos seat derives its keys again).
-    timeout-minutes: 75
+    # The storage steps wait on epochs of 150 s: a placement is drawn three
+    # epochs after its registration, a stopped holder is lost after ten
+    # minutes and a handover is drawn three epochs after the deletion, and
+    # the repaired seat derives its keys again; about 60 min more.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

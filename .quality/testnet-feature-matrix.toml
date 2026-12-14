@@ -44,6 +44,7 @@ gates = [
     "a_deleted_or_expired_object_can_be_uploaded_again_by_anyone",
     "retired_sets_return_to_their_size_after_retention",
     "the_same_file_sealed_twice_shares_no_field",
+    "the_local_rehearsal_runs_the_six_storage_steps",
 ]
 
 [[feature]]
