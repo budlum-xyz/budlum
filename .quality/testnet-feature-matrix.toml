@@ -140,6 +140,10 @@ gates = [
     "an_app_bundle_verifies_against_a_trusted_root_and_refuses_a_swapped_manifest",
     "a_policy_the_name_does_not_bind_is_refused",
     "a_name_proved_against_another_state_root_is_refused",
+    "the_gateway_decodes_a_site_from_symbols_without_a_paid_decode",
+    "a_site_answer_carries_the_bundle_digest_only_when_it_verifies",
+    "app_bundle_digest_matches_the_wallet_vector",
+    "the_wallet_bundle_digest_is_the_nodes",
 ]
 
 [[feature]]

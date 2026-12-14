@@ -1209,6 +1209,36 @@ one an hour after its delivery. The tests: `a_gateway_upload_reaches_every_first
 `a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`
 and `gateway_upload_is_open_on_testnet`.
 
+### Sites
+
+`bud bns publish-site --name <label>.bud --path <dir>` uploads every file of
+the directory as its own public object, on the same streaming path as `bud
+storage put --public` (`src/bin/support/storage_site.rs`). A `SiteManifest`
+maps each route (`/index.html`, `/css/site.css`, ...) to the file's
+`ContentRef` and type; it is a public object too, and `BnsSetContent` points
+the name at it once every object is registered and every holder of every
+segment has its share. Only the types the gateway serves are admitted (html,
+css, txt, js, json, png, jpeg, webp, svg, woff2), a site needs an
+`index.html`, and a file longer than one object is refused before anything is
+paid. A second publish uploads only what changed: a file live under the wallet
+with confirmed custody is kept, and an unconfirmed one is delivered again.
+Every object of the site is brought to the same end, so no file lapses before
+its manifest; `--prune` deletes the objects the previous manifest named and
+this one does not. `bud bns renew-site` extends every object to one new end,
+and `bud bns site-status` lists each object and the first epoch one lapses.
+
+The gateway (`budlum-gateway`) resolves the name against its checkpoints,
+reads the manifest and the route's object and checks each body against the
+content id the manifest names. With `[bud] mode = "symbols"`, the default, it
+collects the symbols from the holders and decodes itself; the paid decode is
+the fallback. Its answers name the verified app bundle in `x-bud-app-bundle`
+(`src/bns/README.md`, "App bundles"). The tests:
+`a_published_site_is_served_by_the_gateway_from_its_manifest`,
+`publish_site_delivers_every_share_before_it_returns`,
+`a_second_publish_uploads_only_changed_files`,
+`the_gateway_decodes_a_site_from_symbols_without_a_paid_decode` and
+`site_publishing_is_open_on_testnet`.
+
 ### Live content
 
 A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain

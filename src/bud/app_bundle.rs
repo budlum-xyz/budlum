@@ -672,6 +672,7 @@ impl StorageMirrorAttestation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bud::content_id::ContentId;
     use crate::bud::custody;
     use crate::bud::limits::{BudLimits, Profile};
     use crate::bud::pipeline::prepare_public_upload;
@@ -745,6 +746,48 @@ mod tests {
             expires_epoch: 100,
         };
         (bundle, bns.root())
+    }
+
+    #[test]
+    fn app_bundle_digest_matches_the_wallet_vector() {
+        // The bundle `budlum-wallet-core`'s `the_wallet_bundle_digest_is_the_nodes`
+        // recomputes: a browser checks a gateway's bundle header with it.
+        let content_id = ContentId {
+            kind: ContentIdKind::Public,
+            digest: [2; 32],
+            len: 10,
+        };
+        let mut record = manifest_record(b"vector");
+        record.content_id = content_id;
+        record.commitment = [3; 32];
+        record.object_len = 100;
+        record.codec = 0;
+        record.segments_root = [4; 32];
+        let bundle = AppBundle {
+            version: APP_BUNDLE_VERSION,
+            name: "alice.bud".to_string(),
+            owner: addr(1),
+            content: ContentRef::new(content_id, [3; 32], None).expect("ref"),
+            manifest_record: record,
+            policy: AppIsolationPolicy::site_default(),
+            name_proof: BnsStateProof {
+                name: "alice.bud".to_string(),
+                included: true,
+                bns_root: [5; 32],
+                meta_digest: [0; 32],
+                names_count: 1,
+                epoch: 10,
+                entry: None,
+                absence: None,
+            },
+            height: 7,
+            issued_epoch: 10,
+            expires_epoch: 100,
+        };
+        assert_eq!(
+            hex::encode(bundle.digest()),
+            "cf1da2039d4b661673c27b3cb9e66a0fe9f31b4b71de01cb45b649fdcf5dc664"
+        );
     }
 
     #[test]
