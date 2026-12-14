@@ -190,7 +190,7 @@ fn chunk_digest(bytes: &[u8]) -> u64 {
 }
 
 const fn is_anchor(digest: u64) -> bool {
-    digest % ANCHOR_EVERY == 0
+    digest.is_multiple_of(ANCHOR_EVERY)
 }
 
 /// Every chunk of `source`: `(offset, bytes)` handed to `visit`.

@@ -306,7 +306,7 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
             continue;
         }
         let segment = renewal.segment;
-        if !risks.contains_key(&(object, segment)) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = risks.entry((object, segment)) {
             let holders = registry
                 .object_view(&object)
                 .map_or(0, |view| view.live_shares(segment).len());
@@ -317,16 +317,12 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
                     .filter(|r| r.segment == segment && !r.acked)
                     .count()
             });
-            risks.insert(
-                (object, segment),
-                SegmentRisk {
-                    object,
-                    segment,
-                    max_lost_shares: u64::try_from(holders.saturating_sub(1) / 3)
-                        .unwrap_or(u64::MAX),
-                    lost_shares: u64::try_from(renewing).unwrap_or(u64::MAX),
-                },
-            );
+            slot.insert(SegmentRisk {
+                object,
+                segment,
+                max_lost_shares: u64::try_from(holders.saturating_sub(1) / 3).unwrap_or(u64::MAX),
+                lost_shares: u64::try_from(renewing).unwrap_or(u64::MAX),
+            });
         }
         repairs.push((object, renewal));
     }

@@ -182,7 +182,7 @@ fn the_duty_loop_sends_one_duty_transaction_and_waits_for_it() {
     assert_eq!(
         w.step(10, 7, &plan_of(1)),
         DutyStep::Send {
-            tx: tx(1),
+            tx: Box::new(tx(1)),
             nonce: 7
         }
     );
@@ -197,7 +197,7 @@ fn the_duty_loop_sends_one_duty_transaction_and_waits_for_it() {
     assert_eq!(
         w.step(30, 8, &plan_of(2)),
         DutyStep::Send {
-            tx: tx(2),
+            tx: Box::new(tx(2)),
             nonce: 8
         }
     );
@@ -207,7 +207,7 @@ fn the_duty_loop_sends_one_duty_transaction_and_waits_for_it() {
     assert_eq!(
         w.step(30 + PENDING_TIMEOUT_BLOCKS, 8, &plan_of(3)),
         DutyStep::Send {
-            tx: tx(3),
+            tx: Box::new(tx(3)),
             nonce: 8
         }
     );

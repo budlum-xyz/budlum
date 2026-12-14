@@ -399,3 +399,40 @@ fn gateway_upload_is_open_on_testnet() {
         gateway: Some([7; 32]),
     }]);
 }
+
+#[test]
+fn site_publishing_is_open_on_testnet() {
+    use crate::bud::content_id::ContentId;
+    use crate::bud::content_ref::ContentRef;
+    use crate::rpc::method_class::METHOD_CLASSES;
+    use crate::web_gateway::manifest::{Route, SiteManifest};
+    // A site is public objects and a manifest; the name points at the
+    // manifest with `BnsSetContent`, which testnet admits.
+    let page = b"<h1>site</h1>";
+    let id = ContentId::public(page);
+    let mut commitment = id.digest;
+    commitment[0] ^= 1;
+    let page_ref = ContentRef::new(id, commitment, None).unwrap();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/index.html".to_owned(),
+        Route {
+            content: page_ref,
+            mime: "text/html".to_owned(),
+        },
+    );
+    let bytes = serde_json::to_vec(&SiteManifest {
+        index: "/index.html".to_owned(),
+        routes,
+        csp: None,
+    })
+    .unwrap();
+    let manifest = SiteManifest::from_json_bytes(&bytes).unwrap();
+    assert_eq!(manifest.resolve("/").unwrap().content, page_ref);
+    check_transaction_features(testnet(), &TransactionType::BnsSetContent)
+        .unwrap_or_else(|e| panic!("testnet refused BnsSetContent: {}", e.code()));
+    // The bundle a browser checks a site against is served by every node.
+    assert!(METHOD_CLASSES
+        .iter()
+        .any(|row| row.name == "bud_bnsGetAppBundle"));
+}

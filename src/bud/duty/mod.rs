@@ -42,7 +42,7 @@ pub enum DutyStep {
     /// Sign `tx` at `nonce` and send it.
     Send {
         /// The transaction.
-        tx: BudTx,
+        tx: Box<BudTx>,
         /// The nonce to sign at: the chain's next nonce of the node.
         nonce: u64,
     },
@@ -89,7 +89,7 @@ impl DutyWorker {
         }
         match plan.tasks.iter().find_map(DutyTask::transaction) {
             Some(tx) => DutyStep::Send {
-                tx,
+                tx: Box::new(tx),
                 nonce: chain_nonce,
             },
             None => DutyStep::Idle,

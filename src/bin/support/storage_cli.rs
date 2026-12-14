@@ -54,6 +54,8 @@ use std::time::{Duration, Instant};
 mod composite_put;
 #[path = "storage_refs.rs"]
 mod refs_put;
+#[path = "storage_site.rs"]
+mod site;
 
 /// The lifetime every catalog version is paid for. A new version replaces
 /// the last one at each change, so this bounds only a wallet left alone.
@@ -881,6 +883,54 @@ impl Lifetime {
             Self::Secs(n) => ("lifetime_secs", n),
         }
     }
+}
+
+/// `bud bns publish-site`: the site at `root` as public objects and a
+/// manifest the name points at.
+pub(super) fn publish_site(
+    rpc_url: &str,
+    signer: &V5Signer,
+    req: &SiteRequest<'_>,
+) -> Result<(), String> {
+    let mut s = Session::open(rpc_url, signer, req.wait_secs)?;
+    let lifetime = req.lifetime.resolve(unix_now())?;
+    site::run_publish(
+        &mut s,
+        req.name,
+        req.root,
+        lifetime,
+        req.csp.clone(),
+        req.prune,
+    )
+}
+
+/// What `bud bns publish-site` was asked for.
+pub(super) struct SiteRequest<'a> {
+    pub(super) name: &'a str,
+    pub(super) root: &'a Path,
+    pub(super) lifetime: &'a LifetimeArgs,
+    pub(super) csp: Option<String>,
+    pub(super) prune: bool,
+    pub(super) wait_secs: u64,
+}
+
+/// `bud bns renew-site`: every object of the site to one new end.
+pub(super) fn renew_site(
+    rpc_url: &str,
+    signer: &V5Signer,
+    name: &str,
+    lifetime: &LifetimeArgs,
+) -> Result<(), String> {
+    if !lifetime.is_given() {
+        return Err("name the time to add: --days, --hours, --epochs or --until".into());
+    }
+    let mut s = Session::open(rpc_url, signer, 600)?;
+    site::run_renew(&mut s, name, lifetime.resolve(unix_now())?)
+}
+
+/// `bud bns site-status`: each object of a site and when the first lapses.
+pub(super) fn site_status(rpc_url: &str, name: &str) -> Result<(), String> {
+    site::run_status(rpc_url, name)
 }
 
 /// Seconds since the unix epoch on this machine.

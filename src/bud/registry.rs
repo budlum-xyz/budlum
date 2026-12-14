@@ -6873,7 +6873,7 @@ mod tests {
 
     /// The rebase rule: the successor-rebase retirement runs under it.
     fn under_rebase(r: &mut BudRegistry) {
-        let mut params = r.params().clone();
+        let mut params = *r.params();
         params.reference.retire_mode = RetireMode::Rebase;
         r.set_params(params);
     }

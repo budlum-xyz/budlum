@@ -1428,19 +1428,43 @@ enum BnsAction {
         #[arg(long, required = true)]
         offer_id: u64,
     },
-    /// Package a file or static directory into B.U.D. and bind its `ContentRef` to `<label>.bud`.
+    /// Publish a static site: every file a public object, a manifest
+    /// mapping routes to them, and `<label>.bud` pointed at the manifest
+    /// once every holder has its share.
     PublishSite {
         #[command(flatten)]
         signer: V5Signer,
         #[arg(long, required = true)]
         name: String,
-        /// File (e.g. `index.html`) or static site directory to publish.
+        /// A site directory with an `index.html`, or one file.
         #[arg(long, required = true)]
         path: std::path::PathBuf,
-        /// Paid B.U.D. object lifetime in epochs. The custodians are drawn
-        /// by the chain's placement rule; the transaction names none.
-        #[arg(long, default_value_t = 100_000)]
-        lifetime_epochs: u64,
+        #[command(flatten)]
+        lifetime: storage_cli::LifetimeArgs,
+        /// The site's own Content-Security-Policy; the gateway applies the
+        /// stricter of it and its own.
+        #[arg(long)]
+        csp: Option<String>,
+        /// Delete the objects the previous manifest named and this one does not.
+        #[arg(long)]
+        prune: bool,
+        /// Seconds to wait for placements and blocks.
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+    },
+    /// Extend every object of a published site to the same new end.
+    RenewSite {
+        #[command(flatten)]
+        signer: V5Signer,
+        #[arg(long, required = true)]
+        name: String,
+        #[command(flatten)]
+        lifetime: storage_cli::LifetimeArgs,
+    },
+    /// Each object of a published site, and the epoch the first one lapses.
+    SiteStatus {
+        #[arg(long, required = true)]
+        name: String,
     },
 }
 
@@ -4987,270 +5011,6 @@ fn run_bns_get_offer(rpc_url: &str, offer_id: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn infer_site_mime(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("json") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("wasm") => "application/wasm",
-        Some("txt" | "md") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-fn collect_site_dir_files(
-    root: &std::path::Path,
-    dir: &std::path::Path,
-    out: &mut std::collections::BTreeMap<String, (String, Vec<u8>)>,
-) -> Result<(), String> {
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("file_type error: {e}"))?;
-        if ft.is_symlink() {
-            return Err(format!(
-                "refusing symlink inside static site directory: {}",
-                entry.path().display()
-            ));
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_site_dir_files(root, &path, out)?;
-        } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| e.to_string())?
-                .components()
-                .map(|c| {
-                    c.as_os_str()
-                        .to_str()
-                        .ok_or_else(|| "non-UTF-8 path in site directory".to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .join("/");
-            if rel.is_empty() || rel.contains("..") {
-                return Err(format!("invalid relative site path `{rel}`"));
-            }
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            out.insert(rel, (infer_site_mime(&path).to_string(), bytes));
-        }
-    }
-    Ok(())
-}
-
-/// Read a single site file or deterministically package a static site directory
-/// into `(payload_bytes, mime_type)`.
-fn bundle_site_payload(path: &std::path::Path) -> Result<(Vec<u8>, String), String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing symlink site path: {}", path.display()));
-    }
-    if meta.is_file() {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if bytes.is_empty() {
-            return Err("site file cannot be empty".into());
-        }
-        return Ok((bytes, infer_site_mime(path).to_string()));
-    }
-    if meta.is_dir() {
-        let mut files = std::collections::BTreeMap::new();
-        collect_site_dir_files(path, path, &mut files)?;
-        if files.is_empty() {
-            return Err("static site directory contains no files".into());
-        }
-        if !files.contains_key("index.html") {
-            return Err("static site directory must contain an `index.html` entrypoint".into());
-        }
-        let mut manifest_files = serde_json::Map::new();
-        for (rel, (mime, raw)) in files {
-            manifest_files.insert(
-                rel,
-                serde_json::json!({
-                    "mime": mime,
-                    "hex": hex::encode(raw),
-                }),
-            );
-        }
-        let bundle = serde_json::json!({
-            "format": "bud-site-v1",
-            "entrypoint": "index.html",
-            "files": manifest_files,
-        });
-        let encoded = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
-        return Ok((encoded, "application/vnd.budlum.site+json".to_string()));
-    }
-    Err(format!(
-        "{} is neither a regular file nor a directory",
-        path.display()
-    ))
-}
-
-/// What a site upload reads from the chain's plan: the limits it codes
-/// within and the symbols every segment commits.
-struct SiteChain {
-    limits: budlum_core::bud::limits::BudLimits,
-    symbols_per_segment: u32,
-}
-
-impl SiteChain {
-    /// Ask the node's plan for `object_len` bytes over `lifetime_epochs`.
-    fn from_plan(rpc_url: &str, object_len: u64, lifetime_epochs: u64) -> Result<Self, String> {
-        let plan = rpc_call(
-            rpc_url,
-            "bud_storagePlan",
-            serde_json::json!([{
-                "object_len": object_len.max(1),
-                "lifetime_epochs": lifetime_epochs,
-            }]),
-        )?;
-        let limits = plan
-            .get("limits")
-            .cloned()
-            .ok_or("bud_storagePlan answered no `limits`: the node predates chain limits")
-            .and_then(|l| {
-                serde_json::from_value(l)
-                    .map_err(|_| "bud_storagePlan answered unreadable `limits`")
-            })?;
-        let symbols_per_segment = plan
-            .get("symbols_per_segment")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("bud_storagePlan answered no `symbols_per_segment`")?;
-        let floor = plan
-            .get("min_lifetime_epochs")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1);
-        if lifetime_epochs < floor {
-            return Err(format!(
-                "--lifetime-epochs {lifetime_epochs} is below the chain's floor of {floor} epochs"
-            ));
-        }
-        Ok(Self {
-            limits,
-            symbols_per_segment,
-        })
-    }
-}
-
-fn prepare_publish_site_payloads(
-    name: &str,
-    payload: &[u8],
-    mime: &str,
-    lifetime_epochs: u64,
-    chain: &SiteChain,
-) -> Result<
-    (
-        budlum_core::bud::tx::BudTx,
-        budlum_core::bud::content_ref::ContentRef,
-        Vec<u8>,
-        Vec<u8>,
-    ),
-    String,
-> {
-    use budlum_core::bud::content_ref::ContentRef;
-    use budlum_core::bud::limits::Profile;
-    use budlum_core::bud::pipeline::prepare_public_upload;
-    use budlum_core::bud::tx::BudTx;
-
-    if !budlum_core::bns::BnsRegistry::is_valid_name(name) {
-        return Err(format!(
-            "invalid BNS name `{name}`: expected <label>.bud with 3..=32 chars"
-        ));
-    }
-    if lifetime_epochs == 0 {
-        return Err("--lifetime-epochs must be greater than zero".into());
-    }
-    // The canonical profile, within the chain's limits; each segment
-    // commits the repair space the chain's plan names, and the custodians
-    // are drawn by rule once the record is registered.
-    let prepared = prepare_public_upload(
-        payload,
-        &Profile::P0,
-        &chain.limits,
-        chain.symbols_per_segment,
-    )
-    .map_err(|e| format!("B.U.D. site encoding failed: {e:?}"))?;
-    let cref = ContentRef::new(prepared.record.content_id, prepared.record.commitment, None)
-        .map_err(|e| format!("invalid ContentRef: {e:?}"))?;
-    let storage_tx = BudTx::RegisterObject {
-        record: prepared.record,
-        lifetime_epochs,
-        gateway: None,
-    };
-    let set_content_data =
-        bincode::serialize(&(name.to_string(), Some(cref))).map_err(|e| e.to_string())?;
-    let mut rec_updates: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    rec_updates.insert("content.mime".to_string(), Some(mime.to_string()));
-    let set_records_data =
-        bincode::serialize(&(name.to_string(), rec_updates)).map_err(|e| e.to_string())?;
-    Ok((storage_tx, cref, set_content_data, set_records_data))
-}
-
-fn run_bns_publish_site(
-    rpc_url: &str,
-    signer: &V5Signer,
-    name: &str,
-    path: &std::path::Path,
-    lifetime_epochs: u64,
-) -> Result<(), String> {
-    let key = open_wallet(signer)?;
-    let (payload, mime) = bundle_site_payload(path)?;
-    let chain = SiteChain::from_plan(rpc_url, payload.len() as u64, lifetime_epochs)?;
-    let (storage_tx, cref, set_content_data, set_records_data) =
-        prepare_publish_site_payloads(name, &payload, &mime, lifetime_epochs, &chain)?;
-    let nonce_val = rpc_call(
-        rpc_url,
-        "bud_getNonce",
-        serde_json::json!([key.address().to_hex()]),
-    )?;
-    let start_nonce = parse_rpc_u64(&nonce_val, "bud_getNonce")?;
-
-    // 1. Register B.U.D. object on-chain (`nonce`).
-    let tx1 = v5_template(TransactionType::Bud(Box::new(storage_tx)), 0, signer.fee);
-    send_v5(rpc_url, &key, tx1, Some(start_nonce))?;
-
-    // 2. Bind `ContentRef` to `<label>.bud` (`nonce + 1`).
-    let mut tx2 = v5_template(TransactionType::BnsSetContent, 0, signer.fee);
-    tx2.data = set_content_data;
-    send_v5(rpc_url, &key, tx2, Some(start_nonce + 1))?;
-
-    // 3. Record canonical `content.mime` in V3 records (`nonce + 2`).
-    let mut tx3 = v5_template(TransactionType::BnsSetRecords, 0, signer.fee);
-    tx3.data = set_records_data;
-    send_v5(rpc_url, &key, tx3, Some(start_nonce + 2))?;
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "name": name,
-            "byte_len": payload.len(),
-            "mime": mime,
-            "object_commitment": format!("0x{}", hex::encode(cref.object_commitment)),
-            "content_digest": format!("0x{}", hex::encode(cref.content_id.digest)),
-            "lifetime_epochs": lifetime_epochs,
-        }))
-        .map_err(|e| e.to_string())?
-    );
-    Ok(())
-}
-
 /// The multiaddr peers dial: `/ip4/...` for an address, `/dns4/...` for a
 /// name.
 fn bootnode_multiaddr(host: &str, port: u16, peer_id: &str) -> String {
@@ -5750,8 +5510,28 @@ fn main() {
                 signer,
                 name,
                 path,
-                lifetime_epochs,
-            } => run_bns_publish_site(&cli.rpc_url, signer, name, path, *lifetime_epochs),
+                lifetime,
+                csp,
+                prune,
+                wait_secs,
+            } => storage_cli::publish_site(
+                &cli.rpc_url,
+                signer,
+                &storage_cli::SiteRequest {
+                    name,
+                    root: path,
+                    lifetime,
+                    csp: csp.clone(),
+                    prune: *prune,
+                    wait_secs: *wait_secs,
+                },
+            ),
+            BnsAction::RenewSite {
+                signer,
+                name,
+                lifetime,
+            } => storage_cli::renew_site(&cli.rpc_url, signer, name, lifetime),
+            BnsAction::SiteStatus { name } => storage_cli::site_status(&cli.rpc_url, name),
         },
         Command::Node { action } => match action {
             NodeAction::Identity {
@@ -7084,38 +6864,49 @@ mod rpc_auth_tests {
     }
 
     #[test]
-    fn site_bundle_and_publish_site_payloads_execute_cleanly_in_consensus_and_verify_proof_json() {
+    fn a_published_site_manifest_executes_in_consensus_and_its_proof_verifies() {
+        use budlum_core::bud::content_ref::ContentRef;
+        use budlum_core::bud::pipeline::prepare_public_upload;
         use budlum_core::core::account::AccountState;
         use budlum_core::execution::executor::Executor;
+        use budlum_core::web_gateway::manifest::{Route, SiteManifest};
 
-        let dir = tempfile::tempdir().unwrap();
-        let index_path = dir.path().join("index.html");
-        std::fs::write(
-            &index_path,
-            b"<!doctype html><html><body><h1>Hello ayaz.bud</h1></body></html>",
+        // A site is one public object per file and a manifest naming them.
+        let params = budlum_core::bud::params::BudParams::TESTNET;
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let sps = budlum_core::bud::pipeline::committed_symbols(&profile, &params).unwrap();
+        let page = b"<!doctype html><html><body><h1>Hello ayaz.bud</h1></body></html>";
+        let page_upload = prepare_public_upload(page, &profile, &params.limits, sps).unwrap();
+        let page_ref = ContentRef::new(
+            page_upload.record.content_id,
+            page_upload.record.commitment,
+            None,
         )
         .unwrap();
-        let assets_dir = dir.path().join("assets");
-        std::fs::create_dir(&assets_dir).unwrap();
-        std::fs::write(assets_dir.join("style.css"), b"body{background:#111;}").unwrap();
-
-        // Single-file mode
-        let (file_bytes, file_mime) = bundle_site_payload(&index_path).unwrap();
-        assert_eq!(file_mime, "text/html; charset=utf-8");
-        assert!(file_bytes.starts_with(b"<!doctype html>"));
-
-        // Directory-bundle mode
-        let (dir_bytes, dir_mime) = bundle_site_payload(dir.path()).unwrap();
-        assert_eq!(dir_mime, "application/vnd.budlum.site+json");
-        let parsed: serde_json::Value = serde_json::from_slice(&dir_bytes).unwrap();
-        assert_eq!(parsed["format"], "bud-site-v1");
-        assert!(parsed["files"]["index.html"].is_object());
-        assert!(parsed["files"]["assets/style.css"].is_object());
-
-        // Missing index.html in directory is refused
-        let bad_dir = tempfile::tempdir().unwrap();
-        std::fs::write(bad_dir.path().join("only.txt"), b"hi").unwrap();
-        assert!(bundle_site_payload(bad_dir.path()).is_err());
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(
+            "/index.html".to_owned(),
+            Route {
+                content: page_ref,
+                mime: "text/html".to_owned(),
+            },
+        );
+        let manifest_bytes = serde_json::to_vec(&SiteManifest {
+            index: "/index.html".to_owned(),
+            routes,
+            csp: None,
+        })
+        .unwrap();
+        let served = SiteManifest::from_json_bytes(&manifest_bytes).unwrap();
+        assert_eq!(served.resolve("/").unwrap().content, page_ref);
+        let manifest_upload =
+            prepare_public_upload(&manifest_bytes, &profile, &params.limits, sps).unwrap();
+        let cref = ContentRef::new(
+            manifest_upload.record.content_id,
+            manifest_upload.record.commitment,
+            None,
+        )
+        .unwrap();
 
         // Acquire `ayaz.bud` via real Primary marketplace (`BnsCreateOffer` + `BnsBuyName`),
         // then execute the 3 prepared site-publish transactions (`BudTx::RegisterObject`,
@@ -7174,69 +6965,46 @@ mod rpc_auth_tests {
         buy_tx.sign(&kp);
         Executor::apply_transaction_checked(&mut state, &buy_tx).unwrap();
 
-        let (storage_tx, cref, set_content_data, set_records_data) = prepare_publish_site_payloads(
-            "ayaz.bud",
-            &file_bytes,
-            &file_mime,
-            100,
-            &testnet_site(),
-        )
-        .unwrap();
-
-        let mut tx1 = Transaction::new_with_chain_id(
+        // Both objects are registered, then the name points at the manifest.
+        let mut nonce = 1;
+        for upload in [&page_upload, &manifest_upload] {
+            let register = budlum_core::bud::tx::BudTx::RegisterObject {
+                record: upload.record.clone(),
+                lifetime_epochs: 100,
+                gateway: None,
+            };
+            let mut tx = Transaction::new_with_chain_id(
+                alice,
+                Address::zero(),
+                0,
+                1_000,
+                nonce,
+                Vec::new(),
+                45261,
+                TransactionType::Bud(Box::new(register)),
+            );
+            tx.max_fee = 1_000;
+            tx.sign(&kp);
+            Executor::apply_transaction_checked(&mut state, &tx).unwrap();
+            nonce += 1;
+        }
+        let mut bind = Transaction::new_with_chain_id(
             alice,
             Address::zero(),
             0,
             1_000,
-            1,
-            Vec::new(),
-            45261,
-            TransactionType::Bud(Box::new(storage_tx)),
-        );
-        tx1.max_fee = 1_000;
-        tx1.sign(&kp);
-        Executor::apply_transaction_checked(&mut state, &tx1).unwrap();
-
-        let mut tx2 = Transaction::new_with_chain_id(
-            alice,
-            Address::zero(),
-            0,
-            1_000,
-            2,
-            set_content_data,
+            nonce,
+            bincode::serialize(&("ayaz.bud".to_owned(), Some(cref))).unwrap(),
             45261,
             TransactionType::BnsSetContent,
         );
-        tx2.max_fee = 1_000;
-        tx2.sign(&kp);
-        Executor::apply_transaction_checked(&mut state, &tx2).unwrap();
-
-        let mut tx3 = Transaction::new_with_chain_id(
-            alice,
-            Address::zero(),
-            0,
-            1_000,
-            3,
-            set_records_data,
-            45261,
-            TransactionType::BnsSetRecords,
-        );
-        tx3.max_fee = 1_000;
-        tx3.sign(&kp);
-        Executor::apply_transaction_checked(&mut state, &tx3).unwrap();
+        bind.max_fee = 1_000;
+        bind.sign(&kp);
+        Executor::apply_transaction_checked(&mut state, &bind).unwrap();
 
         assert_eq!(
             state.bns_registry.resolve_content("ayaz.bud", 6),
             Some(cref)
-        );
-        assert_eq!(
-            state
-                .bns_registry
-                .get_records("ayaz.bud", 6)
-                .unwrap()
-                .get("content.mime")
-                .map(String::as_str),
-            Some("text/html; charset=utf-8")
         );
 
         // Verify JSON proof roundtrip through `parse_and_verify_bns_proof_json`!
@@ -7321,44 +7089,6 @@ mod rpc_auth_tests {
         let mut forged_json = proof_json;
         forged_json["bns_root"] = serde_json::json!(format!("0x{}", "ee".repeat(32)));
         assert!(parse_and_verify_bns_proof_json(&forged_json, "ayaz.bud", &trusted).is_err());
-    }
-
-    /// What a testnet plan hands a site upload.
-    fn testnet_site() -> SiteChain {
-        let params = budlum_core::bud::params::BudParams::TESTNET;
-        SiteChain {
-            limits: params.limits,
-            symbols_per_segment: budlum_core::bud::pipeline::committed_symbols(
-                &budlum_core::bud::limits::Profile::P0,
-                &params,
-            )
-            .unwrap(),
-        }
-    }
-
-    #[test]
-    fn a_site_record_names_no_custodian() {
-        let (storage_tx, _, _, _) = prepare_publish_site_payloads(
-            "ayaz.bud",
-            b"<html>site</html>",
-            "text/html; charset=utf-8",
-            100,
-            &testnet_site(),
-        )
-        .unwrap();
-        // The transaction carries the record and its lifetime, and the chain
-        // draws the holders: there is no field to name one.
-        let budlum_core::bud::tx::BudTx::RegisterObject {
-            record,
-            lifetime_epochs,
-            gateway,
-        } = storage_tx
-        else {
-            panic!("a site publishes a RegisterObject");
-        };
-        assert_eq!(lifetime_epochs, 100);
-        assert!(gateway.is_none());
-        assert_ne!(record.segments_root, [0u8; 32]);
     }
 
     #[test]

@@ -46,7 +46,7 @@ pub struct CustodySettings {
 /// The key a duty transaction is signed with.
 pub enum DutySigner {
     /// The validator's account key (`--validator-key-file`).
-    Validator(KeyPair),
+    Validator(Box<KeyPair>),
     /// A wallet key (`[custody] duty_key_file`).
     Wallet(Box<SigningKey>),
 }
@@ -120,7 +120,7 @@ pub fn duty_setup(
         .filter(|path| !path.is_empty())
     else {
         return match validator {
-            Some(key) => DutySetup::On(Box::new(DutySigner::Validator(key))),
+            Some(key) => DutySetup::On(Box::new(DutySigner::Validator(Box::new(key)))),
             None => DutySetup::Off(String::from(
                 "no custody duty key (a validator key or [custody] duty_key_file): this node \
                  acknowledges no share and answers no audit, and its shares are renewed \
@@ -348,7 +348,7 @@ pub async fn run(
             .plan
             .tasks
             .iter()
-            .find(|t| t.transaction().as_ref() == Some(&tx))
+            .find(|t| t.transaction().as_ref() == Some(&*tx))
             .map_or((0, 0), counted);
         let mut signed = Transaction::new_with_chain_id(
             node,
@@ -358,7 +358,7 @@ pub async fn run(
             nonce,
             Vec::new(),
             view.chain_id,
-            TransactionType::Bud(Box::new(tx)),
+            TransactionType::Bud(tx),
         );
         if let Err(e) = key.sign(&mut signed) {
             metrics.bud_duty_last_error.set(unix_now());

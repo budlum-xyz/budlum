@@ -123,7 +123,7 @@ impl Segmentation {
     #[must_use]
     pub const fn full_segments(&self) -> u64 {
         let count = self.count();
-        if self.object_len != 0 && self.object_len % self.segment_bytes == 0 {
+        if self.object_len != 0 && self.object_len.is_multiple_of(self.segment_bytes) {
             count
         } else {
             count - 1
