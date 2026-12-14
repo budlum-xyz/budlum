@@ -8,13 +8,13 @@ use crate::bud::custody::CUSTODY_READ_TIMEOUT_MS;
 use crate::bud::limits::{BudLimits, Profile};
 use crate::bud::pipeline::prepare_public_upload;
 use crate::bud::registry::BudRegistry;
-use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
+use crate::bud::repair::{assign_repairer, REPAIR_HANDOVER_BLOCKS};
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::validators::handover::{
-    handover_custody_assignments, handover_repair_tasks, handover_spec, is_finality_stalled,
+    handover_custody_assignments, handover_spec, is_finality_stalled,
     proposer_round_for_timestamps, select_next_endpoint, select_round_proposer, DutyKind,
     HandoverBound, PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker,
     CUSTODY_ACK_DEADLINE_SECS, FINALITY_STALL_BLOCKS, FINALITY_STALL_CHECKPOINTS, HANDOVER_TABLE,
@@ -53,7 +53,7 @@ fn handover_table_covers_all_nine_duties_and_bounds() {
     );
     assert_eq!(
         handover_spec(DutyKind::RepairTask).bound,
-        HandoverBound::Blocks(REPAIR_TASK_HANDOVER_BLOCKS)
+        HandoverBound::Blocks(REPAIR_HANDOVER_BLOCKS)
     );
     assert_eq!(
         handover_spec(DutyKind::UploadGateway).bound,
@@ -97,16 +97,15 @@ fn proposer_round_handover() {
 
 #[test]
 fn repair_task_handover_after_20_blocks() {
-    let mut scheduler = RepairScheduler::new();
     let key = [0x55; 32];
     let fulls = [[10u8; 32], [11u8; 32], [12u8; 32]];
-    let first = scheduler.schedule_task(key, 0, 100, &fulls).unwrap();
-    assert!(handover_repair_tasks(&mut scheduler, 119, &fulls).is_empty());
-    let moved = handover_repair_tasks(&mut scheduler, 120, &fulls);
-    assert_eq!(moved.len(), 1);
-    assert_ne!(moved[0].2, first);
-    assert!(scheduler.complete_task(&key, 0));
-    assert!(scheduler.is_empty());
+    let first = assign_repairer(&key, 0, &fulls, 0).unwrap();
+    assert_eq!(
+        assign_repairer(&key, 0, &fulls, REPAIR_HANDOVER_BLOCKS - 1),
+        Some(first)
+    );
+    let moved = assign_repairer(&key, 0, &fulls, REPAIR_HANDOVER_BLOCKS).unwrap();
+    assert_ne!(moved, first);
 }
 
 #[test]

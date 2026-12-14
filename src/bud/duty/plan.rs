@@ -299,7 +299,7 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
     let mut risks: std::collections::BTreeMap<(ObjectKey, u64), SegmentRisk> =
         std::collections::BTreeMap::new();
     let mut repairs = Vec::new();
-    for (object, renewal) in registry.renewals_for(&node) {
+    for (object, renewal) in registry.open_renewals() {
         if renewal.share.validator == node
             || repairer_at(registry, &object, &renewal, at) != Some(node)
         {

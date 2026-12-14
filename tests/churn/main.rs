@@ -13,14 +13,14 @@ use budlum_core::bud::limits::{BudLimits, Profile};
 use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
 use budlum_core::bud::placement::{Class as StorageClass, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
-use budlum_core::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
+use budlum_core::bud::repair::{assign_repairer, REPAIR_HANDOVER_BLOCKS};
 use budlum_core::consensus::{MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS};
 use budlum_core::core::metrics::Metrics;
 use budlum_core::validators::handover::{
-    handover_custody_assignments, handover_repair_tasks, handover_spec,
-    proposer_round_for_timestamps, select_round_proposer, DutyKind, HandoverBound,
-    PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker, CUSTODY_ACK_DEADLINE_SECS,
-    FINALITY_STALL_BLOCKS, PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    handover_custody_assignments, handover_spec, proposer_round_for_timestamps,
+    select_round_proposer, DutyKind, HandoverBound, PresenceAggregateQueue, RecoveryTracker,
+    SeatHandoverTracker, CUSTODY_ACK_DEADLINE_SECS, FINALITY_STALL_BLOCKS,
+    PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
 };
 use budlum_core::validators::ValidatorClass;
 
@@ -319,23 +319,18 @@ fn proposer_round_handover() {
 fn repair_task_handover_after_20_blocks() {
     assert_eq!(
         handover_spec(DutyKind::RepairTask).bound,
-        HandoverBound::Blocks(REPAIR_TASK_HANDOVER_BLOCKS)
+        HandoverBound::Blocks(REPAIR_HANDOVER_BLOCKS)
     );
-    let mut scheduler = RepairScheduler::new();
     let object_key = [0x42; 32];
     let candidates = [[1u8; 32], [2u8; 32], [3u8; 32]];
-
-    let initial = scheduler
-        .schedule_task(object_key, 0, 50, &candidates)
-        .unwrap();
-    assert!(handover_repair_tasks(&mut scheduler, 69, &candidates).is_empty());
-    assert_eq!(scheduler.task(&object_key, 0).unwrap().assigned_to, initial);
-
-    let moved = handover_repair_tasks(&mut scheduler, 70, &candidates);
-    assert_eq!(moved.len(), 1);
-    let reassigned = moved[0].2;
+    // The renewal was assigned at height 50.
+    let initial = assign_repairer(&object_key, 0, &candidates, 0).unwrap();
+    assert_eq!(
+        assign_repairer(&object_key, 0, &candidates, 69 - 50),
+        Some(initial)
+    );
+    let reassigned = assign_repairer(&object_key, 0, &candidates, 70 - 50).unwrap();
     assert_ne!(reassigned, initial);
-    assert_eq!(scheduler.task(&object_key, 0).unwrap().assigned_height, 70);
 }
 
 #[test]

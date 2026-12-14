@@ -24,7 +24,7 @@ use crate::bud::fountain::{verify, SegmentEncoder, Symbol};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
 use crate::bud::placement::Share;
-use crate::bud::repair::{handover_expired_repair_duty, ScheduledRepairDuty};
+use crate::bud::repair::assign_repairer;
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
@@ -227,16 +227,19 @@ impl HandoverCoordinator {
         })
     }
 
-    /// Row 6 (Repair task): hand over an unstarted repair duty after
-    /// `REPAIR_TASK_HANDOVER_BLOCKS` (20 blocks).
-    /// Convenience: exposed for block-level repair task scheduler.
+    /// Row 6 (Repair task): the repairer of `(object, segment)`
+    /// `elapsed_blocks` after the renewal was assigned. The duty moves to the
+    /// next healthy Full holder every `REPAIR_HANDOVER_BLOCKS` (20 blocks),
+    /// in the rendezvous order the chain named the first repairer by
+    /// ([`assign_repairer`]); the node's duty planner uses the same rule.
     #[must_use]
     pub fn handover_repair_duty(
-        duty: &ScheduledRepairDuty,
-        current_height: u64,
-        ordered_full_candidates: &[[u8; 32]],
-    ) -> Option<ScheduledRepairDuty> {
-        handover_expired_repair_duty(duty, current_height, ordered_full_candidates)
+        object: &[u8; 32],
+        segment: u64,
+        full_holders: &[[u8; 32]],
+        elapsed_blocks: u64,
+    ) -> Option<[u8; 32]> {
+        assign_repairer(object, segment, full_holders, elapsed_blocks)
     }
 
     /// Row 7 (Upload gateway): immediate client failover to the next responsive gateway.
@@ -685,21 +688,18 @@ mod tests {
 
     #[test]
     fn repair_task_handover_after_20_blocks() {
-        let duty = ScheduledRepairDuty {
-            object: [0xAB; 32],
-            segment: 0,
-            assignee: [1u8; 32],
-            assigned_height: 100,
-            started: false,
-        };
+        let object = [0xAB; 32];
         let candidates = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        // At +19 blocks: still owned by original assignee.
-        assert!(HandoverCoordinator::handover_repair_duty(&duty, 119, &candidates).is_none());
-        // At +20 blocks: handed over to next Full candidate `[2u8; 32]`.
-        let reassigned =
-            HandoverCoordinator::handover_repair_duty(&duty, 120, &candidates).unwrap();
-        assert_eq!(reassigned.assignee, [2u8; 32]);
-        assert_eq!(reassigned.assigned_height, 120);
+        let first = HandoverCoordinator::handover_repair_duty(&object, 0, &candidates, 0).unwrap();
+        // At +19 blocks: still owned by the first repairer.
+        assert_eq!(
+            HandoverCoordinator::handover_repair_duty(&object, 0, &candidates, 19),
+            Some(first)
+        );
+        // At +20 blocks: handed over to another Full holder.
+        let next = HandoverCoordinator::handover_repair_duty(&object, 0, &candidates, 20).unwrap();
+        assert_ne!(next, first);
+        assert!(candidates.contains(&next));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::bud::custody::CUSTODY_READ_TIMEOUT_MS;
 use crate::bud::registry::{Address, BudRegistry};
-use crate::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
+use crate::bud::repair::REPAIR_HANDOVER_BLOCKS;
 use crate::consensus::{affordable_leader_round, ROUND_TIMEOUT_MS};
 
 use super::ValidatorClass;
@@ -169,7 +169,7 @@ pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     },
     DutyHandoverSpec {
         duty: DutyKind::RepairTask,
-        bound: HandoverBound::Blocks(REPAIR_TASK_HANDOVER_BLOCKS),
+        bound: HandoverBound::Blocks(REPAIR_HANDOVER_BLOCKS),
         full_only: true,
     },
     DutyHandoverSpec {
@@ -240,15 +240,6 @@ pub fn select_next_endpoint(failed: &[Address], candidates: &[Address]) -> Optio
 /// ack deadline to the next holder the placement rule draws. Returns how many assignments moved.
 pub fn handover_custody_assignments(registry: &mut BudRegistry, current_epoch: u64) -> usize {
     registry.handover_unacked(current_epoch)
-}
-
-/// Convenience: coordinate 20-block repair task handover on `scheduler`.
-pub fn handover_repair_tasks(
-    scheduler: &mut RepairScheduler,
-    current_height: u64,
-    full_candidates: &[Address],
-) -> Vec<([u8; 32], u64, Address)> {
-    scheduler.handover_expired(current_height, full_candidates)
 }
 
 /// One pending `PresenceAggregate` payload awaiting block inclusion.
@@ -647,7 +638,7 @@ mod tests {
             ),
             (
                 DutyKind::RepairTask,
-                HandoverBound::Blocks(REPAIR_TASK_HANDOVER_BLOCKS),
+                HandoverBound::Blocks(REPAIR_HANDOVER_BLOCKS),
             ),
             (
                 DutyKind::UploadGateway,

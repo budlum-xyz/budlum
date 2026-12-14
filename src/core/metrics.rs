@@ -327,6 +327,10 @@ pub struct Metrics {
     /// Unix seconds of the duty worker's last failure; zero when it never
     /// failed.
     pub bud_duty_last_error: IntGauge,
+    /// Rebuilt symbols this node pushed to new holders as a named repairer.
+    pub bud_repair_symbols_pushed_total: IntCounter,
+    /// Repairs this node could not decode and sent nothing for.
+    pub bud_repair_undecodable_total: IntCounter,
     /// Age of a currently open custody audit, sampled in seconds.
     ///
     /// The age is derived from the canonical audit deadline and class window;
@@ -911,6 +915,14 @@ impl Metrics {
             "budlum_bud_duty_last_error",
             "Unix seconds of the B.U.D. duty worker's last failure, zero when none",
         )?;
+        let bud_repair_symbols_pushed_total = IntCounter::new(
+            "budlum_bud_repair_symbols_pushed_total",
+            "B.U.D. rebuilt symbols this node pushed to new holders as a named repairer",
+        )?;
+        let bud_repair_undecodable_total = IntCounter::new(
+            "budlum_bud_repair_undecodable_total",
+            "B.U.D. repairs this node could not decode and sent nothing for",
+        )?;
         let bud_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_bud_audit_latency_seconds",
             "Age of a currently open B.U.D. custody audit in seconds",
@@ -1075,6 +1087,8 @@ impl Metrics {
         registry.register(Box::new(bud_duty_proofs_total.clone()))?;
         registry.register(Box::new(bud_duty_pending.clone()))?;
         registry.register(Box::new(bud_duty_last_error.clone()))?;
+        registry.register(Box::new(bud_repair_symbols_pushed_total.clone()))?;
+        registry.register(Box::new(bud_repair_undecodable_total.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1223,6 +1237,8 @@ impl Metrics {
             bud_duty_proofs_total,
             bud_duty_pending,
             bud_duty_last_error,
+            bud_repair_symbols_pushed_total,
+            bud_repair_undecodable_total,
             bud_audit_latency_seconds,
             bud_custody_bytes,
         })

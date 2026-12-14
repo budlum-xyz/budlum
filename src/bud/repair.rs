@@ -238,63 +238,6 @@ pub const fn bad_repair_slash_amount(repairer_stake: u64) -> u64 {
     ((repairer_stake as u128 * BAD_REPAIR_SLASH_BPS as u128) / 10_000) as u64
 }
 
-/// Blocks an assigned Full validator has to submit `RecordRepair` before
-/// Instant Task Handover transfers the task to the next candidate (20 blocks).
-pub const REPAIR_TASK_HANDOVER_BLOCKS: u64 = 20;
-
-/// Scheduled segment repair duty tracked for 20-block Instant Task Handover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScheduledRepairDuty {
-    pub object: ObjectKey,
-    pub segment: u64,
-    pub assignee: [u8; 32],
-    pub assigned_height: u64,
-    pub started: bool,
-}
-
-/// Hand over a scheduled repair duty to the next Full candidate if `RecordRepair`
-/// was not initiated within `REPAIR_TASK_HANDOVER_BLOCKS` blocks.
-#[must_use]
-pub fn handover_expired_repair_duty(
-    duty: &ScheduledRepairDuty,
-    current_height: u64,
-    ordered_full_candidates: &[[u8; 32]],
-) -> Option<ScheduledRepairDuty> {
-    if duty.started
-        || current_height.saturating_sub(duty.assigned_height) < REPAIR_TASK_HANDOVER_BLOCKS
-    {
-        return None;
-    }
-    let len = ordered_full_candidates.len();
-    if len == 0 {
-        return None;
-    }
-    let next_assignee = if let Some(pos) = ordered_full_candidates
-        .iter()
-        .position(|v| *v == duty.assignee)
-    {
-        (1..len)
-            .filter_map(|offset| ordered_full_candidates.get((pos + offset) % len).copied())
-            .find(|v| *v != duty.assignee)?
-    } else {
-        ordered_full_candidates
-            .iter()
-            .copied()
-            .find(|v| *v != duty.assignee)?
-    };
-    Some(ScheduledRepairDuty {
-        object: duty.object,
-        segment: duty.segment,
-        assignee: next_assignee,
-        assigned_height: current_height,
-        started: false,
-    })
-}
-
-/// Deterministic lazy repair scheduler used by duty-handover simulations.
-pub mod scheduler;
-pub use scheduler::{RepairScheduler, RepairTask};
-
 #[cfg(test)]
 mod tests {
     use super::super::custody::symbol_root;
@@ -394,34 +337,35 @@ mod tests {
     }
 
     #[test]
-    fn handover_expired_repair_duty_cycles_past_two_offline_candidates_without_ping_pong() {
-        let c1 = [1u8; 32];
-        let c2 = [2u8; 32];
-        let c3 = [3u8; 32];
-        let candidates = [c1, c2, c3];
-        let duty0 = ScheduledRepairDuty {
-            object: [0xAB; 32],
-            segment: 0,
-            assignee: c1,
-            assigned_height: 100,
-            started: false,
-        };
-        let duty1 = handover_expired_repair_duty(&duty0, 120, &candidates).unwrap();
-        assert_eq!(duty1.assignee, c2);
-        // When `c2` also times out, handover must advance to `c3` instead of ping-ponging back to `c1`.
-        let duty2 = handover_expired_repair_duty(&duty1, 140, &candidates).unwrap();
+    fn the_repair_duty_walks_every_holder_once_before_it_returns() {
+        let holders = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let key = [0xAB; 32];
+        let order: Vec<Address> = (0..3)
+            .map(|w| assign_repairer(&key, 0, &holders, w * REPAIR_HANDOVER_BLOCKS).unwrap())
+            .collect();
+        let distinct: std::collections::BTreeSet<_> = order.iter().collect();
         assert_eq!(
-            duty2.assignee, c3,
-            "second handover must reach third candidate rather than ping-ponging back to c1"
+            distinct.len(),
+            3,
+            "each holder takes one window, no ping-pong"
         );
-        let duty3 = handover_expired_repair_duty(&duty2, 160, &candidates).unwrap();
-        assert_eq!(duty3.assignee, c1);
-
-        // Duplicate entries in `ordered_full_candidates` must still advance to the next distinct validator.
-        let with_dups = [c1, c1, c2, c2, c3];
-        let after_dup = handover_expired_repair_duty(&duty0, 120, &with_dups).unwrap();
-        assert_eq!(after_dup.assignee, c2);
-        let after_dup2 = handover_expired_repair_duty(&after_dup, 140, &with_dups).unwrap();
-        assert_eq!(after_dup2.assignee, c3);
+        assert_eq!(
+            assign_repairer(&key, 0, &holders, 3 * REPAIR_HANDOVER_BLOCKS),
+            Some(order[0])
+        );
+        assert_eq!(
+            assign_repairer(&key, 0, &holders, REPAIR_HANDOVER_BLOCKS - 1),
+            Some(order[0]),
+            "the first holder keeps the duty for the whole window"
+        );
+        // Duplicates do not take a window of their own.
+        let with_dups = [holders[0], holders[0], holders[1], holders[2], holders[2]];
+        for w in 0..3 {
+            assert_eq!(
+                assign_repairer(&key, 0, &with_dups, w * REPAIR_HANDOVER_BLOCKS),
+                Some(order[w as usize])
+            );
+        }
+        assert_eq!(assign_repairer(&key, 0, &[], 0), None);
     }
 }

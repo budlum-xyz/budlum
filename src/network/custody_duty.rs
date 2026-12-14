@@ -1,22 +1,32 @@
 //! The custody duty loop: once per new block, the node plans its custody
 //! duties ([`crate::bud::duty::plan`]), signs at most one duty transaction
 //! with the validator account's wallet key and hands it to the pool and to
-//! the `transactions` topic.
+//! the `transactions` topic. A renewal it is the named repairer of is
+//! rebuilt from checked live symbols and pushed to the new holder
+//! ([`repair`]); one it cannot decode is counted and left for the next
+//! repairer.
 //!
 //! The worker runs only with a duty key. A node without one says so once at
 //! startup and does no duty; nothing else about the node changes. On the
 //! main network a key on disk is refused by the same rule that refuses a
 //! validator key on disk, and the worker does not start.
 
-use crate::bud::duty::{DutyStep, DutyTask, DutyWorker};
+use crate::bud::duty::{rebuild_renewal, DutyStep, DutyTask, DutyWorker, RepairJob};
+use crate::bud::registry::ObjectKey;
+use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
+use crate::bud::symbol_protocol::{
+    SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
+};
 use crate::chain::chain_actor::ChainHandle;
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::metrics::Metrics;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest, BudSymbolsRequest};
 use crate::network::node::NodeClient;
 use crate::network::protocol::NetworkMessage;
 use crate::wallet::SigningKey;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The custody settings a node was started with.
@@ -92,6 +102,127 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Why a repair sent nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairFailure {
+    /// The checked symbols gathered did not decode to the committed root.
+    Undecodable(RepairError),
+    /// The new holder has no known peer to push to.
+    NoRoute,
+    /// The push failed.
+    Push(String),
+}
+
+impl std::fmt::Display for RepairFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Undecodable(e) => write!(f, "the segment does not rebuild ({e:?})"),
+            Self::NoRoute => f.write_str("the new holder has no known peer"),
+            Self::Push(e) => write!(f, "the push to the new holder failed: {e}"),
+        }
+    }
+}
+
+/// The renewals this node already rebuilt and sent, by object, segment and
+/// first fresh ESI, with the height they were sent at. A renewal is sent
+/// again only after [`REPAIR_HANDOVER_BLOCKS`] blocks without its
+/// acknowledgement.
+#[derive(Debug, Default)]
+pub struct RepairLog(BTreeMap<(ObjectKey, u64, u32), u64>);
+
+impl RepairLog {
+    /// Whether `job` is due at `height`.
+    #[must_use]
+    pub fn due(&self, job: &RepairJob, height: u64) -> bool {
+        self.0
+            .get(&(job.object, job.segment, job.fresh.start))
+            .is_none_or(|sent| height >= sent.saturating_add(REPAIR_HANDOVER_BLOCKS))
+    }
+
+    /// Record `job` as sent at `height`, forgetting entries older than a
+    /// handover window.
+    pub fn sent(&mut self, job: &RepairJob, height: u64) {
+        self.0
+            .retain(|_, sent| height < sent.saturating_add(2 * REPAIR_HANDOVER_BLOCKS));
+        self.0
+            .insert((job.object, job.segment, job.fresh.start), height);
+    }
+}
+
+async fn peer_of(chain: &ChainHandle, holder: [u8; 32]) -> Option<libp2p::PeerId> {
+    let bytes = chain.validator_peer_id(holder).await.ok()??;
+    ed25519_key_to_peer_id(&bytes).ok()
+}
+
+/// Rebuild `job` from `own` symbols and those of the other live holders, and
+/// push the new holder its share. Returns the symbols pushed.
+///
+/// # Errors
+///
+/// [`RepairFailure`]: nothing was sent.
+pub async fn repair(
+    chain: &ChainHandle,
+    client: &NodeClient,
+    job: &RepairJob,
+    own: Vec<VerifiedSymbolItem>,
+) -> Result<usize, RepairFailure> {
+    let needed = job.needed_symbols() as usize;
+    let mut live = own;
+    for source in &job.sources {
+        if live.len() >= needed {
+            break;
+        }
+        let Some(peer) = peer_of(chain, source.holder).await else {
+            continue;
+        };
+        if peer == client.peer_id {
+            continue;
+        }
+        let end = source.first_esi.saturating_add(source.symbols);
+        let mut at = source.first_esi;
+        while at < end && live.len() < needed {
+            let count = (end - at).min(MAX_SYMBOLS_PER_REQUEST);
+            let request = BudSymbolsRequest {
+                holder: source.holder,
+                range: SymbolRangeRequest {
+                    object: job.object,
+                    segment: job.segment,
+                    first_esi: at,
+                    count,
+                },
+            };
+            match client
+                .bud_fetch_symbols(peer, request, job.profile.symbol_size, job.roots.clone())
+                .await
+            {
+                Ok(items) => live.extend(items),
+                Err(_) => break,
+            }
+            at = at.saturating_add(count);
+        }
+    }
+    let items = rebuild_renewal(job, &live).map_err(RepairFailure::Undecodable)?;
+    let target = peer_of(chain, job.target)
+        .await
+        .ok_or(RepairFailure::NoRoute)?;
+    let mut pushed = 0usize;
+    for chunk in items.chunks(MAX_SYMBOLS_PER_REQUEST as usize) {
+        let request = BudCustodyRequest {
+            holder: job.target,
+            object: job.object,
+            segment: job.segment,
+            items: chunk.to_vec(),
+        };
+        pushed = pushed.saturating_add(
+            client
+                .bud_push_custody(target, request)
+                .await
+                .map_err(RepairFailure::Push)?,
+        );
+    }
+    Ok(pushed)
+}
+
 /// How many shares and proofs a duty transaction carries, for the metrics.
 const fn counted(task: &DutyTask) -> (u64, u64) {
     match task {
@@ -113,6 +244,7 @@ pub async fn run(
 ) {
     let node = key.address();
     let mut worker = DutyWorker::new();
+    let mut repairs = RepairLog::default();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!("custody duty worker active for {node}");
@@ -130,6 +262,30 @@ pub async fn run(
         metrics
             .bud_duty_pending
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
+        for (job, own) in view.repairs {
+            if !repairs.due(&job, view.height) {
+                continue;
+            }
+            match repair(&chain, &client, &job, own).await {
+                Ok(pushed) => {
+                    repairs.sent(&job, view.height);
+                    metrics
+                        .bud_repair_symbols_pushed_total
+                        .inc_by(u64::try_from(pushed).unwrap_or(u64::MAX));
+                }
+                Err(e) => {
+                    if matches!(e, RepairFailure::Undecodable(_)) {
+                        metrics.bud_repair_undecodable_total.inc();
+                    }
+                    metrics.bud_duty_last_error.set(unix_now());
+                    tracing::warn!(
+                        "custody repair of {} segment {}: {e}; nothing sent",
+                        hex::encode(job.object),
+                        job.segment
+                    );
+                }
+            }
+        }
         let step = worker.step(view.height, view.nonce, &view.plan);
         let DutyStep::Send { tx, nonce } = step else {
             continue;

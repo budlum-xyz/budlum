@@ -69,6 +69,9 @@ gates = [
     "an_ack_batch_is_cut_to_the_duty_lane_share",
     "an_ack_batch_with_one_empty_entry_changes_nothing",
     "a_node_without_a_duty_key_does_no_duty_and_says_so",
+    "a_lost_share_is_rebuilt_by_the_named_repairer_and_acknowledged",
+    "a_repairer_that_cannot_decode_sends_nothing",
+    "the_repair_duty_moves_to_the_next_holder_after_twenty_blocks",
 ]
 
 [[feature]]

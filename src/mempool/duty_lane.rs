@@ -3,7 +3,8 @@
 //!
 //! A validator's duty transactions, the batch of `CustodyAck`,
 //! `CustodyAckBatch`, `CustodyProofBatch` and the presence aggregate, are
-//! free, are limited to one batch per validator per window, and may fill at most 20 percent of a block's bytes (TESTNET-DEFAULT).
+//! free, are limited to one batch per validator per window, and may fill at
+//! most 20 percent of a block's bytes (TESTNET-DEFAULT).
 //! The lane sits beside the envelope lanes of the pool.
 //!
 //! # Why the rule counts batches and not items

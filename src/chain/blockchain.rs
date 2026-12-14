@@ -11213,6 +11213,12 @@ pub struct DutyView {
     pub duty_signer: bool,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
+    /// The renewals this node rebuilds at this block, each with the
+    /// verified symbols of its own share of the segment.
+    pub repairs: Vec<(
+        crate::bud::duty::RepairJob,
+        Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+    )>,
 }
 
 impl Blockchain {
@@ -11233,13 +11239,60 @@ impl Blockchain {
             blocks_per_epoch: crate::core::chain_config::epoch_len_for_chain_id(self.chain_id),
             lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
         };
+        let plan = crate::bud::duty::plan(&self.state.bud, &store, &at);
+        let repairs = plan
+            .tasks
+            .iter()
+            .filter_map(|task| match task {
+                crate::bud::duty::DutyTask::Repair { object, renewal } => {
+                    crate::bud::duty::repair_job(&self.state.bud, object, renewal, &holder)
+                }
+                _ => None,
+            })
+            .map(|job| {
+                let own = self.own_repair_symbols(&holder, &job);
+                (job, own)
+            })
+            .collect();
         DutyView {
             height,
             chain_id: self.chain_id,
             nonce: self.state.get_nonce(node),
             duty_signer: self.active_duty_validators().contains(node),
-            plan: crate::bud::duty::plan(&self.state.bud, &store, &at),
+            plan,
+            repairs,
         }
+    }
+
+    /// The verified symbols this node keeps of its own shares of `job`'s
+    /// segment, at most the symbols the decoder needs.
+    fn own_repair_symbols(
+        &self,
+        holder: &[u8; 32],
+        job: &crate::bud::duty::RepairJob,
+    ) -> Vec<crate::bud::symbol_protocol::VerifiedSymbolItem> {
+        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
+        let needed = job.needed_symbols() as usize;
+        let mut out = Vec::new();
+        for source in job.sources.iter().filter(|s| s.holder == *holder) {
+            let end = u64::from(source.first_esi) + u64::from(source.symbols);
+            let mut at = u64::from(source.first_esi);
+            while at < end && out.len() < needed {
+                let Ok(start) = u32::try_from(at) else {
+                    break;
+                };
+                let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
+                    .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
+                if let Ok(found) =
+                    self.fetch_verified_bud_symbols(holder, &job.object, job.segment, start, page)
+                {
+                    out.extend(found.items);
+                }
+                at = at.saturating_add(u64::from(page));
+            }
+        }
+        out.truncate(needed);
+        out
     }
 }
 

@@ -12,8 +12,10 @@
 //! (`crate::network::custody_duty`).
 
 pub mod plan;
+pub mod repair;
 
 pub use plan::{plan, repairer_at, DutyAt, DutyPlan, DutyTask, ShareStore};
+pub use repair::{rebuild_renewal, repair_job, RepairJob, SourceShare};
 
 use super::tx::BudTx;
 

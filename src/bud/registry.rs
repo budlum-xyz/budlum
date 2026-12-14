@@ -4682,6 +4682,24 @@ impl BudRegistry {
         out
     }
 
+    /// Every renewal not acknowledged yet, with its object, in object key
+    /// order: what some repairer still owes. The repairer at a height is
+    /// [`crate::bud::duty::repairer_at`], which moves past the one the
+    /// renewal names every 20 blocks.
+    #[must_use]
+    pub fn open_renewals(&self) -> Vec<(ObjectKey, Renewal)> {
+        self.objects
+            .iter()
+            .flat_map(|(key, obj)| {
+                obj.custody
+                    .renewals
+                    .iter()
+                    .filter(|r| !r.acked)
+                    .map(move |r| (*key, *r))
+            })
+            .collect()
+    }
+
     /// The epoch step, at the boundary after the epoch index moved: install
     /// the directory and the epoch's seeds, close the audit windows that
     /// ended, turn holders unseen past their loss time into losses, renew

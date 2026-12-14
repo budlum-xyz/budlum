@@ -252,11 +252,20 @@ set the chain does not run.
  enabled = true
  ```
 
+ A renewal the node is the repairer of at this height (the one the chain
+ named, then the next healthy Full holder every 20 blocks) is rebuilt: the
+ worker reads `k + 2` live symbols, its own first and then from the other
+ holders over `/budlum/bud/symbols/1`, checks each against the object's
+ roots, decodes the segment, which must code back to its committed root,
+ and pushes the fresh range with its proofs to the new holder over
+ `/budlum/bud/custody/1`. A repairer that cannot decode sends nothing and
+ counts it in `budlum_bud_repair_undecodable_total`; the duty then moves on.
  Without a key the node logs that it does no custody duty and runs on; its
  shares are then lost and renewed elsewhere. Mainnet refuses a signing key on
  disk, so there the worker does not start and says so. The worker writes
- `bud_duty_acks_total`, `bud_duty_proofs_total`, `bud_duty_pending` and
- `bud_duty_last_error` to the metrics endpoint.
+ `budlum_bud_duty_acks_total`, `budlum_bud_duty_proofs_total`,
+ `budlum_bud_duty_pending`, `budlum_bud_duty_last_error` and
+ `budlum_bud_repair_symbols_pushed_total` to the metrics endpoint.
 
 | Test | What it shows |
 |---|---|
@@ -266,6 +275,9 @@ set the chain does not run.
 | `any_f_holders_can_disappear_and_the_object_still_decodes` | With seven Full holders, every pair removed still leaves a decodable object |
 | `repairs_take_fresh_symbols_and_a_new_space_once_the_committed_one_runs_out` | Renewals take symbols past the first placement, the exhausted space marks the segment, and the space governance opens serves the next renewal |
 | `the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size` | A 16 GiB registration is under 1 KiB; two healthy objects of different sizes keep the same state |
+| `a_lost_share_is_rebuilt_by_the_named_repairer_and_acknowledged` | The named repairer rebuilds each renewal from checked live symbols, the new holder checks them against the chain and its acknowledgement batch is taken |
+| `a_repairer_that_cannot_decode_sends_nothing` | Too few or altered symbols rebuild nothing; the renewal stays open |
+| `the_repair_duty_moves_to_the_next_holder_after_twenty_blocks` | Twenty blocks without the repair move the duty to the next healthy Full holder, whose plan then holds it |
 
 ### Removal and execution status
 
