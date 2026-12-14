@@ -18,7 +18,8 @@ bud storage put $K ./notes.pdf --days 365
 
 # 2. Look at it.
 bud storage status $K 0x<commitment>       # who holds it, is it healthy
-bud storage text   $K 0x<commitment> --bof # the object as plain text
+bud storage text   $K 0x<commitment> --bof --out notes.bud.txt # the object as plain text
+bud storage text   $K --import notes.bud.txt --out notes.pdf   # and back
 
 # 3. Share it once with a friend (their key from `bud storage receive-key`).
 bud storage grant $K 0x<commitment> --to <receive key> --once
@@ -103,6 +104,33 @@ indices, no timing. A mebibyte's text is 4/3 of the object plus under a
 tenth of a percent (`the_text_of_a_mebibyte_is_a_third_larger_and_no_more`),
 and the gateway codes a whole answer with gzip for a client that takes it,
 which wins back most of the alphabet's cost in transit.
+
+The text is written and read as a stream, one segment in memory whatever
+the object's length. `write_text_stream` reads the object's bytes and
+writes exactly the bytes `Object::encode_text` writes, each segment's root
+computed as its bytes pass and the commitment last. `read_text_stream`
+reads line by line, checks the canonical form without encoding again (the
+header lines are the header the first bytes carry, every symbol line is
+full but a segment's last, unused base64 bits are zero), holds each segment
+to its root and writes its bytes on; it accepts exactly the texts
+`Object::decode_text` accepts (a differential test and the fuzz target
+`bud_text_stream_decode`). `bud storage text --bof` writes the canonical
+text byte for byte, with no line end added, to `--out` or standard output;
+`text --import <file|->` rebuilds the object, holds it to the record (or
+with `--offline --expect <commitment>` to the commitment given) and opens
+the content the way `get` does: sealed under the catalog key, a derivative
+against its base, a map against its bases. A text named
+`<commitment hex>.bud.txt` beside a played or imported one serves as a base
+like a container does. `qr --from-text <file> --out <path>` turns a text
+into frames and `qr --play <path> --text-out <file>` frames into the text,
+both with no node. `text <map> --explain` prints a map's entries (base,
+range, literal bytes); that output is a presentation, not the text.
+
+A map's text is the text of its `BUD-OBJECT 1` object: no second format.
+A content standing whole in one public base has a text under one kibibyte
+(`the_text_of_a_fully_referenced_content_fits_in_one_kibibyte`), and a map
+over 1 024 parts of 16 GiB each has one under 64 KiB
+(`a_thousand_part_map_text_fits_in_sixty_four_kibibytes`).
 
 **Single Frame** (`src/bud/single_frame.rs`). An object of at most 2 861
 bytes after its codec is written whole into one version-40 level-L symbol:
@@ -1118,8 +1146,8 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. A composite continues from its journal. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
-| `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |
-| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |
+| `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output); `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
+| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |

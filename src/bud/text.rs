@@ -320,8 +320,8 @@ pub fn write_text_stream(
     let profile = header
         .profile()
         .ok_or(Bof1Error::UnknownProfile(u64::from(header.profile)))?;
-    let seg = Segmentation::new(object_len, &profile)
-        .ok_or(Bof1Error::TextFormat("segmentation"))?;
+    let seg =
+        Segmentation::new(object_len, &profile).ok_or(Bof1Error::TextFormat("segmentation"))?;
     let sym_size = usize::from(profile.symbol_size).max(1);
     put(out, TEXT_MAGIC.as_bytes())?;
     put(out, b"\n")?;

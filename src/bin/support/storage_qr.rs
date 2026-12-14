@@ -41,6 +41,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "storage_text.rs"]
+pub(super) mod text;
+
 /// The most times a stream is played again for segments it deferred.
 const MAX_PASSES: usize = 64;
 
@@ -470,6 +473,26 @@ fn assemble(
     record_profile: &Profile,
     spool: &Path,
 ) -> Result<(File, Played), String> {
+    if text::is_text(path) {
+        // An object's text is one more view of it: its bytes, held to the
+        // commitment its last line names, which must be the one asked for.
+        let input = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (file, read) = text::read_into(&mut BufReader::new(input), spool)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if read.commitment != *commitment || object_len.is_some_and(|l| l != read.object_len) {
+            return Err(format!(
+                "{}: the text carries another object",
+                path.display()
+            ));
+        }
+        return Ok((
+            file,
+            Played {
+                frames: 0,
+                object_len: read.object_len,
+            },
+        ));
+    }
     let mut source = FrameSource::open(path, planes)?;
     let mut target = Some(open_spool(spool)?);
     let mut asm: Option<FrameAssembler<File>> = None;
@@ -532,7 +555,37 @@ fn sibling(dir: &Path, commitment: &ObjectKey) -> Option<PathBuf> {
     ]
     .into_iter()
     .map(|kind| container_path(dir, commitment, kind))
+    .chain([dir.join(format!(
+        "{}.{}",
+        hex::encode(commitment),
+        text::TEXT_EXTENSION
+    ))])
     .find(|p| p.exists())
+}
+
+/// The verified bytes of `object`, read segment by segment from the
+/// network into a new spool file at `spool`, rewound; and its record.
+fn spool_object(
+    s: &Session,
+    object: &ObjectKey,
+    spool: &Path,
+) -> Result<(File, ObjectRecord), String> {
+    let (record, seg) = s.record_of(object)?;
+    let mut file = open_spool(spool)?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        object_stream(&record, &mut writer, |segment| {
+            s.fetch_segment(object, &seg, segment).map_err(|e| {
+                budlum_core::bud::pipeline::PipelineError::Fountain(
+                    budlum_core::bud::fountain::FountainError::Io(e),
+                )
+            })
+        })
+        .map_err(|e| format!("{}: {e:?}", hex::encode(object)))?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok((file, record))
 }
 
 /// Render `object` into `dir`: its own container, and with
@@ -550,7 +603,9 @@ pub(super) fn render(
         if !seen.insert(key) {
             continue;
         }
-        let (record, seg) = s.record_of(&key)?;
+        let spool = spool_path(&s.state_dir, "render", &key);
+        let guard = TempFile::new(&spool);
+        let (mut file, record) = spool_object(s, &key, &spool)?;
         if pres.self_contained {
             if let Some(base) = record.reference.base {
                 todo.push(base);
@@ -564,22 +619,6 @@ pub(super) fn render(
         } else {
             container_path(dir, &key, pres.format.kind())
         };
-        let spool = spool_path(&s.state_dir, "render", &key);
-        let guard = TempFile::new(&spool);
-        let mut file = open_spool(&spool)?;
-        {
-            let mut writer = BufWriter::new(&mut file);
-            object_stream(&record, &mut writer, |segment| {
-                s.fetch_segment(&key, &seg, segment).map_err(|e| {
-                    budlum_core::bud::pipeline::PipelineError::Fountain(
-                        budlum_core::bud::fountain::FountainError::Io(e),
-                    )
-                })
-            })
-            .map_err(|e| format!("{}: {e:?}", hex::encode(key)))?;
-            writer.flush().map_err(|e| e.to_string())?;
-        }
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let frames = write_container(
             &mut BufReader::new(&mut file),
             record.object_len,

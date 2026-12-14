@@ -195,7 +195,8 @@ included: keep them offline and apart from every device. <!-- claim:L-WALLET-01 
 K="--key-file ./secrets/wallet.json"
 bud storage put $K ./photo.jpg                  # sealed by default
 bud storage put $K ./post.txt --public --mint   # public, minted as an NFT
-bud storage text $K <commitment> --bof          # the plain text of the object
+bud storage text $K <commitment> --bof --out photo.bud.txt  # the object as text
+bud storage text $K --import photo.bud.txt --out ./photo.jpg # and back
 bud storage qr $K <commitment> --out-dir ./qr   # the QR video, one PNG per frame
 bud storage qr $K <commitment> --play ./qr --out ./photo.jpg
 bud storage get $K <commitment> --out ./photo.jpg

@@ -108,4 +108,3 @@ fn optical_camera_is_closed_on_testnet() {
     assert!(doc.contains("The camera path is closed until measured."));
     assert!(doc.contains("No rate is claimed for a layout no camera has read."));
 }
-

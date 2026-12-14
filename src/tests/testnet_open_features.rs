@@ -478,4 +478,3 @@ fn optical_layouts_is_open_on_testnet() {
     assert_eq!(len, bytes.len() as u64);
     assert_eq!(out.into_inner(), bytes);
 }
-

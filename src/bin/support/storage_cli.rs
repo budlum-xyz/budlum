@@ -180,22 +180,45 @@ pub(super) enum StorageAction {
         #[arg(long)]
         grant: Option<PathBuf>,
     },
-    /// Print an object as text: its lines, or with `--bof` the BOF-1 text
-    /// form of the object, which carries it through any text channel.
+    /// Print an object as text: its lines, or with `--bof` the canonical
+    /// text of the object, which carries it through any text channel and
+    /// comes back with `--import`. `--explain` prints a map's entries.
     Text {
         #[command(flatten)]
         signer: V5Signer,
-        /// Catalog name or commitment.
-        target: String,
+        /// Catalog name or commitment; not needed with `--import`.
+        #[arg(required_unless_present = "import")]
+        target: Option<String>,
         /// The first line printed (from 0).
         #[arg(long, default_value_t = 0)]
         from: u64,
         /// Lines printed (default: all).
         #[arg(long)]
         lines: Option<u64>,
-        /// Print the object's BOF-1 text form instead.
+        /// Write the object's canonical text instead, streamed, byte for
+        /// byte: to `--out`, or to standard output.
         #[arg(long)]
         bof: bool,
+        /// With `--bof`: write the text here. With `--import`: write the
+        /// content here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Read an object's text from this file (`-` for standard input)
+        /// and write its content to `--out`, opened the way `get` opens it.
+        #[arg(long, conflicts_with_all = ["target", "bof", "explain"], requires = "out")]
+        import: Option<PathBuf>,
+        /// Import with no node: the text must carry `--expect`, and a
+        /// derivative's or a map's bases come from the texts and containers
+        /// beside it.
+        #[arg(long, requires = "expect", requires = "import")]
+        offline: bool,
+        /// Import: the commitment the text must carry.
+        #[arg(long)]
+        expect: Option<String>,
+        /// Print a map's entries: which base, which range, which bytes ride
+        /// in the map. A presentation, not the canonical text.
+        #[arg(long, conflicts_with = "bof")]
+        explain: bool,
     },
     /// Render an object as QR frames, or play frames back into its bytes.
     Qr {
@@ -216,9 +239,17 @@ pub(super) enum StorageAction {
         /// object one symbol holds.
         #[arg(long)]
         single: Option<PathBuf>,
-        /// Play: where to write the bytes.
+        /// Play: where to write the bytes. With `--from-text`: where the
+        /// container goes.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Render the object an object's text carries, with no node.
+        #[arg(long, conflicts_with_all = ["target", "play", "out_dir", "single"], requires = "out")]
+        from_text: Option<PathBuf>,
+        /// Play: write the object's canonical text here instead of its
+        /// content.
+        #[arg(long, requires = "play", conflicts_with = "out")]
+        text_out: Option<PathBuf>,
         /// Repair frames per segment rendered.
         #[arg(long, default_value_t = 2)]
         repair: u32,
@@ -560,17 +591,43 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             from,
             lines,
             bof,
+            out,
+            import,
+            offline,
+            expect,
+            explain,
         } => {
             let s = Session::open(rpc_url, signer, 0)?;
+            let expect = expect.as_deref().map(parse_key).transpose()?;
+            if let Some(input) = import {
+                let out = out.as_ref().ok_or("--import needs --out")?;
+                let len = if *offline {
+                    let expect = expect.ok_or("--offline needs --expect")?;
+                    qr::text::import(&s, input, &qr::text::ImportCheck::Offline(expect), out)?
+                } else {
+                    let (cat, _) = s.load_catalog()?;
+                    let view = cat.view();
+                    let key_for = |object: &ObjectKey| {
+                        view.entries
+                            .values()
+                            .find(|e| e.object == *object)
+                            .and_then(|e| s.key_of(e))
+                    };
+                    let check = qr::text::ImportCheck::Online(&key_for);
+                    qr::text::import(&s, input, &check, out)?
+                };
+                println!("{len} bytes to {}", out.display());
+                return Ok(());
+            }
+            let target = target.as_deref().ok_or("name the object")?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
             if *bof {
-                let object = s.fetch_bof(&t.object)?;
-                let text = object
-                    .encode_text()
-                    .map_err(|e| format!("text form: {e:?}"))?;
-                println!("{text}");
-                return Ok(());
+                return qr::text::print_text(&s, &t.object, out.as_deref());
+            }
+            if *explain {
+                let key = t.entry.as_ref().and_then(|e| s.key_of(e));
+                return qr::text::explain(&s, &t.object, key.as_ref());
             }
             let bytes = s.open_content(&t)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| "the object is not UTF-8 text")?;
@@ -591,6 +648,8 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             play,
             single,
             out,
+            from_text,
+            text_out,
             repair,
             format,
             raster,
@@ -616,6 +675,33 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             };
             let s = Session::open(rpc_url, signer, 0)?;
             let expect = expect.as_deref().map(parse_key).transpose()?;
+            if let Some(input) = from_text {
+                let dest = out.as_ref().ok_or("--from-text needs --out")?;
+                let (commitment, frames) =
+                    qr::text::frames_from_text(&s.state_dir, input, &pres, dest)?;
+                println!(
+                    "{frames} frames of {} in {}",
+                    hex::encode(commitment),
+                    dest.display()
+                );
+                return Ok(());
+            }
+            if let (Some(path), Some(text_out), true) = (play, text_out, *offline) {
+                let expect = expect.ok_or("--offline needs --expect")?;
+                let (frames, len) = qr::text::text_from_frames(
+                    &s.state_dir,
+                    path,
+                    *planes,
+                    &expect,
+                    None,
+                    text_out,
+                )?;
+                println!(
+                    "{frames} frames read, {len} text bytes to {}",
+                    text_out.display()
+                );
+                return Ok(());
+            }
             if *offline {
                 let path = play.as_ref().ok_or("--offline plays: give --play")?;
                 let out = out.as_ref().ok_or("--play needs --out")?;
@@ -648,6 +734,23 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     std::fs::write(png, &picture).map_err(|e| format!("{}: {e}", png.display()))?;
                     println!("one symbol in {}", png.display());
+                    Ok(())
+                }
+                (None, Some(path), None) if text_out.is_some() => {
+                    let text_out = text_out.as_ref().ok_or("--text-out")?;
+                    let (record, _) = s.record_of(&t.object)?;
+                    let (frames, len) = qr::text::text_from_frames(
+                        &s.state_dir,
+                        path,
+                        *planes,
+                        &t.object,
+                        Some(&record),
+                        text_out,
+                    )?;
+                    println!(
+                        "{frames} frames read, {len} text bytes to {}",
+                        text_out.display()
+                    );
                     Ok(())
                 }
                 (None, Some(path), None) => {
