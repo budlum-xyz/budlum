@@ -4552,6 +4552,13 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u8(out, 28);
             put_fixed(out, listing);
         }
+        BudTx::CustodyAckBatch { objects } => {
+            put_u8(out, 29);
+            put_u64(out, objects.len() as u64);
+            for object in objects {
+                put_fixed(out, object);
+            }
+        }
     }
 }
 

@@ -92,6 +92,9 @@ fn echo_grade_is_open_on_testnet() {
 fn bud_core_is_open_on_testnet() {
     admitted(vec![
         BudTx::CustodyAck { object: [1; 32] },
+        BudTx::CustodyAckBatch {
+            objects: vec![[1; 32], [2; 32]],
+        },
         BudTx::RenewObject {
             object: [1; 32],
             extra_epochs: 10,
@@ -117,6 +120,31 @@ fn direct_grants_is_open_on_testnet() {
             grant_shreds: Vec::new(),
         },
     ]);
+}
+
+#[test]
+fn custody_duty_is_open_on_testnet() {
+    let batch = BudTx::CustodyAckBatch {
+        objects: vec![[1; 32], [2; 32]],
+    };
+    let kind = TransactionType::Bud(Box::new(batch));
+    let tx = Transaction::new_with_chain_id(
+        Address::zero(),
+        Address::zero(),
+        0,
+        0,
+        0,
+        Vec::new(),
+        testnet(),
+        kind.clone(),
+    );
+    assert!(crate::mempool::duty_lane::is_duty(&tx));
+    if let Err(error) = check_transaction_features(testnet(), &kind) {
+        panic!(
+            "testnet refused the acknowledgement batch: {}",
+            error.code()
+        );
+    }
 }
 
 #[test]

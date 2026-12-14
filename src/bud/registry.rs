@@ -710,6 +710,14 @@ pub enum RegistryError {
     /// A public network takes records only under the registered profile
     /// their id names.
     ForeignProfile,
+    /// An acknowledgment batch that is empty, too long or not strictly
+    /// ascending.
+    BadAckBatch(&'static str),
+    /// An entry of an acknowledgment batch confirms no share of the signer.
+    AckConfirmsNothing {
+        /// The entry.
+        object: ObjectKey,
+    },
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -739,6 +747,9 @@ pub enum BudQuery {
     /// A wallet catalog's pointer by its catalog tag.
     Catalog([u8; 32]),
 }
+
+/// The most objects one `CustodyAckBatch` acknowledges.
+pub const MAX_ACK_BATCH: usize = 1_024;
 
 /// The most objects one custody page carries.
 pub const MAX_CUSTODY_PAGE: usize = 256;
@@ -4489,6 +4500,96 @@ impl BudRegistry {
         Ok(n)
     }
 
+    /// Whether `ack` would confirm at least one share of `holder` in `key`:
+    /// an unacknowledged first-placement share of a holder that is not lost,
+    /// or an unacknowledged renewal assigned to it.
+    #[must_use]
+    pub fn ack_would_confirm(&self, key: &ObjectKey, holder: &Address) -> bool {
+        let Some(obj) = self.objects.get(key) else {
+            return false;
+        };
+        let Some(view) = self.view(obj) else {
+            return false;
+        };
+        let first = view.directory.index_of(holder).is_some_and(|i| {
+            view.first_holders().contains(holder)
+                && !obj.custody.is_lost(holder)
+                && !obj.custody.acked(i)
+        });
+        first
+            || obj
+                .custody
+                .renewals
+                .iter()
+                .any(|r| r.share.validator == *holder && !r.acked)
+    }
+
+    /// The objects whose custody asks something of `holder`, in key order:
+    /// those it is lost in, where it may reclaim, and those with a share it
+    /// has not acknowledged. A node-local query for the duty planner; no
+    /// consensus path reads it.
+    #[must_use]
+    pub fn duty_objects(&self, holder: &Address) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
+        let mut lost = Vec::new();
+        let mut unacked = Vec::new();
+        for (key, obj) in &self.objects {
+            if obj.custody.placement.is_none() {
+                continue;
+            }
+            if obj.custody.is_lost(holder) {
+                lost.push(*key);
+            } else if self.ack_would_confirm(key, holder) {
+                unacked.push(*key);
+            }
+        }
+        (lost, unacked)
+    }
+
+    /// `CustodyAckBatch`: [`BudRegistry::ack`] over each of `objects`, all
+    /// or nothing. The keys are strictly ascending, 1 to
+    /// [`MAX_ACK_BATCH`] of them, and every one confirms a share of
+    /// `holder`; the batch is checked whole before any entry is applied.
+    /// Returns the shares confirmed.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::BadAckBatch`] for the shape,
+    /// [`RegistryError::AckConfirmsNothing`] naming the first entry that
+    /// confirms nothing. The registry is unchanged on either.
+    pub fn ack_batch(
+        &mut self,
+        objects: &[ObjectKey],
+        holder: &Address,
+    ) -> Result<usize, RegistryError> {
+        if objects.is_empty() {
+            return Err(RegistryError::BadAckBatch("an empty batch"));
+        }
+        if objects.len() > MAX_ACK_BATCH {
+            return Err(RegistryError::BadAckBatch(
+                "more objects than a batch takes",
+            ));
+        }
+        if objects.windows(2).any(|w| match w {
+            [a, b] => a >= b,
+            _ => false,
+        }) {
+            return Err(RegistryError::BadAckBatch(
+                "the objects are not strictly ascending",
+            ));
+        }
+        if let Some(object) = objects
+            .iter()
+            .find(|key| !self.ack_would_confirm(key, holder))
+        {
+            return Err(RegistryError::AckConfirmsNothing { object: *object });
+        }
+        let mut confirmed = 0usize;
+        for key in objects {
+            confirmed = confirmed.saturating_add(self.ack(key, holder)?);
+        }
+        Ok(confirmed)
+    }
+
     /// Whether every first-placement holder of `key` acknowledged, or was
     /// replaced by acknowledged renewals.
     fn first_placement_complete(&self, key: &ObjectKey) -> bool {
@@ -6216,6 +6317,22 @@ impl BudRegistry {
         Self {
             directory: Self::full_directory(n),
             ..Self::default()
+        }
+    }
+
+    /// Open `audit` of `holder` on `key`, answerable through `deadline`.
+    #[cfg(test)]
+    pub(crate) fn open_audit(
+        &mut self,
+        key: &ObjectKey,
+        holder: Address,
+        audit: super::custody::Audit,
+        deadline: u64,
+    ) {
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.custody
+                .audits
+                .insert(holder, super::holdings::OpenAudit { audit, deadline });
         }
     }
 
@@ -9520,6 +9637,71 @@ mod tests {
         }
         out.truncate(n);
         out
+    }
+
+    #[test]
+    fn an_ack_batch_with_one_empty_entry_changes_nothing() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut keys = Vec::new();
+        for i in 0..2u8 {
+            let up = upload(&noise(0x40 + i, 400));
+            keys.push(up.record.commitment);
+            placed(&mut r, addr(1), up.record, 0, 40).unwrap();
+        }
+        keys.sort_unstable();
+        let holder = addr(10);
+        assert!(keys.iter().all(|k| r.ack_would_confirm(k, &holder)));
+        let before = r.state_root();
+        let unknown = [0xff; 32];
+        let mut with_empty = keys.clone();
+        with_empty.push(unknown);
+        assert_eq!(
+            r.ack_batch(&with_empty, &holder),
+            Err(RegistryError::AckConfirmsNothing { object: unknown })
+        );
+        assert_eq!(
+            r.ack_batch(&[keys[1], keys[0]], &holder),
+            Err(RegistryError::BadAckBatch(
+                "the objects are not strictly ascending"
+            ))
+        );
+        assert_eq!(
+            r.ack_batch(&[keys[0], keys[0]], &holder),
+            Err(RegistryError::BadAckBatch(
+                "the objects are not strictly ascending"
+            ))
+        );
+        assert_eq!(
+            r.ack_batch(&[], &holder),
+            Err(RegistryError::BadAckBatch("an empty batch"))
+        );
+        let too_many: Vec<ObjectKey> = (0..=MAX_ACK_BATCH)
+            .map(|i| hash_fields_bytes(&[&i.to_le_bytes()]))
+            .collect();
+        assert!(matches!(
+            r.ack_batch(&too_many, &holder),
+            Err(RegistryError::BadAckBatch(_))
+        ));
+        assert_eq!(r.state_root(), before, "a refused batch changes nothing");
+        assert!(keys.iter().all(|k| r.ack_would_confirm(k, &holder)));
+
+        // A stranger confirms nothing.
+        assert_eq!(
+            r.ack_batch(&keys, &addr(99)),
+            Err(RegistryError::AckConfirmsNothing { object: keys[0] })
+        );
+        assert_eq!(r.ack_batch(&keys, &holder), Ok(2));
+        assert!(keys.iter().all(|k| !r.ack_would_confirm(k, &holder)));
+        // A second batch over shares already confirmed is refused whole.
+        assert_eq!(
+            r.ack_batch(&keys, &holder),
+            Err(RegistryError::AckConfirmsNothing { object: keys[0] })
+        );
+        // Every holder confirms: the objects stand.
+        for h in 11..14 {
+            assert_eq!(r.ack_batch(&keys, &addr(h)), Ok(2));
+        }
+        assert!(keys.iter().all(|k| r.object(k).unwrap().custody_confirmed));
     }
 
     #[test]

@@ -11152,6 +11152,97 @@ impl Blockchain {
     }
 }
 
+/// The shares this node keeps for `holder`, as the duty planner reads them:
+/// every symbol re-verified against the live registry on read.
+struct NodeShares<'a> {
+    chain: &'a Blockchain,
+    holder: [u8; 32],
+}
+
+impl crate::bud::duty::ShareStore for NodeShares<'_> {
+    fn item(
+        &self,
+        object: &[u8; 32],
+        segment: u64,
+        esi: u32,
+    ) -> Option<crate::bud::symbol_protocol::VerifiedSymbolItem> {
+        self.chain
+            .fetch_verified_bud_symbols(&self.holder, object, segment, esi, 1)
+            .ok()?
+            .items
+            .into_iter()
+            .find(|item| item.symbol.esi == esi)
+    }
+
+    fn holds_range(&self, object: &[u8; 32], segment: u64, first_esi: u32, count: u32) -> bool {
+        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
+        let end = u64::from(first_esi).saturating_add(u64::from(count));
+        let mut at = u64::from(first_esi);
+        while at < end {
+            let Ok(start) = u32::try_from(at) else {
+                return false;
+            };
+            let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
+                .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
+            let Ok(found) =
+                self.chain
+                    .fetch_verified_bud_symbols(&self.holder, object, segment, start, page)
+            else {
+                return false;
+            };
+            if found.items.len() != page as usize {
+                return false;
+            }
+            at = at.saturating_add(u64::from(page));
+        }
+        true
+    }
+}
+
+/// What the duty worker reads from the chain at one block.
+#[derive(Debug, Clone)]
+pub struct DutyView {
+    /// The block height.
+    pub height: u64,
+    /// The chain id the duty transactions are signed for.
+    pub chain_id: u64,
+    /// The node's next nonce in committed state.
+    pub nonce: u64,
+    /// Whether the node's account is a duty-lane signer (an active
+    /// validator): only then is a duty transaction free.
+    pub duty_signer: bool,
+    /// The node's duties at this block.
+    pub plan: crate::bud::duty::DutyPlan,
+}
+
+impl Blockchain {
+    /// The duties of `node` at the current head, planned over the registry
+    /// and the shares this node keeps for `node`.
+    #[must_use]
+    pub fn bud_duty_view(&self, node: &Address) -> DutyView {
+        let holder = *node.as_bytes();
+        let store = NodeShares {
+            chain: self,
+            holder,
+        };
+        let height = self.chain.len().saturating_sub(1) as u64;
+        let at = crate::bud::duty::DutyAt {
+            node: holder,
+            epoch: self.state.epoch_index,
+            height,
+            blocks_per_epoch: crate::core::chain_config::epoch_len_for_chain_id(self.chain_id),
+            lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+        };
+        DutyView {
+            height,
+            chain_id: self.chain_id,
+            nonce: self.state.get_nonce(node),
+            duty_signer: self.active_duty_validators().contains(node),
+            plan: crate::bud::duty::plan(&self.state.bud, &store, &at),
+        }
+    }
+}
+
 /// Node-local B.U.D. symbol source backed by verified memory cache and
 /// `sled` storage, re-verifying every symbol against live `BudRegistry` roots.
 struct BlockchainSymbolSource<'a> {

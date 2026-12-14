@@ -202,7 +202,9 @@ set the chain does not run.
  | 16 | 5 | 373 | 1.457 |
  | 128 | 42 | 48 | 1.500 |
 
-- **Acknowledgment.** Each holder confirms its shares with `CustodyAck`
+- **Acknowledgment.** Each holder confirms its shares with `CustodyAck`,
+ or many objects at once with `CustodyAckBatch` (keys strictly ascending, at
+ most 1,024; one entry that confirms nothing refuses the whole batch),
  within `ack_deadline_secs` (30 minutes). A first holder that does not is
  lost and renewed; a renewal that is not acknowledged moves to the next
  holder.
@@ -234,6 +236,27 @@ set the chain does not run.
  prove it against that root. A healthy object keeps a few fixed fields and one
  acknowledgment bit per snapshot holder; only exceptions (suspect or lost
  holders, renewals, cursors, opened spaces) add to it.
+
+- **The duty worker.** A Full node with a duty key does all of the above by
+ itself. Once per block it reads its duties from the chain (open audits it
+ must answer, reclaim challenges, unacknowledged shares it holds whole in its
+ store) and sends at most one duty transaction, signed with the validator
+ account's wallet key, free on the duty lane and cut to the lane's share of
+ a block. It waits for that transaction to be included, or 20 blocks, before
+ it sends the next one. The key is set in the node's configuration:
+
+ ```toml
+ [custody]
+ duty_key_file = "./secrets/duty-wallet.json"
+ duty_password_file = "./secrets/duty-wallet.password"  # or BUD_WALLET_PASSWORD
+ enabled = true
+ ```
+
+ Without a key the node logs that it does no custody duty and runs on; its
+ shares are then lost and renewed elsewhere. Mainnet refuses a signing key on
+ disk, so there the worker does not start and says so. The worker writes
+ `bud_duty_acks_total`, `bud_duty_proofs_total`, `bud_duty_pending` and
+ `bud_duty_last_error` to the metrics endpoint.
 
 | Test | What it shows |
 |---|---|

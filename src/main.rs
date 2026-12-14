@@ -2240,6 +2240,31 @@ async fn async_main() {
         }
     }
 
+    // The custody duty worker: acknowledgements, audit answers and repairs,
+    // one duty transaction per block, signed with the validator account's
+    // wallet key. Without a key the node does no custody duty and says so.
+    match budlum_core::network::custody_duty::duty_setup(
+        config.network,
+        &budlum_core::network::custody_duty::CustodySettings {
+            duty_key_file: config.custody_duty_key_file.clone(),
+            duty_password_file: config.custody_duty_password_file.clone(),
+            enabled: config.custody_enabled,
+        },
+    ) {
+        budlum_core::network::custody_duty::DutySetup::Off(reason) => {
+            tracing::warn!("{reason}");
+        }
+        budlum_core::network::custody_duty::DutySetup::On(key) => {
+            tokio::spawn(budlum_core::network::custody_duty::run(
+                chain.clone(),
+                client.clone(),
+                key,
+                metrics.clone(),
+                network_params.slot_ms,
+            ));
+        }
+    }
+
     if daemon_producer_loop_runs(consensus_type) {
         if let Some(producer) = cli_producer_address {
             let chain_p = chain.clone();

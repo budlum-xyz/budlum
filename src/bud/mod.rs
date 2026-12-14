@@ -46,6 +46,7 @@ pub mod content_ref;
 pub mod custody;
 pub mod dedup_index;
 pub mod delete;
+pub mod duty;
 pub mod embed;
 pub mod fees;
 pub mod fountain;

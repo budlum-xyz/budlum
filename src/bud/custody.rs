@@ -291,6 +291,35 @@ impl CustodyProof {
     }
 }
 
+/// The proof of sub-block `sub_block` of a symbol a holder stores, from the
+/// symbol bytes and the proof it was delivered with (the sub-block 0 proof
+/// carrying the symbol's root path and segment path). The sub-block path is
+/// recomputed from the symbol; the paths above the symbol leaf are the
+/// stored ones, so no leaf of the segment space is needed. `None` when the
+/// stored proof is not this symbol's or the sub-block is past its end.
+#[must_use]
+pub fn prove_stored(symbol: &[u8], stored: &CustodyProof, sub_block: u64) -> Option<CustodyProof> {
+    let blocks = sub_blocks(symbol);
+    let stored_at = usize::try_from(stored.sub_block).ok()?;
+    if blocks.get(stored_at)? != &stored.bytes {
+        return None;
+    }
+    let at = usize::try_from(sub_block).ok()?;
+    let bytes = *blocks.get(at)?;
+    let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(at));
+    Some(CustodyProof {
+        segment: stored.segment,
+        esi: stored.esi,
+        position: stored.position,
+        sub_block,
+        bytes,
+        symbol_path,
+        root_path: stored.root_path.clone(),
+        segment_root: stored.segment_root,
+        segment_path: stored.segment_path.clone(),
+    })
+}
+
 /// Convenience: build a Merkle inclusion path from a symbol leaf at `position`
 /// up to the segment root (`SYMBOLS_TAG`) over `placed`.
 #[must_use]
@@ -615,6 +644,37 @@ mod tests {
                 assert_eq!(proof.verify(&audit, &ctx), Ok(()), "pos {pos} sb {sb}");
             }
         }
+    }
+
+    #[test]
+    fn a_stored_symbol_answers_an_audit_of_any_sub_block() {
+        // The holder keeps each symbol with its delivered sub-block 0 proof
+        // and nothing else of the segment space.
+        let (syms, leaves, ctx) = setup(9, 2911);
+        for (pos, (_, symbol)) in syms.iter().enumerate() {
+            let stored = prove(2, &leaves, pos, symbol, 0).unwrap();
+            for sb in 0..ctx.sub_blocks {
+                let audit = Audit {
+                    segment: 2,
+                    position: pos as u64,
+                    sub_block: sb,
+                };
+                let proof = prove_stored(symbol, &stored, sb).unwrap();
+                assert_eq!(proof.verify(&audit, &ctx), Ok(()), "pos {pos} sb {sb}");
+            }
+            assert!(prove_stored(symbol, &stored, ctx.sub_blocks).is_none());
+        }
+        // A stored proof of another symbol is refused, not misapplied.
+        let stored = prove(2, &leaves, 0, &syms[0].1, 0).unwrap();
+        assert!(prove_stored(&syms[1].1, &stored, 3).is_none());
+        // A segment path carried with the stored proof is carried over.
+        let with_path = stored.with_segment_path(vec![Some([7; 32])]);
+        assert_eq!(
+            prove_stored(&syms[0].1, &with_path, 5)
+                .unwrap()
+                .segment_path,
+            vec![Some([7; 32])]
+        );
     }
 
     #[test]

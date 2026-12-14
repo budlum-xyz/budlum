@@ -255,6 +255,14 @@ pub enum BudTx {
         /// The listing.
         listing: [u8; 32],
     },
+    /// Confirm the signer's shares of up to
+    /// [`super::registry::MAX_ACK_BATCH`] objects at once, keys strictly
+    /// ascending. All or nothing: an entry that confirms no share refuses
+    /// the whole batch. Signed by the holder.
+    CustodyAckBatch {
+        /// The objects, strictly ascending.
+        objects: Vec<ObjectKey>,
+    },
 }
 
 /// What an applied transaction did.
@@ -549,6 +557,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::Delist { listing } => registry
             .delist_sale(&signer, &listing)
             .map(Applied::SaleMoved),
+        BudTx::CustodyAckBatch { objects } => {
+            registry.ack_batch(&objects, &signer).map(Applied::Acked)
+        }
     }
 }
 

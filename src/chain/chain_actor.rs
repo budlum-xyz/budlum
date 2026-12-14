@@ -236,6 +236,11 @@ pub enum ChainCommand {
         count: u32,
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
+    /// The custody duties of one account at the head.
+    BudDutyView {
+        node: Address,
+        reply: oneshot::Sender<crate::chain::blockchain::DutyView>,
+    },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
@@ -1453,6 +1458,23 @@ impl ChainHandle {
                 count,
                 reply,
             })
+            .await
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
+    }
+
+    /// The custody duties of `node` at the head.
+    ///
+    /// # Errors
+    ///
+    /// The chain actor is gone.
+    pub async fn bud_duty_view(
+        &self,
+        node: Address,
+    ) -> Result<crate::chain::blockchain::DutyView, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudDutyView { node, reply })
             .await
             .map_err(|_| "B.U.D. chain actor is unavailable")?;
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
@@ -3378,6 +3400,9 @@ impl ChainActor {
                             items,
                         });
                     let _ = reply.send(res);
+                }
+                ChainCommand::BudDutyView { node, reply } => {
+                    let _ = reply.send(self.blockchain.bud_duty_view(&node));
                 }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
                     let record = self

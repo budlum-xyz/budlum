@@ -83,6 +83,13 @@ Prometheus scrapes each node's metrics listener (loopback; scrape through a
 local agent). Rules: `ops/monitoring/alerts.yml`. Dashboard:
 `ops/monitoring/grafana/budlum-testnet.json`.
 
+A storage holder's custody work shows in four series the duty worker writes:
+`bud_duty_acks_total` and `bud_duty_proofs_total` grow as acknowledgements
+and audit answers are included, `bud_duty_pending` is the work still waiting,
+and `bud_duty_last_error` is the unix time of the last refusal. A node with no
+`[custody] duty_key_file` does no custody duty and says so at startup
+(`docs/BUD.md`, custody).
+
 The scrape topology is two configs: `ops/prometheus.yml` (the compose mesh,
 node1-node5) and `ops/monitoring/testnet-local-prometheus.yml` (the rehearsal).
 Both mount `ops/monitoring/alerts.yml` where the config reads it and both carry

@@ -59,6 +59,19 @@ gates = [
 ]
 
 [[feature]]
+id = "custody_duty"
+state = "open"
+evidence = "custody_duty_is_open_on_testnet"
+gates = [
+    "a_full_node_acknowledges_only_shares_it_holds_whole",
+    "an_open_audit_is_answered_from_the_store_and_the_chain_takes_it",
+    "the_duty_loop_sends_one_duty_transaction_and_waits_for_it",
+    "an_ack_batch_is_cut_to_the_duty_lane_share",
+    "an_ack_batch_with_one_empty_entry_changes_nothing",
+    "a_node_without_a_duty_key_does_no_duty_and_says_so",
+]
+
+[[feature]]
 id = "text_qr_single_frame"
 state = "open"
 evidence = "text_qr_single_frame_is_open_on_testnet"

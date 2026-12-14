@@ -317,6 +317,16 @@ pub struct Metrics {
     /// Segments that have reached the repair threshold and have an open
     /// repair task.
     pub bud_repair_backlog: IntGauge,
+    /// Shares this node acknowledged through its custody duty worker.
+    pub bud_duty_acks_total: IntCounter,
+    /// Audit and reclaim proofs this node's duty worker sent.
+    pub bud_duty_proofs_total: IntCounter,
+    /// Duties waiting at the last block: planned tasks plus objects whose
+    /// shares have not all arrived.
+    pub bud_duty_pending: IntGauge,
+    /// Unix seconds of the duty worker's last failure; zero when it never
+    /// failed.
+    pub bud_duty_last_error: IntGauge,
     /// Age of a currently open custody audit, sampled in seconds.
     ///
     /// The age is derived from the canonical audit deadline and class window;
@@ -885,6 +895,22 @@ impl Metrics {
             "budlum_bud_repair_backlog",
             "B.U.D. segments past the repair threshold with an open repair task",
         )?;
+        let bud_duty_acks_total = IntCounter::new(
+            "budlum_bud_duty_acks_total",
+            "B.U.D. shares this node acknowledged through its duty worker",
+        )?;
+        let bud_duty_proofs_total = IntCounter::new(
+            "budlum_bud_duty_proofs_total",
+            "B.U.D. audit and reclaim proofs this node's duty worker sent",
+        )?;
+        let bud_duty_pending = IntGauge::new(
+            "budlum_bud_duty_pending",
+            "B.U.D. duties waiting at the last block",
+        )?;
+        let bud_duty_last_error = IntGauge::new(
+            "budlum_bud_duty_last_error",
+            "Unix seconds of the B.U.D. duty worker's last failure, zero when none",
+        )?;
         let bud_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_bud_audit_latency_seconds",
             "Age of a currently open B.U.D. custody audit in seconds",
@@ -1045,6 +1071,10 @@ impl Metrics {
         registry.register(Box::new(bud_repair_backlog.clone()))?;
         registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
         registry.register(Box::new(bud_custody_bytes.clone()))?;
+        registry.register(Box::new(bud_duty_acks_total.clone()))?;
+        registry.register(Box::new(bud_duty_proofs_total.clone()))?;
+        registry.register(Box::new(bud_duty_pending.clone()))?;
+        registry.register(Box::new(bud_duty_last_error.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1189,6 +1219,10 @@ impl Metrics {
             bud_objects,
             bud_segments_at_risk,
             bud_repair_backlog,
+            bud_duty_acks_total,
+            bud_duty_proofs_total,
+            bud_duty_pending,
+            bud_duty_last_error,
             bud_audit_latency_seconds,
             bud_custody_bytes,
         })
