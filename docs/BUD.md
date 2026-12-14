@@ -710,9 +710,20 @@ one object, else as the map's literals. The client uses the map only when it
 pays: its parts, its own storage, its bases' extension and its reference share
 must cost less than storing the content alone (or the content does not fit
 one object); it prints both fees and its choice. With no repeat the upload is
-the ordinary one. The tests: `a_repeat_inside_one_content_is_stored_once`,
-`an_explicit_reference_copies_only_verified_runs` and
-`a_map_that_does_not_pay_is_not_used`.
+the ordinary one. A public upload longer than one codec block (8 MiB) also
+asks the similarity index (`bud_storageFindBase`, by a sketch of the whole
+file) for bases: its live, custody-confirmed candidates are read, most
+shared features first, while their content adds up to at most `--ref-budget`
+bytes (256 MiB by default, 0 for none), and go through the same matching.
+Content up to one block keeps the single-base derivative path. The tests:
+`a_repeat_inside_one_content_is_stored_once`,
+`an_explicit_reference_copies_only_verified_runs`,
+`a_map_that_does_not_pay_is_not_used` and
+`the_index_candidates_read_stay_within_the_reference_budget`.
+
+No node can say which public objects hold a given run: nodes hold shares, not
+contents, so such an index would rest on anchor tables uploaders publish.
+That lookup is not served (`reference_discovery_is_closed_on_testnet`).
 
 ### Fees of long content
 

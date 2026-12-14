@@ -112,7 +112,13 @@ gates = [
     "the_plan_prices_a_composite_as_the_sum_of_its_parts",
     "put_refuses_before_registering_when_the_balance_cannot_cover_the_whole",
     "the_documented_fee_examples_hold",
+    "the_index_candidates_read_stay_within_the_reference_budget",
 ]
+
+[[feature]]
+id = "reference_discovery"
+state = "closed"
+evidence = "reference_discovery_is_closed_on_testnet"
 
 [[feature]]
 id = "object_handover"

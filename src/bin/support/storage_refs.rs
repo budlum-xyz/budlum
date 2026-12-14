@@ -20,6 +20,7 @@ use budlum_core::bud::composite::{
 use budlum_core::bud::content_id::{ContentIdKind, PublicHasher};
 use budlum_core::bud::limits::Profile;
 use budlum_core::bud::pipeline::{fresh_sealed_salt, prepare_public_map, prepare_sealed_map};
+use budlum_core::bud::reference::SketchBuilder;
 use budlum_core::bud::tx::BudTx;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -33,6 +34,43 @@ pub(super) struct RefArgs {
     pub refs: Vec<ObjectKey>,
     /// Public objects to copy from, read from a local copy.
     pub ref_files: Vec<(PathBuf, ObjectKey)>,
+    /// Content bytes of the similarity index's candidates read at most.
+    pub budget: u64,
+}
+
+/// Whether a public upload of `len` bytes asks the similarity index for
+/// bases: content up to one codec block takes the single-base derivative
+/// path, which stays as it was.
+pub(super) const fn wants_discovery(public: bool, len: u64, budget: u64) -> bool {
+    public && budget > 0 && len > bud_codec::MAX_BLOCK_BYTES
+}
+
+/// The candidates of a `bud_storageFindBase` answer, in its order (most
+/// shared features first), whose content lengths add up to at most `budget`.
+pub(super) fn within_budget(answer: &Value, budget: u64) -> Vec<ObjectKey> {
+    let mut left = budget;
+    let mut out = Vec::new();
+    for c in answer
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let (Some(len), Some(key)) = (
+            c.get("content_len").and_then(Value::as_u64),
+            c.get("object")
+                .and_then(Value::as_str)
+                .and_then(|h| parse_key(h).ok()),
+        ) else {
+            continue;
+        };
+        if len > left || out.contains(&key) {
+            continue;
+        }
+        left -= len;
+        out.push(key);
+    }
+    out
 }
 
 /// Parse `--ref-file <file>:<object>`.
@@ -67,9 +105,48 @@ fn public_id(path: &Path) -> Result<budlum_core::bud::content_id::ContentId, Str
 }
 
 impl Session {
+    /// The similarity index's bases for `file`, within `budget` content
+    /// bytes, that can stand under a map: live and custody confirmed. A node
+    /// without the index answers none.
+    fn discover(&self, file: &Path, budget: u64) -> Result<Vec<ObjectKey>, String> {
+        let mut reader =
+            std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut builder = SketchBuilder::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            builder.update(buf.get(..n).unwrap_or_default());
+        }
+        let Some(sketch) = builder.finish() else {
+            return Ok(Vec::new());
+        };
+        let Ok(answer) = self.call(
+            "bud_storageFindBase",
+            json!({ "sketch": hex::encode(sketch.0) }),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for key in within_budget(&answer, budget) {
+            let held = self.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(key) }),
+            )?;
+            let live = held.get("status").and_then(Value::as_str) == Some("live");
+            let confirmed = held.get("custody_confirmed").and_then(Value::as_bool) == Some(true);
+            if live && confirmed {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Each named base as a local file: a given copy checked against its
     /// record, or the base viewed from the network into a spool file.
-    fn local_bases(&self, args: &RefArgs) -> Result<Vec<LocalBase>, String> {
+    fn local_bases(&self, args: &RefArgs, found: &[ObjectKey]) -> Result<Vec<LocalBase>, String> {
         let mut out = Vec::new();
         for (path, key) in &args.ref_files {
             let (record, _) = self.record_of(key)?;
@@ -96,7 +173,13 @@ impl Session {
                 spooled: false,
             });
         }
-        for key in &args.refs {
+        let named: Vec<ObjectKey> = args.ref_files.iter().map(|(_, k)| *k).collect();
+        let mut viewed: Vec<ObjectKey> = Vec::new();
+        for key in args.refs.iter().chain(found) {
+            if named.contains(key) || viewed.contains(key) {
+                continue;
+            }
+            viewed.push(*key);
             let (record, _) = self.record_of(key)?;
             if record.content_id.kind != ContentIdKind::Public {
                 return Err(format!(
@@ -167,7 +250,21 @@ pub(super) fn put_referenced(
         plan.fee_atoms
     };
     let span = part_span(max, sealed).map_err(|e| e.to_string())?;
-    let bases = s.local_bases(args)?;
+    let found = if wants_discovery(how.public, len, args.budget) {
+        let found = s.discover(file, args.budget)?;
+        println!(
+            "the similarity index names {} base(s) within {} bytes",
+            found.len(),
+            args.budget
+        );
+        found
+    } else {
+        Vec::new()
+    };
+    if !args.dedup && args.refs.is_empty() && args.ref_files.is_empty() && found.is_empty() {
+        return Ok(false);
+    }
+    let bases = s.local_bases(args, &found)?;
     let result = (|| -> Result<bool, String> {
         let ref_sources: Vec<FileSource> = bases
             .iter()
@@ -420,7 +517,28 @@ fn code<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ref_file;
+    use super::{parse_ref_file, wants_discovery, within_budget};
+    use serde_json::json;
+
+    #[test]
+    fn the_index_candidates_read_stay_within_the_reference_budget() {
+        let key = |b: u8| hex::encode([b; 32]);
+        let answer = json!({ "candidates": [
+            { "object": key(1), "content_len": 200, "shared": 3 },
+            { "object": key(2), "content_len": 100, "shared": 2 },
+            { "object": key(3), "content_len": 60, "shared": 2 },
+            { "object": key(1), "content_len": 200, "shared": 1 },
+            { "object": "not hex", "content_len": 1, "shared": 1 },
+        ]});
+        assert_eq!(within_budget(&answer, 260), vec![[1; 32], [3; 32]]);
+        assert_eq!(within_budget(&answer, 99), Vec::<[u8; 32]>::new());
+        assert!(within_budget(&json!({}), u64::MAX).is_empty());
+        let block = bud_codec::MAX_BLOCK_BYTES;
+        assert!(wants_discovery(true, block + 1, 1));
+        assert!(!wants_discovery(true, block, 1 << 28));
+        assert!(!wants_discovery(false, block + 1, 1 << 28));
+        assert!(!wants_discovery(true, block + 1, 0));
+    }
 
     #[test]
     fn a_ref_file_names_its_local_copy_and_its_object() {

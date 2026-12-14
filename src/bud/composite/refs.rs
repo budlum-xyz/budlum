@@ -802,4 +802,27 @@ mod tests {
             "content past one object always maps"
         );
     }
+
+    /// Nodes hold shares of objects, never their contents, so no node can
+    /// say which public objects hold a given run: a content's references
+    /// come only from the objects its uploader names and from the
+    /// whole-object similarity index. Neither service answers a run lookup.
+    #[test]
+    fn reference_discovery_is_closed_on_testnet() {
+        use crate::bud::rpc::{BUD_LOCAL_METHODS, BUD_RPC_METHODS};
+        for method in BUD_RPC_METHODS.iter().chain(BUD_LOCAL_METHODS) {
+            let lower = method.to_ascii_lowercase();
+            assert!(
+                !lower.contains("anchor") && !lower.contains("chunk") && !lower.contains("run"),
+                "{method} would look a run up"
+            );
+        }
+        assert!(BUD_RPC_METHODS.contains(&"bud_storageFindBase"));
+        let mut index = crate::bud::reference::SketchIndex::default();
+        let content = noise(1 << 20, 7);
+        let sketch = crate::bud::reference::sketch(&content).unwrap();
+        index.insert([9; 32], sketch);
+        // The index answers whole objects, by a sketch of a whole content.
+        assert_eq!(index.find(&sketch).first().map(|(k, _)| *k), Some([9; 32]));
+    }
 }

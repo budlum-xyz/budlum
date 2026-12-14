@@ -115,6 +115,10 @@ pub(super) enum StorageAction {
         /// The copy is checked against the object's content id.
         #[arg(long = "ref-file", requires = "public", conflicts_with = "dictionary")]
         ref_files: Vec<String>,
+        /// Content bytes of the similarity index's candidate bases read at
+        /// most, for a public upload longer than one codec block (0: none).
+        #[arg(long, default_value_t = 256 << 20)]
+        ref_budget: u64,
     },
     /// Train a shared dictionary for one class of small public objects from
     /// sample files, and write it out to publish with `put --public`.
@@ -426,6 +430,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             dedup,
             refs,
             ref_files,
+            ref_budget,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             let name = match name {
@@ -452,8 +457,15 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                     .iter()
                     .map(|r| refs_put::parse_ref_file(r))
                     .collect::<Result<_, _>>()?,
+                budget: *ref_budget,
             };
-            if (args.dedup || !args.refs.is_empty() || !args.ref_files.is_empty())
+            let len = std::fs::metadata(file)
+                .map_err(|e| format!("cannot read {}: {e}", file.display()))?
+                .len();
+            if (args.dedup
+                || !args.refs.is_empty()
+                || !args.ref_files.is_empty()
+                || refs_put::wants_discovery(how.public, len, args.budget))
                 && how.dictionary.is_none()
                 && refs_put::put_referenced(&mut s, file, &how, &name, kind, &args)?
             {
