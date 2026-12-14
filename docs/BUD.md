@@ -615,6 +615,49 @@ The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_a
 `a_base_that_refuses_dependents_or_is_full_is_not_offered` and
 `a_retirement_past_its_deadline_stays_and_its_worker_hands_over`.
 
+### Reference maps
+
+A reference map is an object whose payload copies byte ranges of other
+objects, its bases, and codes what none of them holds as literals (codec 28
+in the public class; a sealed map is codec 0 and its plaintext is the same
+map). Its record carries the map field: the root of its bases
+(`BDLM_BUD_MAP_BASES_V1` over their count and keys) and their count. It is
+registered with `RegisterMap { record, bases, parts, lifetime_epochs,
+gateway }`, where `bases` are 1 to 1 024 keys, strictly ascending and bound by
+the record's root, and `parts` names, as places in `bases`, the signer's own
+bases that belong to this map alone.
+
+Every rule is checked before anything changes, so a refused map changes no
+base: each base exists, is not retiring and has no pending replacement; it
+shares the map's visibility (a sealed map stands only on its owner's own
+sealed bases); it is never a derivative; a foreign base is live (custody
+confirmed), accepts dependents, has room under the dependents limit and is
+never itself a map; a map base already outlives the new map; maps stand at
+most three deep. A map pays its own storage, the extension of every base
+that is not a map to its end and, when public, the reference share: the bytes
+it borrows from others (its content less its object and its own bases) priced
+as storage at one and a half times their size for its lifetime, at
+`fees.reference_share_ppm`, split evenly over the foreign bases' endowments.
+`bud_storageGetObject` answers a map's `bases`, `parts` and `depth` and a
+part's `part_of`.
+
+A base under a map is never deleted: a foreign one is handed over to the map's
+owner whatever the retirement mode (no rebase re-encodes the byte ranges a map
+copies), an own one refuses deletion while the map stands. Deleting a map
+deletes its parts in the epoch steps that follow, at most 4 096 an epoch, each
+only while nothing else stands on it; a part that is itself a map takes its
+own parts with it. The tests that state this:
+`a_map_registers_its_edges_and_bonds_its_leaf_bases`,
+`a_map_over_an_unknown_retiring_or_private_base_is_refused`,
+`a_fourth_level_of_maps_is_refused`, `a_foreign_map_cannot_be_a_base`,
+`the_reference_share_reaches_the_foreign_bases_endowments`,
+`deleting_a_map_drops_its_parts_and_nothing_else`,
+`a_part_cannot_be_deleted_under_its_map`,
+`a_base_never_expires_before_a_map_that_stands_on_it`,
+`a_refused_map_changes_no_base`,
+`the_edge_tables_agree_after_every_operation` and
+`reference_map_is_open_on_testnet`.
+
 ## 4. Measurements
 
 ### Measurement status

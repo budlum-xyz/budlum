@@ -264,6 +264,25 @@ pub enum BudTx {
         /// The objects, strictly ascending.
         objects: Vec<ObjectKey>,
     },
+    /// Register a reference map: an object (codec 28 public, codec 0
+    /// sealed) that copies byte ranges of up to
+    /// [`super::registry::MAX_MAP_BASES`] bases. Its record's map field binds
+    /// `bases`; `parts` names, as places in `bases`, the signer's own bases
+    /// that are parts of this map and go when it goes. Signed by the
+    /// uploader, who pays its storage, the extension of its bases to its
+    /// end and, on a public map, the reference share.
+    RegisterMap {
+        /// The map's object record.
+        record: ObjectRecord,
+        /// The bases, strictly ascending.
+        bases: Vec<ObjectKey>,
+        /// The parts, as places in `bases`, strictly ascending.
+        parts: Vec<u16>,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it.
+        gateway: Option<Address>,
+    },
 }
 
 /// What an applied transaction did.
@@ -585,6 +604,15 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::CustodyAckBatch { objects } => {
             registry.ack_batch(&objects, &signer).map(Applied::Acked)
         }
+        BudTx::RegisterMap {
+            record,
+            bases,
+            parts,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
+            .map(Applied::Registered),
     }
 }
 

@@ -757,6 +757,10 @@ impl From<GrantBudError> for RegistryError {
     }
 }
 
+#[path = "registry_maps.rs"]
+mod maps;
+pub use maps::{MapEntry, MapFees, CASCADE_PER_EPOCH, MAX_MAP_BASES, MAX_MAP_DEPTH};
+
 /// An RPC read of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudQuery {
@@ -850,6 +854,15 @@ pub struct BudRegistry {
     /// the former owner. Kept while the object lives.
     #[serde(with = "crate::core::map_keys")]
     handovers: BTreeMap<ObjectKey, HandedOver>,
+    /// Reference maps: the bases each copies from, its parts, its depth.
+    #[serde(with = "crate::core::map_keys")]
+    maps: BTreeMap<ObjectKey, MapEntry>,
+    /// Each part, to the map it is a part of.
+    #[serde(with = "crate::core::map_keys")]
+    part_of: BTreeMap<ObjectKey, ObjectKey>,
+    /// Parts deleted maps left, with the owner each was queued for, in
+    /// order; the epoch step deletes them ([`CASCADE_PER_EPOCH`] at a time).
+    cascade: Vec<(ObjectKey, Address)>,
     /// The registry root at the start of each epoch while a retirement is
     /// open: the checkpoint roots a lineage's record inclusions are checked
     /// against.
@@ -1019,6 +1032,12 @@ struct FlatRegistry {
     #[serde(default)]
     handovers: Vec<(ObjectKey, HandedOver)>,
     #[serde(default)]
+    maps: Vec<(ObjectKey, MapEntry)>,
+    #[serde(default)]
+    part_of: Vec<(ObjectKey, ObjectKey)>,
+    #[serde(default)]
+    cascade: Vec<(ObjectKey, Address)>,
+    #[serde(default)]
     epoch_roots: Vec<(u64, [u8; 32])>,
     #[serde(default)]
     params: BudParams,
@@ -1065,6 +1084,9 @@ impl From<BudRegistry> for FlatRegistry {
             consumptions: r.consumptions.into_iter().collect(),
             retirements: r.retirements.into_iter().collect(),
             handovers: r.handovers.into_iter().collect(),
+            maps: r.maps.into_iter().collect(),
+            part_of: r.part_of.into_iter().collect(),
+            cascade: r.cascade,
             epoch_roots: r.epoch_roots.into_iter().collect(),
             params: r.params,
             directory: r.directory,
@@ -1108,6 +1130,9 @@ impl From<FlatRegistry> for BudRegistry {
             consumptions: f.consumptions.into_iter().collect(),
             retirements: f.retirements.into_iter().collect(),
             handovers: f.handovers.into_iter().collect(),
+            maps: f.maps.into_iter().collect(),
+            part_of: f.part_of.into_iter().collect(),
+            cascade: f.cascade,
             epoch_roots: f.epoch_roots.into_iter().collect(),
             sketch_index,
             params: f.params,
@@ -1179,6 +1204,25 @@ fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
     }
     if refs.base == Some(record.commitment) {
         return Err(RegistryError::BadBase("an object is not its own base"));
+    }
+    // A map names its bases through its own field and nothing else; codec
+    // 28 is a map's public codec and only a map's.
+    let map_codec = record.codec == bud_codec::REFERENCE_MAP;
+    if let Some(map) = &refs.map {
+        if refs.base.is_some() || refs.sketch.is_some() || refs.no_base {
+            return Err(RegistryError::BadBase(
+                "a map names its bases in its own field only",
+            ));
+        }
+        let want = match record.content_id.kind {
+            ContentIdKind::Public => bud_codec::REFERENCE_MAP,
+            ContentIdKind::Sealed => bud_codec::RAW,
+        };
+        if record.codec != want || map.base_count == 0 {
+            return Err(RegistryError::BadBase("a map's codec or base count"));
+        }
+    } else if map_codec {
+        return Err(RegistryError::BadBase("codec 28 is a map's"));
     }
     Ok(())
 }
@@ -1742,6 +1786,11 @@ impl BudRegistry {
             return Err(RegistryError::CodecNotOpen(record.codec));
         }
         check_record(&record, &self.params)?;
+        if record.reference.map.is_some() {
+            return Err(RegistryError::BadBase(
+                "a map registers through RegisterMap",
+            ));
+        }
         self.check_holders()?;
         if lifetime_epochs == 0 {
             return Err(RegistryError::BadLifetime);
@@ -1883,7 +1932,10 @@ impl BudRegistry {
         if entry.record.reference.no_base {
             return Err(RegistryError::BadBase("the base refuses dependents"));
         }
-        if self.base_deps.get(base).map_or(0, BTreeSet::len) >= MAX_DEPENDENTS {
+        if self.maps.contains_key(base) {
+            return Err(RegistryError::BadBase("a map is not a delta base"));
+        }
+        if self.base_deps.get(base).map_or(0, BTreeSet::len) >= self.dependents_cap() {
             return Err(RegistryError::BadBase("the base has its most dependents"));
         }
         let public = record.content_id.kind == ContentIdKind::Public;
@@ -2033,6 +2085,18 @@ impl BudRegistry {
         };
         let mut total = own;
         for base in self.bases_of(&target_key) {
+            // A base that is a map is renewed on its own, from the inside
+            // out: it must already outlive the renewed map.
+            if self.maps.contains_key(&base) {
+                if self
+                    .objects
+                    .get(&base)
+                    .is_none_or(|b| b.expires_at < new_expires)
+                {
+                    return Err(RegistryError::BadBase("a map base ends before the map"));
+                }
+                continue;
+            }
             total = total
                 .checked_add(self.base_extension_fee(&base, new_expires)?)
                 .ok_or(RegistryError::FeeOverflow)?;
@@ -2040,8 +2104,12 @@ impl BudRegistry {
         Ok(total)
     }
 
-    /// The bases `key` stands on, in order.
+    /// The bases `key` stands on, in order: a derivative's one base, or a
+    /// map's bases.
     fn bases_of(&self, key: &ObjectKey) -> Vec<ObjectKey> {
+        if let Some(map) = self.maps.get(key) {
+            return map.bases.clone();
+        }
         self.objects
             .get(key)
             .and_then(|o| o.record.reference.base)
@@ -2873,6 +2941,7 @@ impl BudRegistry {
         self.handovers.remove(key);
         self.sketch_index.remove(key);
         if let Some(obj) = self.take_object(key) {
+            self.unlink_map(key, obj.owner);
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
             if obj.endowment.remaining_balance > 0 {
@@ -3000,7 +3069,9 @@ impl BudRegistry {
                 }
             }
             RetireMode::Rebase => {
-                if self.foreign_nft_stands(key) {
+                // A map stands on byte ranges no rebase re-encodes: a base
+                // under a map is handed over whatever the mode.
+                if self.foreign_nft_stands(key) || self.has_map_dependent(key) {
                     Removal::Handover
                 } else if has_deps {
                     Removal::Rebase
@@ -4982,6 +5053,7 @@ impl BudRegistry {
         self.tick_endowments_at_epoch(epoch);
         self.open_audits(epoch);
         self.advance_retirements(epoch, opening_root);
+        self.drain_cascade(epoch);
         self.prune_snapshots();
     }
 
@@ -6191,6 +6263,10 @@ impl BudRegistry {
                             "epoch": h.epoch,
                             "from": hex::encode(h.from),
                         })),
+                        "bases": self.maps.get(key).map(|m| m.bases.iter().map(hex::encode).collect::<Vec<_>>()),
+                        "parts": self.maps.get(key).map(|m| m.parts.clone()),
+                        "depth": self.maps.get(key).map(|m| m.depth),
+                        "part_of": self.part_of.get(key).map(hex::encode),
                         "dependents": self.dependents(key),
                         "custody_confirmed": o.custody_confirmed,
                         "expires_at_epoch": o.expires_at,
@@ -6633,6 +6709,17 @@ impl BudRegistry {
         }
         for (key, h) in &self.handovers {
             fold(&[b"handed_over", key, &h.epoch.to_le_bytes(), &h.from]);
+        }
+        for (key, m) in &self.maps {
+            let bases: Vec<u8> = m.bases.iter().flatten().copied().collect();
+            let parts: Vec<u8> = m.parts.iter().flat_map(|p| p.to_le_bytes()).collect();
+            fold(&[b"map", key, &[m.depth], &bases, &parts]);
+        }
+        for (part, map) in &self.part_of {
+            fold(&[b"part_of", part, map]);
+        }
+        for (i, (part, owner)) in self.cascade.iter().enumerate() {
+            fold(&[b"cascade", &(i as u64).to_le_bytes(), part, owner]);
         }
         for (epoch, root) in &self.epoch_roots {
             fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);

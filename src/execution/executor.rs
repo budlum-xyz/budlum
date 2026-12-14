@@ -4439,6 +4439,39 @@ impl Executor {
                                 })?
                         }
                     }
+                    // A map pays its storage, the extension of its bases
+                    // to its end and, when public, the reference share into
+                    // the foreign bases' endowments; a map already standing
+                    // pays nothing. A map the registry would refuse is
+                    // refused here, before any fee.
+                    BudTx::RegisterMap {
+                        record,
+                        bases,
+                        parts,
+                        lifetime_epochs,
+                        ..
+                    } => {
+                        let fees = state
+                            .bud
+                            .map_fees(
+                                tx.from.as_bytes(),
+                                record,
+                                bases,
+                                parts,
+                                *lifetime_epochs,
+                            )
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
+                        if public_network && fees != crate::bud::registry::MapFees::default() {
+                            state
+                                .bud
+                                .check_public_registration(record, *lifetime_epochs)
+                                .map_err(|e| {
+                                    BudlumError::validation("bud_refused", format!("{e:?}"))
+                                })?;
+                        }
+                        fees.total()
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
+                    }
                     BudTx::ReplaceObject {
                         old_object,
                         new_record,
@@ -4545,6 +4578,10 @@ impl Executor {
                     BudTx::RegisterObject {
                         gateway: Some(gateway),
                         ..
+                    }
+                    | BudTx::RegisterMap {
+                        gateway: Some(gateway),
+                        ..
                     } if *gateway != [0u8; 32] && gateway != tx.from.as_bytes() => {
                         Address::from(*gateway)
                     }
@@ -4574,7 +4611,7 @@ impl Executor {
 
                 let mut validator_keys = std::collections::BTreeMap::new();
                 match storage_tx.as_ref() {
-                    BudTx::RegisterObject { record, .. } => {
+                    BudTx::RegisterObject { record, .. } | BudTx::RegisterMap { record, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
                         // its digest could confirm it or fetch it unpaid.

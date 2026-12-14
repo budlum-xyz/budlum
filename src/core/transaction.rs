@@ -4559,6 +4559,26 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
                 put_fixed(out, object);
             }
         }
+        BudTx::RegisterMap {
+            record,
+            bases,
+            parts,
+            lifetime_epochs,
+            gateway,
+        } => {
+            put_u8(out, 30);
+            encode_bud_record(record, out);
+            put_u64(out, bases.len() as u64);
+            for base in bases {
+                put_fixed(out, base);
+            }
+            put_u64(out, parts.len() as u64);
+            for part in parts {
+                out.extend_from_slice(&part.to_le_bytes());
+            }
+            put_u64(out, *lifetime_epochs);
+            put_option_fixed32(out, *gateway);
+        }
     }
 }
 

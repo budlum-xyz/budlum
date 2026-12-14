@@ -251,6 +251,33 @@ pub struct ReferenceFields {
     /// The uploader keeps the content from serving as a base.
     #[serde(default)]
     pub no_base: bool,
+    /// The bases a reference map (codec 28) copies from, bound by their
+    /// root: the signed encoding carries the root and the count, the
+    /// transaction the list.
+    #[serde(default)]
+    pub map: Option<MapRef>,
+}
+
+/// The bases of a reference map, as its record binds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapRef {
+    /// [`map_bases_root`] of the map's bases, in their order.
+    pub bases_root: [u8; 32],
+    /// How many bases the map names.
+    pub base_count: u16,
+}
+
+/// The root binding a map's base list: the count, then every base in order.
+#[must_use]
+pub fn map_bases_root(bases: &[ObjectKey]) -> [u8; 32] {
+    let count = (bases.len() as u64).to_le_bytes();
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(bases.len() + 2);
+    fields.push(b"BDLM_BUD_MAP_BASES_V1");
+    fields.push(&count);
+    for base in bases {
+        fields.push(base);
+    }
+    hash_fields_bytes(&fields)
 }
 
 impl ReferenceFields {
@@ -260,9 +287,9 @@ impl ReferenceFields {
         *self == Self::default()
     }
 
-    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`), then the base
-    /// and the sketch when present: what a signed transaction and the record
-    /// digest carry.
+    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`, bit3 map),
+    /// then the base, the sketch and the map's root and count when present:
+    /// what a signed transaction and the record digest carry.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut flags = 0u8;
@@ -275,12 +302,19 @@ impl ReferenceFields {
         if self.no_base {
             flags |= 4;
         }
+        if self.map.is_some() {
+            flags |= 8;
+        }
         let mut out = vec![flags];
         if let Some(base) = &self.base {
             out.extend_from_slice(base);
         }
         if let Some(sketch) = &self.sketch {
             out.extend_from_slice(&sketch.0);
+        }
+        if let Some(map) = &self.map {
+            out.extend_from_slice(&map.bases_root);
+            out.extend_from_slice(&map.base_count.to_le_bytes());
         }
         out
     }
@@ -491,9 +525,24 @@ mod tests {
             base: Some([4; 32]),
             sketch: Some(Sketch([5; 24])),
             no_base: true,
+            map: None,
         };
         assert_eq!(full.encode().len(), 1 + 32 + 24);
         assert_eq!(full.encode()[0], 7);
+        let map = ReferenceFields {
+            map: Some(MapRef {
+                bases_root: map_bases_root(&[[1; 32], [2; 32]]),
+                base_count: 2,
+            }),
+            ..ReferenceFields::default()
+        };
+        assert_eq!(map.encode().len(), 1 + 32 + 2);
+        assert_eq!(map.encode()[0], 8);
+        assert_ne!(
+            map_bases_root(&[[1; 32], [2; 32]]),
+            map_bases_root(&[[2; 32], [1; 32]]),
+            "the root binds the order"
+        );
     }
 
     #[test]

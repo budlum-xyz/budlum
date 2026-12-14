@@ -77,6 +77,27 @@ gates = [
 ]
 
 [[feature]]
+id = "reference_map"
+state = "open"
+evidence = "reference_map_is_open_on_testnet"
+gates = [
+    "a_map_of_copies_and_literals_round_trips",
+    "a_map_streams_a_content_larger_than_memory",
+    "a_wrong_hint_never_yields_accepted_content",
+    "a_public_map_rebuilds_its_content_as_a_stream_and_checks_it",
+    "a_map_registers_its_edges_and_bonds_its_leaf_bases",
+    "a_map_over_an_unknown_retiring_or_private_base_is_refused",
+    "a_fourth_level_of_maps_is_refused",
+    "a_foreign_map_cannot_be_a_base",
+    "the_reference_share_reaches_the_foreign_bases_endowments",
+    "deleting_a_map_drops_its_parts_and_nothing_else",
+    "a_part_cannot_be_deleted_under_its_map",
+    "a_base_never_expires_before_a_map_that_stands_on_it",
+    "a_refused_map_changes_no_base",
+    "the_edge_tables_agree_after_every_operation",
+]
+
+[[feature]]
 id = "object_handover"
 state = "open"
 evidence = "object_handover_is_open_on_testnet"

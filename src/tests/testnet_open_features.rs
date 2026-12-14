@@ -165,6 +165,52 @@ fn object_handover_is_open_on_testnet() {
 }
 
 #[test]
+fn reference_map_is_open_on_testnet() {
+    use crate::bud::bof1::codec_is_open_on_testnet;
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::params::BudParams;
+    use crate::bud::pipeline::{committed_symbols, prepare_public_upload};
+    use crate::bud::registry::{BudRegistry, Registered};
+    assert!(codec_is_open_on_testnet(bud_codec::map::REFERENCE_MAP));
+    let profile = Profile {
+        id: 0,
+        qr_version: 40,
+        symbol_size: 128,
+        fps: 10,
+        k_max: 16,
+    };
+    let space = committed_symbols(&profile, &BudParams::default()).unwrap();
+    let record = |content: &[u8]| {
+        prepare_public_upload(content, &profile, &BudLimits::default(), space)
+            .unwrap()
+            .record
+    };
+    let mut registry = BudRegistry::with_full_custodians(4);
+    let Ok(Registered::New(base)) =
+        registry.register_placed([1; 32], record(b"a base a map copies from"), 0, 100)
+    else {
+        panic!("the base registers");
+    };
+    let bases = vec![base];
+    let mut map = record(b"the map over that base");
+    map.codec = bud_codec::map::REFERENCE_MAP;
+    map.content_id.len = 4_096;
+    map.reference.map = BudRegistry::map_ref(&bases);
+    let tx = BudTx::RegisterMap {
+        record: map.clone(),
+        bases: bases.clone(),
+        parts: Vec::new(),
+        lifetime_epochs: 50,
+        gateway: None,
+    };
+    admitted(vec![tx]);
+    let epoch = registry.epoch();
+    let registered = registry.register_map([2; 32], map, &bases, &[], epoch, 50);
+    assert!(matches!(registered, Ok(Registered::New(_))));
+    assert!(registry.map_edges_agree());
+}
+
+#[test]
 fn text_qr_single_frame_is_open_on_testnet() {
     use crate::bud::single_frame::{base45_decode, base45_encode, fits_single_frame};
     let bytes = b"bud text v2".to_vec();
