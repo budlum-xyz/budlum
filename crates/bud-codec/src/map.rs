@@ -312,6 +312,70 @@ pub fn decode_map<R: Read, B: BaseReader, W: Write>(
     })
 }
 
+/// The content length a map describes: the sum of its entries' lengths,
+/// read without any base and without decoding a literal. A sealed map
+/// carries no length outside its plaintext; this is how a reader learns it.
+///
+/// # Errors
+///
+/// [`CodecError`] for a malformed map, a length that overflows or trailing
+/// bytes.
+pub fn map_content_len<R: Read>(payload: R) -> Result<u64, CodecError> {
+    let mut src = Counted {
+        inner: payload,
+        read: 0,
+    };
+    let base_count = read_bases(&mut src)?.len() as u64;
+    let entries = src.varint()?;
+    if entries == 0 {
+        return Err(bad("no entry"));
+    }
+    let mut total: u64 = 0;
+    let mut skip = vec![0u8; COPY_CHUNK];
+    for _ in 0..entries {
+        let len = match src.byte()? {
+            COPY_TAG => {
+                let index = src.varint()?;
+                let offset = src.varint()?;
+                let len = src.varint()?;
+                let _hint = src.varint()?;
+                if index >= base_count || len == 0 || offset.checked_add(len).is_none() {
+                    return Err(bad("copy"));
+                }
+                len
+            }
+            LITERAL_TAG => {
+                let len = src.varint()?;
+                if len == 0 || len > MAX_BLOCK_BYTES {
+                    return Err(bad("literal length"));
+                }
+                let mut codec_bytes = [0u8; 2];
+                src.fill(&mut codec_bytes)?;
+                if !literal_codec_allowed(CodecId::from_le_bytes(codec_bytes)) {
+                    return Err(bad("literal codec"));
+                }
+                let mut coded = src.varint()?;
+                if coded > MAX_LITERAL_CODED {
+                    return Err(bad("literal too long"));
+                }
+                while coded > 0 {
+                    let step = usize::try_from(coded.min(COPY_CHUNK as u64))
+                        .map_err(|_| bad("literal"))?;
+                    src.fill(skip.get_mut(..step).ok_or_else(|| bad("literal"))?)?;
+                    coded -= step as u64;
+                }
+                len
+            }
+            _ => return Err(bad("entry tag")),
+        };
+        total = total.checked_add(len).ok_or_else(|| bad("length"))?;
+    }
+    if !src.at_end()? {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(total)
+}
+
 /// Decode a map held in memory against bases held in memory, to exactly
 /// `content_len` bytes. The bases are in the map's order.
 ///
@@ -638,6 +702,21 @@ mod tests {
         // A reader that ignores the hint is right whatever it says.
         let got = decode_map_in_memory(&payload, &[&base], len).unwrap();
         assert_eq!(Sha256::digest(&got), digest);
+    }
+
+    #[test]
+    fn a_map_tells_its_content_length_without_its_bases() {
+        let mut writer = MapWriter::new(&[[1; 32], [2; 32]]).unwrap();
+        writer.copy(1, 5, 300, 0).unwrap();
+        writer.literal(b"literal bytes").unwrap();
+        writer.copy(0, 0, 7, 0).unwrap();
+        let (map, len) = writer.finish().unwrap();
+        assert_eq!(map_content_len(map.as_slice()).unwrap(), len);
+        assert_eq!(len, 300 + 13 + 7);
+        let mut trailing = map.clone();
+        trailing.push(0);
+        assert!(map_content_len(trailing.as_slice()).is_err());
+        assert!(map_content_len(&map[..map.len() - 1]).is_err());
     }
 
     #[test]

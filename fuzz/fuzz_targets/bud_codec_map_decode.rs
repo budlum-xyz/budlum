@@ -22,6 +22,12 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(out.len() as u64, declared);
     }
     let _ = bud_codec::map_bases(payload);
+    // The length a map tells without its bases is the length it decodes to.
+    if let Ok(told) = bud_codec::map_content_len(payload) {
+        if let Ok(out) = bud_codec::map::decode_map_in_memory(payload, &[first, second], told) {
+            assert_eq!(out.len() as u64, told);
+        }
+    }
     // A map written from the input decodes back to what it describes.
     if let Ok(mut writer) = bud_codec::MapWriter::new(&[[0; 32]]) {
         let cut = first.len().min(64);

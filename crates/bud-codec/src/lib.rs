@@ -40,8 +40,10 @@ pub mod map;
 mod rc;
 pub mod registry;
 
-pub use codecs::{decode_with_base, encode_with_base};
-pub use map::{decode_map, map_bases, BaseReader, MapSummary, MapWriter, REFERENCE_MAP};
+pub use codecs::{decode_with_base, decode_with_base_at, encode_with_base, BaseAt};
+pub use map::{
+    decode_map, map_bases, map_content_len, BaseReader, MapSummary, MapWriter, REFERENCE_MAP,
+};
 
 /// Raw: the payload is the content.
 pub const RAW: CodecId = 0;

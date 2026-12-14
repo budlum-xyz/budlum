@@ -151,6 +151,37 @@ impl Sketch {
     }
 }
 
+/// The content-defined cut rule on its own: the chunk boundaries the
+/// sketch uses, found over content handed in pieces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkCutter {
+    hash: u64,
+    len: usize,
+}
+
+impl ChunkCutter {
+    /// A cutter at the start of a content.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { hash: 0, len: 0 }
+    }
+
+    /// The first cut in `data`: the length of the chunk it closes within
+    /// `data`, or `None` when `data` ends inside the open chunk.
+    pub fn next_cut(&mut self, data: &[u8]) -> Option<usize> {
+        for (i, &b) in data.iter().enumerate() {
+            self.hash = (self.hash << 1).wrapping_add(GEAR[usize::from(b)]);
+            self.len += 1;
+            if (self.len >= CHUNK_MIN && self.hash & BOUNDARY_MASK == 0) || self.len >= CHUNK_MAX {
+                self.hash = 0;
+                self.len = 0;
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+}
+
 /// A sketch computed over content handed in pieces: the same content gives
 /// the same sketch however it is split.
 #[derive(Clone, Default)]

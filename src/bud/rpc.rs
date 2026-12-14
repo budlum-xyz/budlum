@@ -457,9 +457,53 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("missing `object_len`"))?;
                 let lifetime_epochs = requested_lifetime_epochs(params, registry.params())?;
                 let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
-                let plan = registry
+                let mut plan = registry
                     .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
                     .map_err(|e| format!("{e:?}"))?;
+                let sealed = params.get("sealed").and_then(Value::as_bool) == Some(true);
+                // Content longer than one object is priced as its parts and
+                // maps, each at its worst-case length.
+                if let Some(content_len) = params.get("content_len").and_then(Value::as_u64) {
+                    let max = registry.params().limits.max_object_bytes;
+                    if crate::bud::composite::needs_parts(content_len, max) {
+                        let span = crate::bud::composite::part_span(max, sealed)
+                            .map_err(|e| e.to_string())?;
+                        plan.composite = Some(
+                            crate::bud::composite::composite_quote(
+                                content_len,
+                                span,
+                                sealed,
+                                lifetime_epochs,
+                                &registry.params().fee_schedule(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        );
+                    }
+                }
+                // A map's storage, its bases' extension and its reference
+                // share, each on its own.
+                if let Some(bases) = params.get("map_bases").and_then(Value::as_array) {
+                    let bases = bases
+                        .iter()
+                        .map(|b| parse_hex32(Some(b), "map_bases"))
+                        .collect::<Result<Vec<ObjectKey>, _>>()?;
+                    let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                    let content_len = params
+                        .get("map_content_len")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(object_len);
+                    plan.map_fees = Some(
+                        registry
+                            .map_fee_items(
+                                &owner,
+                                !sealed,
+                                (object_len, content_len),
+                                &bases,
+                                lifetime_epochs,
+                            )
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
+                }
                 serde_json::to_value(plan).map_err(|e| e.to_string())
             }
             "bud_storageGetLineage" => {

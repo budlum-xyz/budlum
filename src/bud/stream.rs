@@ -92,6 +92,51 @@ impl Reopen for FileSource {
     }
 }
 
+/// `len` bytes of a file from `offset`: one part of a content longer than
+/// one object, read in passes like a whole file.
+#[derive(Debug, Clone)]
+pub struct FileRange {
+    path: PathBuf,
+    offset: u64,
+    len: u64,
+}
+
+impl FileRange {
+    /// The range `[offset, offset + len)` of the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// The file's metadata error, or [`io::ErrorKind::UnexpectedEof`] when
+    /// the file is shorter than the range.
+    pub fn open(path: &Path, offset: u64, len: u64) -> io::Result<Self> {
+        let file_len = std::fs::metadata(path)?.len();
+        if offset.checked_add(len).is_none_or(|end| end > file_len) {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            offset,
+            len,
+        })
+    }
+}
+
+impl Reopen for FileRange {
+    fn content_len(&self) -> u64 {
+        self.len
+    }
+
+    fn reopen(&self) -> io::Result<Box<dyn Read + '_>> {
+        use std::io::Seek;
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(io::SeekFrom::Start(self.offset))?;
+        Ok(Box::new(io::BufReader::with_capacity(
+            1 << 20,
+            file.take(self.len),
+        )))
+    }
+}
+
 impl Reopen for &[u8] {
     fn content_len(&self) -> u64 {
         self.len() as u64
@@ -670,30 +715,11 @@ where
         .ok_or(PipelineError::TooLarge)?;
     let mut parser = ObjectParser::new(record, key);
     for index in 0..count {
-        let fetched = fetch(index)?;
-        let proven: Vec<[u8; 32]> = fetched
-            .roots
-            .iter()
-            .filter(|(root, path)| {
-                verify_segment_root(&record.segments_root, count, index, root, path)
-            })
-            .map(|(root, _)| *root)
-            .collect();
-        let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
-        let accept = |root: &[u8; 32]| proven.contains(root);
-        let segment = verify_segment(
-            index,
-            len,
-            &record.profile,
-            record.symbols_per_segment,
-            &accept,
-            &fetched.symbols,
-        )
-        .ok_or(PipelineError::SegmentMissing(index))?;
+        let segment = fetch_verified_segment(record, &seg, index, &mut fetch)?;
         committer
-            .push(segment.bytes())
+            .push(&segment)
             .map_err(|_| PipelineError::CommitmentMismatch)?;
-        parser.feed(segment.bytes(), out)?;
+        parser.feed(&segment, out)?;
     }
     if committer
         .finish()
@@ -703,6 +729,87 @@ where
         return Err(PipelineError::CommitmentMismatch);
     }
     parser.finish(out)
+}
+
+/// The verified bytes of an object, segment by segment into `out`, each
+/// segment accepted only under a root its path proves and the whole held to
+/// the record's commitment: what a reader of a reference map spools to
+/// decode the map from. Returns the object length.
+///
+/// # Errors
+///
+/// As [`view_stream`].
+pub fn object_stream<F>(
+    record: &ObjectRecord,
+    out: &mut dyn Write,
+    mut fetch: F,
+) -> Result<u64, PipelineError>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
+    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        return Err(PipelineError::TooManySymbols {
+            want: record.symbols_per_segment,
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        });
+    }
+    let seg = Segmentation::new(record.object_len, &record.profile)
+        .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
+    let count = seg.count();
+    let mut committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
+        .ok_or(PipelineError::TooLarge)?;
+    for index in 0..count {
+        let segment = fetch_verified_segment(record, &seg, index, &mut fetch)?;
+        committer
+            .push(&segment)
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        write_out(out, &segment)?;
+    }
+    if committer
+        .finish()
+        .map_err(|_| PipelineError::CommitmentMismatch)?
+        != record.commitment
+    {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    Ok(record.object_len)
+}
+
+/// The bytes of segment `index` of `record`, decoded from the candidates
+/// `fetch` answers and accepted only under a root its path proves.
+///
+/// # Errors
+///
+/// [`PipelineError::SegmentMissing`] when no proven root decodes.
+pub fn fetch_verified_segment<F>(
+    record: &ObjectRecord,
+    seg: &Segmentation,
+    index: u64,
+    fetch: &mut F,
+) -> Result<Vec<u8>, PipelineError>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
+    let count = seg.count();
+    let fetched = fetch(index)?;
+    let proven: Vec<[u8; 32]> = fetched
+        .roots
+        .iter()
+        .filter(|(root, path)| verify_segment_root(&record.segments_root, count, index, root, path))
+        .map(|(root, _)| *root)
+        .collect();
+    let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
+    let accept = |root: &[u8; 32]| proven.contains(root);
+    let segment = verify_segment(
+        index,
+        len,
+        &record.profile,
+        record.symbols_per_segment,
+        &accept,
+        &fetched.symbols,
+    )
+    .ok_or(PipelineError::SegmentMissing(index))?;
+    Ok(segment.bytes().to_vec())
 }
 
 fn write_out(out: &mut dyn Write, bytes: &[u8]) -> Result<(), PipelineError> {

@@ -33,7 +33,7 @@ pub struct MapEntry {
 }
 
 /// What registering a map costs, item by item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct MapFees {
     /// The map's own storage, on its object length.
     pub storage: u64,
@@ -272,7 +272,12 @@ impl BudRegistry {
                 .ok_or(RegistryError::FeeOverflow)?;
         }
         let shares = if public {
-            self.reference_shares(record, owned_len, lifetime_epochs, &foreign)?
+            self.reference_shares(
+                (record.content_id.len, record.object_len),
+                owned_len,
+                lifetime_epochs,
+                &foreign,
+            )?
         } else {
             Vec::new()
         };
@@ -301,15 +306,13 @@ impl BudRegistry {
     /// remainder to the first.
     fn reference_shares(
         &self,
-        record: &ObjectRecord,
+        (content_len, object_len): (u64, u64),
         owned_len: u64,
         lifetime_epochs: u64,
         foreign: &[ObjectKey],
     ) -> Result<Vec<(ObjectKey, u64)>, RegistryError> {
-        let borrowed = record
-            .content_id
-            .len
-            .saturating_sub(record.object_len)
+        let borrowed = content_len
+            .saturating_sub(object_len)
             .saturating_sub(owned_len);
         let Some(first) = foreign.first() else {
             return Ok(Vec::new());
@@ -354,6 +357,71 @@ impl BudRegistry {
             .admit_map(owner, record, bases, parts, self.epoch, lifetime_epochs)?
             .map(|a| a.fees)
             .unwrap_or_default())
+    }
+
+    /// The three fee items of a map of `object_len` bytes rebuilding
+    /// `content_len` bytes over `bases` for `owner`, before its record
+    /// exists: what a client is quoted. Bases that are not registered are
+    /// left out; no admission rule is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::FeeOverflow`] and the fee schedule's refusals.
+    pub fn map_fee_items(
+        &self,
+        owner: &Address,
+        public: bool,
+        (object_len, content_len): (u64, u64),
+        bases: &[ObjectKey],
+        lifetime_epochs: u64,
+    ) -> Result<MapFees, RegistryError> {
+        let expires_at = self
+            .epoch
+            .checked_add(lifetime_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        let storage = storage_fee_for_epochs(
+            FeeRecord::from_layout(object_len, &super::super::limits::Profile::P0)
+                .user_physical_bytes,
+            lifetime_epochs,
+            &self.params.fee_schedule(),
+        )
+        .map_err(fee_error)?;
+        let mut extensions: u64 = 0;
+        let mut owned_len: u64 = 0;
+        let mut foreign = Vec::new();
+        for base in bases {
+            let Some(entry) = self.objects.get(base) else {
+                continue;
+            };
+            if entry.owner == *owner {
+                owned_len = owned_len.saturating_add(entry.record.content_id.len);
+            } else {
+                foreign.push(*base);
+            }
+            if !self.maps.contains_key(base) {
+                extensions = extensions
+                    .checked_add(self.base_extension_fee(base, expires_at)?)
+                    .ok_or(RegistryError::FeeOverflow)?;
+            }
+        }
+        let reference_share = if public {
+            self.reference_shares(
+                (content_len, object_len),
+                owned_len,
+                lifetime_epochs,
+                &foreign,
+            )?
+            .iter()
+            .try_fold(0u64, |t, (_, fee)| t.checked_add(*fee))
+            .ok_or(RegistryError::FeeOverflow)?
+        } else {
+            0
+        };
+        Ok(MapFees {
+            storage,
+            extensions,
+            reference_share,
+        })
     }
 
     /// `RegisterMap`: store a map, write its edges, extend the bases that

@@ -1433,7 +1433,8 @@ pub trait BudlumApi {
     // actor; the server only forwards. Each takes one JSON object, passed as
     // the single positional parameter, with the fields the service reads.
 
-    /// B.U.D. object record and status by `object` (commitment hex).
+    /// B.U.D. object record and status by `object` (commitment hex); a
+    /// map's `bases`, `parts` and `depth` and a part's `part_of`.
     #[method(name = "bud_storageGetObject")]
     async fn storage_get_object(
         &self,
@@ -1483,7 +1484,10 @@ pub trait BudlumApi {
     /// `lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to
     /// whole epochs): layout, fault base, placement epoch, fee, the chain's
     /// object ceiling, lifetime floor and epoch length; with
-    /// `delta_object_len`, the derivative quote beside it.
+    /// `delta_object_len`, the derivative quote beside it; with
+    /// `content_len` longer than one object (and `sealed`), the composite:
+    /// its parts, levels of maps and whole fee; with `map_bases` and
+    /// `owner`, a map's storage, base extension and reference share apart.
     #[method(name = "bud_storagePlan")]
     async fn storage_plan(
         &self,

@@ -231,6 +231,18 @@ fn prepare_upload(
     })
 }
 
+/// The longest base a viewer holds in memory to rebuild a derivative; a
+/// longer one is spooled to a file and read by position
+/// ([`open_view_derived_at`]), so its length costs no memory.
+pub const MAX_DERIVATIVE_BASE_BYTES: u64 = 2 * bud_codec::MAX_BLOCK_BYTES;
+
+/// Whether a derivative's base of `base_len` content bytes is held in
+/// memory; otherwise it is read from a file by position.
+#[must_use]
+pub const fn derivative_base_in_memory(base_len: u64) -> bool {
+    base_len <= MAX_DERIVATIVE_BASE_BYTES
+}
+
 /// Seal `content` under the content key of `(device, index)` below the
 /// wallet's Data Root and code it for upload. The same seed on another
 /// device derives the same key from the catalog's derivation path.
@@ -505,6 +517,31 @@ where
     )?)
 }
 
+/// [`open_view_derived`] against a base read by position whose content
+/// digest the caller verified (a viewed base checks its record's content
+/// id): only the ranges the derivative copies are read.
+///
+/// # Errors
+///
+/// As [`open_view_derived`].
+pub fn open_view_derived_at<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, ClientError>
+where
+    I: IntoIterator<Item = Symbol>,
+{
+    let verified = verify_object_symbols(record, symbols)?;
+    Ok(super::pipeline::view_derived_at(
+        record,
+        verified,
+        base,
+        base_digest,
+    )?)
+}
+
 /// What a grant opens and how long.
 #[derive(Debug, Clone, Copy)]
 pub struct GrantRequest<'a> {
@@ -577,6 +614,63 @@ mod tests {
 
     fn space() -> u32 {
         committed_symbols(&Profile::P0, &BudParams::default()).unwrap()
+    }
+
+    #[test]
+    fn a_base_larger_than_memory_no_longer_exhausts_the_viewer() {
+        // A base past the bound a viewer holds is read by position: only the
+        // ranges a derivative copies leave it, whatever its length.
+        struct Counted<'a> {
+            base: &'a [u8],
+            read: u64,
+        }
+        impl bud_codec::BaseAt for Counted<'_> {
+            fn base_len(&self) -> u64 {
+                self.base.len() as u64
+            }
+            fn read_base_at(
+                &mut self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> Result<(), bud_codec::CodecError> {
+                self.read += buf.len() as u64;
+                let mut at = self.base;
+                at.read_base_at(offset, buf)
+            }
+        }
+        assert!(derivative_base_in_memory(MAX_DERIVATIVE_BASE_BYTES));
+        assert!(!derivative_base_in_memory(MAX_DERIVATIVE_BASE_BYTES + 1));
+        let len = usize::try_from(MAX_DERIVATIVE_BASE_BYTES + (1 << 20)).unwrap();
+        let mut base = vec![0u8; len];
+        let mut x = 0x9e37_79b9_u32;
+        for b in &mut base {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x.to_le_bytes()[0];
+        }
+        let mut content = base[len - (3 << 20)..len - (1 << 20)].to_vec();
+        content[4096] ^= 0xFF;
+        let payload =
+            bud_codec::encode_with_base(bud_codec::codecs::VERSION_DELTA, &content, &base).unwrap();
+        let mut counted = Counted {
+            base: &base,
+            read: 0,
+        };
+        let out = bud_codec::decode_with_base_at(
+            bud_codec::codecs::VERSION_DELTA,
+            &payload,
+            &mut counted,
+            content.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(out, content);
+        assert!(
+            counted.read <= content.len() as u64,
+            "{} base bytes read for {} content bytes",
+            counted.read,
+            content.len()
+        );
     }
 
     fn all_shares(prepared: &PreparedUpload, holders: u32) -> Vec<Share> {

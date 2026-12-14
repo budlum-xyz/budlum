@@ -661,12 +661,15 @@ fn delta_ops(content: &[u8], base: &[u8]) -> Vec<u8> {
     ops
 }
 
-fn apply_delta_ops(ops: &[u8], base: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
+fn apply_delta_ops(
+    ops: &[u8],
+    base: &mut dyn BaseAt,
+    content_len: u64,
+) -> Result<Vec<u8>, CodecError> {
     let cap = usize::try_from(content_len).map_err(|_| CodecError::TooLong { max: content_len })?;
     let mut out = Vec::with_capacity(cap.min(1 << 20));
     let mut pos = 0usize;
-    while pos < ops.len() {
-        let op = ops[pos];
+    while let Some(&op) = ops.get(pos) {
         pos += 1;
         match op {
             0 => {
@@ -675,15 +678,7 @@ fn apply_delta_ops(ops: &[u8], base: &[u8], content_len: u64) -> Result<Vec<u8>,
                 if (out.len() as u64).saturating_add(len) > content_len {
                     return Err(CodecError::TooLong { max: content_len });
                 }
-                let start = usize::try_from(offset)
-                    .map_err(|_| CodecError::Malformed(String::from("copy offset")))?;
-                let end = start
-                    .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
-                    .ok_or_else(|| CodecError::Malformed(String::from("copy range")))?;
-                let range = base
-                    .get(start..end)
-                    .ok_or_else(|| CodecError::Malformed(String::from("copy outside the base")))?;
-                out.extend_from_slice(range);
+                read_base_range(base, offset, len, &mut out)?;
             }
             1 => {
                 let len = get_varint(ops, &mut pos)?;
@@ -703,6 +698,65 @@ fn apply_delta_ops(ops: &[u8], base: &[u8], content_len: u64) -> Result<Vec<u8>,
         }
     }
     Ok(out)
+}
+
+/// A base read by position: a slice in memory, or a file a viewer spooled
+/// it to, so a base of any length rebuilds a derivative with only the
+/// copied ranges read.
+pub trait BaseAt {
+    /// Its length in bytes.
+    fn base_len(&self) -> u64;
+
+    /// Fill `buf` from `offset`; the range lies inside the base.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::Malformed`] when the read fails.
+    fn read_base_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), CodecError>;
+}
+
+impl BaseAt for &[u8] {
+    fn base_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_base_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), CodecError> {
+        let start = usize::try_from(offset)
+            .map_err(|_| CodecError::Malformed(String::from("range outside the base")))?;
+        let range = start
+            .checked_add(buf.len())
+            .and_then(|end| self.get(start..end))
+            .ok_or_else(|| CodecError::Malformed(String::from("range outside the base")))?;
+        buf.copy_from_slice(range);
+        Ok(())
+    }
+}
+
+/// Append `base[offset..offset + len]` to `out`, refused outside the base.
+fn read_base_range(
+    base: &mut dyn BaseAt,
+    offset: u64,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    if offset
+        .checked_add(len)
+        .is_none_or(|end| end > base.base_len())
+    {
+        return Err(CodecError::Malformed(String::from("copy outside the base")));
+    }
+    let at = out.len();
+    let len =
+        usize::try_from(len).map_err(|_| CodecError::Malformed(String::from("copy range")))?;
+    out.resize(
+        at.checked_add(len)
+            .ok_or_else(|| CodecError::Malformed(String::from("copy range")))?,
+        0,
+    );
+    let tail = out
+        .get_mut(at..)
+        .ok_or_else(|| CodecError::Malformed(String::from("copy range")))?;
+    base.read_base_at(offset, tail)
 }
 
 /// Whether `bytes` can serve as a shared dictionary for codec 12: a zstd
@@ -786,6 +840,23 @@ pub fn decode_with_base(
     base: &[u8],
     content_len: u64,
 ) -> Result<Vec<u8>, CodecError> {
+    let mut at = base;
+    decode_with_base_at(codec, payload, &mut at, content_len)
+}
+
+/// [`decode_with_base`] against a base read by position: only the ranges a
+/// derivation or a version delta copies are read, and a shared dictionary
+/// (at most [`SHARED_DICTIONARY_MAX_BYTES`]) is read whole.
+///
+/// # Errors
+///
+/// As [`decode_with_base`], and a read that fails.
+pub fn decode_with_base_at(
+    codec: CodecId,
+    payload: &[u8],
+    base: &mut dyn BaseAt,
+    content_len: u64,
+) -> Result<Vec<u8>, CodecError> {
     if content_len > MAX_BLOCK_BYTES {
         return Err(CodecError::TooLong {
             max: MAX_BLOCK_BYTES,
@@ -809,14 +880,9 @@ pub fn decode_with_base(
             if len > content_len {
                 return Err(CodecError::TooLong { max: content_len });
             }
-            let start = usize::try_from(offset)
-                .map_err(|_| CodecError::Malformed(String::from("offset")))?;
-            let end = start
-                .checked_add(usize::try_from(len).unwrap_or(usize::MAX))
-                .ok_or_else(|| CodecError::Malformed(String::from("range")))?;
-            base.get(start..end)
-                .ok_or_else(|| CodecError::Malformed(String::from("range outside the base")))?
-                .to_vec()
+            let mut out = Vec::new();
+            read_base_range(base, offset, len, &mut out)?;
+            out
         }
         VERSION_DELTA => {
             let (_mode, ops) =
@@ -827,12 +893,20 @@ pub fn decode_with_base(
             if payload.first().copied() != Some(tag_byte(SHARED_DICTIONARY)) {
                 return Err(CodecError::Malformed(String::from("codec 12 tag mismatch")));
             }
-            if !is_shared_dictionary(base) {
+            if base.base_len() > SHARED_DICTIONARY_MAX_BYTES as u64 {
                 return Err(CodecError::Malformed(String::from(
                     "the base is not a shared dictionary",
                 )));
             }
-            zstd_decode_with_dictionary(payload, base, content_len)?
+            let mut dictionary = Vec::new();
+            let whole = base.base_len();
+            read_base_range(base, 0, whole, &mut dictionary)?;
+            if !is_shared_dictionary(&dictionary) {
+                return Err(CodecError::Malformed(String::from(
+                    "the base is not a shared dictionary",
+                )));
+            }
+            zstd_decode_with_dictionary(payload, &dictionary, content_len)?
         }
         other => return Err(CodecError::Unknown(other)),
     };

@@ -464,6 +464,13 @@ pub struct StoragePlan {
     /// The chain's size and session limits, which a client codes and
     /// uploads within.
     pub limits: super::limits::BudLimits,
+    /// Content longer than one object, when asked with `content_len`: its
+    /// parts, its levels of maps and the whole fee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<super::composite::CompositeQuote>,
+    /// A map's three fee items, when asked with `map_bases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_fees: Option<MapFees>,
 }
 
 /// One object.
@@ -2183,6 +2190,8 @@ impl BudRegistry {
             reference_share_ppm: self.params.fees.reference_share_ppm,
             epoch_secs: self.params.epoch_secs,
             limits: self.params.limits,
+            composite: None,
+            map_fees: None,
         })
     }
 

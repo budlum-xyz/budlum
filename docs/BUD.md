@@ -658,6 +658,89 @@ own parts with it. The tests that state this:
 `the_edge_tables_agree_after_every_operation` and
 `reference_map_is_open_on_testnet`.
 
+### Content longer than one object
+
+The chain bounds an object (`max_object_bytes`), never its content: a content
+id's length uses the whole `u64`. `bud storage put` cuts content longer than
+`max_object_bytes - 1 MiB` into parts of that size, in order (smaller when
+sealed, so the worst-case sealed object of an incompressible part still fits
+under the bound with its padding and chunk tags). Each part is raw content,
+coded and registered as an ordinary object through the streaming path; a
+sealed part opens under `part_key(map_key, i) = H("BDLM_BUD_PART_KEY_V1",
+map_key, i as u64 LE)`, so one grant of the map opens every part. More than
+1 024 parts go under intermediate maps of 1 024 each, at most three levels
+(`src/bud/composite.rs`). The top map is registered last and the catalog lists
+it alone. A journal beside the file, readable by its owner alone, names each
+registered part and map (and a sealed one's salt): `bud storage deliver`
+continues an interrupted upload and registers nothing twice. A part that
+deduplicates onto another owner's public object enters the map as a foreign
+base, or the upload stops naming it while that object cannot stand as a base.
+`renew` renews the maps from the inside out; `delete` deletes the map and the
+chain drops its parts. A view reads part after part with one segment in
+memory: each base is viewed, checked against the digest the map names and
+spooled to one file at a time; a raw public base (codec 0) is read by range
+straight from its source symbols and a block-framed one (codec 27) through its
+hint. A derivative's base is held in memory up to 16 MiB; a longer one is
+viewed into a private spool file and only the ranges its delta copies are
+read (`bud_codec::decode_with_base_at`). The tests that state this:
+`content_longer_than_one_object_registers_as_parts_and_a_map`,
+`a_composite_round_trips_byte_for_byte_with_one_segment_in_memory`,
+`a_composite_reads_part_after_part_with_one_segment_in_memory`,
+`one_grant_opens_every_part_of_a_sealed_composite`,
+`an_interrupted_composite_upload_resumes_without_registering_twice`,
+`more_than_1024_parts_go_under_intermediate_maps`,
+`a_range_of_a_raw_base_is_read_from_its_source_symbols`,
+`a_range_of_a_framed_base_is_read_through_its_hint` and
+`a_base_larger_than_memory_no_longer_exhausts_the_viewer`.
+
+### Repeats and references
+
+`put --dedup` stores what a file repeats of itself once, and `put --public
+--ref <object>` (repeatable) or `--ref-file <file>:<object>` copies what it
+repeats of named public objects (`src/bud/composite/refs.rs`). The content and
+the named objects are cut by the content-defined chunker (16 KiB average,
+4 KiB least, 64 KiB most); one chunk in 16, chosen by its digest, is an anchor
+in a table of at most 4 Mi entries. A chunk that meets an anchor is compared
+byte for byte at both places and the match grows both ways; only a verified
+run of at least 64 KiB becomes a copy. A local copy is checked against the
+object's content id and the network is not asked; a named object is otherwise
+viewed into a spool file that is removed at the end. What is left is stored:
+as parts the map copies when the content copies itself or the rest exceeds
+one object, else as the map's literals. The client uses the map only when it
+pays: its parts, its own storage, its bases' extension and its reference share
+must cost less than storing the content alone (or the content does not fit
+one object); it prints both fees and its choice. With no repeat the upload is
+the ordinary one. The tests: `a_repeat_inside_one_content_is_stored_once`,
+`an_explicit_reference_copies_only_verified_runs` and
+`a_map_that_does_not_pay_is_not_used`.
+
+### Fees of long content
+
+The fee is `max(min_fee, ceil(physical_bytes * lifetime_epochs * P_s / (2^30 *
+365 * epochs_per_day)))` for each object; a composite pays for every part and
+every map. `bud_storagePlan` takes `content_len` (and `sealed`) and answers
+`composite: { parts, levels, fee_atoms }` for content that does not fit one
+object; with `map_bases`, `owner` and `map_content_len` it answers a map's
+`map_fees: { storage, extensions, reference_share }`. `bud storage price <file>`
+(or `--bytes N`) prints the fee, the physical bytes, the parts and the
+capacity left and sends nothing. `put` compares the whole fee with the
+wallet's spendable balance before it sends anything. With the testnet price
+(1 BUD a GiB-year, 10^6 atoms a BUD, 576 epochs a day), the fees
+`the_documented_fee_examples_hold` checks:
+
+| Content | Lifetime | Fee |
+| --- | --- | --- |
+| 1 MiB | 30 days | 0.001 BUD (the least fee) |
+| 1 GiB | 40 minutes | 0.001 BUD (the least fee) |
+| 1 GiB | 1 year | 1.500743 BUD |
+| 16 GiB (one object) | 1 year | 24.011724 BUD |
+| 16 GiB | 100 years | 2 401.172392 BUD |
+| 1 TiB (64 parts and a map) | 1 year | 1 536.750336 BUD and the map's least fee |
+
+The test computes the fee from the physical bytes of the coded layout
+(`FeeRecord::from_layout`); `the_plan_prices_a_composite_as_the_sum_of_its_parts`
+checks the plan's total.
+
 ## 4. Measurements
 
 ### Measurement status
@@ -1019,9 +1102,10 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 
 | command | what it does |
 |---|---|
-| `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. Content longer than one object goes as parts under a map; `--dedup`, `--ref <object>` and `--ref-file <file>:<object>` store it as a map over what it repeats when that costs less. The whole fee is checked against the spendable balance first. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `price <file>` (or `--bytes N`, `--sealed`) | The fee for a lifetime, the physical bytes, the parts and the capacity left; sends nothing. |
 | `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
-| `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
+| `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. A composite continues from its journal. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |
 | `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |

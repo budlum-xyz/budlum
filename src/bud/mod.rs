@@ -39,6 +39,7 @@ pub mod access_tiering;
 pub mod app_bundle;
 pub mod bof1;
 pub mod client;
+pub mod composite;
 pub mod compression_context;
 pub mod content_gateway;
 pub mod content_id;

@@ -50,6 +50,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "storage_composite.rs"]
+mod composite_put;
+#[path = "storage_refs.rs"]
+mod refs_put;
+
 /// The lifetime every catalog version is paid for. A new version replaces
 /// the last one at each change, so this bounds only a wallet left alone.
 const CATALOG_DAYS: u64 = 365;
@@ -98,6 +103,18 @@ pub(super) enum StorageAction {
         /// commitment): the object names it as its base.
         #[arg(long, requires = "public")]
         dictionary: Option<String>,
+        /// Store repeats within the file once: the upload becomes a map over
+        /// its own parts when that costs less.
+        #[arg(long)]
+        dedup: bool,
+        /// Copy what the file repeats of this public object (its
+        /// commitment), viewed from the network. Repeatable.
+        #[arg(long = "ref", requires = "public", conflicts_with = "dictionary")]
+        refs: Vec<String>,
+        /// As `--ref`, from a local copy of the object: `<file>:<object>`.
+        /// The copy is checked against the object's content id.
+        #[arg(long = "ref-file", requires = "public", conflicts_with = "dictionary")]
+        ref_files: Vec<String>,
     },
     /// Train a shared dictionary for one class of small public objects from
     /// sample files, and write it out to publish with `put --public`.
@@ -237,6 +254,21 @@ pub(super) enum StorageAction {
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
+    },
+    /// What storing a file (or `--bytes N`) costs for a lifetime: the fee,
+    /// the physical bytes, the parts of a content longer than one object,
+    /// and the network's room. Sends nothing.
+    Price {
+        /// The file to price.
+        file: Option<PathBuf>,
+        /// A content length to price instead of a file.
+        #[arg(long, conflicts_with = "file")]
+        bytes: Option<u64>,
+        /// Price sealed storage (the default prices it in the open).
+        #[arg(long)]
+        sealed: bool,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
     },
     /// Pay for more time: `--days`, `--hours`, `--epochs` or `--until`.
     Renew {
@@ -391,6 +423,9 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             kind,
             wait_secs,
             dictionary,
+            dedup,
+            refs,
+            ref_files,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             let name = match name {
@@ -407,6 +442,23 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 mint: *mint,
                 dictionary,
             };
+            let args = refs_put::RefArgs {
+                dedup: *dedup,
+                refs: refs
+                    .iter()
+                    .map(|r| parse_key(r))
+                    .collect::<Result<_, _>>()?,
+                ref_files: ref_files
+                    .iter()
+                    .map(|r| refs_put::parse_ref_file(r))
+                    .collect::<Result<_, _>>()?,
+            };
+            if (args.dedup || !args.refs.is_empty() || !args.ref_files.is_empty())
+                && how.dictionary.is_none()
+                && refs_put::put_referenced(&mut s, file, &how, &name, kind, &args)?
+            {
+                return Ok(());
+            }
             put(&mut s, file, &how, &name, kind)
         }
         StorageAction::Dictionary {
@@ -592,6 +644,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let t = resolve(&cat.view(), target)?;
             status(&s, &t)
         }
+        StorageAction::Price {
+            file,
+            bytes,
+            sealed,
+            lifetime,
+        } => {
+            let len = match (file, bytes) {
+                (Some(f), _) => std::fs::metadata(f)
+                    .map_err(|e| format!("{}: {e}", f.display()))?
+                    .len(),
+                (None, Some(n)) => *n,
+                (None, None) => return Err("name a file or --bytes N".into()),
+            };
+            price(rpc_url, len, *sealed, lifetime.resolve(unix_now())?)
+        }
         StorageAction::Renew {
             signer,
             target,
@@ -604,11 +671,18 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
             let extra_epochs = s.plan(1, lifetime.resolve(unix_now())?)?.lifetime_epochs;
-            let hash = s.send_bud(BudTx::RenewObject {
-                object: t.object,
-                extra_epochs,
-            })?;
-            s.wait_included(&[hash])?;
+            // A map is renewed from the inside out: each map it stands on
+            // first reaches its new end, its parts are extended with it.
+            let answer = s.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(t.object) }),
+            )?;
+            let end = answer
+                .get("expires_at_epoch")
+                .and_then(Value::as_u64)
+                .ok_or("the object is not live")?
+                .saturating_add(extra_epochs);
+            composite_put::renew_to(&mut s, &t.object, end, 0)?;
             println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
             Ok(())
         }
@@ -913,6 +987,54 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
         needed_holders: num("needed_holders")?,
     };
     Ok((plan, limits))
+}
+
+/// `bud storage price`: one plan, printed; nothing is sent.
+fn price(rpc_url: &str, len: u64, sealed: bool, lifetime: Lifetime) -> Result<(), String> {
+    let object_len = if sealed {
+        budlum_core::bud::composite::sealed_object_bound(len)
+    } else {
+        budlum_core::bud::composite::public_object_bound(len)
+    };
+    let mut request = json!({ "object_len": object_len, "content_len": len, "sealed": sealed });
+    let (field, value) = lifetime.request_field();
+    request[field] = json!(value);
+    let answer = rpc_call(rpc_url, "bud_storagePlan", json!([request]))?;
+    let (plan, limits) = parse_plan(&answer)?;
+    let capacity = answer
+        .get("capacity_left_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let days = plan.lifetime_epochs.saturating_mul(plan.epoch_secs) / 86_400;
+    println!(
+        "{len} bytes {} for {} epochs (about {days} days)",
+        if sealed { "sealed" } else { "in the open" },
+        plan.lifetime_epochs
+    );
+    match answer.get("composite").filter(|c| !c.is_null()) {
+        Some(c) => println!(
+            "longer than one object ({} bytes): {} parts under {} level(s) of maps, fee {} atoms",
+            limits.max_object_bytes,
+            c.get("parts").and_then(Value::as_u64).unwrap_or(0),
+            c.get("levels").and_then(Value::as_u64).unwrap_or(0),
+            c.get("fee_atoms").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        None => println!(
+            "one object of at most {object_len} bytes: {} physical bytes, fee {} atoms",
+            answer
+                .pointer("/standalone/user_physical_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            plan.fee_atoms
+        ),
+    }
+    check_lifetime(&plan)?;
+    println!(
+        "the network takes {capacity} more object bytes; {} of {} Full custodians a \
+         registration needs",
+        plan.full_holders, plan.needed_holders
+    );
+    Ok(())
 }
 
 /// Refuse a lifetime the chain would refuse, naming its floor.
@@ -1418,17 +1540,43 @@ impl Session {
         out: &mut dyn Write,
     ) -> Result<u64, String> {
         let (record, seg) = self.record_of(object)?;
+        // A map reads its bases through one spool file at a time.
+        if record.reference.map.is_some() {
+            return self.view_map(object, &record, key, out);
+        }
         // A derivative is small (one base-codec block): its base is viewed
-        // first, then its delta rebuilds the content against it.
+        // first, then its delta rebuilds the content against it. A base up
+        // to the bound is held in memory; a longer one is viewed into a
+        // private spool file and only the ranges the delta copies are read.
         if let Some(base) = record.reference.base {
-            let mut base_content = Vec::new();
-            self.view_to(&base, None, &mut base_content)?;
+            let (base_record, _) = self.record_of(&base)?;
             let mut symbols = Vec::new();
             for segment in 0..seg.count() {
                 symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
             }
-            let content = client::open_view_derived(&record, symbols, &base_content)
-                .map_err(|e| e.to_string())?;
+            let content = if client::derivative_base_in_memory(base_record.content_id.len) {
+                let mut base_content = Vec::new();
+                self.view_to(&base, None, &mut base_content)?;
+                client::open_view_derived(&record, symbols, &base_content)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let spool = self
+                    .state_dir
+                    .join(format!(".bud-derived-base-{}", std::process::id()));
+                let guard = TempFile::new(&spool);
+                self.view_into(&base, None, &spool)?;
+                let mut at = FileBase::open(&spool)?;
+                let content = client::open_view_derived_at(
+                    &record,
+                    symbols,
+                    &mut at,
+                    base_record.content_id.digest,
+                )
+                .map_err(|e| e.to_string());
+                drop(at);
+                drop(guard);
+                content?
+            };
             out.write_all(&content).map_err(|e| e.to_string())?;
             return u64::try_from(content.len()).map_err(|e| e.to_string());
         }
@@ -1673,6 +1821,37 @@ impl Session {
 }
 
 /// How `put` stores a file.
+/// A spooled base read by position.
+struct FileBase {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl FileBase {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        Ok(Self { file, len })
+    }
+}
+
+impl bud_codec::BaseAt for FileBase {
+    fn base_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_base_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), bud_codec::CodecError> {
+        use std::io::Seek;
+        self.file
+            .seek(std::io::SeekFrom::Start(offset))
+            .and_then(|_| self.file.read_exact(buf))
+            .map_err(|e| bud_codec::CodecError::Malformed(e.to_string()))
+    }
+}
+
 struct PutHow {
     /// In the open.
     public: bool,
@@ -1729,6 +1908,13 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     let source =
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
+    // Content longer than one object goes as parts and a map.
+    if budlum_core::bud::composite::needs_parts(len, s.limits()?.max_object_bytes) {
+        if dictionary.is_some() {
+            return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
+        }
+        return composite_put::put_composite(s, file, how, name, kind);
+    }
     let plan = s.plan(len, lifetime)?;
     check_lifetime(&plan)?;
     if !plan.registrable {
@@ -1793,6 +1979,7 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
             );
         }
     }
+    composite_put::covers(plan.fee_atoms, s.spendable()?)?;
     let hash = s.send_bud(BudTx::RegisterObject {
         record,
         lifetime_epochs: plan.lifetime_epochs,
@@ -1890,6 +2077,10 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         "bud_storageGetObject",
         json!({ "object": hex::encode(t.object) }),
     )?;
+    // A composite is delivered from its file and the journal beside it.
+    if answer.get("bases").is_some_and(|b| !b.is_null()) {
+        return composite_put::deliver_composite(s, file, &entry);
+    }
     // The seal salt derives from the Data Root, the path and the content,
     // so any device of this wallet rebuilds the same object.
     let stream = code(

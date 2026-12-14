@@ -488,11 +488,27 @@ impl Object {
     /// [`Bof1Error::ContentMismatch`] for a sealed object, an object without
     /// a base, another base, or a payload that does not rebuild the content.
     pub fn public_content_with_base(&self, base: &[u8]) -> Result<Vec<u8>, Bof1Error> {
+        let mut at = base;
+        self.public_content_with_base_at(&mut at, ContentId::public(base).digest)
+    }
+
+    /// [`Self::public_content_with_base`] against a base read by position
+    /// whose content digest the caller verified to be `base_digest`: only
+    /// the ranges the payload copies are read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::public_content_with_base`].
+    pub fn public_content_with_base_at(
+        &self,
+        base: &mut dyn bud_codec::BaseAt,
+        base_digest: [u8; 32],
+    ) -> Result<Vec<u8>, Bof1Error> {
         let h = &self.header;
-        if h.is_sealed() || h.base != Some(ContentId::public(base).digest) {
+        if h.is_sealed() || h.base != Some(base_digest) {
             return Err(Bof1Error::ContentMismatch);
         }
-        let content = bud_codec::decode_with_base(h.codec, &self.payload, base, h.content_len)
+        let content = bud_codec::decode_with_base_at(h.codec, &self.payload, base, h.content_len)
             .map_err(|_| Bof1Error::ContentMismatch)?;
         let id = ContentId {
             kind: ContentIdKind::Public,

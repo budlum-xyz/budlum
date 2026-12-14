@@ -398,6 +398,65 @@ fn code_public_object(
     })
 }
 
+/// Code a public reference map (codec 28) for upload: `payload` is the map,
+/// `content_id` the content it rebuilds, `bases` the object keys its record
+/// binds, strictly ascending.
+///
+/// # Errors
+///
+/// [`PipelineError::ContentMismatch`] for a payload that is no map, a
+/// sealed id or a base list the record cannot bind, and as
+/// [`prepare_public_upload`] for the coding.
+pub fn prepare_public_map(
+    payload: Vec<u8>,
+    content_id: ContentId,
+    bases: &[[u8; 32]],
+    profile: &Profile,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
+    let object =
+        Object::public_map(payload, content_id).map_err(|_| PipelineError::ContentMismatch)?;
+    code_public_object(
+        &object,
+        content_id,
+        profile,
+        symbols_per_segment,
+        super::reference::ReferenceFields {
+            map: Some(map),
+            ..Default::default()
+        },
+    )
+}
+
+/// Seal a reference map under `key` and `salt` and code it for upload: the
+/// sealed object's plaintext is the map (codec 0), its record binds `bases`.
+///
+/// # Errors
+///
+/// As [`prepare_sealed_upload`], and [`PipelineError::ContentMismatch`] for a
+/// base list the record cannot bind.
+pub fn prepare_sealed_map(
+    payload: &[u8],
+    key: &super::content_id::ContentKey,
+    salt: [u8; super::seal::SEAL_SALT_LEN],
+    bases: &[[u8; 32]],
+    limits: &BudLimits,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
+    let mut prepared = prepare_sealed_upload(
+        payload,
+        key,
+        salt,
+        &Profile::P0,
+        limits,
+        symbols_per_segment,
+    )?;
+    prepared.record.reference.map = Some(map);
+    Ok(prepared)
+}
+
 /// Prepare small objects for one aggregation volume.
 ///
 /// Every object must be smaller than one symbol, so it is not placed on its
@@ -668,6 +727,31 @@ pub fn view_derived<I>(
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
+    let mut at = base_content;
+    view_derived_at(
+        record,
+        symbols,
+        &mut at,
+        ContentId::public(base_content).digest,
+    )
+}
+
+/// [`view_derived`] against a base read by position, whose content digest
+/// the caller verified to be `base_digest` (a viewed base checks its record's
+/// content id): a base of any length, with only the copied ranges read.
+///
+/// # Errors
+///
+/// As [`view_derived`].
+pub fn view_derived_at<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError>
+where
+    I: IntoIterator<Item = VerifiedSymbol>,
+{
     let object = decode_object(record, symbols)?;
     let mut parse_meter = Meter::for_object(record.object_len);
     let parsed = Object::decode(&object, &mut parse_meter)?;
@@ -678,7 +762,7 @@ where
         return Err(PipelineError::ContentMismatch);
     }
     let content = parsed
-        .public_content_with_base(base_content)
+        .public_content_with_base_at(base, base_digest)
         .map_err(|_| PipelineError::ContentMismatch)?;
     if !record.content_id.matches_public(&content) {
         return Err(PipelineError::ContentMismatch);
