@@ -55,6 +55,12 @@ criteria = "safe-to-deploy"
 version = "0.17.0"
 notes = "RustCrypto first-party crate; reviewed 0.17.0 source (8 files): zero unsafe blocks, no build script, no network or filesystem access; pure-Rust generic ECDSA signing and verification over primeorder curves"
 
+[[audits.ecdsa]]
+who = "Budlum Security <security@budlum.xyz>"
+criteria = "safe-to-deploy"
+delta = "0.17.0 -> 0.17.1"
+notes = "delta audit against this tree's audited 0.17.0 (diff of the two published sources): replaces bytes2scalar with bits2scalar to take the leftmost n bits of the digest per FIPS 186-5/SEC1 (fixes truncation for curves whose order is not byte-aligned, e.g. P-521), switches split_at to split_at_checked in hex parsing, and adds unit tests and a non-panicking parse regression test. No new unsafe, no build script, no network or filesystem access; signing/verification logic otherwise unchanged."
+
 [[audits.flate2]]
 who = "Budlum Security <security@budlum.xyz>"
 criteria = "safe-to-deploy"
