@@ -327,7 +327,10 @@ pub fn pictures_for(frames: u64, layout: &OpticalLayout) -> u64 {
 }
 
 /// One chunk of a PNG: its type and body.
-fn chunks(png: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, ContainerError> {
+type Chunk<'a> = ([u8; 4], &'a [u8]);
+
+/// The chunks of a PNG, in order.
+fn chunks(png: &[u8]) -> Result<Vec<Chunk<'_>>, ContainerError> {
     let mut out = Vec::new();
     let mut off = PNG_SIGNATURE.len();
     while off < png.len() {

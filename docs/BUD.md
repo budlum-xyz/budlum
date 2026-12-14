@@ -1239,6 +1239,46 @@ the fallback. Its answers name the verified app bundle in `x-bud-app-bundle`
 `the_gateway_decodes_a_site_from_symbols_without_a_paid_decode` and
 `site_publishing_is_open_on_testnet`.
 
+### Frames, pictures and containers
+
+An object's frames are its symbols with a 26 byte header each; the video
+is a view of the object and is never stored. `bud storage qr <object>
+--out-dir <dir>` frames the object's verified bytes one segment at a time
+and writes them as:
+
+| `--format` | What is written |
+| --- | --- |
+| `png-dir` (default) | `000000.png`, `000001.png`, ... one picture each |
+| `apng` | `<commitment hex>.apng`: one file that plays by itself at the profile's fps |
+| `frames` | `<commitment hex>.budfrms`: exactly `52 + frames x (4 + 26 + symbol)` bytes |
+
+A picture carries `--planes` (1 or 3) times `--tiles AxB` (1 to 4 each)
+symbols; `--raster dense` draws one pixel a module, 1 bit grey for one
+plane and a 4 bit palette for three, and `screen` (default) draws RGB at
+four pixels a module. The side of a picture is at most 1 024 pixels: three
+planes of 4 x 4 version 40 symbols is 740 pixels and carries 48 frames.
+The layout rides in the picture's `buDl` chunk and the reader samples every
+module at its pixel centre; the QR detector reads only a picture of one
+symbol a plane, never a tiled one.
+
+`--optical p1[:<version>,<symbol>,<fps>]` reframes the object for a camera
+without changing it or its record. `--self-contained` writes every base of
+a derivative or a map beside the object, as `<commitment hex>.<extension>`.
+
+`bud storage qr <object> --play <path> --out <file>` reads a directory, an
+APNG or a frame stream file in any order, decodes at most four segments at
+once into a spool file, holds the result to the record's commitment and
+opens the content the way `get` does: sealed, derivative and map objects
+included, a base read first from the containers beside the played one.
+`--offline --expect <commitment>` calls no node and holds the object to the
+commitment given; a sealed object needs its catalog key and so a node.
+
+The camera path is closed until measured. `--score <dir>` reads the pictures
+a camera took and prints the slots read, the repeats and the symbols each
+segment still misses; a layout opens for cameras when at least three phones
+and two screens read 90 percent of its frames and `--repair` rebuilds the
+object. No rate is claimed for a layout no camera has read.
+
 ### Live content
 
 A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain

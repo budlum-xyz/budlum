@@ -24,7 +24,9 @@ use budlum_core::bud::pipeline::{
     fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload,
 };
 use budlum_core::bud::segment::Segmentation;
-use budlum_core::bud::stream::{fetch_verified_segment, object_stream, FileRange};
+use budlum_core::bud::stream::{
+    fetch_verified_segment, object_stream, view_object_reader, FileRange,
+};
 use serde_json::json;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -92,7 +94,7 @@ impl Session {
     }
 
     /// The bases a map's record binds, as the chain lists them.
-    fn map_bases(&self, map: &ObjectKey) -> Result<Vec<ObjectKey>, String> {
+    pub(super) fn map_bases(&self, map: &ObjectKey) -> Result<Vec<ObjectKey>, String> {
         let answer = self.object_answer(map)?;
         answer
             .get("bases")
@@ -115,6 +117,7 @@ impl Session {
         object: &ObjectKey,
         record: &ObjectRecord,
         key: Option<&ContentKey>,
+        local: Option<&mut std::fs::File>,
         out: &mut dyn Write,
     ) -> Result<u64, String> {
         let bases = self.map_bases(object)?;
@@ -138,7 +141,16 @@ impl Session {
         let public = record.content_id.kind == ContentIdKind::Public;
         {
             let mut writer = std::io::BufWriter::new(&mut file);
-            if public {
+            if let Some(src) = local {
+                // Bytes rebuilt from frames, already held to the commitment.
+                if public {
+                    std::io::copy(src, &mut writer).map_err(|e| e.to_string())?;
+                } else {
+                    let key = key.ok_or("a sealed map needs its key")?;
+                    view_object_reader(record, Some(key), src, &mut writer)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+            } else if public {
                 object_stream(record, &mut writer, fetch).map_err(|e| format!("{e:?}"))?;
             } else {
                 let key = key.ok_or("a sealed map needs its key")?;
@@ -172,7 +184,7 @@ impl Session {
 }
 
 /// The digests a public map object names: its payload's base list.
-fn map_digests_of_object(file: &mut std::fs::File) -> Result<Vec<[u8; 32]>, String> {
+pub(super) fn map_digests_of_object(file: &mut std::fs::File) -> Result<Vec<[u8; 32]>, String> {
     let mut head = [0u8; 512];
     let got = file.read(&mut head).map_err(|e| e.to_string())?;
     let (_, used) =

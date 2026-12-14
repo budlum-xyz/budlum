@@ -280,7 +280,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --bin bud 2>&1 | tee /tmp/bud-tests.log
-          for name in a_published_site_manifest_executes_in_consensus_and_its_proof_verifies publish_site_delivers_every_share_before_it_returns a_second_publish_uploads_only_changed_files; do
+          for name in a_published_site_manifest_executes_in_consensus_and_its_proof_verifies publish_site_delivers_every_share_before_it_returns a_second_publish_uploads_only_changed_files offline_play_checks_the_expected_commitment a_derivative_plays_back_to_its_content_through_its_base a_self_contained_directory_plays_without_the_network; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-tests.log || {
               echo "::error::CLI regression $name did not pass"
               exit 1

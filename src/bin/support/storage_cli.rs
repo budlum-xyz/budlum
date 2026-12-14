@@ -52,6 +52,8 @@ use std::time::{Duration, Instant};
 
 #[path = "storage_composite.rs"]
 mod composite_put;
+#[path = "storage_qr.rs"]
+mod qr;
 #[path = "storage_refs.rs"]
 mod refs_put;
 #[path = "storage_site.rs"]
@@ -199,13 +201,15 @@ pub(super) enum StorageAction {
     Qr {
         #[command(flatten)]
         signer: V5Signer,
-        /// Catalog name or commitment.
-        target: String,
-        /// Render: write one PNG per frame here.
+        /// Catalog name or commitment; not needed with `--offline` or
+        /// `--score`.
+        target: Option<String>,
+        /// Render: write the frames here, as pictures or as one container
+        /// named `<commitment hex>.<extension>`.
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        /// Play: read the PNG frames of this directory, or the one Single
-        /// Frame PNG this file is.
+        /// Play: read this picture directory, APNG or frame stream file, or
+        /// the one Single Frame PNG this file is.
         #[arg(long)]
         play: Option<PathBuf>,
         /// Single Frame: write the whole object as one QR PNG here, for an
@@ -218,6 +222,37 @@ pub(super) enum StorageAction {
         /// Repair frames per segment rendered.
         #[arg(long, default_value_t = 2)]
         repair: u32,
+        /// Render: the container.
+        #[arg(long, value_enum, default_value = "png-dir")]
+        format: qr::QrFormat,
+        /// Render: `screen` (RGB, 4 pixels a module) or `dense` (1 pixel a
+        /// module, 1 bit grey or a 4 bit palette).
+        #[arg(long, value_enum, default_value = "screen")]
+        raster: qr::QrRaster,
+        /// Symbols a picture carries in colour planes: 1 or 3.
+        #[arg(long, default_value = "1", value_parser = qr::parse_planes)]
+        planes: u8,
+        /// Symbols a picture carries in tiles: AxB, 1 to 4 each.
+        #[arg(long, default_value = "1x1", value_parser = qr::parse_tiles)]
+        tiles: (u8, u8),
+        /// Render: frame under the record's profile (`p0`) or reframe for a
+        /// camera (`p1`, `p1:<version>,<symbol>,<fps>`).
+        #[arg(long, default_value = "p0", value_parser = qr::parse_optical)]
+        optical: qr::Optical,
+        /// Render: write every base's container beside the object's.
+        #[arg(long)]
+        self_contained: bool,
+        /// Play with no node: the object is held to `--expect`, its bases
+        /// come from the containers beside it.
+        #[arg(long, requires = "expect", requires = "play")]
+        offline: bool,
+        /// Play: the commitment the object must have.
+        #[arg(long)]
+        expect: Option<String>,
+        /// Read the pictures a camera took in this directory and report
+        /// what it read.
+        #[arg(long)]
+        score: Option<PathBuf>,
     },
     /// Print a public object's Embedded Link (hex and its Base45 corner
     /// text), or with `--resolve` the object a link names. With `--mark`
@@ -557,12 +592,56 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             single,
             out,
             repair,
+            format,
+            raster,
+            planes,
+            tiles,
+            optical,
+            self_contained,
+            offline,
+            expect,
+            score,
         } => {
+            if let Some(dir) = score {
+                return qr::score(dir, *planes);
+            }
+            let pres = qr::Presentation {
+                format: *format,
+                raster: *raster,
+                planes: *planes,
+                tiles: *tiles,
+                optical: *optical,
+                repair: *repair,
+                self_contained: *self_contained,
+            };
             let s = Session::open(rpc_url, signer, 0)?;
+            let expect = expect.as_deref().map(parse_key).transpose()?;
+            if *offline {
+                let path = play.as_ref().ok_or("--offline plays: give --play")?;
+                let out = out.as_ref().ok_or("--play needs --out")?;
+                let expect = expect.ok_or("--offline needs --expect")?;
+                std::fs::create_dir_all(&s.state_dir)
+                    .map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
+                let played = qr::play_offline(&s.state_dir, path, *planes, &expect, out)?;
+                println!(
+                    "{} frames read, {} object bytes, content to {}",
+                    played.frames,
+                    played.object_len,
+                    out.display()
+                );
+                return Ok(());
+            }
+            let target = target.as_deref().ok_or("name the object")?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
+            if expect.is_some_and(|e| e != t.object) {
+                return Err(format!(
+                    "{target} is {}, not the expected commitment",
+                    hex::encode(t.object)
+                ));
+            }
             match (out_dir, play, single) {
-                (Some(dir), None, None) => qr_render(&s, &t, dir, *repair),
+                (Some(dir), None, None) => qr::render(&s, &t.object, dir, &pres),
                 (None, None, Some(png)) => {
                     let object = s.fetch_bof(&t.object)?;
                     let picture = budlum_core::bud::single_frame::single_frame_png(&object)
@@ -573,10 +652,11 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 }
                 (None, Some(path), None) => {
                     let out = out.as_ref().ok_or("--play needs --out")?;
-                    if path.is_file() {
+                    if path.is_file() && is_single_frame_png(path)? {
                         single_frame_play(&s, &t, path, out)
                     } else {
-                        qr_play(&s, &t, path, out)
+                        let key = t.entry.as_ref().and_then(|e| s.key_of(e));
+                        qr::play(&s, &t.object, key.as_ref(), path, *planes, out)
                     }
                 }
                 _ => Err(
@@ -1180,6 +1260,9 @@ struct Session {
     /// The chain's limits, read from the first plan this run asks for: a
     /// client codes within what the chain admits, never a built-in set.
     limits: std::cell::OnceCell<BudLimits>,
+    /// The directory a played container sits in: a base's container there
+    /// is read before the network.
+    local: std::cell::RefCell<Option<PathBuf>>,
 }
 
 impl Session {
@@ -1200,6 +1283,7 @@ impl Session {
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
+            local: std::cell::RefCell::new(None),
         })
     }
 
@@ -1535,9 +1619,15 @@ impl Session {
         out: &mut dyn Write,
     ) -> Result<u64, String> {
         let (record, seg) = self.record_of(object)?;
+        // A container beside a played one is read before the network.
+        if let Some((file, guard)) = qr::local_object(self, object, &record)? {
+            let len = qr::view_local(self, object, &record, key, file, out);
+            drop(guard);
+            return len;
+        }
         // A map reads its bases through one spool file at a time.
         if record.reference.map.is_some() {
-            return self.view_map(object, &record, key, out);
+            return self.view_map(object, &record, key, None, out);
         }
         // A derivative is small (one base-codec block): its base is viewed
         // first, then its delta rebuilds the content against it. A base up
@@ -2696,81 +2786,18 @@ fn print_catalog(view: &CatalogView, head: Option<ObjectKey>) {
     }
 }
 
-fn qr_render(s: &Session, t: &Target, dir: &Path, repair: u32) -> Result<(), String> {
-    let answer = s.call(
-        "bud_storageGetObject",
-        json!({ "object": hex::encode(t.object) }),
-    )?;
-    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
-    let object = s.fetch_bof(&t.object)?;
-    let seconds = budlum_core::bud::qr::render_optical_seconds(&object, &record.profile, repair)
-        .map_err(|e| format!("rendering: {e:?}"))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut n = 0usize;
-    for second in &seconds {
-        for png in &second.png_frames {
-            let path = dir.join(format!("{n:06}.png"));
-            std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
-            n += 1;
-        }
-    }
-    println!(
-        "{n} frames in {} ({} per second)",
-        dir.display(),
-        record.profile.fps
-    );
-    Ok(())
-}
-
-fn qr_play(s: &Session, t: &Target, dir: &Path, out: &Path) -> Result<(), String> {
-    let answer = s.call(
-        "bud_storageGetObject",
-        json!({ "object": hex::encode(t.object) }),
-    )?;
-    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "png"))
-        .collect();
-    paths.sort();
-    let mut meter = Meter::for_object(record.object_len.saturating_mul(8) + (1 << 20));
-    let mut frames = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let png = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // An unreadable frame is skipped: the fountain needs only enough.
-        if let Ok(frame) = budlum_core::bud::qr::png_to_frame(&png, &mut meter) {
-            frames.push(frame);
-        }
-    }
-    let object = budlum_core::bud::two_path::extract_object_from_frames(
-        &frames,
-        &record.commitment,
-        &record.profile,
-        &mut meter,
-    )
-    .map_err(|e| format!("the frames do not rebuild the object: {e:?}"))?;
-    let bytes = match record.content_id.kind {
-        ContentIdKind::Public => object.public_content().map_err(|e| format!("{e:?}"))?,
-        ContentIdKind::Sealed => {
-            let entry = t
-                .entry
-                .as_ref()
-                .ok_or("a sealed object needs its catalog entry")?;
-            let key = s.key_of(entry).ok_or("no content key")?;
-            budlum_core::bud::seal::open_sealed_object(&object, &key, &mut meter)
-                .map_err(|e| format!("{e:?}"))?
-        }
-    };
-    write_private(out, &bytes)?;
-    println!(
-        "{} frames read, {} bytes to {}",
-        frames.len(),
-        bytes.len(),
-        out.display()
-    );
-    Ok(())
+/// Whether `path` is one PNG that names no layout and no animation: a
+/// Single Frame symbol, not a picture of frames.
+fn is_single_frame_png(path: &Path) -> Result<bool, String> {
+    let png = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(budlum_core::bud::qr::container::recognize(&png)
+        == Some(budlum_core::bud::qr::container::ContainerKind::PngDir)
+        && budlum_core::bud::qr::layout::read_png(&png).is_ok_and(|r| r.layout.is_none())
+        && budlum_core::bud::single_frame::object_from_single_frame_png(
+            &png,
+            &mut Meter::for_object(1 << 20),
+        )
+        .is_ok())
 }
 
 /// Read a Single Frame picture back into the object's content, checked

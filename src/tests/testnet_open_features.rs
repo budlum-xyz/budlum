@@ -436,3 +436,46 @@ fn site_publishing_is_open_on_testnet() {
         .iter()
         .any(|row| row.name == "bud_bnsGetAppBundle"));
 }
+
+#[test]
+fn optical_layouts_is_open_on_testnet() {
+    use crate::bud::assemble::FrameAssembler;
+    use crate::bud::bof1::Object;
+    use crate::bud::frame::frames_for_object_bytes;
+    use crate::bud::limits::Profile;
+    use crate::bud::qr::layout::{picture_frames, render_png, OpticalLayout, RasterKind};
+    use crate::bud::segment::commit_object;
+    // A file path: three planes of one dense picture carry three frames,
+    // read back by direct sampling and rebuilt into the object.
+    let bytes = Object::raw_public(&b"optical layouts".repeat(300))
+        .encode()
+        .unwrap();
+    let commitment = commit_object(&bytes, &Profile::P0).unwrap();
+    let frames = frames_for_object_bytes(&bytes, &Profile::P0, 1).unwrap();
+    let layout = OpticalLayout {
+        planes: 3,
+        tiles_x: 1,
+        tiles_y: 1,
+        module_px: 1,
+        qr_version: 40,
+    };
+    let mut asm = FrameAssembler::new(
+        Profile::P0,
+        Some(bytes.len() as u64),
+        1 << 30,
+        std::io::Cursor::new(Vec::new()),
+    )
+    .unwrap();
+    for group in frames.chunks(layout.symbols()) {
+        let wires: Vec<Vec<u8>> = group.iter().map(|f| f.encode_wire()).collect();
+        let png = render_png(&layout, RasterKind::Dense, &wires).unwrap();
+        let mut meter = crate::bud::meter::Meter::for_object(1 << 24);
+        for frame in picture_frames(&png, &mut meter).unwrap() {
+            asm.push(frame).unwrap();
+        }
+    }
+    let (out, len) = asm.finish(&commitment, &Profile::P0).unwrap();
+    assert_eq!(len, bytes.len() as u64);
+    assert_eq!(out.into_inner(), bytes);
+}
+

@@ -2377,10 +2377,11 @@ mod tests {
         );
     }
 
+    /// What a test node answers to one method and its parameters.
+    type RpcAnswer = Arc<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync>;
+
     /// A JSON-RPC server on a local port whose answers `answer` computes.
-    async fn spawn_rpc(
-        answer: Arc<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync>,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn spawn_rpc(answer: RpcAnswer) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         use http_body_util::BodyExt as _;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
