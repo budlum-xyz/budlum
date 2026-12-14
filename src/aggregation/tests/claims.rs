@@ -102,7 +102,7 @@ fn every_aggregation_tag_is_distinct_and_none_prefixes_another() {
     }
 }
 
-/// Section 11, tag test, against the whole inventory: an aggregation tag is
+/// Tag test, against the whole inventory: an aggregation tag is
 /// listed, and neither it nor any other listed tag is a prefix of the other.
 #[test]
 fn no_aggregation_tag_shares_a_prefix_with_any_tag_of_the_inventory() {
@@ -397,7 +397,7 @@ fn a_tick_frame_sorts_its_claims_and_passes_the_structure_rules() {
 }
 
 #[test]
-fn combine_follows_the_directive_and_folds_to_the_merge_input() {
+fn combine_follows_the_rule_and_folds_to_the_merge_input() {
     let (left, right) = (tick_frame(3, 0x10), tick_frame(2, 0x20));
     let pair = ClaimFrame::combine(&left, &right, vec![0xCC; 8]).expect("combine");
     assert_eq!(
@@ -462,7 +462,7 @@ fn merged_pair() -> (ClaimFrame, ClaimFrame, ClaimFrame, Hash32) {
     (left, right, good, good_pi)
 }
 
-/// Section 11, negative tests on the frame alone: claims, counts and roots.
+/// Negative tests on the frame alone: claims, counts and roots.
 /// Each mutation of a valid two-segment frame must fail a structure rule.
 #[test]
 fn every_mutation_of_claims_counts_and_roots_is_caught() {
@@ -529,7 +529,7 @@ fn every_mutation_of_claims_counts_and_roots_is_caught() {
     );
 }
 
-/// Section 11, negative tests on the frame alone: aggregator, shape, segment
+/// Negative tests on the frame alone: aggregator, shape, segment
 /// order, domain and limits. A mutation must fail a structure rule or move
 /// the public input the proof is checked against.
 #[test]
@@ -751,7 +751,7 @@ fn an_envelope_round_trips_and_malformed_bytes_are_refused() {
 // ---- parameters -------------------------------------------------------------
 
 #[test]
-fn the_default_parameters_are_the_directive_values_and_the_mode_is_off() {
+fn the_default_parameters_are_the_specified_values_and_the_mode_is_off() {
     let p = AggParams::default();
     assert_eq!(p.mode, AggMode::Off);
     assert_eq!(

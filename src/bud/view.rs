@@ -26,7 +26,7 @@ use super::segment::Segmentation;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum fee in BUD base units required for G8 validator fallback decoding
-/// (`0.0001 BUD` = `100` base units at `10^6` scale, Section 6.5 G8).
+/// (`0.0001 BUD` = `100` base units at `10^6` scale).
 pub const MIN_PAID_VIEW_FEE_ATOMS: u64 = 100;
 
 /// Proof of fee payment authorizing a G8 public fallback decode (`bud_storageGetContent`).
@@ -206,7 +206,7 @@ pub enum ViewBudError {
     UnknownObject,
     /// Sealed object requires an authorized `ContentKey` / active view grant (G2).
     AccessDenied,
-    /// G8 validator fallback decode is strictly forbidden on sealed objects (Section 6.5 G8).
+    /// G8 validator fallback decode is strictly forbidden on sealed objects.
     SealedFallbackForbidden,
     /// G8 fallback decode requires `fee_paid_atoms >= MIN_PAID_VIEW_FEE_ATOMS` for the target object.
     UnpaidFallbackView,
@@ -446,7 +446,7 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 }
 
 /// Collect symbols for every segment of `object` from `network`, querying
-/// `Class::Full` shares before `Class::Mobile` shares (Section 6.5 G3) and
+/// `Class::Full` shares before `Class::Mobile` shares and
 /// isolating Byzantine holder replies against segment roots proven to the
 /// record's segments root.
 ///

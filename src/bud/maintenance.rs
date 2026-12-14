@@ -65,7 +65,7 @@ pub fn prioritize_shrink_repairs(segments: &[SegmentRisk]) -> Vec<SegmentRisk> {
     due
 }
 
-/// Canonical B.U.D. storage maintenance metrics ( item 13).
+/// Canonical B.U.D. storage maintenance metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudStorageMetrics {
     /// `budlum_bud_segments_at_risk`: segments with `lost_shares > 0`.

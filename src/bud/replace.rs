@@ -1,4 +1,4 @@
-//! Atomic object replacement (`BudTx::ReplaceObject`, Section 6.14 items 1-7).
+//! Atomic object replacement (`BudTx::ReplaceObject`).
 //! exposed for `apply_storage_tx_v3` and placement-group replacement verifiers.
 
 use serde::{Deserialize, Serialize};
@@ -20,11 +20,11 @@ use crate::crypto::service_key::ServiceKey;
 pub const REPLACE_ATTEST_DOMAIN: &[u8] = b"BDLM_BUD_REPLACE_ATTEST_V1";
 
 /// Minimum independent Full validators from the placement group required to
-/// verify `decode(new_object)` produces the exact same `ContentId` (Section 6.14 item 3).
+/// verify `decode(new_object)` produces the exact same `ContentId`.
 pub const MIN_REPLACE_ATTESTATIONS: usize = 3;
 
 /// Minimum fast-probe savings in basis points (`5% = 500 bps`) required before
-/// running `MediumO` generic candidates (Section 6.6.2 item 11).
+/// running `MediumO` generic candidates.
 pub const FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500;
 
 /// Independent Full-validator attestation over a proposed replacement object.
@@ -131,7 +131,7 @@ pub fn sign_replace_attestation(
     )
 }
 
-/// Verified candidate produced during stage A0 codec selection (Section 6.6.2).
+/// Verified candidate produced during stage A0 codec selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedCodecCandidate {
     pub codec_id: CodecId,
@@ -139,8 +139,8 @@ pub struct VerifiedCodecCandidate {
     pub roundtrip_verified: bool,
 }
 
-/// Select the winning open A0 codec under Section 6.6.2 items 3-11:
-/// - Consults the single-source [`bud_codec::registry::REGISTER`] table (`K-4`).
+/// Select the winning open A0 codec:
+/// - Consults the single-source [`bud_codec::registry::REGISTER`] table (one definition per primitive).
 /// - Rejects any candidate that is closed on testnet or not round-trip verified.
 /// - Applies the sampled trial (three 64 KiB samples under fast zstd above a 0.97
 ///   ratio -> codec `0`, [`bud_codec::sampled_incompressible`]) and the **fast probe
@@ -203,7 +203,7 @@ pub fn select_codec_with_fast_probe(
     (best_id, skipped_medium)
 }
 
-/// Outcome when a proposed replacement fails validation (Section 6.14 items 2-9).
+/// Outcome when a proposed replacement fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplaceError {
     OldObjectNotFound,
@@ -231,7 +231,7 @@ pub enum ReplaceError {
     },
 }
 
-/// Guard enforcing Section 6.14 items 2-9 before committing `BudTx::ReplaceObject`:
+/// Guard enforcing the replacement rules before committing `BudTx::ReplaceObject`:
 /// 1. Sealed objects can ONLY be replaced by their owner (`sender == old_owner`).
 /// 2. `new_record.codec` must be registered and open on testnet (`bud_codec::is_open`).
 /// 3. If `new_record.content_id != old_record.content_id`, refuses AND computes the
@@ -358,7 +358,7 @@ pub fn admit_object_replacement(
 }
 
 /// Tracks pending share-retirement barriers so old object shares are NEVER deleted
-/// before all replacement shares are acknowledged (Section 6.14 item 6).
+/// before all replacement shares are acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingReplacementBarrier {
     pub old_object: ObjectKey,

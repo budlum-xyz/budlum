@@ -53,7 +53,7 @@ object MobileValidatorUnitTest {
         policy.validate()
         check(
             policy.network == NetworkPolicy.UnmeteredOnly,
-            "R-33 default network policy must be Wi-Fi / unmetered only",
+            "Default network policy must be Wi-Fi / unmetered only",
         )
         check(
             policy.quotaBytes == MobileConstants.QUOTA_DEFAULT_BYTES,
@@ -74,7 +74,7 @@ object MobileValidatorUnitTest {
         } catch (_: IllegalArgumentException) {
             rejected = true
         }
-        check(rejected, "R-35 disabling thermal pause on Policy must be refused")
+        check(rejected, "Disabling thermal pause on Policy must be refused")
 
         val engine = MobileValidatorEngine(
             ownerAddressHex = "01".repeat(32),
@@ -89,7 +89,7 @@ object MobileValidatorUnitTest {
         } catch (_: IllegalArgumentException) {
             engineRejected = true
         }
-        check(engineRejected, "R-35 engine.setPolicy(thermalPause = false) must be refused")
+        check(engineRejected, "engine.setPolicy(thermalPause = false) must be refused")
     }
 
     fun android_keys_are_keystore_wrapped() {

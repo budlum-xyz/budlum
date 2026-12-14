@@ -1,7 +1,6 @@
-//! The object layer's measurement ring (object-layer card step 10, the metric
-//! table in Section 9).
+//! The object layer's measurement ring (object-layer card step 10).
 //!
-//! The directive asks for nine families of metrics. Three of them are
+//! Nine families of metrics are kept. Three of them are
 //! **durations** and are answered as a distribution, not as a number: `p50` and
 //! `p95` over the last 256 observations per domain. The other six are counters
 //! whose values are the state itself (`assets_in_object_layer`,
@@ -20,7 +19,7 @@
 //!
 //! # Why the percentiles are computed by the reader
 //!
-//! The directive puts the percentile arithmetic in RPC ([`Ring::percentile`] is
+//! The percentile arithmetic lives in RPC ([`Ring::percentile`] is
 //! the one implementation). Nothing on the consensus path reads a percentile,
 //! so nothing consensus-critical can depend on a rounding choice.
 //!
@@ -35,8 +34,8 @@ use std::collections::BTreeMap;
 
 /// This constant is exposed for the tests in `src/tests/object_layer_metrics.rs`.
 ///
-/// The number of observations one duration series keeps (Section 9's metric
-/// note: "the last 256 measurements per domain").
+/// The number of observations one duration series keeps (the last 256
+/// measurements per domain).
 pub const RING_SIZE: usize = 256;
 
 /// This type is exposed for the tests in `src/tests/object_layer_metrics.rs` and for library users through the re-export in `src/object_layer/mod.rs`.

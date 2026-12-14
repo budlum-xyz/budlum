@@ -1,5 +1,4 @@
-//! Chaos acceptance for the state recovery layer (decision record 2026-09-17,
-//! item 12): a node that suffers damage must re-enter serving from a
+//! Chaos acceptance for the state recovery layer: a node that suffers damage must re-enter serving from a
 //! canonical stage within N blocks, never from a state it invented.
 //!
 //! N is 64. The number is arbitrarily small in chain terms and deliberately

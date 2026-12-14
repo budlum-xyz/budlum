@@ -3,7 +3,7 @@
 //!
 //! Runs strictly in interpreter mode (JIT disabled for consensus determinism across
 //! `x86_64` and `aarch64`), persists contract blobs and key-value storage under
-//! `ee/polkavm/state`, and enforces `Section 1.5` launch-closure on testnet `45261`
+//! `ee/polkavm/state`, and enforces launch-closure on testnet `45261`
 //! until `PROPOSED_POLKAVM_ACTIVATION_HEIGHT`.
 
 #![forbid(unsafe_code)]
@@ -19,10 +19,10 @@ use sha2::{Digest as _, Sha256};
 /// Audited upstream license (`paritytech/polkavm`, `MIT OR Apache-2.0`).
 pub const AUDITED_POLKAVM_SPDX: &str = "MIT OR Apache-2.0";
 
-/// JIT is permanently disabled on Budlum (`Section 8.2` row `0x08`: interpreter mode).
+/// JIT is permanently disabled on Budlum (EE `0x08` runs in interpreter mode).
 pub const POLKAVM_JIT_ENABLED: bool = false;
 
-/// Budlum testnet chain ID (`Section 1.5`).
+/// Budlum testnet chain ID.
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Explicit activation fixture height; the public-testnet default remains closed.

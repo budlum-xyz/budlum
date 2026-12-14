@@ -20,7 +20,7 @@ use budlum_core::registry::rehearsal::{
     MIN_T5_SMALL_OBJECT_COUNT, MIN_T5_TOTAL_UPLOAD_BYTES,
 };
 
-/// The rehearsal topology: a three-second slot and fifty blocks per epoch (Section 11.10).
+/// The rehearsal topology: a three-second slot and fifty blocks per epoch.
 const SLOT_SECS: u64 = 3;
 const EPOCH_BLOCKS: u64 = 50;
 
@@ -114,7 +114,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
 
     // T-1: Full validators participate while Mobile validators remain silent past the Android
     // suspension window; Mobile validators transition to non-slashing suspension while Full-class
-    // reads succeed uninterrupted. The window is a number of hours (72, Section 7.2), so the number
+    // reads succeed uninterrupted. The window is a number of hours (72), so the number
     // of epochs follows from the epoch length and is not written here as a literal: at a three-second
     // slot and fifty blocks per epoch it is 1,728, and the earlier fixed 26 epochs were about 65
     // minutes, which no suspension rule in the tree has ever matched.

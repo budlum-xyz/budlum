@@ -40,7 +40,7 @@ use k256::ecdsa::{Signature as SecpSig, VerifyingKey as SecpVerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Quantum Alert Level governing the foreign Compatibility Lane (section 8.6.2 item 5).
+/// Quantum Alert Level governing the foreign Compatibility Lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[repr(u8)]
 pub enum QuantumAlertLevel {
@@ -76,7 +76,7 @@ pub enum ForeignIntentKind {
     Adopt,
 }
 
-/// Foreign Compatibility Lane transaction variants (section 8.6.2).
+/// Foreign Compatibility Lane transaction variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForeignTx {
     /// Raw RLP Ethereum transaction (`chain_id = 45261`, types `0`, `1`, `2`, `4`).
@@ -342,7 +342,7 @@ impl std::fmt::Display for ForeignAdmissionError {
             Self::PqHoldingsProtected => {
                 write!(
                     f,
-                    "classical foreign account cannot touch post-quantum holdings (K-3)"
+                    "classical foreign account cannot touch post-quantum holdings"
                 )
             }
             Self::AccountAlreadyAdopted(dst) => {
@@ -688,7 +688,7 @@ impl ForeignLaneState {
         AccountQuantumClass::Classical
     }
 
-    /// Enforces section 8.4.2 rule 6 / K-3: a classical foreign account may only
+    /// Enforces the holding-isolation rule: a classical foreign account may only
     /// mutate classical holdings and may never debit or mutate a PQ account's holdings.
     pub fn authorize_holding_access(
         &self,
@@ -1218,7 +1218,7 @@ pub const MAX_HOME_KEY_STIPEND_PQ_CEILING_ATTOS: u128 = 1_000_000_000_000_000_00
 
 /// Domain-separated signing digest for a `UOL-K1` home-key stipend call.
 ///
-/// exposed for: `UOL-K1` classical-key stipend authorization (`K-3` gated).
+/// exposed for: `UOL-K1` classical-key stipend authorization.
 #[must_use]
 pub fn home_key_stipend_digest(
     chain_id: u64,

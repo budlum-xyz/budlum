@@ -267,7 +267,7 @@ fn stolen_operator_key_frozen_during_rotation_window() {
     )
     .unwrap();
 
-    // Owner rotates away from compromised phone key #20 -> #21 (R-16).
+    // Owner rotates away from compromised phone key #20 -> #21.
     Executor::apply_transaction_checked(
         &mut state,
         &vtx(
@@ -358,9 +358,9 @@ fn change_class_validates_seat_keys_and_failed_install_rolls_back() {
 
 #[test]
 fn randomized_bud_supply_conservation_and_atomic_rollback() {
-    // Audits G-3 (zero minting / exact fee + burn conservation), G-4 (refusals
-    // do not mutate), Y-2 (single deterministic state root), Y-3 (all-or-nothing
-    // block execution), and Y-4 (single BUD balance ledger).
+    // Audits zero minting (exact fee + burn conservation), that refusals
+    // do not mutate, a single deterministic state root, all-or-nothing
+    // block execution, and a single BUD balance ledger.
     let producer = Address::from([0x90; 32]);
     let accounts: Vec<Address> = (1..=6u8).map(|i| Address::from([i; 32])).collect();
     let mut state = AccountState::new();
@@ -381,7 +381,7 @@ fn randomized_bud_supply_conservation_and_atomic_rollback() {
         let from = accounts[from_idx];
         let to = accounts[to_idx];
         let nonce = state.get_nonce(&from);
-        // Half valid amounts, half intentionally over-balance or bad-nonce to exercise G-4/Y-3.
+        // Half valid amounts, half intentionally over-balance or bad-nonce to exercise refusal atomicity.
         let amount = if step % 3 == 0 { 50_000 } else { 150 };
         let fee = 10;
         let mut tx1 = Transaction::new_with_chain_id(
@@ -429,7 +429,7 @@ fn randomized_bud_supply_conservation_and_atomic_rollback() {
 
 #[test]
 fn quantum_class_and_chain_id_replay_separation() {
-    // Audits Y-7, K-3, K-4, and R-36: operator signatures bind `chain_id`,
+    // Audits replay separation and quantum-class custody: operator signatures bind `chain_id`,
     // `owner`, `new_quota_bytes`, and `seq` under `ctx::VALIDATOR_V1`, and
     // service-key verification uses the canonical `SchemeStatusRegistry`.
     let owner = Address::from([0x71; 32]);

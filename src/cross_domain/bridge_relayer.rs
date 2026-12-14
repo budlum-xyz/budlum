@@ -111,8 +111,7 @@ impl<'a> BridgeRelayerPipeline<'a> {
 
     /// Stage 2 alone: enqueue the relay for an already-registered message.
     /// This is the step `Blockchain::enqueue_bridge_relay` runs, and it runs
-    /// it THROUGH the pipeline ( wiring) rather than around
-    /// it.
+    /// it THROUGH the pipeline rather than around it.
     pub fn enqueue_stage(
         &mut self,
         source_event: &DomainEvent,

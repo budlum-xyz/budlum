@@ -1,5 +1,5 @@
-//! Sui `TransactionData` + `Ed25519` intent-message foreign envelope decoder (
-//! `Section 8.6.2`, `ForeignScheme::SuiEd25519`).
+//! Sui `TransactionData` + `Ed25519` intent-message foreign envelope decoder
+//! (`ForeignScheme::SuiEd25519`).
 //!
 //! Closed by default on public testnet `45261` until an explicit activation
 //! height (`foreign_sui_is_closed_on_testnet`), verifies
@@ -216,7 +216,7 @@ pub fn sui_transaction_signing_digest(tx_data_bytes: &[u8]) -> [u8; 32] {
     blake2b_256(&intent)
 }
 
-/// Height-gated activation policy for Sui foreign envelopes (`Section 1.5`).
+/// Height-gated activation policy for Sui foreign envelopes.
 ///
 /// Convenience: passed to `decode_and_recover_sui_tx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

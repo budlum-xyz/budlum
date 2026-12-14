@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           # Genesis: the chain's first agreed value. If something absent from the
           # source gets in here, the two compilers diverge.
-          cargo test --release -- genesis_hash_deterministic --nocapture 2>&1 | tee /tmp/genesis.txt
+          cargo test --release --lib -- genesis_hash_deterministic --nocapture 2>&1 | tee /tmp/genesis.txt
           GENESIS=$(grep "GENESIS_HASH=" /tmp/genesis.txt | tail -1 | cut -d= -f2)
           test -n "${GENESIS}"
 

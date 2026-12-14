@@ -1,4 +1,4 @@
-//! Answer Proof Bundle (`APB`, Section 10.6 item 10, Step 7).
+//! Answer Proof Bundle (`APB`).
 //!
 //! Binds every sentence of an AI assistant response to either:
 //! - a selective Merkle source opening (`SourceCitation`, gated by owner

@@ -3,7 +3,7 @@
 //! The output is matched against the on-chain `register_ai_model` record
 //! through the digest of this manifest. The adapter dtype stays in the type
 //! system as BF16 or FP16 (there is no FP4, because of the router-collapse
-//! risk; see research section 1.5).
+//! risk).
 
 use crate::model::{is_valid_sha256_hex, placeholder_digest, Hash32, ModelId};
 

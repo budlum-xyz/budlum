@@ -57,7 +57,7 @@ pub struct RehearsalValidatorNode {
     pub provider: String,
 }
 
-/// Complete rehearsal network topology descriptor ( items 1-3).
+/// Complete rehearsal network topology descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RehearsalTopology {
     pub chain_id: u64,

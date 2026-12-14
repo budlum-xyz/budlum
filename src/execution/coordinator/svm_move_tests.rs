@@ -145,7 +145,7 @@ fn svm_spl_token_and_vote_stake_refusal_and_universal_cpi() {
         .expect("spl block");
     assert!(recs.iter().all(|r| r.status == UelReceiptStatus::Success));
 
-    // 2. Vote and Stake programs MUST be refused (section 8.15).
+    // 2. Vote and Stake programs MUST be refused.
     for (idx, forbidden_prog) in [
         FORBIDDEN_SVM_VOTE_PROGRAM_ID,
         FORBIDDEN_SVM_STAKE_PROGRAM_ID,

@@ -117,7 +117,7 @@ fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     // T-1: When all Mobile validators stop simultaneously, the rule still
     // places every segment on the Full holders alone, and the n - f of them
     // that survive any f failures hold at least k + 2 symbols; finality seats
-    // never include Mobile or MobileOpportunistic validators (V-1, V-2).
+    // never include Mobile or MobileOpportunistic validators.
     let params = BudParams::default();
     let k = 64u32;
     let space = u32::try_from(crate::bud::placement::repair_space(

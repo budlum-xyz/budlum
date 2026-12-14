@@ -11,53 +11,53 @@ use crate::bud::tx::BudTx;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
-/// Minimum Android SDK level (`Android 10`, Section 7.9.2).
+/// Minimum Android SDK level (`Android 10`).
 pub const ANDROID_MIN_SDK: u32 = 29;
 
-/// Current Google Play target Android SDK level (`Android 16`, Section 7.9.2).
+/// Current Google Play target Android SDK level (`Android 16`).
 pub const ANDROID_TARGET_SDK: u32 = 36;
 
 /// Pinned Android NDK version for deterministic `cargo-ndk` builds.
 /// Convenience: exposed for Android/F-Droid build verifiers.
 pub const PINNED_ANDROID_NDK_VERSION: &str = "27.2.12479018";
 
-/// Canonical `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` declaration value (Section 7.9.3).
+/// Canonical `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` declaration value.
 /// Convenience: exposed for Android manifest verifiers.
 pub const ANDROID_SPECIAL_USE_SUBTYPE: &str =
     "budlum_storage_validator: keeps peer-to-peer connections open to serve stored data shares and to answer storage audits of the Budlum network";
 
-/// Periodic `WorkManager` interval in minutes when `ValidatorService` is stopped (Section 7.9.3).
+/// Periodic `WorkManager` interval in minutes when `ValidatorService` is stopped.
 /// Convenience: exposed for Android background scheduler bindings.
 pub const ANDROID_WORKMANAGER_INTERVAL_MINUTES: u32 = 15;
 
-/// Default Android custody quota (`4 GiB`, Section 7.9.4).
+/// Default Android custody quota (`4 GiB`).
 pub const ANDROID_DEFAULT_QUOTA_BYTES: u64 = 4 * (1 << 30);
 
-/// Minimum Mobile custody quota (`1 GiB`, Section 7.9.4).
+/// Minimum Mobile custody quota (`1 GiB`).
 pub const MOBILE_MIN_QUOTA_BYTES: u64 = 1 << 30;
 
-/// Maximum Android custody quota (`64 GiB`, Section 7.9.4).
+/// Maximum Android custody quota (`64 GiB`).
 pub const ANDROID_MAX_QUOTA_BYTES: u64 = 64 * (1 << 30);
 
-/// Maximum iOS `MobileOpportunistic` custody quota (`8 GiB`, Section 7.10).
+/// Maximum iOS `MobileOpportunistic` custody quota (`8 GiB`).
 pub const IOS_OPPORTUNISTIC_MAX_QUOTA_BYTES: u64 =
     budlum_types::class::MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES;
 
-/// Free-storage safety floor (`2 GB` decimal, Section 7.9.5 & `R-34`): falling below triggers `ReleaseShares`.
+/// Free-storage safety floor (`2 GB` decimal): falling below triggers `ReleaseShares`.
 pub const LOW_FREE_SPACE_RELEASE_THRESHOLD_BYTES: u64 = 2_000_000_000;
 
 /// Android Mobile audit window in hours (`24h`).
 pub const ANDROID_AUDIT_WINDOW_HOURS: u32 = 24;
 
-/// iOS `MobileOpportunistic` audit window in hours (`48h`, Section 7.10).
+/// iOS `MobileOpportunistic` audit window in hours (`48h`).
 pub const IOS_OPPORTUNISTIC_AUDIT_WINDOW_HOURS: u32 = 48;
 
-/// Android Mobile non-slashing suspension threshold in hours (`72h`, Section 7.2).
+/// Android Mobile non-slashing suspension threshold in hours (`72h`).
 #[allow(clippy::cast_possible_truncation)] // the class table holds hours far below u32::MAX
 pub const ANDROID_SUSPENSION_HOURS: u32 =
     budlum_types::ValidatorClass::Mobile.suspension_hours() as u32;
 
-/// iOS `MobileOpportunistic` non-slashing suspension threshold in hours (`7 days = 168h`, Section 7.10).
+/// iOS `MobileOpportunistic` non-slashing suspension threshold in hours (`7 days = 168h`).
 #[allow(clippy::cast_possible_truncation)] // the class table holds hours far below u32::MAX
 pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS_CAP: u32 =
     budlum_types::ValidatorClass::MobileOpportunistic.suspension_hours() as u32;
@@ -65,13 +65,13 @@ pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS_CAP: u32 =
 /// Minimum Mobile registration stake in base atoms (`10 BUD` onboarding flow / `100 BUD` class floor).
 pub const MOBILE_ONBOARDING_MIN_STAKE_ATOMS: u64 = 10_000_000;
 
-/// Domain tag committing an operator-key rotation (`RotateOperatorKey`, `R-16`).
+/// Domain tag committing an operator-key rotation (`RotateOperatorKey`).
 pub const DOMAIN_ROTATE_OPERATOR_KEY: &[u8] = b"BDLM_MOBILE_ROTATE_OPERATOR_V1";
 
 /// Maximum distinct objects held by one Mobile validator controller.
 const MAX_MOBILE_HELD_OBJECTS: usize = 65_536;
 
-/// Mobile validator execution class across Android and iOS (Section 7.9 & Section 7.10).
+/// Mobile validator execution class across Android and iOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MobileValidatorClass {
     /// Android persistent `specialUse` + `WorkManager` Mobile validator (`24h` window, `<= 64 GiB`).
@@ -114,7 +114,7 @@ impl MobileValidatorClass {
 pub enum DeviceThermalLevel {
     None,
     Light,
-    /// `PowerManager.THERMAL_STATUS_MODERATE`: mandatory pause boundary (`R-35`).
+    /// `PowerManager.THERMAL_STATUS_MODERATE`: mandatory pause boundary.
     Moderate,
     Severe,
     Critical,
@@ -123,13 +123,13 @@ pub enum DeviceThermalLevel {
 /// Errors enforced by the Mobile validator policy, keystore, and lifecycle engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileRuntimeError {
-    /// Attempted to disable thermal pause at `THERMAL_STATUS_MODERATE` (`R-35`).
+    /// Attempted to disable thermal pause at `THERMAL_STATUS_MODERATE`.
     ThermalPauseImmutable,
-    /// Metered cellular enabled without a positive daily MiB cap (`R-33`).
+    /// Metered cellular enabled without a positive daily MiB cap.
     MeteredCapRequired,
     /// Declared custody quota outside `[1 GiB, class.max_quota_bytes()]`.
     QuotaOutOfBounds { got: u64, min: u64, max: u64 },
-    /// Keystore / Secure Enclave wrapping invariant violated (Section 7.9.6).
+    /// Keystore / Secure Enclave wrapping invariant violated.
     InsecureKeyWrapping(&'static str),
     /// Onboarding step missing wallet creation, stake floor, or user disclosure consent.
     IncompleteOnboarding(&'static str),
@@ -147,10 +147,10 @@ impl std::fmt::Display for MobileRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ThermalPauseImmutable => {
-                f.write_str("thermal pause at THERMAL_STATUS_MODERATE cannot be disabled (R-35)")
+                f.write_str("thermal pause at THERMAL_STATUS_MODERATE cannot be disabled")
             }
             Self::MeteredCapRequired => {
-                f.write_str("enabling cellular data requires a non-zero daily MiB cap (R-33)")
+                f.write_str("enabling cellular data requires a non-zero daily MiB cap")
             }
             Self::QuotaOutOfBounds { got, min, max } => {
                 write!(f, "mobile custody quota {got} outside [{min}, {max}]")
@@ -171,7 +171,7 @@ impl std::fmt::Display for MobileRuntimeError {
 
 impl std::error::Error for MobileRuntimeError {}
 
-/// Runtime operating policy for Android and iOS Mobile validators (Section 7.9.4 & 7.10).
+/// Runtime operating policy for Android and iOS Mobile validators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileValidatorPolicy {
     pub class: MobileValidatorClass,
@@ -185,8 +185,8 @@ pub struct MobileValidatorPolicy {
 }
 
 impl MobileValidatorPolicy {
-    /// Canonical Android default policy (Section 7.9.4): Wi-Fi only (`R-33`),
-    /// charging or `> 50%` battery without Battery Saver, immutable thermal pause (`R-35`),
+    /// Canonical Android default policy: Wi-Fi only,
+    /// charging or `> 50%` battery without Battery Saver, immutable thermal pause,
     /// `4 GiB` quota, and symbol serving enabled on unmetered Wi-Fi.
     #[must_use]
     pub const fn android_default() -> Self {
@@ -202,7 +202,7 @@ impl MobileValidatorPolicy {
         }
     }
 
-    /// Canonical iOS `MobileOpportunistic` default policy (Section 7.10):
+    /// Canonical iOS `MobileOpportunistic` default policy:
     /// Wi-Fi only, `4 GiB` default (`<= 8 GiB` cap), immutable thermal pause.
     #[must_use]
     pub const fn ios_opportunistic_default() -> Self {
@@ -218,8 +218,8 @@ impl MobileValidatorPolicy {
         }
     }
 
-    /// Validate policy updates, enforcing `R-33` (Wi-Fi-only unless capped),
-    /// `R-35` (immutable thermal pause), and class quota ceilings (`64 GiB` / `8 GiB`).
+    /// Validate policy updates, enforcing Wi-Fi-only unless capped,
+    /// immutable thermal pause, and class quota ceilings (`64 GiB` / `8 GiB`).
     ///
     /// # Errors
     ///
@@ -247,7 +247,7 @@ impl MobileValidatorPolicy {
         Ok(())
     }
 
-    /// Attempt to mutate thermal pause; always refuses `false` (`R-35`).
+    /// Attempt to mutate thermal pause; always refuses `false`.
     /// exposed for mobile settings UI guard.
     ///
     /// # Errors
@@ -262,7 +262,7 @@ impl MobileValidatorPolicy {
     }
 
     /// Whether the validator may actively run network/custody duties under the
-    /// observed device environment (Section 7.9.4).
+    /// observed device environment.
     #[must_use]
     pub const fn permits_active_duty(
         &self,
@@ -290,7 +290,7 @@ impl MobileValidatorPolicy {
     }
 
     /// Custody reward multiplier in basis points (`10_000` = 100%, `5_000` = 50%
-    /// when symbol serving is disabled per Section 7.9.4).
+    /// when symbol serving is disabled).
     #[must_use]
     pub const fn custody_reward_bps(&self) -> u16 {
         if self.serve_symbols_enabled {
@@ -301,7 +301,7 @@ impl MobileValidatorPolicy {
     }
 }
 
-/// Hardware-backed key-wrapping descriptor for Mobile validator keys (Section 7.9.6).
+/// Hardware-backed key-wrapping descriptor for Mobile validator keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileKeystoreState {
     pub owner_address: Address,
@@ -319,12 +319,12 @@ pub struct MobileKeystoreState {
     pub operator_requires_unlocked_device: bool,
     /// Current active operator public-key commitment.
     pub operator_key_digest: [u8; 32],
-    /// Monotonic operator-key rotation nonce (`RotateOperatorKey`, `R-16`).
+    /// Monotonic operator-key rotation nonce (`RotateOperatorKey`).
     pub rotation_epoch: u64,
 }
 
 impl MobileKeystoreState {
-    /// Verify Section 7.9.6 key-separation and hardware-wrapping rules.
+    /// Verify the key-separation and hardware-wrapping rules.
     ///
     /// # Errors
     ///
@@ -359,7 +359,7 @@ impl MobileKeystoreState {
         Ok(())
     }
 
-    /// Rotate the operator key from another wallet device after phone loss (`R-16`).
+    /// Rotate the operator key from another wallet device after phone loss.
     /// exposed for wallet device-loss recovery (`RotateOperatorKey`).
     ///
     /// # Errors
@@ -397,8 +397,7 @@ impl MobileKeystoreState {
     }
 }
 
-/// Lifecycle state of the Mobile validator onboarding, active duty, and graceful leave flows
-/// (Section 7.9.5, Section 7.9.9).
+/// Lifecycle state of the Mobile validator onboarding, active duty, and graceful leave flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MobileLifecyclePhase {
     Uninitialized,
@@ -407,7 +406,7 @@ pub enum MobileLifecyclePhase {
     LeavingUnbonding,
 }
 
-/// Outcome of a graceful `leave` or low-disk-space protection sweep (`R-34`).
+/// Outcome of a graceful `leave` or low-disk-space protection sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareReleasePlan {
     pub release_txs: Vec<BudTx>,
@@ -450,7 +449,7 @@ fn is_safe_no_backup_storage_dir(class: MobileValidatorClass, path: &str) -> boo
 }
 
 impl MobileValidatorController {
-    /// Complete onboarding -> registration flow (Section 7.9.9 items 1, 2, 5).
+    /// Complete onboarding -> registration flow.
     /// exposed for Android/iOS onboarding controller and emulator tests.
     ///
     /// # Errors
@@ -558,12 +557,12 @@ impl MobileValidatorController {
         Ok(())
     }
 
-    /// Convenience: exposed for Android/iOS storage watchdog loop (`R-34`).
+    /// Convenience: exposed for Android/iOS storage watchdog loop.
     pub fn storage_watchdog_sweep(&mut self, free_disk_bytes: u64) -> ShareReleasePlan {
         self.enforce_low_free_space(free_disk_bytes)
     }
 
-    /// Enforce `R-34`: when device free storage drops below `2 GiB`, emit
+    /// When device free storage drops below `2 GiB`, emit
     /// `BudTx::ReleaseShares` until free space recovers without any slash.
     /// exposed for Android/iOS storage watchdog.
     pub fn enforce_low_free_space(&mut self, mut free_disk_bytes: u64) -> ShareReleasePlan {
@@ -585,7 +584,7 @@ impl MobileValidatorController {
         }
     }
 
-    /// Execute graceful `Leave` flow (Section 7.9.9 item 4): release all held
+    /// Execute graceful `Leave` flow: release all held
     /// shares via `BudTx::ReleaseShares` and transition to `LeavingUnbonding`.
     /// exposed for Mobile validator "Leave" button flow.
     pub fn leave_and_unbond(&mut self) -> ShareReleasePlan {
@@ -605,7 +604,7 @@ impl MobileValidatorController {
     }
 
     /// Run Android 15-minute `WorkManager` fallback job when `ValidatorService`
-    /// is stopped (Section 7.9.3 item 6). Requires unmetered Wi-Fi.
+    /// is stopped. Requires unmetered Wi-Fi.
     /// exposed for `ValidatorAuditWorker` JNI bridge.
     ///
     /// # Errors
@@ -632,7 +631,7 @@ impl MobileValidatorController {
         Ok(pending_audits)
     }
 
-    /// Run iOS `BGProcessingTaskRequest` background job (Section 7.10 item 4).
+    /// Run iOS `BGProcessingTaskRequest` background job.
     /// Requires `requires_external_power == true` and `requires_network_connectivity == true`.
     /// exposed for iOS `BGTaskScheduler` `UniFFI` bridge.
     ///
@@ -688,7 +687,7 @@ pub fn verify_reproducible_apk_builds(
     Ok(digest_a)
 }
 
-/// Per-manufacturer Android battery guidance entry (`Section 7.9.11`, zero `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`).
+/// Per-manufacturer Android battery guidance entry (zero `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OemBatteryGuidance {
     pub manufacturer: &'static str,
@@ -696,7 +695,7 @@ pub struct OemBatteryGuidance {
     pub requests_ignore_battery_permission: bool,
 }
 
-/// Return manufacturer-specific battery-unrestricted instructions (`Section 7.9.11`).
+/// Return manufacturer-specific battery-unrestricted instructions.
 /// exposed for Android OEM battery guide screen.
 #[must_use]
 pub fn oem_battery_guidance(manufacturer: &str) -> OemBatteryGuidance {

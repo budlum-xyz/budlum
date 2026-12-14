@@ -26,7 +26,7 @@ F-Droid, and direct signed APK releases.
 
 ## 2. Apple App Store (Background Execution Policy)
 
-1. **Opportunistic Duty Model (`the implementation track`):**
+1. **Opportunistic Duty Model:**
  - iOS forbids continuous third-party background daemons under App Store Review
  Guidelines 2.5.4 (except VoIP/audio/location, none of which Budlum claims).
  - `mobile/ios/` schedules `BGProcessingTaskRequest`

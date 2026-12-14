@@ -160,11 +160,11 @@ mod hardening_tests {
         );
     }
 
-    // === SECURITY TESTS (security review, item 3) ===
+    // === SECURITY TESTS ===
 
     /// The production call of the BLS `PoP`.
     ///
-    /// Security review, section 3: `verify_pop` used to be called only from a
+    /// Security review: `verify_pop` used to be called only from a
     /// unit test and from nowhere in production, which left the rogue-key attack
     /// open. This test verifies that the public `verify_pop` function still
     /// accepts valid `PoPs` and refuses invalid ones, so the
@@ -209,7 +209,7 @@ mod hardening_tests {
         ));
     }
 
-    // === SECURITY FIX (security review, section 5) ===================
+    // === SECURITY FIX (security review) ===================
     // RPC authentication is ON by default. An operator disabling it deliberately
     // (`operator_default`) produces a log warning.
 
@@ -259,7 +259,7 @@ mod hardening_tests {
         );
     }
 
-    // === SECURITY FIX (security review, section 6) ===================
+    // === SECURITY FIX (security review) ===================
     // `save` on KeyPair and ValidatorKeys now creates the file directly with
     // 0o600, so there is no TOCTOU window, and it no longer swallows permission
     // errors, so there is no silent failure. The tests below pin down both
@@ -307,7 +307,7 @@ mod hardening_tests {
         );
     }
 
-    // === SECURITY FIX (security review, section 5 wiring) ============
+    // === SECURITY FIX (security review, wiring) ============
     // `NodeConfig::default` is now `rpc_auth_required: true`, the secure value.
     // This test pins down that the default really is `true` through the struct
     // literal. The earlier fix had only corrected `RpcSecurityConfig::default`

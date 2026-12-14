@@ -124,8 +124,8 @@ impl OpticalProfile {
 pub struct BudLimits {
     /// Largest content in bytes.
     pub max_content_bytes: u64,
-    /// Largest aggregation volume in bytes. Small objects share one volume
-    /// (section 6.12 item 6), and the volume is coded as one segment, so the
+    /// Largest aggregation volume in bytes. Small objects share one volume,
+    /// and the volume is coded as one segment, so the
     /// effective capacity is the smaller of this and the segment.
     pub volume_bytes: u64,
     /// Lifetime of an upload session, in seconds.

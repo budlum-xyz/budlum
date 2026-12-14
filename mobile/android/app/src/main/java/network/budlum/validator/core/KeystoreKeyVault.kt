@@ -7,7 +7,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Key wrapping model per Directive Section 7.9.6:
+ * Key wrapping model:
  * 1. Owner spend/stake/rotation/unbonding is REFUSED in this build. The planned
  *    ML-DSA-87 owner wallet and Keystore-bound biometric/PIN authorization are
  *    not connected. No caller-controlled string may bypass this refusal.

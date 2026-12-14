@@ -1,6 +1,6 @@
 # Presence preimage v1
 
-This vector locks directive invariant G-5: every hash input field, including
+This vector locks the invariant that every hash input field, including
 the domain tag, has an eight-byte little-endian length prefix.
 
 | Field | Value | Encoding |

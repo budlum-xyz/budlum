@@ -402,14 +402,13 @@ mod tests {
                 ),
                 height: evidence.declared_height,
                 state_root: evidence.declared_root,
-                // The fixture attests exactly what its commitment claims
-                // ( binding).
+                // The fixture attests exactly what its commitment claims.
                 attested_block_hash: Some([5; 32]),
                 attested_event_root: Some([1; 32]),
                 attested_tx_root: Some([2; 32]),
                 finalized_at: evidence.declared_height,
                 time_unit: TimeUnit::Height,
-                // An unslashable signature set ( fixture): the
+                // An unslashable signature set: the
                 // slashable-only policy must refuse it.
                 security: SecurityBacking::SignatureSet {
                     scheme: crate::crypto::facts::ObservedScheme::Scheme(

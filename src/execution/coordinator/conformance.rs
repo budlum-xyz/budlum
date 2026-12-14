@@ -1,6 +1,6 @@
 //! Conformance runners, BGU gas calibration, and cross-EE golden block harness.
 //!
-//! Implements section 8.9 item 4, section 8.13, section 8.15, and section 8.16:
+//! Implements:
 //! - Per-environment conformance suites across EVM, WASM, SVM, Move, and `BudZero`.
 //! - P95 (`top 5%` worst-case) nanoseconds-per-BGU calibration (`<= 16 ns / BGU`).
 //! - Deterministic multi-environment golden block state-root verification.
@@ -23,7 +23,7 @@ use crate::execution::coordinator::{ExecutionCoordinator, UelAction, UelReceiptS
 use budlum_uel_abi::{BlockContext, EeId, ExecutionEnvironment};
 use std::time::Instant;
 
-/// Target upper bound in nanoseconds per BGU at the 95th percentile (`section 8.9.4`).
+/// Target upper bound in nanoseconds per BGU at the 95th percentile.
 /// At `16 ns / BGU`, a full `60_000_000 BGU` block executes in at most `960 ms`.
 pub const TARGET_MAX_NS_PER_BGU_P95: u64 = 16;
 

@@ -1,4 +1,4 @@
-//! The README definition block is byte-for-byte the one the directive states.
+//! The README definition block is byte-for-byte the pinned text.
 //!
 //! # What this protects
 //!
@@ -6,8 +6,7 @@
 //! paragraph that says what the consensus of consensuses is (two lanes that
 //! check each other, finality only when both have signed, echoes on top, one
 //! common structure). `README.tr.md` lines 1 to 7 are the same block in
-//! Turkish. Both blocks are the opening of the README the architecture
-//! directive states; their SHA-256 digests, over the LF line endings, are:
+//! Turkish. Their SHA-256 digests, over the LF line endings, are:
 //!
 //! ```text
 //! README.md      1..8  77c8206bdb47fcd434885874f5c6e997dc7bd4332234764269615914cb724047
@@ -21,7 +20,7 @@
 //! edit reads as an improvement while it is being made. Pinning the bytes means
 //! the change is a decision with a red gate attached, not a side effect. The
 //! block is compared as bytes, so a change of a single character fails, and a
-//! file with CRLF endings fails too: it is not the block the directive states.
+//! file with CRLF endings fails too: it is not the pinned block.
 //!
 //! The digest covers the text only; links and images elsewhere in the README
 //! are `docs-links-resolve`'s finding, not this one.
@@ -29,15 +28,14 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// One pinned block: the file, how many leading lines it covers, and the digest
-/// the directive states for it.
+/// One pinned block: the file, how many leading lines it covers, and its digest.
 struct Block {
     file: &'static str,
     lines: usize,
     sha256: &'static str,
 }
 
-/// The two blocks, from the specification appendices.
+/// The two pinned blocks.
 const BLOCKS: &[Block] = &[
     Block {
         file: "README.md",
@@ -101,7 +99,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     if !wrong.is_empty() {
         let mut msg = String::from(
-            "FAIL: the README definition block is not the text the directive states.\n\
+            "FAIL: the README definition block is not the pinned text.\n\
              These lines are the project's definition and are pinned byte for byte,\n\
              so a wording change here is a decision, not an edit:\n",
         );
@@ -113,9 +111,8 @@ pub fn run(root: &Path) -> Result<String, String> {
             );
         }
         msg.push_str(
-            "\nIf the change is intended, the directive's Appendix A and Appendix B\n\
-             must state the new digest in the same change; the gate reads its pins\n\
-             from this file, so both move together with the reason written down.\n\
+            "\nIf the change is intended, update the pinned digest in this file in the\n\
+             same change, with the reason written down.\n\
              A CRLF line ending is also a difference: the digest is over LF.",
         );
         return Err(msg);

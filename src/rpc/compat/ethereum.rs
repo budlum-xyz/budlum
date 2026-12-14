@@ -1,9 +1,9 @@
-//! Ethereum JSON-RPC compatibility gateway (`127.0.0.1:18547`,  & section 8.11.2).
+//! Ethereum JSON-RPC compatibility gateway (`127.0.0.1:18547`).
 //!
-//! Serves all 34 T-Launch public methods of section 8.11.2 plus operator-only
+//! Serves all 34 T-Launch public methods plus operator-only
 //! `debug_traceTransaction` and `debug_traceCall`. `eth_getProof` explicitly
-//! returns `-32601` (`Method not found; use bud_getAccountProof`, section 8.10.6),
-//! and block headers expose `execution_root` as `stateRoot` (section 8.10.5).
+//! returns `-32601` (`Method not found; use bud_getAccountProof`),
+//! and block headers expose `execution_root` as `stateRoot`.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 pub mod filters;
@@ -30,7 +30,7 @@ const fn row(
     CompatMethodClass::new(name, listener, effect)
 }
 
-/// Complete Ethereum JSON-RPC method classification table (section 8.11.2 + 8.10.6).
+/// Complete Ethereum JSON-RPC method classification table.
 pub const ETH_METHOD_CLASSES: &[CompatMethodClass] = &[
     row(
         "web3_clientVersion",
@@ -774,7 +774,7 @@ fn parse_filter_range(params: &serde_json::Value, head: u64) -> Result<(u64, u64
 /// Refusal code when the EVM execution environment is unavailable on a read-only surface.
 pub const EE_UNAVAILABLE: i32 = -32004;
 
-/// Maximum raw JSON-RPC request body accepted by compatibility gateways (`R-08`).
+/// Maximum raw JSON-RPC request body accepted by compatibility gateways.
 pub const MAX_COMPAT_REQUEST_BYTES: usize = 256 * 1024;
 
 /// The refusal of a method that needs the EVM execution environment, naming

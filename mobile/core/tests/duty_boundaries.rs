@@ -313,7 +313,7 @@ fn presence_preimage_matches_shared_golden_vector() {
     assert_ne!(presence_message(1, 11, ValidatorClass::Mobile), *EXPECTED);
 }
 
-/// Section 7.2: an opportunistic (iOS) validator holds at most 8 GiB. The
+/// An opportunistic (iOS) validator holds at most 8 GiB. The
 /// chain refuses a larger registration (`MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES`),
 /// so a phone that accepted one would advertise custody it cannot register.
 #[test]

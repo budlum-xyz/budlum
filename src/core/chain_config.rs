@@ -173,7 +173,7 @@ impl Network {
                 epoch_len: 50,
                 // TESTNET-DEFAULT: 1,000 BUD.
                 min_stake: crate::tokenomics::bud(1_000),
-                // TESTNET-DEFAULT: 10 BUD for a phone (section 11.6).
+                // TESTNET-DEFAULT: 10 BUD for a phone.
                 min_stake_mobile: crate::tokenomics::bud(10),
                 slot_ms: 3_000,
                 finality_checkpoint_interval: 5,

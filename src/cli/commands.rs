@@ -510,7 +510,7 @@ pub struct FileConfig {
     pub compat: Option<CompatSection>,
 }
 
-/// Ecosystem compatibility RPC gateway sections (`[compat.*]`, `Section 8.11.1`).
+/// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 /// Convenience: CLI config deserialization surface for compatibility RPC gateways.

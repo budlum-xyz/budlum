@@ -1,6 +1,6 @@
 //! The account address, defined once in `budlum-types` and re-exported here.
 //!
-//! K-4: one definition per primitive. The mobile core binds `budlum-types`
+//! One definition per primitive. The mobile core binds `budlum-types`
 //! directly because it must not link the whole node (7.9.5); the node keeps
 //! importing `core::address::Address` unchanged. Both names now resolve to the
 //! same type, so a phone and a validator cannot drift apart on what an address
@@ -19,7 +19,7 @@ pub use budlum_types::Address;
 mod single_definition_tests {
     use super::Address;
 
-    /// K-4 (single definition): the node's address and the shared type crate's
+    /// Single definition: the node's address and the shared type crate's
     /// address must be the *same* type, not two lookalikes that happen to agree
     /// today. `identity` coerces with no conversion, so this file only compiles
     /// when `core::address::Address` IS `budlum_types::Address`. A second copy of

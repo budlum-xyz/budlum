@@ -1435,8 +1435,8 @@ pub struct Node {
     /// about its own view against the finality certificates, and it starts
     /// again from the live checkpoint on restart.
     recovery_tick: StateRecoveryTick,
-    /// Transactions a reversion gave up, offered again after re-growth
-    ///, and the height the stash starts above.
+    /// Transactions a reversion gave up, offered again after re-growth,
+    /// and the height the stash starts above.
     recovery_mempool: crate::chain::state_recovery::RecoveryMempool,
     recovery_stash_from: Option<u64>,
     /// Witness requests in flight, with the root the answer must hash to.

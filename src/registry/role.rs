@@ -1,6 +1,6 @@
 //! Generic, extensible role / permission types for the permissionless registry.
 //!
-//! Per the Budlum master-context rules the permissionless verifier/validator/
+//! The permissionless verifier/validator/
 //! Relayer registry MUST be a shared primitive for future application layers.
 //! To avoid scope-locking it to a fixed set of roles, roles are modelled as an
 //! Open `RoleId` newtype rather than a hard-coded `enum`. The well-known roles

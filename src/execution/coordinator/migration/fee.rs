@@ -1,4 +1,4 @@
-//! Migration verification gas and imported-storage pricing (directive 8.12.2 item 9).
+//! Migration verification gas and imported-storage pricing.
 
 use serde::{Deserialize, Serialize};
 

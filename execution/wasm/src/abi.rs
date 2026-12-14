@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical transaction operations executed by `budlum-ee-wasm` (`Section 8.6.1`).
+/// Canonical transaction operations executed by `budlum-ee-wasm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WasmTxAction {
@@ -45,7 +45,7 @@ pub enum WasmTxAction {
     },
 }
 
-/// Canonical view queries served by `budlum-ee-wasm::view` (`Section 8.11.5`).
+/// Canonical view queries served by `budlum-ee-wasm::view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WasmViewAction {

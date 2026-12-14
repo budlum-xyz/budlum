@@ -324,8 +324,8 @@ pub enum ProposalType {
         domain_id: u32,
         admin: Address,
     },
-    /// Freeze an account on a `PoA` domain's compliance ledger (
-    ///). Replaces the bare `bool` authority: the vote IS the
+    /// Freeze an account on a `PoA` domain's compliance ledger.
+    /// Replaces the bare `bool` authority: the vote IS the
     /// authority, the named admin is the audit trail, and the domain kind
     /// is read from the domain record at application.
     FreezePoaAccount {
@@ -1385,8 +1385,8 @@ pub enum GovernanceAction {
         domain_id: u32,
         admin: Address,
     },
-    /// Freeze an account on a `PoA` domain's compliance ledger (
-    ///). Replaces the bare `bool` authority: the vote IS the
+    /// Freeze an account on a `PoA` domain's compliance ledger.
+    /// Replaces the bare `bool` authority: the vote IS the
     /// authority, the named admin is the audit trail, and the domain kind
     /// is read from the domain record at application.
     FreezePoaAccount {

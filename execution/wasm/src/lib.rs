@@ -3,13 +3,13 @@
 //! Runs `wasmi = "=2.0.2"` in pure-interpreter mode with:
 //! - floating-point instructions forbidden (`Config::floats(false)`);
 //! - 64 MiB linear-memory ceiling (`1024` Wasm 64-KiB pages);
-//! - `1 wasmi fuel = 1 BGU` (`Section 8.9`);
+//! - `1 wasmi fuel = 1 BGU`;
 //! - CosmWasm `interface_version_8` `Region` ABI (`allocate`, `deallocate`,
 //!   `instantiate`, `execute`, `migrate`, `reply`, `query`);
 //! - IBC entry-point exports (`ibc_*`) and `StakingMsg` / `DistributionMsg` /
-//!   `GovMsg` / `IbcMsg` submessages deterministically refused (`Section 8.15`);
+//!   `GovMsg` / `IbcMsg` submessages deterministically refused;
 //! - `BudlumMsg::UniversalCall` and `BudlumQuery::UniversalView` routed over
-//!   `HostApi::universal_call` (`Section 8.7.2`).
+//!   `HostApi::universal_call`.
 
 #![forbid(unsafe_code)]
 
@@ -42,7 +42,7 @@ use crate::budlum_msg::{
     CwSubMsgResult, CwSystemError, CwSystemResult, CwTxInfo, CwWasmMsg, CwWasmQuery,
 };
 
-/// Namespace holding uploaded `.wasm` bytecode and code-id counter (`Section 8.10`).
+/// Namespace holding uploaded `.wasm` bytecode and code-id counter.
 pub const NS_WASM_CODE: &str = "ee/wasm/code";
 /// Namespace holding instantiated contract metadata and instantiate counter.
 pub const NS_WASM_CONTRACT: &str = "ee/wasm/contract";
@@ -55,9 +55,9 @@ pub const MAX_WASM_CODE_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_WASM_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single `Region` read/write size across guest boundary (`2 MiB`).
 pub const MAX_REGION_BYTES: usize = 2 * 1024 * 1024;
-/// Read-only `query` fuel ceiling (`24_000_000` BGU, `Section 8.9`).
+/// Read-only `query` fuel ceiling (`24_000_000` BGU).
 pub const QUERY_FUEL_LIMIT: u64 = 24_000_000;
-/// `1 ubud` = `10^12` attoBUD (`Section 8.5`).
+/// `1 ubud` = `10^12` attoBUD.
 pub const ATTOS_PER_UBUD: u128 = 1_000_000_000_000;
 /// Maximum nested submessage depth within WASM (`8`).
 pub const MAX_SUBMSG_DEPTH: u32 = 8;
@@ -68,7 +68,7 @@ const MAX_SCAN_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum CosmWasm contract label length in bytes (`128`).
 const MAX_CONTRACT_LABEL_BYTES: usize = 128;
 
-/// IBC entry points forbidden on Budlum T-Launch (`Section 8.15`,  item 2).
+/// IBC entry points forbidden on Budlum T-Launch.
 pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
     "ibc_channel_open",
     "ibc_channel_connect",
@@ -2179,7 +2179,7 @@ impl WasmWorker {
                 }
             }
         } else {
-            // Direct `UniversalCall` path (`Section 8.7.1`): `call.target` is `bud1...` contract
+            // Direct `UniversalCall` path: `call.target` is `bud1...` contract
             // address and `call.input` is the raw JSON execute message.
             let Ok(contract) = std::str::from_utf8(&call.target.id) else {
                 return EeOutcome {

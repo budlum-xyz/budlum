@@ -1,6 +1,6 @@
 # Backup and restore drill (testnet)
 
-the implementation track item 8 asked for the backup drill to be re-run against the paths the node
+The backup drill is run against the paths the node
 persists **now**. The paths grew: the drill was written when the node kept one
 database directory.
 
@@ -100,7 +100,7 @@ substring in the output. It refuses a backup older than the run, so a stale
 ## Testnet rehearsal
 
 Run the drill against the testnet profile's own paths before the launch
-rehearsal (`the implementation track`), and record the result in `docs/rehearsal/`. The two source
+rehearsal, and record the result in `docs/rehearsal/`. The two source
 locks that hold the drill and the runbook to the code are
 `the_drill_covers_every_persisted_path`, `restore_refuses_a_target_that_is_not_empty`
 and `the_restore_is_checked_after_it_is_written` in

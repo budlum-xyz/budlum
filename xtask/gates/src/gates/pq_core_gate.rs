@@ -31,7 +31,7 @@ pub(crate) const TESTS: &[&str] = &[
     "pq_vectors_verdict_digest",
     "scheme_table_is_sorted_and_unique",
     "scheme_table_matches_the_spec_sizes",
-    "genesis_statuses_follow_section_6_5",
+    "genesis_statuses_follow_the_scheme_table",
     "unknown_and_disabled_schemes_do_not_verify",
     "the_ladder_has_no_shortcuts",
     "only_a_protocol_decision_activates",

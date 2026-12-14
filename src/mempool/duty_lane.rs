@@ -1,16 +1,14 @@
 //! The mobile duty lane: the free, rate limited pool lane for validator duty
 //! batches.
 //!
-//! Directive section 7.3 item 6 defines the lane. A Mobile validator's duty
-//! transactions, the batch of `CustodyAck`, `CustodyProofBatch` and the
+//! A Mobile validator's duty transactions, the batch of `CustodyAck`, `CustodyProofBatch` and the
 //! presence aggregate, are free, are limited to one batch per validator per
-//! window, and may fill at most 20 percent of a block's bytes (TESTNET-DEFAULT,
-//! section 11.10). Section 8.6.3 lists the lane beside the envelope lanes of
-//! the pool, and section 11.6 repeats the stake rule the lane belongs to.
+//! window, and may fill at most 20 percent of a block's bytes (TESTNET-DEFAULT).
+//! The lane sits beside the envelope lanes of the pool.
 //!
 //! # Why the rule counts batches and not items
 //!
-//! The directive limits "one batch per validator per window", not one custody
+//! The limit is "one batch per validator per window", not one custody
 //! acknowledgement and one proof batch. A batch is the unit, because a phone
 //! that answers three audits and signals presence once is doing one piece of
 //! duty work in one window, and splitting it across three transactions would
@@ -19,8 +17,7 @@
 //! answers "is this a duty transaction", and the window answers "which one".
 //!
 //! The presence aggregate is the third item of the batch. It reaches the pool
-//! with the rest of the batch when its carrier lands ( defines the
-//! presence protocol); the lane's accounting does not change when it does,
+//! with the rest of the batch when its carrier lands; the lane's accounting does not change when it does,
 //! because the rule is per validator and per window.
 //!
 //! # Whose batch it is
@@ -40,7 +37,7 @@
 //! window, so the number of free transactions is bounded by the number of
 //! registered Mobile validators, and the block share caps how much of a block
 //! the lane can occupy however many batches are pending. The stake floor of
-//! the class (section 11.6) is what makes registering a validator a cost.
+//! the class is what makes registering a validator a cost.
 //!
 //! WIRING: [`is_duty`], [`window_at`] and [`block_share_bytes`] are called from
 //! `mempool::pool::Mempool::admit_at` and `Mempool::get_sorted_transactions`,
@@ -52,15 +49,14 @@
 use crate::bud::tx::BudTx;
 use crate::core::transaction::{Transaction, TransactionType};
 
-/// The share of a block's bytes the duty lane may occupy (section 7.3, item
+/// The share of a block's bytes the duty lane may occupy (item
 /// 6: 20 percent, TESTNET-DEFAULT).
 const DUTY_LANE_BLOCK_SHARE_PERCENT: usize = 20;
 
 /// The mobile presence window in milliseconds.
 ///
-/// Section 7.8 writes the Mobile window as four epochs, which the testnet
-/// clock makes ten minutes, and section 11.10 lists the same window as a
-/// parameter. The lane reads the window off the wall clock at admission, in
+/// The Mobile window is four epochs, which the testnet clock makes ten
+/// minutes, and the same window is also a parameter. The lane reads the window off the wall clock at admission, in
 /// the same way the pool already reads it for `tx_ttl_secs`: this is an
 /// admission rule, never a consensus rule, so a node's clock cannot change
 /// what a block means.
@@ -134,8 +130,8 @@ pub const fn block_share_bytes(block_byte_budget: usize) -> usize {
 /// The presence window a wall-clock instant falls in.
 ///
 /// Windows are numbered from the Unix epoch, so every node reading the same
-/// clock agrees, and the number is the `window` field of the presence signal
-/// (section 7.8). The conversion saturates rather than wrapping: a clock far
+/// clock agrees, and the number is the `window` field of the presence signal.
+/// The conversion saturates rather than wrapping: a clock far
 /// in the future puts the transaction in the last window instead of in a
 /// window that repeats an earlier number.
 #[must_use]

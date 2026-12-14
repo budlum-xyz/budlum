@@ -203,7 +203,7 @@ fn poa_domain_member_is_not_touched_by_liveness_flow() {
 
 // ---: real liveness slashing activation (default OFF) -----------------
 
-/// V-4 / liveness tracking: crossing the miss threshold through the real epoch flow
+/// Liveness tracking: crossing the miss threshold through the real epoch flow
 /// SUSPENDS the validator. The stake is never cut for absence:
 /// only proven double-sign and proven bad repair slash.
 #[test]
@@ -231,10 +231,7 @@ fn threshold_crossing_suspends_but_never_slashes_through_real_epoch_flow() {
     produce_n(&mut bc, producer, EPOCH_LENGTH * 3);
 
     let reg = bc.state.registry.get(&absentee, roles::VALIDATOR).unwrap();
-    assert_eq!(
-        reg.stake, stake_before,
-        "absence must never cut the stake (V-4)"
-    );
+    assert_eq!(reg.stake, stake_before, "absence must never cut the stake");
     // The absentee is suspended: out of the active set, not slashed.
     let suspended = bc
         .state
@@ -250,7 +247,7 @@ fn threshold_crossing_suspends_but_never_slashes_through_real_epoch_flow() {
 }
 
 /// Absence through the real epoch flow changes no stake at all, whatever
-/// the old liveness ratio was configured to (V-4).
+/// the old liveness ratio was configured to.
 #[test]
 fn absence_never_reduces_stake_through_real_epoch_flow() {
     let producer = addr(1);
@@ -378,7 +375,7 @@ fn every_liveness_path_expects_the_same_validators() {
 }
 
 /// A liveness suspension follows the one-epoch resume schedule and never
-/// touches the stake (V-4, liveness tracking).
+/// touches the stake (liveness tracking).
 ///
 /// The old liveness path slashed on absence; two functions disagreed on the
 /// jail shape and the live one could leave a permanent ban for an offence
@@ -414,7 +411,7 @@ fn a_liveness_suspension_is_releasable_and_never_slashes() {
         .state
         .get_validator(&offender)
         .expect("a suspended validator stays in the map");
-    assert!(!v.slashed, "absence must never set `slashed` (V-4)");
+    assert!(!v.slashed, "absence must never set `slashed`");
     assert!(!v.jailed, "absence is a suspension, not a jail term");
     assert_eq!(
         bc.state

@@ -25,11 +25,11 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 
-/// Process-level address-space ceiling for EE workers: 4 GiB (section 8.3.5 item 2).
+/// Process-level address-space ceiling for EE workers: 4 GiB.
 pub const WORKER_RLIMIT_AS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// `WORKER_RLIMIT_AS_BYTES` expressed in KiB for POSIX `ulimit -v`.
 pub const WORKER_RLIMIT_AS_KIB: u64 = WORKER_RLIMIT_AS_BYTES / 1024;
-/// Maximum block-level retries on non-deterministic worker death (section 8.3.5).
+/// Maximum block-level retries on non-deterministic worker death.
 pub const MAX_BLOCK_WORKER_RETRIES: usize = 3;
 
 /// Non-deterministic transport/process failure requiring full block retry.
@@ -453,7 +453,7 @@ impl WorkerSupervisor {
 
     /// Returns the active halt alarm if the supervisor halted the node.
     ///
-    /// exposed for: operator halt inspection ( section 8.3.5).
+    /// exposed for: operator halt inspection.
     #[must_use]
     pub fn halt_alarm(&self) -> Option<&str> {
         self.halt_alarm.as_deref()

@@ -3,7 +3,7 @@ package network.budlum.validator.core
 import java.io.File
 
 /**
- * Per-OEM battery setting instructions (Section 7.9.11).
+ * Per-OEM battery setting instructions.
  *
  * The app never declares or requests `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
  * Crash logs are written locally only after explicit user consent.

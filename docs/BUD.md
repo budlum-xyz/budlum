@@ -154,7 +154,7 @@ photographs (section 4), above the 99 % it had to reach.
 times. The default keeps an ordinary test run short; the nightly figure of
 10 000 trials is reached by setting that variable. `BUDLUM_BUD_ACCEPTANCE_TRIALS=10000`.
 
-The night-only cases the directive lists separately, T3 (64 MiB + 1 byte and
+The night-only cases, listed separately, T3 (64 MiB + 1 byte and
 4 GiB + 1 byte under a memory ceiling) and T4 (16 GiB), need a 16 GiB corpus and
 a measured peak, so they run against a generated corpus rather than in this
 repository's default test run. What a test can state without that corpus is

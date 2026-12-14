@@ -3,7 +3,7 @@
 The mobile core keeps custody shares under `noBackupFilesDir/bud/`. The
 directory is an embedded store. This file records the choice criteria.
 It does not record a winner: no measurement has been run yet, and an
-unmeasured number is not written (directive section 0.5).
+unmeasured number is not written.
 
 ## Criteria
 
@@ -25,7 +25,7 @@ unmeasured number is not written (directive section 0.5).
 - `redb`
 - a flat file per share plus an append-only log of ids
 
-`sled` is not a candidate (section 7.9.5: maintenance status).
+`sled` is not a candidate (maintenance status).
 
 ## Current code
 

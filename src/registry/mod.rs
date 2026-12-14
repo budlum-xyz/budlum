@@ -1,6 +1,6 @@
 //! Participation registries for Budlum, the consensus of consensuses.
 //!
-//! This module encodes the master-context split between two deliberately
+//! This module encodes the split between two deliberately
 //! Separate membership models:
 //!
 //! * [`permissionless`] - the network-wide default for PoW/PoS/BFT domains.

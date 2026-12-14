@@ -1,10 +1,9 @@
-//! Sui JSON-RPC compatibility read & height-gated submission subset (
-//! `Section 8.11`).
+//! Sui JSON-RPC compatibility read & height-gated submission subset.
 //!
 //! Serves read-only Sui JSON-RPC methods (`sui_getChainIdentifier`,
 //! `sui_getLatestCheckpointSequenceNumber`, `sui_getObject`, `suix_getBalance`,
 //! `suix_getAllBalances`) against `AccountState` without mutating consensus state,
-//! and enforces `Section 1.5` launch-closure on `45261` until activation.
+//! and enforces launch-closure on `45261` until activation.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use budlum_uel_abi::EeId;

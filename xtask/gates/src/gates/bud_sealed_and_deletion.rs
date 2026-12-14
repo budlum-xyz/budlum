@@ -1,7 +1,7 @@
 //! B.U.D. sealed-content, unlinkable view-grant, and cryptographic-erasure
 //! gate (`bud-sealed-and-deletion`).
 //!
-//! Enforces the Section 6.8 &  invariants statically across `src/bud/`:
+//! Enforces the sealing and deletion invariants statically across `src/bud/`:
 //! 1. `seal.rs` applies Padme bucket padding (`padme_padded_len`), seals via
 //!    `XChaCha20Poly1305` bound to `SEAL_AAD_TAG`, and zeroes the outer BOF-1
 //!    `content_len: 0` (`sealed_header_hides_length`).

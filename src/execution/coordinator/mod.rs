@@ -835,7 +835,7 @@ impl Default for ExecutionCoordinator {
 impl ExecutionCoordinator {
     /// Creates a coordinator with the built-in stateful `BudZero` adapter registered.
     ///
-    /// exposed for: block execution ( slice 2/2) and EE worker setup.
+    /// exposed for: block execution and EE worker setup.
     #[must_use]
     pub fn new() -> Self {
         let mut supervisor = WorkerSupervisor::new();
@@ -869,7 +869,7 @@ impl ExecutionCoordinator {
 
     /// Immutable view of the worker supervisor (fault counts and halt alarms).
     ///
-    /// exposed for: node telemetry and halt monitoring ( section 8.3.5).
+    /// exposed for: node telemetry and halt monitoring.
     #[must_use]
     pub const fn supervisor(&self) -> &WorkerSupervisor {
         &self.supervisor
@@ -909,7 +909,7 @@ impl ExecutionCoordinator {
             .find(|ee| self.engine_class(*ee) != Some(EngineClass::Real))
     }
 
-    /// Applies a verified contract or account migration transaction (`8.12.2` EVM & `8.12.3` WASM/SVM/Move).
+    /// Applies a verified contract or account migration transaction (EVM, WASM, SVM, Move).
     ///
     /// `chain_id` is the chain the node runs. A request never names it.
     ///

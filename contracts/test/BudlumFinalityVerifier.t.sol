@@ -82,7 +82,7 @@ contract SeededFinalityVerifier is BudlumFinalityVerifier {
 /// signature DST; root = signingRoot with foundry's chain id 31337), so the
 /// classical half really verifies on prague and a mock can never stand in:
 /// the probe rejects any address carrying code, which is exactly what
-/// `vm.mockCall` places. The deployment rule (item 2): no deployment while
+/// `vm.mockCall` places. The deployment rule: no deployment while
 /// any of these is red.
 contract BudlumFinalityVerifierTest is Harness {
     uint64 internal constant CHAIN = 45_261;

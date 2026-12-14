@@ -550,7 +550,7 @@ message ProtoBlockHeader {
     // Producer key of an ML-DSA-87 (0x05) block signature; empty for
     // Ed25519.
     bytes producer_public_key = 20;
-    // Seat participation record (directive section 7.5.1). Absent on a block
+    // Seat participation record. Absent on a block
     // that is not a checkpoint.
     ProtoSeatParticipation seat_participation = 21;
     // Hash of the claim frame of the block. Empty when the block carries no
@@ -619,7 +619,7 @@ message ProtoBlock {
     repeated bytes slashing_reports = 22;
     // Witness root. Empty when the block carries none.
     bytes witness_root = 23;
-    // Seat participation record (directive section 7.5.1). Absent on a block
+    // Seat participation record. Absent on a block
     // that is not a checkpoint.
     ProtoSeatParticipation seat_participation = 24;
     // Hash of the claim frame of the block. Empty when the block carries no
@@ -923,8 +923,8 @@ message ProtoFinalityCert {
     bytes bitmap = 5;
     string set_hash = 6;
     string scheme_id = 7;
-    // The seat table version the signers' seats were counted under (directive
-    // section 7.4.4). Zero means the epoch's base table.
+    // The seat table version the signers' seats were counted under.
+    // Zero means the epoch's base table.
     uint64 seat_table_version = 8;
 }
 

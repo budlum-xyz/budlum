@@ -1,4 +1,4 @@
-//! Source-transaction and receipt proofs for EVM deployment authority (8.12.2 item 2).
+//! Source-transaction and receipt proofs for EVM deployment authority.
 //!
 //! Proves both the deployment transaction (`transactionsRoot`) and its receipt
 //! (`receiptsRoot`), recovering the deployer from the signed transaction and

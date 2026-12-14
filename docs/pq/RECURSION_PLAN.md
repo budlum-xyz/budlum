@@ -6,7 +6,7 @@ test of each step. No claim in `docs/pq/CLAIMS.md` depends on it.
 
 ## Why recursion
 
-PUL-Full (section 6.1 of) proves the post-quantum half of every
+PUL-Full proves the post-quantum half of every
 signature in a finality window. One proof per window is already smaller than
 the raw witnesses for large windows, but the saving that matters is one proof
 per many windows (a handoff period of 86,400 blocks is 8,640 windows). That

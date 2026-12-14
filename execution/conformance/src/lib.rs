@@ -1,5 +1,5 @@
 //! UEL conformance suite runner, gas calibration verifier, and cross-architecture
-//! deterministic `execution_root` harness (Sections 8.9, 8.13, 8.15, 8.16).
+//! deterministic `execution_root` harness.
 
 #![forbid(unsafe_code)]
 
@@ -22,13 +22,13 @@ use budlum_uel_abi::{
 };
 use sha2::{Digest as _, Sha256};
 
-/// Testnet block gas ceiling in BGU (`Section 8.9` item 2).
+/// Testnet block gas ceiling in BGU.
 pub const BLOCK_GAS_LIMIT_BGU: u64 = 60_000_000;
 
-/// Calibration target for `--release` runs (`Section 8.9` item 4: `1 BGU <= 16 ns`).
+/// Calibration target for `--release` runs (`1 BGU <= 16 ns`).
 pub const MAX_NS_PER_BGU_RELEASE: u128 = 16;
 
-/// Canonical initial conversion rates (`Section 8.9` item 3) in BGU per native gas unit.
+/// Canonical initial conversion rates in BGU per native gas unit.
 pub const INITIAL_BGU_RATES: [(EeId, u64); 5] = [
     (EeId::BUDZERO, 1),
     (EeId::EVM, 1),
@@ -610,7 +610,7 @@ mod tests {
         };
         assert!(worker.validate_deploy(&good_wasm).is_ok());
 
-        // Floating-point Wasm module must be deterministically refused (Section 8.15).
+        // Floating-point Wasm module must be deterministically refused.
         let Ok(float_wasm) = wat::parse_str(
             r#"(module
                 (memory (export "memory") 1)
@@ -623,7 +623,7 @@ mod tests {
         };
         assert!(worker.validate_deploy(&float_wasm).is_err());
 
-        // IBC export must be deterministically refused (Section 8.15).
+        // IBC export must be deterministically refused.
         let Ok(ibc_wasm) = wat::parse_str(
             r#"(module
                 (memory (export "memory") 1)
@@ -653,7 +653,7 @@ mod tests {
         let Ok(caller) = EeIdentity::new(EeId::SVM, vec![0x01; 32]) else {
             panic!("caller");
         };
-        // Solana Vote and Stake programs must be deterministically refused (Section 8.15).
+        // Solana Vote and Stake programs must be deterministically refused.
         for forbidden in [VOTE_PROGRAM_ID, STAKE_PROGRAM_ID] {
             let Ok(target) = EeIdentity::new(EeId::SVM, forbidden.to_vec()) else {
                 panic!("target");
@@ -868,7 +868,7 @@ mod tests {
         println!("UEL_CALIBRATION_P95_NS_PER_BGU={p95}");
 
         // In optimized `--release` builds (nightly calibration gate), enforce the exact
-        // Section 8.9 item 4 bound (`1 BGU <= 16 ns`); in unoptimized debug builds, allow
+        // calibration bound (`1 BGU <= 16 ns`); in unoptimized debug builds, allow
         // debug-codegen headroom while verifying boundedness.
         let bound = if cfg!(debug_assertions) {
             500

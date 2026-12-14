@@ -776,7 +776,7 @@ fn liveness_counter_resets_on_participation() {
 
 #[test]
 fn liveness_absence_never_cuts_stake() {
-    // V-4 / liveness tracking: whatever the old liveness ratio was configured to, absence
+    // Liveness tracking: whatever the old liveness ratio was configured to, absence
     // suspends and leaves the stake exactly where it was.
     let mut bc = fresh_chain();
     set_legacy_liveness_flag(&mut bc);

@@ -1,4 +1,4 @@
-//! Object replacement (section 6.14): a second representation of the same
+//! Object replacement: a second representation of the same
 //! content.
 //!
 //! The content id never changes. The references move at the proposal, the old

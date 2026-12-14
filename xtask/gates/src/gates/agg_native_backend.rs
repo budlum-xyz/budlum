@@ -6,9 +6,8 @@
 //! of the objects themselves. It exists so the claim layer can run before the
 //! STARK backend does. It saves no bytes, and nothing in its proof binds the
 //! aggregator of a segment, so a node that accepted it on a real network
-//! would let a block producer redirect aggregator fees. The aggregation
-//! directive (section 11, build test) asks that a production profile carry
-//! no native backend.
+//! would let a block producer redirect aggregator fees. A production profile
+//! must carry no native backend.
 //!
 //! The backend is compiled under `cfg(any(test, feature =
 //! "agg-native-backend"))`. That holds only while three things stay true, and

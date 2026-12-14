@@ -9,7 +9,7 @@ groups:
   - name: budlum-consensus
     rules:
       - alert: BudlumFinalityRecoveryThreshold
-        # Section 7.7: eight checkpoint intervals without finality is the
+        # Eight checkpoint intervals without finality is the
         # recovery threshold. The node uses the chain-specific interval.
         expr: budlum_finality_stalled > 0
         for: 1m

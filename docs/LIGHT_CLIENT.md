@@ -1,8 +1,8 @@
 # Light client trust model
 
 This document states what a Budlum light client trusts, what it verifies,
-and what it costs a phone to verify it. It answers the second half of (the undocumented trust model); the certificate format that sets the
-sizes below is the implementation track's. Every behaviour named here is in
+and what it costs a phone to verify it. The certificate format sets the
+sizes below. Every behaviour named here is in
 `src/light_client/mod.rs` unless the section says it is planned.
 
 ## The one thing a light client trusts
@@ -17,8 +17,8 @@ A light client starts from a single trust anchor, `TrustedCheckpoint`:
 
 The anchor is not fetched from the network. It arrives out of band, and a
 release of the mobile application embeds one: that is the weak-subjectivity
-checkpoint of the implementation track job 3 and the mitigation of risk R-27 (a long-range
-attack that leads a client to a forged chain). `LightClient::new` refuses an
+checkpoint and the mitigation of the risk of a long-range
+attack that leads a client to a forged chain. `LightClient::new` refuses an
 anchor whose hashes are not canonical, because a malformed anchor would
 poison every later verification.
 
@@ -116,7 +116,7 @@ locks once an hour at most. It does not need to verify every checkpoint.
  signed a header, not that the block's data can be fetched.
 - It does not discover the anchor. If the embedded checkpoint is too old to
  link to the chain the client sees, the client warns and the response is to
- update the checkpoint (R-27); it does not pick a chain by itself.
+ update the checkpoint; it does not pick a chain by itself.
 
 ## Clients without a node: wallet and phone
 

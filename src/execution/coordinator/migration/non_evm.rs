@@ -1,8 +1,8 @@
-//! Non-EVM verified state migrations (`8.12.3`: WASM ICS-23, SVM account proof, Move resource proof).
+//! Non-EVM verified state migrations (WASM ICS-23, SVM account proof, Move resource proof).
 //!
 //! Each door verifies finalized source-state inclusion and source-chain deployer/authority
 //! cryptography, enforces unoccupied target + alias disjointness, leaves native gas balances
-//! at zero (`N-5`), charges [`MigrationFeeSchedule`] before mutating state (`G-4`), and
+//! at zero, charges [`MigrationFeeSchedule`] before mutating state, and
 //! installs state directly into the target execution namespace (`ee/wasm/*`, `ee/svm/account`,
 //! `ee/move/state`).
 //!
@@ -748,7 +748,7 @@ pub(crate) fn apply_svm_migration(
     };
     let fee = quote_migration_fee(usage, fee_schedule)?;
     let acc = SvmAccountData {
-        // Native lamports never migrate across chains (`N-5`).
+        // Native lamports never migrate across chains.
         lamports: 0,
         owner: req.owner,
         executable: req.executable,

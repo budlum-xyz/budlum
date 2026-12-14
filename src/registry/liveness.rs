@@ -1,11 +1,11 @@
 //! Consensus liveness (downtime) tracking and suspension.
 //!
-//! Section 7.8 (V-4): absence is **never slashed**.
+//! Absence is **never slashed**.
 //! This tracker counts, per validator, the *consecutive* epochs without the
 //! expected consensus participation, and when the count crosses
 //! [`RegistryParams::liveness_max_missed_epochs`] the validator is
 //! **suspended**: it takes no new duty and its stake is untouched. Only
-//! proven double-signing and proven bad repair slash (section 11.7).
+//! proven double-signing and proven bad repair slash.
 //! `ResumeValidator` lifts a suspension one epoch later.
 //!
 //! ## Counting semantics (consecutive, not cumulative)
@@ -19,7 +19,7 @@ use crate::registry::params::RegistryParams;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Non-slashing suspension emitted when a validator exceeds its absence window (V-4).
+/// Non-slashing suspension emitted when a validator exceeds its absence window.
 /// Convenience: exposed for epoch-close suspension handling.
 ///
 /// Offline validators are suspended (no new duties, seat eligibility suspended),
@@ -122,7 +122,7 @@ impl LivenessTracker {
     /// * `params` - governs the threshold.
     ///
     /// Returns every validator whose consecutive-miss count reached the
-    /// threshold this epoch and that was not already suspended (V-4: absence
+    /// threshold this epoch and that was not already suspended (absence
     /// suspends, it never produces a slashing report).
     pub fn record_epoch<F>(
         &mut self,
@@ -173,7 +173,7 @@ impl LivenessTracker {
         suspended_now
     }
 
-    /// Record one epoch's participation under invariant V-4:
+    /// Record one epoch's participation; absence suspends and never slashes:
     /// crossing `threshold` consecutive missed epochs emits a [`SuspensionNotice`]
     /// with `stake_slashed_atoms == 0` instead of a slashing report.
     pub fn record_suspension_epoch<F>(
@@ -327,7 +327,7 @@ mod tests {
         assert_ne!(c.root(), resume_requested.root());
     }
 
-    /// V-4: crossing the threshold suspends the validator; no slashing
+    /// Crossing the threshold suspends the validator; no slashing
     /// report is ever produced for absence.
     #[test]
     fn triggers_after_threshold_consecutive_misses() {

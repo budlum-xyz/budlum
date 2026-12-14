@@ -19,7 +19,7 @@
 //!    In the `PoA` domain **right now**"*, accounting for both status **and**
 //!    Expiry.
 //!
-//! ## Isolation (no change to the master-context invariant)
+//! ## Isolation (no change to the isolation invariant)
 //! This module introduces **no stake path** and **no cross-talk** with the
 //! Permissionless registry. It composes exclusively with
 //! [`PoaMembershipRegistry`], which is a disjoint data structure from
@@ -767,7 +767,7 @@ pub enum PoAOnboardingTx {
         member: Address,
         reason: String,
     },
-    /// Admin refreshes an active member's dossier ( writes it).
+    /// Admin refreshes an active member's dossier.
     RenewKyc {
         domain: DomainId,
         member: Address,

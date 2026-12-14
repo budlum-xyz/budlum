@@ -5,8 +5,8 @@
 //! 1. `src/bud/fees.rs` distributes Custody Endowment payouts per epoch
 //!    proportional to audited symbol bytes and validator presence (`presence_ppm`),
 //!    and routes missed-audit / declined-share forfeitures to `reward_pool_account()`.
-//! 2. `src/bud/` never calls `try_mint_balance` (G-3: fixed supply) and
-//!    never slashes validator stake on missed custody audits (V-4: missing an
+//! 2. `src/bud/` never calls `try_mint_balance` (fixed supply) and
+//!    never slashes validator stake on missed custody audits (missing an
 //!    audit withholds reward and eventually marks the share lost, never slashes).
 //! 3. `src/tokenomics/mod.rs` defines the 40% / 50% / 10% Network Security Pool
 //!    shares (`CONSENSUS_REWARD_SHARE_BPS = 4_000`, `STORAGE_REWARD_SHARE_BPS = 5_000`,
@@ -125,13 +125,13 @@ pub fn run(root: &Path) -> Result<String, String> {
         let prod = strip_line_comments(strip_cfg_test(raw));
         if prod.contains("try_mint_balance") {
             problems.push(format!(
-                "`src/bud/{name}` calls `try_mint_balance`; custody rewards must never mint supply (G-3)."
+                "`src/bud/{name}` calls `try_mint_balance`; custody rewards must never mint supply."
             ));
         }
         for slash_tok in ["SlashingProof", "slash_validator", "slash_stake"] {
             if prod.contains(slash_tok) {
                 problems.push(format!(
-                    "`src/bud/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing (V-4)."
+                    "`src/bud/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing."
                 ));
             }
         }

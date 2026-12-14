@@ -734,7 +734,7 @@ fn the_directory_answers_get_validator_list_relays_and_list_gateways() {
         .is_null());
 }
 
-/// A signed custody acknowledgement: the duty batch item of section 7.3.
+/// A signed custody acknowledgement: a duty batch item.
 fn duty_ack(keypair: &KeyPair, nonce: u64, object: [u8; 32]) -> Transaction {
     let from = Address::from(keypair.public_key_bytes());
     let mut tx = Transaction::new_with_chain_id(
@@ -752,7 +752,7 @@ fn duty_ack(keypair: &KeyPair, nonce: u64, object: [u8; 32]) -> Transaction {
     tx
 }
 
-/// Section 7.12: one batch per validator per window, and the lane's byte
+/// One batch per validator per window, and the lane's byte
 /// ceiling.
 ///
 /// Four properties, and the third is the one that makes the limit usable: a
@@ -767,7 +767,7 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     let window = window_at(now);
 
     let mut pool = Mempool::new(MempoolConfig {
-        // A fee floor the batch must not pay: the lane is free (section 11.6)
+        // A fee floor the batch must not pay: the lane is free
         // for registered active validators.
         min_fee: 5,
         duty_block_bytes: 64 * 1024,
@@ -833,7 +833,7 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     assert_eq!(tiny.len(), 0);
 }
 
-/// Section 7.3, item 6: the duty lane fills at most 20 percent of a block, and
+/// The duty lane fills at most 20 percent of a block, and
 /// the batch past the share waits rather than disappearing.
 #[test]
 fn duty_lane_budget_is_twenty_percent() {

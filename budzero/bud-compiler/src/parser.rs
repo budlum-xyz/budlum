@@ -824,8 +824,8 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Call(format!("block::{field}"), Vec::new()))
                 } else if name == "verify_merkle_proof" {
                     // One argument: the address of the path window. The key, the
-                    // 256-bit leaf and root and the 64 siblings live in that window
-                    //; a node does not fit a register.
+                    // 256-bit leaf and root and the 64 siblings live in that window;
+                    // a node does not fit a register.
                     self.expect(Token::ParenOpen)?;
                     let path = self.parse_child(child_max)?;
                     self.expect(Token::ParenClose)?;

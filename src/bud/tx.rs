@@ -117,7 +117,7 @@ pub enum BudTx {
         lower_quota_bytes: u64,
     },
     /// Atomically replace an object with a new codec representation verified to
-    /// decode to the identical `ContentId` (`ReplaceObject`, Section 6.14).
+    /// decode to the identical `ContentId` (`ReplaceObject`).
     ReplaceObject {
         /// Existing object commitment being replaced.
         old_object: ObjectKey,

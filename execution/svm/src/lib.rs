@@ -5,7 +5,7 @@
 //! `1 CU = 1 BGU`, accounts persisted under `ee/svm/account`, native built-ins
 //! (`System`, `SPL Token`, `Token-2022`, `ATA`, `Memo`, `BPF Upgradeable Loader`,
 //! and `UniversalCall` at `SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")`), and
-//! deterministic refusal of Solana `Vote` and `Stake` programs (`Section 8.15`).
+//! deterministic refusal of Solana `Vote` and `Stake` programs.
 
 #![forbid(unsafe_code)]
 

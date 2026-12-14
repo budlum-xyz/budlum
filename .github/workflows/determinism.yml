@@ -14,7 +14,7 @@ on:
   # head), and on pushes to `main`. The fan-out budget gate
   # `ci-pull-request-fanout-is-budgeted` still pins the shared runner pool's
   # total size.
-  # Section 16.2 put this workflow on pull requests; the fan-out budget moved
+  # This workflow once ran on pull requests; the fan-out budget moved
   # that evidence to dispatched runs per evidence window and the periodic run.
   # The periodic half catches runner-image or toolchain drift with no commit in
   # front of it. It is staggered weekly because this file launches five jobs,
@@ -47,7 +47,7 @@ jobs:
     # the top of the file.
     # CI Expansion item 1: genesis reproducibility check.
     # Build twice, it must produce the same genesis hash.
-    name: Genesis Reproducibility (item 1)
+    name: Genesis Reproducibility
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -122,7 +122,7 @@ jobs:
     #     `consensus-digest-compare` job subjects the three platforms' digests to
     #     BYTE EQUALITY. On divergence it is a FAIL (the requirement:
     #     "is the consensus output byte for byte identical").
-    name: Cross-Platform Digest (${{ matrix.os }}) (item 2)
+    name: Cross-Platform Digest (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:

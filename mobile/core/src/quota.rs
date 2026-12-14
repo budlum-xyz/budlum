@@ -1,4 +1,4 @@
-//! Custody quota and the free-space floor (section 7.9.5).
+//! Custody quota and the free-space floor.
 
 /// One gibibyte.
 pub const GIB: u64 = 1024 * 1024 * 1024;
@@ -6,9 +6,9 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const QUOTA_MIN_BYTES: u64 = GIB;
 /// Largest user quota.
 pub const QUOTA_MAX_BYTES: u64 = 64 * GIB;
-/// Default user quota (section 7.9.4).
+/// Default user quota.
 pub const QUOTA_DEFAULT_BYTES: u64 = 4 * GIB;
-/// Free-space floor: 2 GB (decimal), section 7.9.5 and R-34.
+/// Free-space floor: 2 GB (decimal).
 pub const FREE_SPACE_FLOOR_BYTES: u64 = 2_000_000_000;
 
 /// Whether `stored` plus `incoming` fits in `quota`.

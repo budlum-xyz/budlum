@@ -1,4 +1,4 @@
-//! Canonical AI registry and state tracking (section 1).
+//! Canonical AI registry and state tracking.
 //!
 //! Tracks active models, pending inference requests, accumulated verifier attestations,
 //! And finalized consensus outcomes. Provides deterministic `state_root` calculation.

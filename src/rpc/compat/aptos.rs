@@ -33,7 +33,7 @@ use std::time::Duration;
 #[cfg(test)]
 mod tests;
 
-/// HTTP verbs in the directive's Aptos REST subset.
+/// HTTP verbs in the Aptos REST subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Verb {
     Get,
@@ -112,7 +112,7 @@ const fn refused(
     }
 }
 
-/// Section 8.11.4, verbatim and in its order.
+/// The Aptos REST subset, in its canonical order.
 const ENDPOINTS: &[Endpoint] = &[
     read(Verb::Get, "/v1"),
     read(Verb::Get, "/v1/-/healthy"),
@@ -775,7 +775,7 @@ const fn route(pattern: &'static str, effect: CompatEffect) -> CompatMethodClass
     CompatMethodClass::new(pattern, CompatListener::Public, effect)
 }
 
-/// Complete Aptos `/v1` REST route table (section 8.11.4, all 18 routes).
+/// Complete Aptos `/v1` REST route table (all 18 routes).
 pub const APTOS_REST_ROUTES: &[CompatMethodClass] = &[
     route("GET /v1", CompatEffect::Read),
     route("GET /v1/-/healthy", CompatEffect::Read),

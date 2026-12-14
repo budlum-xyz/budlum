@@ -4,7 +4,7 @@ Budlum executes unmodified contracts from multiple virtual-machine ecosystems
 against one post-quantum consensus ledger and one sparse-Merkle state root <!-- claim:S-I0 -->
 (`execution_root`).
 
-## 1. Out-of-Process Worker Isolation 
+## 1. Out-of-Process Worker Isolation
 
 The validating node (`budlum-core`) compiles with `[profile.release] panic = "abort"`.
 Running guest virtual machines inside the node process would allow a single
@@ -29,7 +29,7 @@ by the `ee-workers-build-with-unwind` CI gate) and supervised by
  restarted, and the block is retried up to `3` times (`MAX_BLOCK_WORKER_ATTEMPTS`).
  After three consecutive transport failures the node halts fail-closed.
 
-## 2. Coordinator State Access and Block Read Cache 
+## 2. Coordinator State Access and Block Read Cache
 
 Workers hold zero persistent state. Every storage read and write passes through
 `HostRead` / `HostApi` into `src/execution/coordinator/overlay.rs`:
@@ -44,7 +44,7 @@ Workers hold zero persistent state. Every storage read and write passes through
  sub-100 microseconds for uncached keys and sub-microsecond on `BlockReadCache`
  hits.
 
-## 3. Unified Account, Alias, and BUD Unit Model 
+## 3. Unified Account, Alias, and BUD Unit Model
 
 All environments share the single Budlum BUD supply:
 
@@ -67,7 +67,7 @@ All environments share the single Budlum BUD supply:
  base fee routed to `reward_pool`, `100%` of priority tip routed to the block
  proposer.
 
-## 5. Sparse-Merkle State Commitment (`execution_root`) and Stateful Contracts 
+## 5. Sparse-Merkle State Commitment (`execution_root`) and Stateful Contracts
 
 Twelve canonical namespaces (`ee/evm/{account,code,storage}`,
 `ee/wasm/{code,contract,store}`, `ee/svm/account`, `ee/move/state`,
@@ -78,7 +78,7 @@ deploys persistent BudZero programs to deterministic contract addresses and
 persists contract storage across transactions without running validator-side
 STARK proving on every call.
 
-## 6. EVM Execution Environment and Foreign Envelope (`the implementation track`)
+## 6. EVM Execution Environment and Foreign Envelope
 
 - Pinned EVM engine: `revm = "=43.0.3"` (`budlum-ee-evm` worker in `execution/evm/`).
 - Supported EVM hardfork: **`Osaka`** (`SpecId::OSAKA`, the latest stable hardfork
@@ -86,7 +86,7 @@ STARK proving on every call.
 - Chain ID: `45261` (`EIP-155`). Accepted transaction types: Type `0` (EIP-155
  replay-protected only), Type `1` (`EIP-2930`), Type `2` (`EIP-1559`), and Type `4`
  (`EIP-7702`). Type `3` (`EIP-4844` blob transactions) is deterministically refused.
-- Classical-signature custody boundary (`K-3`): `Foreign::Ethereum`
+- Classical-signature custody boundary: `Foreign::Ethereum`
  accounts carry `QuantumClass::Classical` and can move only their own foreign
  account holdings; they cannot debit any `QuantumClass::PostQuantum` native
  account. A dual-signed `Adopt` operation (`BDLM_FOREIGN_ADOPT_V1`) sweeps
@@ -95,20 +95,20 @@ STARK proving on every call.
 - Universal Call precompile skeleton: `0x000000000000000000000000000000000000B001`
  (`contracts/uel/BudlumUniversal.sol`).
 
-## 7. Ethereum JSON-RPC Compatibility Gateway (`the implementation track`)
+## 7. Ethereum JSON-RPC Compatibility Gateway
 
 - Public HTTP and WebSocket listener: `127.0.0.1:18547` (`src/rpc/compat/ethereum/`,
  configured under `[compat.ethereum]` in `config/*.toml`).
 - Method classification table: `src/rpc/compat/ethereum/method_class.rs`
  (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are served
  exclusively on the loopback operator listener (`127.0.0.1:18557`).
-- Block `stateRoot` semantics (`Section 8.10` items 5 and 6): the `stateRoot` field
+- Block `stateRoot` semantics: the `stateRoot` field
  returned by `eth_getBlockByNumber`, `eth_getBlockByHash`, and `newHeads` is
  Budlum's sparse-Merkle `execution_root` (`BDLM_UEL_ROOT_V1`), **not** an Ethereum
  hexary Patricia MPT root. Consequently, `eth_getProof` deterministically returns
  JSON-RPC `-32601` (`Method not found`) and directs callers to `bud_getExecutionProof`.
 
-## 8. WASM (CosmWasm ABI) and Cosmos Compatibility Gateway (`the implementation track`)
+## 8. WASM (CosmWasm ABI) and Cosmos Compatibility Gateway
 
 - Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.2"`),
  floating-point instructions forbidden (`floats(false)`), 64 MiB linear-memory limit,
@@ -118,7 +118,7 @@ STARK proving on every call.
 - Gateways (`src/rpc/compat/cosmos/`): CometBFT JSON-RPC on `127.0.0.1:18550` and
  Cosmos LCD REST on `127.0.0.1:18551` (`[compat.cosmos]`).
 
-## 9. Universal Call and Universal Asset Registry (`the implementation track`)
+## 9. Universal Call and Universal Asset Registry
 
 - Synchronous cross-VM calls (`src/execution/coordinator/universal_call.rs`):
  max cross-EE depth `8`, Phase-1 `ReentrancyForbidden`, `is_static` write prohibition,
@@ -129,15 +129,15 @@ STARK proving on every call.
  namespace, `RegisterAsset`, `CreatePointer`, and stateless CW20/ERC-20 & CW721/ERC-721
  pointers whose balances and allowances live exclusively in the home environment.
 
-## 10. SVM Execution Environment (`the implementation track`)
+## 10. SVM Execution Environment
 
 - Out-of-process worker: `budlum-ee-svm` (`execution/svm/`, `solana-sbpf = "=0.10.0"`
  with `default-features = false` so JIT is disabled at compile time).
 - Built-in programs: System, SPL Token, Token-2022, Associated Token Account, Memo,
  BPF Upgradeable Loader, and Universal Call (`SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")`).
- Solana `Vote` and `Stake` programs are deterministically refused (`Section 8.15`).
+ Solana `Vote` and `Stake` programs are deterministically refused.
 
-## 11. Move (Aptos) Execution Environment and Foreign Envelope (`the implementation track`)
+## 11. Move (Aptos) Execution Environment and Foreign Envelope
 
 - Out-of-process worker: `budlum-ee-move` (`execution/move/`, `EeId::MOVE = 0x04`,
  `BLOCK_STM_ENABLED = false`, `1 Aptos gas unit = 100 BGU`, `1 octa = 10^10 attoBUD`),
@@ -150,7 +150,7 @@ STARK proving on every call.
  `SingleKey` (`Ed25519` / `Secp256k1Ecdsa`) authenticators while refusing OIDC keyless
  accounts, expired timestamps, and sequence-number replays (`uel_foreign_tx_replay_refused_aptos`).
 
-## 12. Conformance, Gas Calibration, and Cross-Architecture Determinism (`the implementation track`)
+## 12. Conformance, Gas Calibration, and Cross-Architecture Determinism
 
 - Conformance runner: `budlum-ee-conformance` (`execution/conformance/`), exercising
  `uel_conformance_{budzero,evm,wasm,svm,move}`, `uel_gas_calibration_bound`
@@ -170,10 +170,10 @@ STARK proving on every call.
  (`svm_pointer_holds_no_balance`, `move_pointer_holds_no_balance`,
  `pointer_allowance_lives_at_home`).
 - Cross-environment reentrancy prohibition
- (`Section 8.7.3` item 6) remains enforced (`ReentrancyForbidden`,
+ remains enforced (`ReentrancyForbidden`,
  `uel_reentrancy_forbidden`).
 
-## 14. Deterministic Access-Set Parallel Block Execution (`the implementation track`)
+## 14. Deterministic Access-Set Parallel Block Execution
 
 - Height-gated (`ParallelSchedulerPolicy` in `src/execution/coordinator/scheduler/`):
  closed at public-testnet launch (`parallel_scheduler_is_closed_on_testnet`).
@@ -187,7 +187,7 @@ STARK proving on every call.
  `conformance-nightly.yml` alongside `parallel_schedule_equals_sequential_root` and
  `parallel_scheduler_is_deterministic_across_arch`.
 
-## 15. Move (Sui Dialect) Execution Environment (`the implementation track`, `EeId::MOVE_SUI = 0x05`)
+## 15. Move (Sui Dialect) Execution Environment (`EeId::MOVE_SUI = 0x05`)
 
 - Standalone out-of-process worker `budlum-ee-move-sui` (`execution/move-sui/`,
  `panic = "unwind"`, pinned upstream `MystenLabs/sui` reference
@@ -200,7 +200,7 @@ STARK proving on every call.
  activation-height fixtures preserve conformance coverage without opening the
  default worker, envelope, or RPC policy.
 
-## 16. Cairo (Starknet) Execution Environment (`the implementation track`, `EeId::CAIRO = 0x06`)
+## 16. Cairo (Starknet) Execution Environment (`EeId::CAIRO = 0x06`)
 
 - Standalone out-of-process worker `budlum-ee-cairo` (`execution/cairo/`,
  `panic = "unwind"`, audited engine licenses `lambdaclass/cairo-vm` `Apache-2.0`
@@ -212,7 +212,7 @@ STARK proving on every call.
  `starknet_rpc_is_closed_on_testnet`). Explicit activation-height fixtures run
  conformance without opening the default worker or RPC policy.
 
-## 17. Expansion Catalog Workers (`the implementation track`, `0x07`..`0x0B`)
+## 17. Expansion Catalog Workers (`0x07`..`0x0B`)
 
 - `0x07` NEAR WASM, `0x08` PolkaVM, `0x09` TVM, `0x0A` UTXO Script, and
  `0x0B` Plutus remain closed at public-testnet launch. The launch verdicts are

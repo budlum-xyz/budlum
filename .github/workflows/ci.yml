@@ -2644,7 +2644,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports
-      # Section 11.5 prices storage in **physical** bytes. The two numbers that
+      # Storage is priced in **physical** bytes. The two numbers that
       # are easy to mistake for it are the content length the uploader started
       # from and the symbol count the fountain produced. Pricing either one
       # charges for bytes nobody holds, or prices the same object differently

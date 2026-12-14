@@ -587,7 +587,7 @@ fn require_directive_absent(root: &Path) -> Result<(), String> {
     let directive = root.join("THE_BUDLUM_DIREKTIF.md");
     match fs::symlink_metadata(&directive) {
         Ok(_) => Err(String::from(
-            "THE_BUDLUM_DIREKTIF.md is a binding source, but section 0.1.5 requires it to stay outside the repository",
+            "THE_BUDLUM_DIREKTIF.md is an external planning input and must stay outside the repository",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(

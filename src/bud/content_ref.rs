@@ -1,4 +1,4 @@
-//! Permanent B.U.D. content reference (`ContentRef`,  item 7).
+//! Permanent B.U.D. content reference (`ContentRef`).
 //!
 //! exposed for BNS, `SocialFi`, `DataMarket`, `EducationDomain`, and gateway callers.
 //!
