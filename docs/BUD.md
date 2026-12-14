@@ -240,10 +240,11 @@ set the chain does not run.
 - **The duty worker.** A Full node with a duty key does all of the above by
  itself. Once per block it reads its duties from the chain (open audits it
  must answer, reclaim challenges, unacknowledged shares it holds whole in its
- store) and sends at most one duty transaction, signed with the validator
- account's wallet key, free on the duty lane and cut to the lane's share of
- a block. It waits for that transaction to be included, or 20 blocks, before
- it sends the next one. The key is set in the node's configuration:
+ store) and sends at most one duty transaction, signed with the validator's
+ account key, free on the duty lane and cut to the lane's share of a block.
+ It waits for that transaction to be included, or 20 blocks, before it sends
+ the next one. A validator started with `--validator-key-file` signs with
+ that key; a wallet key set in the node's configuration is used instead:
 
  ```toml
  [custody]
@@ -260,7 +261,7 @@ set the chain does not run.
  and pushes the fresh range with its proofs to the new holder over
  `/budlum/bud/custody/1`. A repairer that cannot decode sends nothing and
  counts it in `budlum_bud_repair_undecodable_total`; the duty then moves on.
- Without a key the node logs that it does no custody duty and runs on; its
+ Without either key the node logs that it does no custody duty and runs on; its
  shares are then lost and renewed elsewhere. Mainnet refuses a signing key on
  disk, so there the worker does not start and says so. The worker writes
  `budlum_bud_duty_acks_total`, `budlum_bud_duty_proofs_total`,

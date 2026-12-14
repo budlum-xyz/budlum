@@ -1532,7 +1532,8 @@ async fn async_main() {
     // producer candidate is a validator action whatever the role string says,
     // so the check here is on the network alone.
     let mainnet = config.network == budlum_core::core::chain_config::Network::Mainnet;
-    let validator_keys_address: Option<Address> = (!mainnet
+    // The account key of the loaded validator also signs its custody duty.
+    let validator_sig_key: Option<budlum_core::crypto::primitives::KeyPair> = (!mainnet
         && consensus_type == ConsensusType::PoS)
         .then_some(config.validator_key_file.clone())
         .flatten()
@@ -1545,11 +1546,12 @@ async fn async_main() {
                 })
                 .ok()
         })
-        .map(|keys| {
-            let addr = Address::from(keys.sig_key.public_key_bytes());
-            println!("Auto-bootstrapping validator: {addr}");
-            addr
-        });
+        .map(|keys| keys.sig_key);
+    let validator_keys_address: Option<Address> = validator_sig_key.as_ref().map(|key| {
+        let addr = Address::from(key.public_key_bytes());
+        println!("Auto-bootstrapping validator: {addr}");
+        addr
+    });
 
     if consensus_type == ConsensusType::PoA {
         if !poa_validators.is_empty() {
@@ -2241,8 +2243,9 @@ async fn async_main() {
     }
 
     // The custody duty worker: acknowledgements, audit answers and repairs,
-    // one duty transaction per block, signed with the validator account's
-    // wallet key. Without a key the node does no custody duty and says so.
+    // one duty transaction per block, signed with the validator's account
+    // key, or with the wallet key `[custody] duty_key_file` names. Without
+    // either the node does no custody duty and says so.
     match budlum_core::network::custody_duty::duty_setup(
         config.network,
         &budlum_core::network::custody_duty::CustodySettings {
@@ -2250,6 +2253,7 @@ async fn async_main() {
             duty_password_file: config.custody_duty_password_file.clone(),
             enabled: config.custody_enabled,
         },
+        validator_sig_key,
     ) {
         budlum_core::network::custody_duty::DutySetup::Off(reason) => {
             tracing::warn!("{reason}");

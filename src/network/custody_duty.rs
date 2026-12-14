@@ -6,10 +6,12 @@
 //! ([`repair`]); one it cannot decode is counted and left for the next
 //! repairer.
 //!
-//! The worker runs only with a duty key. A node without one says so once at
-//! startup and does no duty; nothing else about the node changes. On the
-//! main network a key on disk is refused by the same rule that refuses a
-//! validator key on disk, and the worker does not start.
+//! The worker signs with the validator's account key, the one its
+//! `--validator-key-file` holds, or with the wallet key `[custody]
+//! duty_key_file` names. A node with neither says so once at startup and
+//! does no duty; nothing else about the node changes. On the main network a
+//! key on disk is refused by the same rule that refuses a validator key on
+//! disk, and the worker does not start.
 
 use crate::bud::duty::{rebuild_renewal, DutyStep, DutyTask, DutyWorker, RepairJob};
 use crate::bud::registry::ObjectKey;
@@ -22,6 +24,7 @@ use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::metrics::Metrics;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::crypto::primitives::KeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest, BudSymbolsRequest};
 use crate::network::node::NodeClient;
 use crate::network::protocol::NetworkMessage;
@@ -40,12 +43,46 @@ pub struct CustodySettings {
     pub enabled: Option<bool>,
 }
 
+/// The key a duty transaction is signed with.
+pub enum DutySigner {
+    /// The validator's account key (`--validator-key-file`).
+    Validator(KeyPair),
+    /// A wallet key (`[custody] duty_key_file`).
+    Wallet(Box<SigningKey>),
+}
+
+impl DutySigner {
+    /// The account the duty transactions are sent from.
+    #[must_use]
+    pub fn address(&self) -> Address {
+        match self {
+            Self::Validator(key) => Address::from(key.public_key_bytes()),
+            Self::Wallet(key) => key.address(),
+        }
+    }
+
+    /// Sign `tx`, sent from [`Self::address`].
+    ///
+    /// # Errors
+    ///
+    /// The wallet key's signing error.
+    pub fn sign(&self, tx: &mut Transaction) -> Result<(), String> {
+        match self {
+            Self::Validator(key) => {
+                tx.sign(key);
+                Ok(())
+            }
+            Self::Wallet(key) => key.sign(tx).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 /// Whether the worker runs, and why not.
 pub enum DutySetup {
     /// No duty: the reason, written to the log once.
     Off(String),
     /// The key the worker signs with.
-    On(Box<SigningKey>),
+    On(Box<DutySigner>),
 }
 
 impl std::fmt::Debug for DutySetup {
@@ -57,14 +94,24 @@ impl std::fmt::Debug for DutySetup {
     }
 }
 
-/// Decide whether the duty worker runs on `network` with `settings`, and
-/// open its key.
+/// Decide whether the duty worker runs on `network` with `settings` and
+/// the validator account key the node loaded, and open its key. A wallet
+/// key named in `settings` is preferred to the validator's.
 #[must_use]
-pub fn duty_setup(network: Network, settings: &CustodySettings) -> DutySetup {
+pub fn duty_setup(
+    network: Network,
+    settings: &CustodySettings,
+    validator: Option<KeyPair>,
+) -> DutySetup {
     if settings.enabled == Some(false) {
         return DutySetup::Off(String::from(
             "custody duty is off ([custody] enabled = false): this node acknowledges no share \
              and answers no audit",
+        ));
+    }
+    if network == Network::Mainnet {
+        return DutySetup::Off(String::from(
+            "mainnet refuses a signing key on disk; the custody duty worker does not start",
         ));
     }
     let Some(key_file) = settings
@@ -72,16 +119,15 @@ pub fn duty_setup(network: Network, settings: &CustodySettings) -> DutySetup {
         .as_deref()
         .filter(|path| !path.is_empty())
     else {
-        return DutySetup::Off(String::from(
-            "no custody duty key ([custody] duty_key_file): this node acknowledges no share \
-             and answers no audit, and its shares are renewed elsewhere once lost",
-        ));
+        return match validator {
+            Some(key) => DutySetup::On(Box::new(DutySigner::Validator(key))),
+            None => DutySetup::Off(String::from(
+                "no custody duty key (a validator key or [custody] duty_key_file): this node \
+                 acknowledges no share and answers no audit, and its shares are renewed \
+                 elsewhere once lost",
+            )),
+        };
     };
-    if network == Network::Mainnet {
-        return DutySetup::Off(String::from(
-            "mainnet refuses a signing key on disk; the custody duty worker does not start",
-        ));
-    }
     match crate::wallet::open_key_file(
         std::path::Path::new(key_file),
         settings
@@ -89,7 +135,7 @@ pub fn duty_setup(network: Network, settings: &CustodySettings) -> DutySetup {
             .as_deref()
             .map(std::path::Path::new),
     ) {
-        Ok(key) => DutySetup::On(Box::new(key)),
+        Ok(key) => DutySetup::On(Box::new(DutySigner::Wallet(Box::new(key)))),
         Err(e) => DutySetup::Off(format!(
             "the custody duty key {key_file} does not open ({e}); the worker does not start"
         )),
@@ -238,7 +284,7 @@ const fn counted(task: &DutyTask) -> (u64, u64) {
 pub async fn run(
     chain: ChainHandle,
     client: NodeClient,
-    key: Box<SigningKey>,
+    key: Box<DutySigner>,
     metrics: Arc<Metrics>,
     slot_ms: u64,
 ) {
@@ -345,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_node_without_a_duty_key_does_no_duty_and_says_so() {
-        let none = duty_setup(Network::Testnet, &CustodySettings::default());
+        let none = duty_setup(Network::Testnet, &CustodySettings::default(), None);
         let DutySetup::Off(reason) = none else {
             panic!("no key, no worker");
         };
@@ -357,6 +403,7 @@ mod tests {
                 enabled: Some(false),
                 ..CustodySettings::default()
             },
+            None,
         );
         assert!(matches!(off, DutySetup::Off(ref r) if r.contains("enabled = false")));
         let missing = duty_setup(
@@ -365,6 +412,7 @@ mod tests {
                 duty_key_file: Some("/nonexistent/key.json".into()),
                 ..CustodySettings::default()
             },
+            None,
         );
         assert!(matches!(missing, DutySetup::Off(ref r) if r.contains("does not open")));
         let mainnet = duty_setup(
@@ -373,7 +421,40 @@ mod tests {
                 duty_key_file: Some("/nonexistent/key.json".into()),
                 ..CustodySettings::default()
             },
+            None,
         );
         assert!(matches!(mainnet, DutySetup::Off(ref r) if r.contains("mainnet")));
+    }
+
+    #[test]
+    fn a_validator_signs_its_duty_with_its_account_key() {
+        let key = KeyPair::generate().expect("key");
+        let address = Address::from(key.public_key_bytes());
+        let DutySetup::On(signer) =
+            duty_setup(Network::Testnet, &CustodySettings::default(), Some(key))
+        else {
+            panic!("a validator key runs the worker");
+        };
+        assert_eq!(signer.address(), address);
+        let mut tx = Transaction::new_with_chain_id(
+            address,
+            Address::zero(),
+            0,
+            0,
+            0,
+            Vec::new(),
+            Network::Testnet.chain_id().value(),
+            TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAckBatch {
+                objects: vec![[1; 32]],
+            })),
+        );
+        signer.sign(&mut tx).expect("signs");
+        assert!(tx.verify());
+        let off = duty_setup(
+            Network::Mainnet,
+            &CustodySettings::default(),
+            KeyPair::generate().ok(),
+        );
+        assert!(matches!(off, DutySetup::Off(ref r) if r.contains("mainnet")));
     }
 }
