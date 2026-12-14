@@ -16,7 +16,7 @@
 # said "verified for 1.94.0". Turning only the tag into 1.97.1 would let the digest
 # override it; the two must change together. `check-docker-toolchain-matches-pin.sh`
 # verifies on every PR that these two and rust-toolchain.toml point at the same version.
-FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
