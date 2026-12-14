@@ -287,10 +287,11 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         if (n % BITS != 0 && q.signers.length != 0) {
             if (uint8(q.signers[q.signers.length - 1]) >> (n % BITS) != 0) revert BadBitmap();
         }
-        uint256 total;
-        uint256 signed;
-        uint256 k;
-        bytes memory aggregate;
+        uint256 total = 0;
+        uint256 signed = 0;
+        uint256 k = 0;
+        bytes memory aggregate = new bytes(0);
+        // aderyn-fp-next-line(require-revert-in-loop)
         for (uint256 i = 0; i < n; i++) {
             total += laneA[i].weight;
             if (uint8(q.signers[i / BITS]) & (1 << (i % BITS)) == 0) continue;
@@ -316,12 +317,13 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         LaneBSignature[] calldata sigs
     ) internal view {
         bytes memory message = BudlumLaneSet.laneBMessage(BudlumLaneSet.subjectDigest(s));
-        uint256 total;
+        uint256 total = 0;
         for (uint256 i = 0; i < laneB.length; i++) {
             total += laneB[i].weight;
         }
-        uint256 signed;
-        uint256 next;
+        uint256 signed = 0;
+        uint256 next = 0;
+        // aderyn-fp-next-line(require-revert-in-loop)
         for (uint256 i = 0; i < sigs.length; i++) {
             uint256 m = sigs[i].member;
             if (m < next || m >= laneB.length) revert BadLaneBSignature(m);

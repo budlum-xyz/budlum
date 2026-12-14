@@ -69,6 +69,7 @@ contract BudlumGateway is IERC7786GatewaySource, BudlumOutboundEmitter {
 
     /// The hub's domain id.
     uint32 public constant HUB_DOMAIN = 0;
+    uint256 private constant SELECTOR_LEN = 4;
 
     /// The verifier that holds Budlum checkpoints on this chain.
     IBudlumFinality public immutable finality;
@@ -99,7 +100,7 @@ contract BudlumGateway is IERC7786GatewaySource, BudlumOutboundEmitter {
         returns (bytes32 sendId)
     {
         if (attributes.length != 0) {
-            revert UnsupportedAttribute(attributes[0].length >= 4 ? bytes4(attributes[0][:4]) : bytes4(0));
+            revert UnsupportedAttribute(attributes[0].length >= SELECTOR_LEN ? bytes4(attributes[0][:SELECTOR_LEN]) : bytes4(0));
         }
         // No custody: the gateway never holds value for a message.
         if (msg.value != 0) revert ValueNotCarried();
