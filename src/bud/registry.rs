@@ -461,6 +461,9 @@ pub struct StoragePlan {
     pub reference_share_ppm: u32,
     /// Seconds per epoch, which turn hours and dates into epochs.
     pub epoch_secs: u64,
+    /// The chain's size and session limits, which a client codes and
+    /// uploads within.
+    pub limits: super::limits::BudLimits,
 }
 
 /// One object.
@@ -2039,6 +2042,7 @@ impl BudRegistry {
             capacity_left_bytes: self.capacity_left(),
             reference_share_ppm: self.params.fees.reference_share_ppm,
             epoch_secs: self.params.epoch_secs,
+            limits: self.params.limits,
         })
     }
 

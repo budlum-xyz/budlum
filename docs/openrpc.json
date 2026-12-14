@@ -4715,7 +4715,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The canonical plan for `object_len` bytes over `lifetime_days` (or\n`lifetime_epochs`): layout, fault base, placement epoch and fee; with\n`delta_object_len`, the derivative quote beside it.",
+      "description": "The canonical plan for `object_len` bytes over exactly one of\n`lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to\nwhole epochs): layout, fault base, placement epoch, fee, the chain's\nobject ceiling, lifetime floor and epoch length; with\n`delta_object_len`, the derivative quote beside it.",
       "name": "bud_storagePlan",
       "paramStructure": "by-position",
       "params": [
@@ -4729,7 +4729,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The canonical plan for `object_len` bytes over `lifetime_days` (or `lifetime_epochs`): layout, fault base, placement epoch and fee; with `delta_object_len`, the derivative quote beside it.",
+      "summary": "The canonical plan for `object_len` bytes over exactly one of `lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to whole epochs): layout, fault base, placement epoch, fee, the chain's object ceiling, lifetime floor and epoch length; with `delta_object_len`, the derivative quote beside it.",
       "x-effect": "read",
       "x-listener": "public"
     },

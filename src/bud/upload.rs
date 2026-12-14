@@ -721,6 +721,34 @@ mod tests {
     }
 
     #[test]
+    fn the_upload_manager_obeys_the_chain_limits() {
+        let mut params = BudParams::TESTNET;
+        params.limits.sessions_per_account = 1;
+        params.limits.max_object_bytes = 1 << 20;
+        let mut mgr = UploadSessionManager::new(BudLimits::TESTNET);
+        mgr.set_params(&params);
+        assert_eq!(mgr.limits(), &params.limits);
+        let acc = [7u8; 32];
+        let floor = params.min_lifetime_epochs();
+        assert_eq!(
+            mgr.open_session((acc, [1; 16]), 16, Flags::LIVE, floor - 1, false, 100),
+            Err(UploadError::LifetimeTooShort { min_epochs: floor })
+        );
+        assert!(matches!(
+            mgr.open_session((acc, [1; 16]), 2 << 20, Flags::LIVE, floor, false, 100),
+            Err(UploadError::Limit(LimitError::ObjectTooLarge { .. }))
+        ));
+        assert!(mgr
+            .open_session((acc, [1; 16]), 16, Flags::LIVE, floor, false, 100)
+            .is_ok());
+        assert!(
+            mgr.open_session((acc, [2; 16]), 16, Flags::LIVE, floor, false, 100)
+                .is_err(),
+            "the chain allows one open session per account"
+        );
+    }
+
+    #[test]
     fn bud_e2e_upload_session_limits_and_closed_features_refuse() {
         let mut mgr = UploadSessionManager::new(BudLimits::default());
         let acc = [1u8; 32];

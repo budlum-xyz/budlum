@@ -455,15 +455,7 @@ impl BudRpcService {
                     .get("object_len")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `object_len`"))?;
-                let lifetime_epochs = match params.get("lifetime_days").and_then(Value::as_u64) {
-                    Some(days) => days.saturating_mul(registry.params().epochs_per_day()),
-                    None => params
-                        .get("lifetime_epochs")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| {
-                            String::from("missing `lifetime_days` or `lifetime_epochs`")
-                        })?,
-                };
+                let lifetime_epochs = requested_lifetime_epochs(params, registry.params())?;
                 let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
                 let plan = registry
                     .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
@@ -968,6 +960,53 @@ impl BudRpcService {
             other => Err(format!("unknown B.U.D. RPC method `{other}`")),
         }
     }
+}
+
+/// The fields a plan request may name its lifetime in, exactly one of them.
+const LIFETIME_FIELDS: [&str; 3] = ["lifetime_epochs", "lifetime_days", "lifetime_secs"];
+
+/// The lifetime a plan request names, in epochs. The request names exactly
+/// one of `lifetime_epochs`, `lifetime_days` or `lifetime_secs`; days and
+/// seconds are rounded up to whole epochs of this chain.
+///
+/// # Errors
+///
+/// No lifetime field, more than one, or one that is not a whole number.
+pub fn requested_lifetime_epochs(
+    params: &Value,
+    bud: &super::params::BudParams,
+) -> Result<u64, String> {
+    let named: Vec<&str> = LIFETIME_FIELDS
+        .into_iter()
+        .filter(|field| params.get(*field).is_some())
+        .collect();
+    let field = match named.as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(String::from(
+                "missing `lifetime_epochs`, `lifetime_days` or `lifetime_secs`",
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "name one lifetime, not {}",
+                named
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ))
+        }
+    };
+    let value = params
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("`{field}` must be a whole number"))?;
+    Ok(match field {
+        "lifetime_days" => bud.epochs_for(value.saturating_mul(86_400)),
+        "lifetime_secs" => bud.epochs_for(value),
+        _ => value,
+    })
 }
 
 #[cfg(test)]

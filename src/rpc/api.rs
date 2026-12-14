@@ -1479,8 +1479,10 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The canonical plan for `object_len` bytes over `lifetime_days` (or
-    /// `lifetime_epochs`): layout, fault base, placement epoch and fee; with
+    /// The canonical plan for `object_len` bytes over exactly one of
+    /// `lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to
+    /// whole epochs): layout, fault base, placement epoch, fee, the chain's
+    /// object ceiling, lifetime floor and epoch length; with
     /// `delta_object_len`, the derivative quote beside it.
     #[method(name = "bud_storagePlan")]
     async fn storage_plan(

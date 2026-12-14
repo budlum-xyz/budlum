@@ -169,7 +169,13 @@ written in seconds and turned into epochs by `BudParams::epochs_for` at the
 chain's epoch length (150 seconds on the testnet), so the same set means the
 same wall-clock time on any epoch length. The `bud-params-from-genesis` gate
 refuses a built-in parameter set or a fixed epochs-per-day number on the
-consensus paths.
+consensus paths. Every shipped genesis file (`config/*-genesis.json`) carries the
+whole set; a testnet or mainnet genesis without it is refused by
+`GenesisConfig::validate_consensus_ceremony`, and the `genesis-schema` gate
+types every field of it. Clients read the same limits from
+`bud_storagePlan` (`limits`, `min_lifetime_epochs`, `epoch_secs`) and the
+upload manager from the registry's parameters, so no client codes within a
+set the chain does not run.
 
 - **Placement by rule.** A `RegisterObject` transaction names no holder. The
  placement of a record registered in epoch `e` is drawn at epoch
@@ -861,7 +867,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetNftObject` | the record an NFT names |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
-| `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
+| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; clients code within the limits it names |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
 | `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
@@ -889,7 +895,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 
 | command | what it does |
 |---|---|
-| `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. The catalog gains the entry and the chain's pointer moves to the new version. |
 | `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
@@ -897,8 +903,8 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
-| `status <object>` | Custody, expiry and placement. |
-| `renew <object> --days N` | `RenewObject`. |
+| `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |
+| `renew <object> --days N` (or `--hours`, `--epochs`, `--until`) | `RenewObject`; the fee covers the object and every base whose paid life it extends. |
 | `delete <object>` | `DeleteObject`, and the catalog drops the entry. |
 | `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
 | `revoke <grant tag>` | `RevokeViewGrant` with the secret the Data Root rederives. |

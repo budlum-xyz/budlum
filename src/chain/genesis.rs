@@ -726,6 +726,9 @@ impl GenesisConfig {
     }
 
     /// The B.U.D. parameters of the chain, on this chain's epoch length.
+    /// A public network's genesis must name the set
+    /// ([`GenesisConfig::validate_consensus_ceremony`] refuses one that does
+    /// not); a local chain without one runs on the testnet numbers.
     #[must_use]
     pub fn bud_params(&self) -> crate::bud::params::BudParams {
         self.bud.unwrap_or_default().with_epoch_secs(
@@ -843,6 +846,12 @@ impl GenesisConfig {
         }
         // The testnet is the mainnet rehearsal: the same validator ceremony.
         if matches!(network, Network::Mainnet | Network::Testnet) {
+            if self.bud.is_none() {
+                return Err(format!(
+                    "{network} genesis names no `bud` storage set; a public network reads every \
+                     storage number from its genesis file"
+                ));
+            }
             if self.validators.len() < 4 {
                 return Err(format!(
                     "{network} genesis requires at least four ceremony validators (3f+1)"
@@ -1494,6 +1503,15 @@ fn address(byte: u8) -> Address {
 
 // === MAINNET GENESIS ===
 
+/// The storage set a network template writes into its genesis file: the
+/// public testnet numbers on the network's own epoch length. The file, not
+/// the binary, is what a node reads; the template only seeds it.
+fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
+    crate::bud::params::BudParams::TESTNET.with_epoch_secs(
+        crate::core::chain_config::epoch_seconds_for_chain_id(network.chain_id().value()),
+    )
+}
+
 /// Mainnet genesis configuration.
 ///
 /// Key characteristics:
@@ -1594,7 +1612,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Mainnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
@@ -1632,7 +1650,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Testnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
@@ -1680,7 +1698,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Devnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,

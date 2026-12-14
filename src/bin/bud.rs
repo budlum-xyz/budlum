@@ -5078,11 +5078,59 @@ fn bundle_site_payload(path: &std::path::Path) -> Result<(Vec<u8>, String), Stri
     ))
 }
 
+/// What a site upload reads from the chain's plan: the limits it codes
+/// within and the symbols every segment commits.
+struct SiteChain {
+    limits: budlum_core::bud::limits::BudLimits,
+    symbols_per_segment: u32,
+}
+
+impl SiteChain {
+    /// Ask the node's plan for `object_len` bytes over `lifetime_epochs`.
+    fn from_plan(rpc_url: &str, object_len: u64, lifetime_epochs: u64) -> Result<Self, String> {
+        let plan = rpc_call(
+            rpc_url,
+            "bud_storagePlan",
+            serde_json::json!([{
+                "object_len": object_len.max(1),
+                "lifetime_epochs": lifetime_epochs,
+            }]),
+        )?;
+        let limits = plan
+            .get("limits")
+            .cloned()
+            .ok_or("bud_storagePlan answered no `limits`: the node predates chain limits")
+            .and_then(|l| {
+                serde_json::from_value(l)
+                    .map_err(|_| "bud_storagePlan answered unreadable `limits`")
+            })?;
+        let symbols_per_segment = plan
+            .get("symbols_per_segment")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("bud_storagePlan answered no `symbols_per_segment`")?;
+        let floor = plan
+            .get("min_lifetime_epochs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        if lifetime_epochs < floor {
+            return Err(format!(
+                "--lifetime-epochs {lifetime_epochs} is below the chain's floor of {floor} epochs"
+            ));
+        }
+        Ok(Self {
+            limits,
+            symbols_per_segment,
+        })
+    }
+}
+
 fn prepare_publish_site_payloads(
     name: &str,
     payload: &[u8],
     mime: &str,
     lifetime_epochs: u64,
+    chain: &SiteChain,
 ) -> Result<
     (
         budlum_core::bud::tx::BudTx,
@@ -5094,8 +5142,7 @@ fn prepare_publish_site_payloads(
 > {
     use budlum_core::bud::content_ref::ContentRef;
     use budlum_core::bud::limits::Profile;
-    use budlum_core::bud::params::BudParams;
-    use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+    use budlum_core::bud::pipeline::prepare_public_upload;
     use budlum_core::bud::tx::BudTx;
 
     if !budlum_core::bns::BnsRegistry::is_valid_name(name) {
@@ -5106,20 +5153,16 @@ fn prepare_publish_site_payloads(
     if lifetime_epochs == 0 {
         return Err("--lifetime-epochs must be greater than zero".into());
     }
-    const SITE_PROFILE: Profile = Profile {
-        id: 0,
-        qr_version: 40,
-        symbol_size: 128,
-        fps: 10,
-        k_max: 16,
-    };
-    // Each segment commits the repair space of the chain's parameters; the
-    // custodians are drawn by rule once the record is registered.
-    let params = BudParams::default();
-    let symbols = committed_symbols(&SITE_PROFILE, &params)
-        .map_err(|e| format!("B.U.D. repair space: {e:?}"))?;
-    let prepared = prepare_public_upload(payload, &SITE_PROFILE, &params.limits, symbols)
-        .map_err(|e| format!("B.U.D. site encoding failed: {e:?}"))?;
+    // The canonical profile, within the chain's limits; each segment
+    // commits the repair space the chain's plan names, and the custodians
+    // are drawn by rule once the record is registered.
+    let prepared = prepare_public_upload(
+        payload,
+        &Profile::P0,
+        &chain.limits,
+        chain.symbols_per_segment,
+    )
+    .map_err(|e| format!("B.U.D. site encoding failed: {e:?}"))?;
     let cref = ContentRef::new(prepared.record.content_id, prepared.record.commitment, None)
         .map_err(|e| format!("invalid ContentRef: {e:?}"))?;
     let storage_tx = BudTx::RegisterObject {
@@ -5146,8 +5189,9 @@ fn run_bns_publish_site(
 ) -> Result<(), String> {
     let key = open_wallet(signer)?;
     let (payload, mime) = bundle_site_payload(path)?;
+    let chain = SiteChain::from_plan(rpc_url, payload.len() as u64, lifetime_epochs)?;
     let (storage_tx, cref, set_content_data, set_records_data) =
-        prepare_publish_site_payloads(name, &payload, &mime, lifetime_epochs)?;
+        prepare_publish_site_payloads(name, &payload, &mime, lifetime_epochs, &chain)?;
     let nonce_val = rpc_call(
         rpc_url,
         "bud_getNonce",
@@ -7105,8 +7149,14 @@ mod rpc_auth_tests {
         buy_tx.sign(&kp);
         Executor::apply_transaction_checked(&mut state, &buy_tx).unwrap();
 
-        let (storage_tx, cref, set_content_data, set_records_data) =
-            prepare_publish_site_payloads("ayaz.bud", &file_bytes, &file_mime, 100).unwrap();
+        let (storage_tx, cref, set_content_data, set_records_data) = prepare_publish_site_payloads(
+            "ayaz.bud",
+            &file_bytes,
+            &file_mime,
+            100,
+            &testnet_site(),
+        )
+        .unwrap();
 
         let mut tx1 = Transaction::new_with_chain_id(
             alice,
@@ -7248,6 +7298,19 @@ mod rpc_auth_tests {
         assert!(parse_and_verify_bns_proof_json(&forged_json, "ayaz.bud", &trusted).is_err());
     }
 
+    /// What a testnet plan hands a site upload.
+    fn testnet_site() -> SiteChain {
+        let params = budlum_core::bud::params::BudParams::TESTNET;
+        SiteChain {
+            limits: params.limits,
+            symbols_per_segment: budlum_core::bud::pipeline::committed_symbols(
+                &budlum_core::bud::limits::Profile::P0,
+                &params,
+            )
+            .unwrap(),
+        }
+    }
+
     #[test]
     fn a_site_record_names_no_custodian() {
         let (storage_tx, _, _, _) = prepare_publish_site_payloads(
@@ -7255,6 +7318,7 @@ mod rpc_auth_tests {
             b"<html>site</html>",
             "text/html; charset=utf-8",
             100,
+            &testnet_site(),
         )
         .unwrap();
         // The transaction carries the record and its lifetime, and the chain

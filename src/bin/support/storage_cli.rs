@@ -80,9 +80,8 @@ pub(super) enum StorageAction {
         /// Upload in the open: anyone reads it.
         #[arg(long)]
         public: bool,
-        /// Days paid for.
-        #[arg(long, default_value_t = 30)]
-        days: u64,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
         /// Mint a `SocialFi` NFT over the object and bind it.
         #[arg(long)]
         mint: bool,
@@ -143,9 +142,9 @@ pub(super) enum StorageAction {
         /// Where to listen. Loopback only: the face holds the wallet.
         #[arg(long, default_value = "127.0.0.1:9000")]
         listen: String,
-        /// Days paid for each uploaded object.
-        #[arg(long, default_value_t = 30)]
-        days: u64,
+        /// How long each uploaded object is paid for.
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
         /// Seconds an upload waits for its placement and transactions.
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
@@ -239,14 +238,14 @@ pub(super) enum StorageAction {
         /// Catalog name or commitment.
         target: String,
     },
-    /// Pay for more days.
+    /// Pay for more time: `--days`, `--hours`, `--epochs` or `--until`.
     Renew {
         #[command(flatten)]
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
-        #[arg(long, required = true)]
-        days: u64,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
     },
     /// Delete an object and drop it from the catalog.
     Delete {
@@ -297,8 +296,8 @@ pub(super) enum StorageAction {
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
-        #[arg(long, default_value_t = 30)]
-        days: u64,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
@@ -309,8 +308,8 @@ pub(super) enum StorageAction {
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
-        #[arg(long, default_value_t = 30)]
-        days: u64,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
@@ -386,7 +385,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             file,
             public,
-            days,
+            lifetime,
             mint,
             name,
             kind,
@@ -404,7 +403,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let dictionary = dictionary.as_deref().map(parse_key).transpose()?;
             let how = PutHow {
                 public: *public,
-                days: *days,
+                lifetime: lifetime.resolve(unix_now())?,
                 mint: *mint,
                 dictionary,
             };
@@ -429,11 +428,11 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             bucket,
             listen,
-            days,
+            lifetime,
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
-            serve_s3(&mut s, bucket, listen, *days)
+            serve_s3(&mut s, bucket, listen, lifetime)
         }
         StorageAction::Get {
             signer,
@@ -596,13 +595,15 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         StorageAction::Renew {
             signer,
             target,
-            days,
+            lifetime,
         } => {
+            if !lifetime.is_given() {
+                return Err("name the time to add: --days, --hours, --epochs or --until".into());
+            }
             let mut s = Session::open(rpc_url, signer, 600)?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
-            let plan = s.plan(1, 1)?;
-            let extra_epochs = days.saturating_mul(plan.epochs_per_day);
+            let extra_epochs = s.plan(1, lifetime.resolve(unix_now())?)?.lifetime_epochs;
             let hash = s.send_bud(BudTx::RenewObject {
                 object: t.object,
                 extra_epochs,
@@ -651,20 +652,22 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         StorageAction::Publish {
             signer,
             target,
-            days,
+            lifetime,
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
-            change_visibility(&mut s, target, *days, EntryVisibility::Public)
+            let lifetime = lifetime.resolve(unix_now())?;
+            change_visibility(&mut s, target, lifetime, EntryVisibility::Public)
         }
         StorageAction::Reseal {
             signer,
             target,
-            days,
+            lifetime,
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
-            change_visibility(&mut s, target, *days, EntryVisibility::Sealed)
+            let lifetime = lifetime.resolve(unix_now())?;
+            change_visibility(&mut s, target, lifetime, EntryVisibility::Sealed)
         }
         StorageAction::Sell {
             signer,
@@ -726,6 +729,208 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
     }
 }
 
+/// How long an upload or a renewal pays for: one of `--days`, `--hours`,
+/// `--epochs` or `--until`. Without any, an upload pays for 30 days.
+#[derive(clap::Args, Clone, Debug, Default)]
+#[group(multiple = false)]
+pub(super) struct LifetimeArgs {
+    /// Days paid for (default 30).
+    #[arg(long)]
+    days: Option<u64>,
+    /// Hours paid for, rounded up to whole epochs.
+    #[arg(long)]
+    hours: Option<u64>,
+    /// Epochs paid for.
+    #[arg(long)]
+    epochs: Option<u64>,
+    /// Paid until this moment: unix seconds, a date (`2027-03-01`) or a
+    /// UTC time (`2027-03-01T12:00:00Z`), rounded up to whole epochs.
+    #[arg(long)]
+    until: Option<String>,
+}
+
+/// Days an upload pays for when no lifetime is named.
+const DEFAULT_DAYS: u64 = 30;
+
+impl LifetimeArgs {
+    /// Whether a lifetime was named at all.
+    const fn is_given(&self) -> bool {
+        self.days.is_some() || self.hours.is_some() || self.epochs.is_some() || self.until.is_some()
+    }
+
+    /// The lifetime these flags name, at unix time `now`.
+    fn resolve(&self, now: u64) -> Result<Lifetime, String> {
+        if let Some(epochs) = self.epochs {
+            return Ok(Lifetime::Epochs(epochs.max(1)));
+        }
+        if let Some(hours) = self.hours {
+            return Ok(Lifetime::Secs(hours.max(1).saturating_mul(3_600)));
+        }
+        if let Some(until) = &self.until {
+            let at = parse_moment(until)?;
+            if at <= now {
+                return Err(format!("--until {until} is not in the future"));
+            }
+            return Ok(Lifetime::Secs(at - now));
+        }
+        Ok(Lifetime::Days(self.days.unwrap_or(DEFAULT_DAYS).max(1)))
+    }
+}
+
+/// A lifetime as the plan request names it; the chain rounds days and
+/// seconds up to whole epochs of its own length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lifetime {
+    Epochs(u64),
+    Days(u64),
+    Secs(u64),
+}
+
+impl Lifetime {
+    /// The plan request field and its value.
+    const fn request_field(self) -> (&'static str, u64) {
+        match self {
+            Self::Epochs(n) => ("lifetime_epochs", n),
+            Self::Days(n) => ("lifetime_days", n),
+            Self::Secs(n) => ("lifetime_secs", n),
+        }
+    }
+}
+
+/// Seconds since the unix epoch on this machine.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Unix seconds of `text`: a plain number of seconds, a date `YYYY-MM-DD`
+/// (midnight UTC) or `YYYY-MM-DDTHH:MM[:SS][Z]` in UTC.
+fn parse_moment(text: &str) -> Result<u64, String> {
+    let bad = || format!("`{text}` is not unix seconds, YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ");
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().map_err(|_| bad());
+    }
+    let text = text.strip_suffix('Z').unwrap_or(text);
+    let (date, time) = text.split_once(['T', ' ']).unwrap_or((text, "00:00:00"));
+    let mut d = date.splitn(3, '-').map(str::parse::<u64>);
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) = (d.next(), d.next(), d.next()) else {
+        return Err(bad());
+    };
+    let mut t = time.splitn(3, ':').map(str::parse::<u64>);
+    let hour = t.next().ok_or_else(bad)?.map_err(|_| bad())?;
+    let minute = t.next().ok_or_else(bad)?.map_err(|_| bad())?;
+    let second = t.next().transpose().map_err(|_| bad())?.unwrap_or(0);
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(bad());
+    }
+    // Days from 1970-01-01 to the civil date (proleptic Gregorian).
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// What is left of a lifetime paid through epoch `expires_at`, at epoch
+/// `epoch` and unix time `now`: in epochs, in hours and as the UTC moment
+/// it ends.
+fn remaining_time(expires_at: u64, epoch: u64, epoch_secs: u64, now: u64) -> Value {
+    let epochs = expires_at.saturating_add(1).saturating_sub(epoch);
+    let secs = epochs.saturating_mul(epoch_secs);
+    json!({
+        "epochs": epochs,
+        "hours": secs / 3_600,
+        "ends_at": format_moment(now.saturating_add(secs)),
+    })
+}
+
+/// `unix` seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+fn format_moment(unix: u64) -> String {
+    let days = unix / 86_400;
+    let rest = unix % 86_400;
+    // Civil date of a day count from 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// A `bud_storagePlan` answer: the plan and the chain's limits it carries.
+fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
+    let limits: BudLimits = v
+        .get("limits")
+        .cloned()
+        .ok_or("bud_storagePlan answered no `limits`: the node predates chain limits")
+        .and_then(|l| {
+            serde_json::from_value(l).map_err(|_| "bud_storagePlan answered unreadable `limits`")
+        })?;
+    let num = |field: &str| -> Result<u64, String> {
+        v.get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("bud_storagePlan answered no `{field}`"))
+    };
+    let plan = Plan {
+        registrable: v
+            .get("registrable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        symbols_per_segment: u32::try_from(num("symbols_per_segment")?)
+            .map_err(|_| "symbols_per_segment out of range")?,
+        lifetime_epochs: num("lifetime_epochs")?,
+        epoch: num("epoch")?,
+        epochs_per_day: num("epochs_per_day")?.max(1),
+        min_lifetime_epochs: num("min_lifetime_epochs")?,
+        epoch_secs: num("epoch_secs")?.max(1),
+        fee_atoms: v
+            .pointer("/standalone/fee_atoms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        full_holders: num("full_holders")?,
+        needed_holders: num("needed_holders")?,
+    };
+    Ok((plan, limits))
+}
+
+/// Refuse a lifetime the chain would refuse, naming its floor.
+fn check_lifetime(plan: &Plan) -> Result<(), String> {
+    if plan.lifetime_epochs < plan.min_lifetime_epochs {
+        return Err(format!(
+            "a lifetime of {} epochs is below the chain's floor of {} epochs ({} minutes): \
+             pay for longer",
+            plan.lifetime_epochs,
+            plan.min_lifetime_epochs,
+            plan.min_lifetime_epochs
+                .saturating_mul(plan.epoch_secs)
+                .div_ceil(60)
+        ));
+    }
+    Ok(())
+}
+
 /// What `bud_storagePlan` answers, the fields a command reads.
 struct Plan {
     registrable: bool,
@@ -733,6 +938,10 @@ struct Plan {
     lifetime_epochs: u64,
     epoch: u64,
     epochs_per_day: u64,
+    /// The shortest lifetime the chain admits.
+    min_lifetime_epochs: u64,
+    /// Seconds per epoch on this chain.
+    epoch_secs: u64,
     fee_atoms: u64,
     full_holders: u64,
     needed_holders: u64,
@@ -791,7 +1000,9 @@ struct Session {
     fee: Option<u64>,
     next_nonce: Option<u64>,
     wait: Duration,
-    limits: BudLimits,
+    /// The chain's limits, read from the first plan this run asks for: a
+    /// client codes within what the chain admits, never a built-in set.
+    limits: std::cell::OnceCell<BudLimits>,
 }
 
 impl Session {
@@ -811,7 +1022,7 @@ impl Session {
             fee: signer.fee,
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
-            limits: BudLimits::default(),
+            limits: std::cell::OnceCell::new(),
         })
     }
 
@@ -874,33 +1085,24 @@ impl Session {
         Ok(())
     }
 
-    fn plan(&self, object_len: u64, days: u64) -> Result<Plan, String> {
-        let v = self.call(
-            "bud_storagePlan",
-            json!({ "object_len": object_len.max(1), "lifetime_days": days.max(1) }),
-        )?;
-        let num = |field: &str| -> Result<u64, String> {
-            v.get(field)
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("bud_storagePlan answered no `{field}`"))
-        };
-        Ok(Plan {
-            registrable: v
-                .get("registrable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            symbols_per_segment: u32::try_from(num("symbols_per_segment")?)
-                .map_err(|_| "symbols_per_segment out of range")?,
-            lifetime_epochs: num("lifetime_epochs")?,
-            epoch: num("epoch")?,
-            epochs_per_day: num("epochs_per_day")?.max(1),
-            fee_atoms: v
-                .pointer("/standalone/fee_atoms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            full_holders: num("full_holders")?,
-            needed_holders: num("needed_holders")?,
-        })
+    /// The chain's limits: those of the first plan of this run, asked for
+    /// here when no command asked yet.
+    fn limits(&self) -> Result<&BudLimits, String> {
+        if self.limits.get().is_none() {
+            self.plan(1, Lifetime::Epochs(1))?;
+        }
+        self.limits
+            .get()
+            .ok_or_else(|| String::from("bud_storagePlan answered no `limits`"))
+    }
+
+    fn plan(&self, object_len: u64, lifetime: Lifetime) -> Result<Plan, String> {
+        let mut request = json!({ "object_len": object_len.max(1) });
+        let (field, value) = lifetime.request_field();
+        request[field] = json!(value);
+        let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
+        let _ = self.limits.set(limits);
+        Ok(plan)
     }
 
     /// The wallet catalog the chain points at, and that version's object.
@@ -964,7 +1166,7 @@ impl Session {
             .seal(&self.root, fresh_sealed_salt(), prev)
             .map_err(|e| format!("catalog: {e}"))?;
         let encoded = object.encode().map_err(|e| format!("catalog: {e:?}"))?;
-        let plan = self.plan(encoded.len() as u64, CATALOG_DAYS)?;
+        let plan = self.plan(encoded.len() as u64, Lifetime::Days(CATALOG_DAYS))?;
         let prepared = client::prepare_sealed(&object, plan.symbols_per_segment)
             .map_err(|e| format!("catalog: {e}"))?;
         write_private(&self.state_dir.join("catalog.bof"), &encoded)?;
@@ -1365,7 +1567,7 @@ impl Session {
             &content,
             (&dictionary, *dict),
             symbols_per_segment,
-            &self.limits,
+            self.limits()?,
         )
         .map_err(|e| format!("coding: {e}"))?;
         match &prepared {
@@ -1437,7 +1639,7 @@ impl Session {
                 &content,
                 (&base_content, base),
                 symbols_per_segment,
-                &self.limits,
+                self.limits()?,
             )
             .map_err(|e| format!("coding: {e}"))?
             {
@@ -1474,8 +1676,8 @@ impl Session {
 struct PutHow {
     /// In the open.
     public: bool,
-    /// Days paid for.
-    days: u64,
+    /// How long it is paid for.
+    lifetime: Lifetime,
     /// Mint and bind an NFT over the object.
     mint: bool,
     /// The shared dictionary a public upload codes against.
@@ -1520,14 +1722,15 @@ fn train_dictionary(
 fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Result<(), String> {
     let PutHow {
         public,
-        days,
+        lifetime,
         mint,
         dictionary,
     } = *how;
     let source =
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
-    let plan = s.plan(len, days)?;
+    let plan = s.plan(len, lifetime)?;
+    check_lifetime(&plan)?;
     if !plan.registrable {
         return Err(format!(
             "the network holds {} Full custodians of the {} a registration needs",
@@ -1625,14 +1828,14 @@ fn code<'a>(
             &s.root,
             path,
             symbols_per_segment,
-            &s.limits,
+            s.limits()?,
             &s.state_dir,
         ),
         EntryVisibility::Public => client::prepare_upload_stream(
             source,
             None,
             symbols_per_segment,
-            &s.limits,
+            s.limits()?,
             &s.state_dir,
         ),
     }
@@ -1790,7 +1993,7 @@ fn grant(s: &mut Session, args: &GrantArgs<'_>) -> Result<(), String> {
         .ok_or("a public object needs no grant: anyone reads it")?;
     let receive_public =
         hex::decode(args.to.trim_start_matches("0x")).map_err(|e| format!("--to: {e}"))?;
-    let plan = s.plan(1, 1)?;
+    let plan = s.plan(1, Lifetime::Epochs(1))?;
     // A grant hangs on an NFT: mint one over the object if it has none.
     let id = match entry.nft {
         Some(id) => id,
@@ -2105,7 +2308,7 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
 fn change_visibility(
     s: &mut Session,
     target: &str,
-    days: u64,
+    lifetime: Lifetime,
     to: EntryVisibility,
 ) -> Result<(), String> {
     let (mut cat, head) = s.load_catalog()?;
@@ -2134,7 +2337,8 @@ fn change_visibility(
     let len = s.view_into(&t.object, key.as_ref(), &plain)?;
     let source =
         FileSource::open(&plain).map_err(|e| format!("cannot read {}: {e}", plain.display()))?;
-    let plan = s.plan(len, days)?;
+    let plan = s.plan(len, lifetime)?;
+    check_lifetime(&plan)?;
     let index = cat.next_index(s.device);
     let stream = code(s, &source, to, (s.device, index), plan.symbols_per_segment)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
@@ -2192,6 +2396,11 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
     let object_hex = hex::encode(t.object);
     let answer = s.call("bud_storageGetObject", json!({ "object": object_hex }))?;
     let placement = s.call("bud_storageGetPlacement", json!({ "object": object_hex }))?;
+    let plan = s.plan(1, Lifetime::Epochs(1))?;
+    let remaining = answer
+        .get("expires_at_epoch")
+        .and_then(Value::as_u64)
+        .map(|expires| remaining_time(expires, plan.epoch, plan.epoch_secs, unix_now()));
     let out = json!({
         "object": object_hex,
         "name": t.entry.as_ref().map(|e| e.name.clone()),
@@ -2201,6 +2410,7 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
         "segments": answer.get("segments"),
         "custody_confirmed": answer.get("custody_confirmed"),
         "expires_at_epoch": answer.get("expires_at_epoch"),
+        "remaining": remaining,
         "repairs_due": answer.get("repairs_due"),
         "placement": placement,
     });
@@ -2609,7 +2819,12 @@ fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
 }
 
 /// `bud storage s3`: serve the S3 face until interrupted.
-fn serve_s3(s: &mut Session, bucket: &str, listen: &str, days: u64) -> Result<(), String> {
+fn serve_s3(
+    s: &mut Session,
+    bucket: &str,
+    listen: &str,
+    lifetime: &LifetimeArgs,
+) -> Result<(), String> {
     let addr: std::net::SocketAddr = listen
         .parse()
         .map_err(|e| format!("--listen {listen}: {e}"))?;
@@ -2630,7 +2845,7 @@ fn serve_s3(s: &mut Session, bucket: &str, listen: &str, days: u64) -> Result<()
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let reply = match read_s3_request(&stream) {
-            Ok(request) => s3_call(s, bucket, days, request),
+            Ok(request) => s3_call(s, bucket, lifetime, request),
             Err(e) => S3Reply::xml(
                 400,
                 budlum_core::bud::s3_face::S3Error {
@@ -2648,7 +2863,12 @@ fn serve_s3(s: &mut Session, bucket: &str, listen: &str, days: u64) -> Result<()
     Ok(())
 }
 
-fn s3_call(s: &mut Session, bucket: &str, days: u64, mut request: S3Request) -> S3Reply {
+fn s3_call(
+    s: &mut Session,
+    bucket: &str,
+    lifetime: &LifetimeArgs,
+    mut request: S3Request,
+) -> S3Reply {
     use budlum_core::bud::s3_face::{self, S3Error, S3Op};
     let fail = |status: u16, code: &'static str, message: String| {
         S3Reply::error(&S3Error {
@@ -2751,9 +2971,14 @@ fn s3_call(s: &mut Session, bucket: &str, days: u64, mut request: S3Request) -> 
                 Err(e) => return fail(500, "InternalError", e),
             }
             let kind = request.content_type.clone();
+            // `--until` is read again at each upload: the time left shrinks.
+            let lifetime = match lifetime.resolve(unix_now()) {
+                Ok(l) => l,
+                Err(e) => return fail(400, "InvalidArgument", e),
+            };
             let how = PutHow {
                 public: false,
-                days,
+                lifetime,
                 mint: false,
                 dictionary: None,
             };
@@ -2798,6 +3023,115 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     create_private(path)?
         .write_all(bytes)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use budlum_core::bud::params::BudParams;
+    use budlum_core::bud::rpc::requested_lifetime_epochs;
+
+    /// The epochs the chain charges for what the flags name.
+    fn epochs(args: &LifetimeArgs, now: u64) -> u64 {
+        let (field, value) = args.resolve(now).expect("a lifetime").request_field();
+        let mut request = json!({ "object_len": 1 });
+        request[field] = json!(value);
+        requested_lifetime_epochs(&request, &BudParams::TESTNET).expect("one lifetime")
+    }
+
+    #[test]
+    fn the_cli_turns_hours_and_dates_into_epochs_rounding_up() {
+        let hours = |h| LifetimeArgs {
+            hours: Some(h),
+            ..LifetimeArgs::default()
+        };
+        // 150-second epochs: an hour is 24 epochs exactly, a day 576.
+        assert_eq!(epochs(&hours(1), 0), 24);
+        assert_eq!(epochs(&hours(24), 0), 576);
+        let days = LifetimeArgs {
+            days: Some(1),
+            ..LifetimeArgs::default()
+        };
+        assert_eq!(epochs(&days, 0), 576);
+        assert_eq!(epochs(&LifetimeArgs::default(), 0), 30 * 576);
+        // A moment 151 seconds away pays for two epochs, never one.
+        let now = parse_moment("2027-03-01T12:00:00Z").expect("a moment");
+        let until = |text: &str| LifetimeArgs {
+            until: Some(text.to_owned()),
+            ..LifetimeArgs::default()
+        };
+        assert_eq!(epochs(&until("2027-03-01T12:02:31Z"), now), 2);
+        assert_eq!(epochs(&until("2027-03-02"), now), 288, "twelve hours");
+        assert_eq!(epochs(&until(&(now + 1).to_string()), now), 1);
+        assert!(until("2027-03-01T11:59:59Z").resolve(now).is_err());
+        assert!(until("2027-13-01").resolve(now).is_err());
+        let epochs_arg = LifetimeArgs {
+            epochs: Some(16),
+            ..LifetimeArgs::default()
+        };
+        assert_eq!(epochs(&epochs_arg, 0), 16);
+    }
+
+    #[test]
+    fn the_cli_reads_its_limits_from_the_plan() {
+        use budlum_core::bud::registry::BudRegistry;
+        let mut params = BudParams::TESTNET;
+        params.limits.max_object_bytes = 2 << 20;
+        params.limits.sessions_per_account = 1;
+        let mut registry = BudRegistry::default();
+        registry.set_params(params);
+        let answer = registry
+            .storage_plan(1, 16, 0, None)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|plan| serde_json::to_value(plan).map_err(|e| e.to_string()))
+            .expect("a plan");
+        let (plan, limits) = parse_plan(&answer).expect("the answer reads");
+        assert_eq!(
+            limits, params.limits,
+            "the client codes within the chain's set"
+        );
+        assert!(limits.admit_object(3 << 20).is_err());
+        assert_eq!(plan.min_lifetime_epochs, params.min_lifetime_epochs());
+        assert_eq!(plan.epoch_secs, params.epoch_secs);
+        let mut old = answer;
+        old.as_object_mut().map(|m| m.remove("limits"));
+        assert!(parse_plan(&old).is_err(), "no built-in set stands in");
+    }
+
+    #[test]
+    fn a_date_reads_and_prints_as_the_same_moment() {
+        for text in [
+            "1970-01-01T00:00:00Z",
+            "2000-02-29T23:59:59Z",
+            "2027-03-01T12:00:00Z",
+        ] {
+            assert_eq!(format_moment(parse_moment(text).expect("parses")), text);
+        }
+        assert_eq!(parse_moment("1970-01-02").expect("a date"), 86_400);
+    }
+
+    #[test]
+    fn a_plan_request_names_exactly_one_lifetime() {
+        let bud = BudParams::TESTNET;
+        assert!(requested_lifetime_epochs(&json!({ "object_len": 1 }), &bud).is_err());
+        assert!(requested_lifetime_epochs(
+            &json!({ "object_len": 1, "lifetime_days": 1, "lifetime_epochs": 3 }),
+            &bud
+        )
+        .is_err());
+        assert_eq!(
+            requested_lifetime_epochs(&json!({ "lifetime_secs": 3_601 }), &bud),
+            Ok(25)
+        );
+    }
+
+    #[test]
+    fn the_remaining_time_counts_the_last_paid_epoch() {
+        let left = remaining_time(100, 77, 150, 0);
+        assert_eq!(left["epochs"], 24);
+        assert_eq!(left["hours"], 1);
+        assert_eq!(left["ends_at"], "1970-01-01T01:00:00Z");
+    }
 }
 
 #[cfg(test)]
