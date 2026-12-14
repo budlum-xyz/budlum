@@ -37,6 +37,7 @@
 
 pub mod access_tiering;
 pub mod app_bundle;
+pub mod assemble;
 pub mod bof1;
 pub mod client;
 pub mod composite;

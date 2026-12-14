@@ -459,6 +459,62 @@ impl CandidateSegment {
     }
 }
 
+impl CandidateSegment {
+    /// The recovered bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// A segment recovered one unchecked candidate at a time.
+///
+/// A reader of frames off a screen or a file feeds them as they arrive.
+/// What comes out is a
+/// candidate, held to the object commitment once every segment is in.
+pub struct CandidateDecoder {
+    segment: u64,
+    decoder: SegmentDecoder,
+}
+
+impl CandidateDecoder {
+    /// A decoder for segment `segment` of `segment_len` bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentDecoder::new`].
+    pub fn new(segment: u64, segment_len: u64, profile: &Profile) -> Result<Self, FountainError> {
+        Ok(Self {
+            segment,
+            decoder: SegmentDecoder::new(segment, segment_len, profile)?,
+        })
+    }
+
+    /// `k`.
+    #[must_use]
+    pub const fn k(&self) -> u32 {
+        self.decoder.k()
+    }
+
+    /// Offer one candidate; whether the segment is now recovered.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentDecoder::push`].
+    pub fn push(&mut self, candidate: Symbol, meter: &mut Meter) -> Result<bool, FountainError> {
+        Ok(self.decoder.push_unchecked(candidate, meter)?.is_some())
+    }
+
+    /// The recovered segment, once enough candidates arrived.
+    #[must_use]
+    pub fn into_candidate(self) -> Option<CandidateSegment> {
+        let segment = self.segment;
+        self.decoder
+            .into_bytes()
+            .map(|bytes| CandidateSegment { segment, bytes })
+    }
+}
+
 /// Recover segment `segment` of `segment_len` bytes under `profile` from
 /// candidates nobody checked yet. `Ok(None)` when they do not decode.
 ///

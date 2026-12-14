@@ -731,6 +731,51 @@ where
     parser.finish(out)
 }
 
+/// View `record` from its object bytes read from `object`.
+///
+/// `object` is a file rebuilt from frames, read segment by segment; the
+/// content goes to `out`. The bytes are held to the record's commitment as they pass and the content
+/// to its id; nothing is trusted before the end, so `out` is a temporary
+/// file kept only on success. Returns the content length.
+///
+/// # Errors
+///
+/// As [`view_stream`], and the reader's error.
+pub fn view_object_reader(
+    record: &ObjectRecord,
+    key: Option<&ContentKey>,
+    object: &mut dyn Read,
+    out: &mut dyn Write,
+) -> Result<u64, PipelineError> {
+    let seg = Segmentation::new(record.object_len, &record.profile)
+        .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
+    let mut committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
+        .ok_or(PipelineError::TooLarge)?;
+    let mut parser = ObjectParser::new(record, key);
+    let mut buf: Vec<u8> = Vec::new();
+    for index in 0..seg.count() {
+        let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
+        buf.clear();
+        buf.resize(
+            usize::try_from(len).map_err(|_| PipelineError::TooLarge)?,
+            0,
+        );
+        object.read_exact(&mut buf).map_err(|e| io_err(&e))?;
+        committer
+            .push(&buf)
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        parser.feed(&buf, out)?;
+    }
+    if committer
+        .finish()
+        .map_err(|_| PipelineError::CommitmentMismatch)?
+        != record.commitment
+    {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    parser.finish(out)
+}
+
 /// The verified bytes of an object, segment by segment into `out`, each
 /// segment accepted only under a root its path proves and the whole held to
 /// the record's commitment: what a reader of a reference map spools to

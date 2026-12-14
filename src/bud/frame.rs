@@ -6,13 +6,13 @@
 //! external out-of-band state. At canonical `Profile::P0` (`symbol_size = 2911`),
 //! `26 + 2911 = 2937 <= 2953`, fitting inside one ISO QR Version 40 ECC-L
 //! byte-mode symbol.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::fountain::{FountainError, SegmentEncoder, Symbol, SymbolKind, MAX_ESI};
 use super::limits::{Profile, RFC6330_MAX_SOURCE_SYMBOLS};
 use super::meter::{Meter, MeterError};
-use super::segment::Segmentation;
+use super::segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 use crate::core::hash::hash_fields_bytes;
+use std::io::Read;
 
 /// Domain-separation tag for logical frame digests.
 pub const BUD_FRAME_TAG: &[u8] = b"BDLM_BUD_FRAME_V1";
@@ -237,12 +237,62 @@ impl BudFrame {
     }
 }
 
-/// Emit ordered logical frames (`0..k` source symbols followed by
-/// `repair_per_segment` derived repair symbols per segment) for serialized
+/// The most repair frames one segment emits.
 const MAX_REPAIR_PER_SEGMENT: u32 = 4_096;
 
+/// Stream the logical frames of an object of `object_len` bytes.
+///
+/// `reader` gives the object; each segment's source symbols, then
+/// `repair_per_segment` repair symbols, go to `sink`. One segment is read before its frames go to
+/// `sink`, so memory is one segment and its coder whatever the object's
+/// length. Returns the object commitment under `profile`.
+///
+/// # Errors
+///
+/// [`FrameWireError::BadGeometry`] for a repair count above the ceiling or a
+/// layout the profile refuses, [`FrameWireError::Fountain`] when the reader
+/// fails or ends early or coding fails, and the error `sink` returns.
+pub fn stream_object_frames<F>(
+    reader: &mut dyn Read,
+    object_len: u64,
+    profile: &Profile,
+    repair_per_segment: u32,
+    mut sink: F,
+) -> Result<ObjectCommitment, FrameWireError>
+where
+    F: FnMut(BudFrame) -> Result<(), FrameWireError>,
+{
+    if repair_per_segment > MAX_REPAIR_PER_SEGMENT {
+        return Err(FrameWireError::BadGeometry);
+    }
+    let seg = Segmentation::new(object_len, profile).ok_or(FrameWireError::BadGeometry)?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut digests = Vec::new();
+    for seg_idx in 0..seg.count() {
+        let len = seg.len(seg_idx).ok_or(FrameWireError::BadGeometry)?;
+        let seg_len = u32::try_from(len).map_err(|_| FrameWireError::BadGeometry)?;
+        let len = usize::try_from(len).map_err(|_| FrameWireError::BadGeometry)?;
+        buf.clear();
+        buf.resize(len, 0);
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| FrameWireError::Fountain(FountainError::Io(e.to_string())))?;
+        digests.push(segment_digest(seg_idx, &buf));
+        let enc = SegmentEncoder::new(seg_idx, &buf, profile)?;
+        let k = enc.k();
+        for sym in enc.source_symbols() {
+            sink(BudFrame::from_symbol(sym, seg_len, k)?)?;
+        }
+        for sym in enc.repair_symbols(0, repair_per_segment)? {
+            sink(BudFrame::from_symbol(sym, seg_len, k)?)?;
+        }
+    }
+    Ok(object_commitment(&digests))
+}
+
 /// Produce source symbols followed by `repair_per_segment` repair symbols for
-/// BOF-1 `object_bytes` under `profile`.
+/// BOF-1 `object_bytes` under `profile`, in memory: [`stream_object_frames`]
+/// over a slice, for small objects.
 ///
 /// # Errors
 ///
@@ -253,29 +303,18 @@ pub fn frames_for_object_bytes(
     profile: &Profile,
     repair_per_segment: u32,
 ) -> Result<Vec<BudFrame>, FrameWireError> {
-    if repair_per_segment > MAX_REPAIR_PER_SEGMENT {
-        return Err(FrameWireError::BadGeometry);
-    }
-    let seg =
-        Segmentation::new(object_bytes.len() as u64, profile).ok_or(FrameWireError::BadGeometry)?;
     let mut frames = Vec::new();
-    for seg_idx in 0..seg.count() {
-        let range = seg.byte_range(seg_idx).ok_or(FrameWireError::BadGeometry)?;
-        let start = usize::try_from(range.start).map_err(|_| FrameWireError::BadGeometry)?;
-        let end = usize::try_from(range.end).map_err(|_| FrameWireError::BadGeometry)?;
-        let slice = object_bytes
-            .get(start..end)
-            .ok_or(FrameWireError::BadGeometry)?;
-        let seg_len = u32::try_from(slice.len()).map_err(|_| FrameWireError::BadGeometry)?;
-        let enc = SegmentEncoder::new(seg_idx, slice, profile)?;
-        let k = enc.k();
-        for sym in enc.source_symbols() {
-            frames.push(BudFrame::from_symbol(sym, seg_len, k)?);
-        }
-        for sym in enc.repair_symbols(0, repair_per_segment)? {
-            frames.push(BudFrame::from_symbol(sym, seg_len, k)?);
-        }
-    }
+    let mut reader = object_bytes;
+    stream_object_frames(
+        &mut reader,
+        object_bytes.len() as u64,
+        profile,
+        repair_per_segment,
+        |frame| {
+            frames.push(frame);
+            Ok(())
+        },
+    )?;
     Ok(frames)
 }
 
@@ -339,6 +378,59 @@ mod tests {
             BudFrame::decode_wire(&huge_k, &mut m),
             Err(FrameWireError::BadGeometry)
         );
+    }
+
+    /// A reader that counts the bytes it hands out.
+    struct Counting<'a> {
+        bytes: &'a [u8],
+        read: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn frames_stream_from_a_source_with_one_segment_in_memory() {
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 64,
+            fps: 10,
+            k_max: 8,
+        };
+        let segment = profile.segment_bytes();
+        let object: Vec<u8> = (0..segment * 5 + 100)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut source = Counting {
+            bytes: &object,
+            read: std::rc::Rc::clone(&read),
+        };
+        let mut streamed = Vec::new();
+        let commitment =
+            stream_object_frames(&mut source, object.len() as u64, &profile, 2, |frame| {
+                // A frame of segment s leaves with at most s + 1 segments read.
+                assert!(read.get() <= (frame.segment + 1) * segment);
+                streamed.push(frame);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read.get(), object.len() as u64);
+        assert_eq!(
+            streamed,
+            frames_for_object_bytes(&object, &profile, 2).unwrap()
+        );
+        assert_eq!(
+            Some(commitment),
+            super::super::segment::commit_object(&object, &profile)
+        );
+        assert_eq!(streamed.last().map(|f| f.segment), Some(5));
     }
 
     #[test]

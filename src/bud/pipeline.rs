@@ -753,8 +753,39 @@ where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
     let object = decode_object(record, symbols)?;
+    derived_content_at(record, &object, base, base_digest)
+}
+
+/// The content of a derivative whose object bytes are `object`.
+///
+/// It is rebuilt against a base read by position whose content digest the
+/// caller verified to be `base_digest`. The bytes are held to the record's
+/// commitment first: they may come off a screen or a file.
+///
+/// # Errors
+///
+/// [`PipelineError::CommitmentMismatch`] for bytes that are another object,
+/// and as [`view_derived`].
+pub fn view_derived_object_at(
+    record: &ObjectRecord,
+    object: &[u8],
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError> {
+    if commit_object(object, &record.profile) != Some(record.commitment) {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    derived_content_at(record, object, base, base_digest)
+}
+
+fn derived_content_at(
+    record: &ObjectRecord,
+    object: &[u8],
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError> {
     let mut parse_meter = Meter::for_object(record.object_len);
-    let parsed = Object::decode(&object, &mut parse_meter)?;
+    let parsed = Object::decode(object, &mut parse_meter)?;
     if parsed.header.codec != record.codec
         || parsed.header.content_digest != record.content_id.digest
         || parsed.header.content_len != record.content_id.len
