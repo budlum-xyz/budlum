@@ -128,7 +128,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    # Measured on 2026-12-14: with no build cache to restore ("No cache
+    # found"), the macOS release build of the library took 234 minutes, six
+    # short of the old 240 minute limit; with a cache the whole job takes
+    # about 25. 330 keeps a cold macOS build inside the limit and under the
+    # 360 minute ceiling of a hosted job.
+    timeout-minutes: 330
     env:
       CARGO_INCREMENTAL: "0"
     steps:
