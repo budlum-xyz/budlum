@@ -135,6 +135,84 @@ pub fn record_from_answer(answer: &Value) -> Result<ObjectRecord, ClientError> {
         .map_err(|_| ClientError::Answer("the answer carries no record"))
 }
 
+/// Symbols fetched beyond a segment's source count before decoding: the
+/// fountain decodes from `k` with a small overhead.
+pub const FETCH_SLACK: u64 = 4;
+
+/// Retries of one symbol read the node's rate limit refused.
+pub const RATE_LIMIT_RETRIES: u32 = 20;
+
+/// Enough symbols of one segment of `object` to decode it, Full holders
+/// first, and the roots the holders claim for it, read through `call` (a
+/// `bud_storage*` method and its one parameter object). Nothing is trusted
+/// yet: the view checks every symbol against the record.
+///
+/// # Errors
+///
+/// The placement read's error. A holder that does not answer is skipped;
+/// too few symbols are found out by the decode.
+pub fn fetch_segment_via(
+    call: &dyn Fn(&str, Value) -> Result<Value, String>,
+    object: &ObjectKey,
+    seg: &super::segment::Segmentation,
+    segment: u64,
+) -> Result<SegmentFetch, String> {
+    let object_hex = hex::encode(object);
+    let need = seg
+        .source_symbols(segment)
+        .unwrap_or(0)
+        .saturating_add(FETCH_SLACK);
+    let placement = call(
+        "bud_storageGetPlacement",
+        serde_json::json!({ "object": object_hex, "segment": segment }),
+    )?;
+    let mut fetch = SegmentFetch::default();
+    let mut got = 0u64;
+    for share in shares_from_answer(segment, &placement) {
+        let end = share.first_esi.saturating_add(share.symbols);
+        let mut esi = share.first_esi;
+        while esi < end && got < need {
+            let count = (end - esi).min(64);
+            let request = serde_json::json!({
+                "holder": hex::encode(share.holder),
+                "object": object_hex,
+                "segment": share.segment,
+                "first_esi": esi,
+                "count": count,
+            });
+            let mut tries = 0;
+            let answer = loop {
+                match call("bud_storageGetSymbols", request.clone()) {
+                    Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    other => break other,
+                }
+            };
+            let Ok(answer) = answer else {
+                break;
+            };
+            for claim in roots_from_answer(&answer) {
+                if !fetch.roots.contains(&claim) {
+                    fetch.roots.push(claim);
+                }
+            }
+            let batch = symbols_from_answer(&answer);
+            if batch.is_empty() {
+                break;
+            }
+            got = got.saturating_add(batch.len() as u64);
+            fetch.symbols.extend(batch);
+            esi = esi.saturating_add(count);
+        }
+        if got >= need {
+            break;
+        }
+    }
+    Ok(fetch)
+}
+
 /// The symbols of a `bud_storageGetSymbols` answer. They are checked later,
 /// against the record, by `open_view`.
 #[must_use]

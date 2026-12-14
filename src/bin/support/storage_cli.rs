@@ -64,15 +64,8 @@ const CATALOG_DAYS: u64 = 365;
 /// How often a wait polls the node.
 const POLL: Duration = Duration::from_secs(3);
 
-/// Symbols fetched beyond a segment's source count before decoding: the
-/// fountain decodes from `k` with a small overhead.
-const FETCH_SLACK: u64 = 4;
-
 /// Base candidates a near-copy upload views before storing alone.
 const BASE_CANDIDATES: usize = 3;
-
-/// Retries of one symbol read the node's rate limit refused.
-const RATE_LIMIT_RETRIES: u32 = 20;
 
 /// `bud storage` subcommands.
 #[derive(clap::Subcommand)]
@@ -1523,72 +1516,12 @@ impl Session {
         seg: &Segmentation,
         segment: u64,
     ) -> Result<SegmentFetch, String> {
-        let object_hex = hex::encode(object);
-        let need = seg
-            .source_symbols(segment)
-            .unwrap_or(0)
-            .saturating_add(FETCH_SLACK);
-        let placement = self.call(
-            "bud_storageGetPlacement",
-            json!({ "object": object_hex, "segment": segment }),
-        )?;
-        let mut fetch = SegmentFetch::default();
-        let mut got = 0u64;
-        for share in client::shares_from_answer(segment, &placement) {
-            let end = share.first_esi.saturating_add(share.symbols);
-            let mut esi = share.first_esi;
-            while esi < end && got < need {
-                let count = (end - esi).min(64);
-                let Ok(answer) = self.read_symbols(&share, &object_hex, esi, count) else {
-                    break;
-                };
-                for claim in client::roots_from_answer(&answer) {
-                    if !fetch.roots.contains(&claim) {
-                        fetch.roots.push(claim);
-                    }
-                }
-                let batch = client::symbols_from_answer(&answer);
-                if batch.is_empty() {
-                    break;
-                }
-                got = got.saturating_add(batch.len() as u64);
-                fetch.symbols.extend(batch);
-                esi = esi.saturating_add(count);
-            }
-            if got >= need {
-                break;
-            }
-        }
-        Ok(fetch)
-    }
-
-    /// One `bud_storageGetSymbols` answer, retried while the node's rate
-    /// limit refuses it.
-    fn read_symbols(
-        &self,
-        share: &Share,
-        object_hex: &str,
-        first_esi: u32,
-        count: u32,
-    ) -> Result<Value, String> {
-        let request = json!({
-            "holder": hex::encode(share.holder),
-            "object": object_hex,
-            "segment": share.segment,
-            "first_esi": first_esi,
-            "count": count,
-        });
-        let mut tries = 0;
-        loop {
-            match self.call("bud_storageGetSymbols", request.clone()) {
-                Ok(answer) => return Ok(answer),
-                Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        client::fetch_segment_via(
+            &|method, request| self.call(method, request),
+            object,
+            seg,
+            segment,
+        )
     }
 
     /// View `object`, sealed under `key` or public, segment by segment into
