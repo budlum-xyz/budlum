@@ -821,6 +821,15 @@ pub trait BudlumApi {
     #[method(name = "bud_bnsProof")]
     async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// A site's verifiable bundle: the name's state proof at the tip, the
+    /// content its leaf binds (the site manifest object), that object's
+    /// record, the isolation policy the name's `app.policy` record binds and
+    /// the bundle digest. A client checks it against the BNS root of the
+    /// header at `height` it trusts.
+    #[method(name = "bud_bnsGetAppBundle")]
+    async fn bns_get_app_bundle(&self, name: String)
+        -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Prepare a signed `BnsSetAddress` forwarding/target update transaction.
     #[method(name = "bud_bnsPrepareSetAddress")]
     async fn bns_prepare_set_address(

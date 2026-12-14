@@ -201,6 +201,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_bnsListNamesByOwner", Public, Read),
     row("bud_bnsGetProof", Public, Read),
     row("bud_bnsProof", Public, Read),
+    row("bud_bnsGetAppBundle", Public, Read),
     row("bud_bnsPrepareSetAddress", Public, TxSubmit),
     row("bud_bnsPrepareSetPrimaryName", Public, TxSubmit),
     row("bud_bnsPrepareSetPrimary", Public, TxSubmit),

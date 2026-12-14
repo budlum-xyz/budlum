@@ -5690,6 +5690,65 @@ impl BudlumApiServer for RpcServer {
         self.bns_get_proof(name).await
     }
 
+    async fn bns_get_app_bundle(
+        &self,
+        name: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::bud::app_bundle::{AppBundle, AppIsolationPolicy, APP_BUNDLE_VERSION};
+        let refuse = |msg: String| ErrorObjectOwned::owned(-32602, msg, None::<()>);
+        if !crate::bns::BnsRegistry::is_valid_name(&name) {
+            return Err(refuse(String::from(
+                "Invalid BNS name: expected <label>.bud with 3..=32 lowercase label characters",
+            )));
+        }
+        let anchored = self
+            .chain
+            .bns_prove_name_at_tip(name.clone())
+            .await
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(-32000, "Failed to query BNS state proof", None::<()>)
+            })?;
+        let entry = anchored
+            .proof
+            .entry
+            .clone()
+            .ok_or_else(|| refuse(format!("{name} is not held")))?;
+        let content = entry
+            .content
+            .ok_or_else(|| refuse(format!("{name} binds no content")))?;
+        let record = self
+            .chain
+            .bud_object_record(content.object_commitment)
+            .await
+            .ok_or_else(|| refuse(format!("the object {name} binds is not held")))?;
+        let records = entry
+            .extras
+            .as_ref()
+            .map(|e| e.records.clone())
+            .unwrap_or_default();
+        let policy = AppIsolationPolicy::bound_by(&records).map_err(|e| refuse(e.to_string()))?;
+        let issued = anchored.proof.epoch;
+        let bundle = AppBundle {
+            version: APP_BUNDLE_VERSION,
+            name,
+            owner: entry.owner,
+            content,
+            manifest_record: record,
+            policy,
+            name_proof: anchored.proof,
+            height: anchored.height,
+            issued_epoch: issued,
+            expires_epoch: entry
+                .expires_at
+                .min(issued.saturating_add(crate::bud::app_bundle::MAX_LIFETIME_EPOCHS)),
+        };
+        let digest = bundle.digest();
+        let mut value = serde_json::to_value(&bundle)
+            .map_err(|e| ErrorObjectOwned::owned(-32000, e.to_string(), None::<()>))?;
+        value["digest"] = serde_json::json!(format!("0x{}", hex::encode(digest)));
+        Ok(value)
+    }
+
     async fn bns_prepare_set_primary(
         &self,
         caller: String,
