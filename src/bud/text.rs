@@ -359,6 +359,42 @@ pub fn write_text_stream(
     Ok(commitment)
 }
 
+/// The length in bytes of the canonical text of an object of `object_len`
+/// bytes whose header is `header`, known before any symbol is read: what a
+/// server names as the length of a text it streams. `None` for a header
+/// whose profile is not registered or a length that does not segment.
+#[must_use]
+pub fn text_len(header: &Header, object_len: u64) -> Option<u64> {
+    let profile = header.profile()?;
+    let seg = Segmentation::new(object_len, &profile)?;
+    let sym = u64::from(profile.symbol_size).max(1);
+    // Unpadded base64 of `n` bytes, and its line end.
+    let line = |n: u64| {
+        (n / 3) * 4
+            + match n % 3 {
+                0 => 0,
+                1 => 2,
+                _ => 3,
+            }
+            + 1
+    };
+    let digits = |n: u64| u64::try_from(n.to_string().len()).ok();
+    let mut total = u64::try_from(TEXT_MAGIC.len() + 1 + header_text(header).len()).ok()?;
+    for index in 0..seg.count() {
+        let len = seg.len(index)?;
+        let k = len.div_ceil(sym).max(1);
+        // `segment <i> k=<k> root=<64 hex>` and its line end.
+        total = total.checked_add(8 + digits(index)? + 3 + digits(k)? + 6 + 64 + 1)?;
+        let full = len / sym;
+        total = total.checked_add(full.checked_mul(line(sym))?)?;
+        if len % sym != 0 {
+            total = total.checked_add(line(len % sym))?;
+        }
+    }
+    // `end commitment=<64 hex>` and its line end.
+    total.checked_add(15 + 64 + 1)
+}
+
 /// What a text read by [`read_text_stream`] holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextObject {
@@ -821,6 +857,22 @@ mod tests {
             super::super::segment::commit_object(&bin, &Profile::P0)
         );
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_text_length_is_known_before_the_text() {
+        let sym = Profile::P0.symbol_size as usize;
+        for len in [0usize, 1, 2, 3, sym - 1, sym, sym + 1, 3 * sym + 2, 40_000] {
+            let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let object = Object::raw_public(&content);
+            let bytes = object.encode().unwrap();
+            let text = object.encode_text().unwrap();
+            assert_eq!(
+                text_len(&object.header, bytes.len() as u64),
+                Some(text.len() as u64),
+                "{len}"
+            );
+        }
     }
 
     #[test]

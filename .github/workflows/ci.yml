@@ -297,7 +297,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --bin budlum-gateway --bin budlum-indexer --bin budlum-light --bin budlum-relayer 2>&1 | tee /tmp/service-bin-tests.log
-          for name in deposit_proof_builder_is_fail_closed_until_real_impl_exists; do
+          for name in deposit_proof_builder_is_fail_closed_until_real_impl_exists the_gateway_serves_an_objects_text_from_proven_symbols the_served_text_decodes_to_the_registered_commitment; do
             grep -Eq "${name} \.\.\. ok" /tmp/service-bin-tests.log || {
               echo "::error::service binary regression $name did not pass"
               exit 1

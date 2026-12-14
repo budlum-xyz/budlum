@@ -820,6 +820,127 @@ where
     Ok(record.object_len)
 }
 
+/// The verified bytes of an object as a reader: each segment is fetched
+/// when the reader reaches it and accepted only under a root its path
+/// proves, and the whole is held to the record's commitment before the
+/// last segment's bytes are handed out. One segment in memory. What a
+/// server streams an object's text or frames from.
+pub struct VerifiedObjectReader<F> {
+    record: ObjectRecord,
+    seg: Segmentation,
+    fetch: F,
+    next: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    committer: Option<SegmentStreamCommitter>,
+}
+
+impl<F> VerifiedObjectReader<F>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
+    /// A reader of `record`'s object whose segments `fetch` answers.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError`] for a record that names no segmentation or too
+    /// many symbols a segment.
+    pub fn new(record: ObjectRecord, fetch: F) -> Result<Self, PipelineError> {
+        if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: record.symbols_per_segment,
+                max: MAX_SYMBOLS_PER_SEGMENT,
+            });
+        }
+        let seg = Segmentation::new(record.object_len, &record.profile)
+            .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
+        let committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
+            .ok_or(PipelineError::TooLarge)?;
+        Ok(Self {
+            record,
+            seg,
+            fetch,
+            next: 0,
+            buf: Vec::new(),
+            pos: 0,
+            committer: Some(committer),
+        })
+    }
+
+    /// The object's header, read from its first segment before any byte is
+    /// handed out.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError`] for a first segment no proven root accepts, a
+    /// header that does not parse, or ([`PipelineError::Unverified`]) a
+    /// reader already past its start.
+    pub fn header(&mut self) -> Result<Header, PipelineError> {
+        if self.next == 0 {
+            self.load()?;
+        }
+        if self.next != 1 || self.pos != 0 {
+            return Err(PipelineError::Unverified);
+        }
+        Header::decode_prefix(&self.buf)
+            .map(|(h, _)| h)
+            .map_err(PipelineError::Object)
+    }
+
+    /// Fetch and accept the next segment; `false` past the last one.
+    fn load(&mut self) -> Result<bool, PipelineError> {
+        if self.next >= self.seg.count() {
+            return Ok(false);
+        }
+        let bytes = fetch_verified_segment(&self.record, &self.seg, self.next, &mut self.fetch)?;
+        let committer = self
+            .committer
+            .as_mut()
+            .ok_or(PipelineError::CommitmentMismatch)?;
+        committer
+            .push(&bytes)
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        self.next += 1;
+        if self.next == self.seg.count() {
+            let made = self
+                .committer
+                .take()
+                .ok_or(PipelineError::CommitmentMismatch)?
+                .finish()
+                .map_err(|_| PipelineError::CommitmentMismatch)?;
+            if made != self.record.commitment {
+                return Err(PipelineError::CommitmentMismatch);
+            }
+        }
+        self.buf = bytes;
+        self.pos = 0;
+        Ok(true)
+    }
+}
+
+impl<F> Read for VerifiedObjectReader<F>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            if !self
+                .load()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
+            {
+                return Ok(0);
+            }
+        }
+        let rest = self.buf.get(self.pos..).unwrap_or_default();
+        let n = rest.len().min(out.len());
+        out.get_mut(..n)
+            .unwrap_or_default()
+            .copy_from_slice(rest.get(..n).unwrap_or_default());
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 /// The bytes of segment `index` of `record`, decoded from the candidates
 /// `fetch` answers and accepted only under a root its path proves.
 ///
@@ -1399,6 +1520,52 @@ mod tests {
         .unwrap();
         assert_eq!(len, content.len() as u64);
         assert!(out == content, "the view returns the content");
+    }
+
+    #[test]
+    fn the_verified_reader_hands_out_only_proven_segments() {
+        let content = noise(5_000, 7);
+        let up = prepare_public_upload(&content, &SMALL, &BudLimits::default(), test_space(&SMALL))
+            .unwrap();
+        assert!(up.segments.len() >= 3);
+        let fetch = |flip: bool| {
+            let up = up.clone();
+            move |index: u64| {
+                let i = usize::try_from(index).unwrap();
+                let mut symbols = up.segments[i].clone();
+                if flip && index == 1 {
+                    for s in &mut symbols {
+                        s.data[0] ^= 1;
+                    }
+                }
+                Ok(SegmentFetch {
+                    symbols,
+                    roots: vec![(up.segment_roots[i], up.segment_path(index).unwrap())],
+                })
+            }
+        };
+        let mut reader = VerifiedObjectReader::new(up.record.clone(), fetch(false)).unwrap();
+        let header = reader.header().unwrap();
+        let mut object = Vec::new();
+        reader.read_to_end(&mut object).unwrap();
+        assert_eq!(object.len() as u64, up.record.object_len);
+        assert_eq!(
+            super::super::segment::commit_object(&object, &SMALL).unwrap(),
+            up.record.commitment
+        );
+        assert_eq!(Header::decode_prefix(&object).unwrap().0, header);
+        assert!(
+            reader.header().is_err(),
+            "the header is read only at the start"
+        );
+
+        // A segment no proven root accepts stops the reader: nothing past
+        // the last proven segment is handed out.
+        let mut bad = VerifiedObjectReader::new(up.record.clone(), fetch(true)).unwrap();
+        let mut got = Vec::new();
+        assert!(bad.read_to_end(&mut got).is_err());
+        assert_eq!(got.as_slice(), &object[..got.len()]);
+        assert!(got.len() <= SMALL.segment_bytes() as usize);
     }
 
     #[test]

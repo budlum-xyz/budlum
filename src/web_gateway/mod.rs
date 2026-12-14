@@ -37,6 +37,9 @@
 //! - [`content_path`] is pure: the `/bud/<commitment>` door, its `ETag`
 //!   and its range requests, and the `/open` door a `bud://` link falls
 //!   back to when no native app takes it.
+//! - [`object_views`] is pure: the object host `bud.<suffix>` and its
+//!   `/o/<commitment>/text`, `/frames` and `/qr` paths, and the static page
+//!   that draws a frame stream on a canvas.
 //! - [`policy`] is pure: the response headers, the rate limiter and the block
 //!   list. A block list affects this gateway only; it never touches a chain
 //!   record.
@@ -58,5 +61,6 @@
 pub mod content_path;
 pub mod host;
 pub mod manifest;
+pub mod object_views;
 pub mod policy;
 pub mod resolve;

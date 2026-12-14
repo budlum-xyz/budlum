@@ -245,6 +245,30 @@ const ALIGN: [[u8; 7]; 40] = [
     [6, 30, 58, 86, 114, 142, 170],
 ];
 
+/// The level-L tables as JavaScript constants, `CAP` and `ALIGN`, indexed
+/// by `version - 1`: the numbers this encoder reads, for a page that draws
+/// the same symbols in a browser.
+#[must_use]
+pub fn level_l_tables_js() -> String {
+    let rows = |items: Vec<String>| items.join(",");
+    let cap = rows(
+        CAP_L
+            .iter()
+            .map(|(a, b, c, d, e, f)| format!("[{a},{b},{c},{d},{e},{f}]"))
+            .collect(),
+    );
+    let align = rows(
+        ALIGN
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row.iter().map(u8::to_string).collect();
+                format!("[{}]", cells.join(","))
+            })
+            .collect(),
+    );
+    format!("const CAP=[{cap}];\nconst ALIGN=[{align}];\n")
+}
+
 const fn side_len(version: u8) -> usize {
     17 + 4 * version as usize
 }

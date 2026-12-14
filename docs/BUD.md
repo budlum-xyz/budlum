@@ -1307,6 +1307,32 @@ segment still misses; a layout opens for cameras when at least three phones
 and two screens read 90 percent of its frames and `--repair` rebuilds the
 object. No rate is claimed for a layout no camera has read.
 
+### The object host
+
+A gateway with a `[bud]` source answers the reserved label `bud`
+(`bud.<suffix>`) with the views of any live object by its commitment, with
+no name and no command line:
+
+| Path | Answer |
+| --- | --- |
+| `GET /o/<commitment>/text` | The canonical `BUD-OBJECT 1` text, `text/plain`, streamed |
+| `GET /o/<commitment>/frames` | The frame stream file, `52 + frames x (4 + 26 + symbol)` bytes, two repair frames a segment |
+| `GET /o/<commitment>/qr` | A static page that reads the frame stream and draws it on a canvas (`?planes=3&tiles=2x2&px=4&fps=10`); the gateway draws no picture |
+
+Both answers are written from the object's symbols as the holders hand
+them out: the record must be the one every configured node answers, each
+segment is accepted only under a root its path proves, and the whole is
+held to the commitment before the last segment is written. A byte that is
+not proven is never written: a view whose symbols do not prove is refused
+before the answer starts, and one that stops later ends short of its
+length. The length is named first: the text's from the header and the
+object length (`text_len`), the frame stream's from the record. A sealed
+object's text is served too; its bytes are ciphertext and its symbols are
+public. The answers carry the commitment as their `ETag`, an immutable
+cache header and the gateway's rate and fill budgets. `bud` is a reserved
+label: the object host is answered before any name is looked at, so no
+site can stand there (`a_site_name_cannot_shadow_the_object_host`).
+
 ### Live content
 
 A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain
