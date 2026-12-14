@@ -60,6 +60,78 @@ pub struct PlacementParams {
     pub seed_lag_epochs: u64,
     /// How long a holder has to acknowledge a share it was assigned.
     pub ack_deadline_secs: u64,
+    /// How full the network may be filled, in ppm of its capacity: a
+    /// registration that would take the live object bytes above this share
+    /// of what the Full custodians can hold is refused.
+    #[serde(default = "default_capacity_fill_ppm")]
+    pub capacity_fill_ppm: u32,
+}
+
+const fn default_capacity_fill_ppm() -> u32 {
+    800_000
+}
+
+/// What happens to an object others stand on when its owner deletes it or
+/// burns its last NFT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RetireMode {
+    /// Ownership passes to a successor drawn from those standing on the
+    /// object; nothing is re-encoded.
+    #[default]
+    Handover,
+    /// Each dependent is re-encoded onto a successor base and the base
+    /// retires through attested moves.
+    Rebase,
+}
+
+/// The reference rules: how a base retires and how many may stand on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceParams {
+    /// How a base others stand on retires.
+    pub retire_mode: RetireMode,
+    /// Most dependents one foreign base takes.
+    pub max_dependents: u32,
+}
+
+impl ReferenceParams {
+    /// The public testnet's reference rules.
+    pub const TESTNET: Self = Self {
+        retire_mode: RetireMode::Handover,
+        max_dependents: 65_536,
+    };
+}
+
+impl Default for ReferenceParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
+/// The rules of party-held records: sessions whose bytes live only on the
+/// parties' own nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyParams {
+    /// Most parties one session or record names.
+    pub max_parties: u32,
+    /// Most party records one account takes part in.
+    pub max_records_per_account: u32,
+    /// How long a party record waits for every party to confirm it.
+    pub pending_secs: u64,
+}
+
+impl PartyParams {
+    /// The public testnet's party rules.
+    pub const TESTNET: Self = Self {
+        max_parties: 8,
+        max_records_per_account: 4_096,
+        pending_secs: DAY_SECS,
+    };
+}
+
+impl Default for PartyParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
 }
 
 /// This type is exposed for readers of the `BudParams::repair` field.
@@ -131,6 +203,12 @@ pub struct BudParams {
     /// existed starts with the testnet values.
     #[serde(default)]
     pub retention: RetentionParams,
+    /// The reference rules (retirement and dependents).
+    #[serde(default)]
+    pub reference: ReferenceParams,
+    /// Party-held record rules.
+    #[serde(default)]
+    pub party: PartyParams,
     /// Seconds per epoch: slot duration times slots per epoch, from the
     /// genesis file. Not a governance key.
     pub epoch_secs: u64,
@@ -157,13 +235,12 @@ pub struct AuditEpochs {
 
 /// The governance keys of the B.U.D. parameters, each `bud.<group>.<field>`.
 pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
-    "bud.limits.max_content_bytes",
-    "bud.limits.min_lifetime_days",
-    "bud.limits.max_lifetime_days",
+    "bud.limits.max_object_bytes",
     "bud.limits.mobile_quota_min_bytes",
     "bud.limits.mobile_quota_max_bytes",
     "bud.fees.price_per_gib_year",
     "bud.fees.min_fee",
+    "bud.fees.reference_share_ppm",
     "bud.audit.full_window_secs",
     "bud.audit.mobile_window_secs",
     "bud.audit.full_loss_secs",
@@ -174,12 +251,18 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.placement.max_full_holders",
     "bud.placement.max_mobile_holders",
     "bud.placement.ack_deadline_secs",
+    "bud.placement.capacity_fill_ppm",
     "bud.repair.space_multiplier",
     "bud.repair.repair_audit_ppm",
     "bud.retention.paid_view_secs",
     "bud.retention.tombstone_secs",
     "bud.retention.decline_secs",
     "bud.retention.max_declines_per_validator",
+    "bud.reference.retire_mode",
+    "bud.reference.max_dependents",
+    "bud.party.max_parties",
+    "bud.party.max_records_per_account",
+    "bud.party.pending_secs",
 ];
 
 impl BudParams {
@@ -203,12 +286,15 @@ impl BudParams {
             max_mobile_holders: 1024,
             seed_lag_epochs: 3,
             ack_deadline_secs: 30 * 60,
+            capacity_fill_ppm: 800_000,
         },
         repair: RepairParams {
             space_multiplier: 4,
             repair_audit_ppm: 10_000,
         },
         retention: RetentionParams::TESTNET,
+        reference: ReferenceParams::TESTNET,
+        party: PartyParams::TESTNET,
         epoch_secs: TESTNET_EPOCH_SECS,
     };
 
@@ -248,6 +334,7 @@ impl BudParams {
             price_per_gib_year: self.fees.price_per_gib_year,
             min_fee: self.fees.min_fee,
             epochs_per_day: self.epochs_per_day(),
+            reference_share_ppm: self.fees.reference_share_ppm,
         }
     }
 
@@ -268,6 +355,24 @@ impl BudParams {
     #[must_use]
     pub const fn ack_deadline_epochs(&self) -> u64 {
         self.epochs_for(self.placement.ack_deadline_secs)
+    }
+
+    /// The shortest lifetime a registration may carry, in epochs: long
+    /// enough for the placement seed to arrive and the first holders to
+    /// acknowledge (`seed_lag_epochs + ack_deadline_epochs + 1`). There is
+    /// no upper bound.
+    #[must_use]
+    pub const fn min_lifetime_epochs(&self) -> u64 {
+        self.placement
+            .seed_lag_epochs
+            .saturating_add(self.ack_deadline_epochs())
+            .saturating_add(1)
+    }
+
+    /// How long a party record waits for every confirmation, in epochs.
+    #[must_use]
+    pub const fn party_pending_epochs(&self) -> u64 {
+        self.epochs_for(self.party.pending_secs)
     }
 
     /// How long a paid view receipt is kept, in epochs.
@@ -329,6 +434,19 @@ impl BudParams {
         if p.ack_deadline_secs == 0 {
             return Err("bud.placement.ack_deadline_secs must be positive".into());
         }
+        if p.capacity_fill_ppm == 0 || p.capacity_fill_ppm > 1_000_000 {
+            return Err("bud.placement.capacity_fill_ppm is ppm in 1..=1000000".into());
+        }
+        if self.fees.reference_share_ppm > 1_000_000 {
+            return Err("bud.fees.reference_share_ppm is ppm".into());
+        }
+        if self.reference.max_dependents == 0 {
+            return Err("bud.reference.max_dependents must be positive".into());
+        }
+        let y = &self.party;
+        if y.max_parties < 2 || y.max_records_per_account == 0 || y.pending_secs == 0 {
+            return Err("bud.party: two parties, one record and a positive wait at least".into());
+        }
         let r = &self.repair;
         if r.space_multiplier < 2 {
             return Err(
@@ -366,9 +484,7 @@ impl BudParams {
             v.parse::<u32>().map_err(|e| format!("invalid {key}: {e}"))
         };
         match key {
-            "bud.limits.max_content_bytes" => next.limits.max_content_bytes = int(value)?,
-            "bud.limits.min_lifetime_days" => next.limits.min_lifetime_days = small(value)?,
-            "bud.limits.max_lifetime_days" => next.limits.max_lifetime_days = small(value)?,
+            "bud.limits.max_object_bytes" => next.limits.max_object_bytes = int(value)?,
             "bud.limits.mobile_quota_min_bytes" => {
                 next.limits.mobile_quota_min_bytes = int(value)?;
             }
@@ -377,6 +493,7 @@ impl BudParams {
             }
             "bud.fees.price_per_gib_year" => next.fees.price_per_gib_year = int(value)?,
             "bud.fees.min_fee" => next.fees.min_fee = int(value)?,
+            "bud.fees.reference_share_ppm" => next.fees.reference_share_ppm = small(value)?,
             "bud.audit.full_window_secs" => next.audit.full_window_secs = int(value)?,
             "bud.audit.mobile_window_secs" => next.audit.mobile_window_secs = int(value)?,
             "bud.audit.full_loss_secs" => next.audit.full_loss_secs = int(value)?,
@@ -389,6 +506,9 @@ impl BudParams {
                 next.placement.max_mobile_holders = small(value)?;
             }
             "bud.placement.ack_deadline_secs" => next.placement.ack_deadline_secs = int(value)?,
+            "bud.placement.capacity_fill_ppm" => {
+                next.placement.capacity_fill_ppm = small(value)?;
+            }
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
             "bud.retention.paid_view_secs" => next.retention.paid_view_secs = int(value)?,
@@ -397,6 +517,19 @@ impl BudParams {
             "bud.retention.max_declines_per_validator" => {
                 next.retention.max_declines_per_validator = small(value)?;
             }
+            "bud.reference.retire_mode" => {
+                next.reference.retire_mode = match value {
+                    "Handover" => RetireMode::Handover,
+                    "Rebase" => RetireMode::Rebase,
+                    other => return Err(format!("invalid {key}: {other}")),
+                };
+            }
+            "bud.reference.max_dependents" => next.reference.max_dependents = small(value)?,
+            "bud.party.max_parties" => next.party.max_parties = small(value)?,
+            "bud.party.max_records_per_account" => {
+                next.party.max_records_per_account = small(value)?;
+            }
+            "bud.party.pending_secs" => next.party.pending_secs = int(value)?,
             other => return Err(format!("unknown B.U.D. parameter: {other}")),
         }
         next.validate()?;
@@ -444,7 +577,14 @@ mod tests {
                 .strip_prefix("bud.")
                 .and_then(|k| k.split_once('.'))
                 .unwrap();
-            let old = current[group][field].as_u64().unwrap();
+            let Some(old) = current[group][field].as_u64() else {
+                // The one non-numeric key, the retirement mode.
+                assert_eq!(*key, "bud.reference.retire_mode");
+                let next = base.with_update(key, "Rebase").unwrap();
+                assert_eq!(next.reference.retire_mode, RetireMode::Rebase);
+                assert!(base.with_update(key, "Burn").is_err());
+                continue;
+            };
             let next = base.with_update(key, &(old + 1).to_string());
             if let Ok(next) = next {
                 let moved = serde_json::to_value(next).unwrap();
@@ -458,5 +598,40 @@ mod tests {
         assert!(base.with_update("bud.audit.full_loss_secs", "60").is_err());
         assert!(base.with_update("bud.epoch_secs", "1").is_err());
         assert!(base.with_update("bud.fees.min_fee", "x").is_err());
+        assert!(base
+            .with_update("bud.placement.capacity_fill_ppm", "0")
+            .is_err());
+        assert!(base
+            .with_update("bud.placement.capacity_fill_ppm", "1000001")
+            .is_err());
+        assert!(base
+            .with_update("bud.limits.min_lifetime_days", "30")
+            .is_err());
+    }
+
+    #[test]
+    fn the_lifetime_floor_is_the_placement_and_acknowledgement_window() {
+        let t = BudParams::TESTNET;
+        assert_eq!(t.ack_deadline_epochs(), 12);
+        assert_eq!(t.min_lifetime_epochs(), 3 + 12 + 1);
+        assert_eq!(t.min_lifetime_epochs() * t.epoch_secs, 40 * 60);
+    }
+
+    #[test]
+    fn a_genesis_set_without_the_new_groups_starts_with_the_testnet_values() {
+        let mut json = serde_json::to_value(BudParams::TESTNET).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("reference");
+        obj.remove("party");
+        obj["placement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("capacity_fill_ppm");
+        obj["fees"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reference_share_ppm");
+        let back: BudParams = serde_json::from_value(json).unwrap();
+        assert_eq!(back, BudParams::TESTNET);
     }
 }

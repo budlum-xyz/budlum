@@ -69,7 +69,7 @@ whole of it.
  per-object source-block ceiling.
 - All lengths and offsets are `u64`. Nothing in the layout or the streamer
  truncates at 4 GiB.
-- The object ceiling is the genesis parameter `BudLimits::max_content_bytes`
+- The object ceiling is the genesis parameter `BudLimits::max_object_bytes`
  (16 GiB in the testnet genesis set). `fountain::check_object_ceiling` applies it, and
  `fountain::encode_stream` calls it before the first byte is read.
 - The code is systematic: source symbols 0 to `k - 1` are the segment bytes, and

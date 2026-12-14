@@ -114,6 +114,15 @@ impl Network {
         }
     }
 
+    /// Whether this is a public network (testnet or mainnet): the networks
+    /// whose storage door holds records to the canonical profile, the
+    /// lifetime floor and the network's capacity. Devnet and unit tests keep
+    /// small profiles and short lifetimes.
+    #[must_use]
+    pub const fn is_public_network(&self) -> bool {
+        matches!(self, Self::Mainnet | Self::Testnet)
+    }
+
     #[must_use]
     pub fn epoch_len(&self) -> u64 {
         self.consensus_params().epoch_len

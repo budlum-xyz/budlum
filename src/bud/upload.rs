@@ -37,24 +37,6 @@ pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
 pub const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
 
-/// Maximum open upload sessions per account.
-pub const MAX_OPEN_SESSIONS_PER_ACCOUNT: usize = 4;
-
-/// Maximum daily uploaded bytes per account (64 GiB).
-pub const MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT: u64 = 64 * 1024 * 1024 * 1024;
-
-/// Maximum concurrent upload sessions per gateway node.
-pub const MAX_GATEWAY_SESSIONS: usize = 64;
-
-/// Upload session TTL in seconds (6 hours).
-pub const UPLOAD_SESSION_TTL_SECS: u64 = 6 * 3600;
-
-/// Minimum paid lifetime in epochs (~30 days at 150s epochs = 17,280 epochs).
-pub const MIN_LIFETIME_DAYS: u64 = 30;
-
-/// Maximum paid lifetime in days (10 years = 3,650 days).
-pub const MAX_LIFETIME_DAYS: u64 = 3_650;
-
 /// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB).
 pub const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -67,14 +49,23 @@ pub const CLOSED_FLAG_BIT3: u8 = 0x08;
 /// Errors refused by [`UploadSessionManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
-    /// Gateway has reached `MAX_GATEWAY_SESSIONS` (64).
+    /// Gateway has reached the chain's `sessions_per_gateway`.
     GatewayFull,
-    /// Account has reached `MAX_OPEN_SESSIONS_PER_ACCOUNT` (4).
+    /// Account has reached the chain's `sessions_per_account`.
     TooManyAccountSessions,
     /// Client IP has reached `MAX_CONCURRENT_SESSIONS_PER_IP` (2).
     TooManyIpSessions,
-    /// Account exceeded `MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT` (64 GiB).
+    /// Account exceeded the chain's `daily_upload_bytes_per_account`.
     DailyQuotaExceeded,
+    /// The lifetime is shorter than the chain's floor: an object must live
+    /// long enough to be placed and acknowledged.
+    LifetimeTooShort {
+        /// The shortest lifetime the chain admits, in epochs.
+        min_epochs: u64,
+    },
+    /// The delivery queue holds as much as it may: no new session opens
+    /// until queued shares reach their holders.
+    DeliveryQueueFull,
     /// Content length exceeds `MAX_UPLOAD_SESSION_BYTES` (16 GiB) or genesis limits.
     Limit(LimitError),
     /// Eager upload pipeline cannot safely buffer this much input; use a streaming gateway.
@@ -270,6 +261,9 @@ impl Drop for ActiveUploadSession {
 pub struct UploadSessionManager {
     next_id: u64,
     limits: BudLimits,
+    /// The shortest lifetime the chain admits, in epochs
+    /// ([`super::params::BudParams::min_lifetime_epochs`]).
+    min_lifetime_epochs: u64,
     sessions: BTreeMap<u64, ActiveUploadSession>,
     daily_account_bytes: BTreeMap<(u64, Address), u64>,
 }
@@ -281,6 +275,10 @@ impl UploadSessionManager {
         Self {
             next_id: 1,
             limits,
+            // A manager built without the chain's parameters admits any
+            // positive lifetime; the node installs the chain's floor with
+            // [`Self::set_params`] before it serves a session.
+            min_lifetime_epochs: 1,
             sessions: BTreeMap::new(),
             daily_account_bytes: BTreeMap::new(),
         }
@@ -292,16 +290,30 @@ impl UploadSessionManager {
         self.limits = limits;
     }
 
-    /// Purge sessions older than `UPLOAD_SESSION_TTL_SECS` (6 hours) and prune
+    /// Follow the chain's whole parameter set: its limits and its lifetime
+    /// floor.
+    pub fn set_params(&mut self, params: &super::params::BudParams) {
+        self.limits = params.limits;
+        self.min_lifetime_epochs = params.min_lifetime_epochs();
+    }
+
+    /// The limits the manager enforces.
+    #[must_use]
+    pub const fn limits(&self) -> &BudLimits {
+        &self.limits
+    }
+
+    /// Purge sessions older than the chain's `upload_session_secs` and prune
     /// historical daily quota buckets so node RAM stays strictly bounded.
     pub fn purge_expired(&mut self, now_sec: u64) {
         let cur_day = now_sec / 86_400;
+        let ttl = self.limits.upload_session_secs;
         self.daily_account_bytes
             .retain(|(bucket, _), _| *bucket >= cur_day);
         let expired: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|(_, s)| now_sec.saturating_sub(s.opened_at_sec) > UPLOAD_SESSION_TTL_SECS)
+            .filter(|(_, s)| now_sec.saturating_sub(s.opened_at_sec) > ttl)
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -345,19 +357,26 @@ impl UploadSessionManager {
             return Err(UploadError::Bof1(Bof1Error::ContentMismatch));
         }
         if declared_len > MAX_UPLOAD_SESSION_BYTES {
-            return Err(UploadError::Limit(LimitError::ContentTooLarge {
+            return Err(UploadError::Limit(LimitError::ObjectTooLarge {
                 len: declared_len,
                 max: MAX_UPLOAD_SESSION_BYTES,
             }));
         }
-        self.limits.admit_content(declared_len)?;
+        self.limits.admit_object(declared_len)?;
         if declared_len > MAX_BUFFERED_UPLOAD_BYTES {
             return Err(UploadError::BufferedUploadTooLarge {
                 len: declared_len,
                 max: MAX_BUFFERED_UPLOAD_BYTES,
             });
         }
-        if self.sessions.len() >= MAX_GATEWAY_SESSIONS {
+        if lifetime_epochs < self.min_lifetime_epochs {
+            return Err(UploadError::LifetimeTooShort {
+                min_epochs: self.min_lifetime_epochs,
+            });
+        }
+        let gateway_cap = usize::try_from(self.limits.sessions_per_gateway).unwrap_or(usize::MAX);
+        let account_cap = usize::try_from(self.limits.sessions_per_account).unwrap_or(usize::MAX);
+        if self.sessions.len() >= gateway_cap {
             return Err(UploadError::GatewayFull);
         }
         let acc_open = self
@@ -365,7 +384,7 @@ impl UploadSessionManager {
             .values()
             .filter(|s| s.account == account)
             .count();
-        if acc_open >= MAX_OPEN_SESSIONS_PER_ACCOUNT {
+        if acc_open >= account_cap {
             return Err(UploadError::TooManyAccountSessions);
         }
         let ip_open = self
@@ -382,7 +401,7 @@ impl UploadSessionManager {
             .get(&(day_bucket, account))
             .copied()
             .unwrap_or(0);
-        if used_today.saturating_add(declared_len) > MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT {
+        if used_today.saturating_add(declared_len) > self.limits.daily_upload_bytes_per_account {
             return Err(UploadError::DailyQuotaExceeded);
         }
         self.daily_account_bytes.insert(
@@ -400,7 +419,7 @@ impl UploadSessionManager {
                 opened_at_sec: now_sec,
                 declared_len,
                 received_len: 0,
-                lifetime_epochs: lifetime_epochs.max(1),
+                lifetime_epochs,
                 pre_sealed_object,
                 hasher: PublicHasher::new(),
                 buffer: Vec::new(),
@@ -409,13 +428,14 @@ impl UploadSessionManager {
         Ok(id)
     }
 
-    /// Open an upload session parameterized in storage `lifetime_days` (`[30, 3650]` on testnet),
-    /// enforcing [`BudLimits::admit_lifetime`] and converting days to epochs of the
-    /// chain's epoch length (`params`).
+    /// Open an upload session for `lifetime_days`, converted to epochs of the
+    /// chain's epoch length (`params`). The chain's lifetime floor in epochs
+    /// is the only bound; there is no upper bound.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// [`UploadError::LifetimeTooShort`] below the floor, or any refusal of
+    /// [`Self::open_session`].
     pub fn open_session_for_days(
         &mut self,
         client: (Address, [u8; 16]),
@@ -425,7 +445,7 @@ impl UploadSessionManager {
         pre_sealed_object: bool,
         (now_sec, params): (u64, &super::params::BudParams),
     ) -> Result<u64, UploadError> {
-        self.limits.admit_lifetime(lifetime_days)?;
+        self.set_params(params);
         let lifetime_epochs = params.lifetime_epochs(lifetime_days);
         self.open_session(
             client,
@@ -932,7 +952,7 @@ mod tests {
             .open_session(([8; 32], [5; 16]), 1024, 0, 20, false, 1_000)
             .unwrap();
         mgr.append_chunk(partial, &[0xAB; 256], 1_001).unwrap();
-        mgr.purge_expired(1_000 + UPLOAD_SESSION_TTL_SECS + 1);
+        mgr.purge_expired(1_000 + BudLimits::default().upload_session_secs + 1);
         assert_eq!(
             mgr.daily_account_bytes.get(&(0, [8; 32])).copied(),
             Some(256)

@@ -1514,10 +1514,10 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
     let proposer_bal_before = state.get_balance(&proposer);
     let endowment_acct = crate::bud::fees::custody_endowment_account();
     let endowment_bal_before = state.get_balance(&endowment_acct);
-    let expected_replace_fee =
-        state
-            .bud
-            .replacement_fee(&old_key, &new_up.record, state.epoch_index);
+    let expected_replace_fee = state
+        .bud
+        .replacement_fee(&old_key, &new_up.record, state.epoch_index)
+        .unwrap();
     assert!(expected_replace_fee > 0);
     apply(
         &mut state,
@@ -1964,4 +1964,207 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
         state.get_balance(&custody_endowment_account()),
         end_bal_1 + paid_amt
     );
+}
+
+/// A registration on a public chain id.
+fn testnet_register(
+    from: Address,
+    nonce: u64,
+    record: crate::bud::pipeline::ObjectRecord,
+    lifetime_epochs: u64,
+) -> Transaction {
+    Transaction::new_with_chain_id(
+        from,
+        Address::zero(),
+        0,
+        1,
+        nonce,
+        Vec::new(),
+        crate::core::chain_config::Network::Testnet
+            .chain_id()
+            .value(),
+        TransactionType::Bud(Box::new(BudTx::RegisterObject {
+            record,
+            lifetime_epochs,
+            gateway: None,
+        })),
+    )
+}
+
+/// Content of `n` bytes no codec shrinks.
+fn incompressible(tag: u8, n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n + 32);
+    let mut i = 0u64;
+    while out.len() < n {
+        out.extend_from_slice(&crate::core::hash::hash_fields_bytes(&[
+            &[tag],
+            &i.to_le_bytes(),
+        ]));
+        i += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+fn p0_upload(content: &[u8]) -> crate::bud::pipeline::PreparedUpload {
+    let space =
+        crate::bud::pipeline::committed_symbols(&Profile::P0, &crate::bud::BudParams::default())
+            .unwrap();
+    prepare_public_upload(content, &Profile::P0, &BudLimits::default(), space).unwrap()
+}
+
+#[test]
+fn a_record_with_a_foreign_profile_is_refused_on_testnet() {
+    let uploader = Address::from([41u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&uploader, 1_000_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let root = state.calculate_state_root();
+    let small =
+        prepare_public_upload(b"a small profile", &P, &BudLimits::default(), space()).unwrap();
+    let err = Executor::apply_transaction(
+        &mut state,
+        &testnet_register(uploader, 0, small.record.clone(), 100),
+    )
+    .expect_err("a foreign profile must not register on testnet");
+    assert!(err.contains("ForeignProfile"), "{err}");
+    assert_eq!(
+        state.calculate_state_root(),
+        root,
+        "a refusal writes nothing"
+    );
+    assert_eq!(state.get_balance(&uploader), 1_000_000);
+
+    // The same record registers on devnet, where unit profiles stay usable.
+    apply(
+        &mut state,
+        &storage_tx(
+            uploader,
+            0,
+            1,
+            0,
+            BudTx::RegisterObject {
+                record: small.record,
+                lifetime_epochs: 100,
+                gateway: None,
+            },
+        ),
+    )
+    .unwrap();
+
+    // The canonical profile registers on testnet.
+    let canonical = p0_upload(b"the canonical profile");
+    Executor::apply_transaction(
+        &mut state,
+        &testnet_register(uploader, 1, canonical.record, 100),
+    )
+    .expect("a P0 record registers on testnet");
+}
+
+#[test]
+fn a_lifetime_below_the_placement_window_is_refused_on_testnet() {
+    let uploader = Address::from([42u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&uploader, 1_000_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let floor = state.bud.params().min_lifetime_epochs();
+    assert_eq!(floor, 16, "40 minutes of 150-second epochs");
+    let up = p0_upload(b"forty minutes");
+    let err = Executor::apply_transaction(
+        &mut state,
+        &testnet_register(uploader, 0, up.record.clone(), floor - 1),
+    )
+    .expect_err("below the floor");
+    assert!(err.contains("LifetimeTooShort { min_epochs: 16 }"), "{err}");
+    assert_eq!(state.get_balance(&uploader), 1_000_000, "no fee is taken");
+    Executor::apply_transaction(&mut state, &testnet_register(uploader, 0, up.record, floor))
+        .expect("the floor itself registers");
+}
+
+#[test]
+fn the_documented_lifetime_examples_hold_on_testnet() {
+    let uploader = Address::from([43u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&uploader, 1_000 * crate::tokenomics::BUD_UNIT);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let up = p0_upload(b"ten thousand years of storage");
+    let lifetime = 10_000 * 365 * state.bud.params().epochs_per_day();
+    let fee = state.bud.registration_fee(&up.record, lifetime).unwrap();
+    let before = state.get_balance(&uploader);
+    Executor::apply_transaction(
+        &mut state,
+        &testnet_register(uploader, 0, up.record.clone(), lifetime),
+    )
+    .expect("ten thousand years are accepted");
+    assert_eq!(
+        before - state.get_balance(&uploader),
+        fee + 1,
+        "priced and paid"
+    );
+    let key = up.record.commitment;
+    assert_eq!(
+        state.bud.object(&key).unwrap().expires_at,
+        state.epoch_index + lifetime
+    );
+}
+
+#[test]
+fn a_registration_beyond_capacity_is_refused_on_testnet_and_charges_nothing() {
+    let uploader = Address::from([44u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&uploader, 1_000_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let mut params = *state.bud.params();
+    params.placement.capacity_fill_ppm = 1;
+    state.bud.set_params(params);
+    let left = state.bud.capacity_left();
+    let up = p0_upload(&incompressible(3, usize::try_from(left).unwrap() + 4096));
+    assert!(up.record.object_len > left);
+    let root = state.calculate_state_root();
+    let err =
+        Executor::apply_transaction(&mut state, &testnet_register(uploader, 0, up.record, 100))
+            .expect_err("the network cannot hold it");
+    assert!(err.contains("CapacityExceeded"), "{err}");
+    assert_eq!(state.calculate_state_root(), root);
+    assert_eq!(state.get_balance(&uploader), 1_000_000, "no fee is taken");
+}
+
+#[test]
+fn object_replacement_is_closed_on_testnet() {
+    use crate::core::chain_config::Network;
+    assert!(!crate::bud::replace::replace_object_is_open(
+        Network::Testnet.chain_id().value(),
+        u64::MAX
+    ));
+    assert!(!crate::bud::replace::replace_object_is_open(
+        Network::Mainnet.chain_id().value(),
+        0
+    ));
+    assert!(crate::bud::replace::replace_object_is_open(
+        Network::Devnet.chain_id().value(),
+        0
+    ));
+    let sender = Address::from([45u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&sender, 1_000_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let up = p0_upload(b"replacement door");
+    let tx = Transaction::new_with_chain_id(
+        sender,
+        Address::zero(),
+        0,
+        1,
+        0,
+        Vec::new(),
+        Network::Testnet.chain_id().value(),
+        TransactionType::Bud(Box::new(BudTx::ReplaceObject {
+            old_object: [7u8; 32],
+            new_record: up.record,
+            attestations: Vec::new(),
+            proposer_stake: 0,
+        })),
+    );
+    let err = Executor::apply_transaction(&mut state, &tx).expect_err("closed");
+    assert!(err.contains("object replacement is closed"), "{err}");
+    assert_eq!(state.get_balance(&sender), 1_000_000);
 }

@@ -72,6 +72,14 @@ pub struct FeeParams {
     /// ([`super::params::BudParams::fee_schedule`]); the stored value is
     /// not read.
     pub epochs_per_day: u64,
+    /// The share of the storage fee an open reference map pays for the
+    /// bytes it borrows from foreign bases, in ppm.
+    #[serde(default = "default_reference_share_ppm")]
+    pub reference_share_ppm: u32,
+}
+
+const fn default_reference_share_ppm() -> u32 {
+    100_000
 }
 
 impl FeeParams {
@@ -81,6 +89,7 @@ impl FeeParams {
         price_per_gib_year: DEFAULT_PRICE_PER_GIB_YEAR_BUD,
         min_fee: MIN_STORAGE_FEE_BUD,
         epochs_per_day: 86_400u64.div_ceil(super::params::TESTNET_EPOCH_SECS),
+        reference_share_ppm: 100_000,
     };
 }
 
@@ -132,6 +141,37 @@ impl FeeRecord {
     /// `profile`, before any record exists: what a storage plan quotes.
     #[must_use]
     pub fn from_layout(object_len: u64, profile: &super::limits::Profile) -> Self {
+        let symbol_bytes = u64::from(profile.symbol_size);
+        let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
+            return Self::default();
+        };
+        // A layout has at most two distinct `k` values (full segments and
+        // the last one), so the per-segment sum is a closed form: the work
+        // does not grow with the segment count.
+        let per = |k: u64| k.saturating_add(2).saturating_mul(3).div_ceil(2);
+        let full = seg.full_segments();
+        let tail = if full == seg.count() {
+            0
+        } else {
+            per(seg.last_source_symbols())
+        };
+        let symbols = full
+            .saturating_mul(per(seg.max_source_symbols_per_segment()))
+            .saturating_add(tail);
+        Self {
+            user_physical_bytes: symbols.saturating_mul(symbol_bytes),
+            decentralization_physical_bytes: 0,
+        }
+    }
+
+    /// The per-segment walk the closed form replaces, kept so tests can
+    /// hold the two equal on random layouts.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_layout_by_segments(
+        object_len: u64,
+        profile: &super::limits::Profile,
+    ) -> Self {
         let symbol_bytes = u64::from(profile.symbol_size);
         let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
             return Self::default();
@@ -414,6 +454,48 @@ pub fn distribute_object_endowment_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fee_of_a_layout_is_the_same_by_formula_and_by_segments() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let profiles = [
+            super::super::limits::Profile::P0,
+            super::super::limits::Profile {
+                id: 0,
+                qr_version: 1,
+                symbol_size: 7,
+                fps: 1,
+                k_max: 3,
+            },
+            super::super::limits::Profile {
+                id: 0,
+                qr_version: 1,
+                symbol_size: 128,
+                fps: 1,
+                k_max: 16,
+            },
+        ];
+        for profile in &profiles {
+            let seg = profile.segment_bytes();
+            let mut lengths = vec![0, 1, seg - 1, seg, seg + 1, 3 * seg, 3 * seg + 5];
+            for _ in 0..400 {
+                lengths.push(next() % (seg.saturating_mul(40)));
+            }
+            for len in lengths {
+                assert_eq!(
+                    FeeRecord::from_layout(len, profile),
+                    FeeRecord::from_layout_by_segments(len, profile),
+                    "length {len}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn one_gib_for_one_year_costs_one_bud_and_tiny_objects_pay_minimum() {

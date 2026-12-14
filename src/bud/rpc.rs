@@ -205,7 +205,7 @@ impl BudRpcService {
         let registry = view.registry;
         match method {
             "bud_storageUploadOpen" => {
-                self.uploads.set_limits(registry.params().limits);
+                self.uploads.set_params(registry.params());
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
@@ -322,7 +322,21 @@ impl BudRpcService {
             }
             "bud_storageGetCustody" => {
                 let validator: Address = parse_hex32(params.get("validator"), "validator")?;
-                Ok(registry.query_json(&BudQuery::Custody(validator)))
+                let cursor = match params.get("cursor") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(parse_hex32(params.get("cursor"), "cursor")?),
+                };
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map_or(super::registry::MAX_CUSTODY_PAGE, |l| {
+                        usize::try_from(l).unwrap_or(usize::MAX)
+                    });
+                let pending = params
+                    .get("pending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(registry.custody_page(&validator, cursor, limit, pending))
             }
             "bud_storageGetSymbols" => {
                 let holder: Address = parse_hex32(params.get("holder"), "holder")?;

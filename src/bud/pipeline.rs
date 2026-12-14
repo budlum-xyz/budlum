@@ -237,7 +237,7 @@ pub fn prepare_public_upload(
     symbols_per_segment: u32,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     // The codec register picks the shortest verified representation; the
     // object carries the codec and its payload, and nothing after the
@@ -294,7 +294,7 @@ pub fn prepare_derived_upload(
     symbols_per_segment: u32,
 ) -> Result<Option<PreparedUpload>, PipelineError> {
     let len = u64::try_from(content.len()).map_err(|_| PipelineError::TooLarge)?;
-    limits.admit_content(len).map_err(PipelineError::Limit)?;
+    limits.admit_object(len).map_err(PipelineError::Limit)?;
     if len > bud_codec::MAX_BLOCK_BYTES || base_content.is_empty() {
         return Ok(None);
     }
@@ -425,7 +425,7 @@ pub fn prepare_volume_upload(
     let mut volume = AggregationVolume::new(visibility, capacity)?;
     for object in objects {
         limits
-            .admit_content(object.bytes.len() as u64)
+            .admit_object(object.bytes.len() as u64)
             .map_err(PipelineError::Limit)?;
         if commit_object(&object.bytes, profile) != Some(object.commitment) {
             return Err(PipelineError::CommitmentMismatch);
@@ -944,7 +944,7 @@ pub fn prepare_public_upload_two_path(
     symbols_per_segment: u32,
 ) -> Result<(PreparedUpload, [u8; 32]), PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     let selected = bud_codec::select(content);
     let candidate = Object::public_coded(selected.codec, selected.payload.clone(), content)?;
@@ -1052,7 +1052,7 @@ pub fn prepare_sealed_upload(
     symbols_per_segment: u32,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     if salt == [0u8; super::seal::SEAL_SALT_LEN] {
         return Err(PipelineError::Seal(
@@ -1276,7 +1276,7 @@ mod tests {
     #[test]
     fn upload_refuses_limits_and_thin_placements() {
         let limits = BudLimits {
-            max_content_bytes: 10,
+            max_object_bytes: 10,
             ..Default::default()
         };
         assert!(matches!(

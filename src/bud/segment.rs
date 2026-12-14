@@ -116,6 +116,50 @@ impl Segmentation {
         Some(if k == 0 { 1 } else { k })
     }
 
+    /// The number of segments that carry the most source symbols: every
+    /// segment but the last, and the last too when it is full. A layout has
+    /// at most two distinct `k` values, so any per-segment sum is a closed
+    /// form over this count and [`Self::last_source_symbols`].
+    #[must_use]
+    pub const fn full_segments(&self) -> u64 {
+        let count = self.count();
+        if self.object_len != 0 && self.object_len % self.segment_bytes == 0 {
+            count
+        } else {
+            count - 1
+        }
+    }
+
+    /// Source symbols of a full segment (`k_max`).
+    #[must_use]
+    pub const fn max_source_symbols_per_segment(&self) -> u64 {
+        let k = self.segment_bytes / self.symbol_size;
+        if k == 0 {
+            1
+        } else {
+            k
+        }
+    }
+
+    /// Source symbols of the last segment.
+    #[must_use]
+    pub const fn last_source_symbols(&self) -> u64 {
+        match self.source_symbols(self.count() - 1) {
+            Some(k) => k,
+            None => 1,
+        }
+    }
+
+    /// The largest `k` of any segment, without walking the segments.
+    #[must_use]
+    pub const fn widest_source_symbols(&self) -> u64 {
+        if self.count() > 1 {
+            self.max_source_symbols_per_segment()
+        } else {
+            self.last_source_symbols()
+        }
+    }
+
     /// Total source symbols of the object (the frame count of the logical
     /// path without repair).
     #[must_use]
@@ -385,7 +429,7 @@ mod tests {
             (1024 * 1024) + 1,
             64 * (1024 * 1024) + 1,
             4 * super::super::limits::GIB + 1,
-            crate::bud::limits::BudLimits::default().max_content_bytes,
+            crate::bud::limits::BudLimits::default().max_object_bytes,
         ] {
             let layout = Segmentation::new(len, &p0).unwrap();
             let last = layout.count() - 1;
@@ -429,7 +473,7 @@ mod tests {
     #[ignore = "nightly T4: streams a 16 GiB object under bounded segment buffer"]
     fn bud_sixteen_gib_object() {
         let p0 = Profile::P0;
-        let target_len = crate::bud::limits::BudLimits::default().max_content_bytes;
+        let target_len = crate::bud::limits::BudLimits::default().max_object_bytes;
         assert_eq!(target_len, 16 * super::super::limits::GIB);
         let two_segments = 2 * usize::try_from(p0.segment_bytes()).unwrap();
         let chunk = vec![0xA3u8; 4 * 1024 * 1024];

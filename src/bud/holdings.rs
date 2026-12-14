@@ -462,6 +462,23 @@ impl View<'_> {
         for r in self.custody.renewals.iter().filter(|r| r.acked) {
             replaced.entry(r.segment).or_default().insert(r.replaces);
         }
+        // Every segment but the last carries the same `k`, so when the whole
+        // directory holds every segment and no renewal replaced anyone, the
+        // per-holder sum is a product: the work does not grow with the
+        // segment count.
+        let n = self.segments();
+        if replaced.is_empty() && n > 0 {
+            if let (Some(first), Some(last)) = (self.everyone_holds(0), self.everyone_holds(n - 1))
+            {
+                let per = u64::from(first)
+                    .saturating_mul(n - 1)
+                    .saturating_add(u64::from(last));
+                for h in self.directory.holders() {
+                    out.insert(h.address, (h.class, per));
+                }
+                return out;
+            }
+        }
         for segment in 0..self.segments() {
             let gone = replaced.get(&segment);
             if let (Some(s), None) = (self.everyone_holds(segment), gone) {

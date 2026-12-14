@@ -450,6 +450,17 @@ pub struct StoragePlan {
     pub epoch: u64,
     /// The chain's epochs per day, which turn days into epochs.
     pub epochs_per_day: u64,
+    /// The chain's ceiling on one object; longer content is stored as parts
+    /// and a reference map.
+    pub max_object_bytes: u64,
+    /// The shortest lifetime the chain admits, in epochs.
+    pub min_lifetime_epochs: u64,
+    /// Object bytes the network still takes before it is full.
+    pub capacity_left_bytes: u64,
+    /// The reference share an open map pays on borrowed bytes, in ppm.
+    pub reference_share_ppm: u32,
+    /// Seconds per epoch, which turn hours and dates into epochs.
+    pub epoch_secs: u64,
 }
 
 /// One object.
@@ -677,6 +688,25 @@ pub enum RegistryError {
     /// The object is listed, or sold and locked against its seller until
     /// this epoch.
     SaleLocked(u64),
+    /// The storage fee does not fit the fee arithmetic.
+    FeeOverflow,
+    /// `epoch + lifetime` does not fit an epoch number.
+    LifetimeOverflow,
+    /// The lifetime is shorter than the chain's floor
+    /// ([`BudParams::min_lifetime_epochs`]).
+    LifetimeTooShort {
+        /// The shortest lifetime the chain admits, in epochs.
+        min_epochs: u64,
+    },
+    /// The network cannot hold this object: the live object bytes would
+    /// pass the share of the Full custodians' capacity the chain fills.
+    CapacityExceeded {
+        /// Object bytes the network still takes.
+        capacity_left: u64,
+    },
+    /// A public network takes records only under the registered profile
+    /// their id names.
+    ForeignProfile,
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -706,6 +736,9 @@ pub enum BudQuery {
     /// A wallet catalog's pointer by its catalog tag.
     Catalog([u8; 32]),
 }
+
+/// The most objects one custody page carries.
+pub const MAX_CUSTODY_PAGE: usize = 256;
 
 /// What a registration did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +829,70 @@ pub struct BudRegistry {
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
+    /// Node-local indexes rebuilt from the objects on load; never part of
+    /// the state root.
+    local: LocalIndexes,
+}
+
+/// Indexes a node keeps beside the registry so per-epoch work reads only
+/// what is due. Not state: rebuilt from the objects when a snapshot loads,
+/// and equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct LocalIndexes {
+    /// Live object bytes (`object_len` summed over live objects).
+    stored_object_bytes: u128,
+    /// `expires_at` to the objects that may end then. An entry can be stale
+    /// (the object renewed or left); [`BudRegistry::expire`] checks each
+    /// against the object before it acts.
+    expiry: BTreeMap<u64, BTreeSet<ObjectKey>>,
+    /// Paid view receipts by the object they pay for. Stale entries are
+    /// checked against the receipt.
+    paid_views_by_object: BTreeMap<ObjectKey, BTreeSet<[u8; 32]>>,
+    /// Objects waiting for their placement, by the epoch whose seed draws
+    /// it.
+    awaiting_placement: BTreeMap<u64, BTreeSet<ObjectKey>>,
+}
+
+impl PartialEq for LocalIndexes {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LocalIndexes {}
+
+impl LocalIndexes {
+    fn rebuild(
+        objects: &BTreeMap<ObjectKey, ObjectEntry>,
+        paid_views: &BTreeMap<[u8; 32], PaidViewRecord>,
+    ) -> Self {
+        let mut local = Self::default();
+        for (key, entry) in objects {
+            local.stored_object_bytes = local
+                .stored_object_bytes
+                .saturating_add(u128::from(entry.record.object_len));
+            local
+                .expiry
+                .entry(entry.expires_at)
+                .or_default()
+                .insert(*key);
+            if entry.custody.placement.is_none() {
+                local
+                    .awaiting_placement
+                    .entry(entry.custody.due_epoch)
+                    .or_default()
+                    .insert(*key);
+            }
+        }
+        for (id, rec) in paid_views {
+            local
+                .paid_views_by_object
+                .entry(rec.object)
+                .or_default()
+                .insert(*id);
+        }
+        local
+    }
 }
 
 /// The objects a block removed, waiting for the block-end step that turns
@@ -950,7 +1047,9 @@ impl From<FlatRegistry> for BudRegistry {
             selection_seed: f.selection_seed,
             sales: f.sales,
             deletions: PendingDeletions::default(),
+            local: LocalIndexes::default(),
         }
+        .with_local_indexes()
     }
 }
 
@@ -1015,14 +1114,21 @@ fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
 /// Check a record against the chain's limits and the placement rule: one
 /// committed space per segment, wide enough for the first placement and
 /// its repairs, under the protocol ceiling.
+/// A fee computation that does not fit is refused by name; a zero input is
+/// a zero lifetime (a zero physical size never reaches the fee).
+const fn fee_error(e: super::fees::FeeError) -> RegistryError {
+    match e {
+        super::fees::FeeError::ArithmeticOverflow => RegistryError::FeeOverflow,
+        _ => RegistryError::BadLifetime,
+    }
+}
+
 fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), RegistryError> {
+    // The ceiling bounds the object, never the content: content longer than
+    // one object is stored as parts named by a reference map.
     params
         .limits
-        .admit_content(record.content_id.len)
-        .map_err(|_| RegistryError::BadRecord("content length exceeds the chain ceiling"))?;
-    params
-        .limits
-        .admit_content(record.object_len)
+        .admit_object(record.object_len)
         .map_err(|_| RegistryError::BadRecord("object length exceeds the chain ceiling"))?;
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or(RegistryError::BadRecord("profile"))?;
@@ -1040,11 +1146,16 @@ fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), Registr
             "symbols_per_segment above the protocol ceiling",
         ));
     }
-    for index in 0..seg.count() {
-        let k = seg
-            .source_symbols(index)
-            .and_then(|k| u32::try_from(k).ok())
-            .ok_or(RegistryError::BadRecord("segment"))?;
+    // A layout has at most two distinct `k` values (the full segments and
+    // the last one): checking both checks every segment, whatever the count.
+    for k in [
+        seg.max_source_symbols_per_segment(),
+        seg.last_source_symbols(),
+    ] {
+        if seg.full_segments() == 0 && k != seg.last_source_symbols() {
+            continue;
+        }
+        let k = u32::try_from(k).map_err(|_| RegistryError::BadRecord("segment"))?;
         let space = super::placement::repair_space(
             k,
             params.repair.space_multiplier,
@@ -1059,7 +1170,126 @@ fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), Registr
     Ok(())
 }
 
+/// The capacity of a directory: `q_min * n * (n' - f') / n'`, where `n` is
+/// the Full custodian count, `q_min` the smallest Full quota (read at the
+/// Full floor), `n' = min(n, max_full_holders)` and `f' = (n' - 1) / 3`.
+fn directory_capacity(directory: &Directory, max_full_holders: u32) -> u128 {
+    let full: Vec<u64> = directory
+        .holders()
+        .iter()
+        .filter(|h| h.class == super::placement::Class::Full)
+        .map(|h| h.quota_bytes.max(super::placement::FULL_QUOTA_FLOOR_BYTES))
+        .collect();
+    let Some(q_min) = full.iter().copied().min() else {
+        return 0;
+    };
+    let n = full.len() as u128;
+    let n_prime = n.min(u128::from(max_full_holders));
+    if n_prime == 0 {
+        return 0;
+    }
+    let f_prime = (n_prime - 1) / 3;
+    u128::from(q_min)
+        .saturating_mul(n)
+        .saturating_mul(n_prime - f_prime)
+        / n_prime
+}
+
 impl BudRegistry {
+    fn with_local_indexes(mut self) -> Self {
+        self.local = LocalIndexes::rebuild(&self.objects, &self.paid_views);
+        self
+    }
+
+    /// Put an object in the table and in the node-local indexes.
+    fn insert_object(&mut self, key: ObjectKey, entry: ObjectEntry) {
+        self.local.stored_object_bytes = self
+            .local
+            .stored_object_bytes
+            .saturating_add(u128::from(entry.record.object_len));
+        self.local
+            .expiry
+            .entry(entry.expires_at)
+            .or_default()
+            .insert(key);
+        if entry.custody.placement.is_none() {
+            self.local
+                .awaiting_placement
+                .entry(entry.custody.due_epoch)
+                .or_default()
+                .insert(key);
+        }
+        if let Some(old) = self.objects.insert(key, entry) {
+            self.local.stored_object_bytes = self
+                .local
+                .stored_object_bytes
+                .saturating_sub(u128::from(old.record.object_len));
+        }
+    }
+
+    /// Take an object out of the table and the byte counter.
+    fn take_object(&mut self, key: &ObjectKey) -> Option<ObjectEntry> {
+        let entry = self.objects.remove(key)?;
+        self.local.stored_object_bytes = self
+            .local
+            .stored_object_bytes
+            .saturating_sub(u128::from(entry.record.object_len));
+        Some(entry)
+    }
+
+    /// Live object bytes: the sum of `object_len` over live objects.
+    #[must_use]
+    pub const fn stored_object_bytes(&self) -> u128 {
+        self.local.stored_object_bytes
+    }
+
+    /// What the current directory can hold, in object bytes, before the
+    /// chain's fill share ([`super::params::PlacementParams::capacity_fill_ppm`]).
+    #[must_use]
+    pub fn capacity_bytes(&self) -> u128 {
+        directory_capacity(&self.directory, self.params.placement.max_full_holders)
+    }
+
+    /// Object bytes the network still admits: the filled share of the
+    /// capacity minus the live object bytes, zero when full.
+    #[must_use]
+    pub fn capacity_left(&self) -> u64 {
+        let fillable = self
+            .capacity_bytes()
+            .saturating_mul(u128::from(self.params.placement.capacity_fill_ppm))
+            / 1_000_000;
+        u64::try_from(fillable.saturating_sub(self.local.stored_object_bytes)).unwrap_or(u64::MAX)
+    }
+
+    /// The rules a public network adds at its storage door, checked before
+    /// any state changes: the record carries, field by field, the registered
+    /// profile its id names; the lifetime reaches the chain's floor; and the
+    /// network has room for the object. Unit tests keep small profiles and
+    /// short lifetimes by not calling this.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::ForeignProfile`], [`RegistryError::LifetimeTooShort`]
+    /// or [`RegistryError::CapacityExceeded`].
+    pub fn check_public_registration(
+        &self,
+        record: &ObjectRecord,
+        lifetime_epochs: u64,
+    ) -> Result<(), RegistryError> {
+        if super::limits::Profile::by_id(record.profile.id) != Some(record.profile) {
+            return Err(RegistryError::ForeignProfile);
+        }
+        let min_epochs = self.params.min_lifetime_epochs();
+        if lifetime_epochs < min_epochs {
+            return Err(RegistryError::LifetimeTooShort { min_epochs });
+        }
+        let capacity_left = self.capacity_left();
+        if record.object_len > capacity_left {
+            return Err(RegistryError::CapacityExceeded { capacity_left });
+        }
+        Ok(())
+    }
+
     /// A live object.
     #[must_use]
     pub fn object(&self, key: &ObjectKey) -> Option<&ObjectEntry> {
@@ -1443,7 +1673,7 @@ impl BudRegistry {
         }
         let expires_at = epoch
             .checked_add(lifetime_epochs)
-            .ok_or(RegistryError::BadLifetime)?;
+            .ok_or(RegistryError::LifetimeOverflow)?;
         let raw_key = record.commitment;
         let public = record.content_id.kind == ContentIdKind::Public;
         // A deletion or an expiry does not keep the content out: anyone may
@@ -1519,11 +1749,16 @@ impl BudRegistry {
             lifetime_epochs,
             &self.params.fee_schedule(),
         )
-        .map_err(|_| RegistryError::BadLifetime)?;
+        .map_err(fee_error)?;
+        // The base extension is priced before anything changes, so an
+        // overflow there refuses the whole registration.
+        if let Some(base) = &base {
+            self.base_extension_fee(base, expires_at)?;
+        }
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(initial_fee));
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.tombstones.remove(&key);
-        self.objects.insert(
+        self.insert_object(
             key,
             ObjectEntry {
                 record,
@@ -1615,25 +1850,48 @@ impl BudRegistry {
                 }
             }
             entry.expires_at = expires_at;
+            self.local
+                .expiry
+                .entry(expires_at)
+                .or_default()
+                .insert(*base);
         }
+    }
+
+    /// What extending `base` to `expires_at` costs at the base's renewal
+    /// price: zero when the base already lives that long.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::FeeOverflow`] when the price does not fit.
+    fn base_extension_fee(&self, base: &ObjectKey, expires_at: u64) -> Result<u64, RegistryError> {
+        let Some(entry) = self.objects.get(base) else {
+            return Ok(0);
+        };
+        let extra = expires_at.saturating_sub(entry.expires_at);
+        let bytes = entry.endowment.fee_record.user_physical_bytes;
+        if extra == 0 || bytes == 0 {
+            return Ok(0);
+        }
+        renewal_fee_epochs(bytes, extra, &self.params.fee_schedule()).map_err(fee_error)
     }
 
     /// What extending `record`'s base to the derivative's end costs, at the
     /// base's renewal price: zero without a base or when the base already
     /// outlives it.
-    fn base_bond_fee(&self, record: &ObjectRecord, lifetime_epochs: u64) -> u64 {
-        let Some(entry) = record.reference.base.and_then(|b| self.objects.get(&b)) else {
-            return 0;
+    fn base_bond_fee(
+        &self,
+        record: &ObjectRecord,
+        lifetime_epochs: u64,
+    ) -> Result<u64, RegistryError> {
+        let Some(base) = record.reference.base else {
+            return Ok(0);
         };
-        let extra = self
+        let expires_at = self
             .epoch
-            .saturating_add(lifetime_epochs)
-            .saturating_sub(entry.expires_at);
-        let bytes = entry.endowment.fee_record.user_physical_bytes;
-        if extra == 0 || bytes == 0 {
-            return 0;
-        }
-        renewal_fee_epochs(bytes, extra, &self.params.fee_schedule()).unwrap_or(0)
+            .checked_add(lifetime_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        self.base_extension_fee(&base, expires_at)
     }
 
     fn is_taken_down_key(&self, key: &ObjectKey) -> bool {
@@ -1644,16 +1902,76 @@ impl BudRegistry {
 
     /// The storage fee a registration of `record` for `lifetime_epochs` costs
     /// on this chain: the rule's widest Full base, priced by the chain's fee
-    /// schedule.
-    #[must_use]
-    pub fn registration_fee(&self, record: &ObjectRecord, lifetime_epochs: u64) -> u64 {
+    /// schedule, plus extending its base to the new end.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::FeeOverflow`] or [`RegistryError::LifetimeOverflow`]
+    /// when the price or the end does not fit; never a silent zero.
+    pub fn registration_fee(
+        &self,
+        record: &ObjectRecord,
+        lifetime_epochs: u64,
+    ) -> Result<u64, RegistryError> {
+        if lifetime_epochs == 0 {
+            return Err(RegistryError::BadLifetime);
+        }
         storage_fee_for_epochs(
             FeeRecord::from_rule(record).user_physical_bytes,
             lifetime_epochs,
             &self.params.fee_schedule(),
         )
-        .unwrap_or(0)
-        .saturating_add(self.base_bond_fee(record, lifetime_epochs))
+        .map_err(fee_error)?
+        .checked_add(self.base_bond_fee(record, lifetime_epochs)?)
+        .ok_or(RegistryError::FeeOverflow)
+    }
+
+    /// What `RenewObject` of `key` by `extra_epochs` costs: the object's own
+    /// renewal plus extending each base it stands on to the new end. The
+    /// registry and the executor both read this one function.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownObject`], [`RegistryError::BadLifetime`] for
+    /// zero, [`RegistryError::LifetimeOverflow`] or
+    /// [`RegistryError::FeeOverflow`].
+    pub fn renewal_fee(&self, key: &ObjectKey, extra_epochs: u64) -> Result<u64, RegistryError> {
+        if extra_epochs == 0 {
+            return Err(RegistryError::BadLifetime);
+        }
+        let (target_key, obj) = self
+            .resolve_renewal_target(key)
+            .ok_or(RegistryError::UnknownObject)?;
+        let new_expires = obj
+            .expires_at
+            .checked_add(extra_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        let own = if obj.endowment.fee_record.user_physical_bytes > 0 {
+            renewal_fee_epochs(
+                obj.endowment.fee_record.user_physical_bytes,
+                extra_epochs,
+                &self.params.fee_schedule(),
+            )
+            .map_err(fee_error)?
+        } else {
+            0
+        };
+        let mut total = own;
+        for base in self.bases_of(&target_key) {
+            total = total
+                .checked_add(self.base_extension_fee(&base, new_expires)?)
+                .ok_or(RegistryError::FeeOverflow)?;
+        }
+        Ok(total)
+    }
+
+    /// The bases `key` stands on, in order.
+    fn bases_of(&self, key: &ObjectKey) -> Vec<ObjectKey> {
+        self.objects
+            .get(key)
+            .and_then(|o| o.record.reference.base)
+            .into_iter()
+            .collect()
     }
 
     /// The canonical plan for storing an object of `object_len` bytes for
@@ -1681,10 +1999,7 @@ impl BudRegistry {
             let seg = Segmentation::new(len, &profile).ok_or(RegistryError::BadRecord(
                 "no segmentation holds this length",
             ))?;
-            let max_k = (0..seg.count())
-                .map(|i| seg.source_symbols(i).unwrap_or(0))
-                .max()
-                .unwrap_or(0);
+            let max_k = seg.widest_source_symbols();
             let physical = FeeRecord::from_layout(len, &profile).user_physical_bytes;
             Ok(PlanQuote {
                 object_len: len,
@@ -1696,7 +2011,7 @@ impl BudRegistry {
                     lifetime_epochs,
                     &self.params.fee_schedule(),
                 )
-                .unwrap_or(0),
+                .map_err(fee_error)?,
             })
         };
         let standalone = quote(object_len)?;
@@ -1719,6 +2034,11 @@ impl BudRegistry {
                 .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?,
             epoch,
             epochs_per_day: self.params.epochs_per_day(),
+            max_object_bytes: self.params.limits.max_object_bytes,
+            min_lifetime_epochs: self.params.min_lifetime_epochs(),
+            capacity_left_bytes: self.capacity_left(),
+            reference_share_ppm: self.params.fees.reference_share_ppm,
+            epoch_secs: self.params.epoch_secs,
         })
     }
 
@@ -2044,6 +2364,11 @@ impl BudRegistry {
             ));
         }
         obj.endowment.deposit(split_storage_fee(amount_atoms));
+        self.local
+            .paid_views_by_object
+            .entry(target_object)
+            .or_default()
+            .insert(receipt_id);
         self.paid_views.insert(
             receipt_id,
             PaidViewRecord {
@@ -2151,7 +2476,7 @@ impl BudRegistry {
         let epoch = self.epoch;
         for old in superseded {
             self.sketch_index.remove(&old);
-            if let Some(obj) = self.objects.remove(&old) {
+            if let Some(obj) = self.take_object(&old) {
                 let old_base = obj.record.reference.base;
                 for ret in self.retirements.values_mut() {
                     for rb in &mut ret.rebases {
@@ -2183,9 +2508,14 @@ impl BudRegistry {
                     }
                 }
                 self.base_deps.retain(|_, deps| !deps.is_empty());
-                for rec in self.paid_views.values_mut() {
+                for (id, rec) in &mut self.paid_views {
                     if rec.object == old {
                         rec.object = *key;
+                        self.local
+                            .paid_views_by_object
+                            .entry(*key)
+                            .or_default()
+                            .insert(*id);
                     }
                 }
                 for nft in obj.references {
@@ -2465,7 +2795,7 @@ impl BudRegistry {
         self.retiring.remove(key);
         self.retirements.remove(key);
         self.sketch_index.remove(key);
-        if let Some(obj) = self.objects.remove(key) {
+        if let Some(obj) = self.take_object(key) {
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
             if obj.endowment.remaining_balance > 0 {
@@ -2481,11 +2811,35 @@ impl BudRegistry {
                 self.nfts.remove(&nft);
             }
             self.base_deps.remove(key);
-            for deps in self.base_deps.values_mut() {
-                deps.remove(key);
+            // The object's own edges are named by its record. A replacement
+            // can move an edge onto an object that does not name it, so only
+            // while replacements exist is every edge set searched.
+            if self.replacements.is_empty() {
+                if let Some(base) = obj.record.reference.base {
+                    if let Some(deps) = self.base_deps.get_mut(&base) {
+                        deps.remove(key);
+                        if deps.is_empty() {
+                            self.base_deps.remove(&base);
+                        }
+                    }
+                }
+            } else {
+                for deps in self.base_deps.values_mut() {
+                    deps.remove(key);
+                }
+                self.base_deps.retain(|_, deps| !deps.is_empty());
             }
-            self.base_deps.retain(|_, deps| !deps.is_empty());
-            self.paid_views.retain(|_, rec| rec.object != *key);
+            if let Some(ids) = self.local.paid_views_by_object.remove(key) {
+                for id in ids {
+                    if self
+                        .paid_views
+                        .get(&id)
+                        .is_some_and(|rec| rec.object == *key)
+                    {
+                        self.paid_views.remove(&id);
+                    }
+                }
+            }
             // An expiry or a deletion leaves a tombstone only for an object
             // whose custody was confirmed, so nodes purge its symbols; it
             // blocks nothing and is pruned after the retention time. A
@@ -3485,9 +3839,9 @@ impl BudRegistry {
     ///
     /// [`RegistryError::UnknownObject`] or [`RegistryError::BadLifetime`].
     pub fn renew(&mut self, key: &ObjectKey, extra_epochs: u64) -> Result<u64, RegistryError> {
-        if extra_epochs == 0 {
-            return Err(RegistryError::BadLifetime);
-        }
+        // The whole price is computed first: a refused renewal changes
+        // nothing, neither the object nor any base.
+        self.renewal_fee(key, extra_epochs)?;
         let (target_key, _) = self
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
@@ -3499,18 +3853,28 @@ impl BudRegistry {
         let new_expires = obj
             .expires_at
             .checked_add(extra_epochs)
-            .ok_or(RegistryError::BadLifetime)?;
+            .ok_or(RegistryError::LifetimeOverflow)?;
         if obj.endowment.fee_record.user_physical_bytes > 0 {
             let fee = renewal_fee_epochs(
                 obj.endowment.fee_record.user_physical_bytes,
                 extra_epochs,
                 &fees,
             )
-            .map_err(|_| RegistryError::BadLifetime)?;
+            .map_err(fee_error)?;
             obj.endowment.deposit(split_storage_fee(fee));
         }
         obj.expires_at = new_expires;
-        Ok(obj.expires_at)
+        self.local
+            .expiry
+            .entry(new_expires)
+            .or_default()
+            .insert(target_key);
+        // A base outlives what stands on it: a renewed derivative extends
+        // each of its bases to its own new end.
+        for base in self.bases_of(&target_key) {
+            self.bond_base_lifetime(&base, new_expires);
+        }
+        Ok(new_expires)
     }
 
     /// Admit and record a Mobile validator's declared custody quota under `limits`.
@@ -3660,7 +4024,7 @@ impl BudRegistry {
         let content = old_entry.record.content_id;
         let new_object_len = new_record.object_len;
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
-        self.objects.insert(
+        self.insert_object(
             new_key,
             ObjectEntry {
                 record: new_record,
@@ -3710,14 +4074,22 @@ impl BudRegistry {
 
     /// The fee a replacement of `old` by `new_record` costs at `epoch`: the
     /// rule's widest base over the old object's remaining lifetime.
-    #[must_use]
-    pub fn replacement_fee(&self, old: &ObjectKey, new_record: &ObjectRecord, epoch: u64) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::FeeOverflow`] when the price does not fit.
+    pub fn replacement_fee(
+        &self,
+        old: &ObjectKey,
+        new_record: &ObjectRecord,
+        epoch: u64,
+    ) -> Result<u64, RegistryError> {
         let Some(old_entry) = self.objects.get(old) else {
-            return 0;
+            return Ok(0);
         };
         let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
         let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
-        let fee = self.registration_fee(new_record, remaining_epochs);
+        let fee = self.registration_fee(new_record, remaining_epochs)?;
         // A rebase off a retiring base is paid from that base's endowment.
         match old_entry
             .record
@@ -3725,8 +4097,8 @@ impl BudRegistry {
             .base
             .filter(|b| self.retirements.contains_key(b) && new_record.reference.base != Some(*b))
         {
-            Some(x) => fee.saturating_sub(self.rebase_cover(&x, fee)),
-            None => fee,
+            Some(x) => Ok(fee.saturating_sub(self.rebase_cover(&x, fee))),
+            None => Ok(fee),
         }
     }
 
@@ -3765,14 +4137,7 @@ impl BudRegistry {
             t.kind == TombstoneKind::Takedown || t.epoch.saturating_add(ttl) > epoch
         });
         self.declines.retain(|_, until| *until >= epoch);
-        let due: Vec<ObjectKey> = self
-            .objects
-            .iter()
-            .filter(|(k, o)| {
-                o.expires_at < epoch && self.replacements.get(*k).is_none_or(|r| r.finalized)
-            })
-            .map(|(k, _)| *k)
-            .collect();
+        let due = self.due_for_expiry(epoch);
         // Expiry is not an acknowledgement barrier: pending old objects were
         // excluded from `due`. If their new object is due, `delete(new)`
         // removes both sides and the redirect; otherwise the old shares stay
@@ -3798,6 +4163,42 @@ impl BudRegistry {
             .collect();
         for receipt_id in stale_paid_views {
             self.paid_views.remove(&receipt_id);
+        }
+        due
+    }
+
+    /// The objects past their paid lifetime at `epoch`, in key order, read
+    /// from the expiry index alone: the work follows what is due, not the
+    /// object count. An object others still stand on is skipped and tried
+    /// again next epoch (its bases are bonded to outlive it, so this is a
+    /// broken invariant and the object is kept, never dropped from under
+    /// its dependents).
+    fn due_for_expiry(&mut self, epoch: u64) -> Vec<ObjectKey> {
+        let mut candidates: BTreeSet<ObjectKey> = BTreeSet::new();
+        while let Some(entry) = self.local.expiry.first_entry() {
+            if *entry.key() >= epoch {
+                break;
+            }
+            candidates.extend(entry.remove());
+        }
+        let mut due = Vec::new();
+        for key in candidates {
+            let Some(obj) = self.objects.get(&key) else {
+                continue;
+            };
+            if obj.expires_at >= epoch {
+                // Renewed or bonded since it was indexed.
+                let at = obj.expires_at;
+                self.local.expiry.entry(at).or_default().insert(key);
+                continue;
+            }
+            let pending_replacement = self.replacements.get(&key).is_some_and(|r| !r.finalized);
+            let stood_on = self.base_deps.get(&key).is_some_and(|d| !d.is_empty());
+            if pending_replacement || stood_on {
+                self.local.expiry.entry(epoch).or_default().insert(key);
+                continue;
+            }
+            due.push(key);
         }
         due
     }
@@ -3930,7 +4331,7 @@ impl BudRegistry {
         let key = record.commitment;
         let public =
             (record.content_id.kind == ContentIdKind::Public).then_some(record.content_id.digest);
-        self.objects.insert(
+        self.insert_object(
             key,
             ObjectEntry {
                 record,
@@ -4268,11 +4669,22 @@ impl BudRegistry {
         if self.check_holders().is_err() {
             return;
         }
-        let due: Vec<ObjectKey> = self
-            .objects
-            .iter()
-            .filter(|(_, o)| o.custody.placement.is_none() && o.custody.due_epoch <= epoch)
-            .map(|(k, _)| *k)
+        // Read the placement index, not the object table: the work follows
+        // what is due. Entries are checked against the object, in key order.
+        let mut candidates: BTreeSet<ObjectKey> = BTreeSet::new();
+        while let Some(entry) = self.local.awaiting_placement.first_entry() {
+            if *entry.key() > epoch {
+                break;
+            }
+            candidates.extend(entry.remove());
+        }
+        let due: Vec<ObjectKey> = candidates
+            .into_iter()
+            .filter(|k| {
+                self.objects
+                    .get(k)
+                    .is_some_and(|o| o.custody.placement.is_none() && o.custody.due_epoch <= epoch)
+            })
             .collect();
         if due.is_empty() {
             return;
@@ -4707,16 +5119,22 @@ impl BudRegistry {
                 return;
             };
             let mut todo = Vec::new();
+            // The renewals waiting, by `(segment, replaced holder)`: one pass
+            // over the renewals, so the work is linear in segments plus
+            // renewals rather than their product.
+            let waiting: BTreeSet<(u64, Address)> = obj
+                .custody
+                .renewals
+                .iter()
+                .filter(|r| !r.acked)
+                .map(|r| (r.segment, r.replaces))
+                .collect();
             for (h, flag) in &obj.custody.flags {
                 if !matches!(flag, HolderFlag::Lost { .. }) {
                     continue;
                 }
                 for share in view.holder_shares(h) {
-                    let waiting = obj
-                        .custody
-                        .renewals
-                        .iter()
-                        .any(|r| !r.acked && r.segment == share.segment && r.replaces == *h);
+                    let waiting = waiting.contains(&(share.segment, *h));
                     if !waiting {
                         todo.push(share);
                     }
@@ -5190,6 +5608,83 @@ impl BudRegistry {
             .unwrap_or_default()
     }
 
+    /// One page of the shares `validator` holds or is assigned, in object
+    /// key order after `cursor`, at most `limit` (capped at
+    /// [`MAX_CUSTODY_PAGE`]) objects. With `pending_only`, only objects that
+    /// wait on this validator: an unacknowledged share, a renewal assigned
+    /// to it, or an open audit. `next_cursor` names where the next page
+    /// starts, or is null at the end.
+    #[must_use]
+    pub fn custody_page(
+        &self,
+        validator: &Address,
+        cursor: Option<ObjectKey>,
+        limit: usize,
+        pending_only: bool,
+    ) -> serde_json::Value {
+        use std::ops::Bound;
+        let limit = limit.clamp(1, MAX_CUSTODY_PAGE);
+        let lower = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut objects: Vec<serde_json::Value> = Vec::new();
+        let mut next_cursor: Option<ObjectKey> = None;
+        for (k, o) in self.objects.range((lower, Bound::Unbounded)) {
+            let Some(view) = self.view(o) else {
+                continue;
+            };
+            let shares = view.holder_shares(validator);
+            let assigned: Vec<&Renewal> = o
+                .custody
+                .renewals
+                .iter()
+                .filter(|r| !r.acked && r.share.validator == *validator)
+                .collect();
+            if shares.is_empty() && assigned.is_empty() {
+                continue;
+            }
+            let audit = o.custody.audits.get(validator);
+            if pending_only
+                && assigned.is_empty()
+                && audit.is_none()
+                && shares.iter().all(|s| s.acked)
+            {
+                continue;
+            }
+            if objects.len() == limit {
+                next_cursor = objects
+                    .last()
+                    .and_then(|v| v.get("commitment"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok());
+                break;
+            }
+            objects.push(serde_json::json!({
+                "commitment": hex::encode(k),
+                "health": health_name(view.health(validator)),
+                "shares": shares.iter().map(|s| serde_json::json!({
+                    "segment": s.segment,
+                    "first_esi": s.share.first_esi,
+                    "symbols": s.share.symbols,
+                    "acked": s.acked,
+                })).collect::<Vec<_>>(),
+                "waiting": assigned.into_iter().map(renewal_json).collect::<Vec<_>>(),
+                "open_audit": audit.map(|a| serde_json::json!({
+                    "segment": a.audit.segment,
+                    "position": a.audit.position,
+                    "sub_block": a.audit.sub_block,
+                    "deadline_epoch": a.deadline,
+                })),
+            }));
+        }
+        serde_json::json!({
+            "validator": hex::encode(validator),
+            "count": objects.len(),
+            "earned_custody_rewards": self.validator_custody_credit(validator),
+            "objects": objects,
+            "next_cursor": next_cursor.map(hex::encode),
+        })
+    }
+
     /// The RPC read: one object, or one validator's shares.
     #[must_use]
     pub fn query_json(&self, query: &BudQuery) -> serde_json::Value {
@@ -5336,45 +5831,7 @@ impl BudRegistry {
                 })
             }
             BudQuery::Custody(validator) => {
-                let mut objects: Vec<serde_json::Value> = Vec::new();
-                for (k, o) in &self.objects {
-                    let Some(view) = self.view(o) else {
-                        continue;
-                    };
-                    let shares = view.holder_shares(validator);
-                    let assigned: Vec<&Renewal> = o
-                        .custody
-                        .renewals
-                        .iter()
-                        .filter(|r| !r.acked && r.share.validator == *validator)
-                        .collect();
-                    if shares.is_empty() && assigned.is_empty() {
-                        continue;
-                    }
-                    objects.push(serde_json::json!({
-                        "commitment": hex::encode(k),
-                        "health": health_name(view.health(validator)),
-                        "shares": shares.iter().map(|s| serde_json::json!({
-                            "segment": s.segment,
-                            "first_esi": s.share.first_esi,
-                            "symbols": s.share.symbols,
-                            "acked": s.acked,
-                        })).collect::<Vec<_>>(),
-                        "waiting": assigned.into_iter().map(renewal_json).collect::<Vec<_>>(),
-                        "open_audit": o.custody.audits.get(validator).map(|a| serde_json::json!({
-                            "segment": a.audit.segment,
-                            "position": a.audit.position,
-                            "sub_block": a.audit.sub_block,
-                            "deadline_epoch": a.deadline,
-                        })),
-                    }));
-                }
-                serde_json::json!({
-                    "validator": hex::encode(validator),
-                    "count": objects.len(),
-                    "earned_custody_rewards": self.validator_custody_credit(validator),
-                    "objects": objects,
-                })
+                self.custody_page(validator, None, MAX_CUSTODY_PAGE, false)
             }
             BudQuery::Catalog(tag) => {
                 self.catalogs
@@ -6412,7 +6869,7 @@ mod tests {
 
         let mut r = BudRegistry::with_full_custodians(4);
         let mut big_up = upload(b"ceiling check");
-        big_up.record.object_len = BudLimits::TESTNET.max_content_bytes + 1;
+        big_up.record.object_len = BudLimits::TESTNET.max_object_bytes + 1;
         assert!(matches!(
             placed(&mut r, addr(1), big_up.record, 0, 10),
             Err(RegistryError::BadRecord(_))
@@ -9047,5 +9504,374 @@ mod tests {
         // A deleted object no longer resolves.
         r.delete_object(&key, &addr(1), 3).unwrap();
         assert_eq!(r.resolve_link(&link), None);
+    }
+
+    /// Fresh content of `n` bytes no codec shrinks.
+    fn noise(tag: u8, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n + 32);
+        let mut i = 0u64;
+        while out.len() < n {
+            out.extend_from_slice(&hash_fields_bytes(&[&[tag], &i.to_le_bytes()]));
+            i += 1;
+        }
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn a_renewed_derivative_keeps_its_base_alive() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let base_content = fabric_content(b"renew-base", 64);
+        let base_up = upload(&base_content);
+        let base = base_up.record.commitment;
+        placed(&mut r, addr(1), base_up.record, 0, 20).unwrap();
+        r.ack_all(&base);
+        let near = near_copy(&base_content, 3);
+        let dep_up = derived(&near, (&base_content, base));
+        let dep = dep_up.record.commitment;
+        placed(&mut r, addr(2), dep_up.record, 0, 20).unwrap();
+        r.ack_all(&dep);
+        assert_eq!(r.object(&base).unwrap().expires_at, 20);
+
+        let new_end = r.renew(&dep, 100).unwrap();
+        assert_eq!(new_end, 120);
+        assert_eq!(
+            r.object(&base).unwrap().expires_at,
+            new_end,
+            "the base is bonded to the derivative's new end"
+        );
+        // The renewal fee is the derivative's own plus the base's extension.
+        let fees = r.params.fee_schedule();
+        let own = renewal_fee_epochs(
+            r.object(&dep)
+                .unwrap()
+                .endowment
+                .fee_record
+                .user_physical_bytes,
+            10,
+            &fees,
+        )
+        .unwrap();
+        let ext = renewal_fee_epochs(
+            r.object(&base)
+                .unwrap()
+                .endowment
+                .fee_record
+                .user_physical_bytes,
+            10,
+            &fees,
+        )
+        .unwrap();
+        assert_eq!(r.renewal_fee(&dep, 10), Ok(own + ext));
+
+        r.expire(60);
+        assert!(
+            r.object(&base).is_some(),
+            "the base outlives its derivative"
+        );
+        assert!(r.object(&dep).is_some());
+        r.expire(200);
+        assert!(r.object(&dep).is_none());
+        assert!(r.object(&base).is_none());
+    }
+
+    #[test]
+    fn expiry_reads_only_what_is_due_and_keeps_its_order() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut keys = Vec::new();
+        for (i, lifetime) in [5u64, 5, 9, 5].into_iter().enumerate() {
+            let up = upload(&noise(i as u8, 300));
+            keys.push(up.record.commitment);
+            placed(&mut r, addr(1), up.record, 0, lifetime).unwrap();
+        }
+        r.renew(&keys[3], 20).unwrap();
+        let mut due = vec![keys[0], keys[1]];
+        due.sort_unstable();
+        assert_eq!(r.expire(7), due, "only what is due, in key order");
+        assert!(r.object(&keys[2]).is_some());
+        assert!(r.object(&keys[3]).is_some(), "renewed");
+        // The renewed object waits in the index at its new end.
+        assert!(r.local.expiry.values().any(|set| set.contains(&keys[3])));
+        assert_eq!(r.expire(11), vec![keys[2]]);
+        assert_eq!(r.expire(26), vec![keys[3]]);
+        assert!(r.local.expiry.is_empty());
+    }
+
+    #[test]
+    fn a_fee_that_overflows_is_refused_by_name() {
+        let r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"overflowing fee");
+        let mut huge = up.record.clone();
+        huge.object_len = 1 << 60;
+        assert_eq!(
+            r.registration_fee(&huge, u64::MAX / 2),
+            Err(RegistryError::FeeOverflow)
+        );
+        assert!(matches!(
+            r.storage_plan(1 << 60, u64::MAX / 2, 0, None),
+            Err(RegistryError::FeeOverflow)
+        ));
+        let mut r = r;
+        assert_eq!(
+            r.register_object(addr(1), huge, 0, u64::MAX / 2),
+            Err(RegistryError::FeeOverflow),
+            "a fee that does not fit is never charged as zero"
+        );
+        assert_eq!(r.object_count(), 0);
+    }
+
+    #[test]
+    fn a_lifetime_that_overflows_the_epoch_is_refused() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"overflowing lifetime");
+        let key = up.record.commitment;
+        assert_eq!(
+            r.register_object(addr(1), up.record.clone(), 5, u64::MAX),
+            Err(RegistryError::LifetimeOverflow)
+        );
+        placed(&mut r, addr(1), up.record, 5, 10).unwrap();
+        assert_eq!(
+            r.renew(&key, u64::MAX),
+            Err(RegistryError::LifetimeOverflow)
+        );
+        assert_eq!(r.object(&key).unwrap().expires_at, 15, "nothing changed");
+        // A renewal has no floor: one epoch extends.
+        assert_eq!(r.renew(&key, 1), Ok(16));
+    }
+
+    #[test]
+    fn a_lifetime_below_the_placement_window_is_refused_by_name() {
+        let r = BudRegistry::with_full_custodians(4);
+        let up = prepare_public_upload(
+            b"lifetime floor",
+            &Profile::P0,
+            &BudLimits::default(),
+            super::super::pipeline::committed_symbols(&Profile::P0, &BudParams::default()).unwrap(),
+        )
+        .unwrap();
+        let min_epochs = r.params().min_lifetime_epochs();
+        assert_eq!(min_epochs, 16);
+        assert_eq!(
+            r.check_public_registration(&up.record, min_epochs - 1),
+            Err(RegistryError::LifetimeTooShort { min_epochs })
+        );
+        assert_eq!(r.check_public_registration(&up.record, min_epochs), Ok(()));
+    }
+
+    #[test]
+    fn a_lifetime_of_ten_thousand_years_is_accepted_and_priced() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"ten thousand years");
+        let key = up.record.commitment;
+        let lifetime = 10_000 * 365 * r.params().epochs_per_day();
+        let fee = r.registration_fee(&up.record, lifetime).unwrap();
+        let physical = FeeRecord::from_rule(&up.record).user_physical_bytes;
+        assert_eq!(
+            fee,
+            storage_fee_for_epochs(physical, lifetime, &r.params().fee_schedule()).unwrap()
+        );
+        assert!(fee > r.params().fees.min_fee);
+        placed(&mut r, addr(1), up.record, 0, lifetime).unwrap();
+        assert_eq!(r.object(&key).unwrap().expires_at, lifetime);
+        assert_eq!(
+            r.object(&key).unwrap().endowment.total_deposited
+                + r.object(&key).unwrap().endowment.gateway_paid,
+            fee
+        );
+    }
+
+    #[test]
+    fn a_record_with_a_foreign_profile_is_refused_on_a_public_network() {
+        let r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"small profile");
+        assert_eq!(
+            r.check_public_registration(&up.record, 100),
+            Err(RegistryError::ForeignProfile)
+        );
+        let mut forged = up.record.clone();
+        forged.profile.id = 0;
+        forged.profile.symbol_size = 2910;
+        assert_eq!(
+            r.check_public_registration(&forged, 100),
+            Err(RegistryError::ForeignProfile),
+            "an id is checked field by field against its registered profile"
+        );
+    }
+
+    #[test]
+    fn a_petabyte_record_registers_in_constant_work() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"one petabyte");
+        let mut record = up.record.clone();
+        record.object_len = 1 << 50;
+        record.content_id.len = 1 << 50;
+        // 2^50 bytes of the test profile is 2^39 segments: any loop over
+        // them would never finish.
+        let seg = Segmentation::new(record.object_len, &record.profile).unwrap();
+        assert_eq!(seg.count(), 1 << 39);
+        let fee = r.registration_fee(&record, 100).unwrap();
+        let plan = r.storage_plan(1 << 50, 100, 0, None).unwrap();
+        assert_eq!(plan.standalone.segments, 1 << 39);
+        assert_eq!(
+            FeeRecord::from_layout(1 << 50, &Profile::P0).user_physical_bytes,
+            plan.standalone.user_physical_bytes
+        );
+        assert!(matches!(
+            r.register_object(addr(1), record, 0, 100),
+            Ok(Registered::New(_))
+        ));
+        assert!(fee > 0);
+        assert_eq!(r.stored_object_bytes(), 1u128 << 50);
+    }
+
+    #[test]
+    fn a_lost_holder_of_a_thousand_segments_renews_in_linear_work() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let content = noise(7, 1000 * 2048);
+        let up = upload(&content);
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
+        r.ack_all(&key);
+        let segments = r.object_view(&key).unwrap().segments();
+        assert!(segments >= 1000);
+        let lost = addr(10);
+        let held = r.holder_shares(&key, &lost).len();
+        assert!(held > 0);
+        r.objects
+            .get_mut(&key)
+            .unwrap()
+            .custody
+            .flags
+            .insert(lost, HolderFlag::Lost { since: 5 });
+        r.renew_object(&key, 5);
+        let renewals = r.object(&key).unwrap().custody.renewals.len();
+        assert_eq!(renewals, held, "one renewal per lost share");
+        // A second pass finds every share waiting and adds nothing.
+        r.renew_object(&key, 5);
+        assert_eq!(r.object(&key).unwrap().custody.renewals.len(), renewals);
+    }
+
+    #[test]
+    fn a_registration_beyond_the_networks_capacity_is_refused() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut params = *r.params();
+        // 4 Full custodians of 1 TiB hold 3 TiB; fill one part per million.
+        params.placement.capacity_fill_ppm = 1;
+        r.set_params(params);
+        let fillable = (3u128 << 40) / 1_000_000;
+        assert_eq!(u128::from(r.capacity_left()), fillable);
+        let up = prepare_public_upload(
+            b"capacity",
+            &Profile::P0,
+            &BudLimits::default(),
+            super::super::pipeline::committed_symbols(&Profile::P0, &params).unwrap(),
+        )
+        .unwrap();
+        let mut big = up.record.clone();
+        big.object_len = u64::try_from(fillable).unwrap() + 1;
+        assert_eq!(
+            r.check_public_registration(&big, 100),
+            Err(RegistryError::CapacityExceeded {
+                capacity_left: u64::try_from(fillable).unwrap()
+            })
+        );
+        big.object_len -= 1;
+        assert_eq!(r.check_public_registration(&big, 100), Ok(()));
+    }
+
+    #[test]
+    fn capacity_follows_the_smallest_full_quota_and_the_fault_base() {
+        use super::super::placement::Holder;
+        let tib = 1u64 << 40;
+        let full = |a: u8, q: u64| Holder {
+            address: [a; 32],
+            class: Class::Full,
+            quota_bytes: q,
+            domain: 0,
+        };
+        let eight = Directory::new((0..8).map(|i| full(i, tib)).collect());
+        assert_eq!(directory_capacity(&eight, 128), 6 * u128::from(tib));
+        let four = Directory::new((0..4).map(|i| full(i, tib)).collect());
+        assert_eq!(directory_capacity(&four, 128), 3 * u128::from(tib));
+        // The smallest Full quota sets the scale; a quota below the Full
+        // floor reads as the floor; Mobile holders do not count.
+        let mixed = Directory::new(vec![
+            full(1, 5 * tib),
+            full(2, 2 * tib),
+            full(3, 3 * tib),
+            full(4, 1),
+            Holder {
+                address: [9; 32],
+                class: Class::Mobile,
+                quota_bytes: 1,
+                domain: 0,
+            },
+        ]);
+        assert_eq!(directory_capacity(&mixed, 128), 3 * u128::from(tib));
+        // `n'` is capped by the most Full holders a segment is spread over.
+        assert_eq!(directory_capacity(&eight, 4), u128::from(tib) * 8 * 3 / 4);
+        assert_eq!(directory_capacity(&Directory::default(), 128), 0);
+        let mut r = BudRegistry::with_full_custodians(8);
+        assert_eq!(r.capacity_bytes(), 6 * u128::from(tib));
+        r.set_params(BudParams::TESTNET);
+        assert_eq!(
+            u128::from(r.capacity_left()),
+            6 * u128::from(tib) * 800_000 / 1_000_000
+        );
+    }
+
+    #[test]
+    fn the_stored_bytes_counter_equals_the_sum_of_live_objects() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let sum = |r: &BudRegistry| -> u128 {
+            r.objects
+                .values()
+                .map(|o| u128::from(o.record.object_len))
+                .sum()
+        };
+        let mut keys = Vec::new();
+        for i in 0..5u8 {
+            let up = upload(&noise(40 + i, 500 + usize::from(i) * 300));
+            keys.push(up.record.commitment);
+            placed(&mut r, addr(1), up.record, 0, 10 + u64::from(i)).unwrap();
+            assert_eq!(r.stored_object_bytes(), sum(&r));
+        }
+        r.ack_all(&keys[0]);
+        r.delete_object(&keys[0], &addr(1), 4).unwrap();
+        assert_eq!(r.stored_object_bytes(), sum(&r));
+        r.expire(12);
+        assert_eq!(r.stored_object_bytes(), sum(&r));
+        // A snapshot reload rebuilds the counter from the objects.
+        let json = serde_json::to_string(&r).unwrap();
+        let back: BudRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.stored_object_bytes(), sum(&r));
+        assert_eq!(back.local.expiry, r.local.expiry);
+    }
+
+    #[test]
+    fn a_custody_page_is_bounded_and_resumes_at_its_cursor() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        for i in 0..5u8 {
+            let up = upload(&noise(80 + i, 400));
+            placed(&mut r, addr(1), up.record, 0, 50).unwrap();
+        }
+        let holder = addr(10);
+        let first = r.custody_page(&holder, None, 2, false);
+        assert_eq!(first["count"], 2);
+        let cursor: ObjectKey = hex::decode(first["next_cursor"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let second = r.custody_page(&holder, Some(cursor), 10, false);
+        assert_eq!(second["count"], 3);
+        assert!(second["next_cursor"].is_null());
+        // Nothing is acknowledged yet: every object waits on the holder.
+        assert_eq!(r.custody_page(&holder, None, 256, true)["count"], 5);
+        let all: Vec<ObjectKey> = r.objects.keys().copied().collect();
+        for key in &all {
+            r.ack_all(key);
+        }
+        assert_eq!(r.custody_page(&holder, None, 256, true)["count"], 0);
+        assert_eq!(r.custody_page(&holder, None, 100_000, false)["count"], 5);
     }
 }

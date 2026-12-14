@@ -122,8 +122,12 @@ impl OpticalProfile {
 /// The B.U.D. limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudLimits {
-    /// Largest content in bytes.
-    pub max_content_bytes: u64,
+    /// Largest single object in bytes. It bounds the object, never the
+    /// content: content longer than one object is stored as parts named by
+    /// a reference map. It stays because repair state grows with the
+    /// segment count of one object.
+    #[serde(alias = "max_content_bytes")]
+    pub max_object_bytes: u64,
     /// Largest aggregation volume in bytes. Small objects share one volume,
     /// and the volume is coded as one segment, so the
     /// effective capacity is the smaller of this and the segment.
@@ -136,10 +140,6 @@ pub struct BudLimits {
     pub daily_upload_bytes_per_account: u64,
     /// Concurrent sessions per gateway.
     pub sessions_per_gateway: u32,
-    /// Shortest storage lifetime, in days.
-    pub min_lifetime_days: u32,
-    /// Longest storage lifetime, in days.
-    pub max_lifetime_days: u32,
     /// Smallest mobile custody quota in bytes.
     pub mobile_quota_min_bytes: u64,
     /// Largest mobile custody quota in bytes.
@@ -151,10 +151,8 @@ pub struct BudLimits {
 pub enum LimitError {
     /// A minimum is above its maximum, or a limit is zero.
     Inconsistent(&'static str),
-    /// The content is larger than `max_content_bytes`.
-    ContentTooLarge { len: u64, max: u64 },
-    /// The lifetime is outside `[min, max]`.
-    LifetimeOutOfRange { days: u32 },
+    /// The object is larger than `max_object_bytes`.
+    ObjectTooLarge { len: u64, max: u64 },
     /// The mobile quota is outside `[min, max]`.
     QuotaOutOfRange { bytes: u64 },
 }
@@ -162,14 +160,12 @@ pub enum LimitError {
 impl BudLimits {
     /// The public testnet's starting limits.
     pub const TESTNET: Self = Self {
-        max_content_bytes: 16 * GIB,
+        max_object_bytes: 16 * GIB,
         volume_bytes: super::volume::DEFAULT_VOLUME_BYTES,
         upload_session_secs: 6 * 3600,
         sessions_per_account: 4,
         daily_upload_bytes_per_account: 64 * GIB,
         sessions_per_gateway: 64,
-        min_lifetime_days: 30,
-        max_lifetime_days: 3650,
         mobile_quota_min_bytes: GIB,
         mobile_quota_max_bytes: 64 * GIB,
     };
@@ -181,8 +177,8 @@ impl BudLimits {
     ///
     /// [`LimitError::Inconsistent`] naming the first bad field.
     pub const fn validate(&self) -> Result<(), LimitError> {
-        if self.max_content_bytes == 0 {
-            return Err(LimitError::Inconsistent("max_content_bytes is zero"));
+        if self.max_object_bytes == 0 {
+            return Err(LimitError::Inconsistent("max_object_bytes is zero"));
         }
         if self.volume_bytes == 0 {
             return Err(LimitError::Inconsistent("volume_bytes is zero"));
@@ -193,13 +189,10 @@ impl BudLimits {
         if self.sessions_per_account == 0 || self.sessions_per_gateway == 0 {
             return Err(LimitError::Inconsistent("a session limit is zero"));
         }
-        if self.daily_upload_bytes_per_account < self.max_content_bytes {
+        if self.daily_upload_bytes_per_account < self.max_object_bytes {
             return Err(LimitError::Inconsistent(
-                "the daily upload limit is below one maximum content",
+                "the daily upload limit is below one maximum object",
             ));
-        }
-        if self.min_lifetime_days == 0 || self.min_lifetime_days > self.max_lifetime_days {
-            return Err(LimitError::Inconsistent("lifetime bounds"));
         }
         if self.mobile_quota_min_bytes == 0
             || self.mobile_quota_min_bytes > self.mobile_quota_max_bytes
@@ -209,29 +202,17 @@ impl BudLimits {
         Ok(())
     }
 
-    /// Admit a content length.
+    /// Admit an object length.
     ///
     /// # Errors
     ///
-    /// [`LimitError::ContentTooLarge`].
-    pub const fn admit_content(&self, len: u64) -> Result<(), LimitError> {
-        if len > self.max_content_bytes {
-            return Err(LimitError::ContentTooLarge {
+    /// [`LimitError::ObjectTooLarge`].
+    pub const fn admit_object(&self, len: u64) -> Result<(), LimitError> {
+        if len > self.max_object_bytes {
+            return Err(LimitError::ObjectTooLarge {
                 len,
-                max: self.max_content_bytes,
+                max: self.max_object_bytes,
             });
-        }
-        Ok(())
-    }
-
-    /// Admit a storage lifetime.
-    ///
-    /// # Errors
-    ///
-    /// [`LimitError::LifetimeOutOfRange`].
-    pub const fn admit_lifetime(&self, days: u32) -> Result<(), LimitError> {
-        if days < self.min_lifetime_days || days > self.max_lifetime_days {
-            return Err(LimitError::LifetimeOutOfRange { days });
         }
         Ok(())
     }
@@ -287,38 +268,38 @@ mod tests {
         let l = BudLimits::default();
         assert_eq!(l, BudLimits::TESTNET);
         assert!(l.validate().is_ok());
-        assert_eq!(l.max_content_bytes, 16 * GIB);
+        assert_eq!(l.max_object_bytes, 16 * GIB);
         assert_eq!(l.volume_bytes, super::super::volume::DEFAULT_VOLUME_BYTES);
         assert_eq!(l.upload_session_secs, 21_600);
-        assert_eq!(l.max_lifetime_days, 3650);
 
         // The set round-trips through the genesis encoding unchanged.
         let json = serde_json::to_string(&l).unwrap();
         let back: BudLimits = serde_json::from_str(&json).unwrap();
         assert_eq!(back, l);
 
+        // A genesis file written with the old field name still loads.
+        let mut legacy = serde_json::to_value(l).unwrap();
+        let ceiling = legacy["max_object_bytes"].take();
+        legacy.as_object_mut().unwrap().remove("max_object_bytes");
+        legacy["max_content_bytes"] = ceiling;
+        let back: BudLimits = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back, l);
         let mut bad = l;
-        bad.min_lifetime_days = bad.max_lifetime_days + 1;
-        assert!(bad.validate().is_err());
-        let mut bad = l;
-        bad.daily_upload_bytes_per_account = bad.max_content_bytes - 1;
+        bad.daily_upload_bytes_per_account = bad.max_object_bytes - 1;
         assert!(bad.validate().is_err());
     }
 
     #[test]
     fn requests_outside_the_limits_are_refused() {
         let l = BudLimits::TESTNET;
-        assert!(l.admit_content(16 * GIB).is_ok());
+        assert!(l.admit_object(16 * GIB).is_ok());
         assert_eq!(
-            l.admit_content(16 * GIB + 1),
-            Err(LimitError::ContentTooLarge {
+            l.admit_object(16 * GIB + 1),
+            Err(LimitError::ObjectTooLarge {
                 len: 16 * GIB + 1,
                 max: 16 * GIB
             })
         );
-        assert!(l.admit_lifetime(29).is_err());
-        assert!(l.admit_lifetime(30).is_ok());
-        assert!(l.admit_lifetime(3651).is_err());
         assert!(l.admit_mobile_quota(GIB - 1).is_err());
         assert!(l.admit_mobile_quota(64 * GIB).is_ok());
     }

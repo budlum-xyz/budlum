@@ -404,7 +404,7 @@ impl<'a> StreamUpload<'a> {
         spool_dir: &Path,
     ) -> Result<Self, PipelineError> {
         let len = source.content_len();
-        limits.admit_content(len).map_err(PipelineError::Limit)?;
+        limits.admit_object(len).map_err(PipelineError::Limit)?;
         if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
             return Err(PipelineError::TooManySymbols {
                 want: symbols_per_segment,

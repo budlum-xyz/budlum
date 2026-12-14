@@ -189,9 +189,8 @@ pub use two_path::{
 pub use upload::{
     admit_testnet_flags, deterministic_pixel_sample_indices, max_two_segment_memory_bytes,
     FinishedUploadSession, UploadError, UploadSessionManager, CLOSED_FLAG_BIT3,
-    FULL_PIXEL_VERIFY_CEILING_BYTES, MAX_CONCURRENT_SESSIONS_PER_IP,
-    MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT, MAX_GATEWAY_SESSIONS, MAX_OPEN_SESSIONS_PER_ACCOUNT,
-    MAX_UPLOAD_SESSION_BYTES, UPLOAD_PROTOCOL_ID, UPLOAD_SESSION_TTL_SECS,
+    FULL_PIXEL_VERIFY_CEILING_BYTES, MAX_CONCURRENT_SESSIONS_PER_IP, MAX_UPLOAD_SESSION_BYTES,
+    UPLOAD_PROTOCOL_ID,
 };
 pub use video::{
     chain_segment_video_digests, fold_frame_digests, video_commitment, video_commitment_from_frames,

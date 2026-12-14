@@ -5,7 +5,7 @@
 //!    representation and refuses testnet-closed flags (`Flags::LIVE`,
 //!    `Flags::HAS_CONTEXT`), `src/bud/text.rs` implements the canonical
 //!    text (`encode_text`, `decode_text`), and 0-byte content is admitted
-//!    (`max_content_bytes` only caps the upper bound, never rejecting
+//!    (`max_object_bytes` only caps the upper bound, never rejecting
 //!    `len == 0`).
 //! 2. `src/bud/two_path.rs` implements Y10-Y12 (`verify_upload_two_path_and_round_trip`)
 //!    so every content class round-trips identically through the encoder and
@@ -179,7 +179,7 @@ pub fn extract_object_from_optical_seconds() {}
 pub fn decode_logical_path() {}
 pub fn decode_optical_path() {}
 ";
-        let clean_limits = "pub fn admit_content(len: u64, max: u64) -> bool { len <= max }\n";
+        let clean_limits = "pub fn admit_object(len: u64, max: u64) -> bool { len <= max }\n";
 
         put("src/bud/bof1.rs", clean_bof1)?;
         put("src/bud/text.rs", clean_text)?;

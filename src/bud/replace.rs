@@ -27,6 +27,26 @@ pub const MIN_REPLACE_ATTESTATIONS: usize = 3;
 /// running `MediumO` generic candidates.
 pub const FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500;
 
+/// The height `ReplaceObject` opens at on each network. No software in the
+/// node produces replacement attestations, so the public networks keep the
+/// door shut: a base others stand on is handed over instead of re-encoded.
+#[must_use]
+pub const fn replace_object_activation(chain_id: u64) -> Option<u64> {
+    match crate::core::chain_config::Network::from_chain_id(chain_id) {
+        Some(n) if n.is_public_network() => None,
+        _ => Some(0),
+    }
+}
+
+/// Whether `ReplaceObject` is admitted on `chain_id` at `height`.
+#[must_use]
+pub const fn replace_object_is_open(chain_id: u64, height: u64) -> bool {
+    match replace_object_activation(chain_id) {
+        Some(at) => height >= at,
+        None => false,
+    }
+}
+
 /// Independent Full-validator attestation over a proposed replacement object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaceAttestation {

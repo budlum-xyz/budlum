@@ -4366,9 +4366,9 @@ impl Executor {
                 }
 
                 use crate::bud::content_id::ContentIdKind;
-                use crate::bud::fees::{
-                    custody_endowment_account, renewal_fee_epochs, split_storage_fee,
-                };
+                use crate::bud::fees::{custody_endowment_account, split_storage_fee};
+                let public_network = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
+                    .is_some_and(|n| n.is_public_network());
                 use crate::bud::registry::Registered;
                 use crate::bud::tx::{Applied, BudTx};
 
@@ -4418,7 +4418,25 @@ impl Executor {
                         if !codec_ok || will_dedup || *lifetime_epochs == 0 {
                             0
                         } else {
-                            state.bud.registration_fee(record, *lifetime_epochs)
+                            // A public network holds every new record to the
+                            // canonical profile, the lifetime floor and the
+                            // network's capacity, before any fee is taken.
+                            if public_network {
+                                state
+                                    .bud
+                                    .check_public_registration(record, *lifetime_epochs)
+                                    .map_err(|e| {
+                                        BudlumError::validation("bud_refused", format!("{e:?}"))
+                                    })?;
+                            }
+                            // An overflowing fee is refused by name, never
+                            // charged as zero.
+                            state
+                                .bud
+                                .registration_fee(record, *lifetime_epochs)
+                                .map_err(|e| {
+                                    BudlumError::validation("bud_refused", format!("{e:?}"))
+                                })?
                         }
                     }
                     BudTx::ReplaceObject {
@@ -4426,6 +4444,15 @@ impl Executor {
                         new_record,
                         ..
                     } => {
+                        if !crate::bud::replace::replace_object_is_open(
+                            tx.chain_id,
+                            state.current_block_height,
+                        ) {
+                            return Err(BudlumError::validation(
+                                "bud_refused",
+                                "object replacement is closed on this network",
+                            ));
+                        }
                         // Match `BudRegistry::replace_object`: replacement mints a fresh
                         // `ObjectEndowment` covering `remaining_epochs`, so collect the
                         // exact storage fee from the sender up front.
@@ -4441,30 +4468,21 @@ impl Executor {
                             state
                                 .bud
                                 .replacement_fee(old_object, new_record, state.epoch_index)
+                                .map_err(|e| {
+                                    BudlumError::validation("bud_refused", format!("{e:?}"))
+                                })?
                         }
                     }
                     BudTx::RenewObject {
                         object,
                         extra_epochs,
                     } => {
-                        if *extra_epochs == 0 {
-                            0
-                        } else if let Some((_, obj)) =
-                            state.bud.resolve_renewal_target(object)
-                        {
-                            if obj.endowment.fee_record.user_physical_bytes > 0 {
-                                renewal_fee_epochs(
-                                    obj.endowment.fee_record.user_physical_bytes,
-                                    *extra_epochs,
-                                    &state.bud.params().fee_schedule(),
-                                )
-                                .unwrap_or(0)
-                            } else {
-                                0
-                            }
-                        } else {
-                            0
-                        }
+                        // The registry's one renewal price: the object and
+                        // every base extended to its new end.
+                        state
+                            .bud
+                            .renewal_fee(object, *extra_epochs)
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
                     }
                     BudTx::PayFallbackView {
                         object,
