@@ -6521,6 +6521,19 @@ impl Blockchain {
             })
     }
 
+    /// The leader round a block claims, as the lock rule reads it.
+    ///
+    /// The PoS block slot is its height, so the slot distance to the parent
+    /// is always one and said nothing about how long the block waited: no
+    /// unlocked block could ever reach `provisional_min_round`, and a chain
+    /// whose lock leader had locked the losing sibling of a fork stopped for
+    /// good (the compose rehearsal halted at height 55 that way). The block
+    /// nonce is the leader round, and PoS validation prices it against the
+    /// parent's timestamp and this node's clock before the lock rule runs.
+    fn lock_round(block: &Block) -> u32 {
+        u32::try_from(block.nonce).unwrap_or(u32::MAX)
+    }
+
     fn apply_block_lock(
         state: &mut AccountState,
         block: &Block,
@@ -6532,13 +6545,12 @@ impl Blockchain {
             .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash)
             .map(|p| ParentView {
                 height: p.index,
-                slot: p.slot,
                 proposal_commit: p.proposal_commit,
             });
         let view = BlockLockView {
             chain_id: block.chain_id,
             height: block.index,
-            slot: block.slot,
+            round: Self::lock_round(block),
             parent_lock_hash: block.parent_lock_hash,
             ladder: (block.ladder_index, block.ladder_value),
             lane_flags: block.lane_flags,
@@ -7068,6 +7080,19 @@ impl Blockchain {
         block.timestamp = block_timestamp;
         block.validator_set_hash = self.get_validator_set_hash();
 
+        // The lock over the parent, if a ranked leader delivered one. Without
+        // it the block can only be provisional, and a provisional block has
+        // to claim a leader round of at least `provisional_min_round`: the
+        // election starts there, so the block waits out the rounds the lock
+        // leaders get and then goes on without them.
+        let parent_lock = self.take_parent_lock(block.index);
+        if parent_lock.is_none() && block.index > 1 && self.state.settlement.ldf.locks_active() {
+            block.nonce = u64::from(
+                crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+                    .provisional_min_round,
+            );
+        }
+
         if let Err(error) =
             self.consensus
                 .preview_block_with_chain(&mut block, &self.state, &self.chain)
@@ -7076,10 +7101,9 @@ impl Blockchain {
             return None;
         }
 
-        // The lock fields (T0): the lock over the parent, if a ranked leader
-        // delivered one, else a provisional block from the round the rule
-        // allows; the ladder, the flags and the next set commitments.
-        let parent_lock = self.take_parent_lock(block.index);
+        // The lock fields (T0): the lock over the parent taken above, else a
+        // provisional block from the round the rule allows; the ladder, the
+        // flags and the next set commitments.
         let next_sets = crate::consensus::ldf::lane_tx::prospective_sets(
             &self.state,
             block.chain_id,
@@ -7097,9 +7121,7 @@ impl Blockchain {
                 .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
         {
             let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
-            let parent_slot = self.chain.last().map_or(0, |p| p.slot);
-            let round = u32::try_from(block.slot.saturating_sub(parent_slot).saturating_sub(1))
-                .unwrap_or(u32::MAX);
+            let round = Self::lock_round(&block);
             if round < params.provisional_min_round {
                 tracing::debug!(
                     round,

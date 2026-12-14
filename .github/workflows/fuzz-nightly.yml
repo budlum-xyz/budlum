@@ -92,7 +92,7 @@ jobs:
           persist-credentials: false
       # DELIBERATE-TOOLCHAIN-DIVERGENCE
       # cargo-fuzz needs a nightly compiler, so this job cannot use the stable pin.
-      - name: Install Rust (nightly - cargo-fuzz gereksinimi)
+      - name: Install Rust (nightly, which cargo-fuzz requires)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: nightly

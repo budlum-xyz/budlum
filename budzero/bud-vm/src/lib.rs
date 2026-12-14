@@ -2332,14 +2332,21 @@ mod poseidon_parameter_tests {
         }
         .encode();
         let program = vec![verify, jump];
-        let mut vm = Vm::with_gas_limit(8192, 4_096);
+        // Each walk hashes 264 words, so 4 096 gas is about 400 walks: under
+        // two seconds natively and hours under Miri, which checks memory
+        // safety and gains nothing from the extra walks. The bound is the
+        // same claim at either budget.
+        let gas_limit: u64 = if cfg!(miri) { 32 } else { 4_096 };
+        let mut vm = Vm::with_gas_limit(8192, gas_limit);
         let receipt = vm.run_receipt(&program);
         assert!(!receipt.success);
         assert_eq!(receipt.error, Some(VmError::OutOfGas));
         // The fixture loops back to VerifyMerkle, and the rejected charge must
         // leave the receipt at or below the configured gas budget.
-        assert!(receipt.gas_used <= 4_096);
-        assert!(vm.trace.len() <= 410 * (1 + MERKLE_ROUNDS) + 1);
+        assert!(receipt.gas_used <= gas_limit);
+        let walks = usize::try_from(gas_limit / Vm::gas_cost(Opcode::VerifyMerkle) + 1)
+            .expect("a small budget");
+        assert!(vm.trace.len() <= walks * (1 + MERKLE_ROUNDS) + 1);
     }
 
     #[test]

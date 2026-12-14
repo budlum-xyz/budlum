@@ -610,12 +610,9 @@ src/network/peer_manager.rs	const	OVERSIZED_MESSAGE_PENALTY
 src/network/peer_manager.rs	const	RATE_LIMIT_PENALTY
 src/network/peer_manager.rs	const	SLOW_SYNC_PENALTY
 src/network/peer_manager.rs	fn	ban_remaining
-src/network/peer_manager.rs	fn	consume_token
-src/network/peer_manager.rs	fn	consume_token_with_rate
 src/network/peer_manager.rs	fn	get_score
 src/network/peer_manager.rs	fn	max_tracked_peers
 src/network/peer_manager.rs	fn	msg_refill_rate
-src/network/peer_manager.rs	fn	refill_tokens
 src/network/peer_manager.rs	fn	set_max_peers_per_subnet
 src/network/peer_manager.rs	fn	subnet_connection_count
 src/network/peer_manager.rs	fn	tracked_peer_count

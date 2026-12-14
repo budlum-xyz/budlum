@@ -10,7 +10,7 @@
 //! The v3 wallet surface belongs to the custody path.
 
 use crate::crypto::auth_policy::DeviceRow;
-use crate::crypto::key_derivation::{PolicyAccount, RootSecret, ENTROPY_LEN};
+use crate::crypto::key_derivation::{KdfError, PolicyAccount, RootSecret, ENTROPY_LEN};
 use crate::{entropy_to_mnemonic, mnemonic_to_entropy, normalize_mnemonic_nfkd, WalletError};
 use zeroize::Zeroizing;
 
@@ -21,8 +21,17 @@ pub const WORD_COUNT: usize = 24;
 /// Maximum addresses exported in a single watch-only [`WalletV3::address_list`] call.
 const MAX_ADDRESS_LIST_COUNT: u32 = 256;
 
-/// Maximum UTF-8 byte length accepted for a V3 wallet password before NFKD expansion.
-const MAX_PASSWORD_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length accepted for a V3 wallet password before NFKD
+/// expansion: the bound [`RootSecret::derive`] enforces, so the wallet
+/// refuses the same passwords the root derivation does, with its own error.
+const MAX_PASSWORD_BYTES: usize = 1_024;
+
+/// Whether `password` is one the root derivation refuses: longer than
+/// [`MAX_PASSWORD_BYTES`], or holding a NUL byte, which truncates it at any C
+/// or FFI boundary so a wallet on the other side would derive another root.
+fn password_refused(password: &str) -> bool {
+    password.len() > MAX_PASSWORD_BYTES || password.contains('\0')
+}
 
 #[cfg(any(feature = "production", test))]
 fn validate_generated_entropy(entropy: &[u8; ENTROPY_LEN]) -> Result<(), WalletError> {
@@ -57,7 +66,8 @@ impl WalletV3 {
     /// # Errors
     ///
     /// [`WalletError::InvalidEntropy`] unless the entropy is 32 bytes, or
-    /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound.
+    /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound
+    /// or holds a NUL byte.
     ///
     /// This constructor is exposed for wallet callers as the crate's
     /// documented entry point: the crate-level example builds a wallet with
@@ -66,12 +76,14 @@ impl WalletV3 {
         if entropy.len() != ENTROPY_LEN {
             return Err(WalletError::InvalidEntropy(entropy.len()));
         }
-        if password.len() > MAX_PASSWORD_BYTES {
+        if password_refused(password) {
             return Err(WalletError::InvalidSeed);
         }
         let mnemonic = Zeroizing::new(entropy_to_mnemonic(entropy)?);
-        let root = RootSecret::derive(entropy, password)
-            .map_err(|_| WalletError::InvalidEntropy(entropy.len()))?;
+        let root = RootSecret::derive(entropy, password).map_err(|e| match e {
+            KdfError::Passphrase => WalletError::InvalidSeed,
+            _ => WalletError::InvalidEntropy(entropy.len()),
+        })?;
         Ok(Self { mnemonic, root })
     }
 
@@ -106,10 +118,10 @@ impl WalletV3 {
     ///
     /// [`WalletError::InvalidWordCount`] for any count but 24 (12 words are
     /// refused), [`WalletError::InvalidMnemonic`] for a bad checksum, or
-    /// [`WalletError::InvalidSeed`] for an oversized password.
+    /// [`WalletError::InvalidSeed`] for an oversized or NUL-bearing password.
     /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn from_mnemonic(mnemonic: &str, password: &str) -> Result<Self, WalletError> {
-        if password.len() > MAX_PASSWORD_BYTES {
+        if password_refused(password) {
             return Err(WalletError::InvalidSeed);
         }
         let normalized = Zeroizing::new(normalize_mnemonic_nfkd(mnemonic));
@@ -232,6 +244,15 @@ mod tests {
         // Exact boundary password length must succeed.
         let boundary_pw = "x".repeat(MAX_PASSWORD_BYTES);
         assert!(WalletV3::from_entropy(&[9u8; 32], &boundary_pw).is_ok());
+        // A NUL byte is refused on both entry points, as the root derivation does.
+        assert!(matches!(
+            WalletV3::from_entropy(&[9u8; 32], "pass\0word"),
+            Err(WalletError::InvalidSeed)
+        ));
+        assert!(matches!(
+            WalletV3::from_mnemonic(wallet.mnemonic(), "pass\0word"),
+            Err(WalletError::InvalidSeed)
+        ));
 
         // 2. Generated OS CSPRNG entropy must reject degenerate all-identical buffers.
         assert!(matches!(

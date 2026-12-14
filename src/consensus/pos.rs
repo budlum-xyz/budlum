@@ -882,8 +882,12 @@ impl PoSEngine {
                                 "This validator has no active HCLE Chain for the epoch".into(),
                             )
                         })?;
+                        // A caller may ask for a later first round: a block
+                        // without a lane B lock over its parent is provisional
+                        // and must claim at least the provisional round.
+                        let first_round = block.nonce;
                         let mut elected = false;
-                        for round in 0..=round_cap {
+                        for round in first_round..=round_cap {
                             let seed = self.calculate_seed_with_chain(
                                 block.chain_id,
                                 epoch,

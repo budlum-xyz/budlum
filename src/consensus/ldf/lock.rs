@@ -124,8 +124,12 @@ pub struct BlockLockView<'a> {
     pub chain_id: u64,
     /// The block height.
     pub height: u64,
-    /// The block slot.
-    pub slot: u64,
+    /// The leader round the block claims: how many round timeouts after its
+    /// parent it was produced. On the PoS chain this is the round the block
+    /// nonce carries, which validation already prices against the parent's
+    /// timestamp; the block slot is the height there, so it cannot say how
+    /// long a block waited.
+    pub round: u32,
     /// The header's parent lock hash.
     pub parent_lock_hash: [u8; 32],
     /// The header's ladder `(index, value)`.
@@ -147,8 +151,6 @@ pub struct BlockLockView<'a> {
 pub struct ParentView {
     /// The parent height.
     pub height: u64,
-    /// The parent slot.
-    pub slot: u64,
     /// The parent's lane A proposal commitment.
     pub proposal_commit: [u8; 32],
 }
