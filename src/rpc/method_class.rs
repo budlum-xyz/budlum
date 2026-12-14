@@ -44,7 +44,7 @@ pub(crate) enum Effect {
     /// a block carries the transaction.
     TxSubmit,
     /// Changes node-local state that is not consensus state: peer bans,
-    /// pruning of this node's own history, reveal sessions.
+    /// pruning of this node's own history, the paid-view replay cache.
     LocalAdmin,
     /// The method exists and refuses every call, saying which door to use.
     Refused,
@@ -78,6 +78,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getBalance", Public, Read),
     row("bud_getNonce", Public, Read),
     row("bud_getAccountProof", Public, Read),
+    row("bud_getAuthPolicy", Public, Read),
     row("bud_sendRawTransaction", Public, TxSubmit),
     // A bundle is one composite witness over several V7 bodies: it is the
     // same door as `bud_sendRawTransaction`, admitting members instead of one
@@ -100,6 +101,17 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getRouteFinality", Public, Read),
     row("bud_getDomainHealth", Public, Read),
     row("bud_getDomainCommitments", Public, Read),
+    row("bud_getDomainCommitment", Public, Read),
+    row("bud_getFact", Public, Read),
+    row("bud_getContentMirrors", Public, Read),
+    row("bud_getBundle", Public, Read),
+    row("bud_getSwap", Public, Read),
+    row("bud_getOutboundMessages", Public, Read),
+    row("bud_interopAddress", Public, Read),
+    row("bud_getLdfCheckpointProof", Public, Read),
+    row("bud_getLdfTrust", Public, Read),
+    row("bud_getLdfExportProof", Public, Read),
+    row("bud_getPendingDeliveries", Public, Read),
     row("bud_getConsensusDomains", Public, Read),
     row("bud_getAppBindingApplication", Public, Read),
     row("bud_getRestakedValidators", Public, Read),
@@ -110,6 +122,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_submitExternalEvidence", Operator, Refused),
     row("bud_getExternalDomainProfile", Public, Read),
     row("bud_getExternalDomains", Public, Read),
+    row("bud_getBridgeGuard", Public, Read),
     row("bud_getExternalIntakeDigest", Public, Read),
     // refused; the doors are `ExternalDomainTx::Readmit` and
     // `ExternalDomainTx::ScheduleFork`.
@@ -127,7 +140,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getExternalDomainStatus", Public, Read),
     row("bud_replayExternalProbes", Public, Read),
     row("bud_inspectEthereumUpdate", Public, Read),
-    row("bud_planEvmVerification", Public, Read),
     // /: refused; the doors are `SettlementTx::RegisterDomain` and
     // `SettlementTx::RegisterSovereignTemplate`.
     row("bud_registerConsensusDomain", Operator, Refused),
@@ -172,10 +184,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     // The RPC marks every report `Unverified`, and unverified reports are
     // refused before any fee is charged.
     row("bud_submitSlashingReport", Public, Refused),
-    // Both proof kinds refuse in `QcFaultProof::verify_against_blob` (a
-    // signature that fails is not evidence, and the ZK verifier is not
-    // integrated), so the finality invalidation behind it is unreachable.
-    row("bud_submitQcFaultProof", Public, Refused),
     row("bud_health", Public, Read),
     row("bud_nodeInfo", Public, Read),
     row("bud_adminBanPeer", Operator, LocalAdmin),
@@ -184,14 +192,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_adminUpdateSentries", Operator, LocalAdmin),
     row("bud_adminSentryStatus", Operator, Read),
     // Refused on every chain until grants ride a block transaction.
-    row("bud_storageIssueViewGrant", Public, Refused),
-    row("bud_storageRevokeViewGrant", Public, Refused),
-    row("bud_storageSocialDelete", Public, Refused),
-    row("bud_storageListViewGrants", Public, Read),
-    row("bud_storageMayView", Public, Read),
-    row("bud_storageOpenReveal", Public, LocalAdmin),
-    row("bud_storageRevealFrames", Public, LocalAdmin),
-    row("bud_storageCloseReveal", Public, LocalAdmin),
     row("bud_bnsResolve", Public, Read),
     row("bud_bnsResolveFull", Public, Read),
     row("bud_bnsResolveContent", Public, Read),
@@ -225,7 +225,6 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_socialGetFeed", Public, Read),
     row("bud_socialPreparePost", Public, TxSubmit),
     row("bud_gatewayFetchContent", Public, Read),
-    row("bud_gatewayRenderContent", Public, Read),
     row("bud_passportGetProfile", Public, Read),
     row("bud_passportGetProofBundle", Public, Read),
     row("bud_atlasGetWalletContext", Public, Read),
@@ -276,11 +275,22 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageGetObject", Public, Read),
     row("bud_storageGetCustody", Public, Read),
     row("bud_storageGetContent", Public, LocalAdmin),
+    row("bud_storageGetText", Public, LocalAdmin),
     row("bud_storageGetSymbols", Public, Read),
     row("bud_storageGetPlacement", Public, Read),
+    row("bud_storagePlan", Public, Read),
+    row("bud_storageGetLineage", Public, Read),
+    row("bud_storagePrepareBurn", Public, TxSubmit),
+    row("bud_storagePrepareRenew", Public, TxSubmit),
+    row("bud_storageGetCatalog", Public, Read),
+    row("bud_storageGetBoard", Public, Read),
+    row("bud_storageFindBase", Public, Read),
+    row("bud_storageGetRetirement", Public, Read),
+    row("bud_storageGetSale", Public, Read),
+    row("bud_storageResolveLink", Public, Read),
     row("bud_storageGetNftObject", Public, Read),
     row("bud_storageGetGrant", Public, Read),
-    row("bud_storageStoreVerifiedSymbols", Operator, LocalAdmin),
+    row("bud_storagePutSymbols", Public, LocalAdmin),
     row("bud_listRelays", Public, Read),
     row("bud_listGateways", Public, Read),
     row("bud_getDomainInfo", Public, Read),
@@ -384,6 +394,9 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("logsUnsubscribe", Public, Read),
     row("programSubscribe", Public, Refused),
     row("programUnsubscribe", Public, Read),
+    // OpenRPC service discovery: the document `src/rpc/openrpc.rs` reads
+    // from this trait.
+    row("rpc.discover", Public, Read),
 ];
 
 /// Check that the methods a server registers are exactly the classified
@@ -613,10 +626,10 @@ mod tests {
 
     #[test]
     fn legacy_storage_rpc_methods_are_not_declared_or_classified() {
+        // The no-legacy-storage gate refuses the deal and challenge method
+        // names anywhere in the tree; these are the rest of the removed set.
         const REMOVED: &[&str] = &[
-            "bud_storageAcceptReallocation",
             "bud_storageActiveOperators",
-            "bud_storageAnswerChallenge",
             "bud_storageGetChallenges",
             "bud_storageGetConfidentialCommit",
             "bud_storageGetDealsByManifest",
@@ -626,14 +639,20 @@ mod tests {
             "bud_storageGetManifest",
             "bud_storageGetOperatorEconomics",
             "bud_storageGetOutcome",
-            "bud_storageOpenChallenge",
-            "bud_storageOpenDeal",
             "bud_storageRegisterConfidentialCommit",
-            "bud_storageRegisterManifest",
             concat!("bud_storage", "RepairBand"),
             "bud_storageVerifyEncoding",
             "bud_storageQrFeedFrames",
-            "bud_storageQrFeedPreview",
+            "bud_gatewayRenderContent",
+            "bud_storageCloseReveal",
+            "bud_storageIssueViewGrant",
+            "bud_storageListViewGrants",
+            "bud_storageMayView",
+            "bud_storageOpenReveal",
+            "bud_storageRevealFrames",
+            "bud_storageRevokeViewGrant",
+            "bud_storageSocialDelete",
+            "bud_storageStoreVerifiedSymbols",
         ];
         let declared: BTreeSet<String> = declared_methods().into_iter().collect();
         let classified: BTreeSet<&str> = METHOD_CLASSES.iter().map(|row| row.name).collect();
@@ -645,6 +664,38 @@ mod tests {
             assert!(
                 !classified.contains(name),
                 "{name} remains in METHOD_CLASSES"
+            );
+        }
+    }
+
+    /// The public RPC serves exactly the storage service's methods: every
+    /// `bud_storage*` method api.rs declares is one `BudRpcService` answers,
+    /// apart from the node door that takes custody symbols, and none of
+    /// the service's node-local methods is declared.
+    ///
+    /// Canary: declare a hand-written `bud_storageGetFoo` in api.rs, or drop
+    /// a name from `BUD_RPC_METHODS`, and this fails.
+    #[test]
+    fn every_storage_method_is_answered_by_the_storage_service() {
+        const NODE_DOORS: &[&str] = &["bud_storagePutSymbols"];
+        let declared: BTreeSet<String> = declared_methods().into_iter().collect();
+        let service: BTreeSet<&str> = crate::bud::BUD_RPC_METHODS.iter().copied().collect();
+        for name in declared.iter().filter(|n| n.starts_with("bud_storage")) {
+            assert!(
+                service.contains(name.as_str()) || NODE_DOORS.contains(&name.as_str()),
+                "{name} is declared in api.rs but not answered by BudRpcService"
+            );
+        }
+        for name in crate::bud::BUD_RPC_METHODS {
+            assert!(
+                declared.contains(*name),
+                "{name} is a storage service method the RPC does not declare"
+            );
+        }
+        for name in crate::bud::BUD_LOCAL_METHODS {
+            assert!(
+                !declared.contains(*name),
+                "{name} is node-local and must not be on the public RPC"
             );
         }
     }
@@ -968,9 +1019,11 @@ mod tests {
         let missing_set: BTreeSet<&str> = missing.iter().map(String::as_str).collect();
         let baseline_set: BTreeSet<&str> = baseline.iter().map(String::as_str).collect();
         let path = ".github/rpc-test-coverage-baseline.txt";
+        // Every problem is reported at once, so one run names the whole gap.
+        let mut problems = Vec::new();
         for line in baseline {
             if !missing_set.contains(line.as_str()) {
-                return Err(format!(
+                problems.push(format!(
                     "{line} is recorded as a gap but is covered now: delete the line from {path} \
                      in the same change"
                 ));
@@ -978,13 +1031,17 @@ mod tests {
         }
         for line in missing {
             if !baseline_set.contains(line.as_str()) {
-                return Err(format!(
+                problems.push(format!(
                     "{line} has neither a test nor a recorded gap: write the test, or record the \
                      gap in {path} with a reason"
                 ));
             }
         }
-        Ok(())
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
     }
 
     #[test]

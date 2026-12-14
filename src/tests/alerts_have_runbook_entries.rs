@@ -127,9 +127,9 @@ fn no_rule_calls_increase_on_a_gauge() {
         "budlum_relay_inflight_reservations",
         "budlum_finality_stalled",
         "budlum_finality_lag_checkpoints",
-        "budlum_bud3_segments_at_risk",
-        "budlum_bud3_repair_backlog",
-        "budlum_bud3_objects",
+        "budlum_bud_segments_at_risk",
+        "budlum_bud_repair_backlog",
+        "budlum_bud_objects",
     ];
     for line in ALERT_RULES.lines() {
         let Some(expression) = line.trim_start().strip_prefix("expr: ") else {

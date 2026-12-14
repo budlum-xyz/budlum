@@ -47,9 +47,3 @@ bud_socialPreparePost missing=success
 
 # storage door (6 rows)
 
-bud_storageCloseReveal missing=refusal
-bud_storageCloseReveal missing=success
-bud_storageOpenReveal missing=refusal
-bud_storageOpenReveal missing=success
-bud_storageRevealFrames missing=refusal
-bud_storageRevealFrames missing=success

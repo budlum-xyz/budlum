@@ -620,7 +620,7 @@
     {
       "id": 17,
       "type": "timeseries",
-      "title": "B.U.D. 3.0 segments at risk",
+      "title": "B.U.D. segments at risk",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -649,7 +649,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "budlum_bud3_segments_at_risk",
+          "expr": "budlum_bud_segments_at_risk",
           "legendFormat": "{{node}}"
         }
       ]
@@ -657,7 +657,7 @@
     {
       "id": 18,
       "type": "timeseries",
-      "title": "B.U.D. 3.0 repair backlog",
+      "title": "B.U.D. repair backlog",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -686,7 +686,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "budlum_bud3_repair_backlog",
+          "expr": "budlum_bud_repair_backlog",
           "legendFormat": "{{node}}"
         }
       ]
@@ -723,7 +723,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (class) (budlum_bud3_custody_bytes)",
+          "expr": "sum by (class) (budlum_bud_custody_bytes)",
           "legendFormat": "{{node}}"
         }
       ]
@@ -731,7 +731,7 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "B.U.D. 3.0 custody audit latency (p90)",
+      "title": "B.U.D. custody audit latency (p90)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -760,7 +760,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.9, sum by (le, node) (rate(budlum_bud3_audit_latency_seconds_bucket[15m])))",
+          "expr": "histogram_quantile(0.9, sum by (le, node) (rate(budlum_bud_audit_latency_seconds_bucket[15m])))",
           "legendFormat": "{{node}}"
         }
       ]

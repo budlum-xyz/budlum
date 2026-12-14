@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 use crate::bns::registry::BnsRegistry;
 use crate::bns::types::BnsMerkleBranch;
-use crate::storage::bud3::content_ref::ContentRef;
+use crate::bud::content_ref::ContentRef;
 
 use super::host::Target;
 use super::manifest::{Route, RouteError, SiteManifest};
@@ -84,7 +84,7 @@ pub trait NameProver {
     fn proof_for(&self, name: &str) -> Result<NameProof, String>;
 }
 
-/// A site body source: the B.U.D. 3.0 object the manifest route names.
+/// A site body source: the B.U.D. object the manifest route names.
 pub trait ContentSource {
     /// The bytes of `content`.
     ///
@@ -98,6 +98,20 @@ pub trait ContentSource {
     ///
     /// An opaque message, answered as a 502.
     fn fetch_manifest(&self, content: &ContentRef) -> Result<SiteManifest, String>;
+    /// The public content a bare object commitment names, for the
+    /// `/bud/<commitment>` door. A source that cannot answer it without a
+    /// name proof refuses, and the door answers 404.
+    ///
+    /// # Errors
+    ///
+    /// An opaque message.
+    fn resolve_commitment(
+        &self,
+        commitment: &crate::bud::registry::ObjectKey,
+    ) -> Result<ContentRef, String> {
+        let _ = commitment;
+        Err("this content source resolves no bare commitment".into())
+    }
 }
 
 /// A resolved name: the branch that proved it and the height it was proved at.
@@ -321,7 +335,7 @@ pub fn served_content_of(branch: &BnsMerkleBranch, sub: Option<&str>) -> Option<
 }
 
 fn public_only(content: ContentRef) -> Option<ContentRef> {
-    if content.content_id.kind != crate::storage::bud3::content_id::ContentIdKind::Public {
+    if content.content_id.kind != crate::bud::content_id::ContentIdKind::Public {
         return None;
     }
     ContentRef::new(
@@ -351,16 +365,18 @@ pub fn cache_key(content: &ContentRef) -> [u8; 32] {
     content.object_commitment
 }
 
-/// A verified-answer cache, keyed by object commitment.
+/// A verified-answer cache, keyed by `(ContentId, object_commitment)`.
 ///
 /// Bounded by total bytes, not by entry count, because one entry can be a
 /// 10 MB page and a thousand entries can be a thousand favicons. Every byte is
 /// checked against the `ContentId` digest before it is stored, and again when
 /// it is served, so a cache that was written by a buggy or hostile source can
-/// still not serve a body that does not hash to the id the manifest named.
+/// still not serve a body that does not hash to the id the manifest named, nor
+/// can a hostile manifest evict another site's cached object by colliding on
+/// `object_commitment` alone.
 #[derive(Debug, Default)]
 pub struct ContentCache {
-    entries: BTreeMap<[u8; 32], Vec<u8>>,
+    entries: BTreeMap<(crate::bud::content_id::ContentId, [u8; 32]), Vec<u8>>,
     max_bytes: usize,
     held_bytes: usize,
 }
@@ -390,17 +406,21 @@ impl ContentCache {
     ///
     /// # Errors
     ///
-    /// [`CacheMiss::DigestMismatch`] when the bytes do not hash to the id, and
-    /// [`CacheMiss::TooLarge`] when the object alone exceeds the budget.
+    /// [`CacheMiss::DigestMismatch`] when the bytes do not hash to a valid
+    /// public `ContentRef`, and [`CacheMiss::TooLarge`] when the object alone
+    /// exceeds the budget.
     pub fn insert(&mut self, content: &ContentRef, bytes: Vec<u8>) -> Result<(), CacheMiss> {
-        let public = crate::storage::bud3::content_id::ContentId::public(&bytes);
-        if public != content.content_id {
+        let Some(verified) = public_only(*content) else {
+            return Err(CacheMiss::DigestMismatch);
+        };
+        let public = crate::bud::content_id::ContentId::public(&bytes);
+        if public != verified.content_id {
             return Err(CacheMiss::DigestMismatch);
         }
         if bytes.len() > self.max_bytes {
             return Err(CacheMiss::TooLarge);
         }
-        let key = content.object_commitment;
+        let key = (verified.content_id, verified.object_commitment);
         if let Some(old) = self.entries.remove(&key) {
             self.held_bytes = self.held_bytes.saturating_sub(old.len());
         }
@@ -422,9 +442,10 @@ impl ContentCache {
     /// A poisoned entry answers `None` and is dropped, so a bad write cannot
     /// become a bad page.
     pub fn get(&mut self, content: &ContentRef) -> Option<&[u8]> {
-        let key = content.object_commitment;
+        let verified = public_only(*content)?;
+        let key = (verified.content_id, verified.object_commitment);
         let valid = self.entries.get(&key).is_some_and(|bytes| {
-            crate::storage::bud3::content_id::ContentId::public(bytes) == content.content_id
+            crate::bud::content_id::ContentId::public(bytes) == verified.content_id
         });
         if !valid {
             if let Some(dropped) = self.entries.remove(&key) {
@@ -458,8 +479,8 @@ impl ContentCache {
 mod tests {
     use super::*;
     use crate::bns::registry::BnsRegistry;
+    use crate::bud::content_id::{ContentId, ContentIdKind};
     use crate::core::address::Address;
-    use crate::storage::bud3::content_id::{ContentId, ContentIdKind};
 
     struct FakeProver {
         answer: Result<NameProof, String>,
@@ -491,7 +512,7 @@ mod tests {
             .unwrap();
         if let Some((content_id, object_commitment)) = content {
             let content = ContentRef::new(content_id, object_commitment, None)
-                .expect("non-zero B.U.D. 3.0 reference");
+                .expect("non-zero B.U.D. reference");
             reg.record_mut("ayaz.bud")
                 .expect("registered above")
                 .content = Some(content);
@@ -822,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_proven_public_bud3_reference_resolves_even_without_legacy_fields() {
+    fn only_a_proven_public_bud_reference_resolves_even_without_legacy_fields() {
         let mut reg = registry_with(None);
         let proof = reg.prove_name("ayaz.bud", 100);
         let branch = BnsRegistry::verify_state_proof(&proof, &reg.root(), 100)
@@ -855,7 +876,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(branch.storage_root, None);
-        let content = content_ref_of(branch).expect("authenticated B.U.D. 3.0 reference");
+        let content = content_ref_of(branch).expect("authenticated B.U.D. reference");
         assert_eq!(content.content_id.digest, [0x22; 32]);
         assert_eq!(content.object_commitment, [0x33; 32]);
 
@@ -881,7 +902,7 @@ mod tests {
     #[test]
     fn the_cache_checks_every_byte_against_the_id_before_and_after_storing() {
         let bytes = b"site bytes".to_vec();
-        let id = crate::storage::bud3::content_id::ContentId::public(&bytes);
+        let id = crate::bud::content_id::ContentId::public(&bytes);
         let content = ContentRef::new(id, [0x44; 32], None).unwrap();
         let mut cache = ContentCache::new(1024);
         cache.insert(&content, bytes.clone()).unwrap();
@@ -902,7 +923,7 @@ mod tests {
             cache.insert(&wrong, b"tampered".to_vec()),
             Err(CacheMiss::DigestMismatch)
         );
-        // The length is part of a B.U.D. 3.0 ContentId, not a hint. A
+        // The length is part of a B.U.D. ContentId, not a hint. A
         // matching digest with a forged length cannot pass the cache door.
         let wrong_len = ContentRef::new(
             ContentId {
@@ -932,14 +953,14 @@ mod tests {
         let mut cache = ContentCache::new(10);
         let first_bytes = b"123456".to_vec();
         let first = ContentRef::new(
-            crate::storage::bud3::content_id::ContentId::public(&first_bytes),
+            crate::bud::content_id::ContentId::public(&first_bytes),
             [0x01; 32],
             None,
         )
         .unwrap();
         let second_bytes = b"abcdef".to_vec();
         let second = ContentRef::new(
-            crate::storage::bud3::content_id::ContentId::public(&second_bytes),
+            crate::bud::content_id::ContentId::public(&second_bytes),
             [0x02; 32],
             None,
         )
@@ -973,6 +994,47 @@ mod tests {
         assert!(
             matches!(err, GatewayError::ProofFailed(ref msg) if msg.contains("does not match")),
             "expected ProofFailed name mismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn cache_isolates_forged_commitment_collisions_and_refuses_sealed_refs() {
+        let mut cache = ContentCache::new(1024);
+        let victim_bytes = b"legit victim bundle".to_vec();
+        let victim_ref = ContentRef::new(ContentId::public(&victim_bytes), [0x44; 32], None)
+            .expect("victim ref");
+        cache
+            .insert(&victim_ref, victim_bytes.clone())
+            .expect("insert victim");
+
+        // Hostile site copies victim's `object_commitment` `[0x44; 32]` with its own ContentId.
+        let attacker_bytes = b"attacker payload".to_vec();
+        let forged_collision_ref =
+            ContentRef::new(ContentId::public(&attacker_bytes), [0x44; 32], None)
+                .expect("forged ref");
+
+        assert!(
+            cache.get(&forged_collision_ref).is_none(),
+            "forged commitment must miss victim's ContentId"
+        );
+        cache
+            .insert(&forged_collision_ref, attacker_bytes)
+            .expect("insert attacker under distinct ContentId");
+        assert_eq!(
+            cache.get(&victim_ref),
+            Some(victim_bytes.as_slice()),
+            "attacker reusing victim object_commitment must not evict or overwrite victim cache entry"
+        );
+
+        let zero_commitment_ref = ContentRef {
+            content_id: ContentId::public(b"bad"),
+            object_commitment: [0u8; 32],
+            nft_id: None,
+        };
+        assert_eq!(
+            cache.insert(&zero_commitment_ref, b"bad".to_vec()),
+            Err(CacheMiss::DigestMismatch),
+            "cache must reject invalid zero-commitment ContentRef"
         );
     }
 }

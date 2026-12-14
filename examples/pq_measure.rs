@@ -1,7 +1,7 @@
 //! The post-quantum measurement tables.
 //!
 //! `cargo run --release --example pq_measure -- tables` prints the deterministic tables
-//! (sizes, QC blobs, signature capacity, daily seal traffic) as Markdown. `-- timings`
+//! (sizes, signature capacity, LDF certificates, daily LDF signature traffic) as Markdown. `-- timings`
 //! prints the timing table, which depends on the machine and is therefore uploaded as a
 //! CI artifact and never compared by `pq-measure --check`. The `pq-measure` tool in
 //! `xtask/tools` splices the first output into `docs/pq/MEASUREMENTS.md`.
@@ -9,24 +9,21 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use budlum_core::consensus::qc::{qc_blob_max_bytes, QC_CHUNK_BYTES};
-use budlum_core::crypto::composite::{
-    self, CompositeKeypair, CompositePublicKey, CompositeSignature,
-};
+use budlum_bpqs::lms::LmsHeight;
+use budlum_bpqs::sign::BpqsSignature;
+use budlum_bpqs::ParamsL5;
+use budlum_core::consensus::ldf::params::LdfParams;
+use budlum_core::consensus::ldf::wire::{ldf_certificate_max_bytes, LDF_CHUNK_BYTES};
+use budlum_core::crypto::auth_policy::{self, DeviceRow, PolicySigner};
+use budlum_core::crypto::authority::{self, AuthorityKeypair};
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::pq;
-use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SuiteId, SCHEMES, SUITES};
-use budlum_core::settlement::pq_anchor::ANCHOR_INTERVAL;
-use budlum_core::settlement::root_seal::ROOT_SEAL_INTERVAL;
+use budlum_core::crypto::scheme::{SchemeId, SchemeInfo, SCHEMES};
 use ed25519_dalek::{Signer, SigningKey};
 
 /// The body budget of, in bytes.
 const BODY_BUDGET: usize = 1_000_000;
-/// The shortest block interval the consensus accepts (`MIN_BLOCK_INTERVAL_MS`).
-const MIN_BLOCK_INTERVAL_MS: u64 = 1_000;
-/// Anchor signatures per anchor.
-const ANCHOR_SIGNATURES: usize = 2;
-/// Hot validator counts the QC table covers.
+/// Lane A member counts the LDF certificate table covers.
 const VALIDATOR_COUNTS: [usize; 6] = [50, 100, 200, 512, 750, 1000];
 
 fn opt(value: Option<usize>) -> String {
@@ -42,44 +39,36 @@ fn sizes_table(out: &mut String) {
     for s in SCHEMES {
         write_scheme_row(out, s);
     }
-    out.push_str("\n### Suite sizes (read from `SUITES`, encoded with the composite codec)\n\n");
-    out.push_str("| Suite | Id | PQ component | Genesis status | Composite public key | Composite signature | Recovery public key |\n");
-    out.push_str("|---|---|---|---|---|---|---|\n");
-    for suite in SUITES {
-        let pk = CompositePublicKey::encoded_len(suite.id).ok();
-        let sig = CompositeSignature::encoded_len(suite.id).ok();
-        let recovery = suite
-            .recovery
-            .and_then(budlum_core::crypto::scheme::SchemeId::info)
-            .and_then(|i| i.public_key_len);
-        let pq_name = suite.pq.info().map_or("unlisted", |i| i.short);
+    out.push_str("\n### Account policy and authority sizes (read from the encodings)\n\n");
+    out.push_str("| Form | Public key bytes | Signature bytes |\n");
+    out.push_str("|---|---|---|\n");
+    for (name, row) in [
+        ("account policy, device row", DeviceRow::L5),
+        ("account policy, test row", DeviceRow::TestFast),
+    ] {
         let _ = writeln!(
             out,
-            "| 0x{:04x} | {} | {} | {:?} | {} | {} | {} |",
-            suite.id.0,
-            suite_name(suite.id),
-            pq_name,
-            suite.genesis_status,
-            opt(pk),
-            opt(sig),
-            opt(recovery),
+            "| {name} | {} | {} |",
+            auth_policy::POLICY_KEYS_LEN,
+            policy_signature_len(row),
         );
     }
+    let _ = writeln!(
+        out,
+        "| PoA authority (Ed25519 + ML-DSA-87) | {} | {} |",
+        authority::PUBLIC_KEY_LEN,
+        authority::SIGNATURE_LEN,
+    );
     out.push('\n');
 }
 
-fn suite_name(id: SuiteId) -> &'static str {
-    if id == SuiteId::USER {
-        "user"
-    } else if id == SuiteId::VALIDATOR {
-        "validator"
-    } else if id == SuiteId::USER_FN_DSA {
-        "user-fn-dsa"
-    } else if id == SuiteId::EMERGENCY_VALIDATOR {
-        "emergency-validator"
-    } else {
-        "unlisted"
-    }
+/// The encoded length of a policy signature of `row`: version, Ed25519,
+/// ML-DSA-87, leaf, device signature.
+fn policy_signature_len(row: DeviceRow) -> usize {
+    1 + auth_policy::ED25519_SIGNATURE_LEN
+        + auth_policy::ML_DSA_87_SIGNATURE_LEN
+        + 4
+        + row.signature_len()
 }
 
 fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
@@ -100,84 +89,84 @@ fn signature_capacity_table(out: &mut String) {
     out.push_str("### Signature material per transaction\n\n");
     let _ = writeln!(
         out,
-        "Counts what a signed transaction must carry for its authorization: one composite public key and one composite signature. The rest of the envelope is not counted, so the transactions per body are an upper bound. Body budget: {BODY_BUDGET} bytes.\n"
+        "Counts what a signed transaction must carry for its authorization: the policy keys and one policy signature. The rest of the envelope is not counted, so the transactions per body are an upper bound. Body budget: {BODY_BUDGET} bytes.\n"
     );
     out.push_str(
-        "| Suite | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
+        "| Form | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
     );
-    for suite in SUITES {
-        let (Ok(pk), Ok(sig)) = (
-            CompositePublicKey::encoded_len(suite.id),
-            CompositeSignature::encoded_len(suite.id),
-        ) else {
-            continue;
-        };
-        let total = pk + sig;
-        let _ = writeln!(
-            out,
-            "| {} (0x{:04x}) | {} | {} |",
-            suite_name(suite.id),
-            suite.id.0,
-            total,
-            BODY_BUDGET / total
-        );
-    }
+    let total = auth_policy::POLICY_KEYS_LEN + policy_signature_len(DeviceRow::L5);
+    let _ = writeln!(
+        out,
+        "| account policy (version 9) | {total} | {} |",
+        BODY_BUDGET / total
+    );
     out.push('\n');
 }
 
-fn qc_table(out: &mut String) {
-    out.push_str("### QC blob size bound (read from `qc_blob_max_bytes`)\n\n");
+fn ldf_table(out: &mut String) {
+    out.push_str("### LDF certificate size (read from `ldf_certificate_max_bytes`)\n\n");
+    let seats = LdfParams::testnet().work_committee_seats as usize;
+    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_b = LmsHeight::H10.signature_len();
     let _ = writeln!(
         out,
-        "Each entry is bounded at the longest registered signature (ML-DSA-87). The chunk size is {QC_CHUNK_BYTES} bytes.\n"
+        "A certificate carries one attestation per lane A signer (BPQS L5, {lane_a} signature bytes) and per lane B committee seat (LMS H10, {lane_b} signature bytes, {seats} seats). The bound charges every attestation the longest lane signature the wire admits. The chunk size is {LDF_CHUNK_BYTES} bytes.\n"
     );
-    out.push_str("| Validators | Blob bytes (bound) | Chunks |\n|---|---|---|\n");
+    out.push_str(
+        "| Lane A signers | Signature bytes | Certificate bytes (bound) | Chunks |\n|---|---|---|---|\n",
+    );
     for n in VALIDATOR_COUNTS {
-        let bytes = qc_blob_max_bytes(n);
+        let signatures = n * lane_a + seats * lane_b;
+        let bound = ldf_certificate_max_bytes(n + seats);
         let _ = writeln!(
             out,
-            "| {n} | {bytes} | {} |",
-            bytes.div_ceil(QC_CHUNK_BYTES)
+            "| {n} | {signatures} | {bound} | {} |",
+            bound.div_ceil(LDF_CHUNK_BYTES)
         );
     }
     out.push('\n');
 }
 
 fn daily_table(out: &mut String) {
-    out.push_str("### Daily seal traffic\n\n");
-    let blocks_per_day = 86_400_000 / MIN_BLOCK_INTERVAL_MS;
-    let anchors = blocks_per_day / ANCHOR_INTERVAL;
-    let seals = blocks_per_day / ROOT_SEAL_INTERVAL;
-    let ml87 = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::ML_DSA_87)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let slh = SCHEMES
-        .iter()
-        .find(|s| s.id == SchemeId::SLH_DSA_SHAKE_256S)
-        .and_then(|s| s.signature_len)
-        .unwrap_or(0);
-    let anchor_sig_bytes = ANCHOR_SIGNATURES * ml87;
+    out.push_str("### Daily LDF signature traffic\n\n");
+    let params = LdfParams::testnet();
+    let blocks_per_day = 86_400 / params.slot_secs;
+    let checkpoints = blocks_per_day / params.checkpoint_blocks;
+    let deep_locks = blocks_per_day / params.deep_lock_interval;
+    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_b = LmsHeight::H10.signature_len();
+    let seats = params.work_committee_seats as usize;
     let _ = writeln!(
         out,
-        "At the shortest accepted block interval ({MIN_BLOCK_INTERVAL_MS} ms) a day has {blocks_per_day} blocks, so the figures are the most a day can carry. The anchor interval is {ANCHOR_INTERVAL} blocks and the Root Seal interval {ROOT_SEAL_INTERVAL} blocks.\n"
+        "At the testnet slot ({} s) a day has {blocks_per_day} blocks. A checkpoint every {} blocks carries an LDF certificate; a deep lock every {} blocks repeats the certificate with the bridge signatures. Lane A signs with BPQS L5 (SHAKE-256), lane B with LMS H10 (SHA-256).\n",
+        params.slot_secs, params.checkpoint_blocks, params.deep_lock_interval
     );
     out.push_str(
         "| Item | Per day | Signature bytes each | Signature bytes per day |\n|---|---|---|---|\n",
     );
     let _ = writeln!(
         out,
-        "| Anchor (2 x ML-DSA-87) | {anchors} | {anchor_sig_bytes} | {} |",
-        anchors * anchor_sig_bytes as u64
+        "| Lane A attestation (BPQS L5, per signer) | {checkpoints} | {lane_a} | {} |",
+        checkpoints * lane_a as u64
     );
     let _ = writeln!(
         out,
-        "| Root Seal (SLH-DSA-SHAKE-256s) | {seals} | {slh} | {} |",
-        seals * slh as u64
+        "| Lane B attestation (LMS H10, {seats} seats) | {checkpoints} | {} | {} |",
+        seats * lane_b,
+        checkpoints * (seats * lane_b) as u64
     );
-    out.push_str("| Handoff Certificate | n/a | n/a | n/a |\n\n");
-    out.push_str("Signature bytes only: the digests, indices and headers of each record are not counted.\n\n");
+    let _ = writeln!(
+        out,
+        "| Deep lock bridge (LMS H10, {seats} seats) | {deep_locks} | {} | {} |",
+        seats * lane_b,
+        deep_locks * (seats * lane_b) as u64
+    );
+    let _ = writeln!(
+        out,
+        "| Block lock (LMS H10, one per block) | {blocks_per_day} | {lane_b} | {} |",
+        blocks_per_day * lane_b as u64
+    );
+    out.push_str("\nSignature bytes only: the subjects, signer sets and headers of each record are not counted. A block lock rides in the witness section and is pruned after the retention window; only its header fields stay.\n\n");
 }
 
 fn median(mut samples: Vec<f64>) -> f64 {
@@ -206,20 +195,10 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Timings (median, this machine)\n\n");
     out.push_str("| Operation | Runs | Median microseconds |\n|---|---|---|\n");
     let message = b"pq-measure message of a few dozen bytes!";
-    let seed = [7u8; 32];
     let rnd = [0u8; 32];
-    for scheme in [SchemeId::ML_DSA_65, SchemeId::ML_DSA_87] {
-        let name = scheme.info().map_or("ml-dsa", |i| i.short);
-        let pk = pq::ml_dsa_public_key(scheme, &seed).map_err(|e| e.to_string())?;
-        let sig =
-            pq::ml_dsa_sign(scheme, &seed, message, ctx::TX_V5, &rnd).map_err(|e| e.to_string())?;
-        timing_row(out, &format!("{name} sign"), 50, || {
-            let _ = pq::ml_dsa_sign(scheme, &seed, message, ctx::TX_V5, &rnd);
-        });
-        timing_row(out, &format!("{name} dual-library verify"), 200, || {
-            let _ = pq::verify(scheme, &pk, message, ctx::TX_V5, &sig);
-        });
-    }
+    // ML-DSA-87 signs and verifies only as one half of an AND signature (the
+    // account policy and the PoA authority pair below); every standalone
+    // facade refuses it, so it has no row of its own.
     let slh = SchemeId::SLH_DSA_SHAKE_256S;
     let slh_seed = vec![9u8; pq::slh_dsa_seed_len(slh).map_err(|e| e.to_string())?];
     let slh_pk = pq::slh_dsa_public_key(slh, &slh_seed).map_err(|e| e.to_string())?;
@@ -229,7 +208,7 @@ fn timings_table(out: &mut String) -> Result<(), String> {
         let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None);
     });
     timing_row(out, "slh-dsa-shake-256s verify", 100, || {
-        let _ = pq::verify(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
+        let _ = pq::verify_mathematics(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
     });
     let ed = SigningKey::from_bytes(&[5u8; 32]);
     let ed_sig = ed.sign(message);
@@ -237,42 +216,35 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     timing_row(out, "ed25519 verify_strict", 2000, || {
         let _ = ed_vk.verify_strict(message, &ed_sig);
     });
-    for suite in [SuiteId::USER, SuiteId::VALIDATOR] {
-        let info = suite.info().ok_or("suite is not listed")?;
-        let pq_seed = vec![3u8; pq_seed_len(info.pq)?];
-        let kp =
-            CompositeKeypair::from_seeds(suite, &pq_seed, &[4u8; 32]).map_err(|e| e.to_string())?;
-        let pk = kp.public_key().map_err(|e| e.to_string())?;
-        let sig = kp
-            .sign(ctx::TX_V7, message, &rnd)
+    let mut policy =
+        PolicySigner::fresh(&[4u8; 32], &[3u8; 32], [6u8; 32], DeviceRow::L5, [8u8; 32])
             .map_err(|e| e.to_string())?;
-        timing_row(
-            out,
-            &format!("composite {} sign", suite_name(suite)),
-            50,
-            || {
-                let _ = kp.sign(ctx::TX_V7, message, &rnd);
-            },
-        );
-        timing_row(
-            out,
-            &format!("composite {} verify", suite_name(suite)),
-            200,
-            || {
-                let _ = composite::verify(&pk, ctx::TX_V7, message, &sig);
-            },
-        );
-    }
+    let keys = policy.keys().clone();
+    let policy_sig = policy
+        .sign(ctx::TX_V9, message, 0, &rnd)
+        .map_err(|e| e.to_string())?;
+    let mut leaf = 1u32;
+    timing_row(out, "account policy sign (device row)", 50, || {
+        let _ = policy.sign(ctx::TX_V9, message, leaf, &rnd);
+        leaf += 1;
+    });
+    let genesis = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
+    timing_row(out, "account policy verify (device row)", 200, || {
+        let _ = auth_policy::verify_in(&genesis, &keys, ctx::TX_V9, message, &policy_sig);
+    });
+    let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
+    let auth_sig = kp
+        .sign(ctx::POA_V2, message, &rnd)
+        .map_err(|e| e.to_string())?;
+    let registry = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
+    timing_row(out, "PoA authority sign", 50, || {
+        let _ = kp.sign(ctx::POA_V2, message, &rnd);
+    });
+    timing_row(out, "PoA authority verify", 200, || {
+        let _ = authority::verify_in(&registry, kp.public_key(), ctx::POA_V2, message, &auth_sig);
+    });
     out.push('\n');
     Ok(())
-}
-
-fn pq_seed_len(scheme: SchemeId) -> Result<usize, String> {
-    if scheme == SchemeId::ML_DSA_65 || scheme == SchemeId::ML_DSA_87 {
-        Ok(pq::ML_DSA_SEED_LEN)
-    } else {
-        pq::slh_dsa_seed_len(scheme).map_err(|e| e.to_string())
-    }
 }
 
 fn main() {
@@ -282,7 +254,7 @@ fn main() {
         "tables" => {
             sizes_table(&mut out);
             signature_capacity_table(&mut out);
-            qc_table(&mut out);
+            ldf_table(&mut out);
             daily_table(&mut out);
         }
         "timings" => {

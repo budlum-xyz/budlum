@@ -659,7 +659,7 @@ pub fn self_test() -> Result<String, String> {
 
 /// A labelled series is written by `with_label_values` and by nothing else.
 ///
-/// `budlum_bud3_custody_bytes` and `budlum_ee_fault_total` are `IntGaugeVec`
+/// `budlum_bud_custody_bytes` and `budlum_ee_fault_total` are `IntGaugeVec`
 /// and `IntCounterVec`: their write is `with_label_values(&[...]).set(...)`,
 /// so the vector's own name never appears directly before a mutator. Without
 /// this case the gate's `with_label_values` entry would be dead code, and a

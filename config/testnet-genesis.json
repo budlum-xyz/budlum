@@ -1,6 +1,5 @@
 {
   "chain_id": 45261,
-  "pq_scheme": "ml-dsa-65",
   "allocations": [],
   "validators": [],
   "block_reward": 0,
@@ -31,6 +30,40 @@
     "slot_duration_secs": 3,
     "epoch_length_slots": 50
   },
+  "bootstrap_domains": [
+    {
+      "id": 1,
+      "kind": "pow",
+      "finality_adapter": "pow-header-chain-v1",
+      "bridge_enabled": true,
+      "min_confirmations": 6,
+      "poa_authorities": []
+    },
+    {
+      "id": 2,
+      "kind": "pos",
+      "finality_adapter": "pos-qc-finality",
+      "bridge_enabled": true,
+      "min_confirmations": 1,
+      "poa_authorities": []
+    },
+    {
+      "id": 3,
+      "kind": "bft",
+      "finality_adapter": "bft-quorum-commit",
+      "bridge_enabled": true,
+      "min_confirmations": 1,
+      "poa_authorities": []
+    },
+    {
+      "id": 4,
+      "kind": "poa",
+      "finality_adapter": "poa-authority-quorum",
+      "bridge_enabled": false,
+      "min_confirmations": 1,
+      "poa_authorities": []
+    }
+  ],
   "ceremony_status": "template_ready",
-  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`). A node refuses this template: it has no validators."
+  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`), the work-lane member records (`bud work init`, at least eight) and the four PoA authorities and four BFT validators of the echo domains. A node refuses this template: it has no validators."
 }

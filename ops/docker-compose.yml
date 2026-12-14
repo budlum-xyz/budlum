@@ -44,13 +44,14 @@ services:
         [ -f "$$dir/genesis.json" ] && exit 0
         mkdir -p "$$dir/operators"
         for i in 1 2 3 4; do
-          bud validator init --chain-id 45262 --moniker "node$$i" \
+          # Devnet keys are unsealed; a testnet key file is sealed.
+          bud validator init --chain-id 45262 --moniker "node$$i" --plaintext \
             --key-file "$$dir/node$$i.key" --record-out "$$dir/operators/node$$i.json"
         done
         # node5 is not a genesis validator: it joins while the chain runs
         # (`bud validator join`, smoke step 9). Its record stays outside the
         # operators directory, and the devnet genesis funds its stake.
-        joiner=$$(bud validator init --chain-id 45262 --moniker node5 \
+        joiner=$$(bud validator init --chain-id 45262 --moniker node5 --plaintext \
           --key-file "$$dir/node5.key" --record-out "$$dir/node5.json" \
           | sed -n 's/^validator address: //p')
         # The genesis clock starts now. Without a stamp the assembled

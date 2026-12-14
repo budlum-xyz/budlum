@@ -141,11 +141,24 @@ pub fn decode_near_blob(code: &[u8]) -> Result<Option<NearContractProgram>, EeRe
             code: RefusalCode::InvalidCode,
             message: format!("invalid NEAR blob: {e}"),
         })?;
-        if prog.abi_version.is_empty() {
+        if prog.abi_version.is_empty() || prog.init_ops.len() > 16_384 || prog.methods.len() > 512 {
             return Err(EeRefusal {
                 code: RefusalCode::InvalidCode,
-                message: String::from("NEAR abi_version must be non-empty"),
+                message: String::from("NEAR abi_version or method table invalid"),
             });
+        }
+        for (idx, m) in prog.methods.iter().enumerate() {
+            if m.name.is_empty()
+                || m.ops.len() > 16_384
+                || prog.methods[(idx + 1)..]
+                    .iter()
+                    .any(|other| other.name == m.name)
+            {
+                return Err(EeRefusal {
+                    code: RefusalCode::InvalidCode,
+                    message: String::from("empty, oversized, or duplicate NEAR method"),
+                });
+            }
         }
         return Ok(Some(prog));
     }
@@ -293,12 +306,17 @@ fn run_near_ops(
             }
             NearOp::StorageAddU64 { key, delta } => {
                 let sk = state_key(scope.contract_id, key);
-                let cur = host
-                    .read(scope.ns, &sk)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-                    .map_or(0u64, u64::from_le_bytes);
+                let cur = match host.read(scope.ns, &sk) {
+                    Ok(Some(bytes)) => {
+                        let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) else {
+                            return Err(b"corrupt u64 storage value".to_vec());
+                        };
+                        u64::from_le_bytes(arr)
+                    }
+                    Ok(None) => 0u64,
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
+                    Err(_) => return Err(b"storage read refused".to_vec()),
+                };
                 let Some(next) = cur.checked_add(*delta) else {
                     return Err(b"u64 storage overflow".to_vec());
                 };
@@ -334,10 +352,11 @@ fn run_near_ops(
                 }
             }
             NearOp::RequireOwner => {
-                let owner = host
-                    .read(scope.ns, &owner_key(scope.contract_id))
-                    .ok()
-                    .flatten();
+                let owner = match host.read(scope.ns, &owner_key(scope.contract_id)) {
+                    Ok(v) => v,
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
+                    Err(_) => return Err(b"owner read refused".to_vec()),
+                };
                 if owner.as_deref() != Some(scope.caller_id) {
                     return Err(b"caller is not the contract owner".to_vec());
                 }
@@ -348,16 +367,26 @@ fn run_near_ops(
                 }
             }
             NearOp::StorageReturn { key } => {
-                ret = host
-                    .read(scope.ns, &state_key(scope.contract_id, key))
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                ret = match host.read(scope.ns, &state_key(scope.contract_id, key)) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => Vec::new(),
+                    Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
+                    Err(_) => return Err(b"storage read refused".to_vec()),
+                };
             }
             NearOp::EmitEvent { event, data } => {
+                if event.len().saturating_add(data.len()) > 16_384 {
+                    return Err(b"NEAR event exceeds 16 KiB".to_vec());
+                }
                 let topic: [u8; 32] = Sha256::digest(event.as_bytes()).into();
                 let body = serde_json::json!({ "event": event, "data": data }).to_string();
                 let payload = format!("EVENT_JSON:{body}");
+                let log_cost = u64::try_from(payload.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(NEAR_CODE_LOAD_PER_BYTE_BGU);
+                if !charge_step(gas_used, scope.gas_limit, log_cost, host) {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
                 if host
                     .emit_log(EeLog {
                         emitter: EeIdentity {
@@ -379,6 +408,12 @@ fn run_near_ops(
                 gas_limit: sub_gas,
                 is_static,
             } => {
+                if target.is_empty() {
+                    return Err(b"invalid NEAR promise target".to_vec());
+                }
+                let Ok(target_id) = EeIdentity::new(EeId(*to_ee), target.clone()) else {
+                    return Err(b"invalid NEAR promise target".to_vec());
+                };
                 let cap = (*sub_gas).min(scope.gas_limit.saturating_sub(*gas_used));
                 let call = UniversalCall {
                     from: EeIdentity {
@@ -386,10 +421,7 @@ fn run_near_ops(
                         id: scope.contract_id.as_bytes().to_vec(),
                     },
                     to_ee: EeId(*to_ee),
-                    target: EeIdentity {
-                        ee: EeId(*to_ee),
-                        id: target.clone(),
-                    },
+                    target: target_id,
                     value: BudAmount(0),
                     input: input.clone(),
                     gas_limit: cap,
@@ -1237,5 +1269,185 @@ mod tests {
             panic!("low put");
         };
         assert_eq!(low_put.status, OutcomeStatus::OutOfGas);
+    }
+
+    #[test]
+    fn near_rejects_corrupt_u64_storage_bounds_event_bytes_and_validates_promise_target() {
+        let mut worker = NearWasmWorker::with_activation_height(Some(0));
+        let prog = NearContractProgram {
+            abi_version: String::from("1.0"),
+            init_ops: vec![NearOp::StorageWrite {
+                key: String::from("record"),
+                value: vec![0xAA; 32],
+            }],
+            methods: vec![
+                NearMethod {
+                    name: String::from("clobber_u64"),
+                    is_view: false,
+                    ops: vec![NearOp::StorageAddU64 {
+                        key: String::from("record"),
+                        delta: 5,
+                    }],
+                },
+                NearMethod {
+                    name: String::from("huge_event"),
+                    is_view: false,
+                    ops: vec![NearOp::EmitEvent {
+                        event: String::from("flood"),
+                        data: "x".repeat(20_000),
+                    }],
+                },
+                NearMethod {
+                    name: String::from("bad_promise"),
+                    is_view: false,
+                    ops: vec![NearOp::UniversalPromise {
+                        to_ee: EeId::EVM.0,
+                        target: Vec::new(),
+                        input: Vec::new(),
+                        gas_limit: 10_000,
+                        is_static: false,
+                    }],
+                },
+            ],
+        };
+        let Ok(blob) = encode_near_blob(&prog) else {
+            panic!("encode near");
+        };
+        let Ok(alice) = EeIdentity::new(EeId::NEAR_WASM, b"alice.bud".to_vec()) else {
+            panic!("alice");
+        };
+        let mut host = MemoryHost::new(50_000_000);
+        let Ok(dep) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: alice.clone(),
+                target: alice.clone(),
+                value: BudAmount(0),
+                input: blob,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xB1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(contract) = EeIdentity::new(EeId::NEAR_WASM, dep.output) else {
+            panic!("contract");
+        };
+
+        // 1. StorageAddU64 on a 32-byte non-u64 record must revert and preserve the 32-byte record.
+        let Ok(clobber_in) = serde_json::to_vec(&NearFunctionCall {
+            method_name: String::from("clobber_u64"),
+            args: BTreeMap::new(),
+        }) else {
+            panic!("clobber json");
+        };
+        let Ok(clobber_out) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice.clone(),
+                target: contract.clone(),
+                value: BudAmount(0),
+                input: clobber_in,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xB2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("clobber call");
+        };
+        assert_eq!(
+            clobber_out.status,
+            OutcomeStatus::Revert,
+            "StorageAddU64 must reject non-8-byte existing storage instead of wiping it to 0+delta"
+        );
+
+        // 2. Oversized EmitEvent (>16 KiB) must revert.
+        let Ok(ev_in) = serde_json::to_vec(&NearFunctionCall {
+            method_name: String::from("huge_event"),
+            args: BTreeMap::new(),
+        }) else {
+            panic!("ev json");
+        };
+        let Ok(ev_out) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice.clone(),
+                target: contract.clone(),
+                value: BudAmount(0),
+                input: ev_in,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xB3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("ev call");
+        };
+        assert_eq!(
+            ev_out.status,
+            OutcomeStatus::Revert,
+            "EmitEvent exceeding byte cap must revert"
+        );
+
+        // 3. UniversalPromise with empty target identity must revert.
+        let Ok(pr_in) = serde_json::to_vec(&NearFunctionCall {
+            method_name: String::from("bad_promise"),
+            args: BTreeMap::new(),
+        }) else {
+            panic!("pr json");
+        };
+        let Ok(pr_out) = worker.execute(
+            &ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: alice,
+                target: contract,
+                value: BudAmount(0),
+                input: pr_in,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xB4; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("pr call");
+        };
+        assert_eq!(
+            pr_out.status,
+            OutcomeStatus::Revert,
+            "UniversalPromise with malformed target identity must revert"
+        );
+    }
+
+    #[test]
+    fn near_blob_rejects_empty_or_duplicate_method_names() {
+        let dup = encode_near_blob(&NearContractProgram {
+            abi_version: "1.0".into(),
+            init_ops: Vec::new(),
+            methods: vec![
+                NearMethod {
+                    name: "set".into(),
+                    is_view: false,
+                    ops: Vec::new(),
+                },
+                NearMethod {
+                    name: "set".into(),
+                    is_view: true,
+                    ops: Vec::new(),
+                },
+            ],
+        })
+        .unwrap();
+        assert!(
+            decode_near_blob(&dup).is_err(),
+            "duplicate NEAR method names must be refused"
+        );
     }
 }

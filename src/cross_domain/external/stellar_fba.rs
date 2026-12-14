@@ -31,7 +31,7 @@
 //!    envelope carries `1 <= commit_counter <= highest_counter` plus a
 //!    constant-time matching `quorum_set_hash`.
 //! 5. **Hybrid post-quantum non-downgrade**: every node with a registered
-//!    ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature under
+//!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! 6. **Honest economic disclosure**: native FBA/SCP relies on federated trust
 //!    without in-protocol stake slashing, so `SecurityBacking::SignatureSet`
@@ -40,13 +40,9 @@
 //!    Budlum's bonded prover remains slashable on contradiction).
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! admission/submission/slashing; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - Stellar SCP quorum-slice intersection is verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so SCP
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! admission/submission/slashing; reached from `AdapterSpec::StellarScp` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -179,7 +175,7 @@ pub struct ScpValidatorNode {
     pub ed25519_pubkey: [u8; 32],
     /// This validator's declared [`ScpQuorumSet`].
     pub quorum_set: ScpQuorumSet,
-    /// Optional ML-DSA-65 post-quantum public key enforced on every
+    /// Optional disabled signature profile post-quantum public key enforced on every
     /// `SCPStatementExternalize` envelope from this node.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -201,7 +197,7 @@ pub struct PinnedScpTier {
 impl PinnedScpTier {
     /// Canonical length-prefixed SHA3-256 commitment over the network
     /// passphrase, slash-escrow flag, and every pinned node's `NodeID`,
-    /// `QuorumSet` commitment, and ML-DSA-65 co-signing key.
+    /// `QuorumSet` commitment, and disabled signature profile co-signing key.
     ///
     /// WIRING: checked in constant time by `crate::cross_domain::economic_guard`
     /// on both backing refreshes and contradiction submissions.
@@ -288,7 +284,7 @@ pub struct ScpExternalizeEnvelope {
     pub quorum_set_hash: Hash32,
     /// Detached Ed25519 signature over [`externalize_sign_bytes`].
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is configured.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -536,21 +532,12 @@ fn verify_scp_slash_side(
             .map_err(|_| AdapterError::Crypto {
             what: format!("invalid Ed25519 signature in {what}"),
         })?;
-        if !node.pq_pubkey.is_empty() {
-            if env.pq_sig.is_empty() {
-                return Err(AdapterError::Crypto {
-                    what: format!("missing mandatory ML-DSA-65 co-signature in {what}"),
-                });
-            }
-            crate::crypto::primitives::PqKeyPair::verify(
-                &node.pq_pubkey,
-                crate::crypto::ctx::CROSS_DOMAIN_V1,
-                &msg,
-                &env.pq_sig,
-            )
-            .map_err(|_| AdapterError::Crypto {
-                what: format!("invalid ML-DSA-65 co-signature in {what}"),
-            })?;
+        // The post-quantum co-signature profile is retired: a co-signature
+        // riding along with a valid Ed25519 signature is refused, not ignored.
+        if !node.pq_pubkey.is_empty() || !env.pq_sig.is_empty() {
+            return Err(AdapterError::Crypto {
+                what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+            });
         }
     }
     Ok(seen)
@@ -567,7 +554,7 @@ fn verify_scp_slash_side(
 /// Returns [`AdapterError`] when the pinned tier violates Mazieres quorum
 /// intersection, `slot_index == 0`, the externalized ledger hashes are zero or
 /// equal, any ballot counter, `quorum_set_hash`, Ed25519 signature, or
-/// mandatory ML-DSA-65 signature fails verification, or no node signed both.
+/// mandatory disabled signature profile signature fails verification, or no node signed both.
 pub fn verify_stellar_ballot_equivocation(
     network: &str,
     pinned: &PinnedScpTier,
@@ -723,10 +710,10 @@ impl StellarScpAdapter {
                 });
             }
             if !node.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &node.pq_pubkey)
-                    .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "invalid ML-DSA-65 public key in pinned SCP tier".into(),
-                    })?;
+                return Err(AdapterError::ConsensusRule {
+                    rule: "pinned SCP validator names the retired post-quantum signature profile"
+                        .into(),
+                });
             }
             if node_index.insert(node.ed25519_pubkey, idx).is_some() {
                 return Err(AdapterError::ConsensusRule {
@@ -788,6 +775,14 @@ impl StellarScpAdapter {
         {
             return Err(AdapterError::ConsensusRule {
                 rule: "SCP ledger_seq, state_root, and tx_set_hash must be non-zero".into(),
+            });
+        }
+        // Only the first ledger has no parent. A later ledger with a zero
+        // parent hash chains to nothing, so the quorum's signature would not
+        // fix which history it externalized.
+        if ledger.ledger_seq > 1 && ledger.prev_ledger_hash == [0u8; 32] {
+            return Err(AdapterError::ConsensusRule {
+                rule: "SCP post-genesis ledger prev_ledger_hash must be non-zero".into(),
             });
         }
 
@@ -890,24 +885,14 @@ impl StellarScpAdapter {
             .map_err(|_| AdapterError::Crypto {
                 what: "invalid Ed25519 signature on SCP EXTERNALIZE envelope".into(),
             })?;
-            if node.pq_pubkey.is_empty() {
-                all_pq = false;
-            } else {
-                if env.pq_sig.is_empty() {
-                    return Err(AdapterError::Crypto {
-                        what: "missing mandatory ML-DSA-65 co-signature on SCP EXTERNALIZE".into(),
-                    });
-                }
-                crate::crypto::primitives::PqKeyPair::verify(
-                    &node.pq_pubkey,
-                    crate::crypto::ctx::CROSS_DOMAIN_V1,
-                    &msg,
-                    &env.pq_sig,
-                )
-                .map_err(|_| AdapterError::Crypto {
-                    what: "invalid ML-DSA-65 co-signature on SCP EXTERNALIZE".into(),
-                })?;
+            if !node.pq_pubkey.is_empty() || !env.pq_sig.is_empty() {
+                return Err(AdapterError::Crypto {
+                    what:
+                        "SCP EXTERNALIZE carries a co-signature in the retired post-quantum profile"
+                            .into(),
+                });
             }
+            all_pq = false;
             signer_mask |= 1u32 << idx;
         }
 
@@ -920,7 +905,7 @@ impl StellarScpAdapter {
         }
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -977,7 +962,7 @@ impl ExternalFinalityAdapter for StellarScpAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1045,6 +1030,17 @@ impl ExternalFinalityAdapter for StellarScpAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_scp_evidence(&evidence.payload).ok()?;
+        let parent = bundle.ledger.prev_ledger_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1053,18 +1049,16 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct OrgNode {
         ed: KeyPair,
-        pq: PqKeyPair,
     }
 
     impl OrgNode {
         fn new(seed: u8) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
             }
         }
 
@@ -1087,10 +1081,7 @@ mod tests {
                 highest_counter: 3,
                 quorum_set_hash: qhash,
                 ed25519_sig: self.ed.sign(&msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, &msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1142,7 +1133,7 @@ mod tests {
             .map(|n| ScpValidatorNode {
                 ed25519_pubkey: n.id(),
                 quorum_set: top_qset.clone(),
-                pq_pubkey: n.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             })
             .collect();
         let pinned = PinnedScpTier {
@@ -1214,7 +1205,10 @@ mod tests {
             }
         ));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            0
+        );
 
         // Honest disclosure: require_slashable refuses bare unbonded SCP.
         let mut slash_req = policy.clone();
@@ -1274,22 +1268,22 @@ mod tests {
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[0].id(),
                     quorum_set: q_left.clone(),
-                    pq_pubkey: split_keys[0].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[1].id(),
                     quorum_set: q_left,
-                    pq_pubkey: split_keys[1].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[2].id(),
                     quorum_set: q_right.clone(),
-                    pq_pubkey: split_keys[2].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
                 ScpValidatorNode {
                     ed25519_pubkey: split_keys[3].id(),
                     quorum_set: q_right,
-                    pq_pubkey: split_keys[3].pq.public_key_bytes().to_vec(),
+                    pq_pubkey: Vec::new(),
                 },
             ],
         };
@@ -1301,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
@@ -1374,7 +1368,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 
@@ -1426,6 +1420,78 @@ mod tests {
                 Err(AdapterError::Stale { .. })
             ),
             "future-dated SCP ledger_seq above policy.now must fail closed when max_age > 0"
+        );
+    }
+
+    #[test]
+    fn a_later_ledger_with_a_zero_parent_hash_is_refused_even_when_externalized() {
+        let net = "stellar-pubnet";
+        let (pinned, nodes_raw, mut bundle, mut ev) = build_hierarchical_scp_fixture(false);
+        let net_hash = compute_network_id_hash(net, &pinned.network_passphrase);
+        let qset = pinned.nodes[0].quorum_set.clone();
+        let adapter = StellarScpAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 52_000_010,
+            require_slashable: false,
+        };
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.ledger.prev_ledger_hash = [0u8; 32];
+        bundle.ledger.header_hash = bundle.ledger.compute_hash(&net_hash);
+        bundle.envelopes = nodes_raw[0..4]
+            .iter()
+            .map(|n| {
+                n.sign_externalize(
+                    &net_hash,
+                    bundle.ledger.ledger_seq,
+                    &bundle.ledger.header_hash,
+                    &qset,
+                )
+            })
+            .collect();
+        ev.payload = encode_scp_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("prev_ledger_hash")
+        ));
+    }
+
+    #[test]
+    fn a_co_signature_beside_a_classical_externalize_is_refused() {
+        let net = "stellar-pubnet";
+        let (pinned, _, mut bundle, mut ev) = build_hierarchical_scp_fixture(false);
+        let adapter = StellarScpAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 52_000_010,
+            require_slashable: false,
+        };
+        bundle.envelopes[0].pq_sig = vec![0xBE; 64];
+        ev.payload = encode_scp_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { .. })
+        ));
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_ledgers_previous_ledger() {
+        let (pinned, _, bundle, golden) = build_hierarchical_scp_fixture(false);
+        let adapter = StellarScpAdapter::new("stellar-pubnet", Some(pinned));
+        if bundle.ledger.prev_ledger_hash == [0u8; 32] {
+            // The first ledger has no parent and binds none.
+            assert_eq!(adapter.attested_parent(&golden), None);
+            return;
+        }
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &golden,
+            bundle.ledger.prev_ledger_hash,
         );
     }
 }

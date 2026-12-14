@@ -15,3 +15,4 @@
 # delivery pull request sat blocked with every other check green. The gate that
 # produces it now reads this file.
 fix/security-and-quality
+coc

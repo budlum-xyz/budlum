@@ -55,5 +55,5 @@ F-Droid, and direct signed APK releases.
 3. **Verification (`android_reproducible_build_matches`):**
  - Exercised by `MobileValidatorUnitTest.android_reproducible_build_matches` in
  CI (in keeping with the `no-new-shell-gates` policy against shell scripts).
- - Direct APK releases publish `<apk>.sha256` alongside a detached composite
- (`ML-DSA-87 + Ed25519`) release signature verified prior to sideload updates.
+ - Direct APK releases publish `<apk>.sha256` alongside a detached paired
+ (`ML-DSA-87` and `Ed25519`, both required) release signature verified prior to sideload updates.

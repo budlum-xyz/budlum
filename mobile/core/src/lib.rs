@@ -3,8 +3,8 @@
 //! the mobile validator core, 2/N. The production path is [`duty::MobileCore`]. A phone runs
 //! custody duties without linking `budlum-core`. The validator class and the
 //! presence message come from `crates/budlum-types`, the crate the node binds
-//! too. The operator key ([`keys`]) signs through the node's own signature
-//! code, mounted in [`crypto`]. The Kotlin and Swift bindings live in
+//! too. Shared cryptographic verification code is mounted in [`crypto`].
+//! The Kotlin and Swift bindings live in
 //! `mobile/ffi`. Later slices add the BLS presence key, libp2p and the light
 //! client.
 
@@ -16,7 +16,6 @@ pub mod duty;
 pub mod error;
 pub mod handover;
 pub mod hash;
-pub mod keys;
 pub mod light_client;
 pub mod policy;
 pub mod presence;
@@ -30,14 +29,10 @@ pub use error::CoreError;
 pub use handover::{
     fetch_from_holders, fetch_verified_from_holders, Holder, ShareSource, SHARE_OWNER_TIMEOUT,
 };
-pub use keys::{
-    KeyVault, OperatorKey, SealedOperatorKey, VaultError, OPERATOR_KEY_LABEL, OPERATOR_KEY_SCHEME,
-    OPERATOR_SEED_LEN,
-};
 pub use light_client::{
-    CheckpointSummary, CheckpointVerifyError, HandoffCertificate, HandoffError, HandoffMember,
-    HandoffSignature, MobileLightClient, PqSignatureEntry, QcBlob, TrustedCheckpoint,
-    ValidatorEntry, ValidatorSetSnapshot, VerifiedCheckpoint,
+    CheckpointSummary, CheckpointVerifyError, LdfCheckpointProof, LdfTrust, LdfVerifyError,
+    MobileLightClient, TrustedCheckpoint, ValidatorEntry, ValidatorSetSnapshot, VerifiedCheckpoint,
+    VerifiedLdfCheckpoint,
 };
 pub use policy::{NetworkPolicy, Policy, PowerPolicy};
 pub use presence::{

@@ -10,10 +10,16 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cosmwasm-std = "2"
+cosmwasm-std = { version = "2.2", features = ["cosmwasm_2_1"] }
 cosmwasm-schema = "2"
 cw-storage-plus = "2"
 cw20 = "2"
 hex = "0.4"
+# The wasm-ldf verifier: the export proof wire types and the one reference
+# verifier the node runs, with the host's BLS12-381 pairing plugged in.
+budlum-types = { path = "../../../crates/budlum-types" }
+
+[dev-dependencies]
+serde_json = "1"
 
 [workspace]

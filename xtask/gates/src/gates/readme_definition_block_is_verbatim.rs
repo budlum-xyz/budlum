@@ -2,15 +2,16 @@
 //!
 //! # What this protects
 //!
-//! `README.md` lines 1 to 14 are the project's definition: the opening image,
-//! the two sentences that say what Budlum is, and the paragraph that says what
-//! "consensus of consensuses" means. `README.tr.md` lines 1 to 15 are the same
-//! block in Turkish. The directive carries both blocks and states a SHA-256
-//! digest of each, computed over the LF line endings:
+//! `README.md` lines 1 to 8 are the project's definition: the title and the
+//! paragraph that says what the consensus of consensuses is (two lanes that
+//! check each other, finality only when both have signed, echoes on top, one
+//! common structure). `README.tr.md` lines 1 to 7 are the same block in
+//! Turkish. Both blocks are the opening of the README the architecture
+//! directive states; their SHA-256 digests, over the LF line endings, are:
 //!
 //! ```text
-//! README.md      1..14  dd9be5206be37e05a39e26d002af633c23f56be7378bc8dfe10861406f063467
-//! README.tr.md   1..15  c883e0017f8c96de3ce27d863bc2b8625685b761ecef08e3af72284473c903fe
+//! README.md      1..8  77c8206bdb47fcd434885874f5c6e997dc7bd4332234764269615914cb724047
+//! README.tr.md   1..7  c1fd1b459d1d6dcb532ba8e81aae1f8229706b91f3493c8471d10eb05fbff41b
 //! ```
 //!
 //! # Why a digest and not a reader
@@ -22,8 +23,8 @@
 //! block is compared as bytes, so a change of a single character fails, and a
 //! file with CRLF endings fails too: it is not the block the directive states.
 //!
-//! An image is referenced in the block but not scanned: the digest covers the
-//! text, and a missing image is `docs-links-resolve`'s finding, not this one.
+//! The digest covers the text only; links and images elsewhere in the README
+//! are `docs-links-resolve`'s finding, not this one.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -40,13 +41,13 @@ struct Block {
 const BLOCKS: &[Block] = &[
     Block {
         file: "README.md",
-        lines: 14,
-        sha256: "dd9be5206be37e05a39e26d002af633c23f56be7378bc8dfe10861406f063467",
+        lines: 8,
+        sha256: "77c8206bdb47fcd434885874f5c6e997dc7bd4332234764269615914cb724047",
     },
     Block {
         file: "README.tr.md",
-        lines: 15,
-        sha256: "c883e0017f8c96de3ce27d863bc2b8625685b761ecef08e3af72284473c903fe",
+        lines: 7,
+        sha256: "c1fd1b459d1d6dcb532ba8e81aae1f8229706b91f3493c8471d10eb05fbff41b",
     },
 ];
 

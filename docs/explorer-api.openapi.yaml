@@ -9,7 +9,7 @@ info:
     reorg. History (blocks, transactions, address histories, block producer
     records) comes from the index; current state (domains, global headers,
     and BNS names) is read from the node at request time. The legacy manifest
-    route returns 410 until the explorer moves to B.U.D. 3.0 objects.
+    route returns 410 until the explorer moves to B.U.D. objects.
 
     Facts only: the API reports what the chain recorded and computes no
     score or ranking.
@@ -206,7 +206,7 @@ paths:
     get:
       deprecated: true
       summary: Retired legacy manifest route
-      description: The B.U.D. 2.0 manifest RPC was removed. No replacement explorer object route is exposed yet.
+      description: The legacy manifest RPC was removed. No replacement explorer object route is exposed yet.
       parameters:
         - name: id
           in: path

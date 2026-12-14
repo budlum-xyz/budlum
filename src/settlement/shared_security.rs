@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Event kind the registrar contract emits for an allocation change.
-pub const ALLOCATION_KIND: &[u8] = b"budlum/mikoriza/allocation/v1";
+pub const ALLOCATION_KIND: &[u8] = b"budlum/shared_security/allocation/v1";
 /// Restaked validators held in state.
 pub const MAX_RESTAKED_VALIDATORS: usize = 10_000;
 /// Allocation messages remembered for replay protection.
@@ -73,7 +73,7 @@ pub const MAX_SAFE_BFT_RESTAKED_SHARE_PPM: u32 = 333_333;
 /// Parts per million.
 const PPM: u128 = 1_000_000;
 
-/// The Mikoriza parameters of a profile (genesis parameters).
+/// The shared security parameters of a profile (genesis parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSecurityParams {
     /// The genesis flag (10.7).
@@ -333,7 +333,7 @@ pub struct RestakedValidator {
     pub bls_public_key: Vec<u8>,
 }
 
-/// The Mikoriza state: registrar contracts per external domain, the
+/// The shared security state: registrar contracts per external domain, the
 /// restaked validators, and the allocation messages already used.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedSecurityRegistry {
@@ -412,11 +412,11 @@ impl SharedSecurityRegistry {
     }
 }
 
-/// `H("BDLM_MIKORIZA_ALLOCATION_V1", source, [scope], validator, operator, units, epoch, bls)`:
+/// `H("BDLM_SHARED_SECURITY_ALLOCATION_V1", source, [scope], validator, operator, units, epoch, bls)`:
 /// canonical allocation payload digest committed by each source registrar.
 #[must_use]
 pub fn allocation_payload_hash(source: RestakeSource, allocation: &AllocationClaim) -> [u8; 32] {
-    let domain_tag = b"BDLM_MIKORIZA_ALLOCATION_V1";
+    let domain_tag = b"BDLM_SHARED_SECURITY_ALLOCATION_V1";
     let tag = [source.tag()];
     let scope = source.domain_scope().to_le_bytes();
     let units = allocation.allocated_units.to_le_bytes();
@@ -448,10 +448,10 @@ pub fn allocation_payload_hash(source: RestakeSource, allocation: &AllocationCla
 /// The correlation id of an operator's allocation events.
 #[must_use]
 pub fn operator_correlation(eth_operator: &[u8; 20]) -> [u8; 32] {
-    hash_fields_bytes(&[b"BDLM_MIKORIZA_OPERATOR_V1", eth_operator])
+    hash_fields_bytes(&[b"BDLM_SHARED_SECURITY_OPERATOR_V1", eth_operator])
 }
 
-/// State-rooted Mikoriza writes, carried by a signed settlement transaction.
+/// State-rooted shared security writes, carried by a signed settlement transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SharedSecurityTx {
     /// Name the registrar contract of an external domain (that domain's
@@ -471,7 +471,7 @@ fn refused(reason: impl Into<String>) -> SettlementTxError {
     SettlementTxError::Refused(reason.into())
 }
 
-/// Apply one Mikoriza transaction.
+/// Apply one shared security transaction.
 ///
 /// # Errors
 ///
@@ -485,7 +485,7 @@ pub fn execute_shared_security_tx(
     let params = crate::core::chain_config::shared_security_for_chain_id(ctx.chain_id);
     if !params.enabled {
         return Err(refused(
-            "shared security (Mikoriza) is not enabled at this chain's genesis",
+            "shared security is not enabled at this chain's genesis",
         ));
     }
     match tx {
@@ -493,11 +493,10 @@ pub fn execute_shared_security_tx(
             domain_key,
             registrar,
         } => {
-            let domain = state
-                .settlement
-                .domains
-                .get(*domain_key)
-                .ok_or_else(|| refused("Mikoriza registrar names an unregistered domain"))?;
+            let domain =
+                state.settlement.domains.get(*domain_key).ok_or_else(|| {
+                    refused("shared security registrar names an unregistered domain")
+                })?;
             if domain.status != crate::domain::types::DomainStatus::Active {
                 return Err(refused(
                     "shared-security registrar names an inactive domain",
@@ -505,11 +504,11 @@ pub fn execute_shared_security_tx(
             }
             if domain.operator != Some(ctx.sender) {
                 return Err(refused(
-                    "only the domain operator may name its Mikoriza registrar",
+                    "only the domain operator may name its shared security registrar",
                 ));
             }
             if registrar.is_empty() || registrar.len() > MAX_REGISTRAR_BYTES {
-                return Err(refused("Mikoriza registrar length is invalid"));
+                return Err(refused("shared security registrar length is invalid"));
             }
             state
                 .settlement
@@ -543,10 +542,12 @@ fn observe(
     evidence: &RelayerExternalResult,
 ) -> Result<(), SettlementTxError> {
     if allocation.budlum_validator == Address::zero() {
-        return Err(refused("Mikoriza allocation names no validator"));
+        return Err(refused("shared security allocation names no validator"));
     }
     if allocation.bls_public_key.len() != BLS_PUBLIC_KEY_BYTES {
-        return Err(refused("Mikoriza allocation BLS key has the wrong length"));
+        return Err(refused(
+            "shared security allocation BLS key has the wrong length",
+        ));
     }
     let domain = state
         .settlement
@@ -569,14 +570,16 @@ fn observe(
         .registrars
         .get(&domain_key)
         .cloned()
-        .ok_or_else(|| refused("the domain has no Mikoriza registrar"))?;
+        .ok_or_else(|| refused("the domain has no shared security registrar"))?;
     if evidence.chain.domain_id() != domain_key {
-        return Err(refused("Mikoriza evidence comes from another domain"));
+        return Err(refused(
+            "shared security evidence comes from another domain",
+        ));
     }
     let attested_on = source.external_chain();
     if evidence.chain != attested_on {
         return Err(refused(format!(
-            "Mikoriza allocation is claimed from {source:?}, which attests on {attested_on:?}, \
+            "shared security allocation is claimed from {source:?}, which attests on {attested_on:?}, \
              but the evidence comes from {:?}",
             evidence.chain
         )));
@@ -627,7 +630,7 @@ fn observe(
             && validator.bls_public_key != allocation.bls_public_key
         {
             return Err(refused(
-                "Mikoriza allocation BLS key is not the validator's registered key",
+                "shared security allocation BLS key is not the validator's registered key",
             ));
         }
     }
@@ -641,7 +644,7 @@ fn observe(
         || message.payload_hash != adapter.allocation_payload_hash(allocation)
     {
         return Err(refused(
-            "Mikoriza event does not bind the registrar, the validator and the allocation",
+            "shared security event does not bind the registrar, the validator and the allocation",
         ));
     }
     let message_id = message.message_id;
@@ -649,10 +652,12 @@ fn observe(
     let op_key = source.operator_map_key(&allocation.eth_operator);
     let registry = &mut state.settlement.shared_security;
     if registry.used_messages.contains(&message_id) {
-        return Err(refused("Mikoriza allocation event has already been used"));
+        return Err(refused(
+            "shared security allocation event has already been used",
+        ));
     }
     if registry.used_messages.len() >= MAX_USED_ALLOCATION_MESSAGES {
-        return Err(refused("Mikoriza replay set is full"));
+        return Err(refused("shared security replay set is full"));
     }
     // Enforce strict per-(source, eth_operator) epoch monotonicity across ALL
     // validators so an unconsumed older operator event cannot silently retire a
@@ -676,7 +681,7 @@ fn observe(
             }
             if allocation.observed_epoch <= previous.observed_epoch {
                 return Err(refused(
-                    "Mikoriza allocation is not newer than the recorded one",
+                    "shared security allocation is not newer than the recorded one",
                 ));
             }
             true
@@ -698,7 +703,7 @@ fn observe(
         ));
     }
     if !validator_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS {
-        return Err(refused("Mikoriza validator table is full"));
+        return Err(refused("shared security validator table is full"));
     }
     if !registry.operator_epochs.contains_key(&op_key)
         && registry.operator_epochs.len() >= MAX_USED_ALLOCATION_MESSAGES
@@ -740,6 +745,59 @@ fn observe(
         .attested_at
         .insert(allocation.budlum_validator, attested_at);
     Ok(())
+}
+
+/// The governance-pinned Tendermint anchor of `domain`: its `config_hash`
+/// names an intake record whose spec is a `TendermintCommit` on a network
+/// with a pinned anchor of the same chain id.
+fn pinned_tendermint_anchor_for(
+    state: &AccountState,
+    domain: &crate::domain::types::ConsensusDomain,
+) -> Result<crate::cross_domain::external::tendermint::PinnedTendermintAnchor, SettlementTxError> {
+    if domain.config_hash == [0u8; 32] {
+        return Err(refused(
+            "Tendermint slash domain names no external intake record",
+        ));
+    }
+    use crate::cross_domain::external::{AdapterId, AdapterSpec, DomainKey};
+    let intake = &state.settlement.external_intake;
+    let (pinned, chain_id) = if let Some(entry) = intake.entries.get(&DomainKey(domain.config_hash))
+    {
+        let AdapterSpec::TendermintCommit {
+            network, chain_id, ..
+        } = &entry.spec
+        else {
+            return Err(refused(
+                "Tendermint slash domain intake record is not a Tendermint commit spec",
+            ));
+        };
+        let pinned = intake
+            .pinned_tendermint_anchors
+            .get(network)
+            .ok_or_else(|| refused("Tendermint slash domain network has no pinned anchor"))?;
+        (pinned, chain_id.as_str())
+    } else {
+        // No intake record: the key must be the one a Tendermint commit
+        // adapter derives for a pinned network, or the domain has no anchor.
+        let (_, pinned) = intake
+            .pinned_tendermint_anchors
+            .iter()
+            .find(|(network, _)| {
+                let adapter = AdapterId::from_name(&format!("tendermint-commit-{network}"));
+                DomainKey::from_parts(&adapter, network).0 == domain.config_hash
+            })
+            .ok_or_else(|| refused("Tendermint slash domain has no pinned Tendermint anchor"))?;
+        (pinned, pinned.chain_id.as_str())
+    };
+    if pinned.chain_id.trim().is_empty()
+        || pinned.chain_id != chain_id
+        || pinned.validator_set_hash == [0u8; 32]
+    {
+        return Err(refused(
+            "Tendermint slash domain intake record disagrees with its pinned anchor",
+        ));
+    }
+    Ok(pinned.clone())
 }
 
 /// Verify ICS-07 `CometBFT` misbehaviour and slash culpable restaked operators.
@@ -789,9 +847,53 @@ pub fn execute_tendermint_misbehaviour_slash(
             "Tendermint slash requires an active Tendermint/BFT settlement domain",
         ));
     }
+    // The trusted state comes from the caller. Unbound, a caller could name
+    // any chain and any validator set, so a signed header from elsewhere, or
+    // an honest header judged against a forged trusted state, would slash an
+    // operator. It must match the governance-pinned anchor of the domain's
+    // own intake record: the same chain id and the same validator set.
+    let pinned = pinned_tendermint_anchor_for(state, domain)?;
     let _ = TendermintLightParams::standard_for_unbonding(light_params.unbonding_period_secs)
         .map_err(|e| refused(format!("Tendermint unbonding period rejected: {e}")))?;
     let anchor_root = validator_set_hash(&trusted.validators);
+    if trusted.chain_id != pinned.chain_id {
+        return Err(refused(
+            "trusted Tendermint state chain_id does not match the pinned anchor",
+        ));
+    }
+    if anchor_root != pinned.validator_set_hash {
+        return Err(refused(
+            "trusted Tendermint validator set does not match the pinned anchor",
+        ));
+    }
+    // The pinned anchor commits a chain id and a validator set, not a header
+    // with its next-validators hash. A single-header lunatic claim judges a
+    // header against that unauthenticated field, so it would let a caller
+    // frame an honest block: two conflicting signed commits are required.
+    let Some(header_2) = misbehaviour.header_2.as_ref() else {
+        return Err(refused(
+            "a single-header Tendermint lunatic claim needs an authenticated parent commit: \
+             supply two conflicting commits",
+        ));
+    };
+    let trusting = trusted
+        .trusting_period_secs
+        .min(light_params.trusting_period_secs)
+        .min(crate::cross_domain::external::IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS);
+    if trusting == 0 {
+        return Err(refused("Tendermint trusting period must be positive"));
+    }
+    let earliest_commit = misbehaviour.header_1.commit_time.min(header_2.commit_time);
+    if trusted.time_secs > earliest_commit {
+        return Err(refused(
+            "trusted Tendermint state cannot postdate the misbehaviour it judges",
+        ));
+    }
+    if now_secs.saturating_sub(earliest_commit) >= trusting {
+        return Err(refused(
+            "Tendermint misbehaviour is older than the trusting window",
+        ));
+    }
     let mut client =
         TendermintLightClient::new(trusted.clone(), anchor_root, anchor_root, *light_params)
             .map_err(|e| refused(format!("Tendermint trusted anchor rejected: {e}")))?;
@@ -1153,7 +1255,7 @@ mod tests {
             1,
         );
         // Domain 1 is Ethereum's id: only a domain that declares Ethereum's
-        // chain id may anchor the root the Mikoriza gate reads as Ethereum's.
+        // chain id may anchor the root the shared security gate reads as Ethereum's.
         domain.domain_chain_id = 1;
         domain.operator = Some(operator);
         state.add_balance(&operator, domain.operator_bond.saturating_add(FEE));
@@ -1602,11 +1704,11 @@ mod tests {
                 RestakeSource::EigenLayer,
                 &allocation
             )),
-            "c96d2795c2307e106fd9c6098059b2ad146ed8499feba20254d53775b209e1b2"
+            "d5845d8d71063fbd936c9b71800550acf00a8faae0be8e1bd12f77cb1eb63d21"
         );
         assert_eq!(
             hex::encode(operator_correlation(&[0x0A; 20])),
-            "1d4cf8803bf3fbf7ec0ac2dc3bd646223ffae6bd5a90caf226a8fcb80ac54b3e"
+            "a1dbc4be7b7247241e8a3bc6d0ddadf454088b4218ca448d731f60ef8e4f9e85"
         );
     }
 
@@ -2003,6 +2105,15 @@ mod tests {
         );
         domain.operator = Some(dom_op);
         domain.plugin_code_hash = Some([0x77; 32]);
+        // The domain names the intake key of its pinned provider network.
+        let network = "ics-provider";
+        domain.config_hash = crate::cross_domain::external::DomainKey::from_parts(
+            &crate::cross_domain::external::AdapterId::from_name(&format!(
+                "tendermint-commit-{network}"
+            )),
+            network,
+        )
+        .0;
         state.add_balance(&dom_op, domain.operator_bond.saturating_add(FEE));
         crate::settlement::domains::register_domain(&mut state, domain).expect("tm domain");
 
@@ -2136,6 +2247,13 @@ mod tests {
                 .collect();
             c
         };
+        state.settlement.external_intake.pin_tendermint_anchor(
+            network,
+            crate::cross_domain::external::tendermint::PinnedTendermintAnchor {
+                chain_id: chain_id.to_string(),
+                validator_set_hash: set_hash,
+            },
+        );
         let light_params = TendermintLightParams::standard_for_unbonding(1_814_400).unwrap();
         let trusted = TrustedTendermintState {
             chain_id: chain_id.to_string(),
@@ -2149,6 +2267,80 @@ mod tests {
             header_1: mk_fork([0xA1; 32], &[0, 1, 2]),
             header_2: Some(mk_fork([0xB2; 32], &[1, 2, 3])),
         };
+
+        // A trusted state naming another chain is not the pinned anchor.
+        let foreign = TrustedTendermintState {
+            chain_id: "foreign-devnet-9".to_string(),
+            ..trusted.clone()
+        };
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &foreign,
+                &light_params,
+                &misbehaviour,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // A validator set other than the pinned one is refused the same way.
+        let mut other_set = trusted.clone();
+        other_set.validators[0].voting_power = 101;
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &other_set,
+                &light_params,
+                &misbehaviour,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // A single honest header judged against a forged next-validators hash
+        // frames nobody: two conflicting commits are required.
+        let lunatic_trusted = TrustedTendermintState {
+            height: 899,
+            time_secs: 1_790_000_590,
+            next_validators_hash: [0xFF; 32],
+            ..trusted.clone()
+        };
+        let framing = TendermintMisbehaviour {
+            header_1: mk_fork([0xA1; 32], &[0, 1, 2]),
+            header_2: None,
+        };
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &lunatic_trusted,
+                &light_params,
+                &framing,
+                1_790_001_000,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        // Evidence older than the trusting window slashes nobody.
+        assert!(matches!(
+            execute_tendermint_misbehaviour_slash(
+                &mut state,
+                &ctx(carrier, devnet()),
+                dom_id,
+                &trusted,
+                &light_params,
+                &misbehaviour,
+                1_790_000_600 + light_params.trusting_period_secs,
+            ),
+            Err(SettlementTxError::Refused(_))
+        ));
+        assert_eq!(
+            state.settlement.shared_security.validators[&culprit_val].status,
+            RestakeStatus::Active
+        );
 
         let records = execute_tendermint_misbehaviour_slash(
             &mut state,

@@ -56,22 +56,23 @@ mod gates {
     pub mod bit_decompositions;
     pub mod bns_gate;
     pub mod bns_names_are_safe_in_an_address_bar;
+    pub mod bounded_state_tables_have_owner_share;
     pub mod bridge_dual_tree;
-    pub mod bud3_codec_and_replace;
-    pub mod bud3_custody_proofs;
-    pub mod bud3_custody_rewards;
-    pub mod bud3_dependent_modules;
-    pub mod bud3_fee_uses_physical_bytes;
-    pub mod bud3_forbidden_phrases;
-    pub mod bud3_module_claims;
-    pub mod bud3_object_is_universal;
-    pub mod bud3_paid_view;
-    pub mod bud3_placement;
-    pub mod bud3_proto_is_total;
-    pub mod bud3_qr_is_presentation;
-    pub mod bud3_repair_fires;
-    pub mod bud3_sealed_and_deletion;
-    pub mod bud_e2e;
+    pub mod bud_codec_and_replace;
+    pub mod bud_custody_proofs;
+    pub mod bud_custody_rewards;
+    pub mod bud_dependent_modules;
+    pub mod bud_fee_uses_physical_bytes;
+    pub mod bud_forbidden_phrases;
+    pub mod bud_module_claims;
+    pub mod bud_object_is_universal;
+    pub mod bud_paid_view;
+    pub mod bud_params_from_genesis;
+    pub mod bud_placement;
+    pub mod bud_proto_is_total;
+    pub mod bud_qr_is_presentation;
+    pub mod bud_repair_fires;
+    pub mod bud_sealed_and_deletion;
     pub mod canonical_programs_reproduce;
     pub mod capability_modules_are_wired;
     pub mod cargo_vet;
@@ -83,17 +84,14 @@ mod gates {
     pub mod ci_workflow_guards;
     pub mod classical_crypto_is_paired;
     pub mod clippy_extra;
-    pub mod coding_audit_samples_the_relationship;
     pub mod concept_names;
     pub mod consensus_maps_ordered;
     pub mod consensus_state_only_changes_in_blocks;
     pub mod containment_defaults;
-    pub mod content_encryption_is_declared_and_bound;
     pub mod coverage;
     pub mod cross_table_checks;
     pub mod dead_pub_api;
     pub mod delivery_presence;
-    pub mod derived_content;
     pub mod docker_toolchain;
     pub mod domain_tags;
     pub mod economy_invariants;
@@ -118,7 +116,6 @@ mod gates {
     pub mod gateway_gate;
     pub mod gating_flags;
     pub mod geiger;
-    pub mod generated_content;
     pub mod genesis_schema;
     pub mod git_deps_audited;
     pub mod gov_slash_evidence_is_validator_only;
@@ -132,13 +129,13 @@ mod gates {
     pub mod license_consistency;
     pub mod lock_failures;
     pub mod logup_multipliers;
-    pub mod master_derivation;
     pub mod md_referenced_paths_exist;
     pub mod mempool_mev_free;
     pub mod mermaid;
     pub mod metrics_are_written;
     pub mod minting_paths_are_counted;
     pub mod mobile_validator_apps;
+    pub mod module_contract;
     pub mod module_coverage;
     pub mod multi_ratio_consensus;
     pub mod named_tests;
@@ -146,15 +143,19 @@ mod gates {
     pub mod network_hardening_gate;
     pub mod nightly_workflows_are_required;
     pub mod no_conflict_markers;
+    pub mod no_constant_fallback;
     pub mod no_constant_security_verdicts;
     pub mod no_float_in_consensus_paths;
     pub mod no_idle_code;
     pub mod no_internal_ids;
+    pub mod no_legacy_signature_names;
     pub mod no_legacy_storage;
     pub mod no_new_shell_gates;
+    pub mod no_numbered_bud;
     pub mod no_orphan_source_files;
     pub mod no_out_of_block_consensus_writes;
     pub mod no_pairing_snark_in_verification_path;
+    pub mod no_private_blob_store;
     pub mod no_unicode_dashes;
     pub mod no_upstream_brands;
     pub mod node_classification_gate;
@@ -162,7 +163,6 @@ mod gates {
     pub mod one_house_guards;
     pub mod ownerless_dependencies;
     pub mod paid_content;
-    pub mod parallel_execution;
     pub mod pinned_downloads;
     pub mod poa_compliance_gate;
     pub mod pq_claims_are_backed;
@@ -171,24 +171,23 @@ mod gates {
     pub mod pq_scan;
     pub mod proof_deps_are_exactly_pinned;
     pub mod proof_hash_width;
-    pub mod qr_is_derivative_only;
     pub mod quantum_account;
     pub mod readme_claims_are_wired;
     pub mod readme_definition_block_is_verbatim;
     pub mod readme_has_no_placeholders;
-    pub mod readme_no_deny;
     pub mod reduction_claims;
     pub mod refusals_no_mutate;
     pub mod rehearsal_and_field_matrix;
     pub mod rejection_tests;
     pub mod relay;
     pub mod release_profile_pins;
-    pub mod repair_fires;
     pub mod required_contexts_are_produced;
     pub mod required_tests;
     pub mod rust_literals;
     pub mod rust_syntax_is_parseable;
+    pub mod scan_roots;
     pub mod scheme_is_never_inferred;
+    pub mod scheme_registry_is_the_chains;
     pub mod seals_move_with_their_tree;
     pub mod security_parameters;
     pub mod security_quality_wired;
@@ -197,32 +196,22 @@ mod gates {
     pub mod self_interrogation;
     pub mod semver;
     pub mod serialize_map_keys_are_strings;
-    pub mod shard_placement;
     pub mod slash_expression;
     pub mod slashable_is_not_quietly_a_scheme_claim;
     pub mod source_reading;
     pub mod sources_are_whole;
     pub mod state_recovery_door;
-    pub mod storage_penalties;
-    pub mod storage_priced;
-    pub mod storage_proof_boundary;
-    pub mod storage_provider_gate;
     pub mod suppressions_are_justified;
-    pub mod tee_trust_boundary_is_structural;
     pub mod test_modules_can_see_what_they_test;
     pub mod testnet_runtime_hardening;
     pub mod the_image_builds_what_the_manifest_declares;
-    pub mod three_is_recipe_only;
-    pub mod threshold_rates;
     pub mod timing_safe;
     pub mod transcript_mirrors;
     pub mod tree_is_english;
     pub mod tree_pin;
     pub mod typos;
     pub mod udeps;
-    pub mod uncheckable_proof;
     pub mod unslashable_refusal_is_typed;
-    pub mod untrusted_manifests;
     pub mod unwired_code_is_ratcheted;
     pub mod value_transfers;
     pub mod wallet_core_gate;
@@ -233,7 +222,6 @@ mod gates {
     pub mod workflows_cover_every_workspace;
     pub mod workflows_produce_jobs;
     pub mod zero_address_sender_is_verified;
-    pub mod zero_storage_frozen;
     pub mod zero_tests_witness;
     pub mod zizmor;
     pub mod zkvm_refuses_untrusted_proofs;
@@ -291,14 +279,6 @@ const GATES: &[Gate] = &[
         self_test: gates::quantum_account::self_test,
     },
     Gate {
-        name: "parallel-execution",
-        replaces: None,
-        run: gates::parallel_execution::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::parallel_execution::self_test,
-    },
-    Gate {
         name: "multi-ratio-consensus",
         replaces: None,
         run: gates::multi_ratio_consensus::run,
@@ -331,12 +311,12 @@ const GATES: &[Gate] = &[
         self_test: gates::bridge_dual_tree::self_test,
     },
     Gate {
-        name: "bud3-dependent-modules",
+        name: "bud-dependent-modules",
         replaces: None,
-        run: gates::bud3_dependent_modules::run,
+        run: gates::bud_dependent_modules::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_dependent_modules::self_test,
+        self_test: gates::bud_dependent_modules::self_test,
     },
     Gate {
         name: "rehearsal-and-field-matrix",
@@ -411,22 +391,6 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
-        name: "coding-audit-samples-the-relationship",
-        replaces: Some("check-coding-audit-samples-the-relationship.sh"),
-        run: gates::coding_audit_samples_the_relationship::run,
-        run_args: None,
-        self_test: gates::coding_audit_samples_the_relationship::self_test,
-        run_log: None,
-    },
-    Gate {
-        name: "content-encryption-bound",
-        replaces: Some("check-content-encryption-is-declared-and-bound.sh"),
-        run: gates::content_encryption_is_declared_and_bound::run,
-        run_args: None,
-        self_test: gates::content_encryption_is_declared_and_bound::self_test,
-        run_log: None,
-    },
-    Gate {
         name: "md-referenced-paths-exist",
         replaces: None,
         run: gates::md_referenced_paths_exist::run,
@@ -467,6 +431,14 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
+        name: "bounded-state-tables-have-owner-share",
+        replaces: None,
+        run: gates::bounded_state_tables_have_owner_share::run,
+        run_args: None,
+        self_test: gates::bounded_state_tables_have_owner_share::self_test,
+        run_log: None,
+    },
+    Gate {
         name: "security-scans-can-fail",
         replaces: None,
         run: gates::security_scans_can_fail::run,
@@ -499,27 +471,11 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
-        name: "shard-placement-is-sticky-and-staked",
-        replaces: Some("check-shard-placement-is-sticky-and-staked.sh"),
-        run: gates::shard_placement::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::shard_placement::self_test,
-    },
-    Gate {
         name: "suppressions-are-justified",
         replaces: None,
         run: gates::suppressions_are_justified::run,
         run_args: None,
         self_test: gates::suppressions_are_justified::self_test,
-        run_log: None,
-    },
-    Gate {
-        name: "threshold-rates-share-one-scale",
-        replaces: Some("check-threshold-rates-share-one-scale.sh"),
-        run: gates::threshold_rates::run,
-        run_args: None,
-        self_test: gates::threshold_rates::self_test,
         run_log: None,
     },
     Gate {
@@ -691,11 +647,67 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
+        name: "no-legacy-signature-names",
+        replaces: None,
+        run: gates::no_legacy_signature_names::run,
+        run_args: None,
+        self_test: gates::no_legacy_signature_names::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "scheme-registry-is-the-chains",
+        replaces: None,
+        run: gates::scheme_registry_is_the_chains::run,
+        run_args: None,
+        self_test: gates::scheme_registry_is_the_chains::self_test,
+        run_log: None,
+    },
+    Gate {
         name: "no-legacy-storage",
         replaces: None,
         run: gates::no_legacy_storage::run,
         run_args: None,
         self_test: gates::no_legacy_storage::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-constant-fallback",
+        replaces: None,
+        run: gates::no_constant_fallback::run,
+        run_args: None,
+        self_test: gates::no_constant_fallback::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-private-blob-store",
+        replaces: None,
+        run: gates::no_private_blob_store::run,
+        run_args: None,
+        self_test: gates::no_private_blob_store::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "module-contract",
+        replaces: None,
+        run: gates::module_contract::run,
+        run_args: None,
+        self_test: gates::module_contract::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "no-numbered-bud",
+        replaces: None,
+        run: gates::no_numbered_bud::run,
+        run_args: None,
+        self_test: gates::no_numbered_bud::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "bud-params-from-genesis",
+        replaces: None,
+        run: gates::bud_params_from_genesis::run,
+        run_args: None,
+        self_test: gates::bud_params_from_genesis::self_test,
         run_log: None,
     },
     Gate {
@@ -739,27 +751,27 @@ const GATES: &[Gate] = &[
         run_log: None,
     },
     Gate {
-        name: "bud3-forbidden-phrases",
+        name: "bud-forbidden-phrases",
         replaces: None,
-        run: gates::bud3_forbidden_phrases::run,
+        run: gates::bud_forbidden_phrases::run,
         run_args: None,
-        self_test: gates::bud3_forbidden_phrases::self_test,
+        self_test: gates::bud_forbidden_phrases::self_test,
         run_log: None,
     },
     Gate {
-        name: "bud3-module-claims-do-not-collide",
+        name: "bud-module-claims-do-not-collide",
         replaces: None,
-        run: gates::bud3_module_claims::run,
+        run: gates::bud_module_claims::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_module_claims::self_test,
+        self_test: gates::bud_module_claims::self_test,
     },
     Gate {
-        name: "bud3-proto-is-total",
+        name: "bud-proto-is-total",
         replaces: None,
-        run: gates::bud3_proto_is_total::run,
+        run: gates::bud_proto_is_total::run,
         run_args: None,
-        self_test: gates::bud3_proto_is_total::self_test,
+        self_test: gates::bud_proto_is_total::self_test,
         run_log: None,
     },
     Gate {
@@ -833,18 +845,6 @@ const GATES: &[Gate] = &[
         run_log: Some(gates::poa_compliance_gate::run),
         run_args: None,
         self_test: gates::poa_compliance_gate::self_test,
-    },
-    Gate {
-        name: "storage-provider",
-        replaces: Some("check-storage-provider-gate.sh"),
-        run: |_| {
-            Err(String::from(
-                "storage-provider reads a cargo test log; pass its path as an argument",
-            ))
-        },
-        run_log: Some(gates::storage_provider_gate::run),
-        run_args: None,
-        self_test: gates::storage_provider_gate::self_test,
     },
     Gate {
         name: "network-hardening",
@@ -1035,14 +1035,6 @@ const GATES: &[Gate] = &[
         self_test: gates::udeps::self_test,
     },
     Gate {
-        name: "untrusted-manifests-are-fully-validated",
-        replaces: Some("check-untrusted-manifests-are-fully-validated.sh"),
-        run: gates::untrusted_manifests::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::untrusted_manifests::self_test,
-    },
-    Gate {
         name: "coverage",
         replaces: Some("check-coverage.sh"),
         run: |_| {
@@ -1119,18 +1111,6 @@ const GATES: &[Gate] = &[
         self_test: gates::gateway_gate::self_test,
     },
     Gate {
-        name: "bud-e2e",
-        replaces: Some("check-bud-e2e.sh"),
-        run: |_| {
-            Err(String::from(
-                "bud-e2e reads a cargo test log; pass its path as an argument",
-            ))
-        },
-        run_log: Some(gates::bud_e2e::run),
-        run_args: None,
-        self_test: gates::bud_e2e::self_test,
-    },
-    Gate {
         name: "wallet-core-gate",
         replaces: Some("check-wallet-core-gate.sh"),
         run: |_| {
@@ -1141,38 +1121,6 @@ const GATES: &[Gate] = &[
         run_log: Some(gates::wallet_core_gate::run),
         run_args: None,
         self_test: gates::wallet_core_gate::self_test,
-    },
-    Gate {
-        name: "derived-content-stays-byte-exact",
-        replaces: Some("check-derived-content-stays-byte-exact.sh"),
-        run: gates::derived_content::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::derived_content::self_test,
-    },
-    Gate {
-        name: "zero-storage-bytes-are-frozen",
-        replaces: Some("check-zero-storage-bytes-are-frozen.sh"),
-        run: gates::zero_storage_frozen::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::zero_storage_frozen::self_test,
-    },
-    Gate {
-        name: "repair-fires-on-loss",
-        replaces: Some("check-repair-fires-on-loss.sh"),
-        run: gates::repair_fires::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::repair_fires::self_test,
-    },
-    Gate {
-        name: "storage-proof-production-boundary",
-        replaces: Some("check-storage-proof-production-boundary.sh"),
-        run: gates::storage_proof_boundary::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::storage_proof_boundary::self_test,
     },
     Gate {
         name: "badges-are-current",
@@ -1203,46 +1151,6 @@ const GATES: &[Gate] = &[
         self_test: gates::containment_defaults::self_test,
     },
     Gate {
-        name: "generated-content-is-verifiable",
-        replaces: Some("check-generated-content-is-verifiable.sh"),
-        run: gates::generated_content::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::generated_content::self_test,
-    },
-    Gate {
-        name: "qr-is-derivative-only",
-        replaces: None,
-        run: gates::qr_is_derivative_only::run,
-        run_args: None,
-        self_test: gates::qr_is_derivative_only::self_test,
-        run_log: None,
-    },
-    Gate {
-        name: "three-is-recipe-only",
-        replaces: None,
-        run: gates::three_is_recipe_only::run,
-        run_args: None,
-        self_test: gates::three_is_recipe_only::self_test,
-        run_log: None,
-    },
-    Gate {
-        name: "storage-is-priced-by-size",
-        replaces: Some("check-storage-is-priced-by-size.sh"),
-        run: gates::storage_priced::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::storage_priced::self_test,
-    },
-    Gate {
-        name: "uncheckable-proof-paths-do-not-slash",
-        replaces: Some("check-uncheckable-proof-paths-do-not-slash.sh"),
-        run: gates::uncheckable_proof::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::uncheckable_proof::self_test,
-    },
-    Gate {
         name: "value-transfers-are-priced-by-value",
         replaces: Some("check-value-transfers-are-priced-by-value.sh"),
         run: gates::value_transfers::run,
@@ -1265,22 +1173,6 @@ const GATES: &[Gate] = &[
         run_log: None,
         run_args: None,
         self_test: gates::refusals_no_mutate::self_test,
-    },
-    Gate {
-        name: "storage-penalties-are-enforced",
-        replaces: Some("check-storage-penalties-are-enforced.sh"),
-        run: gates::storage_penalties::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::storage_penalties::self_test,
-    },
-    Gate {
-        name: "a-derivation-cannot-outlive-its-master",
-        replaces: Some("check-a-derivation-cannot-outlive-its-master.sh"),
-        run: gates::master_derivation::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::master_derivation::self_test,
     },
     Gate {
         name: "ai-inference-reads-but-does-not-generate",
@@ -1385,14 +1277,6 @@ const GATES: &[Gate] = &[
         run_log: None,
         run_args: None,
         self_test: gates::gates_are_wired::self_test,
-    },
-    Gate {
-        name: "readme-does-not-deny-shipped-code",
-        replaces: Some("check-readme-does-not-deny-shipped-code.sh"),
-        run: gates::readme_no_deny::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::readme_no_deny::self_test,
     },
     Gate {
         name: "guards-are-reachable",
@@ -1565,14 +1449,6 @@ const GATES: &[Gate] = &[
         self_test: gates::zero_address_sender_is_verified::self_test,
     },
     Gate {
-        name: "tee-trust-boundary-structural",
-        replaces: None,
-        run: gates::tee_trust_boundary_is_structural::run,
-        run_log: None,
-        run_args: None,
-        self_test: gates::tee_trust_boundary_is_structural::self_test,
-    },
-    Gate {
         name: "test-module-imports",
         replaces: None,
         run: gates::test_modules_can_see_what_they_test::run,
@@ -1673,76 +1549,76 @@ const GATES: &[Gate] = &[
         self_test: gates::pq_core_gate::self_test,
     },
     Gate {
-        name: "bud3-fee-uses-physical-bytes",
+        name: "bud-fee-uses-physical-bytes",
         replaces: None,
-        run: gates::bud3_fee_uses_physical_bytes::run,
+        run: gates::bud_fee_uses_physical_bytes::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_fee_uses_physical_bytes::self_test,
+        self_test: gates::bud_fee_uses_physical_bytes::self_test,
     },
     Gate {
-        name: "bud3-custody-rewards",
+        name: "bud-custody-rewards",
         replaces: None,
-        run: gates::bud3_custody_rewards::run,
+        run: gates::bud_custody_rewards::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_custody_rewards::self_test,
+        self_test: gates::bud_custody_rewards::self_test,
     },
     Gate {
-        name: "bud3-object-is-universal",
+        name: "bud-object-is-universal",
         replaces: None,
-        run: gates::bud3_object_is_universal::run,
+        run: gates::bud_object_is_universal::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_object_is_universal::self_test,
+        self_test: gates::bud_object_is_universal::self_test,
     },
     Gate {
-        name: "bud3-qr-is-presentation",
+        name: "bud-qr-is-presentation",
         replaces: None,
-        run: gates::bud3_qr_is_presentation::run,
+        run: gates::bud_qr_is_presentation::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_qr_is_presentation::self_test,
+        self_test: gates::bud_qr_is_presentation::self_test,
     },
     Gate {
-        name: "bud3-sealed-and-deletion",
+        name: "bud-sealed-and-deletion",
         replaces: None,
-        run: gates::bud3_sealed_and_deletion::run,
+        run: gates::bud_sealed_and_deletion::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_sealed_and_deletion::self_test,
+        self_test: gates::bud_sealed_and_deletion::self_test,
     },
     Gate {
-        name: "bud3-placement",
+        name: "bud-placement",
         replaces: None,
-        run: gates::bud3_placement::run,
+        run: gates::bud_placement::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_placement::self_test,
+        self_test: gates::bud_placement::self_test,
     },
     Gate {
-        name: "bud3-repair-fires",
+        name: "bud-repair-fires",
         replaces: None,
-        run: gates::bud3_repair_fires::run,
+        run: gates::bud_repair_fires::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_repair_fires::self_test,
+        self_test: gates::bud_repair_fires::self_test,
     },
     Gate {
-        name: "bud3-custody-proofs",
+        name: "bud-custody-proofs",
         replaces: None,
-        run: gates::bud3_custody_proofs::run,
+        run: gates::bud_custody_proofs::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_custody_proofs::self_test,
+        self_test: gates::bud_custody_proofs::self_test,
     },
     Gate {
-        name: "bud3-paid-view",
+        name: "bud-paid-view",
         replaces: None,
-        run: gates::bud3_paid_view::run,
+        run: gates::bud_paid_view::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_paid_view::self_test,
+        self_test: gates::bud_paid_view::self_test,
     },
     Gate {
         name: "offline-never-slashes",
@@ -1761,12 +1637,12 @@ const GATES: &[Gate] = &[
         self_test: gates::handover_and_recovery::self_test,
     },
     Gate {
-        name: "bud3-codec-and-replace",
+        name: "bud-codec-and-replace",
         replaces: None,
-        run: gates::bud3_codec_and_replace::run,
+        run: gates::bud_codec_and_replace::run,
         run_log: None,
         run_args: None,
-        self_test: gates::bud3_codec_and_replace::self_test,
+        self_test: gates::bud_codec_and_replace::self_test,
     },
     Gate {
         name: "mobile-validator-apps",

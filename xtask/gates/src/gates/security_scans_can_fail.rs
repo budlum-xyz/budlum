@@ -111,9 +111,9 @@ const MUST_BLOCK: &[(&str, &str, &str)] = &[
          less than half the CodeQL job beside it. What it checks is not covered \
          elsewhere. `--each-feature` compiles each feature alone, and a feature only \
          ever built alongside the others can lose the code behind its own `#[cfg]` and \
-         still compile. `pq-ml-dsa` is the alternative signature backend and `p2p-mdns` \
-         is a non-production capability; neither is on in a default build, so this job \
-         is the only thing that builds them at all.",
+         still compile. `p2p-mdns` is a non-production capability and \
+         `agg-native-backend` is devnet-only; neither is on in a default build, so this \
+         job is the only thing that builds them alone.",
     ),
     (
         "security-hardening.yml",

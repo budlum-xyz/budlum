@@ -1,0 +1,60 @@
+# buf breaking changes accepted by the repository owner, one per line.
+#
+# The Repo Lint step runs `buf breaking --against origin/main`, drops the
+# `:<line>:<column>` part of each finding, keeps only the new name of a
+# rename and names a deleted file under the retired storage/v3 directory by
+# that directory (the old names are retired concept names the tree no longer
+# spells), and passes only when every finding is listed here exactly. A
+# finding that is not listed fails the step, so a new break needs a new line
+# in the same review. A listed line that no longer occurs accepts nothing:
+# each line names one transition from the main proto to this one, and that
+# transition cannot happen twice.
+#
+# PR #255 (pair-seal finality, signature schemes and testnet readiness),
+# approved by the repository owner on 2026-12-12. The testnet starts from a
+# new genesis, so no deployed node decodes the old shapes: the retired PQ QC,
+# storage V3 and VRF messages and fields are removed, their numbers stay
+# reserved where a field was deleted, and the lane and HCLE fields take the
+# names the protocol now uses.
+<input>:Previously present file under "budlum/storage/v3/" was deleted.
+proto/budlum/network/protocol.proto:Previously present message "ProtoFilizRegistration" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present message "ProtoGetQcBlob" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present message "ProtoQcBlobResponse" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present message "ProtoQcFaultProof" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present message "ProtoStorageTx" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present message "ProtoStorageV3Tx" was deleted from file.
+proto/budlum/network/protocol.proto:Previously present enum value "47" on enum "ProtoTransactionType" was deleted.
+proto/budlum/network/protocol.proto:Enum value "66" on enum "ProtoTransactionType" changed name to "REGISTER_HCLE".
+proto/budlum/network/protocol.proto:Enum value "70" on enum "ProtoTransactionType" changed name to "BUD".
+proto/budlum/network/protocol.proto:Enum value "78" on enum "ProtoTransactionType" changed name to "BNS_SET_BUD_CONTENT".
+proto/budlum/network/protocol.proto:Previously present field "54" with name "storage" on message "ProtoTransaction" was deleted.
+proto/budlum/network/protocol.proto:Field "67" with name "register_hcle" on message "ProtoTransaction" changed option "json_name" from "registerFiliz" to "registerHcle".
+proto/budlum/network/protocol.proto:Field "67" with name "register_hcle" on message "ProtoTransaction" changed type from "budlum.network.ProtoFilizRegistration" to "budlum.network.ProtoHcleRegistration".
+proto/budlum/network/protocol.proto:Field "67" on message "ProtoTransaction" changed name to "register_hcle".
+proto/budlum/network/protocol.proto:Field "72" with name "bud" on message "ProtoTransaction" changed option "json_name" from "storageV3" to "bud".
+proto/budlum/network/protocol.proto:Field "72" with name "bud" on message "ProtoTransaction" changed type from "budlum.network.ProtoStorageV3Tx" to "budlum.network.ProtoBudTx".
+proto/budlum/network/protocol.proto:Field "72" on message "ProtoTransaction" changed name to "bud".
+proto/budlum/network/protocol.proto:Previously present field "2" with name "vrf_public_key" on message "ProtoConsensusKeyRegistration" was deleted.
+proto/budlum/network/protocol.proto:Field "5" with name "lane_key" on message "ProtoConsensusKeyRegistration" changed option "json_name" from "pqPublicKey" to "laneKey".
+proto/budlum/network/protocol.proto:Field "5" on message "ProtoConsensusKeyRegistration" changed name to "lane_key".
+proto/budlum/network/protocol.proto:Previously present field "16" with name "storage_root" on message "ProtoBlockHeader" was deleted.
+proto/budlum/network/protocol.proto:Field "13" with name "domain_digest" on message "ProtoBlockHeader" changed option "json_name" from "vrfOutput" to "domainDigest".
+proto/budlum/network/protocol.proto:Field "13" on message "ProtoBlockHeader" changed name to "domain_digest".
+proto/budlum/network/protocol.proto:Field "14" with name "domain_witness" on message "ProtoBlockHeader" changed option "json_name" from "vrfProof" to "domainWitness".
+proto/budlum/network/protocol.proto:Field "14" on message "ProtoBlockHeader" changed name to "domain_witness".
+proto/budlum/network/protocol.proto:Previously present field "19" with name "storage_root" on message "ProtoBlock" was deleted.
+proto/budlum/network/protocol.proto:Field "16" with name "domain_digest" on message "ProtoBlock" changed option "json_name" from "vrfOutput" to "domainDigest".
+proto/budlum/network/protocol.proto:Field "16" on message "ProtoBlock" changed name to "domain_digest".
+proto/budlum/network/protocol.proto:Field "17" with name "domain_witness" on message "ProtoBlock" changed option "json_name" from "vrfProof" to "domainWitness".
+proto/budlum/network/protocol.proto:Field "17" on message "ProtoBlock" changed name to "domain_witness".
+proto/budlum/network/protocol.proto:Field "18" with name "get_ldf_certificate" on message "ProtoNetworkMessage" changed option "json_name" from "getQcBlob" to "getLdfCertificate".
+proto/budlum/network/protocol.proto:Field "18" with name "get_ldf_certificate" on message "ProtoNetworkMessage" changed type from "budlum.network.ProtoGetQcBlob" to "budlum.network.ProtoGetLdfCertificate".
+proto/budlum/network/protocol.proto:Field "18" on message "ProtoNetworkMessage" changed name to "get_ldf_certificate".
+proto/budlum/network/protocol.proto:Field "19" with name "ldf_certificate_response" on message "ProtoNetworkMessage" changed option "json_name" from "qcBlobResponse" to "ldfCertificateResponse".
+proto/budlum/network/protocol.proto:Field "19" with name "ldf_certificate_response" on message "ProtoNetworkMessage" changed type from "budlum.network.ProtoQcBlobResponse" to "budlum.network.ProtoLdfCertificateResponse".
+proto/budlum/network/protocol.proto:Field "19" on message "ProtoNetworkMessage" changed name to "ldf_certificate_response".
+proto/budlum/network/protocol.proto:Field "20" with name "ldf_attestation" on message "ProtoNetworkMessage" changed option "json_name" from "qcFaultProof" to "ldfAttestation".
+proto/budlum/network/protocol.proto:Field "20" with name "ldf_attestation" on message "ProtoNetworkMessage" changed type from "budlum.network.ProtoQcFaultProof" to "budlum.network.ProtoLdfAttestation".
+proto/budlum/network/protocol.proto:Field "20" on message "ProtoNetworkMessage" changed name to "ldf_attestation".
+proto/budlum/network/protocol.proto:Field "7" with name "lane_sig" on message "ProtoPrecommit" changed option "json_name" from "pqSig" to "laneSig".
+proto/budlum/network/protocol.proto:Field "7" on message "ProtoPrecommit" changed name to "lane_sig".

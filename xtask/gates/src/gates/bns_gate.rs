@@ -42,7 +42,7 @@ pub(crate) const TESTS: &[&str] = &[
     // One content field: the leaf commits to the binding of name, owner and
     // reference, and the digest is pinned against the off-chain verifiers.
     "bns::registry::tests::bns_proof_binds_the_content_of_the_name",
-    "bns::bud3::tests::the_binding_digest_matches_the_pinned_vector",
+    "bns::bud::tests::the_binding_digest_matches_the_pinned_vector",
     "wallet::identity_profile::tests::a_swapped_address_under_a_valid_bns_proof_is_not_verified",
 ];
 

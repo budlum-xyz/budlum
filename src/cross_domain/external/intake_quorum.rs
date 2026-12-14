@@ -54,7 +54,8 @@
 
 use crate::core::address::Address;
 use crate::cross_domain::external::quorum::{
-    decide, group_answers, lead_is_unassailable, Answer, AnswerGroup, QuorumOutcome, QuorumPolicy,
+    decide, group_answers, lead_is_unassailable, seats_taken, Answer, AnswerGroup, QuorumOutcome,
+    QuorumPolicy,
 };
 use crate::cross_domain::external::selftest::RefusalKind;
 use crate::cross_domain::external::spec::{
@@ -147,7 +148,10 @@ impl QuorumRound {
     pub fn progress(&self, policy: &QuorumPolicy) -> RoundProgress {
         let answers = self.answers();
         let (standings, infrastructure_failures) = group_answers(&answers);
-        let remaining = policy.max_participants.saturating_sub(self.entries.len());
+        // The seats a claim can still take: refusals sit in their own pool.
+        let remaining = policy
+            .max_participants
+            .saturating_sub(seats_taken(&answers, true));
         RoundProgress {
             lead_unassailable: lead_is_unassailable(&answers, policy, remaining),
             decided: decide(&answers, policy).decided(),
@@ -415,12 +419,6 @@ impl QuorumRounds {
         if round.has_answered(&evidence.submitter) {
             return Err(RoundError::DuplicateAnswer);
         }
-        if round.entries.len() >= policy.max_participants {
-            return Err(RoundError::RoundFull {
-                max: policy.max_participants,
-            });
-        }
-
         let (answer, attestation) = match verified {
             Ok(attestation) => (
                 Answer::Claim(attestation.claim_digest()),
@@ -428,6 +426,16 @@ impl QuorumRounds {
             ),
             Err(err) => (answer_of_error(err), None),
         };
+        // Seats are counted per kind of answer, each kind under the policy's
+        // cap: refusals take no seat a claim needs, so provers carrying bytes
+        // that merely fail cannot fill the round before the honest claims
+        // arrive, and the round stays bounded.
+        let is_claim = matches!(answer, Answer::Claim(_));
+        if seats_taken(&round.answers(), is_claim) >= policy.max_participants {
+            return Err(RoundError::RoundFull {
+                max: policy.max_participants,
+            });
+        }
         round.entries.push(RoundEntry {
             prover: evidence.submitter,
             answer,
@@ -491,13 +499,31 @@ impl QuorumRounds {
                     .iter()
                     .filter(|g| g.count >= policy.agreement_threshold)
                     .count();
-                let remaining = policy.max_participants.saturating_sub(round.entries.len());
-                let best = groups.iter().map(|g| g.count).max().unwrap_or(0);
+                let answers = round.answers();
+                let can_reach = |claim: bool| {
+                    let remaining = policy
+                        .max_participants
+                        .saturating_sub(seats_taken(&answers, claim));
+                    let best = groups
+                        .iter()
+                        .filter(|g| matches!(g.answer, Answer::Claim(_)) == claim)
+                        .map(|g| g.count)
+                        .max()
+                        .unwrap_or(0);
+                    remaining > 0 && best.saturating_add(remaining) >= policy.agreement_threshold
+                };
                 if at_threshold >= 2 {
                     RoundState::Disputed
-                } else if remaining > 0
-                    && best.saturating_add(remaining) >= policy.agreement_threshold
+                } else if can_reach(true)
+                    || (groups
+                        .iter()
+                        .any(|g| matches!(g.answer, Answer::ConsensusRefusal(_)))
+                        && can_reach(false))
                 {
+                    // A claim can still reach the threshold, or a refusal
+                    // already standing can: waiting costs nothing. Rival
+                    // claims that can no longer reach it, with no refusal in
+                    // sight, are a dispute now.
                     RoundState::Open
                 } else {
                     RoundState::Disputed
@@ -752,6 +778,42 @@ mod tests {
         // not full, so it stays open rather than declaring anything.
         let state = rounds.round_of(&key(), 5).unwrap().state.clone();
         assert!(matches!(state, RoundState::Open));
+    }
+
+    /// Refusals take no seat a claim needs: two refusals ahead of four
+    /// claims still leave a five-seat round to the claims, and the claims
+    /// agree.
+    #[test]
+    fn refusals_ahead_of_the_claims_do_not_fill_the_round() {
+        let mut rounds = QuorumRounds::default();
+        rounds.set_policy(
+            key(),
+            QuorumPolicy {
+                agreement_threshold: 3,
+                max_participants: 5,
+                dispute: DisputeBehavior::ReturnError,
+                low_participants: LowParticipantsBehavior::ReturnError,
+            },
+        );
+        let refused: Result<FinalityAttestation, AdapterError> = Err(AdapterError::ConsensusRule {
+            rule: "signature does not verify".into(),
+        });
+        rounds
+            .submit(key(), &evidence(1, 5), &refused, 100)
+            .unwrap();
+        rounds
+            .submit(key(), &evidence(2, 5), &refused, 100)
+            .unwrap();
+        let a = Ok(attestation([1; 32], 5));
+        for prover in 3..=4 {
+            let state = rounds.submit(key(), &evidence(prover, 5), &a, 100).unwrap();
+            assert!(matches!(state, RoundState::Open), "{state:?}");
+        }
+        let state = rounds.submit(key(), &evidence(5, 5), &a, 100).unwrap();
+        assert!(
+            matches!(state, RoundState::AgreedClaim { count: 3, .. }),
+            "{state:?}"
+        );
     }
 
     #[test]

@@ -200,7 +200,7 @@ is not evidence, so the canary is part of the gate rather than an extra.
 | `cargo-semver-checks` | public API breakage | gate |
 | `taplo` | TOML formatting of supply-chain policy files | gate |
 | `cargo bloat` | binary size | report, not a gate, no calibrated threshold yet |
-| Kani | bond arithmetic, QC Merkle paths, PQ signature length classification, finality bitmap accounting | gate |
+| Kani | bond arithmetic, QC Merkle paths, finality bitmap accounting, fee and seat arithmetic | gate |
 
 **Kani is integrated for bond arithmetic.** An earlier `scripts/check-kani.sh`
 printed a stub message and pointed at a `src/crypto/kani.rs` that was not in the

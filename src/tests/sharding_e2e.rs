@@ -37,7 +37,7 @@ fn produced_block_carries_the_shards_commitment() {
     bc.state.add_balance(&addr(0x02), 2_000); // shard 2
     bc.state.add_balance(&addr(0x03), 3_000); // shard 3
 
-    let (block, _) = bc.produce_block(addr(0x11)).expect("block produced");
+    let block = bc.produce_block(addr(0x11)).expect("block produced");
     let expected = sharding::shards_commitment(&bc.state, 4);
     assert_eq!(block.shards_root, Some(expected));
     assert!(
@@ -50,7 +50,7 @@ fn produced_block_carries_the_shards_commitment() {
 fn plain_chain_produces_blocks_without_a_shards_commitment() {
     let mut bc = plain_chain();
     bc.state.add_balance(&addr(0x01), 1_000);
-    let (block, _) = bc.produce_block(addr(0x11)).expect("block produced");
+    let block = bc.produce_block(addr(0x11)).expect("block produced");
     assert_eq!(
         block.shards_root, None,
         "unsharded chain must not carry shards_root"
@@ -62,7 +62,7 @@ fn validator_accepts_an_honest_shards_commitment() {
     let mut producer = sharded_chain();
     producer.state.add_balance(&addr(0x01), 1_000);
     producer.state.add_balance(&addr(0x02), 2_000);
-    let (block, _) = producer.produce_block(addr(0x11)).expect("block produced");
+    let block = producer.produce_block(addr(0x11)).expect("block produced");
 
     let mut verifier = sharded_chain();
     verifier.state.add_balance(&addr(0x01), 1_000);
@@ -76,7 +76,7 @@ fn validator_accepts_an_honest_shards_commitment() {
 fn validator_rejects_a_wrong_shards_commitment() {
     let mut producer = sharded_chain();
     producer.state.add_balance(&addr(0x01), 1_000);
-    let (mut block, _) = producer.produce_block(addr(0x11)).expect("block produced");
+    let mut block = producer.produce_block(addr(0x11)).expect("block produced");
     block.shards_root = Some([0xAA; 32]);
     block.hash = block.calculate_hash();
 
@@ -95,7 +95,7 @@ fn validator_rejects_a_wrong_shards_commitment() {
 fn validator_rejects_a_missing_commitment_after_activation() {
     let mut producer = sharded_chain();
     producer.state.add_balance(&addr(0x01), 1_000);
-    let (mut block, _) = producer.produce_block(addr(0x11)).expect("block produced");
+    let mut block = producer.produce_block(addr(0x11)).expect("block produced");
     block.shards_root = None;
     block.hash = block.calculate_hash();
 

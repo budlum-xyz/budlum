@@ -1,7 +1,7 @@
 //! `syn`-based AST security gates.
 //!
 //! Substring and brace-walk gates (`zero_address_sender_is_verified`,
-//! `tee_trust_boundary_is_structural`, `gov_slash_evidence_is_validator_only`)
+//! `gov_slash_evidence_is_validator_only`)
 //! could not model parser-level reasoning: each round found a new
 //! variant (closure, nested helper, nested conditional, move closure,
 //! collection item). This module verifies the same three guards on a REAL Rust AST;
@@ -14,10 +14,9 @@
 //!      block (not in a closure, nested fn item, nested if, match
 //!      arm or loop), and the path after the verify block must be fail-closed
 //!      (`return Err` / an `Err` tail).
-//!   2. TEE: inside `sign_with_privacy` the result of the `verifier.verify_quote` call
-//!      (the attestation) must be used with a DIRECT `return Err` in the
-//!      `if !verify_measurement/backend/report_data` conditions (a closure/nested-block decoy
-//!      does not count), and these guards must come BEFORE the success.
+//!   2. No TEE trust path: no item in the wallet or the account layer is
+//!      named after a trusted execution environment. Security never rests on
+//!      a hardware enclave's word, so there is nothing such an item could do.
 //!   3. gov-slash: in the `SlashValidator` branch of `execute_proposal` the digest
 //!      comparison must drive the success: either a DIRECT `return true;` in the
 //!      `if digest == evidence_hash` block, or as the TAIL expression of the
@@ -91,12 +90,6 @@ fn is_ok_unit_call(node: &ExprCall) -> bool {
     matches!(node.func.as_ref(), Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Ok"))
         && node.args.len() == 1
         && matches!(&node.args[0], Expr::Tuple(t) if t.elems.is_empty())
-}
-
-/// Is it any `Ok(...)` call? (For the ordering check; the payload type
-/// does not matter.)
-fn is_ok_call(node: &ExprCall) -> bool {
-    matches!(node.func.as_ref(), Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Ok"))
 }
 
 /// Is it an `Err(...)` call? (For the tail fail-closed form.)
@@ -295,176 +288,60 @@ impl<'ast> Visit<'ast> for ZeroAddressFinder {
     }
 }
 
-/// Walk the `then` block of the TEE guard; `return Err` counts only when direct
-/// (nesting == 0). A `return Err` inside a closure/nested if/nested item/match arm/loop
-/// is a decoy (CWE-697).
+/// Finds items named after a trusted execution environment: `Tee…` types
+/// and traits, and functions or modules with a `tee` word in their name.
 #[derive(Default)]
-struct GuardErrCheck {
-    found: bool,
-    nesting: usize,
+struct TeeItemFinder {
+    found: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for GuardErrCheck {
-    more_nesting!();
+fn names_a_tee(ident: &str) -> bool {
+    let camel = ident
+        .strip_prefix("Tee")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_uppercase()));
+    camel
+        || ident
+            .split('_')
+            .any(|word| word.eq_ignore_ascii_case("tee"))
+}
 
-    fn visit_expr_return(&mut self, node: &'ast ExprReturn) {
-        if self.nesting == 0 {
-            if let Some(expr) = &node.expr {
-                if expr_is_err_call(expr) {
-                    self.found = true;
-                }
-            }
+impl TeeItemFinder {
+    fn note(&mut self, ident: &syn::Ident) {
+        let name = ident.to_string();
+        if names_a_tee(&name) {
+            self.found.push(name);
         }
-        visit::visit_expr_return(self, node);
     }
+}
 
-    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.nesting += 1;
-        visit::visit_expr_closure(self, node);
-        self.nesting -= 1;
+impl<'ast> Visit<'ast> for TeeItemFinder {
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        self.note(&node.ident);
+        visit::visit_item_struct(self, node);
     }
-
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        self.note(&node.ident);
+        visit::visit_item_enum(self, node);
+    }
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        self.note(&node.ident);
+        visit::visit_item_trait(self, node);
+    }
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        self.nesting += 1;
+        self.note(&node.sig.ident);
         visit::visit_item_fn(self, node);
-        self.nesting -= 1;
     }
-
-    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        self.nesting += 1;
-        visit::visit_expr_if(self, node);
-        self.nesting -= 1;
-    }
-
-    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        self.nesting += 1;
-        visit::visit_expr_match(self, node);
-        self.nesting -= 1;
-    }
-
-    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
-        self.nesting += 1;
-        visit::visit_expr_loop(self, node);
-        self.nesting -= 1;
-    }
-}
-
-#[allow(clippy::struct_excessive_bools)]
-struct TeeVisitor {
-    in_sign_with_privacy: bool,
-    has_quote_call: bool,
-    has_verify_quote: bool,
-    measurement_guard: bool,
-    backend_guard: bool,
-    report_guard: bool,
-    saw_success: bool,
-    measurement_after_success: bool,
-    backend_after_success: bool,
-    report_after_success: bool,
-}
-
-impl TeeVisitor {
-    fn new() -> Self {
-        Self {
-            in_sign_with_privacy: false,
-            has_quote_call: false,
-            has_verify_quote: false,
-            measurement_guard: false,
-            backend_guard: false,
-            report_guard: false,
-            saw_success: false,
-            measurement_after_success: false,
-            backend_after_success: false,
-            report_after_success: false,
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for TeeVisitor {
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if node.sig.ident == "sign_with_privacy" {
-            let prev = self.in_sign_with_privacy;
-            self.in_sign_with_privacy = true;
-            visit::visit_item_fn(self, node);
-            self.in_sign_with_privacy = prev;
-        }
-    }
-
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if node.sig.ident == "sign_with_privacy" {
-            let prev = self.in_sign_with_privacy;
-            self.in_sign_with_privacy = true;
-            visit::visit_impl_item_fn(self, node);
-            self.in_sign_with_privacy = prev;
-        }
+        self.note(&node.sig.ident);
+        visit::visit_impl_item_fn(self, node);
     }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let method = node.method.to_string();
-        let recv = node.receiver.to_token_stream().to_string();
-        if self.in_sign_with_privacy && method == "quote" {
-            self.has_quote_call = true;
-        }
-        if self.in_sign_with_privacy && method == "verify_quote" && recv.contains("verifier") {
-            self.has_verify_quote = true;
-        }
-        visit::visit_expr_method_call(self, node);
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        self.note(&node.ident);
+        visit::visit_item_mod(self, node);
     }
-
-    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        if self.in_sign_with_privacy && is_ok_call(node) {
-            // The source is ordered (pre-order): if the guards come after the success
-            // a guard seen after this point is reported as coming after the success.
-            self.saw_success = true;
-        }
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        if self.in_sign_with_privacy {
-            let cond = compact(&node.cond);
-            let which = if cond.contains("verify_measurement") {
-                Some(0)
-            } else if cond.contains("backend") {
-                Some(1)
-            } else if cond.contains("verify_report_data") {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(kind) = which {
-                let mut g = GuardErrCheck::default();
-                g.visit_block(&node.then_branch);
-                // The condition must refuse: `!verify_..(..)` or `backend != ..`.
-                // An inverted test (`if verify_..(..) { return Err }`) is no guard.
-                let refuses = if kind == 1 {
-                    cond.contains("!=")
-                } else {
-                    cond.starts_with('!')
-                };
-                let ok = g.found && refuses;
-                let after_success = self.saw_success;
-                // A later `if` that mentions the same word never clears a guard
-                // that was already found.
-                match kind {
-                    0 if ok && !self.measurement_guard => {
-                        self.measurement_guard = true;
-                        self.measurement_after_success = after_success;
-                    }
-                    1 if ok && !self.backend_guard => {
-                        self.backend_guard = true;
-                        self.backend_after_success = after_success;
-                    }
-                    2 if ok && !self.report_guard => {
-                        self.report_guard = true;
-                        self.report_after_success = after_success;
-                    }
-                    _ => {}
-                }
-                return;
-            }
-        }
-        visit::visit_expr_if(self, node);
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        self.note(&node.ident);
+        visit::visit_item_type(self, node);
     }
 }
 
@@ -695,39 +572,12 @@ fn judge_file(src: &str, checks: Checks) -> Vec<String> {
     }
 
     if checks.tee {
-        let mut tee = TeeVisitor::new();
-        tee.visit_file(&ast);
-        if !tee.has_quote_call || !tee.has_verify_quote {
-            problems.push(String::from(
-                "AST: the sign_with_privacy quote to verify_quote chain is missing.",
+        let mut finder = TeeItemFinder::default();
+        finder.visit_file(&ast);
+        for name in finder.found {
+            problems.push(format!(
+                "AST: `{name}` is a TEE trust path; security never rests on an enclave's word."
             ));
-        }
-        if !tee.measurement_guard {
-            problems.push(String::from(
-                "AST: no verify_measurement fail-closed guard, or the return Err sits inside a closure/nested block.",
-            ));
-        }
-        if !tee.backend_guard {
-            problems.push(String::from(
-                "AST: no backend fail-closed guard, or the return Err sits inside a closure/nested block.",
-            ));
-        }
-        if !tee.report_guard {
-            problems.push(String::from(
-                "AST: no verify_report_data fail-closed guard, or the return Err sits inside a closure/nested block.",
-            ));
-        }
-        let after_success = [
-            (tee.measurement_after_success, "verify_measurement"),
-            (tee.backend_after_success, "backend"),
-            (tee.report_after_success, "verify_report_data"),
-        ];
-        for (after, name) in after_success {
-            if after {
-                problems.push(format!(
-                    "AST: the {name} guard comes after the success in sign_with_privacy; success cannot be returned before the attestation check runs."
-                ));
-            }
         }
     }
 
@@ -771,10 +621,18 @@ pub fn run(root: &Path) -> Result<String, String> {
             },
         ),
         (
-            "crates/wallet-core/src/tee.rs",
+            "src/account_abstraction/mod.rs",
             Checks {
                 zero_address: false,
-                tee: false,
+                tee: true,
+                gov_slash: false,
+            },
+        ),
+        (
+            "src/security/alarm_effects.rs",
+            Checks {
+                zero_address: false,
+                tee: true,
                 gov_slash: false,
             },
         ),
@@ -793,7 +651,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     if problems.is_empty() {
         return Ok(String::from(
-            "AST security gates OK: zero-address, TEE trust boundary and gov-slash evidence are enforced on the real Rust AST.",
+            "AST security gates OK: zero-address, no TEE trust path and gov-slash evidence are enforced on the real Rust AST.",
         ));
     }
     Err(problems.join("\n"))
@@ -810,16 +668,6 @@ fn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), Stri
         return Err("x".into());
     }
     Ok(())
-}
-impl Wallet {
-    fn sign_with_privacy(&self, runtime: &dyn TeeQuoter, verifier: &dyn TeeQuoteVerifier) -> Result<[u8; 64], WalletError> {
-        let quote = runtime.quote([0u8; 32]).unwrap();
-        let attestation = verifier.verify_quote(&quote).unwrap();
-        if !attestation.verify_measurement(&[0u8; 32]) { return Err(WalletError::TeeUnavailable("x".into())); }
-        if attestation.backend != TeeBackendKind::ClientSgx { return Err(WalletError::TeeUnavailable("x".into())); }
-        if !attestation.verify_report_data(&[0u8; 32]) { return Err(WalletError::TeeUnavailable("x".into())); }
-        Ok([0u8; 64])
-    }
 }
 fn execute_proposal(&mut self, proposal: &Proposal) {
     match &proposal.p_type {
@@ -850,42 +698,26 @@ const ZA_BAD: &str = "\nfn validate_transaction_with_context(&self, tx: &Transac
 const ZA_NESTED_ITEM: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            fn decoy() -> Result<(), String> { Ok(()) }\n        }\n        return helper_accepting_zero_address(tx);\n    }\n    Ok(())\n}\n";
 const ZA_CLOSURE_DECOY: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            let _d = || { return Ok(()); };\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
 const ZA_FAILED_VERIFY: &str = "\nfn validate_transaction_with_context(&self, tx: &Transaction) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if !tx.verify() {\n            return Ok(());\n        }\n        return Err(\"x\".into());\n    }\n    Ok(())\n}\n";
-const TEE_NESTED_CONDITIONAL: &str = r#"
+const TEE_TRAIT: &str = r"
+pub trait TeeQuoter {
+    fn quote(&self, report_data: [u8; 32]) -> Vec<u8>;
+}
+";
+const TEE_FN: &str = r"
 impl Wallet {
-    fn sign_with_privacy(&self, runtime: &dyn TeeQuoter, verifier: &dyn TeeQuoteVerifier) -> Result<[u8; 64], WalletError> {
-        let quote = runtime.quote([0u8; 32]).unwrap();
-        let attestation = verifier.verify_quote(&quote).unwrap();
-        if !attestation.verify_measurement(&[0u8; 32]) { if false { return Err(WalletError::TeeUnavailable("x".into())); } }
-        if attestation.backend != TeeBackendKind::ClientSgx { if false { return Err(WalletError::TeeUnavailable("x".into())); } }
-        if !attestation.verify_report_data(&[0u8; 32]) { if false { return Err(WalletError::TeeUnavailable("x".into())); } }
-        Ok([0u8; 64])
+    fn sign_with_tee_shortcut(&self) -> [u8; 64] {
+        [0u8; 64]
     }
 }
-"#;
-const TEE_CLOSURE_DECOY: &str = r#"
-impl Wallet {
-    fn sign_with_privacy(&self, runtime: &dyn TeeQuoter, verifier: &dyn TeeQuoteVerifier) -> Result<[u8; 64], WalletError> {
-        let quote = runtime.quote([0u8; 32]).unwrap();
-        let attestation = verifier.verify_quote(&quote).unwrap();
-        if !attestation.verify_measurement(&[0u8; 32]) { let _d = || { return Err(WalletError::TeeUnavailable("x".into())); }; }
-        if attestation.backend != TeeBackendKind::ClientSgx { return Err(WalletError::TeeUnavailable("x".into())); }
-        if !attestation.verify_report_data(&[0u8; 32]) { return Err(WalletError::TeeUnavailable("x".into())); }
-        Ok([0u8; 64])
-    }
-}
-"#;
-const TEE_AFTER_SUCCESS: &str = r#"
-impl Wallet {
-    fn sign_with_privacy(&self, runtime: &dyn TeeQuoter, verifier: &dyn TeeQuoteVerifier) -> Result<[u8; 64], WalletError> {
-        let quote = runtime.quote([0u8; 32]).unwrap();
-        let attestation = verifier.verify_quote(&quote).unwrap();
-        Ok([0u8; 64]);
-        if !attestation.verify_measurement(&[0u8; 32]) { return Err(WalletError::TeeUnavailable("x".into())); }
-        if attestation.backend != TeeBackendKind::ClientSgx { return Err(WalletError::TeeUnavailable("x".into())); }
-        if !attestation.verify_report_data(&[0u8; 32]) { return Err(WalletError::TeeUnavailable("x".into())); }
-    }
-}
-"#;
+";
+const TEE_MOD: &str = r"
+pub mod tee_attestation {}
+";
+const NOT_A_TEE: &str = r"
+pub struct Teeth;
+fn steeped_teapot() {}
+fn guarantee() {}
+";
 const GOV_NESTED_CONDITIONAL: &str = r"
 fn execute_proposal(&mut self, proposal: &Proposal) {
     match &proposal.p_type {
@@ -999,29 +831,27 @@ pub fn self_test() -> Result<String, String> {
         "failed-verify branch success accepted",
     );
 
-    // TEE: nested conditional, closure decoy, post-success guard.
-    expect_problem(
+    // TEE: a trait, a method and a module named after an enclave; words
+    // that only contain the letters stay clean.
+    expect_clean(
         &mut problems,
-        TEE_NESTED_CONDITIONAL,
+        NOT_A_TEE,
         tee_only,
-        "fail-closed guard",
-        "TEE nested conditional return Err decoy accepted",
+        "ordinary words flagged as TEE",
     );
-    expect_problem(
-        &mut problems,
-        TEE_CLOSURE_DECOY,
-        tee_only,
-        "fail-closed guard",
-        "TEE closure-decoy return Err accepted",
-    );
-    expect_problem(
-        &mut problems,
-        TEE_AFTER_SUCCESS,
-        tee_only,
-        "comes after the success",
-        "TEE guards after the success were accepted",
-    );
-
+    for (src, what) in [
+        (TEE_TRAIT, "a Tee trait"),
+        (TEE_FN, "a tee shortcut method"),
+        (TEE_MOD, "a tee module"),
+    ] {
+        expect_problem(
+            &mut problems,
+            src,
+            tee_only,
+            "TEE trust path",
+            &format!("{what} was accepted"),
+        );
+    }
     // Gov-slash: nested conditional return true, non-tail closure.
     expect_problem(
         &mut problems,
@@ -1056,39 +886,39 @@ mod tests {
         gov_slash: false,
     };
 
-    fn tee_src(m: &str, b: &str, r: &str, extra: &str) -> String {
-        format!(
-            "fn sign_with_privacy() {{ let q = w.quote(); verifier.verify_quote(q); {m} {b} {r} {extra} Ok(()) }}"
-        )
-    }
-
-    const M: &str = "if !a.verify_measurement(t) { return Err(E); }";
-    const B: &str = "if a.backend != k { return Err(E); }";
-    const R: &str = "if !a.verify_report_data(d) { return Err(E); }";
-
     #[test]
-    fn real_guards_pass() {
-        assert!(judge_file(&tee_src(M, B, R, ""), TEE_ONLY).is_empty());
-    }
-
-    #[test]
-    fn inverted_guards_fail() {
-        let inv_m = "if a.verify_measurement(t) { return Err(E); }";
-        assert!(!judge_file(&tee_src(inv_m, B, R, ""), TEE_ONLY).is_empty());
-        let inv_b = "if a.backend == k { return Err(E); }";
-        assert!(!judge_file(&tee_src(M, inv_b, R, ""), TEE_ONLY).is_empty());
+    fn enclave_names_are_found() {
+        for name in [
+            "Tee",
+            "TeeQuoter",
+            "TeeAttestation",
+            "tee",
+            "kq_wallet_tee_shortcut",
+            "tee_attestation",
+        ] {
+            assert!(names_a_tee(name), "{name} names an enclave");
+        }
     }
 
     #[test]
-    fn later_decoy_if_does_not_overwrite_a_guard() {
-        let decoy = "if a.backend_name.is_empty() { log(); }";
-        assert!(judge_file(&tee_src(M, B, R, decoy), TEE_ONLY).is_empty());
+    fn words_that_only_contain_the_letters_are_clean() {
+        for name in [
+            "Teeth",
+            "guarantee",
+            "steeped_teapot",
+            "Committee",
+            "committee_root",
+        ] {
+            assert!(!names_a_tee(name), "{name} is not an enclave");
+        }
+        assert!(judge_file(NOT_A_TEE, TEE_ONLY).is_empty());
     }
 
     #[test]
-    fn return_ok_of_error_type_is_not_a_refusal() {
-        let m = "if !a.verify_measurement(t) { return Ok(Error::X); }";
-        assert!(!judge_file(&tee_src(m, B, R, ""), TEE_ONLY).is_empty());
+    fn a_tee_item_anywhere_in_the_file_is_refused() {
+        assert!(!judge_file(TEE_TRAIT, TEE_ONLY).is_empty());
+        assert!(!judge_file(TEE_FN, TEE_ONLY).is_empty());
+        assert!(!judge_file(TEE_MOD, TEE_ONLY).is_empty());
     }
 
     const GOV_ONLY: Checks = Checks {
@@ -1119,13 +949,5 @@ mod tests {
     fn gov_weak_condition_is_sticky() {
         let both = "if d == evidence_hash { return true; } if d != evidence_hash { return true; }";
         assert!(!judge_file(&gov_src(both), GOV_ONLY).is_empty());
-    }
-
-    #[test]
-    fn loop_and_nested_method_are_not_direct() {
-        let w = "if !a.verify_measurement(t) { while false { return Err(E); } }";
-        assert!(!judge_file(&tee_src(w, B, R, ""), TEE_ONLY).is_empty());
-        let f = "if !a.verify_measurement(t) { for _ in x { return Err(E); } }";
-        assert!(!judge_file(&tee_src(f, B, R, ""), TEE_ONLY).is_empty());
     }
 }

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "NIPoPoW succinct proof-of-work finality verification adapter for Budlum (Universal Settlement Layer)"
+description = "NIPoPoW succinct proof-of-work finality verification adapter for Budlum (consensus of consensuses)"
 repository = "https://github.com/budlum-xyz/budlum"
 
 [dependencies]

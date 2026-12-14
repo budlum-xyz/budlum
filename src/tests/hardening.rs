@@ -183,7 +183,7 @@ mod hardening_tests {
             stake: 1000,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         };
         // Missing proof/key is rejected; production snapshot construction uses
         // The same fail-closed result and has no genesis bypass.
@@ -198,7 +198,7 @@ mod hardening_tests {
             stake: 1000,
             bls_public_key: vec![0u8; 96], // an arbitrary G2 point, most likely invalid
             pop_signature: vec![0u8; 48],
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         };
         // A forged key or signature also has to return false from verify_pop;
         // the production filter drops it from the snapshot - rogue-key

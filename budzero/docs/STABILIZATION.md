@@ -131,7 +131,7 @@ locked.
 
 | | value | from where |
 |---|---|---|
-| R_F (full rounds) | 8 | 4 head + 4 tail, with the +2 margin of the Poseidon2 paper |
+| R_F (full rounds) | 8 | 4 head + 4 tail, with the +2 full-round security margin |
 | R_P (partial rounds) | 22 | interpolation bound + 7.5% margin (below) |
 | alpha (S-box) | 7 | `gcd(7, P-1) = 1`, verified by test |
 | total rounds | 30 | `POSEIDON_RC_FULL` |

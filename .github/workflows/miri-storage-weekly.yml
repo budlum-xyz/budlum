@@ -16,7 +16,7 @@ on:
 #
 # The same run then showed why name-filtering alone cannot finish this job:
 # with that test excluded, shard 0/32 died one test later, on
-# `storage::bud3::registry::tests::paid_view_receipts_cap_per_payer_and_reap_stale_entries`
+# `bud::registry::tests::paid_view_receipts_cap_per_payer_and_reap_stale_entries`
 # - `unsupported operation: can't call foreign function
 # ZSTD_createCCtx` through `zstd-safe`. The storage modules reach the
 # compression and key-generation crates, so "a storage test that is pure
@@ -83,7 +83,10 @@ jobs:
             2>&1 | tee /tmp/miri-storage-list.txt
           mapfile -t tests < <(sed -n 's/: test$//p' /tmp/miri-storage-list.txt)
           total_listed=${#tests[@]}
-          if [ "$total_listed" -lt 100 ]; then
+          # The floor is one test per shard: the storage filter lists 62 tests
+          # since the retired storage shapes were removed (2026-12-13), under
+          # the old floor of 100, so every shard refused to start.
+          if [ "$total_listed" -lt "$shards" ]; then
             echo "::error::Miri storage test enumeration found only $total_listed tests; refusing to call a shard complete."
             exit 1
           fi
@@ -95,8 +98,6 @@ jobs:
           # retry of tests Miri cannot execute.
           ffi_skip=(
             startup_loads_consensus_state_from_storage
-            test_storage_maintenance_fail_closed_regression
-            storage_economics_state_persists_across_restart
             test_durable_commit_batch_and_recovery
             a_commit_without_bridge_state_carries_the_live_snapshot_forward
             corrupt_height_markers_are_reported_not_read_as_zero
@@ -109,13 +110,8 @@ jobs:
             removing_the_fallback_does_not_make_bincode_strict
             a_corrupt_schema_version_refuses_to_boot
             test_chaos_settlement_state_survives_storage_reload
-            multi_consensus_settlement_state_round_trips_through_storage
-            storage_reload_skips_malformed_consensus_domains
-            storage_reload_skips_commitments_for_unknown_or_mismatched_domains
             storage_reload_skips_global_headers_with_broken_hash_chain
             bridge_state_roots_round_trip_through_storage_after_lock
-            a_failed_persist_propagates_out_of_the_accounting_paths
-            storage_registry_row_needs_its_version_tag
             get_content_refuses_a_row_that_no_longer_hashes_to_its_key
             snapshot_is_refused_while_a_commit_is_in_flight
             corrupt_tx_index_row_is_an_error_not_a_miss
@@ -130,25 +126,12 @@ jobs:
             load_chain_reports_a_missing_indexed_parent
             a_newer_schema_version_refuses_to_open
             with_storage_refuses_unreadable_accounts
-            nft_burn_prunes_matching_storage_manifest_on_produce
-            a_storage_registry_row_from_before_the_tag_still_loads
             pruning_witnesses_keeps_the_block_hash_and_happens_once
-            qc_blob_binary_storage_and_legacy_bincode_are_readable
-            qc_blob_storage_rejects_corruption_and_cross_height_rows
-            # Not a storage state machine: it builds a chain actor and an RPC
-            # handle, and the first thing that handle does is generate an EC
-            # key through `aws-lc-rs` FFI. Miri says so in as many words -
-            # `unsupported operation: can't call foreign function
-            # aws_lc_0_46_0_EVP_PKEY_CTX_new_id on OS linux` - and "does not
-            # indicate a bug in the program". It was missing from this list
-            # while sitting in the `rpc::tests` name space, so it matched the
-            # `storage` enumeration filter, was handed to whichever shard its
-            # stride landed on, and took that shard down with it: the weekly
-            # sweep has never once completed (18 runs, 0 verdicts).
-            test_storage_economics_rpc_reports_chain_actor_state
+            ldf_certificate_storage_round_trips_and_refuses_another_height
+            # Reach `zstd-safe` (`ZSTD_createCCtx`), which Miri cannot call.
             paid_view_receipts_cap_per_payer_and_reap_stale_entries
-            corrupted_local_bytes_are_refused
-            honest_local_bytes_are_returned
+            bud_storage_get_content_blocks_paid_view_receipt_replay
+            bud_storage_get_placement_and_fetch_bundle_follow_replace_redirect
             # RPC server tests construct TLS/rcgen fixtures via C `aws-lc-sys`
             # (`EVP_PKEY_CTX_new_id`), libp2p node tests invoke OS socket FFI,
             # and codec vector harnesses call C `zstd-sys` (`ZSTD_createCStream`);
@@ -157,8 +140,8 @@ jobs:
             rpc::tests::
             network::node::
             test_bns_full_resolve_with_storage
-            bud3_context_codec_vectors
-            bud3_every_format_round_trips_and_two_paths_are_identical
+            bud_context_codec_vectors
+            bud_every_format_round_trips_and_two_paths_are_identical
           )
 
           # Filter FFI-bound entries FIRST and shard across the surviving pure-Rust
@@ -180,7 +163,7 @@ jobs:
             fi
           done
           total_pure=${#pure_tests[@]}
-          if [ "$total_pure" -lt 64 ]; then
+          if [ "$total_pure" -lt "$shards" ]; then
             echo "::error::Only $total_pure pure storage tests survived FFI filtering (from $total_listed listed)."
             exit 1
           fi

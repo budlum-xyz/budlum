@@ -6,7 +6,7 @@
 
 - **Maturity:** implemented in `src/bns/` (`registry.rs`: `BnsRegistry`,
   `BNS_PRIMARY_SELLERS`; `types.rs`: `NameRecord`, `BnsError`, `BnsResolved`;
-  `bud3.rs`: `Bud3BnsResolver`, `Bud3NameBinding`) and `MarketplaceRegistry`
+  `bud.rs`: `BudBnsResolver`, `BudNameBinding`) and `MarketplaceRegistry`
   (`NameOffer`, `OfferKind`, `CreateNameOffer`).
 - **Completed items:**
   - **B1 (`.bud` suffix and label bounds):** every registrable name must consist
@@ -71,20 +71,20 @@
     header amount/recipient and unlocked spendable fee balance, and exposes
     `bud_bnsListSubdomains`, `bud_bnsPrepareRemoveSubdomain`, and
     `bud bns {set-subdomain,remove-subdomain,list-subdomains}`.
-  - **B7 (native B.U.D. 3.0 `ContentRef` binding in consensus):** the name
+  - **B7 (native B.U.D. `ContentRef` binding in consensus):** the name
     record carries one content field, `NameRecord::content`
     (`Option<ContentRef>`). `BnsSetContent` (wire tag `6`) carries
     `(name, Option<ContentRef>)`, validates object existence, `ContentId`
     parity and the NFT bond of sealed content against
-    `AccountState::bud3_registry`, and `transfer` clears the field.
-    `Bud3BnsResolver` holds no table of its own: it reads the record out of
-    chain state, and the `Bud3NameBinding` digest
-    (`BDLM_BUD3_BNS_BINDING_V2`, over name, owner and reference) is what the
+    `AccountState::bud`, and `transfer` clears the field.
+    `BudBnsResolver` holds no table of its own: it reads the record out of
+    chain state, and the `BudNameBinding` digest
+    (`BDLM_BUD_BNS_BINDING_V1`, over name, owner and reference) is what the
     name leaf commits to. `bud_bnsResolveContent` answers
     `{name, content, bytes, view_error}` through
-    `Bud3BnsResolver::resolve_via_bud3_view`; `bud_bnsPrepareSetContent`
+    `BudBnsResolver::resolve_via_bud_view`; `bud_bnsPrepareSetContent`
     builds the template; the CLI is `bud bns {set-content,get-content}`. Wire
-    tag `78` (`BnsSetBud3Content`) is retired and its decoder refuses it.
+    tag `78` (`BnsSetBudContent`) is retired and its decoder refuses it.
   - **B8 (grace-period owner rescue, lifecycle status, and owner enumeration):**
     exports `GRACE_PERIOD = 3_000` in `src/registry/params.rs` and `NameStatus`
     (`Active`, `Grace`, `Expired`), allows the current owner to rescue a name in
@@ -124,7 +124,7 @@
     builders/readers in `crates/wallet-core/src/rpc.rs`.
   - **B11 (identity profile and SocialFi `.bud` integration):**
     enforces canonical `.bud` validation on identity profiles, binds V3 text and
-    social records (`IdentitySocialSummary`), B.U.D. 3.0 `ContentRef`, and
+    social records (`IdentitySocialSummary`), B.U.D. `ContentRef`, and
     per-name `BnsStateProof` Merkle verification into
     `build_identity_profile_verified`, discloses node-asserted reverse-resolved
     `primary_name` with an explicit `EvidenceStatus::Unverified` card because
@@ -133,7 +133,7 @@
   - **B12 (complete `bud bns` CLI and static site publishing):**
     completes `bud bns` with `resolve [--verify-proof]`, `info`, `offers`,
     `get-offer`, and `publish-site` (packaging single files or static site
-    directories into B.U.D. 3.0 via `StorageTxV3::RegisterObject` +
+    directories into B.U.D. via `BudTx::RegisterObject` +
     `BnsSetContent` + `BnsSetRecords`), and upgrades `bud tx send --to` to
     verify `.bud` recipient Merkle proofs client-side.
 
@@ -167,7 +167,7 @@
 
   - **Content existence at the consensus door:** `BnsSetContent` is refused
     with `bns_content_unknown` unless the reference names an object the
-    B.U.D. 3.0 registry holds under the same content id. Sealed content
+    B.U.D. registry holds under the same content id. Sealed content
     needs an NFT, and an NFT the reference names has to be bound to that
     object. Share confirmation is not required: `bud bns publish-site`
     registers and names a site in one block.
@@ -238,7 +238,7 @@ root does not say.
   key. `bns_absence_proof_cannot_hide_a_live_name` covers each forgery.
 - **Extras ship their pre-image.** `BnsMerkleBranch::extras` is the
   `BnsBranchExtras` the `extras_digest` commits to: address, both
-  domain ids, storage root height, the B.U.D. 3.0 reference, subdomains and
+  domain ids, storage root height, the B.U.D. reference, subdomains and
   records. `verify_state_proof` recomputes the digest from it and refuses the
   branch on any mismatch, and refuses a top-level `address` that contradicts
   it. `evaluate_bns_evidence` marks a profile Verified only when a verified
@@ -307,12 +307,12 @@ Marketplace primary and resale settlement for `<label>.bud` names (3..=32 label
 length), label-based renewal cost tiering (3-char labels pay 100x, 4..=6 pay
 10x, 7..=32 pay 1x), governance-controlled primary sellers, expiration and
 grace-period protection, renewal and transfer transaction doors, owner-only
-subdomains, full resolve through storage, B.U.D. 3.0 content binding, and RPC
+subdomains, full resolve through storage, B.U.D. content binding, and RPC
 `bud_bns*` read and prepare validation.
 
 ## Test suite
 
-- Covered in `src/bns/registry.rs`, `src/bns/types.rs`, `src/bns/bud3.rs`,
+- Covered in `src/bns/registry.rs`, `src/bns/types.rs`, `src/bns/bud.rs`,
   `src/rpc/tests.rs`, `src/bin/bud.rs`, `src/tests/bns.rs` (2), and
   `src/tests/bns_expanded.rs` (21).
 - Runs inside the core lib suite (`cargo test --lib`). The CI gates are

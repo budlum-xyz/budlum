@@ -107,6 +107,47 @@ fn read_aggregator_seed(path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, Stri
     Ok(seed)
 }
 
+/// The aggregator's LMS key: the seed of `path`, at the height of the network
+/// (`H20` on the test network, `H10` on a development network), resumed at
+/// the leaf counter kept in `<path>.next_leaf`. Every signature first writes
+/// the new counter there, so a restart never signs a leaf twice.
+fn load_aggregator_key(
+    path: &str,
+    network: budlum_core::core::chain_config::Network,
+) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
+    use budlum_bpqs::lms::LmsHeight;
+    use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    let seed = read_aggregator_seed(path)?;
+    let height = if network == budlum_core::core::chain_config::Network::Devnet {
+        LmsHeight::H10
+    } else {
+        NETWORK_HEIGHT
+    };
+    let journal_path = format!("{path}.next_leaf");
+    let next_leaf = match std::fs::read_to_string(&journal_path) {
+        Ok(text) => text
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("aggregator leaf journal {journal_path} is malformed: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            return Err(format!(
+                "cannot read aggregator leaf journal {journal_path}: {e}"
+            ))
+        }
+    };
+    let journal = move |next: u32| -> Result<(), String> {
+        use std::io::Write;
+        let tmp = format!("{journal_path}.tmp");
+        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(next.to_string().as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &journal_path).map_err(|e| e.to_string())
+    };
+    Ok(AggregatorKey::resume(&seed, height, next_leaf).with_journal(Box::new(journal)))
+}
+
 /// Claims `path` for a new secret key file. It fails when the path already exists, so key
 /// generation never overwrites an operator key. The file is created with mode 0600.
 fn claim_new_key_file(path: &str) -> std::io::Result<()> {
@@ -497,20 +538,21 @@ async fn async_main() {
             timestamp: network_defaults.timestamp,
             bud_tokenomics: network_defaults.bud_tokenomics,
             tokenomics_addresses: network_defaults.tokenomics_addresses,
-            // Record which PQ backend produced this file, so a node built with
-            // the other one refuses the chain at startup instead of joining it
-            // and rejecting every peer's validator registration.
-            pq_scheme: network_defaults.pq_scheme.clone(),
             bootstrap_domains: network_defaults.bootstrap_domains.clone(),
             poa_authorities: Vec::new(),
-            anchor_ledger: network_defaults.anchor_ledger.clone(),
             // The generated file states the flag instead of inheriting it from
             // the template, so what the chain pays is readable in the file it
             // was launched from (testnet item 8).
             reward_pool: network_defaults.reward_pool,
             aggregation: network_defaults.aggregation,
+            ldf: Some(network_defaults.ldf_params()),
+            // The B.U.D. parameters are written out so the file states the
+            // windows, fees and placement bounds the chain starts with.
+            bud: Some(network_defaults.bud_params()),
             bns_primary_sellers: network_defaults.bns_primary_sellers,
             bns_reserved_labels: network_defaults.bns_reserved_labels,
+            uel_storage_deposit_attos_per_byte: network_defaults.uel_storage_deposit_attos_per_byte,
+            work_lane: network_defaults.work_lane,
         };
 
         let data = match serde_json::to_string_pretty(&genesis_config) {
@@ -612,6 +654,16 @@ async fn async_main() {
     }
 
     let mut config = NodeConfig::parse();
+    if config.print_openrpc {
+        match budlum_core::rpc::openrpc::document_text() {
+            Ok(text) => print!("{text}"),
+            Err(e) => {
+                eprintln!("the OpenRPC document does not encode: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     config.load_with_file();
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
@@ -878,21 +930,9 @@ async fn async_main() {
                 );
                 std::process::exit(1);
             };
-            // the PKCS#11 3.2 standard mechanism is the first path; a
-            // vendor PQ mechanism is accepted only for a token without 3.2.
-            let pq_raw = match (
-                config.pkcs11_pq_key_label.as_deref(),
-                config.pkcs11_pq_mechanism.as_deref(),
-            ) {
-                (Some(_), _) => None,
-                (None, Some(raw)) => Some(raw),
-                (None, None) => {
-                    eprintln!(
-                        "CRITICAL: mainnet validators require a PKCS#11 3.2 PQ key label or an explicit vendor-native PQ mechanism id"
-                    );
-                    std::process::exit(1);
-                }
-            };
+            // No PQ mechanism is asked for: the validator's post-quantum
+            // signature is its lane A (BPQS) attestation, which no token
+            // mechanism serves.
             // Parse and floor-check, then ask the vendor policy.
             //
             // `validate_vendor_mechanism_id` only proves the string is a
@@ -902,10 +942,7 @@ async fn async_main() {
             // false`, and one outside the vendor's own documented range,
             // which `validate_mechanism_id` refuses for YubiHSM2 above
             // `0x8000_FFFF`. Both checks existed; neither had a caller.
-            let mut mechanisms = vec![("BLS", bls_raw)];
-            if let Some(pq_raw) = pq_raw {
-                mechanisms.push(("PQ", pq_raw));
-            }
+            let mechanisms = [("BLS", bls_raw)];
             let known = budlum_core::crypto::pkcs11::yubihsm2_default_capabilities();
             for (which, raw) in mechanisms {
                 let id =
@@ -959,12 +996,8 @@ async fn async_main() {
             config.pkcs11_bls_public_key.as_deref(),
             "pkcs11-bls-public-key",
         );
-        let expected_pq_key = decode_expected(
-            config.pkcs11_pq_public_key.as_deref(),
-            "pkcs11-pq-public-key",
-        );
         match signer_result.map(|s| {
-            let s = match s.with_expected_consensus_public_keys(expected_bls_key, expected_pq_key) {
+            let s = match s.with_expected_bls_public_key(expected_bls_key) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("CRITICAL: consensus public key cross-check failed: {e}");
@@ -985,20 +1018,7 @@ async fn async_main() {
                 },
                 None => s,
             };
-            let signer = s.with_vendor_mechanisms(
-                config.pkcs11_bls_mechanism.clone(),
-                config.pkcs11_pq_mechanism.clone(),
-            );
-            let signer = match config.pkcs11_pq_key_label.as_deref() {
-                Some(label) => match signer.with_standard_pq_key(label) {
-                    Ok(signer) => signer,
-                    Err(e) => {
-                        eprintln!("CRITICAL: PKCS#11 3.2 PQ key `{label}`: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                None => signer,
-            };
+            let signer = s.with_vendor_mechanism(config.pkcs11_bls_mechanism.clone());
             // The binding challenge must run under the strict policy, not
             // before it: otherwise a software fallback can pass the probe.
             let signer = if strict_vendor_native {
@@ -1010,14 +1030,6 @@ async fn async_main() {
                 eprintln!("CRITICAL: HSM consensus key binding test failed: {e}");
                 std::process::exit(1);
             }
-            if strict_vendor_native {
-                use budlum_core::crypto::mainnet_policy::check_mainnet_validator_pq_hsm_policy;
-                let pq_key = signer.pq_public_key();
-                if let Err(e) = check_mainnet_validator_pq_hsm_policy(pq_key.as_deref(), true) {
-                    eprintln!("CRITICAL: mainnet validator key policy: {e}");
-                    std::process::exit(1);
-                }
-            }
             signer
         }) {
             Ok(signer) => {
@@ -1026,15 +1038,15 @@ async fn async_main() {
                     let caps = signer.vendor_capabilities();
                     if !caps.vendor_native_signing_configured() {
                         eprintln!(
-                            "CRITICAL: mainnet validators require vendor-native PKCS#11 BLS and PQ signing; software fallback is forbidden"
+                            "CRITICAL: mainnet validators require vendor-native PKCS#11 BLS signing; software fallback is forbidden"
                         );
                         std::process::exit(1);
                     }
                 }
-                // In strict mainnet mode BLS/PQ secrets must be
-                // Non-extractable vendor-native objects. `has_bls_key` and
-                // `has_pq_key` intentionally report only software fallback
-                // Material, so using them as an admission check would reject
+                // In strict mainnet mode the BLS secret must be a
+                // non-extractable vendor-native object. `has_bls_key`
+                // intentionally reports only software fallback
+                // material, so using them as an admission check would reject
                 // The secure configuration we just required above. The
                 // Vendor-capability gate is the sole mainnet admission check.
                 println!("PKCS#11 HSM initialized (slot: {slot_id})");
@@ -1063,15 +1075,15 @@ async fn async_main() {
         }
         ConsensusType::PoS => {
             println!("PoS mode - min stake: {}", config.min_stake);
-            // mainnet elects leaders with the Filiz Chain, which needs
+            // mainnet elects leaders with the HCLE Chain, which needs
             // no VRF key in the HSM. A mainnet validator must hold its chain.
             if mainnet_signs_consensus
-                && !std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
+                && !std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                     .is_ok_and(|path| !path.is_empty())
             {
                 eprintln!(
-                    "CRITICAL: a mainnet PoS validator elects itself with a Filiz Chain; set {} to its seed file",
-                    budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV
+                    "CRITICAL: a mainnet PoS validator elects itself with a HCLE Chain; set {} to its seed file",
+                    budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV
                 );
                 std::process::exit(1);
             }
@@ -1080,16 +1092,28 @@ async fn async_main() {
                 epoch_length: network_params.epoch_len,
             };
             // Mainnet forbids disk-backed ValidatorKeys
-            // (BLS + Dilithium secrets stay plaintext on disk today).
+            // (the BLS secret and the lane seed stay plaintext on disk today).
             let keys = if config.network == budlum_core::core::chain_config::Network::Mainnet {
                 if config.validator_key_file.is_some() {
                     eprintln!(
-                        "CRITICAL: refusing to load ValidatorKeys from disk on mainnet (BLS/PQ plaintext)"
+                        "CRITICAL: refusing to load ValidatorKeys from disk on mainnet (BLS and lane seed plaintext)"
                     );
                     std::process::exit(1);
                 }
                 None
             } else if let Some(ref path) = config.validator_key_file {
+                // The testnet keeps a validator key in one sealed key file
+                // (`bud validator init` without `--plaintext`); an unsealed
+                // file is a devnet file.
+                if config.network == budlum_core::core::chain_config::Network::Testnet
+                    && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(path))
+                {
+                    eprintln!(
+                        "CRITICAL: --validator-key-file {path} is not sealed; the testnet takes only a sealed key file (bud validator init with {})",
+                        budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
+                    );
+                    std::process::exit(1);
+                }
                 match budlum_core::crypto::primitives::ValidatorKeys::load(path) {
                     Ok(k) => Some(k),
                     Err(e) => {
@@ -1112,42 +1136,103 @@ async fn async_main() {
             } else {
                 None
             };
-            // Filiz Chain: the seed comes from the file the
-            // environment names, never from the config or a log.
-            let filiz_chain = std::env::var(budlum_core::consensus::filiz::FILIZ_SEED_FILE_ENV)
-                .ok()
-                .filter(|path| !path.is_empty())
-                .and_then(|path| {
-                    let address = hsm_signer
-                        .as_ref()
-                        .map(|signer| signer.address())
-                        .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
-                        .0;
-                    let built =
-                        budlum_core::consensus::filiz::read_seed_file(std::path::Path::new(&path))
-                            .and_then(|seed| {
-                                budlum_core::consensus::filiz::chain_for_network(
-                                    address,
-                                    seed,
-                                    config.network.chain_id().0,
-                                )
-                                .map_err(|e| format!("{e:?}"))
-                            });
-                    match built {
-                        Ok(chain) => Some(chain),
-                        Err(e) => {
-                            eprintln!("Filiz Chain not loaded: {e}");
-                            None
+            // HCLE Chain: the seed comes from the file the environment
+            // names, else from the key file; never from the config or a log.
+            let hcle_chain =
+                std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .and_then(|path| {
+                        let address = hsm_signer
+                            .as_ref()
+                            .map(|signer| signer.address())
+                            .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
+                            .0;
+                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                            std::path::Path::new(&path),
+                        )
+                        .and_then(|seed| {
+                            budlum_core::consensus::hash_chain_election::chain_for_network(
+                                address,
+                                seed,
+                                config.network.chain_id().0,
+                            )
+                            .map_err(|e| format!("{e:?}"))
+                        });
+                        match built {
+                            Ok(chain) => Some(chain),
+                            Err(e) => {
+                                eprintln!("HCLE Chain not loaded: {e}");
+                                None
+                            }
                         }
-                    }
-                });
+                    })
+                    // Without a seed file the chain comes from the key file's
+                    // lane seed: the one the consensus-key registration names.
+                    .or_else(|| {
+                        keys.as_ref()
+                            .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
+                    });
+            // The lane A signer is derived before the node starts, on its
+            // own thread beside the work-lane key load: a production-row
+            // tree takes seconds, and a node that met that cost at its
+            // first checkpoint did so holding the chain, with every other
+            // task of the node waiting on it.
+            let lane_a_chain_id = config.network.chain_id().0;
+            let lane_a_derivation = keys.clone().map(|k| {
+                tracing::info!("Deriving the lane A signer before the node starts");
+                std::thread::spawn(move || k.lane_signer(lane_a_chain_id))
+            });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            Arc::new(match filiz_chain {
-                Some(chain) => engine.with_filiz_chain(chain),
+            let engine = match hcle_chain {
+                Some(chain) => engine.with_hcle_chain(chain),
+                None => engine,
+            };
+            // Work-lane key: a node that is also a lane B member locks and
+            // attests with it. The file is named by the environment only.
+            let work_key_file =
+                std::env::var(budlum_core::consensus::ldf::work_key::WORK_LANE_KEY_FILE_ENV)
+                    .ok()
+                    .filter(|path| !path.is_empty());
+            let engine = match work_key_file {
+                Some(path) => {
+                    if config.network == budlum_core::core::chain_config::Network::Testnet
+                        && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(
+                            &path,
+                        ))
+                    {
+                        eprintln!(
+                            "CRITICAL: the work-lane key file {path} is not sealed; the testnet takes only a sealed key file (bud work init with {})",
+                            budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
+                        );
+                        std::process::exit(1);
+                    }
+                    match budlum_core::consensus::ldf::work_key::load(std::path::Path::new(&path)) {
+                        Ok(key) => engine.with_work_lane_key(key),
+                        Err(e) => {
+                            eprintln!("CRITICAL: work-lane key not loaded: {e}; refusing to start");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                None => engine,
+            };
+            // A key set without a lane seed has no lane A signer: the node
+            // then signs no lane A share, as before.
+            Arc::new(match lane_a_derivation.map(std::thread::JoinHandle::join) {
+                Some(Ok(Ok(signer))) => engine.with_lane_a_signer(signer),
+                Some(Ok(Err(e))) => {
+                    tracing::warn!("No lane A signer derived at start-up: {e}");
+                    engine
+                }
+                Some(Err(_)) => {
+                    tracing::warn!("The lane A derivation thread panicked");
+                    engine
+                }
                 None => engine,
             })
         }
@@ -1167,25 +1252,13 @@ async fn async_main() {
                     signer,
                 ))
             } else {
-                let engine = PoAEngine::new(
+                Arc::new(PoAEngine::new(
                     PoAConfig {
                         validators_file: Some(config.validators_file.clone()),
                         ..Default::default()
                     },
                     poa_keypair,
-                );
-                // A validator key set with its ML-DSA-65 key signs composite
-                // blocks; a bare key pair keeps the Ed25519 form.
-                let composite = config
-                    .validator_key_file
-                    .as_ref()
-                    .and_then(|path| ValidatorKeys::load(path).ok())
-                    .filter(|keys| keys.pq_key.is_some())
-                    .and_then(|keys| keys.composite_keypair().ok());
-                Arc::new(match composite {
-                    Some(keypair) => engine.with_composite_key(keypair),
-                    None => engine,
-                })
+                ))
             }
         }
     };
@@ -1305,110 +1378,6 @@ async fn async_main() {
     )
     .with_metrics(metrics.clone())
     .with_sharding(sharding_config);
-
-    // PQ anchor emission: off unless the node says otherwise.
-    match config.anchor.mode.as_deref().unwrap_or("off") {
-        "off" => {}
-        "devnet" => {
-            let log_path = std::path::PathBuf::from(
-                config
-                    .anchor
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let emission = budlum_core::settlement::AnchorEmission::devnet(chain_id, log_path)
-                .unwrap_or_else(|e| {
-                    eprintln!("CRITICAL: anchor devnet mode: {e}");
-                    std::process::exit(1);
-                });
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                eprintln!("CRITICAL: anchor emission: {e}");
-                std::process::exit(1);
-            }
-            tracing::warn!("PQ anchor emission runs with public development keys (devnet)");
-        }
-        "production" => {
-            let fail = |what: &str| -> ! {
-                eprintln!("CRITICAL: anchor production mode: {what}");
-                std::process::exit(1);
-            };
-            let section = &config.anchor;
-            let Some(ledger) = blockchain.genesis_anchor_ledger().cloned() else {
-                fail("the genesis file carries no anchor_ledger");
-            };
-            let Some(pkcs11) = section.pkcs11.as_ref() else {
-                fail("[anchor.pkcs11] is required (HSM keys only)");
-            };
-            let (Some(module_path), Some(slot_id), Some(pin_env), Some(seal_label)) = (
-                pkcs11.module_path.as_deref(),
-                pkcs11.slot_id,
-                pkcs11.token_pin_env.as_deref(),
-                pkcs11.seal_key_label.as_deref(),
-            ) else {
-                fail(
-                    "[anchor.pkcs11] needs module_path, slot_id, token_pin_env and seal_key_label",
-                );
-            };
-            if budlum_core::crypto::mainnet_policy::is_software_token_path(module_path) {
-                fail("a software token is not allowed for anchor keys");
-            }
-            // The anchor keys are the chain's post-quantum root of trust, and
-            // vendor labels plus a name denylist cannot establish that the
-            // module holding them is hardware. The release pins the module's
-            // bytes; anything else is unknown, and unknown is refused.
-            if !budlum_core::crypto::mainnet_policy::is_sanctioned_module_path(module_path) {
-                fail("anchor keys require a PKCS#11 module the release sanctions");
-            }
-            let anchor_keys: Vec<(u8, String)> = pkcs11
-                .anchor_keys
-                .iter()
-                .flatten()
-                .map(|k| (k.slot, k.label.clone()))
-                .collect();
-            let read_json = |path: Option<&str>, what: &str| -> String {
-                let Some(path) = path else {
-                    fail(&format!("{what} is not configured"));
-                };
-                std::fs::read_to_string(path)
-                    .unwrap_or_else(|e| fail(&format!("cannot read {what} {path}: {e}")))
-            };
-            let ceremony: budlum_core::settlement::CeremonyRecord = serde_json::from_str(
-                &read_json(section.ceremony_file.as_deref(), "ceremony_file"),
-            )
-            .unwrap_or_else(|e| fail(&format!("ceremony file is not a ceremony record: {e}")));
-            let cold: budlum_core::settlement::ColdWalletState = serde_json::from_str(&read_json(
-                section.cold_committee_file.as_deref(),
-                "cold_committee_file",
-            ))
-            .unwrap_or_else(|e| fail(&format!("cold committee file is not a wallet state: {e}")));
-            let log_path = std::path::PathBuf::from(
-                section
-                    .log_path
-                    .clone()
-                    .unwrap_or_else(|| "./data/anchors.jsonl".to_string()),
-            );
-            let custody = budlum_core::settlement::anchor_production::HsmCustody {
-                module_path,
-                slot_id,
-                token_pin_env: pin_env,
-                anchor_keys: &anchor_keys,
-                seal_key_label: seal_label,
-            };
-            let emission = budlum_core::settlement::anchor_production::production_emission(
-                log_path, ledger, &custody, &ceremony, &cold, None,
-            )
-            .unwrap_or_else(|e| fail(&e.to_string()));
-            if let Err(e) = blockchain.configure_anchor_emission(emission) {
-                fail(&e);
-            }
-            tracing::info!("PQ anchor emission runs in production mode (HSM keys)");
-        }
-        other => {
-            eprintln!("CRITICAL: anchor mode `{other}` is not available in this build");
-            std::process::exit(1);
-        }
-    }
 
     if let Some((backup_storage, backup_dir, backup_interval, retention_count)) = backup_schedule {
         tokio::spawn(async move {
@@ -1652,62 +1621,6 @@ async fn async_main() {
         config.p2p_identity_file.as_deref(),
     );
 
-    // B.U.D. Storage Node Initialization (Monolithic Architecture)
-    type StorageParts = (
-        Option<Arc<bud_node::BudBitswap>>,
-        Option<bud_node::ShardingConfig>,
-        Option<Arc<dyn bud_node::ContentStore>>,
-    );
-    let (storage_node, sharding_config, content_metrics_store): StorageParts =
-        if config.storage_enabled {
-            // Content bytes are node-local service state, not consensus state, but
-            // losing them on restart strands the manifests and active deals that
-            // the chain still advertises. Keep the store beside the chain DB and
-            // fail closed if it cannot be opened; silently falling back to memory
-            // would turn a restart into data loss again.
-            let content_path = std::path::Path::new(&config.db_path).with_extension("content");
-            let store = Arc::new(
-                bud_node::FileContentStore::with_default_capacity_at(&content_path).unwrap_or_else(
-                    |error| {
-                        eprintln!(
-                            "Error: could not open persistent B.U.D. content store at {}: {error}",
-                            content_path.display()
-                        );
-                        std::process::exit(1);
-                    },
-                ),
-            );
-            let bitswap = Arc::new(bud_node::BudBitswap::new(store.clone()));
-
-            let mut s_config = if config.mobile_mode {
-                bud_node::ShardingConfig::mobile_default()
-            } else {
-                bud_node::ShardingConfig::default()
-            };
-
-            s_config.replication_factor = config.storage_replication_factor;
-            s_config.mandatory = config.storage_mandatory_sharding;
-
-            (Some(bitswap), Some(s_config), Some(store))
-        } else {
-            (None, None, None)
-        };
-
-    if let Some(store) = content_metrics_store {
-        let metrics = metrics.clone();
-        tokio::spawn(async move {
-            loop {
-                metrics
-                    .content_store_chunks
-                    .set(i64::try_from(store.len()).unwrap_or(i64::MAX));
-                metrics
-                    .content_store_bytes
-                    .set(i64::try_from(store.bytes()).unwrap_or(i64::MAX));
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            }
-        });
-    }
-
     let sentry_policy = config.sentry_policy().unwrap_or_else(|e| {
         eprintln!("CRITICAL SECURITY FAILURE: {e}");
         std::process::exit(1);
@@ -1721,8 +1634,7 @@ async fn async_main() {
         chain.clone(),
         identity_key,
         mdns_enabled,
-        storage_node,
-        sharding_config,
+        config.mobile_mode,
     )
     .unwrap_or_else(|e| {
         eprintln!("Error: could not build the P2P node: {e}");
@@ -1992,6 +1904,18 @@ async fn async_main() {
                 }
             }
         };
+        // Event hook: signed notifications of one feed pushed to a backend.
+        match budlum_core::rpc::event_hooks::EventHook::from_env() {
+            Ok(Some(hook)) => {
+                println!("   Event hook: {hook:?}");
+                tokio::spawn(hook.run(chain.clone(), RpcServer::block_json));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("ERROR: event hook: {e}");
+                std::process::exit(1);
+            }
+        }
         let mut pub_server = RpcServer::with_security_and_mode(
             chain.clone(),
             node.get_client(),
@@ -2287,16 +2211,12 @@ async fn async_main() {
     // for the derived aggregator address. No zeroed or fallback seed is ever
     // synthesized here.
     if let Some(ref agg_key_path) = config.aggregator_key_file {
-        let seed = read_aggregator_seed(agg_key_path).unwrap_or_else(|e| {
+        let key = load_aggregator_key(agg_key_path, config.network).unwrap_or_else(|e| {
             eprintln!("CRITICAL: {e}");
             std::process::exit(1);
         });
-        let aggregator = budlum_core::aggregation::frame::aggregator_address_from_seed(&seed)
-            .unwrap_or_else(|e| {
-                eprintln!("CRITICAL: invalid aggregator seed: {e}");
-                std::process::exit(1);
-            });
-        if let Some(tick_ms) = chain.enable_aggregator(seed).await {
+        let aggregator = key.address();
+        if let Some(tick_ms) = chain.enable_aggregator(key).await {
             client.enable_aggregation().await;
             let chain_a = chain.clone();
             let client_a = client.clone();
@@ -2369,7 +2289,7 @@ async fn async_main() {
                         );
                     }
                     hold_deadline = None;
-                    if let Some((block, _pruned_cids)) = chain_p.produce_block(producer).await {
+                    if let Some(block) = chain_p.produce_block(producer).await {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
                             .broadcast("blocks".to_string(), NetworkMessage::Block(block))
@@ -2441,11 +2361,8 @@ async fn async_main() {
                                        continue;
                                    }
                                };
-                               if let Some((block, pruned_cids)) = chain.produce_block(producer).await {
+                               if let Some(block) = chain.produce_block(producer).await {
                                    println!("Produced block #{} with {} txs", block.index, block.transactions.len());
-                                   for cid in pruned_cids {
-                                       client.storage_prune_sync(cid);
-                                   }
                                }
                            }
                            "chain" => {

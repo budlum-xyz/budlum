@@ -7,9 +7,10 @@
 //!
 //! A watch-only wallet holds no secret and derives no public key; it keeps the
 //! address list this wallet exports with [`WalletV3::address_list`].
-//! WIRING: unwired - the v3 wallet surface belongs to the custody path; in-tree readers land with it (the crate binary and SDK callers are not wired yet).
+//! The v3 wallet surface belongs to the custody path.
 
-use crate::crypto::key_derivation::{RootSecret, UserAccount, ENTROPY_LEN};
+use crate::crypto::auth_policy::DeviceRow;
+use crate::crypto::key_derivation::{KdfError, PolicyAccount, RootSecret, ENTROPY_LEN};
 use crate::{entropy_to_mnemonic, mnemonic_to_entropy, normalize_mnemonic_nfkd, WalletError};
 use zeroize::Zeroizing;
 
@@ -20,8 +21,17 @@ pub const WORD_COUNT: usize = 24;
 /// Maximum addresses exported in a single watch-only [`WalletV3::address_list`] call.
 const MAX_ADDRESS_LIST_COUNT: u32 = 256;
 
-/// Maximum UTF-8 byte length accepted for a V3 wallet password before NFKD expansion.
-const MAX_PASSWORD_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length accepted for a V3 wallet password before NFKD
+/// expansion: the bound [`RootSecret::derive`] enforces, so the wallet
+/// refuses the same passwords the root derivation does, with its own error.
+const MAX_PASSWORD_BYTES: usize = 1_024;
+
+/// Whether `password` is one the root derivation refuses: longer than
+/// [`MAX_PASSWORD_BYTES`], or holding a NUL byte, which truncates it at any C
+/// or FFI boundary so a wallet on the other side would derive another root.
+fn password_refused(password: &str) -> bool {
+    password.len() > MAX_PASSWORD_BYTES || password.contains('\0')
+}
 
 #[cfg(any(feature = "production", test))]
 fn validate_generated_entropy(entropy: &[u8; ENTROPY_LEN]) -> Result<(), WalletError> {
@@ -56,17 +66,24 @@ impl WalletV3 {
     /// # Errors
     ///
     /// [`WalletError::InvalidEntropy`] unless the entropy is 32 bytes, or
-    /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound.
+    /// [`WalletError::InvalidSeed`] if the password exceeds the safety bound
+    /// or holds a NUL byte.
+    ///
+    /// This constructor is exposed for wallet callers as the crate's
+    /// documented entry point: the crate-level example builds a wallet with
+    /// it.
     pub fn from_entropy(entropy: &[u8], password: &str) -> Result<Self, WalletError> {
         if entropy.len() != ENTROPY_LEN {
             return Err(WalletError::InvalidEntropy(entropy.len()));
         }
-        if password.len() > MAX_PASSWORD_BYTES {
+        if password_refused(password) {
             return Err(WalletError::InvalidSeed);
         }
         let mnemonic = Zeroizing::new(entropy_to_mnemonic(entropy)?);
-        let root = RootSecret::derive(entropy, password)
-            .map_err(|_| WalletError::InvalidEntropy(entropy.len()))?;
+        let root = RootSecret::derive(entropy, password).map_err(|e| match e {
+            KdfError::Passphrase => WalletError::InvalidSeed,
+            _ => WalletError::InvalidEntropy(entropy.len()),
+        })?;
         Ok(Self { mnemonic, root })
     }
 
@@ -101,10 +118,10 @@ impl WalletV3 {
     ///
     /// [`WalletError::InvalidWordCount`] for any count but 24 (12 words are
     /// refused), [`WalletError::InvalidMnemonic`] for a bad checksum, or
-    /// [`WalletError::InvalidSeed`] for an oversized password.
+    /// [`WalletError::InvalidSeed`] for an oversized or NUL-bearing password.
     /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn from_mnemonic(mnemonic: &str, password: &str) -> Result<Self, WalletError> {
-        if password.len() > MAX_PASSWORD_BYTES {
+        if password_refused(password) {
             return Err(WalletError::InvalidSeed);
         }
         let normalized = Zeroizing::new(normalize_mnemonic_nfkd(mnemonic));
@@ -122,14 +139,23 @@ impl WalletV3 {
         &self.mnemonic
     }
 
-    /// The keys and address of `(account, index)`.
+    /// The policy keys and Address V4 of `(account, index)` as device
+    /// `device` holds them, on the production device row, its signer resumed
+    /// at `next_leaf` (the counter the host keeps with the key file).
     ///
     /// # Errors
     ///
-    /// [`WalletError::InvalidSeed`] when a component cannot be derived.
-    pub fn account(&self, account: u32, index: u32) -> Result<UserAccount, WalletError> {
+    /// [`WalletError::InvalidSeed`] when a component cannot be derived or
+    /// `next_leaf` is past the device tree.
+    pub fn account(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        next_leaf: u32,
+    ) -> Result<PolicyAccount, WalletError> {
         self.root
-            .user_account(account, index)
+            .policy_account(account, index, device, DeviceRow::L5, next_leaf)
             .map_err(|_| WalletError::InvalidSeed)
     }
 
@@ -146,7 +172,7 @@ impl WalletV3 {
             return Err(WalletError::InvalidSeed);
         }
         (0..count)
-            .map(|index| self.account(account, index).map(|a| a.address))
+            .map(|index| self.account(account, index, 0, 0).map(|a| a.address))
             .collect()
     }
 }
@@ -166,8 +192,8 @@ mod tests {
         );
         let with_password = WalletV3::from_mnemonic(wallet.mnemonic(), "pw").unwrap();
         assert_ne!(
-            wallet.account(0, 0).unwrap().address,
-            with_password.account(0, 0).unwrap().address
+            wallet.account(0, 0, 0, 0).unwrap().address,
+            with_password.account(0, 0, 0, 0).unwrap().address
         );
     }
 
@@ -190,7 +216,9 @@ mod tests {
         let list = wallet.address_list(3, 3).unwrap();
         assert_eq!(list.len(), 3);
         assert_ne!(list[0], list[1]);
-        assert_eq!(list[1], wallet.account(3, 1).unwrap().address);
+        assert_eq!(list[1], wallet.account(3, 1, 0, 0).unwrap().address);
+        // A second device names the same address: it commits to device 0.
+        assert_eq!(list[1], wallet.account(3, 1, 1, 0).unwrap().address);
     }
 
     #[test]
@@ -216,6 +244,15 @@ mod tests {
         // Exact boundary password length must succeed.
         let boundary_pw = "x".repeat(MAX_PASSWORD_BYTES);
         assert!(WalletV3::from_entropy(&[9u8; 32], &boundary_pw).is_ok());
+        // A NUL byte is refused on both entry points, as the root derivation does.
+        assert!(matches!(
+            WalletV3::from_entropy(&[9u8; 32], "pass\0word"),
+            Err(WalletError::InvalidSeed)
+        ));
+        assert!(matches!(
+            WalletV3::from_mnemonic(wallet.mnemonic(), "pass\0word"),
+            Err(WalletError::InvalidSeed)
+        ));
 
         // 2. Generated OS CSPRNG entropy must reject degenerate all-identical buffers.
         assert!(matches!(

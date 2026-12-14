@@ -31,9 +31,9 @@
 //! * Production slashing calls `core::chain_config::slash_penalty`. This
 //!   file's [`penalty_for`] is a second copy of that function.
 //! * `budlum-core`'s `bond_arithmetic_matches_the_kani_mirror`, the Merkle
-//!   mirror test and the PQ length test each compare production with a third,
-//!   hand-written copy that sits inside the test. They do not look at this
-//!   file.
+//!   mirror test each compare production with a third, hand-written copy
+//!   that sits inside the test. They do not look at this file. The PQ length
+//!   constants are copies of the ML-DSA rows of `crypto::scheme::SCHEMES`.
 //! * The only guard on this file is the harness-count gate
 //!   (`xtask/gates/src/gates/kani.rs`), which checks that every declared
 //!   harness ran. It does not check that the logic equals production.
@@ -122,7 +122,7 @@ pub fn raw_quotient(stake: u64, slash_ratio_fixed: u64) -> u128 {
 // (`consensus::merkle_tree::combine_sha3`); here the shape is checked with an
 // abstract 32-byte combine so the solver never sees a hash permutation.
 //
-// `budlum-core`'s `qc_merkle_matches_the_kani_mirror` keeps the two trees in
+// `budlum-core`'s `non_commutative_binding_matches_the_kani_bounded_model_shape` keeps the two trees in
 // step: it runs the production tree and this literal copy over the same leaves
 // and fails on any divergence.
 
@@ -130,7 +130,7 @@ pub fn raw_quotient(stake: u64, slash_ratio_fixed: u64) -> u128 {
 // `consensus::merkle_tree`. Production trees are unbounded and hash with
 // SHA3-256; a bit-precise model checker cannot close either property
 // symbolically, so the harnesses verify the bounded shape on fixed-size
-// arrays, and `budlum-core`'s `qc_merkle_matches_the_kani_mirror` pins the
+// arrays, and `budlum-core`'s `non_commutative_binding_matches_the_kani_bounded_model_shape` pins the
 // bounded model to the production tree over concrete vectors. The shape -
 // sibling selection, layer growth, root extraction, the proof walk - does not
 // depend on the hash, which is what makes the substitution sound.
@@ -255,59 +255,8 @@ pub fn merkle_rebuild_root_u64(
     Some(cur)
 }
 
-// ---------------------------------------------------------------------------
-// PQ signature length classification (mirrors `crypto::primitives`)
-// ---------------------------------------------------------------------------
-//
-// The bounded logic around signature verification is the length admissibility
-// check: a validator registration or an attestation either carries the length
-// the scheme demands or it is malformed before any signature arithmetic runs.
-// The three accepted signature lengths (Dilithium5, ML-DSA-65, ML-DSA-87) are
-// pairwise distinct, so a single length classifies a PQ signature
-// unambiguously. `budlum-core`'s `pq_signature_classification_matches_the_
-// kani_mirror` keeps the constants in step with `crypto::primitives`.
-
-/// Dilithium5 signature length in bytes (CRYSTALS-Dilithium round-3 set).
-pub const PQ_SIG_LEN_DILITHIUM5: usize = 4595;
-/// FIPS 204 ML-DSA-65 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_65: usize = 3309;
-/// FIPS 204 ML-DSA-87 signature length in bytes.
-pub const PQ_SIG_LEN_ML_DSA_87: usize = 4627;
-
-/// The PQ signature scheme a signature length identifies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqSigClass {
-    Dilithium5,
-    MlDsa65,
-    MlDsa87,
-    Unknown,
-}
-
-/// Classify a PQ signature length, mirroring `crypto::primitives::classify_pq_signature_len`.
-#[must_use]
-pub fn classify_pq_signature_len(len: usize) -> PqSigClass {
-    if len == PQ_SIG_LEN_DILITHIUM5 {
-        PqSigClass::Dilithium5
-    } else if len == PQ_SIG_LEN_ML_DSA_65 {
-        PqSigClass::MlDsa65
-    } else if len == PQ_SIG_LEN_ML_DSA_87 {
-        PqSigClass::MlDsa87
-    } else {
-        PqSigClass::Unknown
-    }
-}
-
-/// Whether a signature length is acceptable for an expected scheme, mirroring
-/// `crypto::primitives::pq_signature_len_acceptable`.
-#[must_use]
-pub fn pq_signature_len_acceptable(len: usize, expected: PqSigClass) -> bool {
-    match expected {
-        PqSigClass::Dilithium5 => len == PQ_SIG_LEN_DILITHIUM5,
-        PqSigClass::MlDsa65 => len == PQ_SIG_LEN_ML_DSA_65,
-        PqSigClass::MlDsa87 => len == PQ_SIG_LEN_ML_DSA_87,
-        PqSigClass::Unknown => false,
-    }
-}
+// Signature identity is carried explicitly by protocol objects. No Kani mirror
+// classifies a signature or verifier from its byte length.
 
 // ---------------------------------------------------------------------------
 // Finality certificate bitmap accounting (mirrors `chain::finality`)

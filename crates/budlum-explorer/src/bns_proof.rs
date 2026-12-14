@@ -2,7 +2,7 @@
 //!
 //! # Content addressing does not solve this
 //!
-//! A node that answers `ayaz.bud` with an attacker's manifest identity shows a
+//! A node that answers `ayaz.bud` with an attacker's content identity shows a
 //! page that is **verified and wrong**: the bytes are consistent with their
 //! hash, but that hash does not belong to the name that was asked for. Byte
 //! verification says nothing here, because what is wrong is not the bytes, it
@@ -76,13 +76,13 @@ pub struct NameContent {
 }
 
 /// The commitment the name leaf carries for its content
-/// (`BDLM_BUD3_BNS_BINDING_V2`), matching `Bud3NameBinding::digest` in
+/// (`BDLM_BUD_BNS_BINDING_V1`), matching `BudNameBinding::digest` in
 /// `budlum-core`. It covers the name and the owner, so a reference lifted
 /// from one name does not verify under another.
 #[must_use]
 pub fn content_binding(name: &str, owner: [u8; 32], content: &NameContent) -> [u8; 32] {
     crate::content_id::hash_fields_bytes(&[
-        b"BDLM_BUD3_BNS_BINDING_V2",
+        b"BDLM_BUD_BNS_BINDING_V1",
         name.as_bytes(),
         &owner,
         &[u8::from(content.sealed)],
@@ -160,6 +160,14 @@ pub fn evaluate(
         ));
         return evidence;
     }
+    if resolved.name.is_empty() || resolved.owner == [0u8; 32] {
+        evidence.push(Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the resolved record carries an empty name or zero owner address",
+        ));
+        return evidence;
+    }
 
     match proof {
         BnsInclusionProof::None => {
@@ -186,63 +194,97 @@ pub fn evaluate(
             ));
         }
         BnsInclusionProof::Registry { base_cost, entries } => {
-            let Some(expected) = expected_bns_root else {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::RpcClaimOnly,
-                    "a registry was presented, but no bns_v1 root was given to compare it against",
-                ));
-                return evidence;
-            };
-            let found = entries.iter().find(|e| {
-                e.name == resolved.name
-                    && e.owner == resolved.owner
-                    && e.content_id == resolved.content_id
-                    && e.storage_root == resolved.storage_root
-            });
-            let Some(entry) = found else {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the resolved record is not in the presented registry; the answer contradicts it",
-                ));
-                return evidence;
-            };
-            if entry.expires_at <= current_epoch {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Refused,
-                    "the proven entry has expired at the current epoch, whatever the resolver \
-                     reported, and an expired name binds to no content",
-                ));
-                return evidence;
-            }
-            let computed = partial_registry_root(*base_cost, entries);
-            if computed == expected {
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::Verified,
-                    "the registry reproduced the bns_v1 root, and the record is in it",
-                ));
-            } else {
-                // This is the expected case: this version does not carry all
-                // of `root()`'s fields. What is wrong is the proof format, not
-                // the registry.
-                evidence.push(Claim::new(
-                    "bns-resolution",
-                    Strength::RpcClaimOnly,
-                    "the presented registry did not reproduce the bns_v1 root. On its own \
-                     that is not a sign of lying: BnsRegistry::root() also writes the \
-                     resolver, address, consensus_domain_id, storage_root, \
-                     storage_domain_id, storage_root_height and subdomains fields, and \
-                     this proof format does not carry them. The proof format is \
-                     incomplete, so the answer is not verified",
-                ));
-            }
+            evidence.push(evaluate_registry_claim(
+                resolved,
+                *base_cost,
+                entries,
+                expected_bns_root,
+                current_epoch,
+            ));
         }
     }
 
     evidence
+}
+
+/// The claim a whole presented registry earns for `resolved`.
+fn evaluate_registry_claim(
+    resolved: &ResolvedName,
+    base_cost: u64,
+    entries: &[RegistryEntry],
+    expected_bns_root: Option<[u8; 32]>,
+    current_epoch: u64,
+) -> Claim {
+    let Some(expected) = expected_bns_root else {
+        return Claim::new(
+            "bns-resolution",
+            Strength::RpcClaimOnly,
+            "a registry was presented, but no bns_v1 root was given to compare it against",
+        );
+    };
+    // The on-chain registry iterates its names in ascending order, so a
+    // faithful registry is strictly ascending: no duplicate names, no
+    // reordering, and no entry without a name or an owner.
+    let ascending = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
+    if !ascending {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the presented registry has duplicate or unsorted name entries and is ambiguous",
+        );
+    }
+    if entries
+        .iter()
+        .any(|e| e.name.is_empty() || e.owner == [0u8; 32])
+    {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the presented registry holds an entry with an empty name or a zero owner",
+        );
+    }
+    let found = entries.iter().find(|e| {
+        e.name == resolved.name
+            && e.owner == resolved.owner
+            && e.content_id == resolved.content_id
+            && e.storage_root == resolved.storage_root
+    });
+    let Some(entry) = found else {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the resolved record is not in the presented registry; the answer contradicts it",
+        );
+    };
+    if entry.expires_at <= current_epoch {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the proven entry has expired at the current epoch, whatever the resolver \
+             reported, and an expired name binds to no content",
+        );
+    }
+    if partial_registry_root(base_cost, entries) == expected {
+        Claim::new(
+            "bns-resolution",
+            Strength::Verified,
+            "the registry reproduced the bns_v1 root, and the record is in it",
+        )
+    } else {
+        // This is the expected case: this version does not carry all of
+        // `root()`'s fields. What is wrong is the proof format, not the
+        // registry.
+        Claim::new(
+            "bns-resolution",
+            Strength::RpcClaimOnly,
+            "the presented registry did not reproduce the bns_v1 root. On its own \
+             that is not a sign of lying: BnsRegistry::root() also writes the \
+             resolver, address, consensus_domain_id, storage_root, \
+             storage_domain_id, storage_root_height and subdomains fields, and \
+             this proof format does not carry them. The proof format is \
+             incomplete, so the answer is not verified",
+        )
+    }
 }
 
 fn evaluate_per_name_claim(
@@ -252,6 +294,13 @@ fn evaluate_per_name_claim(
     expected_bns_root: Option<[u8; 32]>,
     current_epoch: u64,
 ) -> Claim {
+    if resolved.content_id.is_some() && resolved.content_binding.is_none() {
+        return Claim::new(
+            "bns-resolution",
+            Strength::Refused,
+            "the resolved content_id has no committed content_binding in the per-name proof",
+        );
+    }
     let (expires_at, extras_digest, meta_digest) = digests;
     let leaf = bns_leaf_digest(
         &resolved.name,
@@ -618,7 +667,7 @@ mod tests {
         assert_eq!(live.weakest(), Strength::Verified);
     }
 
-    // The same bytes `Bud3NameBinding::digest` yields in `budlum-core` for
+    // The same bytes `BudNameBinding::digest` yields in `budlum-core` for
     // this name, owner and reference; the vector is pinned on both sides.
     #[test]
     fn the_content_binding_matches_the_registry_vector() {
@@ -631,7 +680,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(content_binding("ayaz.bud", [1u8; 32], &content)),
-            "1f64b4ce979f1864d4ab5d6784d32094a6085e6adef0fcd5410fc0261516560c"
+            "1574ec76c212ba8746e519b14bcdf1e4e6c9e3d46162cbeb4f1688d9cd2be8bb"
         );
         assert_ne!(
             content_binding("ayaz.bud", [1u8; 32], &content),
@@ -640,6 +689,112 @@ mod tests {
         assert_ne!(
             content_binding("ayaz.bud", [1u8; 32], &content),
             content_binding("ayaz.bud", [4u8; 32], &content)
+        );
+    }
+
+    #[test]
+    fn per_name_proof_refuses_unbound_content_id_and_duplicate_registry_names() {
+        // An on-chain name has no content_binding, so the leaf commits to None.
+        // A malicious RPC attaches an arbitrary content_id to the valid proof;
+        // the browser must refuse rather than minting a Verified badge.
+        let unbound_with_forged_cid = ResolvedName {
+            name: String::from("ayaz.bud"),
+            owner: [1u8; 32],
+            storage_root: None,
+            content_id: Some(ContentId([0xAA; 32])),
+            content_binding: None,
+            is_expired: false,
+        };
+        let extras = [0x42u8; 32];
+        let meta = [0x24u8; 32];
+        let sibling = [0x77u8; 32];
+        let leaf = bns_leaf_digest(
+            &unbound_with_forged_cid.name,
+            unbound_with_forged_cid.owner,
+            25,
+            None,
+            None,
+            extras,
+        );
+        let names_root =
+            fold_bns_merkle_branch(&unbound_with_forged_cid.name, leaf, &[sibling]).unwrap();
+        let expected_root = bns_registry_root_from_parts(meta, names_root);
+        let proof = BnsInclusionProof::PerName {
+            expires_at: 25,
+            extras_digest: extras,
+            meta_digest: meta,
+            siblings: vec![sibling],
+        };
+        let forged = evaluate(&unbound_with_forged_cid, &proof, Some(expected_root), 10);
+        assert_eq!(forged.weakest(), Strength::Refused);
+        assert!(
+            forged.badge().contains("content_binding"),
+            "{}",
+            forged.badge()
+        );
+
+        // A legitimately unbound name (both content_id and content_binding None) still verifies.
+        let mut legitimately_unbound = unbound_with_forged_cid;
+        legitimately_unbound.content_id = None;
+        let ok = evaluate(&legitimately_unbound, &proof, Some(expected_root), 10);
+        assert_eq!(ok.weakest(), Strength::Verified);
+
+        // A Registry proof containing duplicate name entries is refused as ambiguous.
+        let dup_entries = vec![
+            RegistryEntry {
+                name: String::from("ayaz.bud"),
+                owner: [1u8; 32],
+                expires_at: 25,
+                content_id: Some(ContentId([9u8; 32])),
+                storage_root: Some([9u8; 32]),
+            },
+            RegistryEntry {
+                name: String::from("ayaz.bud"),
+                owner: [2u8; 32],
+                expires_at: 25,
+                content_id: Some(ContentId([0xEE; 32])),
+                storage_root: None,
+            },
+        ];
+        let dup_root = partial_registry_root(100, &dup_entries);
+        let dup_proof = BnsInclusionProof::Registry {
+            base_cost: 100,
+            entries: dup_entries,
+        };
+        let dup = evaluate(&resolved(), &dup_proof, Some(dup_root), 10);
+        assert_eq!(dup.weakest(), Strength::Refused);
+        assert!(dup.badge().contains("duplicate"), "{}", dup.badge());
+    }
+
+    #[test]
+    fn evaluate_refuses_zero_owner_and_unsorted_or_duplicate_registry_entries() {
+        let mut zero_owner = resolved();
+        zero_owner.owner = [0u8; 32];
+        let ev_zero = evaluate(&zero_owner, &BnsInclusionProof::None, None, 5);
+        assert_eq!(
+            ev_zero.weakest(),
+            Strength::Refused,
+            "zero-owner BNS record must be refused"
+        );
+
+        let entry_a = RegistryEntry {
+            name: String::from("ayaz.bud"),
+            owner: [1u8; 32],
+            expires_at: 20,
+            content_id: resolved().content_id,
+            storage_root: None,
+        };
+        let dup_entries = vec![entry_a.clone(), entry_a];
+        let dup_root = partial_registry_root(100, &dup_entries);
+        let dup_proof = BnsInclusionProof::Registry {
+            base_cost: 100,
+            entries: dup_entries,
+        };
+        let ev_dup = evaluate(&resolved(), &dup_proof, Some(dup_root), 5);
+        assert_eq!(
+            ev_dup.weakest(),
+            Strength::Refused,
+            "duplicate/unsorted RegistryEntry list must be refused"
         );
     }
 }

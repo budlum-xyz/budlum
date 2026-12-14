@@ -22,15 +22,14 @@ attack that leads a client to a forged chain). `LightClient::new` refuses an
 anchor whose hashes are not canonical, because a malformed anchor would
 poison every later verification.
 
-The chain's scheme status registry (which signature families the chain has
-enabled or disabled) is also pinned out of band, with
-`LightClient::with_scheme_registry`. It is consensus state, not wire data;
-without it the client verifies under the genesis statuses, and a family the
-chain has since disabled would keep verifying.
+The roots of the two lane sets, `LaneSetRoots` (lane A, the stake lane;
+lane B, the work lane committee), are pinned out of band the same way, with
+`LightClient::with_lane_roots`. A client without pinned lane roots verifies
+no checkpoint at all: there is no BLS-only mode.
 
 Everything else the client receives (headers, certificates, validator set
-snapshots, handoff certificates) is untrusted input and is checked against
-the anchor.
+snapshots, lane sets) is untrusted input and is checked against the anchor
+and the pinned roots.
 
 ## What it verifies
 
@@ -40,12 +39,15 @@ the anchor.
 hash. A header that is not linked to the anchor cannot be the subject of a
 checkpoint. Transaction bodies are never downloaded or replayed.
 
-### Checkpoints: BLS at every checkpoint
+### Checkpoints: both halves at every checkpoint <!-- claim:L-FINALITY-01 -->
 
-A checkpoint is proven by a `FinalityCert`, a BLS aggregate signature over
-the checkpoint by a quorum of the trusted set (BLS12-381 in the min-sig
+A checkpoint is proven by two certificates over the same header, and
+`LightClient::verify_checkpoint` takes both.
+
+The BLS half is a `FinalityCert`, a BLS aggregate signature over the
+checkpoint by a quorum of the trusted set (BLS12-381 in the min-sig
 arrangement: a 48-byte signature in G1, 96-byte public keys in G2, hashed to
-the curve per RFC 9380). `LightClient::verify_checkpoint` checks, in order:
+the curve per RFC 9380). The client checks, in order:
 
 1. the validator set snapshot is self-consistent: its `set_hash` and total
  stake are recomputed from its member list, so a crafted snapshot cannot
@@ -55,36 +57,25 @@ the curve per RFC 9380). `LightClient::verify_checkpoint` checks, in order:
 4. the certificate and the snapshot carry the trusted `set_hash`;
 5. the aggregate signature verifies and carries the stake and signer quorum.
 
+The post-quantum half is an `LdfCertificate`. Its subject names the chain, <!-- claim:L-FINALITY-01 -->
+the height, the block hash, the state root, the previous certificate and the
+lane set roots; the client checks that the subject names the same header and
+state root, that the lane sets it is given hash to the pinned roots, and that
+two thirds of lane A weight signed with BPQS over SHAKE-256 and two thirds of <!-- claim:L-FINALITY-01 -->
+the lane B committee signed with LMS over SHA-256. Each lane verifies in its <!-- claim:L-FINALITY-01 -->
+own hash family, so breaking one family does not forge a certificate.
+
 A certificate whose `set_hash` differs from the trusted one is refused. It is
-never silently followed: a set change is handled only by the handoff chain
-below.
+never silently followed.
 
-### Mainnet: the post-quantum half is required <!-- claim:L-FINALITY-01 -->
+### Set changes: the lane set root moves on chain
 
-A client built with `LightClient::for_chain` for the mainnet chain id refuses
-a BLS-only checkpoint. It advances only through
-`LightClient::verify_hybrid_checkpoint` (the BLS certificate plus the
-ML-DSA-65 `QcBlob` of the same signers over the same checkpoint) or through
-`LightClient::verify_pq_checkpoint` (the ML-DSA-65 quorum alone, with the same
-binding chain and the same stake and count quorum, and no validator counted
-twice). On testnet and devnet the BLS certificate alone advances the anchor.
-
-### Set changes: post-quantum handoffs only <!-- claim:L-FINALITY-01 -->
-
-When the validator set changes, `LightClient::follow_handoffs` moves the
-trusted `set_hash` along the chain of `HandoffCertificate`s. Each step is
-signed by the outgoing set and names the incoming set. Only ML-DSA-65
-signatures are checked on this path, so the move holds without trusting BLS:
-a quantum adversary that can forge BLS signatures still cannot hand the <!-- claim:L-FINALITY-01 -->
-client to a set of its choosing. The epoch randomness that seats each
-handoff committee is supplied by the caller from an independent source; a
-certificate is not allowed to name its own randomness. The anchor height does
-not move during a handoff; the next checkpoint verified over the new set
-advances it.
-
-This is the split asks to have written down: **BLS at every
-checkpoint, post-quantum signatures at every set change.** On mainnet the <!-- claim:L-FINALITY-01 -->
-checkpoint carries the post-quantum half as well. <!-- claim:L-FINALITY-01 -->
+There is no separate handoff certificate. A block names the lane set that
+follows it through `next_lane_set_root`, and the LDF certificate of the
+checkpoint that carries the change is signed by the outgoing lanes over a
+subject that commits the new roots. A client follows the change by
+re-pinning the roots the certified subject names; a set change no certified
+subject commits is never followed.
 
 ### Finality reads: a verified inclusion is not finality
 
@@ -107,24 +98,14 @@ checkpoint that commits the certificate and checks what that commitment says.
 
 ## What it costs a phone
 
-The sizes below are computed from the signature sizes, not measured. They
-assume the implementation track's committee of 128 seats.
-
-| Object | Computation | Size |
-|---|---|---|
-| ML-DSA-65 signature | FIPS 204 | 3309 bytes |
-| BLS aggregate signature | one G1 point, compressed | 48 bytes |
-| Seat bitmap | 128 bits | 16 bytes |
-| Checkpoint, BLS half | aggregate signature plus bitmap | 64 bytes plus the header fields |
-| Checkpoint or handoff, post-quantum, every seat signing | 128 x 3309 | 423 552 bytes (about 420 KB) | <!-- claim:L-FINALITY-01 -->
-| Same, at the smallest quorum | (floor(2 x 128 / 3) + 1) x 3309 = 86 x 3309 | 284 574 bytes |
-
-So a testnet phone pays tens of bytes per checkpoint, and the post-quantum <!-- claim:L-FINALITY-01 -->
-cost only when the set changes. A mainnet phone pays the post-quantum half at <!-- claim:L-FINALITY-01 -->
-every checkpoint it verifies; that is the cost records as high for a
-phone, and reducing it (fewer checkpoints verified, or a smaller
-post-quantum attestation) belongs to the implementation track together with the certificate <!-- claim:L-FINALITY-01 -->
-format.
+The BLS half costs tens of bytes per checkpoint: one 48-byte G1 point and a
+seat bitmap. The LDF half carries one BPQS L5 signature per lane A signer and <!-- claim:L-FINALITY-01 -->
+one LMS H10 signature per committee seat; `docs/pq/MEASUREMENTS.md` prints
+the exact signature sizes, the certificate bound for 50 to 1000 lane A
+signers and the daily traffic, read from the node library. A phone verifies
+both halves at every checkpoint it verifies. A phone that only needs a
+recent state root verifies one checkpoint against its trust and follows deep
+locks once an hour at most. It does not need to verify every checkpoint.
 
 ## What it does not do
 
@@ -137,13 +118,54 @@ format.
  link to the chain the client sees, the client warns and the response is to
  update the checkpoint (R-27); it does not pick a chain by itself.
 
-## Status in the mobile core
+## Clients without a node: wallet and phone
 
-The node's light client above is the reference implementation. The mobile
-core (`mobile/core`, the implementation track) must verify with the same types, and the implementation track job 1
-moves the handoff and checkpoint certificate types into `crates/budlum-types`
-for that (K-4). The move waits for the implementation track, which changes those types (vote V3,
-the seat bitmap, the handoff certificate signed by seat holders); moving
-them before the format settles would move them twice. Until then the mobile
-core carries no checkpoint verifier, and it does not carry one that accepts
-everything either.
+The wallet core (`crates/wallet-core`, `ldf`) and the mobile core
+(`mobile/core`, `MobileLightClient`) verify dual-lane finality with one set of
+rules in `crates/budlum-types` (`ldf`), which links neither the node nor its
+storage. The node's tests (`src/light_client/ldf_proof.rs`) build certificates
+and deep locks with the node's own code and check that the client recomputes
+every digest and accepts and refuses the same records.
+
+What the client stores is an `LdfTrust`: the chain id, the finality policy,
+the deep lock interval, the anchor height, the two lane set roots, the digest
+of the last deep lock followed (none at genesis) and the work-lane committee
+whose bridge the next deep lock needs. `bud_getLdfTrust` returns the trust at
+the latest deep lock, or the genesis sets before the first one; the client
+confirms it out of band (the genesis file, or the deep lock digest a header it
+already trusts carries) before relying on it.
+
+`bud_getLdfCheckpointProof(height)` answers with the certificate and both
+lanes' signatures, the two member lists that signed it and, at a deep lock
+height, the deep lock's link to the previous one and its bridge.
+
+- `verify_ldf_checkpoint(trust, proof)` accepts a checkpoint only when its
+  chain and policy match, both member lists hash to the trusted roots, each
+  lane holds two thirds (BPQS over SHAKE-256 for lane A, LMS over SHA-256 for
+  lane B), and the height is at or above the anchor.
+- `follow_deep_lock(trust, proof)` moves the trust to a deep lock. The deep
+  lock must sit at a multiple of the interval above the anchor and name the
+  trusted deep lock. Its bridge needs more than a third of the trusted
+  committee over `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`. The
+  first deep lock after genesis carries no bridge and must be certified by the
+  genesis sets.
+- `MobileLightClient::advance(proof)` runs both. A proof that carries a deep
+  lock moves the lane sets first. Nothing moves on an error, and there is no
+  way to hand the client a checkpoint someone else verified.
+
+The wallet exposes the same checks as JSON functions
+(`verify_ldf_checkpoint_json`, `follow_deep_lock_json`) and through its UniFFI
+bindings. The phone app gets them from `mobile/ffi` (`verify_ldf_checkpoint`,
+`follow_ldf_deep_lock`).
+
+Limits, stated rather than hidden:
+
+- Between two deep locks the client verifies only checkpoints certified by the
+  sets it trusts. A checkpoint after an epoch rotation is refused with
+  `SetsNotTrusted` until the client follows the next deep lock.
+- A node answers a proof only while it holds the lane sets that signed the
+  checkpoint (the current sets, the pending deep lock's, the last deep lock's
+  committee). A client that slept past several set changes asks for each deep
+  lock while a node still holds it, or re-seeds its trust out of band.
+- If the sets rotate before the first deep lock, a client seeded from genesis
+  cannot follow that deep lock. It seeds from the first deep lock instead.

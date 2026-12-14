@@ -1,0 +1,26 @@
+# Testnet launch checklist
+
+Internal. Everything is open on the first day: the testnet launches only when
+every row below holds, and no feature opens later. The go / no-go decision is
+the last row.
+
+| # | Topic | Condition | Where it is checked |
+|---|---|---|---|
+| 1 | Opening condition | The LDF scenario tests, every B.U.D. acceptance row and the exit test of every feature are green; the legacy storage and numbered B.U.D. baselines are empty; every critical finding has a test that failed before its fix and passes after it | `src/tests/ldf_scenarios.rs`, `.quality/testnet-feature-matrix.toml`, `.github/no-legacy-storage-baseline.txt`, `.github/no-numbered-bud-baseline.txt` |
+| 2 | Genesis ceremony | At least 8 validators in lane A and at least 8 in lane B, each on its own machine; the starting sets of the three echo domains; parameters equal to the table in `docs/TESTNET.md`. There is no anchor key register and no cold council | The genesis check in `src/chain/genesis.rs` refuses fewer than eight members in a lane and an echo domain with fewer than four authorities or validators |
+| 3 | Domains live | The PoW, BFT and PoA domains produce blocks and each writes the hub echo. A domain that shares the hub's engine is not an echo domain | Explorer API, `bud_getStatus` of each domain node |
+| 4 | LDF | At least 1,000 consecutive checkpoints final under LDF; missed slot rate and lock latency measured; the first deep lock and the bridge rule verified | Metrics and alerts of row 9 |
+| 5 | Grade rehearsal | One echo domain is stopped on purpose: finality goes on and only the grade drops; when the PoA echo returns, `dual_family` comes back | Receipt `grade` field, `bud_subscribe` finalized heads |
+| 6 | Provisional block rehearsal | Lane B is pushed below quorum: blocks go on as provisional, finality pauses, operations that need finality wait, the silent lane starts to lose weight; when the lane returns, a catch-up lock closes the provisional stretch. The same rehearsal for lane A | Receipt `provisional` field, `finalizedHeight` in `bud_getStatus` |
+| 7 | B.U.D. real-size rehearsal | 64 MiB + 1 byte and 4 GiB round trips, sealed and public; repair after losing f holders; the shares are gone from disk after a deletion | `bud storage put`, `get`, `status`, `delete` |
+| 8 | Public services | Seed nodes, RPC, faucet (a live transfer proven), explorer API, content gateway, status page | `docs/TESTNET.md`, Services |
+| 9 | Monitoring | Alerts for finality latency, lock latency, missed slots, provisional block count, hash signature leaf counters, domain staleness, custody health and the repair queue | `ops/monitoring/` |
+| 10 | Documents | `README.md`, `README.tr.md`, `docs/TESTNET.md`, `docs/BUD.md`, `docs/VALIDATOR_GUIDE.md`; every `<...>` value filled; `pq_claims_are_backed` green | `xtask/gates/` |
+| 11 | Gates | The `no_legacy_storage` and `no_numbered_bud` baselines empty; every row of the feature matrix open and bound to its opening test | `launch_matrix_tests_exist` |
+| 12 | Reset and incident process | The reset announcement rule, the incident channel and the disclosure address are published | `docs/SECURITY.md`, `docs/TESTNET.md` |
+| 13 | Go / no-go | Rows 1 to 12 done; no open critical finding | Release owner |
+
+A feature that is closed in the matrix holds the launch: it is either made to
+pass its exit test or taken out of the tree before the testnet opens. Private
+sealed deduplication between owners is closed by design and is not a launch
+feature.

@@ -59,7 +59,6 @@ use super::stark::{StarkBackend, STARK_PARAMETER_SET};
 use crate::core::chain_config::epoch_len_for_chain_id;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
-use zeroize::Zeroizing;
 
 /// Maximum number of external domains aggregated inside a single `ULP-1` circuit.
 pub const MAX_ULP_DOMAINS: usize = 6;
@@ -67,7 +66,7 @@ pub const MAX_ULP_DOMAINS: usize = 6;
 pub const MAX_ULP_MERKLE_DEPTH: usize = 8;
 /// Hard per-domain and per-route settlement outflow ceiling in basis points (25%).
 pub const MAX_ULP_OUTFLOW_BPS: u16 = 2_500;
-/// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`).
+/// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`); code 13 is retired.
 ///
 /// WIRING: range-checked inside `compile_ulp_program` and [`UlpDomainKind::from_code`].
 pub const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
@@ -103,17 +102,15 @@ pub enum UlpDomainKind {
     AuxPowPop = 11,
     /// 2-round Simplex / tail-forking-resistant `MonadBFT` finality.
     SimplexBft = 12,
-    /// Forward-secure post-quantum ML-DSA-65 Algorand `StateProof` finality.
-    AlgorandStateProof = 13,
     /// Hash-based STARK / zkVM validity-rollup state-transition finality.
     ZkValidityRollup = 14,
 }
 
 impl UlpDomainKind {
-    /// Exhaustive table of every registered `ULP-1` consensus family (`1..=14`).
+    /// Exhaustive table of every registered `ULP-1` consensus family (13 active codes; 13 is unassigned).
     ///
     /// WIRING: exercised by round-trip discriminator and circuit-binding checks.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::TendermintBft,
         Self::BitcoinSpv,
         Self::EthereumSync,
@@ -126,7 +123,6 @@ impl UlpDomainKind {
         Self::RestakingAvs,
         Self::AuxPowPop,
         Self::SimplexBft,
-        Self::AlgorandStateProof,
         Self::ZkValidityRollup,
     ];
 
@@ -154,20 +150,18 @@ impl UlpDomainKind {
             10 => Some(Self::RestakingAvs),
             11 => Some(Self::AuxPowPop),
             12 => Some(Self::SimplexBft),
-            13 => Some(Self::AlgorandStateProof),
             14 => Some(Self::ZkValidityRollup),
             _ => None,
         }
     }
 
     /// Returns whether a domain of this consensus family remains sound under an
-    /// active CRQC Frost Alarm emergency given whether it carried a verified
-    /// post-quantum (`ML-DSA-65` / `ML-DSA-87` / hash-STARK) attestation.
+    /// active quantum canary alarm given whether it carried a verified
+    /// verified, approved post-quantum or hash-STARK attestation.
     ///
-    /// Every family fails closed under Frost Alarm unless `pq_attested` is
-    /// `true`: hash-work, recursive hash-STARK, validity-rollup, and ML-DSA-65
-    /// `StateProof` domains must attach their verified PQ attestation or relay
-    /// binding, and hybrid committee domains (`TendermintBft`, `EthereumSync`,
+    /// Every family fails closed under the canary alarm unless `pq_attested` is
+    /// `true`: hash-work, recursive hash-STARK, validity-rollup, and hybrid
+    /// committee domains (`TendermintBft`, `EthereumSync`,
     /// `DagBft`, `BasedPreconf`, `TonCatchain`, `StellarScp`, `RestakingAvs`,
     /// `AuxPowPop`, `SimplexBft`) must carry full PQ co-signature quorums.
     #[must_use]
@@ -185,7 +179,6 @@ impl UlpDomainKind {
             | Self::RestakingAvs
             | Self::AuxPowPop
             | Self::SimplexBft
-            | Self::AlgorandStateProof
             | Self::ZkValidityRollup => pq_attested,
         }
     }
@@ -1040,9 +1033,9 @@ pub struct UniversalLightProofBundle {
     pub all_pq_attested: bool,
     /// Maximum per-domain outflow in basis points (`<= MAX_ULP_OUTFLOW_BPS`).
     pub max_outflow_bps: u16,
-    /// In-circuit Poseidon256 `input_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `input_hash` (four-limb digest) of `Claim::Prog`.
     pub input_hash: Hash32,
-    /// In-circuit Poseidon256 `output_hash` of `Claim::Prog`.
+    /// In-circuit Poseidon `output_hash` (four-limb digest) of `Claim::Prog`.
     pub output_hash: Hash32,
     /// Merkle root of `master_frame.claims` for `O(log C)` claim-inclusion checks.
     pub claims_merkle_root: Hash32,
@@ -1144,7 +1137,7 @@ pub fn prove_universal_light_proof(
     settlement_epoch: u64,
     hub_checkpoint_root: Hash32,
     snapshots: &[UlpDomainSnapshot],
-    aggregator_seed: &Hash32,
+    aggregator: &TickCtx,
     tick_number: u64,
     registry: &SchemeStatusRegistry,
 ) -> Result<
@@ -1321,10 +1314,13 @@ pub fn prove_universal_light_proof(
         FrameLimits::from(&default_params),
         STARK_PARAMETER_SET,
     );
-    let ctx = TickCtx::from_seed(compiled.hub_chain_id, Zeroizing::new(*aggregator_seed))
-        .map_err(|e| UlpError::MasterProof(format!("TickCtx::from_seed: {e}")))?;
+    if aggregator.domain != compiled.hub_chain_id {
+        return Err(UlpError::MasterProof(String::from(
+            "the aggregator context names another domain than the hub",
+        )));
+    }
     let master_frame = backend
-        .prove_tick(&ctx, &items)
+        .prove_tick(aggregator, &items)
         .map_err(|e: AggError| UlpError::MasterProof(e.to_string()))?;
     let master_frame_bytes = master_frame.encode().len();
 
@@ -1744,7 +1740,11 @@ mod modern_domain_kind_tests {
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
 
         // Hub checkpoint height 25 on devnet (epoch length 10) -> canonical epoch 2.
@@ -1758,7 +1758,7 @@ mod modern_domain_kind_tests {
             expected_epoch,
             hub_root,
             &snapshots,
-            &seed,
+            &ctx,
             12,
             &registry,
         )
@@ -1803,14 +1803,16 @@ mod modern_domain_kind_tests {
 
     #[test]
     fn ulp_proves_and_verifies_extended_2026_consensus_families_and_binds_kind_code() {
-        // 1. All 14 discriminators round-trip uniquely and enforce strict Frost Alarm PQ gating.
+        // Active discriminators round-trip; code 13 stays unassigned.
         assert_eq!(UlpDomainKind::from_code(0), None);
+        assert_eq!(UlpDomainKind::from_code(13), None);
         assert_eq!(
             UlpDomainKind::from_code(MAX_ULP_DOMAIN_KIND_CODE.saturating_add(1)),
             None
         );
-        for (idx, kind) in UlpDomainKind::ALL.iter().copied().enumerate() {
-            let expected = u8::try_from(idx + 1).expect("14 fits in u8");
+        assert_eq!(UlpDomainKind::ALL.len(), 13);
+        for kind in UlpDomainKind::ALL.iter().copied() {
+            let expected = kind.code();
             assert_eq!(kind.code(), expected);
             assert_eq!(UlpDomainKind::from_code(expected), Some(kind));
             assert!(kind.is_post_quantum_safe(true));
@@ -1818,13 +1820,13 @@ mod modern_domain_kind_tests {
         }
 
         // 2. Prove and verify a real 128-bit BudAir FRI-STARK + Phase 5 split-STARK bundle
-        //    aggregating 6 modern external consensus families (codes 7..=14).
+        //    aggregating six modern external consensus families (codes 6..=14; 13 stays unassigned).
         let families = [
             (71u32, UlpDomainKind::BasedPreconf, 7_100u64),
             (72u32, UlpDomainKind::TonCatchain, 8_200u64),
             (73u32, UlpDomainKind::StellarScp, 9_300u64),
             (74u32, UlpDomainKind::RestakingAvs, 10_400u64),
-            (75u32, UlpDomainKind::AlgorandStateProof, 13_500u64),
+            (75u32, UlpDomainKind::PoSpaceVdf, 13_500u64),
             (76u32, UlpDomainKind::ZkValidityRollup, 14_600u64),
         ];
         let snapshots: Vec<UlpDomainSnapshot> = families
@@ -1869,10 +1871,14 @@ mod modern_domain_kind_tests {
 
         let compiled = compile_ulp_program(45_261, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
         let (bundle, sorted, _metrics) =
-            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots, &seed, 12, &registry)
+            prove_universal_light_proof(&compiled, 77, hub_root, &snapshots, &ctx, 12, &registry)
                 .expect("prove real BudAir STARK over 6 modern consensus families");
         let verified = open_universal_light_proof(
             &bundle,
@@ -1907,16 +1913,16 @@ mod modern_domain_kind_tests {
             families.iter().map(|(_, _, w)| *w).sum::<u64>()
         );
 
-        // Verify domain inclusion fails if a relayer lies about UlpDomainKind.
-        let inc = prove_ulp_domain_inclusion(&sorted, 75).expect("Algorand inclusion proof");
-        let algo_snap = sorted
+        // Verify domain inclusion fails if a relayer lies about the family code.
+        let inc = prove_ulp_domain_inclusion(&sorted, 75).expect("domain inclusion proof");
+        let snapshot = sorted
             .iter()
             .find(|s| s.domain_id == 75)
-            .expect("Algorand snapshot")
+            .expect("domain snapshot")
             .clone();
-        inc.verify(&algo_snap, &verified.domains_merkle_root)
-            .expect("honest Algorand inclusion verifies");
-        let mut spoofed = algo_snap;
+        inc.verify(&snapshot, &verified.domains_merkle_root)
+            .expect("honest inclusion verifies");
+        let mut spoofed = snapshot;
         spoofed.kind = UlpDomainKind::SimplexBft;
         assert!(inc.verify(&spoofed, &verified.domains_merkle_root).is_err());
 
@@ -2168,12 +2174,16 @@ mod input_hash_binding_tests {
 
         let compiled = compile_ulp_program(45_262, snapshots.len()).expect("compile ULP-1");
         let hub_root = [0xAB; 32];
-        let seed = [0xCD; 32];
+        let ctx = TickCtx::from_seed(
+            compiled.hub_chain_id,
+            &zeroize::Zeroizing::new([0xCD; 32]),
+            budlum_bpqs::lms::LmsHeight::H5,
+        );
         let registry = SchemeStatusRegistry::genesis();
         const CHECKPOINT_HEIGHT: u64 = 25;
         let epoch = ulp_expected_settlement_epoch(45_262, CHECKPOINT_HEIGHT);
         let (bundle, _sorted, _metrics) = prove_universal_light_proof(
-            &compiled, epoch, hub_root, &snapshots, &seed, 12, &registry,
+            &compiled, epoch, hub_root, &snapshots, &ctx, 12, &registry,
         )
         .expect("prove ULP-1");
         (bundle, compiled.program_hash, hub_root, epoch, registry)

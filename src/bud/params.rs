@@ -1,0 +1,462 @@
+//! The B.U.D. parameters a chain runs with.
+//!
+//! One set, [`BudParams`], carries every number the storage state machine
+//! reads: size limits, the fee schedule, audit windows and loss times,
+//! placement bounds and the repair space. It comes from the genesis file
+//! (`bud` in the genesis config) and changes only through a passed
+//! governance proposal, which needs two thirds of each lane on its own and
+//! LDF finality. No consensus path reads a built-in default.
+//!
+//! Durations are written in seconds and turned into epochs by one helper,
+//! [`BudParams::epochs_for`]. The epoch length is not a parameter: it is the
+//! slot duration times the slots per epoch, read from the genesis file, so a
+//! chain with a different epoch keeps the same wall-clock windows.
+
+use super::fees::FeeParams;
+use super::limits::BudLimits;
+use serde::{Deserialize, Serialize};
+
+/// Seconds in a day: the pricing day of the fee schedule.
+const DAY_SECS: u64 = 86_400;
+
+/// Seconds per epoch on the public testnet: 3-second slots, 50 per epoch.
+/// Only the testnet set reads it; a chain's own length comes from its
+/// genesis file.
+pub const TESTNET_EPOCH_SECS: u64 = 150;
+
+/// This type is exposed for readers of the `BudParams::audit` field.
+///
+/// Audit windows and loss times, in seconds, and audit rates, in ppm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditTimes {
+    /// How long a Full holder has to answer an audit.
+    pub full_window_secs: u64,
+    /// How long a Mobile holder has to answer an audit.
+    pub mobile_window_secs: u64,
+    /// How long a Full holder may stay unseen before its shares are lost.
+    pub full_loss_secs: u64,
+    /// How long a Mobile holder may stay unseen before its shares are lost.
+    pub mobile_loss_secs: u64,
+    /// Per-epoch audit probability of a Full holder, in ppm.
+    pub full_ppm: u32,
+    /// Per-epoch audit probability of a Mobile holder, in ppm.
+    pub mobile_ppm: u32,
+}
+
+/// Placement bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementParams {
+    /// Fewest Full holders a registration needs; below it the record is
+    /// refused.
+    pub min_full_holders: u32,
+    /// Most Full holders one segment is spread over.
+    pub max_full_holders: u32,
+    /// Most Mobile holders one segment is spread over.
+    pub max_mobile_holders: u32,
+    /// The placement of a record registered in epoch `e` uses the seed of
+    /// epoch `e + seed_lag_epochs`. The epoch seed is derived from reveals two
+    /// epochs back, so a lag of three keeps the holders unknown when the
+    /// uploader picks the content.
+    pub seed_lag_epochs: u64,
+    /// How long a holder has to acknowledge a share it was assigned.
+    pub ack_deadline_secs: u64,
+}
+
+/// This type is exposed for readers of the `BudParams::repair` field.
+///
+/// The repair space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairParams {
+    /// The uploader commits `space_multiplier * k` symbols of every segment
+    /// (`E_max`). The first placement takes the start of that space, repairs
+    /// take fresh symbols from the rest.
+    pub space_multiplier: u32,
+    /// Probability that a finished repair batch is audited, in ppm.
+    pub repair_audit_ppm: u32,
+}
+
+/// This type is exposed for readers of the `BudParams::retention` field.
+///
+/// How long retired records stay in state, and how many a validator may
+/// hold. Each bounds a set that would otherwise grow with every event ever
+/// recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionParams {
+    /// How long a paid view receipt is kept after payment. A receipt
+    /// authorizes one decode; one never presented inside this time is
+    /// dropped.
+    pub paid_view_secs: u64,
+    /// How long an `Expired` or `OwnerDeleted` tombstone is kept before it
+    /// is pruned. Neither blocks a new upload of the same content; a
+    /// takedown tombstone is kept until governance lifts it.
+    pub tombstone_secs: u64,
+    /// How long a validator's decline of a content id lasts.
+    pub decline_secs: u64,
+    /// The most declines one validator may hold at once.
+    pub max_declines_per_validator: u32,
+}
+
+impl RetentionParams {
+    /// The public testnet's retention.
+    pub const TESTNET: Self = Self {
+        paid_view_secs: 30 * DAY_SECS,
+        tombstone_secs: 30 * DAY_SECS,
+        decline_secs: 365 * DAY_SECS,
+        max_declines_per_validator: 1024,
+    };
+}
+
+impl Default for RetentionParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
+/// Every parameter of the B.U.D. state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudParams {
+    /// Size and lifetime limits.
+    pub limits: BudLimits,
+    /// The storage fee schedule. Its `epochs_per_day` is not read: the
+    /// effective schedule ([`BudParams::fee_schedule`]) derives it from the
+    /// epoch length.
+    pub fees: FeeParams,
+    /// Audit windows and loss times.
+    pub audit: AuditTimes,
+    /// Placement bounds.
+    pub placement: PlacementParams,
+    /// Repair space.
+    pub repair: RepairParams,
+    /// Retention of retired records. A genesis file written before the group
+    /// existed starts with the testnet values.
+    #[serde(default)]
+    pub retention: RetentionParams,
+    /// Seconds per epoch: slot duration times slots per epoch, from the
+    /// genesis file. Not a governance key.
+    pub epoch_secs: u64,
+}
+
+/// This type is exposed for callers of `audit_epochs`, which name it in their signatures.
+///
+/// Audit windows and loss times converted to epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditEpochs {
+    /// Full answer window.
+    pub full_window: u64,
+    /// Mobile answer window.
+    pub mobile_window: u64,
+    /// Full loss time.
+    pub full_loss: u64,
+    /// Mobile loss time.
+    pub mobile_loss: u64,
+    /// Full audit probability.
+    pub full_ppm: u32,
+    /// Mobile audit probability.
+    pub mobile_ppm: u32,
+}
+
+/// The governance keys of the B.U.D. parameters, each `bud.<group>.<field>`.
+pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
+    "bud.limits.max_content_bytes",
+    "bud.limits.min_lifetime_days",
+    "bud.limits.max_lifetime_days",
+    "bud.limits.mobile_quota_min_bytes",
+    "bud.limits.mobile_quota_max_bytes",
+    "bud.fees.price_per_gib_year",
+    "bud.fees.min_fee",
+    "bud.audit.full_window_secs",
+    "bud.audit.mobile_window_secs",
+    "bud.audit.full_loss_secs",
+    "bud.audit.mobile_loss_secs",
+    "bud.audit.full_ppm",
+    "bud.audit.mobile_ppm",
+    "bud.placement.min_full_holders",
+    "bud.placement.max_full_holders",
+    "bud.placement.max_mobile_holders",
+    "bud.placement.ack_deadline_secs",
+    "bud.repair.space_multiplier",
+    "bud.repair.repair_audit_ppm",
+    "bud.retention.paid_view_secs",
+    "bud.retention.tombstone_secs",
+    "bud.retention.decline_secs",
+    "bud.retention.max_declines_per_validator",
+];
+
+impl BudParams {
+    /// The parameters of the public testnet: 3-second slots, 50 slots per
+    /// epoch. A genesis file that names no `bud` set starts with these, its
+    /// epoch length taken from its own slots.
+    pub const TESTNET: Self = Self {
+        limits: BudLimits::TESTNET,
+        fees: FeeParams::TESTNET,
+        audit: AuditTimes {
+            full_window_secs: 2 * 3600,
+            mobile_window_secs: 24 * 3600,
+            full_loss_secs: DAY_SECS,
+            mobile_loss_secs: 7 * DAY_SECS,
+            full_ppm: super::custody::FULL_AUDIT_PPM,
+            mobile_ppm: super::custody::MOBILE_AUDIT_PPM,
+        },
+        placement: PlacementParams {
+            min_full_holders: 4,
+            max_full_holders: 128,
+            max_mobile_holders: 1024,
+            seed_lag_epochs: 3,
+            ack_deadline_secs: 30 * 60,
+        },
+        repair: RepairParams {
+            space_multiplier: 4,
+            repair_audit_ppm: 10_000,
+        },
+        retention: RetentionParams::TESTNET,
+        epoch_secs: TESTNET_EPOCH_SECS,
+    };
+
+    /// The same parameters on a chain whose epoch lasts `epoch_secs`.
+    #[must_use]
+    pub const fn with_epoch_secs(mut self, epoch_secs: u64) -> Self {
+        self.epoch_secs = epoch_secs;
+        self
+    }
+
+    /// This function is exposed for the tests in `src/tests/bud_custody_acceptance.rs`.
+    ///
+    /// Epochs covering `secs` seconds: rounded up, at least one.
+    #[must_use]
+    pub const fn epochs_for(&self, secs: u64) -> u64 {
+        if self.epoch_secs == 0 {
+            return 1;
+        }
+        let n = secs.div_ceil(self.epoch_secs);
+        if n == 0 {
+            1
+        } else {
+            n
+        }
+    }
+
+    /// Epochs per pricing day.
+    #[must_use]
+    pub const fn epochs_per_day(&self) -> u64 {
+        self.epochs_for(DAY_SECS)
+    }
+
+    /// The fee schedule with the pricing day in this chain's epochs.
+    #[must_use]
+    pub const fn fee_schedule(&self) -> FeeParams {
+        FeeParams {
+            price_per_gib_year: self.fees.price_per_gib_year,
+            min_fee: self.fees.min_fee,
+            epochs_per_day: self.epochs_per_day(),
+        }
+    }
+
+    /// Audit windows and loss times in epochs.
+    #[must_use]
+    pub const fn audit_epochs(&self) -> AuditEpochs {
+        AuditEpochs {
+            full_window: self.epochs_for(self.audit.full_window_secs),
+            mobile_window: self.epochs_for(self.audit.mobile_window_secs),
+            full_loss: self.epochs_for(self.audit.full_loss_secs),
+            mobile_loss: self.epochs_for(self.audit.mobile_loss_secs),
+            full_ppm: self.audit.full_ppm,
+            mobile_ppm: self.audit.mobile_ppm,
+        }
+    }
+
+    /// The share acknowledgment deadline in epochs.
+    #[must_use]
+    pub const fn ack_deadline_epochs(&self) -> u64 {
+        self.epochs_for(self.placement.ack_deadline_secs)
+    }
+
+    /// How long a paid view receipt is kept, in epochs.
+    #[must_use]
+    pub const fn paid_view_retention_epochs(&self) -> u64 {
+        self.epochs_for(self.retention.paid_view_secs)
+    }
+
+    /// How long an `Expired` or `OwnerDeleted` tombstone is kept, in epochs.
+    #[must_use]
+    pub const fn tombstone_ttl_epochs(&self) -> u64 {
+        self.epochs_for(self.retention.tombstone_secs)
+    }
+
+    /// How long a decline lasts, in epochs.
+    #[must_use]
+    pub const fn decline_epochs(&self) -> u64 {
+        self.epochs_for(self.retention.decline_secs)
+    }
+
+    /// A lifetime in days as epochs.
+    #[must_use]
+    pub const fn lifetime_epochs(&self, days: u32) -> u64 {
+        self.epochs_per_day().saturating_mul(days as u64)
+    }
+
+    /// Whether the set is usable.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the first inconsistent value.
+    pub fn validate(&self) -> Result<(), String> {
+        self.limits.validate().map_err(|e| format!("{e:?}"))?;
+        if self.epoch_secs == 0 {
+            return Err("bud.epoch_secs must be positive".into());
+        }
+        let a = &self.audit;
+        if a.full_window_secs == 0 || a.mobile_window_secs == 0 {
+            return Err("bud.audit windows must be positive".into());
+        }
+        if a.full_loss_secs < a.full_window_secs || a.mobile_loss_secs < a.mobile_window_secs {
+            return Err("bud.audit loss time must cover at least one answer window".into());
+        }
+        if a.full_ppm > 1_000_000 || a.mobile_ppm > 1_000_000 {
+            return Err("bud.audit rates are ppm".into());
+        }
+        let p = &self.placement;
+        if p.min_full_holders < 4 {
+            return Err("bud.placement.min_full_holders: the fault base needs four".into());
+        }
+        if p.max_full_holders < p.min_full_holders {
+            return Err("bud.placement.max_full_holders below the minimum".into());
+        }
+        if p.seed_lag_epochs < 3 {
+            return Err(
+                "bud.placement.seed_lag_epochs: the seed must be unknown at registration".into(),
+            );
+        }
+        if p.ack_deadline_secs == 0 {
+            return Err("bud.placement.ack_deadline_secs must be positive".into());
+        }
+        let r = &self.repair;
+        if r.space_multiplier < 2 {
+            return Err(
+                "bud.repair.space_multiplier: the first placement needs room to repair".into(),
+            );
+        }
+        if r.repair_audit_ppm > 1_000_000 {
+            return Err("bud.repair.repair_audit_ppm is ppm".into());
+        }
+        let t = &self.retention;
+        if t.paid_view_secs == 0 || t.tombstone_secs == 0 || t.decline_secs == 0 {
+            return Err("bud.retention times must be positive".into());
+        }
+        if t.max_declines_per_validator == 0 {
+            return Err("bud.retention.max_declines_per_validator must be positive".into());
+        }
+        if self.fees.min_fee == 0 || self.fees.price_per_gib_year == 0 {
+            return Err("bud.fees must be positive".into());
+        }
+        Ok(())
+    }
+
+    /// The set with one governance key changed, checked.
+    ///
+    /// # Errors
+    ///
+    /// An unknown key, a value that does not parse, or a result that fails
+    /// [`BudParams::validate`].
+    pub fn with_update(&self, key: &str, value: &str) -> Result<Self, String> {
+        let mut next = *self;
+        let int = |v: &str| -> Result<u64, String> {
+            v.parse::<u64>().map_err(|e| format!("invalid {key}: {e}"))
+        };
+        let small = |v: &str| -> Result<u32, String> {
+            v.parse::<u32>().map_err(|e| format!("invalid {key}: {e}"))
+        };
+        match key {
+            "bud.limits.max_content_bytes" => next.limits.max_content_bytes = int(value)?,
+            "bud.limits.min_lifetime_days" => next.limits.min_lifetime_days = small(value)?,
+            "bud.limits.max_lifetime_days" => next.limits.max_lifetime_days = small(value)?,
+            "bud.limits.mobile_quota_min_bytes" => {
+                next.limits.mobile_quota_min_bytes = int(value)?;
+            }
+            "bud.limits.mobile_quota_max_bytes" => {
+                next.limits.mobile_quota_max_bytes = int(value)?;
+            }
+            "bud.fees.price_per_gib_year" => next.fees.price_per_gib_year = int(value)?,
+            "bud.fees.min_fee" => next.fees.min_fee = int(value)?,
+            "bud.audit.full_window_secs" => next.audit.full_window_secs = int(value)?,
+            "bud.audit.mobile_window_secs" => next.audit.mobile_window_secs = int(value)?,
+            "bud.audit.full_loss_secs" => next.audit.full_loss_secs = int(value)?,
+            "bud.audit.mobile_loss_secs" => next.audit.mobile_loss_secs = int(value)?,
+            "bud.audit.full_ppm" => next.audit.full_ppm = small(value)?,
+            "bud.audit.mobile_ppm" => next.audit.mobile_ppm = small(value)?,
+            "bud.placement.min_full_holders" => next.placement.min_full_holders = small(value)?,
+            "bud.placement.max_full_holders" => next.placement.max_full_holders = small(value)?,
+            "bud.placement.max_mobile_holders" => {
+                next.placement.max_mobile_holders = small(value)?;
+            }
+            "bud.placement.ack_deadline_secs" => next.placement.ack_deadline_secs = int(value)?,
+            "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
+            "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
+            "bud.retention.paid_view_secs" => next.retention.paid_view_secs = int(value)?,
+            "bud.retention.tombstone_secs" => next.retention.tombstone_secs = int(value)?,
+            "bud.retention.decline_secs" => next.retention.decline_secs = int(value)?,
+            "bud.retention.max_declines_per_validator" => {
+                next.retention.max_declines_per_validator = small(value)?;
+            }
+            other => return Err(format!("unknown B.U.D. parameter: {other}")),
+        }
+        next.validate()?;
+        Ok(next)
+    }
+}
+
+impl Default for BudParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_are_wall_clock_whatever_the_epoch() {
+        let testnet = BudParams::TESTNET;
+        let a = testnet.audit_epochs();
+        assert_eq!(a.full_window, 48, "2 hours of 150-second epochs");
+        assert_eq!(a.mobile_window, 576, "24 hours of 150-second epochs");
+        assert_eq!(a.full_loss, 576);
+        assert_eq!(a.mobile_loss, 7 * 576);
+        let hourly = testnet.with_epoch_secs(3600).audit_epochs();
+        assert_eq!(hourly.full_window, 2);
+        assert_eq!(hourly.mobile_window, 24);
+        assert_eq!(testnet.fee_schedule().epochs_per_day, 576);
+        assert_eq!(
+            testnet.with_epoch_secs(3600).fee_schedule().epochs_per_day,
+            24
+        );
+        assert_eq!(testnet.epochs_for(0), 1);
+        assert_eq!(testnet.epochs_for(151), 2);
+    }
+
+    #[test]
+    fn every_governance_key_moves_its_value_and_bad_values_are_refused() {
+        let base = BudParams::TESTNET;
+        base.validate().unwrap();
+        for key in BUD_GOVERNANCE_KEYS {
+            let current = serde_json::to_value(base).unwrap();
+            let (group, field) = key
+                .strip_prefix("bud.")
+                .and_then(|k| k.split_once('.'))
+                .unwrap();
+            let old = current[group][field].as_u64().unwrap();
+            let next = base.with_update(key, &(old + 1).to_string());
+            if let Ok(next) = next {
+                let moved = serde_json::to_value(next).unwrap();
+                assert_eq!(moved[group][field].as_u64(), Some(old + 1), "{key}");
+            }
+        }
+        assert!(base.with_update("bud.audit.full_window_secs", "0").is_err());
+        assert!(base
+            .with_update("bud.placement.min_full_holders", "3")
+            .is_err());
+        assert!(base.with_update("bud.audit.full_loss_secs", "60").is_err());
+        assert!(base.with_update("bud.epoch_secs", "1").is_err());
+        assert!(base.with_update("bud.fees.min_fee", "x").is_err());
+    }
+}

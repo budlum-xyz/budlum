@@ -38,11 +38,10 @@
 //!   * `src/prover/mod.rs::zk_program_hash` - the domain allow-list identity (sha3)
 //!   * `src/ai/execution/guest.rs::stark_program_hash_from_words` - the AI model
 //!     record (sha3)
-//!   * `src/domain/storage_deal.rs` - the storage challenge (sha3)
 //!   * `budzero/bud-proof/src/plonky3_prover.rs` - the **verifier**, the value
 //!     bound into the AIR (`tiny_keccak`)
 //!
-//! That all four give the same result is an **assumption**, and assumptions go
+//! That all three give the same result is an **assumption**, and assumptions go
 //! stale. If they diverge, what happens is silent and bad: the hash written to
 //! the allow-list differs from the hash the verifier computes from the proof.
 //! At that moment either every honest proof is rejected (the domain locks up)
@@ -685,7 +684,7 @@ fn is_scannable(path: &Path) -> bool {
 /// locations by hand. If the same hash is produced in a fourth place tomorrow, a
 /// hand-kept list would stay silent - and that silence is exactly what the gate
 /// exists to protect against. The measurement confirmed it: the tree had more
-/// (`src/execution/zkvm.rs`, `src/ai_inference/verify.rs`, `src/domain/storage_deal.rs`).
+/// (`src/execution/zkvm.rs`, `src/ai_inference/verify.rs`).
 ///
 /// The gate now says "find whatever is there and inspect it" rather than "inspect what I know about".
 fn discover_producers(root: &Path) -> Vec<Producer> {
@@ -857,38 +856,6 @@ pub fn run(root: &Path) -> Result<String, String> {
     verify_canonical_parts(root)?;
     verify_proof_side_canonical_set(root)?;
 
-    // Reproduce the storage challenge program from the ISA rule and compare it
-    //    with what is written in the tree.
-    let deal_path = root.join("src/domain/storage_deal.rs");
-    {
-        let text = fs::read_to_string(&deal_path).map_err(|e| {
-            format!("regeneration: cannot read src/domain/storage_deal.rs for the storage challenge program: {e}")
-        })?;
-        let text = without_comments(&text);
-        if !text.contains("Opcode::VerifyMerkle") {
-            return Err(String::from(
-                "regeneration: src/domain/storage_deal.rs no longer builds the VerifyMerkle \
-                 storage challenge program this gate reproduces from the ISA rule.",
-            ));
-        }
-        {
-            let regenerated_hash = keccak256(&canonical_program_bytes(&first));
-            // The program in the tree consists of these two instructions; the imm
-            // and register fields are written in the source. On drift the hash will not match.
-            let expects_imm_256 = text.contains("imm: 256");
-            let expects_regs = text.contains("rd: 1,") && text.contains("rs1: 2,");
-            if !(expects_imm_256 && expects_regs) {
-                return Err(format!(
-                    "regeneration: the storage challenge program has drifted. \
-                     The canonical hash reproduced from the ISA rule is {}, but \
-                     src/domain/storage_deal.rs no longer writes the same instruction form \
-                     (imm: 256 / rd: 1 / rs1: 2 were expected).",
-                    &hex32(&regenerated_hash)[..16]
-                ));
-            }
-        }
-    }
-
     // 4. The canonical program-hash value: the storage-challenge program
     //    reproduced above, hashed, and held against pin 0.
     //
@@ -1049,19 +1016,6 @@ fn canonical_loop(name: &str, arg: &str) -> String {
 
 /// Writes the healthy state of the canary tree.
 fn write_good(tmp: &Path) -> Result<(), String> {
-    // The storage-challenge check reads this file by shape, and the drift
-    // canaries tamper with it: a canary that only resets the files below
-    // would inherit the previous canary's tampered instruction form and the
-    // deletion-repair check would fail for the wrong reason (measured on
-    // `rejenerasyon-wheeler-matmul@08261be`: the repair canary died on the
-    // stale `imm: 512` line left behind by the tamper). Good tree means good
-    // in every checked file, so reset it here too.
-    fs::create_dir_all(tmp.join("src/domain")).map_err(|e| e.to_string())?;
-    fs::write(
-        tmp.join("src/domain/storage_deal.rs"),
-        "Opcode::VerifyMerkle => Instruction { rd: 1, rs1: 2, rs2: 3, imm: 256 }.encode(),\n",
-    )
-    .map_err(|e| e.to_string())?;
     fs::write(
         tmp.join("src/prover/mod.rs"),
         canonical_loop("zk_program_hash", "program"),
@@ -1280,20 +1234,6 @@ fn run_drift_canaries(tmp: &Path) -> Result<(), String> {
         let _ = fs::remove_dir_all(tmp);
         return Err(String::from(
             "self-test: losing the canonical generation points went uncaught",
-        ));
-    }
-
-    // Drift 4: the canonical program is changed (caught by reproduction from the ISA).
-    write_good(tmp)?;
-    fs::write(
-        tmp.join("src/domain/storage_deal.rs"),
-        "let p = Opcode::VerifyMerkle; rd: 1, rs1: 2, imm: 512,\n",
-    )
-    .map_err(|e| e.to_string())?;
-    if run(tmp).is_ok() {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "self-test: a changed storage challenge program was not caught",
         ));
     }
 

@@ -25,15 +25,18 @@ fn funded_state(addr: Address, balance: u64) -> AccountState {
     st
 }
 
-#[test]
-fn private_transfer_with_composite_authorization_executes() {
-    use crate::crypto::ctx::PRIVATE_TRANSFER_V1;
-    use crate::crypto::key_derivation::RootSecret;
-
-    let account = RootSecret::derive(&[7u8; 32], "")
+fn policy_account(
+    row: crate::crypto::auth_policy::DeviceRow,
+) -> crate::crypto::key_derivation::PolicyAccount {
+    crate::crypto::key_derivation::RootSecret::derive(&[7u8; 32], "")
         .unwrap()
-        .user_account(0, 0)
-        .unwrap();
+        .policy_account(0, 0, 0, row, 0)
+        .unwrap()
+}
+
+#[test]
+fn private_transfer_with_policy_authorization_executes() {
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::TestFast);
     let from = Address::from(account.address);
     let mut state = funded_state(from, 1_000_000);
     let chain_id = crate::core::transaction::DEFAULT_CHAIN_ID;
@@ -47,18 +50,9 @@ fn private_transfer_with_composite_authorization_executes() {
         .unwrap();
 
     let digest = PrivateTransferSubmit::compute_public_digest(&[nullifier], &[output]);
-    let auth_message =
-        PrivateTransferSubmit::authorization_message(chain_id, from.as_bytes(), 0, &digest);
-    let authorization_sig = account
-        .signing
-        .sign_in(
-            &state.scheme_registry,
-            PRIVATE_TRANSFER_V1,
-            &auth_message,
-            &[4u8; 32],
-        )
-        .unwrap()
-        .encode();
+    // The policy signature over the transaction is the authorization: the
+    // separate field stays empty.
+    let authorization_sig = Vec::new();
     let submit = PrivateTransferSubmit {
         spent_commitments: vec![commitment],
         nullifiers: vec![nullifier],
@@ -79,24 +73,18 @@ fn private_transfer_with_composite_authorization_executes() {
         chain_id,
         TransactionType::PrivateTransferSubmit(Box::new(submit)),
     );
-    tx.sign_v7(
-        &state.scheme_registry,
-        &account.signing,
-        &account.recovery_public_key,
-        &[5u8; 32],
-    )
-    .unwrap();
+    tx.sign_v9(&mut account.signer, 0, &[5u8; 32]).unwrap();
 
     assert!(tx.verify_in(&state.scheme_registry));
-    // The composite authorization itself is accepted - the executor reaches
+    // The policy authorization itself is accepted - the executor reaches
     // past shape, digest and signature - and then stops at the bundle door.
     // `prove_confidential_bundle` cannot open YK1..YK4 yet (the predicate
     // opcodes are gated: `ActivationClosed(Yk1Ownership)`), so a transfer that
     // really carries a verifying bundle does not exist on this tree. The test
-    // therefore pins the door a composite-authorized, bundle-less transfer
+    // therefore pins the door a policy-authorized, bundle-less transfer
     // meets, instead of asserting a settlement the proofs cannot support.
     let err = Executor::apply_transaction_checked(&mut state, &tx)
-        .expect_err("a composite-authorized transfer with no bundle must be refused");
+        .expect_err("a policy-authorized transfer with no bundle must be refused");
     assert_eq!(err.code(), "private_transfer_no_proof_bundle", "{err}");
     assert!(
         state.note_registry.contains_commitment(&commitment),
@@ -457,14 +445,9 @@ fn signed_tx(kp: &KeyPair, chain_id: u64, tx_type: TransactionType) -> Transacti
 #[test]
 fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    use crate::crypto::ctx::PRIVATE_TRANSFER_V1;
-    use crate::crypto::key_derivation::RootSecret;
-    let account = RootSecret::derive(&[7u8; 32], "")
-        .unwrap()
-        .user_account(0, 0)
-        .unwrap();
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
     let from = Address::from(account.address);
-    for chain_id in [Network::Mainnet.chain_id().value(), 999_999] {
+    for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
         let proof = hash_from_field(0xA11CE);
         let c_in = L1NoteRegistry::derive_commitment(&from, &proof);
@@ -475,18 +458,7 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
             .insert_note_for_owner(c_in, from)
             .unwrap();
         let digest = PrivateTransferSubmit::compute_public_digest(&[n1], &[c_out]);
-        let auth_msg =
-            PrivateTransferSubmit::authorization_message(chain_id, from.as_bytes(), 0, &digest);
-        let authorization_sig = account
-            .signing
-            .sign_in(
-                &state.scheme_registry,
-                PRIVATE_TRANSFER_V1,
-                &auth_msg,
-                &[4u8; 32],
-            )
-            .unwrap()
-            .encode();
+        let authorization_sig = Vec::new();
         let sub = PrivateTransferSubmit {
             spent_commitments: vec![c_in],
             nullifiers: vec![n1],
@@ -506,13 +478,7 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivateTransferSubmit(Box::new(sub)),
         );
-        tx.sign_v7(
-            &state.scheme_registry,
-            &account.signing,
-            &account.recovery_public_key,
-            &[5u8; 32],
-        )
-        .unwrap();
+        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -531,13 +497,9 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
 #[test]
 fn note_insert_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    use crate::crypto::key_derivation::RootSecret;
-    let account = RootSecret::derive(&[7u8; 32], "")
-        .unwrap()
-        .user_account(0, 0)
-        .unwrap();
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
     let from = Address::from(account.address);
-    for chain_id in [Network::Mainnet.chain_id().value(), 999_999] {
+    for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
         let c = hash_from_field(42);
         let mut tx = Transaction::new_with_chain_id(
@@ -550,13 +512,7 @@ fn note_insert_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivacyNoteInsert(c),
         );
-        tx.sign_v7(
-            &state.scheme_registry,
-            &account.signing,
-            &account.recovery_public_key,
-            &[5u8; 32],
-        )
-        .unwrap();
+        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -1117,80 +1073,6 @@ fn privacy_confidential_bundle_refuses_unbound_yk1_on_testnet() {
     // Independent privacy authorization, conservation and mainnet-gate
     // regression tests still check their own boundaries; this test pins the
     // missing witness-backed predicate gate instead of declaring success.
-}
-
-#[test]
-fn privacy_threshold_escrow_7_of_4_unlocks_on_devnet() {
-    use crate::core::chain_config::Network;
-    use crate::privacy::{
-        EscrowCommittee, ThresholdEscrow, ThresholdEscrowError, THRESHOLD_ESCROW_N,
-        THRESHOLD_ESCROW_T,
-    };
-
-    assert_eq!(THRESHOLD_ESCROW_N, 7);
-    assert_eq!(THRESHOLD_ESCROW_T, 4);
-    let devnet = Network::Devnet.chain_id().value();
-    let recipient = Address::from([0x77u8; 32]);
-    let seeds: [[u8; 32]; 7] = std::array::from_fn(|i| {
-        let mut s = [0u8; 32];
-        s[0] = (i as u8) + 1;
-        s[31] = 0x5A;
-        s
-    });
-    let members = (0..THRESHOLD_ESCROW_N)
-        .map(|i| EscrowCommittee::member_from_seed(i as u8, &seeds[i]).unwrap())
-        .collect();
-    let committee = EscrowCommittee {
-        escrow_id: [0x19u8; 32],
-        chain_id: devnet,
-        epoch: 1,
-        nonce: 0,
-        members,
-    };
-    let mut escrow = ThresholdEscrow::open(committee, [0x88u8; 32]).unwrap();
-    let shares: Vec<_> = (0..4)
-        .map(|i| escrow.sign_share(i as u8, &seeds[i], &recipient).unwrap())
-        .collect();
-    let quorum_proof = escrow.prove_quorum_predicate(4, &recipient).unwrap();
-
-    // Duplicate signer is refused.
-    let dup_shares = vec![
-        shares[0].clone(),
-        shares[0].clone(),
-        shares[1].clone(),
-        shares[2].clone(),
-    ];
-    assert_eq!(
-        escrow.unlock(&recipient, &dup_shares, &quorum_proof),
-        Err(ThresholdEscrowError::DuplicateSigner(0))
-    );
-
-    // Fewer than t = 4 valid shares is refused.
-    assert_eq!(
-        escrow.unlock(&recipient, &shares[..3], &quorum_proof),
-        Err(ThresholdEscrowError::InsufficientShares { got: 3, need: 4 })
-    );
-
-    let mut closed = escrow.clone();
-    closed.committee.chain_id = Network::Testnet.chain_id().value();
-    let refusal =
-        Executor::process_threshold_escrow_unlock(&mut closed, &recipient, &shares, &quorum_proof)
-            .expect_err("testnet escrow entry remains closed");
-    assert_eq!(refusal.code(), "privacy_testnet_closed");
-    assert!(!closed.unlocked);
-
-    // 4 valid ML-DSA-65 committee shares + YK6 STARK unlock cleanly via Executor.
-    let receipt =
-        Executor::process_threshold_escrow_unlock(&mut escrow, &recipient, &shares, &quorum_proof)
-            .expect("7-of-4 threshold escrow unlocks on devnet 45262");
-    assert_ne!(receipt, [0u8; 32]);
-    assert!(escrow.unlocked);
-
-    // Replay unlock fails closed.
-    assert_eq!(
-        escrow.unlock(&recipient, &shares, &quorum_proof),
-        Err(ThresholdEscrowError::AlreadyUnlocked)
-    );
 }
 
 #[test]

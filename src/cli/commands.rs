@@ -219,6 +219,12 @@ pub struct NodeConfig {
     #[arg(long)]
     pub backup_now: bool,
 
+    /// Print the OpenRPC document of this node's JSON-RPC surface and exit
+    /// (the same document `rpc.discover` answers; `docs/openrpc.json` is a
+    /// copy of it).
+    #[arg(long)]
+    pub print_openrpc: bool,
+
     /// Restore a backup into `db_path` (which must be empty) and exit.
     #[arg(long)]
     pub restore_backup: Option<String>,
@@ -353,22 +359,10 @@ pub struct NodeConfig {
     /// Vendor-native BLS mechanism ID for PKCS#11.
     #[arg(long)]
     pub pkcs11_bls_mechanism: Option<String>,
-    /// Vendor-native PQ mechanism ID for PKCS#11.
-    #[arg(long)]
-    pub pkcs11_pq_mechanism: Option<String>,
     /// Operator-configured BLS public key (hex), cross-checked against the
     /// HSM-held `PUBLIC_KEY` object at startup.
     #[arg(long)]
     pub pkcs11_bls_public_key: Option<String>,
-    /// Operator-configured PQ public key (hex), cross-checked the same way.
-    #[arg(long)]
-    pub pkcs11_pq_public_key: Option<String>,
-
-    /// Label of the validator ML-DSA-65 key pair in the token. When set the
-    /// PQ key signs through the PKCS#11 3.2 standard mechanism, the
-    /// first path; `pkcs11_pq_mechanism` is the fallback for tokens without 3.2.
-    #[arg(long)]
-    pub pkcs11_pq_key_label: Option<String>,
 
     /// Enable the node-local pruning manager. Consensus governance is always
     /// represented by its signed `Vote` transactions; it is not a startup
@@ -384,22 +378,6 @@ pub struct NodeConfig {
     /// feature; without it there is nothing to suppress).
     #[arg(long)]
     pub features_archive_mode: bool,
-
-    // Storage Node Config (B.U.D.). Both booleans take a value
-    // (`--storage-enabled=false`); as bare flags with a `true` default
-    // neither could be switched off from the command line.
-    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
-    pub storage_enabled: bool,
-
-    #[arg(long, default_value = "3")]
-    pub storage_replication_factor: usize,
-
-    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
-    pub storage_mandatory_sharding: bool,
-
-    /// `[anchor]` section: the PQ anchor emission of this node.
-    #[arg(skip)]
-    pub anchor: AnchorSection,
     // --- Outbound bridge (relayer) ---
     //
     // `RelayerWorker::with_adapters` existed and nothing called it, because
@@ -474,6 +452,7 @@ impl Default for NodeConfig {
             backup_interval_secs: 3600,
             backup_retention_count: 24,
             backup_now: false,
+            print_openrpc: false,
             restore_backup: None,
             migrate_v2: None,
             p2p_identity_file: None,
@@ -506,17 +485,10 @@ impl Default for NodeConfig {
             pkcs11_bls_key_label: None,
             hsm_socket_path: "./data/hsm/socket.sock".to_string(),
             pkcs11_bls_mechanism: None,
-            pkcs11_pq_mechanism: None,
             pkcs11_bls_public_key: None,
-            pkcs11_pq_public_key: None,
-            pkcs11_pq_key_label: None,
             features_pruning: false,
             features_verify_merkle: false,
             features_archive_mode: false,
-            storage_enabled: true,
-            storage_replication_factor: 3,
-            storage_mandatory_sharding: true,
-            anchor: AnchorSection::default(),
         }
     }
 }
@@ -535,7 +507,6 @@ pub struct FileConfig {
     pub validator: Option<ValidatorSection>,
     pub features: Option<FeaturesSection>,
     pub consensus: Option<ConsensusSection>, // for integration of other sections
-    pub anchor: Option<AnchorSection>,
     pub compat: Option<CompatSection>,
 }
 
@@ -572,51 +543,6 @@ pub struct CompatGatewayListenerSection {
     pub enabled: Option<bool>,
     pub listener: Option<String>,
     pub rest_listener: Option<String>,
-}
-
-/// The `[anchor]` section: how this node emits PQ anchors.
-///
-/// `mode = "off"` (default) emits nothing. `"devnet"` signs with the public
-/// development keys and refuses any chain but devnet. `"production"` signs
-/// with the node's own HSM keys, needs the genesis `anchor_ledger`, a key
-/// ceremony record attested by the cold committee and a passing self-test.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorSection {
-    /// off | devnet | production
-    pub mode: Option<String>,
-    /// Node-local anchor log (JSONL); the seal log sits next to it.
-    pub log_path: Option<String>,
-    /// The ceremony record JSON file (production).
-    pub ceremony_file: Option<String>,
-    /// The cold wallet committee file that attests the ceremony (production).
-    pub cold_committee_file: Option<String>,
-    /// PKCS#11 token holding this node's anchor and seal keys (production).
-    pub pkcs11: Option<AnchorPkcs11Section>,
-}
-
-/// The token and the key objects of the anchor signers of this node.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorPkcs11Section {
-    pub module_path: Option<String>,
-    pub slot_id: Option<u64>,
-    pub token_pin_env: Option<String>,
-    /// One entry per ledger slot this node signs for.
-    pub anchor_keys: Option<Vec<AnchorKeyLabel>>,
-    /// Label of the SLH-DSA-SHAKE-256s Root Seal key object.
-    pub seal_key_label: Option<String>,
-}
-
-/// The key object of one anchor ledger slot.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub struct AnchorKeyLabel {
-    pub slot: u8,
-    pub label: String,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -730,18 +656,13 @@ pub struct Pkcs11Section {
     /// Hex or decimal string (e.g. "0x80000001" or "2147483649").
     /// If absent, BLS signing falls back to software (data object).
     pub bls_mechanism: Option<String>,
-    /// Operator-configured BLS/PQ public keys (hex) for the startup
+    /// Operator-configured BLS public key (hex) for the startup
     /// cross-check.
     pub bls_public_key: Option<String>,
-    pub pq_public_key: Option<String>,
-    /// Label of the ML-DSA-65 key pair signed with through PKCS#11 3.2.
-    pub pq_key_label: Option<String>,
     /// Label of the token object the vendor-native BLS mechanism signs
     /// through (). Absent means the compiled-in `BUD_BLS_KEY`, which is
     /// what every existing deployment uses.
     pub bls_key_label: Option<String>,
-    /// Vendor-native PQ/Dilithium mechanism ID.
-    pub pq_mechanism: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -753,7 +674,6 @@ pub struct FeaturesSection {
     pub verify_merkle: Option<bool>,
     /// Mobile mode (lightweight P2P/sharding)
     pub mobile_mode: Option<bool>,
-    pub storage: Option<bool>,
     /// Archive node: full block history retained even when pruning runs.
     pub archive_mode: Option<bool>,
 }
@@ -1107,21 +1027,12 @@ impl NodeConfig {
                     if self.pkcs11_token_pin_env.is_none() {
                         self.pkcs11_token_pin_env = pkcs11.token_pin_env;
                     }
-                    // Vendor-native BLS/PQ mechanism IDs
+                    // Vendor-native BLS mechanism ID
                     if self.pkcs11_bls_mechanism.is_none() {
                         self.pkcs11_bls_mechanism = pkcs11.bls_mechanism;
                     }
-                    if self.pkcs11_pq_mechanism.is_none() {
-                        self.pkcs11_pq_mechanism = pkcs11.pq_mechanism;
-                    }
                     if self.pkcs11_bls_public_key.is_none() {
                         self.pkcs11_bls_public_key = pkcs11.bls_public_key;
-                    }
-                    if self.pkcs11_pq_public_key.is_none() {
-                        self.pkcs11_pq_public_key = pkcs11.pq_public_key;
-                    }
-                    if self.pkcs11_pq_key_label.is_none() {
-                        self.pkcs11_pq_key_label = pkcs11.pq_key_label;
                     }
                     if self.pkcs11_bls_key_label.is_none() {
                         self.pkcs11_bls_key_label = pkcs11.bls_key_label;
@@ -1155,13 +1066,6 @@ impl NodeConfig {
             if let Some(mobile) = features.mobile_mode {
                 self.mobile_mode = mobile;
             }
-            if let Some(storage) = features.storage {
-                self.storage_enabled = storage;
-            }
-        }
-
-        if let Some(anchor) = fc.anchor {
-            self.anchor = anchor;
         }
 
         if let Some(consensus) = fc.consensus {
@@ -1339,7 +1243,7 @@ impl NodeConfig {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn pruning_policy(&self) -> Result<crate::persistence::PruningPolicy, String> {
+    fn pruning_policy(&self) -> Result<crate::persistence::PruningPolicy, String> {
         let mode = crate::persistence::NodeMode::from_role(&self.role)
             .ok_or_else(|| format!("unknown node role '{}'", self.role))?;
         Ok(crate::persistence::PruningPolicy {
@@ -1988,22 +1892,13 @@ mod tests {
             Some(("fe80::1".to_string(), 30303))
         );
     }
-    /// `--storage-enabled=false` and `--mobile-charging=false` must reach the
-    /// config; as `SetTrue` flags the false value was rejected outright.
+    /// `--mobile-charging=false` must reach the config; as a `SetTrue` flag
+    /// the false value was rejected outright.
     #[test]
     fn boolean_options_can_be_switched_off() {
-        let cfg = NodeConfig::parse_from([
-            "budlum",
-            "--storage-enabled=false",
-            "--storage-mandatory-sharding=false",
-            "--mobile-charging=false",
-        ]);
-        assert!(!cfg.storage_enabled);
-        assert!(!cfg.storage_mandatory_sharding);
+        let cfg = NodeConfig::parse_from(["budlum", "--mobile-charging=false"]);
         assert!(!cfg.mobile_charging);
         let default = NodeConfig::parse_from(["budlum"]);
-        assert!(default.storage_enabled);
-        assert!(default.storage_mandatory_sharding);
         assert!(default.mobile_charging);
     }
 

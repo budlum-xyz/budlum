@@ -128,7 +128,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    # Measured on 2026-12-14: with no build cache to restore ("No cache
+    # found"), the macOS release build of the library took 234 minutes, six
+    # short of the old 240 minute limit; with a cache the whole job takes
+    # about 25. 330 keeps a cold macOS build inside the limit and under the
+    # 360 minute ceiling of a hosted job.
+    timeout-minutes: 330
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -201,7 +206,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
+          # The digest test lives in the library, so `--lib` reuses the binary
+          # the step above built. Without it cargo built every integration
+          # target in release as well; on macOS that second build took 81
+          # minutes and, on a slower runner, pushed the job past its limit.
+          cargo test --release --lib -- consensus_scenario_digest --nocapture 2>&1 | tee digest-${{ matrix.os }}.txt
           grep -E "^CONSENSUS_DIGEST=[0-9a-f]{64}$" digest-${{ matrix.os }}.txt \
             | tail -1 | cut -d= -f2 > digest-${{ matrix.os }}.hex
           test -s digest-${{ matrix.os }}.hex

@@ -21,6 +21,7 @@
 //! configuration, so a digest computed by a node is the digest the proving
 //! program computes.
 
+pub mod agg_key;
 pub mod aggregator;
 pub mod air_registry;
 pub mod backend;
@@ -42,9 +43,8 @@ pub mod params;
 pub mod pool;
 pub mod programs;
 pub mod schemes;
-pub mod shadow;
 pub mod stark;
 pub mod universal_light_proof;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

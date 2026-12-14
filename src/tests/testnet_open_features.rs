@@ -1,0 +1,248 @@
+//! Launch verdicts for the features open on testnet from the first day.
+//!
+//! Each verdict shows that the testnet chain id admits the feature. The
+//! acceptance tests the feature had to pass before it opened are its launch
+//! gates; `.quality/testnet-feature-matrix.toml` lists them with its row, and
+//! the launch-matrix gate requires each of them to be a test that exists.
+
+use std::collections::BTreeMap;
+
+use crate::bud::tx::BudTx;
+use crate::consensus::ldf::echo::{check_echo, EchoAttestation, EchoContext, EchoDomain};
+use crate::consensus::ldf::lock::LaneFlags;
+use crate::consensus::ldf::params::LdfParams;
+use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
+use crate::core::account::AccountState;
+use crate::core::address::Address;
+use crate::core::chain_config::Network;
+use crate::core::transaction::{Transaction, TransactionType};
+use crate::execution::executor::check_transaction_features;
+
+fn testnet() -> u64 {
+    Network::Testnet.chain_id().value()
+}
+
+/// Every transaction of `doors` passes the testnet launch boundary.
+fn admitted(doors: Vec<BudTx>) {
+    for tx in doors {
+        let kind = TransactionType::Bud(Box::new(tx));
+        if let Err(error) = check_transaction_features(testnet(), &kind) {
+            panic!("testnet refused {kind:?}: {}", error.code());
+        }
+    }
+}
+
+#[test]
+fn locked_block_ldf_is_open_on_testnet() {
+    let params = LdfParams::for_chain(testnet());
+    assert_eq!(
+        params,
+        LdfParams {
+            epoch_slots: params.epoch_slots,
+            checkpoint_blocks: params.checkpoint_blocks,
+            ..LdfParams::testnet()
+        }
+    );
+    assert_eq!(params.max_lock_ranks, 3);
+    assert_eq!(params.provisional_min_round, 2);
+    // Every testnet checkpoint height carries the checkpoint flag the
+    // certificate rule reads.
+    let checkpoint = params.checkpoint_blocks;
+    assert!(params.is_checkpoint(checkpoint));
+    assert!(LaneFlags::positional(checkpoint, testnet()).has(LaneFlags::CHECKPOINT));
+    assert!(!LaneFlags::positional(checkpoint + 1, testnet()).has(LaneFlags::CHECKPOINT));
+}
+
+#[test]
+fn echo_grade_is_open_on_testnet() {
+    let params = LdfParams::for_chain(testnet());
+    let lane_a: BTreeMap<[u8; 32], u128> = [([1; 32], 10)].into_iter().collect();
+    let lane_b: BTreeMap<[u8; 32], u128> = [([2; 32], 10)].into_iter().collect();
+    let domain = EchoDomain {
+        domain_id: 3,
+        family: FinalityFamily::StakeQuorum,
+        adapter: "bft-quorum-commit".into(),
+        signers: [([10; 32], 5), ([11; 32], 5)].into_iter().collect(),
+        shares_hub_engine: false,
+    };
+    let attestation = EchoAttestation {
+        checkpoint: 100,
+        checkpoint_hash: [6; 32],
+        certificate_digest: [7; 32],
+        domain_id: 3,
+        family: FinalityFamily::StakeQuorum,
+        domain_height: 40,
+        commitment_digest: [5; 32],
+        domain_finality_digest: [8; 32],
+        confirmations: 0,
+        guarantee: FinalityGuarantee::settlement_hub(),
+    };
+    let ctx = EchoContext {
+        lane_a: &lane_a,
+        lane_b: &lane_b,
+        counted: &[],
+        current_checkpoint: 100,
+        recorded_certificate: Some([7; 32]),
+        params: &params,
+    };
+    assert_eq!(check_echo(&attestation, &domain, &ctx), Ok(()));
+}
+
+#[test]
+fn bud_core_is_open_on_testnet() {
+    admitted(vec![
+        BudTx::CustodyAck { object: [1; 32] },
+        BudTx::RenewObject {
+            object: [1; 32],
+            extra_epochs: 10,
+        },
+        BudTx::ReleaseShares {
+            object: [1; 32],
+            segment: None,
+            lower_quota_bytes: 0,
+        },
+        BudTx::DeleteObject { object: [1; 32] },
+    ]);
+}
+
+#[test]
+fn direct_grants_is_open_on_testnet() {
+    admitted(vec![
+        BudTx::RevokeViewGrant {
+            grant_tag: [2; 32],
+            revoke_secret: [3; 32],
+        },
+        BudTx::SocialDelete {
+            nft: [4; 32],
+            grant_shreds: Vec::new(),
+        },
+    ]);
+}
+
+#[test]
+fn text_qr_single_frame_is_open_on_testnet() {
+    use crate::bud::single_frame::{base45_decode, base45_encode, fits_single_frame};
+    let bytes = b"bud text v2".to_vec();
+    assert_eq!(base45_decode(&base45_encode(&bytes)).unwrap(), bytes);
+    assert!(fits_single_frame(64));
+}
+
+#[test]
+fn carriage_fact_ledger_is_open_on_testnet() {
+    use crate::settlement::binding_proof::{apply_attachments, ProofAttachment};
+    let carrier = Address::from([0x11; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&carrier, 1_000);
+    let mut tx = Transaction::new_with_chain_id(
+        carrier,
+        Address::zero(),
+        0,
+        1,
+        0,
+        Vec::new(),
+        testnet(),
+        TransactionType::Transfer,
+    );
+    tx.proofs = vec![ProofAttachment::Fact([9; 32])];
+    assert!(check_transaction_features(testnet(), &tx.tx_type).is_ok());
+    // The fact ledger answers: an unknown fact is refused for itself, not
+    // for the network.
+    let error = apply_attachments(&mut state, &tx).unwrap_err();
+    assert!(!error.contains("testnet"), "{error}");
+}
+
+#[test]
+fn key_release_board_is_open_on_testnet() {
+    admitted(vec![
+        BudTx::RegisterBoardKey {
+            kem_public: vec![5; 8],
+            lane: None,
+        },
+        BudTx::ConsumeGrant {
+            grant_tag: [6; 32],
+            ephemeral_public: vec![7; 8],
+            fee_atoms: 1,
+            height: 1,
+        },
+        BudTx::ReportRelease { grant_tag: [6; 32] },
+    ]);
+}
+
+#[test]
+fn polen_is_open_on_testnet() {
+    admitted(vec![
+        BudTx::ListForSale {
+            nft: [1; 32],
+            object: [2; 32],
+            price_atoms: 10,
+            key_digest: [3; 32],
+            receive_key: vec![4; 8],
+            board_grant: None,
+            bond_atoms: 10,
+            preview: None,
+        },
+        BudTx::BuySale {
+            listing: [5; 32],
+            encapsulated: vec![6; 8],
+        },
+        BudTx::AnswerSale {
+            sale: [7; 32],
+            masked_key: [8; 32],
+        },
+        BudTx::DisputeSale {
+            sale: [7; 32],
+            seed: [9; 32],
+        },
+        BudTx::CloseSale { sale: [7; 32] },
+        BudTx::Delist { listing: [5; 32] },
+    ]);
+}
+
+#[test]
+fn wallet_catalog_is_open_on_testnet() {
+    admitted(vec![BudTx::SetCatalog {
+        tag: [1; 32],
+        object: [2; 32],
+    }]);
+}
+
+#[test]
+fn reference_fabric_is_open_on_testnet() {
+    admitted(vec![
+        BudTx::BurnReference { nft: [1; 32] },
+        BudTx::CompleteRetire {
+            object: [2; 32],
+            evidence: Vec::new(),
+        },
+    ]);
+}
+
+#[test]
+fn embedded_link_is_open_on_testnet() {
+    use crate::bud::embed::{embed_mark, read_mark, EmbeddedLink, MARK_OPEN, MIN_MARK_SIDE};
+    const { assert!(MARK_OPEN, "previews carry the mark on testnet") };
+    let link = EmbeddedLink::for_object(&[0x5a; 32]);
+    let (w, h) = (640, 480);
+    assert!(w.min(h) >= MIN_MARK_SIDE);
+    // A preview with light, edges and grain, as a photograph has.
+    let mut luma: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let light = 60 + (x * 120) / w + (y * 50) / h;
+            let edge = if (x / 64 + y / 48) % 2 == 0 { 20 } else { 0 };
+            let grain = usize::from(
+                crate::core::hash::hash_fields_bytes(&[b"grain", &i.to_le_bytes()])[0] % 9,
+            );
+            u8::try_from((light + edge + grain).min(255)).unwrap()
+        })
+        .collect();
+    embed_mark(&mut luma, w, h, &link).unwrap();
+    assert_eq!(read_mark(&luma, w, h).unwrap(), link);
+}
+
+#[test]
+fn pull_profiles_is_open_on_testnet() {
+    use crate::light_client::export_profile::ExportProfile;
+    assert!(ExportProfile::parse("evm-ldf").is_some());
+    assert!(ExportProfile::parse("wasm-ldf").is_some());
+}

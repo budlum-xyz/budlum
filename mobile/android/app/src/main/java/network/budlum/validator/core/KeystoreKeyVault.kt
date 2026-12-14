@@ -11,13 +11,12 @@ import javax.crypto.spec.GCMParameterSpec
  * 1. Owner spend/stake/rotation/unbonding is REFUSED in this build. The planned
  *    ML-DSA-87 owner wallet and Keystore-bound biometric/PIN authorization are
  *    not connected. No caller-controlled string may bypass this refusal.
- * 2. Operator (`ML-DSA-65`) and BLS wrapping is a local key-storage model;
- *    its non-authenticated AES key is not an owner authorization or a working
- *    background duty transport. The app never claims these keys can validate.
+ * 2. The retired operator-signature profile is disabled. Only BLS presence-key
+ *    wrapping remains a local storage model; it is not owner authorization or
+ *    a working background duty transport.
  */
 enum class KeyPurpose(val aadLabel: String, val requiresBiometricOrPin: Boolean) {
     OwnerSpendMlDsa87("BDLM_ANDROID_OWNER_MLDSA87_V1", true),
-    OperatorDutyMlDsa65("BDLM_ANDROID_OPERATOR_MLDSA65_V1", false),
     PresenceBls12381("BDLM_ANDROID_PRESENCE_BLS_V1", false),
 }
 

@@ -1,0 +1,1018 @@
+# B.U.D. (Broad Universal Database)
+
+B.U.D. is Budlum's single content storage system. It carries no number: there
+is one model, one module (`src/bud/`), one transaction door (`BudTx`) and one
+RPC service (`BudRpcService`). This page states the model and the part of it
+that is in the tree with a test. It claims nothing that a test does not show.
+
+## Broad Universal Database in ten minutes
+
+```bash
+bud wallet create --key-file ./secrets/wallet.json
+bud faucet request --url https://faucet.<TESTNET_DOMAIN> --address <address>
+K="--key-file ./secrets/wallet.json"
+
+# 1. Store a file. It is sealed on this machine before anything leaves it.
+bud storage put $K ./notes.pdf --days 365
+#    -> commitment 0x...  (this is the object's name)
+
+# 2. Look at it.
+bud storage status $K 0x<commitment>       # who holds it, is it healthy
+bud storage text   $K 0x<commitment> --bof # the object as plain text
+
+# 3. Share it once with a friend (their key from `bud storage receive-key`).
+bud storage grant $K 0x<commitment> --to <receive key> --once
+
+# 4. Publish a post as an NFT. Anyone can read the text under it.
+bud storage put $K ./post.txt --public --mint
+
+# 5. Turn the content into the QR video and the video back into the content.
+bud storage qr $K 0x<commitment> --out-dir ./qr
+bud storage qr $K 0x<commitment> --play ./qr --out ./post.txt
+
+# 6. Delete it. The shares are removed once the deletion is final.
+bud storage delete $K 0x<commitment>
+```
+
+What the chain knows about a sealed object: its commitment, its padded size,
+its owner and its expiry. Its real length, its type and its content stay
+sealed: the commitment and the content id are salted per object, so sealing
+the same file twice shares no value.
+
+## 1. Model, segmentation and status
+
+### The one model
+
+B.U.D. is the only content storage system. Content becomes an *object*, an
+object becomes *segments*, a segment becomes *symbols*, and the symbols are the
+custody shares a validator holds and the payloads of the QR frames an optical
+transfer carries. A validator never holds a whole object. There is no second
+storage system beside this one: the content pipeline in `src/bud/` is the
+whole of it.
+
+| Stage | Where | What it produces |
+|---|---|---|
+| BOF-1 object | `src/bud/bof1.rs` | The canonical binary object: header and payload |
+| Text form | `src/bud/text.rs` | The canonical text of an object, for showing and copying |
+| Segmentation | `src/bud/segment.rs` | Segment layout, segment digest, object commitment |
+| Fountain code | `src/bud/fountain.rs` | RFC 6330 source and repair symbols per segment |
+| Upload and view | `src/bud/pipeline.rs` | `ObjectRecord`, symbols, checked content |
+| Chain state | `src/bud/registry.rs` | Objects, references, shares, audits, repairs |
+| Transaction door | `src/bud/tx.rs` | `BudTx` |
+
+### Segmentation and the fountain code
+
+- The object bytes are cut into segments of `K_MAX x symbol_size` bytes; the last
+ segment is shorter. With the canonical profile P0 (`K_MAX` 4096, symbol 2911
+ bytes) one segment is 11 923 456 bytes.
+- Every segment is one RFC 6330 source block, coded on its own, so there is no
+ per-object source-block ceiling.
+- All lengths and offsets are `u64`. Nothing in the layout or the streamer
+ truncates at 4 GiB.
+- The object ceiling is the genesis parameter `BudLimits::max_content_bytes`
+ (16 GiB in the testnet genesis set). `fountain::check_object_ceiling` applies it, and
+ `fountain::encode_stream` calls it before the first byte is read.
+- The code is systematic: source symbols 0 to `k - 1` are the segment bytes, and
+ repair symbols have an ESI at or above `k` and are derived, never stored.
+ Symbol identity is the 24-bit ESI; there is no degree counter to saturate.
+
+- A decoder takes only a `VerifiedSymbol` (`src/bud/fountain/verify.rs`). The
+ type has no constructor outside that module; its functions build one only
+ after a check against a commitment the chain holds: a symbol's Merkle path to
+ a proven symbol root, or a segment recovered from candidates whose committed
+ symbol space codes again to a segment root under the record's segments root.
+ A viewer calls `pipeline::verify_object_symbols` on what it collected, and
+ `view_public`, `view_sealed` and the volume viewers decode only what passed.
+ The optical path recovers candidate segments and keeps them only when the
+ joined object is the record's commitment. Encoding refuses an object whose
+ flags and optional fields disagree.
+
+### Text, Single Frame and Embedded Link
+
+An object's text form is a view, never stored, and it carries the object
+through any text channel. It is canonical: an object has exactly one text,
+and `Object::decode_text` refuses any other, so a single changed character
+never parses. The text is `BUD-OBJECT 1`, the header lines (`profile`,
+`codec`, `dictionary`, `flags` when set, `base <digest>` for a derivative,
+`content`, `payload`), then for each segment one line `segment <i> k=<k>
+root=<hex>` followed by its source symbols in order, one URL-safe unpadded
+base64 line per symbol, every line the length of a full symbol but the
+segment's last, and `end commitment=<hex>`. Nothing a reader can derive is
+written: no repair symbols (they are coded from the source), no per-line
+indices, no timing. A mebibyte's text is 4/3 of the object plus under a
+tenth of a percent (`the_text_of_a_mebibyte_is_a_third_larger_and_no_more`),
+and the gateway codes a whole answer with gzip for a client that takes it,
+which wins back most of the alphabet's cost in transit.
+
+**Single Frame** (`src/bud/single_frame.rs`). An object of at most 2 861
+bytes after its codec is written whole into one version-40 level-L symbol:
+`BUD:` and the object in Base45 (RFC 9285), the alphabet of the QR
+alphanumeric mode, so the payload grows by about 3 % in the symbol instead
+of 33 %. The picture is the symbol and the symbol is the object: an NFT's
+image may be the symbol itself or carry it visibly, and reading it back
+checks the object against its record.
+
+**Embedded Link** (`src/bud/embed.rs`). A picture cannot carry an object's
+whole text (a robust mark holds a few hundred bits, and a marked picture is
+a new picture), so it carries the location: 128 bits, the first 96 of the
+commitment, a 4-bit version and a 28-bit check. Objects are kept in
+commitment order, so the prefix is a range of that index:
+`BudRegistry::resolve_link` and `bud_storageResolveLink` answer the live
+public object a link names, and never a sealed one, which has no preview.
+The link travels visibly as the 24-character Base45 text of a corner
+symbol. The mark itself is an open, deterministic transform-domain spread
+spectrum in fixed-point integers: luminance resampled by area onto a 256
+square, the 128 bits spread by their own chip sequences over twelve
+low-middle DCT coefficients of each 8 by 8 block, read back by correlation
+and refused by the link's check when absent. The marker is informed: it
+measures how the picture itself pulls on each bit, gives each bit the
+amplitude that brings it to one margin, reads its mark back from the
+rounded pixels and strengthens any bit still short. The reader reads the
+picture as its own frame first and, failing that, looks for the frame a
+little inside or outside the edges (a screenshot cut by hand), about two
+hundred and twenty frames at most. The mark goes only into a preview, when
+it is shown, and never into stored bytes: `bud storage link <object>
+--mark <preview.pgm> --out <marked.pgm>` marks a live public object's
+preview, `bud storage link <picture.pgm> --scan` reads a link back and
+resolves it. It is open (`MARK_OPEN`): its read rate under re-encoding,
+half-size downscaling and screenshots was measured at 100 % on 273
+photographs (section 4), above the 99 % it had to reach.
+
+### Tests that state the above
+
+| Test | What it shows |
+|---|---|
+| `a_forged_symbol_first_in_line_never_becomes_verified` | A forged symbol decoded before the true one is never confirmed, whatever the trial decode gives |
+| `view_refuses_tampered_and_missing_symbols` | A flipped symbol makes the object fail verification before any decoder; the true symbols still verify and the forged one is not among them |
+| `bud_old_ceilings_are_gone` | 4096 source symbols and 2048 distinct repair ESIs; a repair symbol from ESI 20 000 is not a repeat and still builds the segment |
+| `bud_sixteen_gib_object` | A 16 GiB object is admitted by the genesis ceiling, refused one byte above it, and the layout has no `u32` truncation point |
+| `bud_fountain_acceptance` | `k + 2` distinct symbols recover the segment under independent and burst loss for `k` in `{100, 1000, 4096}`, at 99.99 % or better |
+| `an_over_ceiling_object_is_refused_before_it_is_read` | The ceiling is applied before the reader is touched |
+| `fountain_golden_vectors_lock_crate_version` | The pinned `raptorq` version produces the recorded symbols |
+
+`bud_fountain_acceptance` repeats each loss case `BUDLUM_BUD_ACCEPTANCE_TRIALS`
+times. The default keeps an ordinary test run short; the nightly figure of
+10 000 trials is reached by setting that variable. `BUDLUM_BUD_ACCEPTANCE_TRIALS=10000`.
+
+The night-only cases the directive lists separately, T3 (64 MiB + 1 byte and
+4 GiB + 1 byte under a memory ceiling) and T4 (16 GiB), need a 16 GiB corpus and
+a measured peak, so they run against a generated corpus rather than in this
+repository's default test run. What a test can state without that corpus is
+stated above: the ceiling, the layout and the absence of a `u32` truncation
+point are checked, and the peak memory is not claimed.
+
+### Custody: placement, audits, loss and repair
+
+Every number below is a field of `BudParams` (`src/bud/params.rs`), read from
+the genesis file's `bud` set and changed only by governance. Durations are
+written in seconds and turned into epochs by `BudParams::epochs_for` at the
+chain's epoch length (150 seconds on the testnet), so the same set means the
+same wall-clock time on any epoch length. The `bud-params-from-genesis` gate
+refuses a built-in parameter set or a fixed epochs-per-day number on the
+consensus paths.
+
+- **Placement by rule.** A `RegisterObject` transaction names no holder. The
+ placement of a record registered in epoch `e` is drawn at epoch
+ `e + seed_lag_epochs` (3) from that epoch's HCLE seed and the custody
+ directory snapshot of that epoch, kept by digest. The HCLE seed of an epoch
+ hashes the HCLE reveals of two epochs back in block order; no block hash,
+ transaction order or echo digest enters it, so a proposer cannot move a
+ placement by what its block holds, and the uploader cannot know it when it
+ registers. Renewal holders, retirement successors and board members come
+ from the same seed. Of `n` Full holders (at least 4, at
+ most 128 per segment) the segment tolerates `f = floor((n - 1) / 3)` losses
+ and each holder takes `s = ceil((k + 2) / (n - f))` consecutive symbols, so any
+ `n - f` of them still hold `k + 2` symbols and the segment decodes. Mobile
+ holders (at most 1024) take further shares from the rest of the space.
+ Placement spreads holders over domains. The `placement-table` tool
+ (`xtask/tools/src/placement_table.rs`) prints the published rows and
+ checks that `src/bud/placement.rs` computes the same base:
+
+ | Full holders `n` | Tolerated `f` | Symbols each `s` (`k` = 4096) | Redundancy |
+ |---:|---:|---:|---:|
+ | 4 | 1 | 1366 | 1.334 |
+ | 7 | 2 | 820 | 1.401 |
+ | 10 | 3 | 586 | 1.431 |
+ | 16 | 5 | 373 | 1.457 |
+ | 128 | 42 | 48 | 1.500 |
+
+- **Acknowledgment.** Each holder confirms its shares with `CustodyAck`
+ within `ack_deadline_secs` (30 minutes). A first holder that does not is
+ lost and renewed; a renewal that is not acknowledged moves to the next
+ holder.
+- **Audits and loss.** An acknowledged holder is audited with probability
+ `full_ppm` or `mobile_ppm` per epoch and answers within its window (Full 2
+ hours, Mobile 24 hours) with a `CustodyProofBatch`. A missed window makes
+ the holder *suspect*; its shares still count and one valid proof clears it.
+ A holder unseen for the loss time (Full 24 hours, Mobile 7 days), counted
+ from the audit it did not answer, is *lost*. Audits and reclaim challenges
+ come from the challenge seed, which binds the boundary block's entropy, so
+ no holder knows its challenge before the epoch opens.
+- **Repair.** At the loss each share of the lost holder is renewed at once on a
+ new holder with fresh symbols: the uploader committed
+ `space_multiplier x k` symbols per segment (`symbols_per_segment`), the first
+ placement takes the start of that space and every renewal moves the
+ segment's cursor past the symbols it took, so no symbol is handed out twice.
+ A repairer among the healthy Full holders rebuilds the share and sends it
+ off chain; the chain records only the holder, the range and the epoch. When
+ a segment's space runs out it is marked at risk and waits for
+ `recommit_segment`, a governance decision that opens a new space after the
+ last one.
+- **Reclaim.** A lost holder that still keeps its shares answers the reclaim
+ challenges of the current challenge seed with `ReclaimShare` before its
+ replacement acknowledges. It becomes healthy again and the unacknowledged
+ renewals are dropped.
+- **Compact record.** The record is fixed-size: content id, length,
+ commitment, profile, codec, `symbols_per_segment` and the root over every
+ segment root. Holders receive their segment root with their share and
+ prove it against that root. A healthy object keeps a few fixed fields and one
+ acknowledgment bit per snapshot holder; only exceptions (suspect or lost
+ holders, renewals, cursors, opened spaces) add to it.
+
+| Test | What it shows |
+|---|---|
+| `half_an_hour_offline_loses_nothing` | A Full holder away for 30 minutes answers when it is back; nothing is renewed |
+| `a_day_unseen_is_a_loss_and_the_repair_starts` | A missed window only makes the holder suspect; after 25 hours it is lost and every share has a renewal on fresh symbols |
+| `a_holder_back_before_its_replacement_acknowledges_reclaims` | Correct reclaim answers restore the holder and drop the renewals; a wrong answer changes nothing |
+| `any_f_holders_can_disappear_and_the_object_still_decodes` | With seven Full holders, every pair removed still leaves a decodable object |
+| `repairs_take_fresh_symbols_and_a_new_space_once_the_committed_one_runs_out` | Renewals take symbols past the first placement, the exhausted space marks the segment, and the space governance opens serves the next renewal |
+| `the_registration_is_small_and_a_healthy_object_costs_the_same_at_any_size` | A 16 GiB registration is under 1 KiB; two healthy objects of different sizes keep the same state |
+
+### Removal and execution status
+
+The legacy storage JSON-RPC methods are removed from the API declaration,
+method-class table and server. The `no_legacy_storage` and `no_numbered_bud`
+gates lock the removal with empty baselines: the storage system carries no
+number and no second implementation. The explorer's retired manifest route answers
+HTTP 410 rather than calling a deleted method.
+
+The `BudTx` door reaches `src/bud/` through block execution; the permanent `ContentRef` binds a content id, object commitment and
+optional NFT reference. These are static wiring statements, not a claim that
+the Rust suite, nightly corpus, proof network or availability targets have run.
+
+## 2. Sealed objects: encryption, unlinkable grants and cryptographic shredding
+
+This document specifies the B.U.D. sealed-object encryption pipeline
+(`src/bud/seal.rs`), post-quantum hybrid key packages (`src/bud/keys.rs`), <!-- claim:S-I0 -->
+unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
+(`src/bud/delete.rs`).
+
+### Order of Operations and Padme Length Bucketing
+
+1. Plaintext is compressed with the A0 lossless pipeline **before** encryption so
+   compression ratios do not leak after sealing and remain effective.
+2. The inner frame is `varint(len) || varint(codec) || varint(compressed_len) ||
+   compressed`, zero-padded to the deterministic Padme bucket length
+   (`padme_padded_len`), capping length side-channel leakage to `O(log log L)` bits.
+3. The BOF-1 header sets `flags |= FLAG_SEALED` (`bit0`) and writes `content_len = 0`
+   on chain and on wire so the true plaintext size never appears in public metadata.
+
+### Salt, keys and chunked AEAD
+
+- Every sealed object draws a 32-byte random salt, stored at the head of its
+  payload. From `(content_key, salt)` the object derives its AEAD key
+  (`BDLM_BUD_SEAL_KEY_V1`), a 19-byte nonce prefix (`BDLM_BUD_SEAL_NONCE_V1`)
+  and the key of its sealed content id (`BDLM_BUD_SEAL_ID_V1`). Uniqueness
+  comes from the 256 random bits; no process keeps a ledger of past salts or
+  keys, and an all-zero salt is refused.
+- The padded inner frame is sealed in 64 KiB chunks with `XChaCha20-Poly1305`.
+  Chunk `i` uses the nonce `prefix || u32_be(i) || last` and the associated
+  data `BDLM_BUD_SEAL_AAD_V1 || content_digest`. A chunk authenticates and
+  decrypts without the others (`open_sealed_chunk`), a stream opens chunk by
+  chunk, and a dropped or reordered chunk fails its nonce.
+- Sealed content id: the keyed digest of the plaintext under the salted id key,
+  so the same file sealed twice gets two unrelated ids, two object commitments
+  and two segment roots.
+- The manifest (`SealedObjectManifest`, version 2) carries the salt and salted
+  commitments only: `plaintext_root` is keyed by the content key and salted,
+  `key_commitment` and `owner_commitment` are salted. Each field has a
+  verifier; `chunk_size` is checked against the 64 KiB chunk length.
+- Owner consent (`ConsentProof`) is a full 256-bit binding over the grant,
+  the manifest's commitments, its salt, the grantee, the scope, the chain and
+  the deadline. Owner-consent signing is currently disabled: sealed-manifest
+  creation and consent issuance fail closed until a separately approved profile
+  exists; no other signature scheme is substituted.
+- `CipherProfile::FieldNative` is a profile restriction: user content and
+  archives are always sealed AEAD (`seal_object_with_profile` refuses the
+  field-native profile); only a witness that stays inside a proof is sealed
+  field-native (`seal_proof_witness`).
+- Known-answer vectors for the key schedule and the chunked body are pinned in
+  `src/bud/seal.rs` against an independent implementation.
+
+### One grant system: a 112-byte row and its capsule
+
+There is one grant type, `GrantRow` (`src/bud/grants.rs`). The chain keeps
+exactly 112 bytes per grant and nothing that names the content, the issuer or <!-- claim:S-I0 -->
+the grantee:
+
+| Field | Bytes | Meaning |
+|---|---:|---|
+| `grant_tag` | 32 | `SHA-256("BDLM_BUD_GRANT_V1" ‖ nft_id ‖ grant_nonce)` |
+| `revoke_lock` | 32 | `SHA-256("BDLM_BUD_GRANT_REVOKE_V2" ‖ grant_tag ‖ revoke_secret)` |
+| `capsule` | 32 | the capsule's B.U.D. object commitment (P0) |
+| `expires_at_epoch` | 8 | the epoch the grant stops at |
+| `policy` | 4 | `ONCE`, `BOARD`, `SALE`, `TIMELOCK` bits |
+| reserved | 4 | zero |
+
+- The **capsule** is a small B.U.D. object (`Capsule`, magic `BGC1`). In the
+  direct modes it is the `(object commitment, content key)` package sealed to
+  one X-Wing (`ML-KEM-768 + X25519`, KEM `0x647a`) key, bound to `grant_tag`
+  through the HPKE associated data: the grantee's receive key, the key a link
+  secret opens (`link_receive_key`; the secret travels after the link's `#`),
+  or a group epoch key. In the board modes it carries the mask shares sealed
+  to key release board members and the package wrapped under the mask.
+- `IssueViewGrant { nft, grant_nonce, row, capsule }` carries the capsule
+  bytes. The registry checks that the signer holds the NFT, that the tag binds
+  `(nft, grant_nonce)`, that the capsule hashes to `row.capsule` and parses,
+  and that it is board escrow exactly when the policy says `BOARD`
+  (`check_capsule`). The state keeps the row only; the capsule stays in the
+  block and with whoever serves it, so a grant costs 112 bytes of state where
+  the earlier design carried a large one-time authorization key and a 1,206-byte
+  key package, costing about 3.2 KB.
+- `ONCE` and `TIMELOCK` need `BOARD`: only the board can release a capsule
+  while its owner is away. Unknown policy bits and a non-zero reserved word
+  are refused.
+- `bud_storageGetGrant` returns a row's status (`active`, `expired`,
+  `revoked`), its capsule commitment, policy and expiry. A grantee checks the
+  capsule it was handed against the commitment before opening it. Grants are
+  issued and revoked only by signed transactions.
+
+### Revocation and Cryptographic Erasure (`SocialDelete`)
+
+- Revoking a grant (`RevokeViewGrant { grant_tag, revoke_secret }`) reveals the
+  preimage of the row's lock: hash based and single use. The owner's wallet
+  derives the secret from its seed (`derive_grant_revoke_secret`), and the lock
+  binds the row's own tag, so one secret never opens another row. The row is
+  removed from state at once and holders stop serving its capsule (level R1:
+  a grantee who already opened the capsule keeps the key; resealing to a new
+  object, R3, is what stops that).
+- Burning or socially deleting a sealed NFT (`SocialDelete`) atomically checks
+  and shreds every listed live `GrantRow` with its revocation secret,
+  decrements the object reference count, and records a tombstone once zero
+  references remain.
+
+### Visibility and the Key Release Board
+
+`src/bud/visibility.rs` is the state machine an object and its NFT card move
+through: `Sealed` (the owner opens it), `Granted` (grant holders too), `Once`
+(one claimant, through the board), `Listed` (a buyer), `Public` (anyone).
+Grants, revocations, a one-time claim, a listing and a purchase move a state in
+place; `publish` and `reseal` always make a new object, so public content is
+never made secret again, only no longer served. Every state but `Public` shows
+the neutral sealed card and keeps zero plaintext on chain: only the sealed
+capsule and its commitments are stored (`src/bud/seal.rs`).
+
+`src/bud/key_release/` is the board that releases a capsule while its owner is
+away (a one-time view, an offline sale, a time lock); direct sharing never
+reaches it.
+
+| step | rule |
+|---|---|
+| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
+| selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
+| capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
+| claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
+| release | a member opens its share and seals it again to the ephemeral key only once a final checkpoint covers that height (`release_share`); five shares rebuild the mask and the key (`open_released`) |
+| fee | escrowed in an account of its own per grant (`escrow_account`), paid in equal parts to the first five members that send `ReportRelease`; after the grant ends the payer takes back the rest. There is no pool |
+
+The board never sees the content or who asked. Its open risk is stated: five
+members drawn from both lanes acting together can rebuild a mask before the
+condition holds; two lanes, stake, the 90-day bound and the owner's choice are
+the mitigations. `bud_storageGetBoard` answers the selection a wallet seals to
+and the consumption members release to.
+
+### Polen sales
+
+`src/data_market/sale.rs` holds the two sale flows; `BudRegistry` keeps the
+sale book, checks the object, its NFT and any board grant before each step,
+and folds the book into its root. Prices and bonds in flight sit in one sale
+escrow account (`escrow_account`); the book tracks whose each atom is, and the
+executor moves only what a step returns.
+
+| step | online seller (no board) | offline seller (board) |
+|---|---|---|
+| `ListForSale` | a sealed object whose NFT the seller holds; price, `sale_key_digest(object, key)`, an X-Wing receive key and a bond of at least the price | the same, naming a live `BOARD \| SALE \| ONCE` grant of that NFT with its nonce |
+| `BuySale` | the price goes to escrow; the buyer encapsulates a shared secret to the receive key from a seed (`encapsulate_seeded`), and the sale reserves its price from the bond | the price goes to escrow and the buyer alone may `ConsumeGrant` the sold capsule |
+| `AnswerSale` | the seller posts `key XOR sale_mask(sale, secret)` within 96 epochs | no answer: the board releases after LDF finality |
+| `DisputeSale` | within 576 epochs the buyer reveals the seed: the chain encapsulates again, checks the stored encapsulated key, unmasks the key and checks the digest; a wrong key pays the buyer the price and the reserved bond | none |
+| `CloseSale` | after the window the seller is paid; a key never posted refunds the buyer with no slash | five release reports pay the seller; a grant that ends without them refunds the buyer |
+| `Delist` | with no sale in flight, the bond returns | the same |
+
+A listed object cannot be deleted, burned or replaced by its seller, and a
+sale locks it until `sale_lock_until` (the answer and dispute windows plus
+17,280 epochs, thirty days). The buyer may reseal the content under their own
+key and register it as their own object. `bud_storageGetSale` answers a
+listing, a sale in flight or an object's listing and lock.
+
+## 3. Domain transforms, shared compression context and private deduplication
+
+### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)
+
+All decoders run through pure-Rust `ruzstd` (`bud_codec::decode(ZSTD,...)`) with
+strict `content_len` bounds and zero `unsafe`:
+
+- **Codec 3 (`encode_small_with_context` / `decode_small_with_context`)**:
+ `< 16 KiB` small objects compressed against an immutable `CompressionContext`
+ dictionary window.
+- **Codec 15 (`encode_timeseries_delta_xor` / `decode_timeseries_delta_xor`)**:
+ `(u64 timestamp, u64 value_bits)` planar timestamp-delta + value-XOR + `zstd`.
+- **Codec 18 (`encode_page_xor_delta` / `decode_page_xor_delta`)**:
+ equal-size page XOR delta + `zstd`.
+- **Codec 19 (`encode_fp32_exponent_split` / `decode_fp32_exponent_split`)**:
+ planar IEEE-754 FP32 exponent stream (`1 B/weight`) + sign/mantissa stream
+ (`3 B/weight`) + `zstd`.
+
+
+### Shared `CompressionContext` Lifecycle
+
+- Contexts transition monotonically `Active -> Deprecated -> Retired`.
+- `Deprecated` blocks new writes while historical objects continue to decode.
+- `Retired` is refused while `ref_count > 0`.
+
+
+### Shared dictionaries (`src/bud/compression_context.rs`)
+
+A shared dictionary is a public object whose content is a trained zstd
+dictionary. A small public object of its kind (a post, a JSON record) codes
+against it with codec 12 and names it as its base, so the dictionary is a
+base like any other: the registry writes the dependency edge, the dictionary
+lives at least as long as the objects coded against it, takes at most 1 024
+of them and retires through a successor. It is the uploader's object, paid
+like any other; there is no pool and no separate fee. Sealed content never
+codes against a dictionary: BOF-1 and the registry refuse codec 12 on a
+sealed object, and a corpus refuses sealed content.
+
+A class's corpus is the set of public objects its dictionary is trained
+from. `ContextManifest` commits to the generation, the class, the sorted
+corpus and the trained bytes (tag `BDLM_BUD_CONTEXT_MANIFEST_V2`); the same
+corpus trains the same dictionary. When corpus objects burn or join, the
+next generation is trained and published as a new object; an object coded
+against an older generation keeps that dictionary as its base. A dictionary
+is at most 1 MiB. `bud storage dictionary` trains one from files, and
+`bud storage put --public --dictionary <object>` codes an upload against a
+published one; the derived upload keeps the shorter of the version delta and
+the dictionary coding, and stores the file alone when neither is under half
+of the standalone object.
+
+BOF-1 flag bit 3 (`HAS_CONTEXT`) stays refused: a dictionary travels as a
+base, so there is one dependency path, not two.
+
+### Cross-Owner Convergent Private Deduplication (`ConvergentDedupStore`)
+
+- `convergent_mode = false`: bypasses deduplication completely to prevent
+ confirmation attacks on low-entropy secrets.
+- `convergent_mode = true`: stores a single convergent ciphertext across owners
+ with independent `OwnerKeyWrap` entries; releasing Owner A (`ref_count: 2 -> 1`)
+ leaves Owner B's decryption intact until `ref_count == 0`.
+
+### Reference Fabric: bases, retirement and succession
+
+Public content is stored once at three levels (`src/bud/reference/`). An
+exact copy is found through the public index and deduplicated. A near copy is
+stored as a derivative of a base: codec 11 (`VERSION_DELTA`, copy and insert
+operations against the base, zstd) or codec 10 (`DERIVATION`, one byte range
+of the base), and the record names the base in `reference.base`. A small
+object coded against a shared dictionary (codec 12) is a derivative of the
+dictionary object in the same way. Everything
+else is stored standalone. Every record pays at least the minimum fee.
+
+**Sketch.** A public upload carries a 24-byte sketch of its content (domain
+`bud/sketch/v1`): Gear content-defined chunks (average 16 KiB, at least
+4 KiB, at most 64 KiB), SHA-256 per chunk, twelve feature maxima under frozen
+keys, grouped by four into three 8-byte super-features. Two contents sharing
+a super-feature are likely near copies. The sketch is computed while the
+content streams, never from a sealed object, and the chain refuses a sealed
+record that carries one. The node keeps a local `SketchIndex`, rebuilt from
+the records on load, and `bud_storageFindBase` answers the candidates sharing
+a super-feature: public, standalone, confirmed, not retiring, not opted out
+(`reference.no_base`) and under 1 024 dependents, at most 16. The client takes
+a candidate only when the delta is less than half the standalone object
+(`delta_pays`); `bud storage put --public` does this on its own.
+
+**Rules.** One level only: a base stands alone, and a derivative carries no
+sketch and never opts out. A public derivative may stand on anyone's public
+base; a sealed one only on its own owner's sealed base. A base outlives its
+derivatives: one paid past its base extends the base, paid with the
+derivative's registration.
+
+**Retirement.** Burning the last NFT of a base others stand on, or deleting
+it, deletes nothing. The base turns `Retiring` (refused as a base, served
+only to resolve its dependents) and the NFT `Burning` (it neither moves nor
+shows). At the seed epoch the chain draws a successor among the dependents,
+`H("bud/successor/v1", seed, base)`, weighted by remaining lifetime plus one,
+and draws again if it leaves before its move. The worker for each dependent
+is the repair ranking over its Full holders, handed over every 20 blocks.
+The successor is replaced by a standalone copy and every other dependent by
+a delta on the successor, through `ReplaceObject`, paid from the retiring
+base's unspent endowment. Past a day (`RETIRE_DEADLINE_SECS`) the work is
+overdue, and the base still stays: data others stand on is never deleted.
+
+**Completion.** `CompleteRetire` deletes the base and only then burns its
+NFT, once no dependent stands on it, every move is final behind a later
+checkpoint (with both lanes running, the hub checkpoint of the epoch the
+last move settled in must be LDF-final), and every NFT the moves carried proves its lineage: the chain
+checks against the head the executor computes for the NFT record (never one
+the sender writes), its last link is exactly the move (a succession for the
+successor's NFTs, a rebind for the rest), the old and new records are proven
+against the registry roots kept at each epoch start while retirements are
+open, and the zkVM lineage proof is recorded as a public object. A takedown
+needs none of this: it completes when its last dependent is gone.
+`bud_storageGetRetirement` answers a retirement's state, its successor, its
+moves and the worker for a dependent.
+
+The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back`
+(a 256 KiB near copy is a delta under 1 % and views back only on its base),
+`a_burned_base_retires_through_a_successor_and_completes_on_its_lineage`,
+`a_tampered_lineage_does_not_complete_a_retirement`,
+`deleted_content_uploads_again_and_is_offered_as_a_base_again`,
+`sealed_content_is_never_offered_as_a_base`,
+`a_base_that_refuses_dependents_or_is_full_is_not_offered` and
+`a_retirement_past_its_deadline_stays_and_its_worker_hands_over`.
+
+## 4. Measurements
+
+### Measurement status
+
+The values below were measured on this tree with `benches/bud_measure.rs`:
+
+```
+CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 \
+  cargo bench --bench bud_measure -- <corpus folder>...
+```
+
+`BUD_MEASURE_MARK_DIR` names a folder of `cover-*.pgm` pictures for the
+Embedded Link rows (the bench writes `marked-<n>.pgm` there and reads any
+`reencoded-q<Q>-<n>.pgm` an external encoder made from them);
+`BUD_MEASURE_MARK_SLICE=start,count` splits a long run. The bench reports
+only what it measured and stops if a file does not round-trip.
+
+Host: four cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux. Times
+are this host's; a phone is another host and is not measured here.
+
+#### Corpus
+
+968 files in seven classes:
+
+| Class | Files | What |
+|---|---:|---|
+| photo | 216 | the 24 Kodak PhotoCD pictures as PNG and as quality-85 4:2:0 JPEG, and the PNG and JPEG pictures shipped in installed crate sources and documentation |
+| document | 63 | the repository's `docs` |
+| audio | 4 | one generated tone sequence as WAV, MP3, FLAC and Opus (ffmpeg) |
+| video | 2 | one generated clip as H.264 MP4 and VP9 WebM (ffmpeg) |
+| code | 680 | the repository's `src` |
+| model | 2 | generated weight tables as f32 and f16 `.npy` |
+| other | 1 | a file of no listed class |
+
+#### Codec ratios by class
+
+`bud_codec::select` on every file, each decoded back and compared:
+
+| Class | Files | Raw bytes | Coded bytes | Coded / raw | Round trip |
+|---|---:|---:|---:|---:|---|
+| photo | 216 | 23593034 | 22957628 | 0.973 | every file |
+| document | 63 | 767586 | 225621 | 0.293 | every file |
+| audio | 4 | 7679488 | 4749081 | 0.618 | every file |
+| video | 2 | 1596059 | 1596059 | 1.000 | every file |
+| code | 680 | 23353279 | 4956617 | 0.212 | every file |
+| model | 2 | 24000256 | 22157380 | 0.923 | every file |
+| other | 1 | 4049 | 1472 | 0.363 | every file |
+
+Already compressed media (photographs, video, compressed audio) barely
+move; text and code shrink to a fifth to a third.
+
+#### Codec 5 on JPEG
+
+| Set | Files | Smaller by | Taken by codec 5 | Rebuilt bit for bit |
+|---|---:|---:|---:|---|
+| JPEG files of the corpus | 50 | 15.7 % | 40 (the other 10 are progressive, which codec 5 refuses; they count at the size zstd or raw keeps) | every one taken |
+| Kodak, quality 85, 4:2:0 | 24 | 16.4 % | 24 | every one |
+| Kodak, quality 92, 4:2:2 | 24 | 16.4 % | 24 | every one |
+| Lorem Picsum photographs re-encoded as baseline, quality 90, 4:2:0 (ImageMagick) | 249 | 19.8 % | 249 | every one |
+
+The target is at least 15 % with every file rebuilt bit for bit, and
+codec 5 meets it on every set. Its first model (the blocks above and to
+the left as contexts, the DC term from their mean) measured 11.5 %,
+12.0 % and 12.1 % on the first three sets, below the target, and was
+replaced by the one `crates/bud-codec/src/jpeg.rs` describes: the
+interior first, then the first column and row predicted by continuity
+with the neighbouring blocks, then the DC term predicted from both edges,
+under adaptive 16-bit models (payload version 2).
+
+#### Upload: digest and symbols
+
+100 MiB of incompressible content under profile P0: 9 segments, 147 456
+symbols over the committed space (16 384 per segment), the repair space
+included.
+
+| Step | Milliseconds on this host |
+|---|---:|
+| Content digest | 97 |
+| Codec selection, symbols of the whole space, roots | 3 851 |
+
+#### Screen to camera under P1
+
+Not measured: it needs real phones. P1 keeps its parameters until it is.
+
+#### Embedded Link
+
+273 photographs, turned grey: the 24 Kodak PhotoCD pictures (768 by 512,
+a few upright) and 249 photographs from Lorem Picsum (`picsum.photos`, the ids from 0 to
+260 that answered, at sides from 480 to 1 200 pixels). Each is marked with
+its own link. JPEG re-encodes were made by ImageMagick
+(`convert marked.pgm -quality Q`), the other transforms by the bench.
+
+Marked against cover: peak signal to noise 33.4 dB on average, 32.1 dB at
+the lowest.
+
+| Transform | Read back |
+|---|---:|
+| as marked | 100 % (273 of 273) |
+| half size | 100 % |
+| grain of 7 levels | 100 % |
+| screenshot (contrast 0.9, +16 levels) | 100 % |
+| 8-level quantisation | 100 % |
+| screenshot at 80 % size (bilinear, contrast 0.9, +16 levels) | 100 % |
+| shown at 150 % size (bilinear) | 100 % |
+| edges cut by 0.5 % of the short side | 100 % |
+| edges cut by 1 % of the short side | 100 % |
+| edges cut by 2 % of the short side | 100 % |
+| cut unevenly (left 1 %, top 0.5 %, right 1.5 %), then 80 % size | 100 % |
+| inside a grey border of 1 % (a screenshot cut wide) | 100 % |
+| JPEG re-encode at quality 95, 90, 85, 75, 60 and 50 | 100 % each |
+
+Unmarked covers read as carrying a link: 0 of 273.
+
+The first algorithm, a fixed-amplitude mark, read 79.1 % of the 24 Kodak
+pictures as marked and 75.0 % after a quality-50 re-encode, so it stayed
+closed and changed. The informed marker read every row above but the cuts:
+read only in the picture's own frame, it read 90.1 % of the pictures cut by
+0.5 % and 1.8 % of those cut by 1 %, so the reader learned to look for the
+frame. The
+measurement above is of that algorithm, and the mark opened on it.
+
+#### Chain state per object
+
+A directory of 128 Full and 1 024 Mobile custodians in 8 domains, the
+placement drawn and every first holder acknowledged:
+
+| Object | Segments | First holders | Fixed bytes | Bitmap bytes | Exceptions | Whole entry bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 1 | 1152 | 224 | 144 | 0 | 538 |
+| 24 MiB | 3 | 1152 | 224 | 144 | 0 | 538 |
+
+The whole entry stays inside its bound: 512 bytes, plus the bitmap, plus
+the exceptions.
+
+### Codec register
+
+`crates/bud-codec/src/registry.rs` is the source of the registered identifiers
+and their current states; the table under "Codec Openness and Gate Status"
+below lists them. Open on testnet: raw (0), zstd (1), dictionary zstd (3),
+line columnar (4), JPEG (5), the two derivations (10, 11), the shared
+dictionary (12) and the block frame (27). The register describes speed classes, not measured performance.
+Opening another codec requires its actual decoder, bounded decoding,
+reproducible round-trip tests, and the applicable measurement and review
+gates.
+
+`bud_codec::select` verifies candidate decoding before choosing a smaller
+representation. `src/bud/replace.rs` contains a separate candidate
+selection policy.
+
+### Physical-byte pricing
+
+`src/bud/fees.rs` contains the proposed storage fee and custody
+settlement calculations. Their relationship to actual placement, physical-byte
+accounting, and chain settlement still requires end-to-end verification. A
+formula or unit test does not establish measured operational cost.
+
+### Expansion features
+
+Shared context and private cross-owner deduplication are closed at testnet
+launch. The experimental private-dedup transcript helpers are neither a
+threshold OPRF nor a BudZero ownership proof. The submission path refuses
+requests even when its enable flag is set; no privacy or ownership guarantee is
+claimed until real cryptographic verification and independent review are in
+place. Context codec admission and rotation also require end-to-end tests.
+
+### Evidence to collect
+
+A measurement records its corpus and provenance, data sizes, codec and
+compiler versions, commands, hardware, encoded sizes, throughput, memory use
+and round-trip outcomes, and publishes failures and limits as well as
+successes. A codec opens, or a testnet default changes, only on measured
+figures.
+
+### Measurement and expansion ledger
+
+This ledger records codec registry status, deterministic payload geometry, and
+prototype baseline references for `crates/bud-codec` and
+`src/bud/{compression_context,private_dedup}.rs`.
+
+Every table below explicitly labels whether its values are **Deterministic
+Frame Geometry** (exact byte formulas), **Prototype Reference** (non-binding
+research prototype figures recorded for comparison), or **Pending Hardware
+Measurement** (requires single-core reference benchmark before opening a closed
+codec on chain `45261`).
+
+#### Codec Openness and Gate Status on Testnet (`45261`)
+
+| Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
+| --- | --- | --- | --- |
+A codec id's name describes its bit stream. An id whose algorithm was not
+implemented is reserved rather than approximated, and opens later only with the
+algorithm its name says and vectors from an independent implementation.
+
+| Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
+| --- | --- | --- | --- |
+| `0` | `raw` | Open | Frozen identity decoder, no size limit (`crates/bud-codec/src/lib.rs`) |
+| `1` | `zstd` (level 19, LDM, 8 MiB window) | Open | Frozen pure-Rust `ruzstd` decoder (`crates/bud-codec/src/lib.rs`) |
+| `2` | LZMA2 (xz) | Reserved | A real xz stream and vectors from an independent implementation |
+| `3` | dictionary zstd, frozen small-text class dictionary v1 | Open | The dictionary is pinned by its SHA-256 (`crates/bud-codec/dict/`); fuzz target `bud_codec_decode` |
+| `4` | line columnar transpose and zstd | Open | Fuzz target `bud_codec_decode` |
+| `5` | lossless JPEG recompression (coefficients, context-modelled range coding) | Open | Bit-exact rebuild proved at encode time; refused files fall back to zstd or raw |
+| `6` | `preflate and LZMA2` | Closed | A real implementation; never selected until then |
+| `7` | PCM sample delta and zstd | Open, closed on testnet | Activation gate |
+| `8` | order-1 adaptive binary range coder | Open, closed on testnet | Reference single-core floor (`>= 0.5 MB/s`) |
+| `10` | derivation: a byte range of the base | Open | Decoded with a base (`decode_with_base`) |
+| `11` | version delta against the base | Open | Decoded with a base (`decode_with_base`) |
+| `12` | LZ and context: zstd against a shared dictionary | Open | Decoded with a base (`decode_with_base`): the base is a zstd dictionary published as a public object; never sealed content; pinned vector `a_shared_dictionary_payload_decodes_to_its_pinned_vector` |
+| `13` | `context machine` | Closed | Cold-tier slow floor (`>= 0.5 MB/s`) |
+| `14..26` | Format-specific codecs | Reserved | A specification, vectors from an independent implementation and a round-trip fuzz target each |
+| `27` | block frame | Open | Independent blocks of at most 8 MiB, each with its own codec |
+
+Size: one codec stream decodes at most 8 MiB (one block); raw content has no
+limit, and larger content travels in the block frame, decoded block by block by
+the same decoder on the sealed and the public path. Selection routes by magic
+bytes (JPEG to `5`, small text to `3`, JSON lines to `4`, everything to `1`)
+and keeps content raw when three 64 KiB samples (start, middle, end) compress
+above a 0.97 ratio under fast zstd.
+
+#### Deterministic Frame Geometry (`compression_context` & `private_dedup`)
+
+*Table type: Deterministic Frame Geometry (exact byte counts from implementation, not throughput claims).*
+
+| Structure | Exact Byte Formula | Notes |
+| --- | --- | --- |
+| `ContextManifest` digest | `32` bytes (`SHA-256`) | Tagged with `BDLM_BUD_CONTEXT_MANIFEST_V2` |
+| Codec 12 payload | `1` tag byte + one zstd frame naming the dictionary id | The base is the dictionary object |
+| Largest shared dictionary | `1_048_576` bytes (`1 MiB`) | `MAX_CONTEXT_DICTIONARY_BYTES` = `SHARED_DICTIONARY_MAX_BYTES` |
+| Minimum sealed Padme bucket | `256` bytes | `MIN_SEALED_BUCKET_BYTES`; hides exact short plaintext lengths |
+| `PublicSealedNftView` | `48` bytes (`32` blinded commitment + `8` Padme bucket + `8` uniform fee) | Identical layout on cross-owner hit and miss |
+| `OwnershipProof` | `104` bytes (`32` SHA-256 + `8` len + `32` challenge nonce + `32` sampled window MAC) | Tagged with `BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1` |
+
+#### Prototype Reference Baselines (AR-03 Comparison Target)
+
+*Table type: Prototype Reference (from historical single-core prototype corpus runs; Rust hardware benchmark run is scheduled prior to governance activation on chain `45261`).*
+
+| Metric | Prototype Reference Value | Verification Lock in Rust Tree |
+| --- | --- | --- |
+| QR framing overhead at `1 MiB` | `11` bytes | `src/bud/bof1.rs` & `segment.rs` |
+| A 146-byte JSON post against a 4 KiB dictionary trained on 400 posts of its kind (measured, host of section 4) | `35` bytes against `112` stored alone (`0.31x`); the version delta against the same base takes `48` | `a_trained_dictionary_shrinks_small_objects_of_its_kind` |
+| `ContentId` invariance across dictionary generations | `100%` invariant (`SHA-256(plaintext)`) | `bud_context_rotation_keeps_content_id` |
+| Burned corpus object on the next generation | Left out of the corpus and the manifest | `bud_context_burned_corpus_leaves` |
+| Cross-owner sealed deduplication | Closed on testnet `45261`. No leakage figure is claimed: the transcript shares are not a threshold OPRF | `private_dedup_is_closed_on_testnet` |
+
+#### Verification Locks
+
+- `cargo test --lib bud::compression_context::tests`
+ - `compression_context_is_open_on_testnet`
+ - `bud_context_codec_vectors`
+ - `bud_context_rotation_keeps_content_id`
+ - `bud_context_burned_corpus_leaves`
+- `cargo test --manifest-path crates/bud-codec/Cargo.toml`
+ - `a_shared_dictionary_payload_decodes_to_its_pinned_vector`
+ - `a_trained_dictionary_shrinks_small_objects_of_its_kind`
+- `cargo test --lib bud::private_dedup`
+ - `private_dedup_is_closed_on_testnet`
+ - `private_dedup_request_and_upload_stay_closed_without_balance_or_index_changes`
+ - `private_dedup_refuses_unverified_ownership_even_if_enabled`
+
+## 5. Reduction claims state both units
+
+This is a measurement record of a published corpus, not a benchmark of this
+tree.
+
+### Measured corpus and the two-unit rule
+
+Every saving claimed for a storage layout has to be weighted by the unit the
+layout is billed in. Early totals here were wrong for exactly that reason: the
+measurements were right; the weights were guesses.
+
+A published crawl of a comparable content-addressed network (Trautwein et al.,
+*A Closer Look into IPFS*, ACM POMACS 2024) measured the same corpus two ways:
+
+| class | share of files | share of bytes |
+|---|---|---|
+| JSON (NFT metadata) | 40.2% | 0.09% |
+| image | 34.8% | 58.4% |
+| video / stream | 13.8% | 33.6% |
+| unknown (binary) | 5.7% | 7.1% |
+| HTML / text | 0.2% | 0.07% |
+
+JSON is two fifths of the objects and under a thousandth of the volume, a
+factor of 447. Storage is billed in bytes, so a lever weighted by object count
+is weighted by the wrong unit, and the shared-dictionary result (a measured
+49% to 92% on small structured objects) applies to 0.16% of the bytes.
+
+Reweighted by volume, the whole-corpus multiplier is 0.82x against today's 3x
+replication, a **72.6% reduction**, which is below the pessimistic end of the
+74.8%-93.3% range previously quoted here. The range was wide only because the
+weights were estimates, and the pessimistic end was still optimistic.
+
+Zeroing each class in turn says where the remaining volume is:
+
+| class zeroed | resulting multiplier | gained |
+|---|---|---|
+| image | 0.364x | 0.458 |
+| video | 0.482x | 0.339 |
+| unknown binary | 0.797x | 0.024 |
+| JSON | 0.821x | 0.0003 |
+
+So the rule this project holds itself to: **a reduction claim states both
+units or neither.** "40% of your objects are free" and "0.1% of your bytes are
+free" are the same measurement, and each on its own misleads a reader in the
+opposite direction. A ratio that collapses the pair into one number is
+refused for this reason.
+
+### Measurement reference
+
+Trautwein et al., *A Closer Look into IPFS: Accessibility, Content, and
+Performance*, ACM POMACS 2024 (DOI 10.1145/3656015): measured corpus
+composition, by file count and by volume.
+
+## 6. User doors
+
+### RPC
+
+The chain actor owns one `BudRpcService` (`src/bud/rpc.rs`), and the server
+answers every `bud_storage*` method through it: the server only forwards, so
+there is no second copy of a storage read. Each method takes one JSON object
+as its single positional parameter, for example
+`{"method":"bud_storageGetObject","params":[{"object":"0x…"}]}`. A malformed
+or refused request answers `-32602`; any other refusal `-32000`.
+
+| method | answers |
+|---|---|
+| `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
+| `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
+| `bud_storageGetCustody` | what one validator holds |
+| `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
+| `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
+| `bud_storageGetNftObject` | the record an NFT names |
+| `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
+| `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
+| `bud_storagePlan` | for a length and a lifetime: the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta |
+| `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
+| `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
+| `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
+| `bud_storageGetSale` | a Polen sale (`sale`), a listing (`listing`) or an object's listing and `sale_lock_until` (`object`): price, key digest, mode, bond and reservation; a sale's stage, deadline and masked key |
+| `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
+| `bud_storageGetContent` | a paid public decode, refused for sealed objects |
+| `bud_storageGetText` | a line range of public text, at most 10 000 lines |
+| `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
+
+Writes are ordinary signed transactions (`BudTx`). Shares reach their holders
+through `bud_storagePutSymbols` (`{"holder", "object", "segment", "items"}`,
+1 to 64 symbols each with its custody proof): every item is checked against
+the live, paid record and the rule-drawn holder before it is kept. The
+holder's own node persists its share; any other node keeps it in its bounded
+cache and relays it to the holder, which checks it again. The upload-gateway
+session methods, `bud_storageFetchBundle` and `bud_storageAuditRepairSymbol`
+are node-local and not served on the public RPC.
+
+### CLI: `bud storage`
+
+`bud storage` (`src/bin/support/storage_cli.rs`) is the door for a user who has
+only the CLI and a wallet key file. Every command takes `--key-file` (and
+`--password-file` or `BUD_WALLET_PASSWORD`) and signs with
+`--signing-chain-id`.
+
+| command | what it does |
+|---|---|
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for `--days`, waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
+| `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. Also finishes the catalog version this machine sealed last. |
+| `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
+| `text <object>` | Prints the object's lines (`--from`, `--lines`), or with `--bof` its text form. |
+| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes. |
+| `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
+| `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
+| `status <object>` | Custody, expiry and placement. |
+| `renew <object> --days N` | `RenewObject`. |
+| `delete <object>` | `DeleteObject`, and the catalog drops the entry. |
+| `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
+| `revoke <grant tag>` | `RevokeViewGrant` with the secret the Data Root rederives. |
+| `publish <object>` | Sealed to public: a new public object, `MoveNft`, the sealed object deleted. |
+| `reseal <object>` | Public to sealed: a new sealed object, `MoveNft` with the sealed metadata commitment, the public object deleted. |
+| `receive-key` | The wallet's X-Wing receive key, which others seal grants to. |
+| `sell <object> --price <atoms>` | `ListForSale` on Polen with the object's content key digest, the wallet's receive key and a bond (`--bond`, default the price); mints an NFT first when the object has none. |
+| `buy <listing> --ticket <file>` | Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. |
+| `answer <listing>` | The seller's side: decapsulates each sale awaiting its key and sends `AnswerSale` with the masked content key. |
+| `unlock <ticket> --out <file>` | Unmasks the posted key and checks its digest: a right key opens the object; a wrong one sends `DisputeSale` with the seed. |
+| `close-sale <sale>` | `CloseSale` once the sale's window passed. |
+
+A new machine needs only the words: `bud wallet import`, then `bud storage ls`
+and `bud storage get` derive the catalog tag, read the pointer, open the
+catalog and every object it lists. The machine's device id (in
+`<key file>.storage/device`) enters every new content-key path, so two machines
+never derive one key for two objects.
+
+`put`, `deliver`, `get`, `publish` and `reseal` stream: the file is read again
+at each pass and one segment is in memory at a time, so a 4 GiB file costs the
+same memory as a 40 MiB one. `publish` and `reseal` view the old object into a
+private file in the state directory and upload the new one from it, removing
+the file when they return.
+
+### Streaming upload and view
+
+`src/bud/stream.rs` codes, seals and views an object of any length with one
+segment of it in memory. An upload reads its source (`Reopen`: a file, or any
+content that can be opened again) in passes:
+
+1. A sealed object's salt derives from the content (`seal_salt_stream`), so
+   the first pass hashes it.
+2. The content id and, block by block, the codec's choice: content up to one
+   8 MiB block is coded as the in-memory path codes it, larger content as a
+   block frame. Coded blocks go to a spool file beside the wallet state;
+   content the codecs do not shrink is read again from the source. The BOF-1
+   header is the one the in-memory path writes, so both paths make the same
+   object.
+3. The object's bytes (header, salt, 64 KiB sealed chunks, padding) stream
+   through the fountain coder segment by segment: each segment's committed
+   symbols and root come out in turn and the object commitment folds as they
+   pass. `StreamUpload::record` runs this once for the record to register.
+4. Delivery runs the same pass again (`for_each_segment`): it is
+   deterministic, so every segment's root matches the registered one and its
+   shares are cut and sent as the placement names them. A source that changed
+   since the first pass is refused.
+
+A view (`view_stream`) asks for one segment at a time: the candidate symbols
+and the roots holders claim for it. A segment is accepted only when a root
+proven against the record's segments root codes from its symbols; its bytes go
+through an incremental parser (header, salt, sealed chunks, inner frame, codec
+blocks) straight to the output, so every sealed chunk is authenticated as it
+opens. The object commitment and the content id are checked at the end; the
+CLI writes to a `.part` file and keeps it only then.
+
+Memory is one segment (11.9 MB under P0), its committed symbol space (up to
+16384 symbols of 2911 bytes) and one codec block. `tests/bud_stream_memory.rs`
+uploads and views a generated sealed object with the two running side by side
+and holds the whole process under 256 MB resident: 48 MiB by default, and with
+`BUD_STREAM_TEST_BYTES` at 4 GiB and 16 GiB in the nightly run. The gateway
+upload session (`src/bud/upload.rs`) still buffers its input and takes small
+objects only.
+
+### Live content
+
+A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain
+of ordinary objects: each 2-second segment is an object with the live flag
+(bit1) and a `prev_object` link to the segment before it, the first linking
+to the stream id. Segments are uploaded, held and repaired like any other
+object, and the broadcast's last commitment is bound to an NFT when it ends.
+A viewer joins at the newest complete segment within two segment durations.
+Live content is open from the first block (`bud_live_is_open_on_testnet`,
+`live_stream_is_open_on_testnet`).
+
+### Client SDK and the wallet's data
+
+`src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and
+`seal` code (and seal) an object on the device, `share_items` cuts each
+holder's share with its proofs, `open_view` checks fetched symbols against the
+record and decodes them, `grant` builds a grant row and its capsule. Their
+streaming forms, `prepare_upload_stream`, `seal_stream` and
+`open_view_stream`, keep one segment in memory, and `cut_share` cuts a share
+from the segment a stream hands over; `roots_from_answer` reads the segment
+roots a holder claims, which a view proves before it trusts them.
+
+`src/bud/wallet_data.rs` holds the key hierarchy under the Data Root
+(`KDF(seed, "bud/data-root/v1")`, which grants no spending authority): one
+content key per `(device, object index)`, the catalog tag and key, the receive
+seed and vault keys. The catalog is a sealed object listing the wallet's
+objects and grants; each version names the previous one in `prev_object`,
+every device appends only to its own log, and merging is deterministic.
+`BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
+only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
+catalog and reaches every object. The node never assembles frames
+of an object for a viewer and never holds a sealed object's plaintext: coding
+and sealing happen on the client. `every_storage_method_is_answered_by_the_storage_service`
+(`src/rpc/method_class.rs`) holds the declared set equal to the service's.
+
+**Guardian shares.** A lost seed loses the data unless the Data Root was
+shared out beforehand. `DataRoot::guardian_shares(t, n, fill)` splits the
+32-byte root `t`-of-`n` with Shamir over GF(2^8) (the AES field, the same
+code as the Key Release Board's mask), and `DataRoot::recover` rebuilds it
+from any `t`. A share is 51 bytes: version, threshold, point, value, and the
+first 16 bytes of `H("bud/guardian-check/v1", root)`; that check refuses
+shares of two roots mixed together and a tampered or short set, which would
+otherwise rebuild a wrong root silently. Guardians rebuild the Data Root and
+every data key below it; they never rebuild the seed, which the root is a
+one-way derivation of, so no guardian set can spend.
+`guardians_rebuild_the_data_root_and_never_the_seed` states this, and
+`crates/wallet-core/src/data_root.rs` writes the same shares byte for byte
+(`guardian_shares_match_the_node_and_rebuild_the_root` pins the node's
+vector).
+
+**Device keys.** Each device writes under its own `(device, index)` content
+keys and appends only to its own catalog log, so a lost device is dropped by
+ceasing to read its log; per-device signing policy belongs to the account
+layer, not to the data keys.

@@ -63,6 +63,8 @@ pub enum EnvelopeError {
     /// A proof or opening carries a scheme. Only a signature names one, so
     /// any other value would be a second encoding of the same object.
     SchemeOnNonSignature,
+    /// A signature names scheme 0, which identifies no signature scheme.
+    SignatureWithoutScheme,
 }
 
 impl std::fmt::Display for EnvelopeError {
@@ -73,6 +75,7 @@ impl std::fmt::Display for EnvelopeError {
             Self::UnknownKind(kind) => write!(f, "unknown object kind {kind}"),
             Self::PayloadTooLarge(len) => write!(f, "payload of {len} bytes is over the limit"),
             Self::SchemeOnNonSignature => write!(f, "only a signature object names a scheme"),
+            Self::SignatureWithoutScheme => write!(f, "a signature object must name a scheme"),
         }
     }
 }
@@ -139,6 +142,9 @@ impl Envelope {
         let scheme = SchemeId(u16::from_be_bytes(*scheme));
         if kind != ObjectKind::Signature && scheme.0 != 0 {
             return Err(EnvelopeError::SchemeOnNonSignature);
+        }
+        if kind == ObjectKind::Signature && scheme.0 == 0 {
+            return Err(EnvelopeError::SignatureWithoutScheme);
         }
         let len = usize::try_from(u32::from_be_bytes(*len)).unwrap_or(usize::MAX);
         if len > max_payload {

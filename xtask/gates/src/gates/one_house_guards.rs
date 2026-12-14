@@ -152,11 +152,6 @@ const FAMILIES: &[Family] = &[
                 file: "src/cross_domain/event_tree.rs",
                 start: "pub fn verify(&self, expected_root: Hash32) -> bool {",
             },
-            Sibling {
-                name: "qc-root",
-                file: "src/consensus/qc.rs",
-                start: "pub fn compute_merkle_root(",
-            },
         ],
         guards: &[Guard {
             name: "shared primitive",
@@ -184,11 +179,6 @@ const FAMILIES: &[Family] = &[
                 file: "src/cross_domain/event_tree.rs",
                 start: "pub fn verify(&self, expected_root: Hash32) -> bool {",
             },
-            Sibling {
-                name: "qc-binding",
-                file: "src/consensus/qc.rs",
-                start: "pub fn compute_merkle_root(",
-            },
         ],
         guards: &[Guard {
             name: "promotion binding",
@@ -210,8 +200,9 @@ const FAMILIES: &[Family] = &[
             Sibling {
                 name: "poa",
                 file: "src/consensus/poa.rs",
-                start:
-                    "fn is_better_chain(&self, current: &[Block], candidate: &[Block]) -> bool {",
+                // PoA scores authorities under the chain's scheme registry, so
+                // its fork choice lives in the registry-aware form.
+                start: "fn is_better_chain_under(",
             },
             Sibling {
                 name: "pos",
@@ -365,7 +356,6 @@ pub fn self_test() -> Result<String, String> {
         "src/consensus/pos.rs",
         "src/settlement/commitment_tree.rs",
         "src/cross_domain/event_tree.rs",
-        "src/consensus/qc.rs",
     ];
     for rel in files {
         if let Some(dir) = std::path::Path::new(rel).parent() {

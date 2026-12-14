@@ -1,6 +1,6 @@
-# The budlumxyz registry - a module README
+# The app registry - a module README
 
-**This is budlumxyz's own README, as the module-separation rule requires.**
+**This is the app registry's own README, as the module-separation rule requires.**
 The root `README.md` is only a dashboard; the maturity and risk warnings live
 here.
 
@@ -20,12 +20,12 @@ here.
 
 ## Maturity warnings
 
-- **Out of scope for mainnet v1.** budlumxyz - the application registry listing
-  DeEd, SocialFi and dApps - is post-launch. It stays empty on mainnet until
-  governance activates it.
+- **Out of scope for mainnet v1.** The app registry, which lists the
+  education domain, SocialFi and dApps, is post-launch. It stays empty on
+  mainnet until governance activates it.
 - **No economic model.** Listing fees, curation and slashing are a post-mainnet
   design.
 
 ## Next
 
-Extending budlumxyz, after mainnet, on the user's instruction.
+Extending the app registry, after mainnet, on the user's instruction.

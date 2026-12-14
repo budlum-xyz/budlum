@@ -6,10 +6,9 @@
 //! another with nothing between:
 //!
 //! ```text
-//! hasher.update(&v.vrf_public_key);
 //! hasher.update(&v.bls_public_key);
 //! hasher.update(&v.pop_signature);
-//! hasher.update(&v.pq_public_key);
+//! hasher.update(&v.lane_key);
 //! ```
 //!
 //! Each field is a `Vec<u8>` whose length is not written down. Concatenation
@@ -27,10 +26,10 @@
 //!
 //! # Why it is reachable
 //!
-//! `Validator` is a plain `serde` struct with `#[serde(default)]` on all four
+//! `Validator` is a plain `serde` struct with `#[serde(default)]` on all three
 //! key fields, and it crosses the wire inside a snapshot. Nothing in
 //! `from_snapshot_v2` or `AccountState::from_snapshot` re-derives the split:
-//! the restore copies the four vectors verbatim.
+//! the restore copies the three vectors verbatim.
 //!
 //! So a snapshot carrying `bls = real_bls || real_pop, pop = []` reproduces the
 //! honest state root exactly, passes `verify()`, passes the block-hash and
@@ -52,7 +51,7 @@
 //!
 //! Length prefixes rather than a validity check, because the four sites hash
 //! validators that are *not* consensus-ready on purpose. A bonded validator
-//! that has not registered keys yet has four empty vectors and has to be in the
+//! that has not registered keys yet has three empty vectors and has to be in the
 //! state root; rejecting it would be a different and much larger change. The
 //! encoding has to be injective over every shape the type can hold, not only
 //! over the valid ones.
@@ -83,23 +82,14 @@ fn update_with_length_sha2(hasher: &mut impl sha2::Digest, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Hash a validator's four consensus key fields, length-prefixed.
-///
-/// `vrf` is `None` at the two sites whose preimage never carried it
-/// (`ValidatorSetSnapshot::compute_hash` and the `StateSnapshotV2` validator
-/// loop both hash BLS, `PoP` and PQ only). Passing `None` keeps those preimages
-/// at three fields rather than silently widening them, which would be a second
-/// consensus change riding along with this one.
+/// Hash a validator's three consensus key fields (BLS key, its proof of
+/// possession, lane key), length-prefixed.
 pub fn update_consensus_keys_sha3(
     hasher: &mut impl sha3::Digest,
-    vrf: Option<&[u8]>,
     bls: &[u8],
     pop: &[u8],
     pq: &[u8],
 ) {
-    if let Some(vrf) = vrf {
-        update_with_length(hasher, vrf);
-    }
     update_with_length(hasher, bls);
     update_with_length(hasher, pop);
     update_with_length(hasher, pq);
@@ -114,14 +104,10 @@ pub fn update_consensus_keys_sha3(
 /// one body each is the cheaper honesty.
 pub fn update_consensus_keys_sha2(
     hasher: &mut impl sha2::Digest,
-    vrf: Option<&[u8]>,
     bls: &[u8],
     pop: &[u8],
     pq: &[u8],
 ) {
-    if let Some(vrf) = vrf {
-        update_with_length_sha2(hasher, vrf);
-    }
     update_with_length_sha2(hasher, bls);
     update_with_length_sha2(hasher, pop);
     update_with_length_sha2(hasher, pq);
@@ -150,12 +136,12 @@ mod tests {
         let pq = vec![4u8; 2592];
 
         let mut honest = Sha3_256::new();
-        update_consensus_keys_sha3(&mut honest, None, &bls, &pop, &pq);
+        update_consensus_keys_sha3(&mut honest, &bls, &pop, &pq);
 
         let mut refolded_bytes = bls.clone();
         refolded_bytes.extend_from_slice(&pop);
         let mut refolded = Sha3_256::new();
-        update_consensus_keys_sha3(&mut refolded, None, &refolded_bytes, &[], &pq);
+        update_consensus_keys_sha3(&mut refolded, &refolded_bytes, &[], &pq);
 
         assert_ne!(
             honest.finalize(),
@@ -174,12 +160,12 @@ mod tests {
         let pq = vec![4u8; 32];
 
         let mut honest = Sha3_256::new();
-        update_consensus_keys_sha3(&mut honest, None, &bls, &pop, &pq);
+        update_consensus_keys_sha3(&mut honest, &bls, &pop, &pq);
 
         let mut all_in_pop = bls.clone();
         all_in_pop.extend_from_slice(&pop);
         let mut forged = Sha3_256::new();
-        update_consensus_keys_sha3(&mut forged, None, &[], &all_in_pop, &pq);
+        update_consensus_keys_sha3(&mut forged, &[], &all_in_pop, &pq);
 
         assert_ne!(honest.finalize(), forged.finalize());
     }
@@ -193,12 +179,12 @@ mod tests {
     #[test]
     fn the_last_field_cannot_bleed_into_the_next_validator() {
         let mut a = Sha3_256::new();
-        update_consensus_keys_sha3(&mut a, None, &[1], &[2], &[3, 4]);
-        update_consensus_keys_sha3(&mut a, None, &[5], &[6], &[7]);
+        update_consensus_keys_sha3(&mut a, &[1], &[2], &[3, 4]);
+        update_consensus_keys_sha3(&mut a, &[5], &[6], &[7]);
 
         let mut b = Sha3_256::new();
-        update_consensus_keys_sha3(&mut b, None, &[1], &[2], &[3]);
-        update_consensus_keys_sha3(&mut b, None, &[4, 5], &[6], &[7]);
+        update_consensus_keys_sha3(&mut b, &[1], &[2], &[3]);
+        update_consensus_keys_sha3(&mut b, &[4, 5], &[6], &[7]);
 
         assert_ne!(
             a.finalize(),
@@ -217,51 +203,14 @@ mod tests {
         let pop = vec![3u8; 48];
 
         let mut honest = Sha256::new();
-        update_consensus_keys_sha2(&mut honest, Some(&[1u8; 32]), &bls, &pop, &[]);
+        update_consensus_keys_sha2(&mut honest, &bls, &pop, &[]);
 
         let mut refolded_bytes = bls.clone();
         refolded_bytes.extend_from_slice(&pop);
         let mut refolded = Sha256::new();
-        update_consensus_keys_sha2(&mut refolded, Some(&[1u8; 32]), &refolded_bytes, &[], &[]);
+        update_consensus_keys_sha2(&mut refolded, &refolded_bytes, &[], &[]);
 
         assert_ne!(honest.finalize(), refolded.finalize());
-    }
-
-    /// The VRF field is the one that moves between call sites, so refolding
-    /// across the VRF boundary has to be caught too.
-    #[test]
-    fn the_vrf_field_cannot_absorb_the_bls_key() {
-        let vrf = vec![1u8; 32];
-        let bls = vec![2u8; 96];
-
-        let mut honest = Sha256::new();
-        update_consensus_keys_sha2(&mut honest, Some(&vrf), &bls, &[], &[]);
-
-        let mut absorbed = vrf.clone();
-        absorbed.extend_from_slice(&bls);
-        let mut forged = Sha256::new();
-        update_consensus_keys_sha2(&mut forged, Some(&absorbed), &[], &[], &[]);
-
-        assert_ne!(honest.finalize(), forged.finalize());
-    }
-
-    /// Omitting the VRF field must not produce the preimage of a present but
-    /// empty one, or the two call-site shapes collide with each other.
-    #[test]
-    fn an_omitted_vrf_is_not_an_empty_vrf() {
-        let mut omitted = Sha3_256::new();
-        update_consensus_keys_sha3(&mut omitted, None, &[2], &[3], &[4]);
-
-        let mut empty = Sha3_256::new();
-        update_consensus_keys_sha3(&mut empty, Some(&[]), &[2], &[3], &[4]);
-
-        assert_ne!(
-            omitted.finalize(),
-            empty.finalize(),
-            "the three-field and four-field shapes must stay distinct; a \
-             collision between them would let a snapshot digest be read as a \
-             validator-set digest"
-        );
     }
 
     /// The honest path agrees with itself; otherwise the result is a fork.
@@ -270,7 +219,7 @@ mod tests {
     fn the_same_keys_hash_the_same_way_twice() {
         let make = || {
             let mut h = Sha3_256::new();
-            update_consensus_keys_sha3(&mut h, Some(&[1u8; 32]), &[2u8; 96], &[3u8; 48], &[4u8; 8]);
+            update_consensus_keys_sha3(&mut h, &[2u8; 96], &[3u8; 48], &[4u8; 8]);
             h.finalize()
         };
         assert_eq!(make(), make());

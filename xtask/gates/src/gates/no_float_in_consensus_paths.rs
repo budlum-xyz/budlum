@@ -1,7 +1,7 @@
 //! No floating point on the consensus-relevant production paths.
 //!
 //! The directive names the scope: `src/chain`, `src/consensus`,
-//! `src/execution`, `src/settlement`, `src/validators`, `src/storage/bud3`,
+//! `src/execution`, `src/settlement`, `src/validators`, `src/bud`,
 //! the AI selection path, and `budzero/`. A float there makes a decision
 //! depend on the machine's rounding mode, so two honest nodes can derive
 //! different roots from the same blocks.
@@ -23,7 +23,7 @@ const SCAN_DIRS: &[&str] = &[
     "src/execution",
     "src/settlement",
     "src/validators",
-    "src/storage/bud3",
+    "src/bud",
     "budzero",
 ];
 

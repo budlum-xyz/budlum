@@ -494,6 +494,108 @@ impl TxOverlay {
         }
         Ok(self.logs)
     }
+
+    /// Quotes the per-byte storage deposit this overlay's staged writes owe:
+    /// every namespace's byte growth is priced at the chain's
+    /// `storage_deposit_attos_per_byte`, and every deletion refunds the same
+    /// rate. Charge and refund net inside the transaction; a net charge the
+    /// payer cannot cover must revert the whole transaction before
+    /// [`Self::commit_root`] is called (checked at the call site against
+    /// `AccountState::spendable_attos`).
+    ///
+    /// The quote reads the top frame, which after the EE call returned holds
+    /// every surviving write of the universal-call stack (child frames merge
+    /// into their parent on commit and are discarded on rollback).
+    #[must_use]
+    pub fn storage_deposit_quote(&self, committed: &ExecutionState) -> StorageDepositQuote {
+        let rate = committed.storage_deposit_attos_per_byte;
+        let mut quote = StorageDepositQuote::default();
+        if rate == 0 {
+            return quote;
+        }
+        let Some(top) = self.frames.last() else {
+            return quote;
+        };
+        for ((ns, hex_key), val) in &top.writes {
+            let old_len = committed
+                .namespaces
+                .get(ns)
+                .and_then(|bucket| bucket.get(hex_key))
+                .map_or(0, Vec::len);
+            let new_len = val.as_ref().map_or(0, Vec::len);
+            let delta = new_len as i128 - old_len as i128;
+            if delta == 0 {
+                continue;
+            }
+            let slot = quote.per_namespace.entry(ns.clone()).or_insert(0);
+            *slot = slot.saturating_add(delta);
+            if delta > 0 {
+                let charge = (delta as u128).saturating_mul(rate);
+                quote.charge_attos = quote.charge_attos.saturating_add(charge);
+            } else {
+                let refund = ((-delta) as u128).saturating_mul(rate);
+                quote.refund_attos = quote.refund_attos.saturating_add(refund);
+            }
+        }
+        if quote.charge_attos >= quote.refund_attos {
+            quote.net_charge_attos = quote.charge_attos - quote.refund_attos;
+        } else {
+            quote.net_refund_attos = quote.refund_attos - quote.charge_attos;
+        }
+        quote
+    }
+}
+
+/// What one transaction's staged writes owe the storage deposit vault.
+///
+/// `per_namespace` keeps the signed byte delta of every namespace the
+/// transaction touched, so state growth is priced (and auditable) per
+/// namespace instead of behind one global cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageDepositQuote {
+    /// Signed byte delta per namespace (`> 0` growth, `< 0` deletion).
+    pub per_namespace: BTreeMap<String, i128>,
+    /// Gross deposit owed for byte growth, in attoBUD.
+    pub charge_attos: u128,
+    /// Gross refund earned by deletions, in attoBUD.
+    pub refund_attos: u128,
+    /// `charge_attos - refund_attos` when positive: owed by the payer.
+    pub net_charge_attos: u128,
+    /// `refund_attos - charge_attos` when positive: owed to the payer.
+    pub net_refund_attos: u128,
+}
+
+impl StorageDepositQuote {
+    /// Moves the netted deposit between `payer` and the storage deposit vault
+    /// after the writes committed. A net refund is capped at the vault's
+    /// spendable balance so the vault can never be driven negative and
+    /// nothing is ever minted; the cap only binds when pricing was switched
+    /// on after state already existed, which governance accepts as forgiven
+    /// legacy deposits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying transfer error when the payer cannot fund a net
+    /// charge; the call site must have checked `spendable_attos` first, so an
+    /// error here is a deterministic block failure.
+    pub fn settle(&self, state: &mut AccountState, payer: &Address) -> Result<(), String> {
+        let vault = crate::execution::coordinator::state::storage_deposit_vault();
+        if self.net_charge_attos > 0 {
+            state.transfer_attos_in_unit(
+                payer,
+                &vault,
+                self.net_charge_attos,
+                BudEnvUnit::EvmWei,
+            )?;
+        }
+        if self.net_refund_attos > 0 {
+            let amount = self.net_refund_attos.min(state.spendable_attos(&vault));
+            if amount > 0 {
+                state.transfer_attos_in_unit(&vault, payer, amount, BudEnvUnit::EvmWei)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn restore_accounts(state: &mut AccountState, snap: &BTreeMap<Address, (u64, u64)>) {

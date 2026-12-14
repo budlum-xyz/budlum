@@ -136,9 +136,8 @@ jobs:
       - name: Semver gate - budlum-core vs baseline
         env:
           SEMVER_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          # Root cause (closed, 2026-07-21): the rustdoc-json death came not from
-          # nightly but from the --all-features heuristic - the pq-dilithium + pq-ml-dsa
-          # compile_error! lock. The gate builds the crate default feature set.
+          # The gate builds the crate default feature set, so a devnet-only
+          # feature never widens the public API it measures.
           # Root cause (closed, 2026-09-03): `--baseline-root` let cargo-semver-checks
           # build both rustdocs in a placeholder project of its own, after a fresh
           # `cargo update` there, so a crates.io release that does not compile

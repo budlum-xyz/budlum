@@ -3,7 +3,7 @@
 //! reads the RPC answers into the proof type, and hands each decision to the
 //! function in this module that has a test.
 //!
-//! Still absent, and named so they are not mistaken for done: the B.U.D. 3.0
+//! Still absent, and named so they are not mistaken for done: the B.U.D.
 //! content source (the binary uses a directory source today and refuses to
 //! start without one), the light client that would fill `PinnedHeaderRoots`
 //! with verified roots and epochs, the sealed-content symbol-bundle path, TLS
@@ -34,6 +34,9 @@
 //!   every ambiguity in the rule is a unit test rather than a live incident.
 //! - [`manifest`] is pure: a site manifest in, a resolved route out. The
 //!   traversal rule lives here and nowhere else.
+//! - [`content_path`] is pure: the `/bud/<commitment>` door, its `ETag`
+//!   and its range requests, and the `/open` door a `bud://` link falls
+//!   back to when no native app takes it.
 //! - [`policy`] is pure: the response headers, the rate limiter and the block
 //!   list. A block list affects this gateway only; it never touches a chain
 //!   record.
@@ -52,6 +55,7 @@
 //! no site route. None of this changes an answer below: a gateway that mounts
 //! these modules cannot serve a byte that did not fold to a verified root.
 
+pub mod content_path;
 pub mod host;
 pub mod manifest;
 pub mod policy;

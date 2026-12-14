@@ -11,7 +11,8 @@
 //! - Evidence-gated slashing: only consensus-verified reports are acted on.
 //! - Deterministic `state_root` for snapshot/consensus commitment.
 //!
-//! WIRING: unwired - measured, and the reason is narrower than it used to be.
+//! WIRING: library - a standalone crate built and tested in CI; no node path
+//! reads it.
 //!
 //! The previous reason said "a separate crate consumed by downstream
 //! verifiers". That has no counterpart: no crate in the `budzero` workspace
@@ -310,7 +311,7 @@ fn offence_identity_window(proof: &SlashingProof) -> Option<(u8, u64, u64)> {
 }
 
 mod registrations_as_seq {
-    use super::{Address, Registration, RoleId};
+    use super::{Address, Registration, RoleId, MAX_VERIFIER_PARAM_AMOUNT};
     use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
 
@@ -341,6 +342,16 @@ mod registrations_as_seq {
         }
         let mut map = BTreeMap::new();
         for r in entries {
+            if r.account == Address::zero() {
+                return Err(de::Error::custom(
+                    "zero address cannot hold a verifier registration",
+                ));
+            }
+            if r.stake > MAX_VERIFIER_PARAM_AMOUNT {
+                return Err(de::Error::custom(
+                    "registration stake exceeds the verifier parameter ceiling",
+                ));
+            }
             let key = (r.role, r.account);
             if map.insert(key, r).is_some() {
                 return Err(de::Error::custom(
@@ -2001,5 +2012,24 @@ mod tests {
         assert!(reg.slash_from_report(&r1).unwrap().is_some());
         assert!(reg.slash_from_report(&r2).unwrap().is_none());
         assert_eq!(reg.slashing_history().len(), 1);
+    }
+
+    #[test]
+    fn deserialization_refuses_zero_accounts_and_over_ceiling_stakes() {
+        let mut reg = VerifierRegistry::new();
+        reg.register_validator(addr(0x42), MIN_REGISTRATION_STAKE, 0)
+            .unwrap();
+
+        let mut zero_wire: serde_json::Value = serde_json::to_value(&reg).unwrap();
+        zero_wire["registrations"][0]["account"] = serde_json::to_value(Address::zero()).unwrap();
+        assert!(serde_json::from_value::<VerifierRegistry>(zero_wire).is_err());
+
+        let mut over_wire: serde_json::Value = serde_json::to_value(&reg).unwrap();
+        over_wire["registrations"][0]["stake"] =
+            serde_json::to_value(MAX_VERIFIER_PARAM_AMOUNT + 1).unwrap();
+        assert!(serde_json::from_value::<VerifierRegistry>(over_wire).is_err());
+
+        let wire = serde_json::to_value(&reg).unwrap();
+        assert!(serde_json::from_value::<VerifierRegistry>(wire).is_ok());
     }
 }

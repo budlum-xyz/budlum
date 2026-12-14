@@ -222,17 +222,39 @@ pub fn group_answers(answers: &[Answer]) -> (Vec<AnswerGroup>, usize) {
     (groups, infrastructure)
 }
 
+/// Seats one kind of answer has taken. A claim and a refusal are answers
+/// about different things - a claim about the external state, a refusal
+/// about the bytes its prover carried - so each kind is counted under the
+/// policy's cap on its own, and refusals never take a seat a claim needs.
+/// Infrastructure answers share the refusals' pool: they are no claim either.
+#[must_use]
+pub fn seats_taken(answers: &[Answer], claim: bool) -> usize {
+    answers
+        .iter()
+        .filter(|a| matches!(a, Answer::Claim(_)) == claim)
+        .count()
+}
+
 /// Decides.
 ///
 /// The order of the checks matters and is the substance of this module:
 /// capacity bound first, then infrastructure exclusion, low-participants,
 /// threshold, ties, and finally the dispute policy. Reordering them changes
 /// what "agreement" means.
+///
+/// Claims decide, and refusals answer only when no claim can. A refusal says
+/// "the bytes I carried did not prove finality", never "there is no
+/// finality": one claim group at the threshold is agreement however many
+/// refusals stand beside it, only two claim groups at the threshold are a
+/// tie, and a refusal group at the threshold closes the round negatively
+/// when no claim group is there.
 #[must_use]
 pub fn decide(answers: &[Answer], policy: &QuorumPolicy) -> QuorumOutcome {
-    if answers.len() > policy.max_participants {
+    let claims = seats_taken(answers, true);
+    let others = seats_taken(answers, false);
+    if claims > policy.max_participants || others > policy.max_participants {
         return QuorumOutcome::TooManyParticipants {
-            observed: answers.len(),
+            observed: claims.max(others),
             max: policy.max_participants,
         };
     }
@@ -264,12 +286,25 @@ pub fn decide(answers: &[Answer], policy: &QuorumPolicy) -> QuorumOutcome {
         };
     }
 
-    // Threshold winners. Only groups that reached the threshold are
-    // candidates; a group of one cannot win because a group of five exists.
-    let winners: Vec<&AnswerGroup> = groups
-        .iter()
-        .filter(|g| g.count >= policy.agreement_threshold)
-        .collect();
+    // Threshold winners, claims first. Only groups that reached the threshold
+    // are candidates; a group of one cannot win because a group of five
+    // exists, and a refusal group cannot outvote a claim group.
+    let at_threshold = |claim: bool| -> Vec<AnswerGroup> {
+        groups
+            .iter()
+            .filter(|g| {
+                g.count >= policy.agreement_threshold
+                    && matches!(g.answer, Answer::Claim(_)) == claim
+            })
+            .cloned()
+            .collect()
+    };
+    let claim_winners = at_threshold(true);
+    let winners = if claim_winners.is_empty() {
+        at_threshold(false)
+    } else {
+        claim_winners
+    };
 
     match winners.len() {
         0 => match policy.dispute {
@@ -278,15 +313,12 @@ pub fn decide(answers: &[Answer], policy: &QuorumPolicy) -> QuorumOutcome {
         },
         1 => winners
             .first()
-            .map(|only| outcome_of(only))
+            .map(outcome_of)
             .unwrap_or(QuorumOutcome::Dispute { groups }),
-        _ => {
-            // Two or more groups at the threshold. That is a tie, and a tie is
-            // a dispute: picking one would be a choice the evidence did not
-            // support. Named explicitly rather than resolved by sort order.
-            let tied: Vec<AnswerGroup> = winners.into_iter().cloned().collect();
-            QuorumOutcome::Dispute { groups: tied }
-        }
+        // Two or more groups of one kind at the threshold. That is a tie, and
+        // a tie is a dispute: picking one would be a choice the evidence did
+        // not support. Named explicitly rather than resolved by sort order.
+        _ => QuorumOutcome::Dispute { groups: winners },
     }
 }
 
@@ -338,38 +370,51 @@ fn winner_of(groups: &[AnswerGroup]) -> QuorumOutcome {
 /// Whether the leading group can still be overtaken by the participants that
 /// have not answered yet.
 ///
-/// This is the short-circuit: if the leader's count already exceeds the
-/// threshold and the remaining participants could not bring any other group up
-/// to it, waiting for them cannot change the answer. Asking anyway is latency
-/// with no information in it.
+/// This is the short-circuit: if the leader already reached the threshold and
+/// the remaining participants could not bring any rival up to it, waiting
+/// for them cannot change the answer. Asking anyway is latency with no
+/// information in it.
 ///
-/// `remaining` is how many participants have been asked but not yet answered.
+/// `remaining` is how many claim seats are still open. A claim leader at the
+/// threshold holds while no rival claim can reach the threshold (a second
+/// claim group there is a tie, and a tie is a dispute). A refusal leader
+/// holds only while no claim group can reach the threshold either: a claim
+/// decides over any refusal.
 #[must_use]
 pub fn lead_is_unassailable(answers: &[Answer], policy: &QuorumPolicy, remaining: usize) -> bool {
-    if policy.agreement_threshold == 0 {
+    let threshold = policy.agreement_threshold;
+    if threshold == 0 {
         return false;
     }
     let (groups, _) = group_answers(answers);
-    let Some(leader) = groups.first() else {
+    let claims: Vec<&AnswerGroup> = groups
+        .iter()
+        .filter(|g| matches!(g.answer, Answer::Claim(_)))
+        .collect();
+    let refusals: Vec<&AnswerGroup> = groups
+        .iter()
+        .filter(|g| matches!(g.answer, Answer::ConsensusRefusal(_)))
+        .collect();
+    // The best any rival can reach is its current count plus every remaining
+    // seat. With no rival yet the answer is `remaining`, not zero: every
+    // participant still out could answer with the SAME new claim and form one
+    // rival group from nothing.
+    let best_rival = |kind: &[&AnswerGroup], skip: usize| -> usize {
+        kind.get(skip)
+            .map_or(remaining, |g| g.count.saturating_add(remaining))
+    };
+    if let Some(lead) = claims.first() {
+        if lead.count >= threshold {
+            return best_rival(&claims, 1) < threshold;
+        }
+    }
+    let Some(lead) = refusals.first() else {
         return false;
     };
-    if leader.count < policy.agreement_threshold {
+    if lead.count < threshold {
         return false;
     }
-    // The best any rival can reach is its current count plus every remaining
-    // participant. If that still falls short of the leader, the leader holds.
-    //
-    // When there is no second group yet the answer is `remaining`, not zero:
-    // every participant still out could answer with the SAME new claim and
-    // form one rival group from nothing. Counting that as zero would report an
-    // unassailable lead whenever only one claim had arrived so far, which is
-    // exactly the case where waiting is most informative.
-    let best_rival = groups
-        .get(1)
-        .map_or(remaining, |second| second.count.saturating_add(remaining));
-    // A tie is a dispute, so the rival must fall strictly short - reaching the
-    // leader's count would produce a tie, which is not a win.
-    best_rival < leader.count
+    best_rival(&claims, 0) < threshold && best_rival(&refusals, 1) < threshold
 }
 
 /// Lowercase hex, local so this module's group keys do not depend on another
@@ -542,6 +587,45 @@ mod tests {
         let (gb, _) = group_answers(&b);
         assert_eq!(ga, gb, "grouping depends on arrival order");
         assert_eq!(ga.first().map(|g| g.count), Some(2));
+    }
+
+    /// A refusal is a vote about its own bytes: a claim group at the
+    /// threshold is agreement however many refusals stand beside it, and
+    /// each kind of answer is counted under the cap on its own.
+    #[test]
+    fn a_claim_at_the_threshold_decides_over_refusals_beside_it() {
+        let crypto = Answer::ConsensusRefusal(RefusalKind::Crypto);
+        let answers = [
+            crypto,
+            crypto,
+            crypto,
+            claim(0xaa),
+            claim(0xaa),
+            claim(0xaa),
+        ];
+        assert_eq!(
+            decide(&answers, &policy(3)),
+            QuorumOutcome::AgreedClaim {
+                claim: [0xaa; 32],
+                count: 3
+            }
+        );
+        let capped = QuorumPolicy::strict(2, 2);
+        assert!(matches!(
+            decide(&[crypto, crypto, claim(0xbb), claim(0xbb)], &capped),
+            QuorumOutcome::AgreedClaim { count: 2, .. }
+        ));
+        assert!(matches!(
+            decide(&[crypto, crypto, crypto], &capped),
+            QuorumOutcome::TooManyParticipants {
+                observed: 3,
+                max: 2
+            }
+        ));
+        // A refusal lead holds only while no claim can still reach the
+        // threshold through the seats that remain.
+        assert!(!lead_is_unassailable(&[crypto; 3], &policy(3), 3));
+        assert!(lead_is_unassailable(&[crypto; 3], &policy(3), 2));
     }
 
     #[test]

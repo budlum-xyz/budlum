@@ -42,7 +42,7 @@ trusted_proxies = ["127.0.0.1"]
 # A block list affects this gateway only. It never writes a chain record.
 # blocklist_file = "/etc/budlum-gateway/blocklist.txt"
 
-# The B.U.D. 3.0 content source is not wired yet. Until it is, the process
+# The B.U.D. content source is not wired yet. Until it is, the process
 # serves a local directory of published objects and refuses to start without
 # one, so an operator cannot mistake a gateway that answers 502 for a gateway
 # that works.

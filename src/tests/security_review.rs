@@ -5,7 +5,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::crypto::primitives::ValidatorKeys;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::execution::executor::Executor;
 use crate::validators::{
     quota_update_message, LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
@@ -19,18 +19,17 @@ fn op_seed(n: u8) -> [u8; 32] {
 }
 
 fn op_pubkey(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &op_seed(n)).unwrap()
+    crate::validators::operator_public_key(&op_seed(n)).unwrap()
 }
 
 fn op_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_65,
-        &op_seed(n),
-        &quota_update_message(chain_id, owner, quota, seq),
-        crate::crypto::ctx::VALIDATOR_V1,
-        &[0u8; 32],
-    )
-    .unwrap()
+    crate::validators::operator_key(&op_seed(n))
+        .unwrap()
+        .sign(
+            crate::crypto::ctx::VALIDATOR_V1,
+            &quota_update_message(chain_id, owner, quota, seq),
+        )
+        .unwrap()
 }
 
 struct ValFixture {
@@ -49,8 +48,9 @@ fn make_fixture(owner_byte: u8, chain_id: u64) -> ValFixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
-            pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
+            lane_key: keys
+                .lane_key_bytes(chain_id)
+                .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [9u8; 32],
                 length: 512,
@@ -321,10 +321,11 @@ fn change_class_validates_seat_keys_and_failed_install_rolls_back() {
     .unwrap();
     let root_before = state.calculate_state_root();
 
-    // Seat with all-zero VRF key passes length==32 shape check, must be refused
-    // by `check_validator_tx` on `ChangeClass` without mutating state or charging fee.
+    // Seat with an all-zero HCLE anchor passes the shape check, must be
+    // refused by `check_validator_tx` on `ChangeClass` without mutating state
+    // or charging fee.
     let mut bad_seat = f.seat.clone();
-    bad_seat.vrf_key = vec![0u8; 32];
+    bad_seat.leader_commitment.commitment = [0u8; 32];
     let bad_upgrade = vtx(
         f.owner,
         0,
@@ -430,7 +431,7 @@ fn randomized_bud_supply_conservation_and_atomic_rollback() {
 fn quantum_class_and_chain_id_replay_separation() {
     // Audits Y-7, K-3, K-4, and R-36: operator signatures bind `chain_id`,
     // `owner`, `new_quota_bytes`, and `seq` under `ctx::VALIDATOR_V1`, and
-    // post-quantum verification uses the canonical `SchemeStatusRegistry`.
+    // service-key verification uses the canonical `SchemeStatusRegistry`.
     let owner = Address::from([0x71; 32]);
     let other_owner = Address::from([0x72; 32]);
     let pk = op_pubkey(44);
@@ -438,45 +439,41 @@ fn quantum_class_and_chain_id_replay_separation() {
     let registry = SchemeStatusRegistry::genesis();
 
     // Valid on TESTNET (45261).
-    assert!(crate::crypto::pq::verify_in(
+    assert!(crate::crypto::service_key::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
         &pk,
-        &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
+        &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         &sig_testnet,
     )
     .is_ok());
 
     // Cross-chain replay onto DEFAULT_CHAIN_ID fails.
-    assert!(crate::crypto::pq::verify_in(
+    assert!(crate::crypto::service_key::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
         &pk,
-        &quota_update_message(DEFAULT_CHAIN_ID, &owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
+        &quota_update_message(DEFAULT_CHAIN_ID, &owner, 4 << 30, 0),
         &sig_testnet,
     )
     .is_err());
 
     // Cross-owner replay fails.
-    assert!(crate::crypto::pq::verify_in(
+    assert!(crate::crypto::service_key::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
         &pk,
-        &quota_update_message(TESTNET, &other_owner, 4 << 30, 0),
         crate::crypto::ctx::VALIDATOR_V1,
+        &quota_update_message(TESTNET, &other_owner, 4 << 30, 0),
         &sig_testnet,
     )
     .is_err());
 
-    // Wrong FIPS 204 context tag fails.
-    assert!(crate::crypto::pq::verify_in(
+    // Wrong FIPS 205 context tag fails.
+    assert!(crate::crypto::service_key::verify_in(
         &registry,
-        SchemeId::ML_DSA_65,
         &pk,
-        &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         b"WRONG_CONTEXT_V1",
+        &quota_update_message(TESTNET, &owner, 4 << 30, 0),
         &sig_testnet,
     )
     .is_err());

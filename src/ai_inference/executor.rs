@@ -64,9 +64,12 @@ pub fn build_ai_transaction(
     chain_id: u64,
     current_block: u64,
     deadline_block: u64,
-    grant: &crate::pollen::data_rights::AccessGrant,
+    grant: &crate::data_market::data_rights::AccessGrant,
     perception: Option<crate::ai_inference::perception::PerceptionRequest>,
 ) -> Result<Transaction, String> {
+    if chain_id == 0 {
+        return Err("AI inference layer: chain_id must be non-zero".into());
+    }
     let req = inference::build_ai_request(
         from,
         model_id,
@@ -97,8 +100,8 @@ mod tests {
     #[test]
     fn build_ai_tx_produces_ai_inference_type() {
         let from = Address([1; 32]);
-        let grant = crate::pollen::data_rights::AccessGrant::new_unsigned(
-            crate::pollen::AssetId([9; 32]),
+        let grant = crate::data_market::data_rights::AccessGrant::new_unsigned(
+            crate::data_market::AssetId([9; 32]),
             Address([8; 32]),
             from,
             from,

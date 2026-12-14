@@ -6,10 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::bud::registry::ObjectKey;
+use crate::bud::tx::BudTx;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::storage::bud3::registry::ObjectKey;
-use crate::storage::bud3::tx::StorageTxV3;
 
 /// Minimum Android SDK level (`Android 10`, Section 7.9.2).
 pub const ANDROID_MIN_SDK: u32 = 29;
@@ -40,10 +40,11 @@ pub const MOBILE_MIN_QUOTA_BYTES: u64 = 1 << 30;
 pub const ANDROID_MAX_QUOTA_BYTES: u64 = 64 * (1 << 30);
 
 /// Maximum iOS `MobileOpportunistic` custody quota (`8 GiB`, Section 7.10).
-pub const IOS_OPPORTUNISTIC_MAX_QUOTA_BYTES: u64 = 8 * (1 << 30);
+pub const IOS_OPPORTUNISTIC_MAX_QUOTA_BYTES: u64 =
+    budlum_types::class::MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES;
 
-/// Free-storage safety floor (`2 GiB`, `R-34`): falling below triggers `ReleaseShares`.
-pub const LOW_FREE_SPACE_RELEASE_THRESHOLD_BYTES: u64 = 2 * (1 << 30);
+/// Free-storage safety floor (`2 GB` decimal, Section 7.9.5 & `R-34`): falling below triggers `ReleaseShares`.
+pub const LOW_FREE_SPACE_RELEASE_THRESHOLD_BYTES: u64 = 2_000_000_000;
 
 /// Android Mobile audit window in hours (`24h`).
 pub const ANDROID_AUDIT_WINDOW_HOURS: u32 = 24;
@@ -51,17 +52,24 @@ pub const ANDROID_AUDIT_WINDOW_HOURS: u32 = 24;
 /// iOS `MobileOpportunistic` audit window in hours (`48h`, Section 7.10).
 pub const IOS_OPPORTUNISTIC_AUDIT_WINDOW_HOURS: u32 = 48;
 
-/// Android Mobile non-slashing suspension threshold in hours (`24h`).
-pub const ANDROID_SUSPENSION_HOURS: u32 = 24;
+/// Android Mobile non-slashing suspension threshold in hours (`72h`, Section 7.2).
+#[allow(clippy::cast_possible_truncation)] // the class table holds hours far below u32::MAX
+pub const ANDROID_SUSPENSION_HOURS: u32 =
+    budlum_types::ValidatorClass::Mobile.suspension_hours() as u32;
 
 /// iOS `MobileOpportunistic` non-slashing suspension threshold in hours (`7 days = 168h`, Section 7.10).
-pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS_CAP: u32 = 7 * 24;
+#[allow(clippy::cast_possible_truncation)] // the class table holds hours far below u32::MAX
+pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS_CAP: u32 =
+    budlum_types::ValidatorClass::MobileOpportunistic.suspension_hours() as u32;
 
 /// Minimum Mobile registration stake in base atoms (`10 BUD` onboarding flow / `100 BUD` class floor).
 pub const MOBILE_ONBOARDING_MIN_STAKE_ATOMS: u64 = 10_000_000;
 
 /// Domain tag committing an operator-key rotation (`RotateOperatorKey`, `R-16`).
 pub const DOMAIN_ROTATE_OPERATOR_KEY: &[u8] = b"BDLM_MOBILE_ROTATE_OPERATOR_V1";
+
+/// Maximum distinct objects held by one Mobile validator controller.
+const MAX_MOBILE_HELD_OBJECTS: usize = 65_536;
 
 /// Mobile validator execution class across Android and iOS (Section 7.9 & Section 7.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +99,7 @@ impl MobileValidatorClass {
         }
     }
 
-    /// Non-slashing suspension threshold in hours (`24h` Android, `168h` iOS opportunistic).
+    /// Non-slashing suspension threshold in hours (`72h` Android, `168h` iOS opportunistic).
     #[must_use]
     pub const fn suspension_hours(self) -> u32 {
         match self {
@@ -129,6 +137,10 @@ pub enum MobileRuntimeError {
     BackgroundConstraintViolation(&'static str),
     /// Two APK builds differed in byte length or SHA-256 digest.
     NonReproducibleApk,
+    /// Policy parameter violated valid bounds (for example `min_battery_percent > 100`).
+    InvalidPolicy(&'static str),
+    /// Share assignment violated lifecycle phase, uniqueness, or size invariants.
+    InvalidShareAssignment(&'static str),
 }
 
 impl std::fmt::Display for MobileRuntimeError {
@@ -151,6 +163,8 @@ impl std::fmt::Display for MobileRuntimeError {
             Self::NonReproducibleApk => {
                 f.write_str("independent Android APK builds are not byte-for-byte identical")
             }
+            Self::InvalidPolicy(msg) => write!(f, "invalid mobile policy: {msg}"),
+            Self::InvalidShareAssignment(msg) => write!(f, "invalid share assignment: {msg}"),
         }
     }
 }
@@ -216,6 +230,11 @@ impl MobileValidatorPolicy {
         }
         if !self.wifi_only && self.daily_cellular_cap_mib == 0 {
             return Err(MobileRuntimeError::MeteredCapRequired);
+        }
+        if self.min_battery_percent > 100 {
+            return Err(MobileRuntimeError::InvalidPolicy(
+                "min_battery_percent cannot exceed 100",
+            ));
         }
         let max = self.class.max_quota_bytes();
         if self.quota_bytes < MOBILE_MIN_QUOTA_BYTES || self.quota_bytes > max {
@@ -288,7 +307,7 @@ pub struct MobileKeystoreState {
     pub owner_address: Address,
     /// Owner ML-DSA-87 wallet requires biometric or PIN authentication to spend.
     pub owner_spend_requires_user_auth: bool,
-    /// Operator ML-DSA-65 key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
+    /// Operator disabled signature profile key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
     pub operator_key_keystore_wrapped: bool,
     /// BLS12-381 presence key wrapped with Android Keystore AES-256-GCM / Secure Enclave.
     pub bls_presence_key_keystore_wrapped: bool,
@@ -324,7 +343,7 @@ impl MobileKeystoreState {
         }
         if !self.operator_key_keystore_wrapped || !self.bls_presence_key_keystore_wrapped {
             return Err(MobileRuntimeError::InsecureKeyWrapping(
-                "operator ML-DSA-65 and BLS presence keys must be Keystore AES-256-GCM wrapped",
+                "operator disabled signature profile and BLS presence keys must be Keystore AES-256-GCM wrapped",
             ));
         }
         if self.operator_requires_user_auth || self.operator_requires_unlocked_device {
@@ -351,9 +370,19 @@ impl MobileKeystoreState {
         new_operator_pk: &[u8],
         epoch: u64,
     ) -> Result<[u8; 32], MobileRuntimeError> {
-        if new_operator_pk.is_empty() {
+        if self.owner_address == Address::zero() {
             return Err(MobileRuntimeError::InsecureKeyWrapping(
-                "new operator public key cannot be empty",
+                "owner_address cannot be zero",
+            ));
+        }
+        if epoch <= self.rotation_epoch {
+            return Err(MobileRuntimeError::InsecureKeyWrapping(
+                "rotation_epoch must strictly advance",
+            ));
+        }
+        if new_operator_pk.is_empty() || new_operator_pk.iter().all(|&b| b == 0) {
+            return Err(MobileRuntimeError::InsecureKeyWrapping(
+                "new operator public key cannot be empty or all-zero",
             ));
         }
         let next_digest = hash_fields_bytes(&[
@@ -381,11 +410,11 @@ pub enum MobileLifecyclePhase {
 /// Outcome of a graceful `leave` or low-disk-space protection sweep (`R-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareReleasePlan {
-    pub release_txs: Vec<StorageTxV3>,
+    pub release_txs: Vec<BudTx>,
     pub unbonding_started: bool,
 }
 
-/// Stateful Mobile validator controller modelling `noBackupFilesDir/bud3/` share storage,
+/// Stateful Mobile validator controller modelling `noBackupFilesDir/bud/` share storage,
 /// `WorkManager` / `BGProcessingTask` background audit execution, low-space `ReleaseShares`,
 /// and graceful `leave`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +430,25 @@ pub struct MobileValidatorController {
     pub disclosure_accepted: bool,
 }
 
+fn is_safe_no_backup_storage_dir(class: MobileValidatorClass, path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') || path.contains('\\') {
+        return false;
+    }
+    if path
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    match class {
+        MobileValidatorClass::AndroidMobile => path.ends_with("/noBackupFilesDir/bud"),
+        MobileValidatorClass::MobileOpportunistic => {
+            path.ends_with("/ApplicationSupport/bud-nobackup")
+        }
+    }
+}
+
 impl MobileValidatorController {
     /// Complete onboarding -> registration flow (Section 7.9.9 items 1, 2, 5).
     /// exposed for Android/iOS onboarding controller and emulator tests.
@@ -408,7 +456,7 @@ impl MobileValidatorController {
     /// # Errors
     ///
     /// Returns [`MobileRuntimeError`] if policy, keystore, disclosure consent,
-    /// `noBackupFilesDir/bud3/` path, or minimum stake fails.
+    /// `noBackupFilesDir/bud/` path, or minimum stake fails.
     pub fn complete_onboarding_and_register(
         policy: MobileValidatorPolicy,
         keystore: MobileKeystoreState,
@@ -423,11 +471,9 @@ impl MobileValidatorController {
                 "user must accept storage share & encrypted sealed-content disclosure",
             ));
         }
-        if !storage_dir_no_backup.ends_with("noBackupFilesDir/bud3")
-            && !storage_dir_no_backup.ends_with("ApplicationSupport/bud3-nobackup")
-        {
+        if !is_safe_no_backup_storage_dir(policy.class, &storage_dir_no_backup) {
             return Err(MobileRuntimeError::IncompleteOnboarding(
-                "share directory must reside under cloud-excluded noBackupFilesDir/bud3",
+                "share directory must be a canonical absolute cloud-excluded path matching the validator class",
             ));
         }
         if staked_atoms < MOBILE_ONBOARDING_MIN_STAKE_ATOMS {
@@ -453,14 +499,54 @@ impl MobileValidatorController {
     ///
     /// # Errors
     ///
-    /// Returns [`MobileRuntimeError::QuotaOutOfBounds`] if accepting `bytes` exceeds quota.
+    /// Returns [`MobileRuntimeError::InvalidShareAssignment`] or
+    /// [`MobileRuntimeError::QuotaOutOfBounds`] if lifecycle, key/size,
+    /// uniqueness, capacity, or quota checks fail.
     pub fn accept_share(
         &mut self,
         object: ObjectKey,
         bytes: u64,
     ) -> Result<(), MobileRuntimeError> {
-        let used: u64 = self.held_objects.iter().map(|(_, b)| *b).sum();
-        let next = used.saturating_add(bytes);
+        if self.phase != MobileLifecyclePhase::Registered {
+            return Err(MobileRuntimeError::InvalidShareAssignment(
+                "mobile validator must be in Registered phase to accept shares",
+            ));
+        }
+        if object == [0u8; 32] {
+            return Err(MobileRuntimeError::InvalidShareAssignment(
+                "object key cannot be zero",
+            ));
+        }
+        if bytes == 0 {
+            return Err(MobileRuntimeError::InvalidShareAssignment(
+                "share size must be non-zero",
+            ));
+        }
+        if self.held_objects.len() >= MAX_MOBILE_HELD_OBJECTS {
+            return Err(MobileRuntimeError::InvalidShareAssignment(
+                "held_objects capacity ceiling reached",
+            ));
+        }
+        if self
+            .held_objects
+            .iter()
+            .any(|(existing, _)| *existing == object)
+        {
+            return Err(MobileRuntimeError::InvalidShareAssignment(
+                "duplicate object share assignment",
+            ));
+        }
+        let used: u64 = self
+            .held_objects
+            .iter()
+            .fold(0u64, |acc, (_, b)| acc.saturating_add(*b));
+        let next = used
+            .checked_add(bytes)
+            .ok_or(MobileRuntimeError::QuotaOutOfBounds {
+                got: u64::MAX,
+                min: MOBILE_MIN_QUOTA_BYTES,
+                max: self.policy.quota_bytes,
+            })?;
         if next > self.policy.quota_bytes {
             return Err(MobileRuntimeError::QuotaOutOfBounds {
                 got: next,
@@ -478,7 +564,7 @@ impl MobileValidatorController {
     }
 
     /// Enforce `R-34`: when device free storage drops below `2 GiB`, emit
-    /// `StorageTxV3::ReleaseShares` until free space recovers without any slash.
+    /// `BudTx::ReleaseShares` until free space recovers without any slash.
     /// exposed for Android/iOS storage watchdog.
     pub fn enforce_low_free_space(&mut self, mut free_disk_bytes: u64) -> ShareReleasePlan {
         let mut release_txs = Vec::new();
@@ -487,7 +573,7 @@ impl MobileValidatorController {
                 break;
             };
             free_disk_bytes = free_disk_bytes.saturating_add(bytes);
-            release_txs.push(StorageTxV3::ReleaseShares {
+            release_txs.push(BudTx::ReleaseShares {
                 object,
                 segment: None,
                 lower_quota_bytes: bytes,
@@ -500,12 +586,12 @@ impl MobileValidatorController {
     }
 
     /// Execute graceful `Leave` flow (Section 7.9.9 item 4): release all held
-    /// shares via `StorageTxV3::ReleaseShares` and transition to `LeavingUnbonding`.
+    /// shares via `BudTx::ReleaseShares` and transition to `LeavingUnbonding`.
     /// exposed for Mobile validator "Leave" button flow.
     pub fn leave_and_unbond(&mut self) -> ShareReleasePlan {
         let mut release_txs = Vec::with_capacity(self.held_objects.len());
         for (object, bytes) in self.held_objects.drain(..) {
-            release_txs.push(StorageTxV3::ReleaseShares {
+            release_txs.push(BudTx::ReleaseShares {
                 object,
                 segment: None,
                 lower_quota_bytes: bytes,
@@ -710,7 +796,7 @@ mod tests {
         let ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/no_backup/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/no_backup/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -723,7 +809,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -743,7 +829,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -763,7 +849,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::android_default(),
             valid_keystore(),
-            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud3"),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
             100_000_000,
             true,
         )
@@ -781,6 +867,14 @@ mod tests {
         assert_eq!(p.class, MobileValidatorClass::MobileOpportunistic);
         assert_eq!(p.class.audit_window_hours(), 48);
         assert_eq!(p.class.suspension_hours(), 168);
+
+        let android = MobileValidatorPolicy::android_default();
+        assert_eq!(
+            u64::from(android.class.suspension_hours()),
+            budlum_types::ValidatorClass::Mobile.suspension_hours(),
+            "Android Mobile suspension_hours must match the canonical 72h class table"
+        );
+        assert_eq!(LOW_FREE_SPACE_RELEASE_THRESHOLD_BYTES, 2_000_000_000);
     }
 
     #[test]
@@ -801,7 +895,7 @@ mod tests {
         let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
             MobileValidatorPolicy::ios_opportunistic_default(),
             valid_keystore(),
-            String::from("/var/mobile/Containers/Data/ApplicationSupport/bud3-nobackup"),
+            String::from("/var/mobile/Containers/Data/ApplicationSupport/bud-nobackup"),
             100_000_000,
             true,
         )
@@ -821,6 +915,106 @@ mod tests {
         assert_eq!(
             verify_reproducible_apk_builds(apk_a, b"PK\x03\x04different"),
             Err(MobileRuntimeError::NonReproducibleApk)
+        );
+    }
+
+    #[test]
+    fn mobile_keystore_rejects_non_monotonic_rotation_epoch_zero_owner_and_zero_key() {
+        let mut ks = valid_keystore();
+        ks.rotate_operator_key(&[0x99; 64], 7).unwrap();
+        assert!(
+            ks.rotate_operator_key(&[0xAA; 64], 7).is_err(),
+            "same rotation_epoch replay must be rejected"
+        );
+        assert!(
+            ks.rotate_operator_key(&[0xBB; 64], 3).is_err(),
+            "rollback rotation_epoch must be rejected"
+        );
+        assert!(
+            ks.rotate_operator_key(&[0u8; 64], 8).is_err(),
+            "all-zero operator public key must be rejected"
+        );
+        let mut zero_owner = valid_keystore();
+        zero_owner.owner_address = Address::zero();
+        assert!(
+            zero_owner.rotate_operator_key(&[0xCC; 64], 1).is_err(),
+            "zero owner_address rotation must be rejected"
+        );
+    }
+
+    #[test]
+    fn mobile_controller_rejects_post_leave_zero_byte_duplicate_and_zero_key_shares() {
+        let mut ctrl = MobileValidatorController::complete_onboarding_and_register(
+            MobileValidatorPolicy::android_default(),
+            valid_keystore(),
+            String::from("/data/user/0/xyz.budlum.validator/noBackupFilesDir/bud"),
+            100_000_000,
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            ctrl.accept_share([0u8; 32], 1024).is_err(),
+            "zero ObjectKey must be rejected"
+        );
+        assert!(
+            ctrl.accept_share([1u8; 32], 0).is_err(),
+            "zero-byte share must be rejected to block unbounded held_objects spam"
+        );
+        ctrl.accept_share([1u8; 32], 1024).unwrap();
+        assert!(
+            ctrl.accept_share([1u8; 32], 1024).is_err(),
+            "duplicate ObjectKey share must be rejected"
+        );
+
+        let _ = ctrl.leave_and_unbond();
+        assert!(
+            ctrl.accept_share([2u8; 32], 1024).is_err(),
+            "accept_share after leave_and_unbond must be rejected"
+        );
+    }
+
+    #[test]
+    fn mobile_onboarding_rejects_path_traversal_relative_path_and_invalid_battery_policy() {
+        assert!(
+            MobileValidatorController::complete_onboarding_and_register(
+                MobileValidatorPolicy::android_default(),
+                valid_keystore(),
+                String::from("/data/../../sdcard/noBackupFilesDir/bud"),
+                100_000_000,
+                true,
+            )
+            .is_err(),
+            "path traversal in storage_dir_no_backup must be rejected"
+        );
+        assert!(
+            MobileValidatorController::complete_onboarding_and_register(
+                MobileValidatorPolicy::android_default(),
+                valid_keystore(),
+                String::from("noBackupFilesDir/bud"),
+                100_000_000,
+                true,
+            )
+            .is_err(),
+            "relative storage_dir_no_backup path must be rejected"
+        );
+        assert!(
+            MobileValidatorController::complete_onboarding_and_register(
+                MobileValidatorPolicy::android_default(),
+                valid_keystore(),
+                String::from("/var/mobile/Containers/Data/ApplicationSupport/bud-nobackup"),
+                100_000_000,
+                true,
+            )
+            .is_err(),
+            "Android class with iOS storage path must be rejected"
+        );
+
+        let mut bad_policy = MobileValidatorPolicy::android_default();
+        bad_policy.min_battery_percent = 101;
+        assert!(
+            bad_policy.validate().is_err(),
+            "min_battery_percent > 100 must be rejected"
         );
     }
 }

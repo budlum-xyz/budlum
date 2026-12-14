@@ -10,7 +10,7 @@ unit tests; it is not yet a production validator application.
 - Custody quota is limited to 1...8 GiB, with a 4 GiB default.
 - Share filenames must be canonical 32-byte segment IDs (64 hexadecimal
   characters); path separators and traversal are rejected.
-- Shares persist under `Application Support/bud3`, are excluded from backup,
+- Shares persist under `Application Support/bud`, are excluded from backup,
   and are read back from disk after process restart.
 - Replacing a share excludes its previous size from quota accounting. Quota
   cannot be lowered below bytes already stored.

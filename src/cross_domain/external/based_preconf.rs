@@ -14,7 +14,7 @@
 //!    l2_sequence, proposer, timestamp_secs, pre_state_root, state_root,
 //!    tx_root, event_root, il_root, l1_anchor_root)`, and `proposer` is an
 //!    active bonded committee member carrying a valid signature (plus mandatory
-//!    ML-DSA-65 co-signature when `pq_pubkey` is registered).
+//!    disabled signature profile co-signature when `pq_pubkey` is registered).
 //! 2. **Shared-sequencer preconfer quorum**: distinct committee validators
 //!    with combined stake strictly greater than `2/3 * S` sign the canonical
 //!    preconfirmation certificate binding `batch.digest` to `(l1_slot,
@@ -30,19 +30,14 @@
 //!    than `2/3 * S` committee stake certifies that `batch.digest` settled in
 //!    `l1_anchor_root` at `l1_anchor_slot`.
 //! 5. **Hybrid post-quantum non-downgrade**: every validator carrying a
-//!    non-empty ML-DSA-65 public key MUST attach a valid ML-DSA-65 signature
+//!    non-empty disabled signature profile public key MUST attach a valid disabled signature profile signature
 //!    under [`crate::crypto::ctx::CROSS_DOMAIN_V1`]; stripping the PQ half is
 //!    unconditionally refused.
 //!
 //! WIRING: implements `ExternalFinalityAdapter` for `ExternalDomainRegistry`
-//! admission/submission/slashing; `AdapterSpec` tag append joins `intake.rs`
-//! after concurrent intake hardening merges.
-//!
-//! INTAKE: economic-guard-only - based preconfirmations are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter. A
-//! preconfirmation is a promise rather than a finality, so recording it in a global
-//! header is a design question and not only a registration one; the class is written
-//! down so the question is visible.
+//! admission/submission/slashing; reached from `AdapterSpec::BasedPreconf` through
+//! `IntakeState::register_domain`, where an unpinned spec is refused with
+//! `IntakeError::CommitteeNotPinned`.
 
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
@@ -76,9 +71,9 @@ pub struct BasedPreconfValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable voting weight denominated in L1 restaked / bonded units.
     pub voting_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, every proposal,
+    /// Optional disabled signature profile public key; when non-empty, every proposal,
     /// preconfirmation, FOCIL vote, and L1 settlement signature MUST carry a
-    /// valid ML-DSA-65 co-signature.
+    /// valid disabled signature profile co-signature.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
 }
@@ -126,7 +121,7 @@ impl PinnedBasedPreconfCommittee {
         acc
     }
 
-    /// Return the slashable voting weight and whether an ML-DSA-65 co-signing
+    /// Return the slashable voting weight and whether an disabled signature profile co-signing
     /// key is bound for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -149,7 +144,7 @@ pub struct BasedSig {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is configured.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -427,25 +422,15 @@ fn verify_validator_sig(
             what: format!("invalid Ed25519 signature on {what}"),
         },
     )?;
-    if member.pq_pubkey.is_empty() {
-        Ok(false)
-    } else {
-        if pq_sig.is_empty() {
-            return Err(AdapterError::Crypto {
-                what: format!("missing mandatory ML-DSA-65 co-signature on {what}"),
-            });
-        }
-        crate::crypto::primitives::PqKeyPair::verify(
-            &member.pq_pubkey,
-            crate::crypto::ctx::CROSS_DOMAIN_V1,
-            msg,
-            pq_sig,
-        )
-        .map_err(|_| AdapterError::Crypto {
-            what: format!("invalid ML-DSA-65 co-signature on {what}"),
-        })?;
-        Ok(true)
+    // The post-quantum co-signature profile is retired: a co-signature riding
+    // along with a valid Ed25519 signature is refused, not ignored, so one
+    // signed statement has exactly one accepted encoding.
+    if !member.pq_pubkey.is_empty() || !pq_sig.is_empty() {
+        return Err(AdapterError::Crypto {
+            what: format!("{what} carries a co-signature in the retired post-quantum profile"),
+        });
     }
+    Ok(false)
 }
 
 fn verify_quorum_sigs(
@@ -584,7 +569,7 @@ fn verify_based_slash_side(
 ///
 /// Returns [`AdapterError`] when the pinned committee is invalid, the epoch
 /// mismatches, the slot or sequence is zero, the batch digests match or are
-/// zero, any signature fails Ed25519 or mandatory ML-DSA-65 verification, or
+/// zero, any signature fails Ed25519 or mandatory disabled signature profile verification, or
 /// no committee member signed both conflicting preconfirmations.
 pub fn verify_based_preconf_equivocation(
     network: &str,
@@ -612,9 +597,11 @@ pub fn verify_based_preconf_equivocation(
             });
         }
         if !member.pq_pubkey.is_empty() {
-            crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &member.pq_pubkey)
+            crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &member.pq_pubkey)
                 .map_err(|_| AdapterError::ConsensusRule {
-                    rule: "invalid ML-DSA-65 public key in based-preconf committee".into(),
+                    rule:
+                        "invalid disabled signature profile public key in based-preconf committee"
+                            .into(),
                 })?;
         }
         if committee.insert(member.ed25519_pubkey, member).is_some() {
@@ -769,9 +756,9 @@ impl BasedPreconfAdapter {
                 });
             }
             if !member.pq_pubkey.is_empty() {
-                crate::crypto::pq::validate_public_key(SchemeId::ML_DSA_65, &member.pq_pubkey)
+                crate::crypto::pq::validate_public_key(SchemeId::BURNED_0102, &member.pq_pubkey)
                     .map_err(|_| AdapterError::ConsensusRule {
-                        rule: "invalid pinned ML-DSA-65 public key in based-preconf committee"
+                        rule: "invalid pinned disabled signature profile public key in based-preconf committee"
                             .into(),
                     })?;
             }
@@ -852,6 +839,14 @@ impl BasedPreconfAdapter {
             return Err(AdapterError::ConsensusRule {
                 rule: "based-preconf state_root, tx_root, and l1_anchor_root must be non-zero"
                     .into(),
+            });
+        }
+        // Only the first batch may start from nothing. A later batch with a
+        // zero pre-state root binds its transition to no parent state, so a
+        // signed batch could be replayed on top of any history.
+        if batch.l2_sequence > 1 && batch.pre_state_root == [0u8; 32] {
+            return Err(AdapterError::ConsensusRule {
+                rule: "based-preconf post-genesis batch pre_state_root must be non-zero".into(),
             });
         }
         if batch.l1_anchor_slot < batch.l1_slot || batch.l1_confirmations == 0 {
@@ -1013,7 +1008,7 @@ impl BasedPreconfAdapter {
         );
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1072,7 +1067,7 @@ impl ExternalFinalityAdapter for BasedPreconfAdapter {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         }
         Ok(att)
     }
@@ -1148,41 +1143,34 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
 
     struct TestSigner {
         ed: KeyPair,
-        pq: Option<PqKeyPair>,
         weight: u64,
     }
 
     impl TestSigner {
-        fn new(seed: u8, weight: u64, with_pq: bool) -> Self {
+        fn new(seed: u8, weight: u64) -> Self {
             let ed = KeyPair::from_seed(&[seed; 32]).unwrap();
-            let pq = with_pq.then(PqKeyPair::generate);
-            Self { ed, pq, weight }
+            Self { ed, weight }
         }
 
         fn to_validator(&self) -> BasedPreconfValidator {
             BasedPreconfValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 voting_weight: self.weight,
-                pq_pubkey: self
-                    .pq
-                    .as_ref()
-                    .map_or_else(Vec::new, |pk| pk.public_key_bytes().to_vec()),
+                // The post-quantum co-signature profile is retired: members
+                // pin no key in it.
+                pq_pubkey: Vec::new(),
             }
         }
 
         fn sign(&self, msg: &Hash32) -> BasedSig {
-            let ed_sig = self.ed.sign(msg).to_vec();
-            let pq_sig = self.pq.as_ref().map_or_else(Vec::new, |pq| {
-                pq.sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg).unwrap()
-            });
             BasedSig {
                 signer_pubkey: self.ed.public_key_bytes(),
-                ed25519_sig: ed_sig,
-                pq_sig,
+                ed25519_sig: self.ed.sign(msg).to_vec(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1213,7 +1201,6 @@ mod tests {
     fn build_fixture(
         network: &str,
         state_root: Hash32,
-        with_pq: bool,
     ) -> (
         PinnedBasedPreconfCommittee,
         Vec<TestSigner>,
@@ -1221,10 +1208,10 @@ mod tests {
         RawConsensusEvidence,
     ) {
         let signers = vec![
-            TestSigner::new(1, 30, with_pq),
-            TestSigner::new(2, 30, with_pq),
-            TestSigner::new(3, 25, with_pq),
-            TestSigner::new(4, 15, with_pq),
+            TestSigner::new(1, 30),
+            TestSigner::new(2, 30),
+            TestSigner::new(3, 25),
+            TestSigner::new(4, 15),
         ];
         let pinned = PinnedBasedPreconfCommittee {
             epoch: 5,
@@ -1287,8 +1274,8 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_based_preconf_focil_and_l1_settlement_passes_selftest_and_records_pq() {
-        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32], true);
+    fn based_preconf_focil_and_l1_settlement_passes_selftest_under_ed25519() {
+        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32]);
         let adapter =
             BasedPreconfAdapter::new("taiko-based-1", Some(pinned)).with_golden(golden.clone());
         let policy = VerificationPolicy::strict(1_510);
@@ -1301,7 +1288,10 @@ mod tests {
         assert_eq!(att.state_root, [0xBB; 32]);
         assert_eq!(att.attested_event_root, Some([0xCC; 32]));
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
-        assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)), 1);
+        assert_eq!(
+            facts.count(ObservedScheme::Scheme(SchemeId::BURNED_0102)),
+            0
+        );
 
         let report = admit(&adapter, &policy);
         assert!(
@@ -1312,10 +1302,9 @@ mod tests {
     }
 
     #[test]
-    fn focil_censorship_pq_stripping_and_sub_quorum_are_refused() {
-        let (pinned, signers, mut bundle, mut ev) =
-            build_fixture("taiko-based-1", [0xBB; 32], true);
-        let adapter = BasedPreconfAdapter::new("taiko-based-1", Some(pinned));
+    fn focil_censorship_a_retired_pq_key_and_sub_quorum_are_refused() {
+        let (pinned, signers, mut bundle, mut ev) = build_fixture("taiko-based-1", [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new("taiko-based-1", Some(pinned.clone()));
         let policy = VerificationPolicy::strict(1_510);
 
         // 1. Censoring a FOCIL-mandated tx by corrupting its Merkle path fails closed.
@@ -1328,14 +1317,15 @@ mod tests {
         ));
         bundle.focil_proofs[1].siblings[0] = saved_sib;
 
-        // 2. Stripping mandatory ML-DSA-65 co-signature from any signer fails closed.
-        let saved_pq = std::mem::take(&mut bundle.preconf_sigs[0].pq_sig);
+        // 2. A committee that pins a post-quantum key names the retired
+        //    co-signature profile, so it attests nothing.
+        let mut retired = pinned.clone();
+        retired.members[0].pq_pubkey = vec![0x42; 2_592];
         ev.payload = encode_based_evidence(&bundle).unwrap();
         assert!(matches!(
-            adapter.verify(&ev, &policy),
-            Err(AdapterError::Crypto { .. })
+            BasedPreconfAdapter::new("taiko-based-1", Some(retired)).verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { .. })
         ));
-        bundle.preconf_sigs[0].pq_sig = saved_pq;
 
         // 3. Sub-quorum 60/100 <= 2/3 stake is refused.
         let saved_sigs = bundle.preconf_sigs.clone();
@@ -1386,13 +1376,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_contradiction_slash_and_pq_cosig_tracking() {
+    fn registry_lifecycle_contradiction_slash_and_classical_scheme_tracking() {
         use crate::cross_domain::external::{
             ChallengeReward, DomainEconomics, DomainState, ExternalDomainRegistry, VersionPolicy,
         };
 
         let net = "taiko-based-1";
-        let (pinned, signers, mut bundle_b, ev_a) = build_fixture(net, [0xB1; 32], true);
+        let (pinned, signers, mut bundle_b, ev_a) = build_fixture(net, [0xB1; 32]);
         let prover = ev_a.submitter;
         let challenger = Address::from([0x0A; 32]);
 
@@ -1449,7 +1439,7 @@ mod tests {
                 .unwrap()
                 .record
                 .crypto_facts
-                .count(ObservedScheme::Scheme(SchemeId::ML_DSA_65)),
+                .count(ObservedScheme::Scheme(SchemeId::ED25519)),
             1
         );
 
@@ -1504,5 +1494,84 @@ mod tests {
             ),
             "future-dated l2_sequence above policy.now must fail closed when max_age > 0"
         );
+    }
+
+    /// Signs `bundle` again over its current batch with the first three
+    /// signers (85/100 of the stake).
+    fn resign(network: &str, signers: &[TestSigner], bundle: &mut BasedPreconfEvidence) {
+        let batch = &mut bundle.batch;
+        batch.digest = batch.compute_digest(network);
+        let prop = signers[0].sign(&proposal_sign_bytes(network, &batch.digest));
+        bundle.proposer_ed25519_sig = prop.ed25519_sig;
+        bundle.proposer_pq_sig = prop.pq_sig;
+        let cert = preconf_cert_sign_bytes(
+            network,
+            batch.epoch,
+            batch.l1_slot,
+            batch.l2_sequence,
+            &batch.digest,
+        );
+        let settle = l1_settle_sign_bytes(
+            network,
+            batch.l1_chain_id,
+            batch.l1_anchor_slot,
+            batch.l1_confirmations,
+            &batch.l1_anchor_root,
+            &batch.digest,
+        );
+        bundle.preconf_sigs = signers[0..3].iter().map(|s| s.sign(&cert)).collect();
+        bundle.l1_settle_sigs = signers[0..3].iter().map(|s| s.sign(&settle)).collect();
+    }
+
+    #[test]
+    fn a_later_batch_with_a_zero_pre_state_root_is_refused_even_when_signed() {
+        let net = "taiko-based-1";
+        let (pinned, signers, mut bundle, mut ev) = build_fixture(net, [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new(net, Some(pinned));
+        let policy = VerificationPolicy::strict(1_510);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.batch.pre_state_root = [0u8; 32];
+        resign(net, &signers, &mut bundle);
+        ev.payload = encode_based_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("pre_state_root")
+        ));
+    }
+
+    #[test]
+    fn a_co_signature_beside_a_classical_signature_is_refused_in_batches_and_slashes() {
+        let net = "taiko-based-1";
+        let (pinned, signers, mut bundle, mut ev) = build_fixture(net, [0xBB; 32]);
+        let adapter = BasedPreconfAdapter::new(net, Some(pinned.clone()));
+        let policy = VerificationPolicy::strict(1_510);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+
+        bundle.proposer_pq_sig = vec![0xDE; 64];
+        ev.payload = encode_based_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { .. })
+        ));
+
+        let (digest_a, digest_b) = ([0xA1; 32], [0xB2; 32]);
+        let msg_a = preconf_cert_sign_bytes(net, 5, 900, 1_500, &digest_a);
+        let msg_b = preconf_cert_sign_bytes(net, 5, 900, 1_500, &digest_b);
+        let mut proof = BasedPreconfEquivocationProof {
+            epoch: 5,
+            l1_slot: 900,
+            l2_sequence: 1_500,
+            batch_digest_a: digest_a,
+            sigs_a: vec![signers[0].sign(&msg_a)],
+            batch_digest_b: digest_b,
+            sigs_b: vec![signers[0].sign(&msg_b)],
+        };
+        assert!(verify_based_preconf_equivocation(net, &pinned, &proof).is_ok());
+        proof.sigs_a[0].pq_sig = vec![0xAD; 64];
+        assert!(matches!(
+            verify_based_preconf_equivocation(net, &pinned, &proof),
+            Err(AdapterError::Crypto { .. })
+        ));
     }
 }

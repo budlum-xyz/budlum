@@ -1,7 +1,7 @@
 //! Bonded aggregator admission and segment fraud-proof slashing.
 //!
 //! `StarkBackend` (`AggFoldAir`) proves the postfix merge tree over
-//! `(tick_pi, merge_pi, master_pi)` and requires an ML-DSA-87 ownership
+//! `(tick_pi, merge_pi, master_pi)` and requires an LMS ownership
 //! attestation (`SegmentAttestation`) from each `segment.aggregator`, while leaf
 //! witness verification (`ObjectKind::{Signature, StarkProof, PcsOpening}`) runs
 //! outside the fold AIR until recursive leaf verification lands. To eliminate
@@ -12,7 +12,7 @@
 //! 2. Every segment verified by an attestation-backed backend (`StarkBackend`)
 //!    must be signed by an active, unslashed, unjailed validator holding at
 //!    least its class bond floor (`verify_bonded_segment_aggregators`).
-//! 3. Stateless slashing (`slash_unbacked_segment`) requires an ML-DSA-87
+//! 3. Stateless slashing (`slash_unbacked_segment`) requires an LMS
 //!    `response_signature` produced by `segment.aggregator` over the exact
 //!    submitted `backing_envelopes`, so an attacker cannot slash an honest
 //!    aggregator by submitting an empty or tampered witness list.
@@ -42,10 +42,9 @@
 //! `ChallengeOutcome`, `UnbackedSegmentChallenge`, `SegmentFraudReason`, and
 //! `SegmentFraudReport` provide the watchtower and consensus fraud-proof doors.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use zeroize::Zeroizing;
-
+use super::agg_key::AggregatorKey;
 use super::backend::AggError;
 use super::chain::WIRE_FRAME_LIMITS;
 use super::claim::Claim;
@@ -57,9 +56,6 @@ use super::object::derive_claim;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::FIXED_POINT_SCALE;
-use crate::crypto::ctx;
-use crate::crypto::pq;
-use crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
 use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use crate::domain::types::{DomainId, Hash32};
 
@@ -81,6 +77,30 @@ pub const SEGMENT_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
 
 /// Maximum simultaneously open challenges in [`SegmentChallengeBook`].
 pub const MAX_OPEN_SEGMENT_CHALLENGES: usize = 4_096;
+
+/// Maximum settled challenge IDs retained in [`SegmentChallengeBook`] before
+/// deterministic FIFO eviction bounds resident memory.
+pub const MAX_SETTLED_SEGMENT_CHALLENGES: usize = 65_536;
+
+/// Maximum witness envelopes accepted in a single backing-response payload
+/// before hashing or cryptographic verification runs.
+pub const MAX_BACKING_ENVELOPES_PER_RESPONSE: usize = WIRE_FRAME_LIMITS.max_claims;
+
+/// A segment of one chain's claim domain is evidence on that chain only.
+/// Without this, a frame attested on another network by an aggregator that
+/// also holds stake here would slash that stake.
+fn verify_chain_claim_domain(chain_id: u64, domain: DomainId) -> Result<(), String> {
+    if super::chain::claim_domain(chain_id) != Some(domain) {
+        return Err(format!(
+            "aggregator fraud: claim domain {domain} is not the claim domain of chain {chain_id}"
+        ));
+    }
+    Ok(())
+}
+
+/// Maximum cumulative payload bytes across `backing_envelopes` in a single
+/// backing response.
+pub const MAX_BACKING_RESPONSE_BYTES: usize = WIRE_FRAME_LIMITS.max_proof_bytes;
 
 /// Specific violation proven against an attested aggregation [`Segment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +145,7 @@ pub struct SegmentFraudReport {
 fn required_aggregator_floor(state: &AccountState, chain_id: u64, aggregator: &Address) -> u64 {
     let is_full = state
         .get_validator(aggregator)
-        .is_some_and(|v| v.filiz.is_some());
+        .is_some_and(|v| v.hcle.is_some());
     if is_full {
         state.full_validator_stake_floor(chain_id)
     } else {
@@ -228,10 +248,34 @@ pub fn backing_envelopes_digest(envelopes: &[Envelope]) -> Hash32 {
     h(&[TAG_AGG_BACKING_ENV, &count.to_be_bytes(), &folded])
 }
 
+/// Rejects oversized witness envelope slices before hashing or leaf
+/// verification so an unauthenticated caller cannot trigger CPU/memory DoS.
+fn validate_backing_envelopes_bounds(backing_envelopes: &[Envelope]) -> Result<(), String> {
+    if backing_envelopes.len() > MAX_BACKING_ENVELOPES_PER_RESPONSE {
+        return Err(format!(
+            "aggregator fraud: backing_envelopes count {} exceeds limit {MAX_BACKING_ENVELOPES_PER_RESPONSE}",
+            backing_envelopes.len()
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for env in backing_envelopes {
+        total_bytes = total_bytes
+            .checked_add(env.payload.len())
+            .ok_or_else(|| "aggregator fraud: backing_envelopes byte size overflow".to_string())?;
+        if total_bytes > MAX_BACKING_RESPONSE_BYTES {
+            return Err(format!(
+                "aggregator fraud: backing_envelopes payload bytes {total_bytes} exceed limit {MAX_BACKING_RESPONSE_BYTES}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Canonical 32-byte message signed by `segment.aggregator` when answering a
-/// backing challenge over `(domain, segment)`.
+/// backing challenge over `(chain_id, domain, segment)`.
 #[must_use]
 pub fn backing_response_message(
+    chain_id: u64,
     domain: DomainId,
     segment: &Segment,
     backing_envelopes: &[Envelope],
@@ -240,73 +284,63 @@ pub fn backing_response_message(
     let env_digest = backing_envelopes_digest(backing_envelopes);
     h(&[
         TAG_AGG_BACKING_RESP,
+        &chain_id.to_be_bytes(),
         &domain.to_be_bytes(),
         &pi,
         &env_digest,
     ])
 }
 
-/// Signs `backing_envelopes` as `aggregator`'s official backing response for
-/// `(domain, segment)` under [`ctx::AGG_SEGMENT_V1`].
+/// Signs `backing_envelopes` as the aggregator's official backing response
+/// for `(chain_id, domain, segment)`, spending one leaf of its LMS key. The
+/// chain id keeps a response given on one network from answering the same
+/// challenge on another.
 ///
 /// # Errors
 ///
-/// Returns [`FrameError::InvalidAttestation`] if ML-DSA-87 signing fails.
+/// Returns [`FrameError::InvalidAttestation`] if the key is spent or its leaf
+/// journal refuses.
 pub fn sign_backing_response(
-    signer_seed: &[u8; 32],
+    key: &mut AggregatorKey,
+    chain_id: u64,
     domain: DomainId,
     segment: &Segment,
     backing_envelopes: &[Envelope],
-) -> Result<Box<[u8; ML_DSA_87_SIGNATURE_LEN]>, FrameError> {
-    let msg = backing_response_message(domain, segment, backing_envelopes);
-    let mut rnd = Zeroizing::new([0u8; 32]);
-    if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, rnd.as_mut_slice()).is_err() {
-        rnd.copy_from_slice(&[0u8; 32]);
-    }
-    let sig_vec = pq::ml_dsa_sign(
-        SchemeId::ML_DSA_87,
-        signer_seed,
-        &msg,
-        ctx::AGG_SEGMENT_V1,
-        &rnd,
-    )
-    .map_err(|_| FrameError::InvalidAttestation)?;
-    let sig_arr: [u8; ML_DSA_87_SIGNATURE_LEN] = sig_vec
-        .try_into()
-        .map_err(|_| FrameError::InvalidAttestation)?;
-    Ok(Box::new(sig_arr))
+) -> Result<Vec<u8>, FrameError> {
+    let msg = backing_response_message(chain_id, domain, segment, backing_envelopes);
+    key.sign(&msg).map_err(|_| FrameError::InvalidAttestation)
 }
 
 /// Verifies that `response_signature` was produced by `segment.attestation.public_key`
-/// over `(domain, segment, backing_envelopes)` under [`ctx::AGG_SEGMENT_V1`].
+/// over `(chain_id, domain, segment, backing_envelopes)`.
 fn verify_backing_response_signature(
     registry: &SchemeStatusRegistry,
+    chain_id: u64,
     domain: DomainId,
     segment: &Segment,
     backing_envelopes: &[Envelope],
-    response_signature: &[u8; ML_DSA_87_SIGNATURE_LEN],
+    response_signature: &[u8],
 ) -> Result<(), String> {
-    let msg = backing_response_message(domain, segment, backing_envelopes);
-    pq::verify_in(
-        registry,
-        SchemeId::ML_DSA_87,
-        segment.attestation.public_key.as_slice(),
-        &msg,
-        ctx::AGG_SEGMENT_V1,
-        response_signature.as_slice(),
-    )
-    .map_err(|_| "aggregator fraud: invalid aggregator backing-response signature".to_string())
+    let refused = || "aggregator fraud: invalid aggregator backing-response signature".to_string();
+    if !registry.scheme_verifies(SchemeId::LMS_SHA256) {
+        return Err(refused());
+    }
+    let msg = backing_response_message(chain_id, domain, segment, backing_envelopes);
+    super::agg_key::verify(&segment.attestation.public_key, &msg, response_signature)
+        .map(|_| ())
+        .map_err(|_| refused())
 }
 
 /// Checks whether `backing_envelopes` prove every claim in `frame.segments[segment_index]`.
 ///
-/// Authenticates frame structure and ML-DSA-87 segment attestations before
+/// Authenticates frame structure and LMS segment attestations before
 /// evaluating witness envelopes against the committed claim slice.
 ///
 /// # Errors
 ///
-/// Returns `Err` if `frame` fails structural checks, any ML-DSA-87 segment
-/// attestation is invalid, or `segment_index` is out of range.
+/// Returns `Err` if `frame` fails structural checks, any LMS segment
+/// attestation is invalid, `backing_envelopes` exceeds wire bounds, or
+/// `segment_index` is out of range.
 pub fn verify_segment_backing(
     registry: &SchemeStatusRegistry,
     domain: DomainId,
@@ -314,6 +348,7 @@ pub fn verify_segment_backing(
     segment_index: usize,
     backing_envelopes: &[Envelope],
 ) -> Result<Result<(), (usize, SegmentFraudReason)>, String> {
+    validate_backing_envelopes_bounds(backing_envelopes)?;
     frame
         .check_structure(domain, &WIRE_FRAME_LIMITS)
         .map_err(|e| format!("invalid frame structure: {e}"))?;
@@ -405,8 +440,8 @@ fn apply_aggregator_slash(
     if whistleblower == aggregator {
         return Err("aggregator fraud: self-challenge is prohibited".into());
     }
-    if whistleblower == Address::zero() {
-        return Err("aggregator fraud: zero whistleblower address is prohibited".into());
+    if whistleblower == Address::zero() || state.burn_reserve_address == Some(whistleblower) {
+        return Err("aggregator fraud: invalid or burn-reserve whistleblower is prohibited".into());
     }
     let has_unbonding = state
         .unbonding_queue
@@ -474,15 +509,15 @@ pub struct UnbackedSegmentChallenge<'a> {
     pub segment_index: usize,
     /// Backing witness envelopes committed in `aggregator_response_sig`.
     pub backing_envelopes: &'a [Envelope],
-    /// ML-DSA-87 signature by `segment.aggregator` over `backing_envelopes`.
-    pub aggregator_response_sig: &'a [u8; ML_DSA_87_SIGNATURE_LEN],
+    /// LMS signature by `segment.aggregator` over `backing_envelopes`.
+    pub aggregator_response_sig: &'a [u8],
     /// Recipient of the 10% whistleblower reward (must differ from `aggregator`).
     pub whistleblower: Address,
 }
 
 /// Slashes an aggregator that signed an invalid backing response for a segment.
 ///
-/// Because the aggregator's own ML-DSA-87 signature binds `backing_envelopes`,
+/// Because the aggregator's own LMS signature binds `backing_envelopes`,
 /// no third party can frame an honest aggregator by omitting or mutating items.
 ///
 /// # Errors
@@ -495,20 +530,31 @@ pub fn slash_unbacked_segment(
     registry: &SchemeStatusRegistry,
     challenge: &UnbackedSegmentChallenge<'_>,
 ) -> Result<SegmentFraudReport, String> {
+    verify_chain_claim_domain(challenge.chain_id, challenge.domain)?;
+    if challenge.whistleblower == Address::zero()
+        || state.burn_reserve_address == Some(challenge.whistleblower)
+    {
+        return Err("aggregator fraud: invalid or burn-reserve whistleblower is prohibited".into());
+    }
+    validate_backing_envelopes_bounds(challenge.backing_envelopes)?;
+    let (segment, _) = segment_claim_slice(challenge.frame, challenge.segment_index)?;
+    if challenge.whistleblower == segment.aggregator {
+        return Err("aggregator fraud: self-challenge is prohibited".into());
+    }
+    verify_backing_response_signature(
+        registry,
+        challenge.chain_id,
+        challenge.domain,
+        segment,
+        challenge.backing_envelopes,
+        challenge.aggregator_response_sig,
+    )?;
     let outcome = verify_segment_backing(
         registry,
         challenge.domain,
         challenge.frame,
         challenge.segment_index,
         challenge.backing_envelopes,
-    )?;
-    let (segment, _) = segment_claim_slice(challenge.frame, challenge.segment_index)?;
-    verify_backing_response_signature(
-        registry,
-        challenge.domain,
-        segment,
-        challenge.backing_envelopes,
-        challenge.aggregator_response_sig,
     )?;
     let Err((claim_index, reason)) = outcome else {
         return Err("aggregator fraud: segment is validly backed by witness envelopes".into());
@@ -562,13 +608,13 @@ fn claims_contradict(first: &Claim, second: &Claim) -> bool {
 /// Cryptographic proof that one aggregator signed two segments committing
 /// contradictory deterministic claims.
 pub struct ContradictingSegmentEvidence<'a> {
-    /// First ML-DSA-87 attested segment.
+    /// First LMS attested segment.
     pub first_segment: &'a Segment,
     /// Claim committed inside `first_segment.claims_root`.
     pub first_claim: &'a Claim,
     /// `O(log C)` Merkle opening of `first_claim` under `first_segment.claims_root`.
     pub first_proof: &'a ClaimMerkleProof,
-    /// Second ML-DSA-87 attested segment signed by the same `aggregator`.
+    /// Second LMS attested segment signed by the same `aggregator`.
     pub second_segment: &'a Segment,
     /// Contradicting claim committed inside `second_segment.claims_root`.
     pub second_claim: &'a Claim,
@@ -578,7 +624,7 @@ pub struct ContradictingSegmentEvidence<'a> {
 
 /// Slashes an aggregator that attested two segments with contradictory claims.
 ///
-/// Verifies both ML-DSA-87 segment attestations and both `O(log C)` Merkle
+/// Verifies both LMS segment attestations and both `O(log C)` Merkle
 /// openings for contradicting deterministic `Claim::Prog` or `Claim::Poly` leaves.
 ///
 /// Ordinary back-to-back ticks covering disjoint valid transactions (even when
@@ -587,7 +633,7 @@ pub struct ContradictingSegmentEvidence<'a> {
 /// # Errors
 ///
 /// Returns `Err` if the segments belong to different aggregators, either
-/// ML-DSA-87 attestation or Merkle opening is invalid, the opened claims do not
+/// LMS attestation or Merkle opening is invalid, the opened claims do not
 /// contradict, or validator slashing preconditions fail.
 pub fn slash_conflicting_segment_attestation(
     state: &mut AccountState,
@@ -597,6 +643,7 @@ pub fn slash_conflicting_segment_attestation(
     evidence: &ContradictingSegmentEvidence<'_>,
     whistleblower: Address,
 ) -> Result<SegmentFraudReport, String> {
+    verify_chain_claim_domain(chain_id, domain)?;
     let first = evidence.first_segment;
     let second = evidence.second_segment;
     if first.aggregator != second.aggregator {
@@ -604,6 +651,10 @@ pub fn slash_conflicting_segment_attestation(
     }
     if first.count == 0 || second.count == 0 {
         return Err("aggregator fraud: empty segment cannot carry a contradicting claim".into());
+    }
+    let max_claims = u32::try_from(WIRE_FRAME_LIMITS.max_claims).unwrap_or(u32::MAX);
+    if first.count > max_claims || second.count > max_claims {
+        return Err("aggregator fraud: segment claim count exceeds the wire frame limit".into());
     }
     if evidence.first_proof.segment_count != first.count
         || evidence.second_proof.segment_count != second.count
@@ -661,8 +712,8 @@ pub struct RespondChallengeRequest<'a> {
     pub current_height: u64,
     /// Backing witness envelopes proving every claim in the challenged segment.
     pub backing_envelopes: &'a [Envelope],
-    /// ML-DSA-87 response signature produced by [`sign_backing_response`].
-    pub response_signature: &'a [u8; ML_DSA_87_SIGNATURE_LEN],
+    /// LMS response signature produced by [`sign_backing_response`].
+    pub response_signature: &'a [u8],
 }
 
 /// Outcome of resolving a challenge inside [`SegmentChallengeBook`].
@@ -694,6 +745,7 @@ struct PendingSegmentChallenge {
     aggregator: Address,
     challenger: Address,
     challenger_bond_atoms: u64,
+    opened_height: u64,
     deadline_height: u64,
 }
 
@@ -703,6 +755,7 @@ struct PendingSegmentChallenge {
 pub struct SegmentChallengeBook {
     open: BTreeMap<Hash32, PendingSegmentChallenge>,
     settled: BTreeSet<Hash32>,
+    settled_order: VecDeque<Hash32>,
 }
 
 impl SegmentChallengeBook {
@@ -717,6 +770,21 @@ impl SegmentChallengeBook {
     #[must_use]
     pub fn pending_len(&self) -> usize {
         self.open.len()
+    }
+
+    /// Records a settled challenge ID while enforcing [`MAX_SETTLED_SEGMENT_CHALLENGES`]
+    /// via deterministic FIFO eviction.
+    fn record_settled(&mut self, id: Hash32) {
+        if self.settled.insert(id) {
+            self.settled_order.push_back(id);
+            while self.settled.len() > MAX_SETTLED_SEGMENT_CHALLENGES {
+                if let Some(oldest) = self.settled_order.pop_front() {
+                    self.settled.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     /// Deterministic identifier for a segment challenge `(chain_id, domain, tick_pi)`.
@@ -746,6 +814,7 @@ impl SegmentChallengeBook {
         registry: &SchemeStatusRegistry,
         req: &SegmentChallengeRequest<'_>,
     ) -> Result<Hash32, String> {
+        verify_chain_claim_domain(req.chain_id, req.domain)?;
         if self.open.len() >= MAX_OPEN_SEGMENT_CHALLENGES {
             return Err("aggregator fraud: challenge book is at capacity".into());
         }
@@ -755,8 +824,11 @@ impl SegmentChallengeBook {
         verify_segment_attestations(registry, req.domain, &req.frame.segments)
             .map_err(|e| format!("aggregator fraud: invalid segment attestation: {e}"))?;
         let (segment, seg_claims) = segment_claim_slice(req.frame, req.segment_index)?;
-        if req.challenger == Address::zero() || req.challenger == segment.aggregator {
-            return Err("aggregator fraud: invalid or self challenger".into());
+        if req.challenger == Address::zero()
+            || req.challenger == segment.aggregator
+            || state.burn_reserve_address == Some(req.challenger)
+        {
+            return Err("aggregator fraud: invalid, burn-reserve, or self challenger".into());
         }
         let has_unbonding = state
             .unbonding_queue
@@ -783,7 +855,10 @@ impl SegmentChallengeBook {
             );
         }
         let challenger_acct = state.get_or_create(&req.challenger);
-        challenger_acct.balance = challenger_acct.balance.saturating_sub(bond);
+        challenger_acct.balance = challenger_acct
+            .balance
+            .checked_sub(bond)
+            .ok_or_else(|| "aggregator fraud: challenger balance underflow".to_string())?;
         self.open.insert(
             id,
             PendingSegmentChallenge {
@@ -795,22 +870,24 @@ impl SegmentChallengeBook {
                 aggregator: segment.aggregator,
                 challenger: req.challenger,
                 challenger_bond_atoms: bond,
+                opened_height: req.opened_height,
                 deadline_height,
             },
         );
         Ok(id)
     }
 
-    /// Processes an aggregator's ML-DSA-87 signed backing response before
+    /// Processes an aggregator's LMS signed backing response before
     /// `deadline_height`.
     ///
     /// Convenience: kept for the CLI and aggregator challenge settlement handler.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `challenge_id` is unknown, the window already expired,
+    /// Returns `Err` if `challenge_id` is unknown, `current_height` lies outside
+    /// `[opened_height, deadline_height]`, `backing_envelopes` exceeds wire bounds,
     /// or `response_signature` does not verify under the challenged segment's
-    /// ML-DSA-87 public key (leaving the challenge open so forged third-party
+    /// LMS public key (leaving the challenge open so forged third-party
     /// responses cannot close or prematurely slash it).
     pub fn respond_challenge(
         &mut self,
@@ -823,11 +900,16 @@ impl SegmentChallengeBook {
             .get(&req.challenge_id)
             .cloned()
             .ok_or_else(|| "aggregator fraud: unknown challenge id".to_string())?;
+        if req.current_height < entry.opened_height {
+            return Err("aggregator fraud: response height precedes challenge opening".into());
+        }
         if req.current_height > entry.deadline_height {
             return Err("aggregator fraud: challenge response window expired".into());
         }
+        validate_backing_envelopes_bounds(req.backing_envelopes)?;
         verify_backing_response_signature(
             registry,
+            entry.chain_id,
             entry.domain,
             &entry.segment,
             req.backing_envelopes,
@@ -835,7 +917,7 @@ impl SegmentChallengeBook {
         )?;
         // Past every refusal: commit removal and settlement atomically.
         self.open.remove(&req.challenge_id);
-        self.settled.insert(req.challenge_id);
+        self.record_settled(req.challenge_id);
         match evaluate_claim_backing(registry, entry.domain, &entry.claims, req.backing_envelopes) {
             Ok(()) => {
                 let candidate = u64::try_from(
@@ -907,7 +989,7 @@ impl SegmentChallengeBook {
         }
         // Past every refusal: commit removal and settlement atomically.
         self.open.remove(challenge_id);
-        self.settled.insert(*challenge_id);
+        self.record_settled(*challenge_id);
         refund_challenger_bond(state, &entry.challenger, entry.challenger_bond_atoms);
         if let Ok(report) = apply_aggregator_slash(
             state,
@@ -925,5 +1007,45 @@ impl SegmentChallengeBook {
                 bond: entry.challenger_bond_atoms,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::aggregation::envelope::ObjectKind;
+
+    fn envelope(bytes: usize) -> Envelope {
+        Envelope {
+            kind: ObjectKind::StarkProof,
+            scheme: SchemeId(0),
+            payload: vec![0u8; bytes],
+            tx_hash: [1u8; 32],
+            domain: 1,
+        }
+    }
+
+    /// A backing response is bounded by the frame's own wire limits before
+    /// any hashing or verification runs.
+    #[test]
+    fn an_oversized_backing_response_is_refused_before_verification() {
+        let too_many = vec![envelope(1); MAX_BACKING_ENVELOPES_PER_RESPONSE + 1];
+        assert!(validate_backing_envelopes_bounds(&too_many).is_err());
+        let too_big = vec![envelope(MAX_BACKING_RESPONSE_BYTES + 1)];
+        assert!(validate_backing_envelopes_bounds(&too_big).is_err());
+        assert!(validate_backing_envelopes_bounds(&[envelope(16)]).is_ok());
+    }
+
+    /// The settled set keeps at most its ceiling, dropping the oldest first.
+    #[test]
+    fn settled_challenges_are_bounded_oldest_first() {
+        let mut book = SegmentChallengeBook::default();
+        for i in 0..=MAX_SETTLED_SEGMENT_CHALLENGES {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            book.record_settled(id);
+        }
+        assert_eq!(book.settled.len(), MAX_SETTLED_SEGMENT_CHALLENGES);
+        assert!(!book.settled.contains(&[0u8; 32]));
     }
 }

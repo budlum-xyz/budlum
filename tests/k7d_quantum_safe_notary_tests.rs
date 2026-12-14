@@ -1,13 +1,24 @@
-use budlum_core::consensus::merkle_tree::odd_promotion_sentinel;
-use budlum_core::crypto::facts::QuantumClass;
-use budlum_core::settlement::notary::{
-    anchor_notary_entries, verify_notary_proof_offline, NotaryAnchorRequest, NotaryEntry,
-    NotaryError, NotaryTimestampProof, StaticSealKeySet,
+//! The offline notary proof, end to end: a document digest proves into a
+//! batch root, the batch root into the on-chain notary registry, the registry
+//! into the Module Root Tree, the tree into the state root, and the state root
+//! into an LDF deep lock signed by both lanes (BPQS over SHAKE-256 and LMS
+//! over SHA-256). Nothing in the chain is a lattice signature.
+
+use budlum_bpqs::lms::LmsHeight;
+use budlum_core::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
+use budlum_core::consensus::ldf::certificate::{
+    CheckpointSubject, LaneAttestation, LdfCertificate,
 };
-use budlum_core::settlement::pq_anchor::{AnchorLeaf, AnchorMode, PqAnchor};
-use budlum_core::settlement::root_seal::{
-    build_root_seal, SealError, SealKeys, SealSigner, SoftwareSealSigner, ROOT_SEAL_INTERVAL,
+use budlum_core::consensus::ldf::deep_lock::DeepLock;
+use budlum_core::consensus::ldf::lanes::{LaneMember, LaneSet};
+use budlum_core::consensus::ldf::sig::{Lane, LaneSigner};
+use budlum_core::consensus::notary::{
+    build_notary_batch, verify_notary_proof_offline, NotaryEntry, NotaryError, NotaryTimestampProof,
 };
+use budlum_core::core::account::AccountState;
+
+/// The deep lock interval of these tests, in blocks.
+const INTERVAL: u64 = 10;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -16,315 +27,266 @@ fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     }
 }
 
-struct SuspendedSealKeySet {
-    key_index: u8,
-    public_key: Vec<u8>,
+struct Lanes {
+    a: LaneSet,
+    b: LaneSet,
+    sa: Vec<([u8; 32], LaneSigner)>,
+    sb: Vec<([u8; 32], LaneSigner)>,
 }
 
-impl SealKeys for SuspendedSealKeySet {
-    fn seal_key(&self, index: u8) -> Option<&[u8]> {
-        (index == self.key_index).then_some(self.public_key.as_slice())
+fn lanes(n: u8) -> Lanes {
+    let mut a = LaneSet::new(Lane::A);
+    let mut b = LaneSet::new(Lane::B);
+    let mut sa = Vec::new();
+    let mut sb = Vec::new();
+    for i in 1..=n {
+        let s = must(LaneSigner::bpqs_test([i; 32], 5), "bpqs test key");
+        must(
+            a.insert(LaneMember {
+                id: [i; 32],
+                weight: 10,
+                key: s.key(),
+                export_key: Vec::new(),
+            }),
+            "lane A member",
+        );
+        sa.push(([i; 32], s));
+        let id = [0x80 | i; 32];
+        let s = LaneSigner::lms(LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+        must(
+            b.insert(LaneMember {
+                id,
+                weight: 2,
+                key: s.key(),
+                export_key: Vec::new(),
+            }),
+            "lane B member",
+        );
+        sb.push((id, s));
     }
+    Lanes { a, b, sa, sb }
+}
 
-    fn seal_key_suspended(&self, index: u8, _key_epoch: u32) -> bool {
-        index == self.key_index
+fn certify(l: &mut Lanes, subject: CheckpointSubject, a: usize, b: usize) -> LdfCertificate {
+    let h = subject.height;
+    let ma = subject.message(Lane::A);
+    let mb = subject.message(Lane::B);
+    let lane_a =
+        l.sa.iter_mut()
+            .take(a)
+            .map(|(id, s)| LaneAttestation {
+                member: *id,
+                signature: must(s.sign(h, &ma), "lane A signs"),
+            })
+            .collect();
+    let lane_b =
+        l.sb.iter_mut()
+            .take(b)
+            .map(|(id, s)| LaneAttestation {
+                member: *id,
+                signature: must(s.sign(h, &mb), "lane B signs"),
+            })
+            .collect();
+    LdfCertificate {
+        subject,
+        lane_a,
+        lane_b,
     }
 }
 
-fn deterministic_signer(seed_byte: u8) -> SoftwareSealSigner {
-    let seed = vec![seed_byte; 96];
-    must(
-        SoftwareSealSigner::from_seed(&seed),
-        "valid 96-byte SLH-DSA-SHAKE-256s seed",
-    )
-}
-
-fn sample_entries(count: usize, height: u64) -> Vec<NotaryEntry> {
-    (0..count)
-        .map(|i| {
-            let mut digest = [0u8; 32];
-            digest[0] = must(u8::try_from(i + 1), "small index");
-            digest[31] = 0xA5;
-            NotaryEntry {
-                document_digest: digest,
-                height,
-                label: format!("release-v1.{i}"),
-            }
+fn entries(count: u8, height: u64) -> Vec<NotaryEntry> {
+    (1..=count)
+        .map(|i| NotaryEntry {
+            document_digest: [i; 32],
+            height,
+            label: format!("release-v1.{i}"),
         })
         .collect()
 }
 
-fn sample_extra_anchor(chain_id: u64, height: u64, tag: u8, key_epoch: u32) -> PqAnchor {
-    PqAnchor {
-        chain_id,
+struct Fixture {
+    lanes: Lanes,
+    proof: NotaryTimestampProof,
+}
+
+/// A notary batch of `count` entries anchored at height 7, proven against a
+/// deep lock at height `INTERVAL * 2` that `a` lane A and `b` lane B members
+/// sign. `pick` selects the entry the proof is for.
+fn fixture(count: u8, pick: usize, a: usize, b: usize) -> Fixture {
+    let mut lanes = lanes(3);
+    let batch = must(build_notary_batch(&entries(count, 5)), "batch builds");
+    let mut state = AccountState::new();
+    must(
+        state
+            .settlement
+            .notary
+            .anchor(batch.root, u64::from(count), 7),
+        "the batch root anchors",
+    );
+    let (anchor, registry_proof, module, opening) = must(
+        state.prove_notary_root(&batch.root).ok_or("no proof"),
+        "the anchored root proves",
+    );
+    let height = INTERVAL * 2;
+    let subject = CheckpointSubject {
+        chain_id: 1,
         height,
-        aggregate_root: [tag; 32],
-        stark_root: None,
-        crossdomain_root: None,
-        key_epoch,
-        signatures: Vec::new(),
+        block_hash: [9; 32],
+        lock_hash: [0xF6; 32],
+        state_root: opening.state_root(),
+        prev_certificate: [0; 32],
+        lane_set_roots: LaneSetRoots {
+            lane_a: lanes.a.root(),
+            lane_b: lanes.b.root(),
+        },
+        policy_id: FINALITY_POLICY_ID,
+    };
+    let certificate = certify(&mut lanes, subject, a, b);
+    let proof = NotaryTimestampProof {
+        entry: batch.proofs[pick].clone(),
+        notary_root: batch.root,
+        anchor,
+        registry_proof,
+        module,
+        state: opening,
+        deep_lock: DeepLock {
+            certificate,
+            previous: None,
+            bridge: Vec::new(),
+        },
+        lane_a: lanes.a.clone(),
+        committee: lanes.b.clone(),
+    };
+    Fixture { lanes, proof }
+}
+
+fn trusted(f: &Fixture) -> LaneSetRoots {
+    LaneSetRoots {
+        lane_a: f.lanes.a.root(),
+        lane_b: f.lanes.b.root(),
     }
 }
 
 #[test]
-fn quantum_safe_notary_roundtrip_offline_across_odd_and_even_batches_and_chained_seals() {
-    let signer = deterministic_signer(0x42);
-    let keys = must(
-        StaticSealKeySet::new(0, signer.public_key()),
-        "64-byte SLH-DSA pubkey",
-    );
-    let chain_id = 45_261;
-    let key_epoch = 1;
-
-    for &(entry_count, entry_idx, extra_anchor_heights) in &[
-        (5usize, 4usize, &[360u64, 1080u64][..]),
-        (4usize, 2usize, &[720u64][..]),
-        (1usize, 0usize, &[][..]),
-    ] {
-        let entries = sample_entries(entry_count, 1440);
-        let extra_leaves = [
-            AnchorLeaf {
-                finality_digest: [0x33; 32],
-                quantum_class: QuantumClass::Lattice,
-            },
-            AnchorLeaf {
-                finality_digest: [0x44; 32],
-                quantum_class: QuantumClass::Hash,
-            },
-        ];
-        let extra_anchors: Vec<PqAnchor> = extra_anchor_heights
-            .iter()
-            .enumerate()
-            .map(|(i, &h)| {
-                sample_extra_anchor(
-                    chain_id,
-                    h,
-                    must(u8::try_from(0x50 + i), "small tag"),
-                    key_epoch,
-                )
-            })
-            .collect();
-
-        let req = NotaryAnchorRequest {
-            mode: AnchorMode::Devnet,
-            chain_id,
-            anchor_height: 1800,
-            seal_height: ROOT_SEAL_INTERVAL,
-            key_epoch,
-            key_index: 0,
-            previous_seal: None,
-            extra_anchor_leaves: &extra_leaves,
-            extra_period_anchors: &extra_anchors,
-        };
-        let mut proof = must(
-            anchor_notary_entries(&req, &entries, entry_idx, &signer),
-            "notary anchoring succeeds",
-        );
-
-        let period2_anchor =
-            sample_extra_anchor(chain_id, ROOT_SEAL_INTERVAL + 360, 0x77, key_epoch);
-        let seal2 = must(
-            build_root_seal(
-                chain_id,
-                ROOT_SEAL_INTERVAL * 2,
-                &[period2_anchor],
-                Some(&proof.seal),
-                key_epoch,
-                0,
-                &signer,
-            ),
-            "second seal builds",
-        );
-        proof.seal_chain.push(seal2.clone());
-
-        let json = must(serde_json::to_string(&proof), "serialize");
-        let decoded: NotaryTimestampProof = must(serde_json::from_str(&json), "deserialize");
-
+fn a_notarised_digest_verifies_offline_to_the_deep_lock() {
+    for (count, pick) in [(1u8, 0usize), (2, 1), (5, 4), (8, 3)] {
+        let f = fixture(count, pick, 2, 2);
+        let digest = f.proof.entry.entry.document_digest;
         let verified = must(
             verify_notary_proof_offline(
-                &decoded,
-                Some(entries[entry_idx].document_digest),
-                chain_id,
-                &keys,
-                key_epoch,
+                &f.proof,
+                Some(digest),
+                &trusted(&f),
+                FINALITY_POLICY_ID,
+                INTERVAL,
             ),
-            "offline hash-only verification must pass",
+            "the proof verifies offline",
         );
-
-        assert_eq!(verified.document_digest, entries[entry_idx].document_digest);
-        assert_eq!(verified.entry_height, 1440);
-        assert_eq!(verified.anchor_height, 1800);
-        assert_eq!(verified.seal_height, ROOT_SEAL_INTERVAL);
-        assert_eq!(verified.latest_seal_height, ROOT_SEAL_INTERVAL * 2);
-        assert_eq!(verified.latest_seal_digest, seal2.digest());
-        assert_eq!(verified.quantum_class, QuantumClass::Hash);
-        assert_eq!(verified.anchor_mode, AnchorMode::Devnet);
+        assert_eq!(verified.document_digest, digest);
+        assert_eq!(verified.entry_height, 5);
+        assert_eq!(verified.anchored_height, 7);
+        assert_eq!(verified.deep_lock_height, INTERVAL * 2);
+        assert_eq!(verified.deep_lock_digest, f.proof.deep_lock.digest());
     }
 }
 
 #[test]
-fn quantum_safe_notary_refuses_all_tamper_and_boundary_vectors_fail_closed() {
-    let signer = deterministic_signer(0x19);
-    let other_signer = deterministic_signer(0x2A);
-    let keys = must(StaticSealKeySet::new(0, signer.public_key()), "64-byte pk");
-    let other_keys = must(
-        StaticSealKeySet::new(0, other_signer.public_key()),
-        "64-byte pk",
-    );
-    let chain_id = 45_261;
-    let key_epoch = 3;
-
-    let entries = sample_entries(3, 700);
-    let prod_req = NotaryAnchorRequest {
-        mode: AnchorMode::ProductionApproved,
-        chain_id,
-        anchor_height: 720,
-        seal_height: ROOT_SEAL_INTERVAL,
-        key_epoch,
-        key_index: 0,
-        previous_seal: None,
-        extra_anchor_leaves: &[],
-        extra_period_anchors: &[],
-    };
+fn another_digest_is_refused() {
+    let f = fixture(4, 2, 2, 2);
     assert_eq!(
-        anchor_notary_entries(&prod_req, &entries, 0, &signer),
-        Err(NotaryError::ProductionModeBlocked)
-    );
-
-    let dev_req = NotaryAnchorRequest {
-        mode: AnchorMode::Devnet,
-        ..prod_req
-    };
-    let bad_zero = [NotaryEntry {
-        document_digest: [0u8; 32],
-        height: 700,
-        label: "ok".into(),
-    }];
-    assert!(matches!(
-        anchor_notary_entries(&dev_req, &bad_zero, 0, &signer),
-        Err(NotaryError::ZeroDigest { .. })
-    ));
-    let bad_label = [NotaryEntry {
-        document_digest: [1u8; 32],
-        height: 700,
-        label: "bad\nlabel".into(),
-    }];
-    assert_eq!(
-        anchor_notary_entries(&dev_req, &bad_label, 0, &signer),
-        Err(NotaryError::InvalidLabel)
-    );
-
-    let base = must(
-        anchor_notary_entries(&dev_req, &entries, 2, &signer),
-        "valid baseline",
-    );
-    assert!(verify_notary_proof_offline(
-        &base,
-        Some(entries[2].document_digest),
-        chain_id,
-        &keys,
-        key_epoch
-    )
-    .is_ok());
-
-    assert_eq!(
-        verify_notary_proof_offline(&base, Some([0xFF; 32]), chain_id, &keys, key_epoch),
+        verify_notary_proof_offline(
+            &f.proof,
+            Some([0xEE; 32]),
+            &trusted(&f),
+            FINALITY_POLICY_ID,
+            INTERVAL
+        ),
         Err(NotaryError::DigestMismatch)
     );
+}
 
-    let mut bad_doc = base.clone();
-    bad_doc.notary_proof.entry.document_digest[0] ^= 1;
+#[test]
+fn a_tampered_entry_breaks_the_batch_path() {
+    let mut f = fixture(4, 1, 2, 2);
+    f.proof.entry.entry.label.push('!');
     assert!(matches!(
-        verify_notary_proof_offline(&bad_doc, None, chain_id, &keys, key_epoch),
+        verify_notary_proof_offline(&f.proof, None, &trusted(&f), FINALITY_POLICY_ID, INTERVAL),
         Err(NotaryError::InvalidMerkleProof(_))
     ));
+}
 
-    let mut bad_count = base.clone();
-    bad_count.notary_proof.leaf_count = 4;
-    assert!(matches!(
-        verify_notary_proof_offline(&bad_count, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::InvalidMerkleProof(_))
-    ));
-    let mut extra_sib = base.clone();
-    extra_sib
-        .notary_proof
-        .siblings
-        .push(odd_promotion_sentinel());
-    assert!(matches!(
-        verify_notary_proof_offline(&extra_sib, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::InvalidMerkleProof(_))
-    ));
-
-    let mut bad_class = base.clone();
-    bad_class.anchor_proof.leaf.quantum_class = QuantumClass::Lattice;
+#[test]
+fn a_root_that_was_never_anchored_is_refused() {
+    let mut f = fixture(3, 0, 2, 2);
+    let other = must(build_notary_batch(&entries(3, 6)), "other batch");
+    f.proof.entry = other.proofs[0].clone();
+    f.proof.notary_root = other.root;
     assert_eq!(
-        verify_notary_proof_offline(&bad_class, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::NonHashAnchorClass)
+        verify_notary_proof_offline(&f.proof, None, &trusted(&f), FINALITY_POLICY_ID, INTERVAL),
+        Err(NotaryError::NotInRegistry)
     );
+}
 
-    let mut bad_anchor = base.clone();
-    bad_anchor.anchor.aggregate_root[0] ^= 0x80;
-    assert!(matches!(
-        verify_notary_proof_offline(&bad_anchor, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::InvalidMerkleProof(_))
-    ));
-
-    let mut bad_sig = base.clone();
-    bad_sig.seal.signature[0] ^= 0x01;
+#[test]
+fn a_state_opening_that_is_not_the_signed_state_is_refused() {
+    let mut f = fixture(3, 0, 2, 2);
+    f.proof.state.accounts_root[0] ^= 1;
     assert_eq!(
-        verify_notary_proof_offline(&bad_sig, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::Seal(SealError::InvalidSignature))
+        verify_notary_proof_offline(&f.proof, None, &trusted(&f), FINALITY_POLICY_ID, INTERVAL),
+        Err(NotaryError::StateRootMismatch)
     );
+}
 
-    assert_eq!(
-        verify_notary_proof_offline(&base, None, chain_id, &other_keys, key_epoch),
-        Err(NotaryError::Seal(SealError::InvalidSignature))
-    );
-    let suspended = SuspendedSealKeySet {
-        key_index: 0,
-        public_key: signer.public_key(),
+#[test]
+fn untrusted_lane_sets_are_refused() {
+    let f = fixture(3, 0, 2, 2);
+    let stranger = LaneSetRoots {
+        lane_a: [1; 32],
+        lane_b: f.lanes.b.root(),
     };
     assert_eq!(
-        verify_notary_proof_offline(&base, None, chain_id, &suspended, key_epoch),
-        Err(NotaryError::Seal(SealError::KeySuspended {
-            index: 0,
-            key_epoch
-        }))
+        verify_notary_proof_offline(&f.proof, None, &stranger, FINALITY_POLICY_ID, INTERVAL),
+        Err(NotaryError::UntrustedLaneSets)
     );
-    assert_eq!(
-        verify_notary_proof_offline(&base, None, chain_id + 1, &keys, key_epoch),
-        Err(NotaryError::AnchorWrongChain {
-            expected: chain_id + 1,
-            got: chain_id
-        })
-    );
-    assert_eq!(
-        verify_notary_proof_offline(&base, None, chain_id, &keys, key_epoch + 1),
-        Err(NotaryError::Seal(SealError::StaleKeyEpoch {
-            seal_epoch: key_epoch,
-            current_epoch: key_epoch + 1
-        }))
-    );
+}
 
-    let period2_anchor = sample_extra_anchor(chain_id, ROOT_SEAL_INTERVAL + 360, 0x66, key_epoch);
-    let broken_seal2 = must(
-        build_root_seal(
-            chain_id,
-            ROOT_SEAL_INTERVAL * 2,
-            &[period2_anchor],
-            None,
-            key_epoch,
-            0,
-            &signer,
-        ),
-        "builds unlinked seal",
-    );
-    let mut bad_chain = base;
-    bad_chain.seal_chain.push(broken_seal2);
+#[test]
+fn a_height_off_the_deep_lock_grid_is_refused() {
+    let f = fixture(3, 0, 2, 2);
     assert_eq!(
-        verify_notary_proof_offline(&bad_chain, None, chain_id, &keys, key_epoch),
-        Err(NotaryError::BrokenSealChain {
-            seal_height: ROOT_SEAL_INTERVAL * 2
-        })
+        verify_notary_proof_offline(
+            &f.proof,
+            None,
+            &trusted(&f),
+            FINALITY_POLICY_ID,
+            INTERVAL * 3
+        ),
+        Err(NotaryError::NotDeepLockHeight(INTERVAL * 2))
     );
+}
+
+#[test]
+fn one_lane_alone_never_timestamps() {
+    let only_a = fixture(3, 0, 3, 1);
+    assert!(matches!(
+        verify_notary_proof_offline(
+            &only_a.proof,
+            None,
+            &trusted(&only_a),
+            FINALITY_POLICY_ID,
+            INTERVAL
+        ),
+        Err(NotaryError::Certificate(_))
+    ));
+    let only_b = fixture(3, 0, 1, 3);
+    assert!(matches!(
+        verify_notary_proof_offline(
+            &only_b.proof,
+            None,
+            &trusted(&only_b),
+            FINALITY_POLICY_ID,
+            INTERVAL
+        ),
+        Err(NotaryError::Certificate(_))
+    ));
 }

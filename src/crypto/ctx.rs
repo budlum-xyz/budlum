@@ -13,7 +13,7 @@
 //! section 5.2); every string here is far shorter.
 //!
 //! An empty context is refused by the verification facade
-//! ([`super::pq::verify`]) on every chain. The `pq-ctx-is-bound` gate reads
+//! ([`super::pq::verify_in`]) on every chain. The `pq-ctx-is-bound` gate reads
 //! this file: a call site must name one of these constants, never a literal.
 //!
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
@@ -22,26 +22,35 @@
 /// The longest context FIPS 204 and FIPS 205 accept, in bytes.
 pub const MAX_CONTEXT_LEN: usize = 255;
 
-/// User transaction and bundle (`TxV7`).
+/// This constant is exposed for the tests in `src/tests/regression_ops_crypto.rs`.
+///
+/// Retired with the composite transaction. Kept for the frozen table indices.
 pub const TX_V7: &[u8] = b"BDLM/TX/V7";
-/// Multisig transaction (`TxV8`).
-pub const TX_V8: &[u8] = b"BDLM/TX/V8";
+/// Retired with the composite multisig transaction. Kept for the frozen table
+/// indices.
+const TX_V8: &[u8] = b"BDLM/TX/V8";
 /// Block.
 pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
-/// Quorum certificate blob.
-pub const QC_V2: &[u8] = b"BDLM/QC/V2";
-/// Handoff Certificate.
-pub const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
-/// Anchor.
-pub const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
-/// Root Seal.
+/// Retired with the quorum certificate blob. Kept for the frozen table
+/// indices.
+const QC_V2: &[u8] = b"BDLM/QC/V2";
+/// Retired with the handoff certificate. Kept for the frozen table indices.
+const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
+/// Retired with the PQ anchor. The slot stays in the frozen table so the
+/// table indices of the golden vectors do not move.
+const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
+/// This constant is exposed for the `pq_measure` example, which prints the size table.
+///
+/// Retired with the Root Seal. Kept for the frozen table indices.
 pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
-/// Cold committee.
-pub const COLD_V1: &[u8] = b"BDLM/COLD/V1";
+/// Retired with the cold committee. Kept for the frozen table indices.
+const COLD_V1: &[u8] = b"BDLM/COLD/V1";
+/// This constant is exposed for the tests in `src/crypto/pkcs11.rs`.
+///
 /// Evidence.
 pub const EVIDENCE_V2: &[u8] = b"BDLM/EVIDENCE/V2";
 /// Snapshot manifest.
-pub const SNAPSHOT_V2: &[u8] = b"BDLM/SNAPSHOT/V2";
+const SNAPSHOT_V2: &[u8] = b"BDLM/SNAPSHOT/V2";
 /// `PoA` authority signature.
 pub const POA_V2: &[u8] = b"BDLM/POA/V2";
 /// Storage deal and channel.
@@ -52,16 +61,17 @@ pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 /// Identity registry.
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 /// Peer identity.
-pub const PEER_V1: &[u8] = b"BDLM/PEER/V1";
-/// Recovery key (SLH-DSA).
-pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
-/// Filiz commitment record.
+const PEER_V1: &[u8] = b"BDLM/PEER/V1";
+/// Retired with the composite recovery key; the account policy root key signs
+/// under [`AUTH_POLICY_V1`]. Kept for the frozen table indices.
+const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
+/// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const FILIZ_V1: &[u8] = b"BDLM/FILIZ/V1";
+pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
-/// Reseal certificate.
-pub const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
+/// Retired with the reseal certificate. Kept for the frozen table indices.
+const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
 /// Release signature.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
@@ -69,11 +79,9 @@ pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
 /// V5 user transaction (ML-DSA-87 alone). Devnet only: `TxV7` replaces it.
 pub const TX_V5: &[u8] = b"BDLM/TX/V5";
 /// V6 threshold multisig transaction. Devnet only: `TxV8` replaces it.
-pub const TX_V6: &[u8] = b"BDLM/TX/V6";
+const TX_V6: &[u8] = b"BDLM/TX/V6";
 /// Guardian vote on a wallet recovery proposal.
-pub const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
-/// TEE attestation binding.
-pub const TEE_V1: &[u8] = b"BDLM/TEE/V1";
+const GUARDIAN_V1: &[u8] = b"BDLM/GUARDIAN/V1";
 /// Private transfer authorization.
 pub const PRIVATE_TRANSFER_V1: &[u8] = b"BDLM/PRIVATE_TRANSFER/V1";
 /// Key file pairing probe and HSM key binding message.
@@ -100,18 +108,64 @@ pub const ADOPT_FOREIGN_V1: &[u8] = b"BDLM/ADOPT_FOREIGN/V1";
 /// AI answer proof bundle verification-level attestation signature.
 pub const APB_LEVEL_V1: &[u8] = b"BDLM/APB_LEVEL/V1";
 
-/// Universal Execution Layer transaction envelope (`UelTx`).
+/// Universal Execution Layer transaction envelope (`UelTx`), signed by the
+/// sender's account policy.
 pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
+/// A buyer's account-policy signature over a Data Market purchase
+/// (`data_market::PurchaseAuthorization`).
+pub const DATA_PURCHASE_V1: &[u8] = b"BDLM/DATA_PURCHASE/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
-pub const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
-/// An address owner's PQ-hybrid signature binding the address to a Budlum
+const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
+/// An address owner's policy signature binding the address to a Budlum
 /// identity (`wallet::identity_profile::LinkedAccountClaim`).
 pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
-/// A payer's PQ-hybrid signature over a pre-authorized offline spend voucher
+/// A payer's policy signature over a pre-authorized offline spend voucher
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
+/// A transaction signed under the sender's account policy (`TxV9`): Ed25519,
+/// ML-DSA-87 and a device BPQS key, all three.
+pub const TX_V9: &[u8] = b"BDLM/TX/V9";
+/// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
+pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
 
+/// The only contexts ML-DSA-87 signs under. It is never a signature on its
+/// own: it is one part of an AND signature, either of an account policy
+/// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
+/// with Ed25519 ([`POA_V2`]).
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+    POA_V2,
+];
+
+/// The contexts an account policy signs under: transactions (native and
+/// UEL), the proof that a device controls the account (a phone binding
+/// itself to its owner), and the statements an account owner makes off the
+/// transaction path (adopting a foreign account, linking an address to an
+/// identity, a subject's consent to a credential or a guardian's approval of
+/// a DID recovery, an offline spend voucher, a Data Market purchase). The
+/// context is bound into every domain's signature, so a signature under one
+/// is never a signature under another.
+pub const ACCOUNT_POLICY: [&[u8]; 8] = [
+    TX_V9,
+    KEY_BINDING_V1,
+    UEL_TX_V1,
+    ADOPT_FOREIGN_V1,
+    IDENTITY_ADDR_LINK_V1,
+    IDENTITY_V2,
+    OFFLINE_VOUCHER_V1,
+    DATA_PURCHASE_V1,
+];
+
+/// This constant is exposed for the tests in `src/crypto/primitives.rs` and for library users through the re-export in `src/crypto/domain_tags.rs`.
+///
 /// table, in the order of section 6.5.
 pub const TABLE: &[&[u8]] = &[
     TX_V7,
@@ -130,7 +184,7 @@ pub const TABLE: &[&[u8]] = &[
     IDENTITY_V2,
     PEER_V1,
     RECOVERY_V1,
-    FILIZ_V1,
+    HCLE_V1,
     CANARY_V1,
     RESEAL_V1,
     RELEASE_V1,
@@ -143,7 +197,6 @@ pub const EXTRAS: &[&[u8]] = &[
     TX_V5,
     TX_V6,
     GUARDIAN_V1,
-    TEE_V1,
     PRIVATE_TRANSFER_V1,
     KEY_BINDING_V1,
     BRIDGE_V1,
@@ -152,9 +205,12 @@ pub const EXTRAS: &[&[u8]] = &[
     ADOPT_FOREIGN_V1,
     APB_LEVEL_V1,
     UEL_TX_V1,
+    DATA_PURCHASE_V1,
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,
+    TX_V9,
+    AUTH_POLICY_V1,
 ];
 
 /// Whether `ctx` is a registered context string.
@@ -184,10 +240,21 @@ mod tests {
     }
 
     #[test]
+    fn every_account_policy_context_carries_the_ml_dsa_part() {
+        for ctx in ACCOUNT_POLICY {
+            assert!(is_registered(ctx));
+            assert!(ML_DSA_87_AND_ROLES.contains(&ctx));
+        }
+        for ctx in ML_DSA_87_AND_ROLES {
+            assert!(ACCOUNT_POLICY.contains(&ctx) || ctx == POA_V2);
+        }
+    }
+
+    #[test]
     fn ctx_is_registered_accepts_only_the_registry() {
-        assert!(is_registered(TX_V7));
         assert!(is_registered(TX_V5));
         assert!(!is_registered(b""));
-        assert!(!is_registered(b"BDLM/TX/V9"));
+        assert!(is_registered(TX_V9));
+        assert!(!is_registered(b"BDLM/TX/V10"));
     }
 }

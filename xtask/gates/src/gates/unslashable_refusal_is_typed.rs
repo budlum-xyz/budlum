@@ -17,8 +17,8 @@
 //! Measured on 2026-11-27 across `src/cross_domain/external`: nineteen
 //! production `if policy.require_slashable { ... }` guards. Thirteen returned
 //! `UnslashableBacking`. Six, in five files, returned the catch-all
-//! `ConsensusRule { rule: String }` instead - `algorand_stateproof.rs`,
-//! `bitvm_covenant.rs`, `casper_ffg.rs`, `ethereum.rs` (twice),
+//! `ConsensusRule { rule: String }` instead - `bitvm_covenant.rs`,
+//! `casper_ffg.rs`, `ethereum.rs` (twice),
 //! `mysticeti_dag.rs`, `simplex_bft.rs`.
 //!
 //! Three consequences, all measurable:

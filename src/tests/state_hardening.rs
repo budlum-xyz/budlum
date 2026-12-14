@@ -30,8 +30,8 @@ fn snapshot_params(height: u64) -> StateSnapshotV2Params {
     }
 }
 
-/// `bond_independent_role` (`bond_relayer` / `bond_prover` /
-/// `bond_storage_operator`) must check `spendable_balance` rather than raw
+/// `bond_independent_role` (`bond_relayer` / `bond_prover`) must check
+/// `spendable_balance` rather than raw
 /// `get_balance` so vesting-locked `$BUD` cannot be laundered through a role
 /// bond and withdrawn liquid.
 #[test]
@@ -62,12 +62,6 @@ fn role_bond_enforces_vesting_lock() {
             .bond_prover(&team, state.registry.params().min_stake)
             .is_err(),
         "vesting-locked balance must not fund a prover bond"
-    );
-    assert!(
-        state
-            .bond_storage_operator(&team, state.registry.params().min_stake)
-            .is_err(),
-        "vesting-locked balance must not fund a storage operator bond"
     );
     assert!(!state.registry.is_active(&team, roles::RELAYER));
     assert_eq!(state.get_balance(&team), total_locked);
@@ -115,7 +109,8 @@ fn v2_snapshot_from_bytes_verifies_digest_and_saves_atomically() {
 #[test]
 fn cross_shard_transfer_enforces_vesting_and_checked_cost() {
     let num_shards = 4;
-    let sender = Address::from([0u8; 32]);
+    // The zero address is refused as a sender; any other one will do.
+    let sender = Address::from([0xA0u8; 32]);
     let receiver = (1u8..=255)
         .map(|b| Address::from([b; 32]))
         .find(|cand| {

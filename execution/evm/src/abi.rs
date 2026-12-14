@@ -101,7 +101,11 @@ fn read_u8_word(buf: &[u8], offset: usize) -> Option<u8> {
     word.get(31).copied()
 }
 
-fn read_dyn_bytes(args: &[u8], head_offset: usize, min_tail_offset: usize) -> Option<Vec<u8>> {
+/// One dynamic `bytes` argument: its tail's start and padded end (both
+/// relative to the argument block) and its bytes.
+type DynBytes = (usize, usize, Vec<u8>);
+
+fn read_dyn_bytes(args: &[u8], head_offset: usize, min_tail_offset: usize) -> Option<DynBytes> {
     let rel = read_usize_word(args, head_offset)?;
     if rel < min_tail_offset || !rel.is_multiple_of(32) {
         return None;
@@ -117,7 +121,24 @@ fn read_dyn_bytes(args: &[u8], head_offset: usize, min_tail_offset: usize) -> Op
     if args.get(data_end..padded_end)?.iter().any(|&b| b != 0) {
         return None;
     }
-    Some(args.get(data_start..data_end)?.to_vec())
+    Some((rel, padded_end, args.get(data_start..data_end)?.to_vec()))
+}
+
+/// The dynamic tails must tile the argument block exactly: back to back from
+/// the end of the head to the end of the calldata, with no gap, overlap or
+/// trailing word. Without this two offsets could alias one tail, or bytes no
+/// offset names could ride along, and one call would have many encodings.
+fn tails_cover_exact(head_len: usize, args_len: usize, spans: &[(usize, usize)]) -> bool {
+    let mut sorted = spans.to_vec();
+    sorted.sort_unstable_by_key(|&(start, _)| start);
+    let mut cursor = head_len;
+    for (start, end) in sorted {
+        if start != cursor || end < start {
+            return false;
+        }
+        cursor = end;
+    }
+    cursor == args_len
 }
 
 /// Decode Solidity calldata targeting `0x000000000000000000000000000000000000B001`.
@@ -134,8 +155,18 @@ pub fn decode_precompile_call(calldata: &[u8]) -> Option<ParsedPrecompileCall> {
             return None;
         }
         let target_ee = read_u8_word(args, 0)?;
-        let target = read_dyn_bytes(args, 32, HEAD_LEN)?;
-        let input = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        let (target_start, target_end, target) = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        if target.len() > budlum_uel_abi::types::MAX_IDENTITY_BYTES {
+            return None;
+        }
+        let (input_start, input_end, input) = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        if !tails_cover_exact(
+            HEAD_LEN,
+            args.len(),
+            &[(target_start, target_end), (input_start, input_end)],
+        ) {
+            return None;
+        }
         let value_attos = read_u128_word(args, 96)?;
         let gas_bgu = read_u64_word(args, 128)?;
         Some(ParsedPrecompileCall {
@@ -152,8 +183,18 @@ pub fn decode_precompile_call(calldata: &[u8]) -> Option<ParsedPrecompileCall> {
             return None;
         }
         let target_ee = read_u8_word(args, 0)?;
-        let target = read_dyn_bytes(args, 32, HEAD_LEN)?;
-        let input = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        let (target_start, target_end, target) = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        if target.len() > budlum_uel_abi::types::MAX_IDENTITY_BYTES {
+            return None;
+        }
+        let (input_start, input_end, input) = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        if !tails_cover_exact(
+            HEAD_LEN,
+            args.len(),
+            &[(target_start, target_end), (input_start, input_end)],
+        ) {
+            return None;
+        }
         let gas_bgu = read_u64_word(args, 96)?;
         Some(ParsedPrecompileCall {
             is_static_selector: true,
@@ -289,7 +330,10 @@ pub fn decode_uol_call(calldata: &[u8]) -> Option<DecodedUolCall> {
         }
         let mut class_id = [0u8; 32];
         class_id.copy_from_slice(read_word(args, 0)?);
-        let holder = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        let (holder_start, holder_end, holder) = read_dyn_bytes(args, 32, HEAD_LEN)?;
+        if !tails_cover_exact(HEAD_LEN, args.len(), &[(holder_start, holder_end)]) {
+            return None;
+        }
         return Some(DecodedUolCall::BalanceOf { class_id, holder });
     }
     if sel == uol_selector("holderOf(bytes32)") {
@@ -309,7 +353,10 @@ pub fn decode_uol_call(calldata: &[u8]) -> Option<DecodedUolCall> {
         class_id.copy_from_slice(read_word(args, 0)?);
         let mut asset_id = [0u8; 32];
         asset_id.copy_from_slice(read_word(args, 32)?);
-        let to = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        let (to_start, to_end, to) = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        if !tails_cover_exact(HEAD_LEN, args.len(), &[(to_start, to_end)]) {
+            return None;
+        }
         let amount = read_u128_word(args, 96)?;
         return Some(DecodedUolCall::Transfer {
             class_id,
@@ -327,8 +374,15 @@ pub fn decode_uol_call(calldata: &[u8]) -> Option<DecodedUolCall> {
         class_id.copy_from_slice(read_word(args, 0)?);
         let mut asset_id = [0u8; 32];
         asset_id.copy_from_slice(read_word(args, 32)?);
-        let taker = read_dyn_bytes(args, 64, HEAD_LEN)?;
-        let payment = read_dyn_bytes(args, 96, HEAD_LEN)?;
+        let (taker_start, taker_end, taker) = read_dyn_bytes(args, 64, HEAD_LEN)?;
+        let (payment_start, payment_end, payment) = read_dyn_bytes(args, 96, HEAD_LEN)?;
+        if !tails_cover_exact(
+            HEAD_LEN,
+            args.len(),
+            &[(taker_start, taker_end), (payment_start, payment_end)],
+        ) {
+            return None;
+        }
         let amount = read_u128_word(args, 128)?;
         let expiry = read_u64_word(args, 160)?;
         return Some(DecodedUolCall::Offer {
@@ -394,7 +448,7 @@ pub fn decode_uol_offer_bytes(raw: &[u8]) -> Option<UolOfferRecord> {
     let mut tl_arr = [0u8; 4];
     tl_arr.copy_from_slice(raw.get(108..112)?);
     let taker_len = usize::try_from(u32::from_le_bytes(tl_arr)).ok()?;
-    if taker_len > MAX_PRECOMPILE_BYTES {
+    if taker_len != 0 && taker_len != UOL_TAKER_LEN {
         return None;
     }
     let taker_end = 112usize.checked_add(taker_len)?;
@@ -425,6 +479,31 @@ pub fn decode_uol_offer_bytes(raw: &[u8]) -> Option<UolOfferRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_with_a_trailing_word_or_aliased_tails_is_refused() {
+        let honest = encode_universal_call_input(2, b"ab", b"cd", 0, 100);
+        assert!(decode_precompile_call(&honest).is_some());
+
+        let mut trailing = honest.clone();
+        trailing.extend_from_slice(&[0u8; 32]);
+        assert!(decode_precompile_call(&trailing).is_none());
+
+        // Both offsets name one tail: the target and the input alias.
+        let mut aliased = Vec::from(SEL_UNIVERSAL_CALL);
+        let mut head = vec![0u8; 160];
+        head[31] = 2;
+        head[56..64].copy_from_slice(&160u64.to_be_bytes());
+        head[88..96].copy_from_slice(&160u64.to_be_bytes());
+        head[152..160].copy_from_slice(&100u64.to_be_bytes());
+        aliased.extend_from_slice(&head);
+        let mut tail = vec![0u8; 64];
+        tail[31] = 2;
+        tail[32] = b'x';
+        tail[33] = b'y';
+        aliased.extend_from_slice(&tail);
+        assert!(decode_precompile_call(&aliased).is_none());
+    }
 
     #[test]
     fn evmee03_abi_rejects_head_tail_overlap_unaligned_dirty_padding_trailing_and_oversized_offer()

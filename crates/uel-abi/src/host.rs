@@ -103,7 +103,9 @@ pub trait HostApi: HostRead {
     ///
     /// A [`HostError`] if checkpoint state cannot be allocated.
     fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
-        Ok(0)
+        Err(HostError::Unsupported(
+            "this host keeps no rollback checkpoints".into(),
+        ))
     }
 
     /// Commits checkpoint `id`, folding its mutations into the enclosing frame.
@@ -112,7 +114,9 @@ pub trait HostApi: HostRead {
     ///
     /// A [`HostError`] if `id` is unknown or already closed.
     fn checkpoint_commit(&mut self, _id: u64) -> Result<(), HostError> {
-        Ok(())
+        Err(HostError::Unsupported(
+            "this host keeps no rollback checkpoints".into(),
+        ))
     }
 
     /// Rolls back checkpoint `id`, discarding writes, balance transfers, and
@@ -122,7 +126,9 @@ pub trait HostApi: HostRead {
     ///
     /// A [`HostError`] if `id` is unknown or already closed.
     fn checkpoint_rollback(&mut self, _id: u64) -> Result<(), HostError> {
-        Ok(())
+        Err(HostError::Unsupported(
+            "this host keeps no rollback checkpoints".into(),
+        ))
     }
 }
 

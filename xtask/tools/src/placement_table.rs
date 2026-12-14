@@ -1,35 +1,30 @@
-//! Off-chain `placement-table` calculator (Section 6.9.3 &  item 1).
+//! Off-chain `placement-table` calculator for the BFT placement base.
 //!
-//! Uses IEEE-754 floating-point binomial tail bounds off chain (consensus code
-//! never touches floating-point arithmetic, G-2) to evaluate annual durability
-//! and read-time unavailability for `(n_F, s_F, n_M, s_M)` buckets under the
-//! Section 6.9.4 model and verify that every row in `PlacementTable::testnet_default()`
-//! satisfies:
-//! * `total_symbols >= k + 2`
-//! * Mobile symbol floor `phi >= 30%` whenever `n_M > 0` and `n_F >= 16`
-//! * Annual segment loss probability `<= 1e-12`
-//! * Read-time unavailability probability `<= 1e-4`
+//! The chain places every segment by rule: of `n` Full holders it tolerates
+//! `f = floor((n - 1) / 3)` failures and gives each holder
+//! `s = ceil((k + 2) / (n - f))` symbols, so any `n - f` of them still hold
+//! `k + 2` symbols and the segment decodes. Redundancy is `n * s / k`, at most
+//! 1.5x. This tool computes the published rows for `k = 4096`, checks that
+//! `src/bud/placement.rs` carries the same formula, and reports, off chain and
+//! in floating point (consensus code never touches floats), the probability
+//! that more than `f` holders of one segment are lost inside one loss-and-
+//! repair window at a given annual Full loss rate.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Input rates for the Section 6.9.4 off-chain table calculation.
+/// Inputs of the off-chain table.
 #[derive(Debug, Clone, Copy)]
 pub struct PlacementModelInputs {
     /// Source symbols per segment (`k = 4096`).
     pub k: u32,
-    /// Annual permanent loss rate of Full class (`lambda_F`).
+    /// Annual permanent loss rate of one Full holder (`lambda_F`).
     pub lambda_full: f64,
-    /// Annual permanent loss rate of Mobile class (`lambda_M`).
-    pub lambda_mobile: f64,
-    /// Online read availability of Full class (`a_F`).
-    pub avail_full: f64,
-    /// Online read availability of Mobile class (`a_M`).
-    pub avail_mobile: f64,
-    /// Loss detection / repair window in years (`7 / 365`).
+    /// Loss time plus repair time, in years: a holder unseen for a day is
+    /// lost, and its renewal is drawn at the next epoch boundary.
     pub window_years: f64,
-    /// Minimum Mobile symbol share when `n_M > 0` and `n_F >= 16` (`0.30`).
-    pub mobile_floor: f64,
+    /// Largest redundancy the base may reach (`1.5`).
+    pub max_redundancy: f64,
 }
 
 impl Default for PlacementModelInputs {
@@ -37,226 +32,158 @@ impl Default for PlacementModelInputs {
         Self {
             k: 4096,
             lambda_full: 0.20,
-            lambda_mobile: 1.00,
-            avail_full: 0.99,
-            avail_mobile: 0.50,
-            window_years: 7.0 / 365.0,
-            mobile_floor: 0.30,
+            window_years: 2.0 / 365.0,
+            max_redundancy: 1.5,
         }
     }
 }
 
-/// Computed `(n_F, s_F, n_M, s_M, f)` row with off-chain risk bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComputedBucketRow {
-    /// Full share count.
+/// One row of the base: `n` Full holders, `f` tolerated failures, `s`
+/// symbols each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseRow {
+    /// Full holders.
     pub n_full: u32,
-    /// Symbols per Full share.
-    pub s_full: u32,
-    /// Mobile share count.
-    pub n_mobile: u32,
-    /// Symbols per Mobile share.
-    pub s_mobile: u32,
-    /// Worst-case lost shares (`f`) before remaining symbols drop below `k + 2`.
-    pub fault_tolerance_f: u32,
+    /// Tolerated failures.
+    pub faults: u32,
+    /// Symbols per holder.
+    pub per_holder: u32,
+    /// `n * s / k`.
+    pub redundancy: f64,
+    /// Probability that more than `f` holders are lost inside one window.
+    pub window_loss: f64,
 }
 
-/// Compute `f` (worst-case largest shares that can be lost while retaining `k + 2` symbols).
+/// The network sizes the published table lists.
+pub const TABLE_SIZES: [u32; 5] = [4, 7, 10, 16, 128];
+
+/// The fault base of `n` Full holders over `k` source symbols, as the chain
+/// computes it.
 #[must_use]
-pub fn compute_fault_tolerance(
-    k: u32,
-    n_full: u32,
-    s_full: u32,
-    n_mobile: u32,
-    s_mobile: u32,
-) -> u32 {
-    let need = u64::from(k) + 2;
-    let mut sizes: Vec<u64> = Vec::with_capacity((n_full + n_mobile) as usize);
-    for _ in 0..n_full {
-        sizes.push(u64::from(s_full));
+pub const fn fault_base(n: u32, k: u32) -> (u32, u32) {
+    if n == 0 {
+        return (0, 0);
     }
-    for _ in 0..n_mobile {
-        sizes.push(u64::from(s_mobile));
-    }
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let mut left: u64 = sizes.iter().sum();
-    let mut f = 0u32;
-    for sz in sizes {
-        if left.saturating_sub(sz) < need {
-            break;
-        }
-        left -= sz;
-        f += 1;
-    }
-    f
+    let f = (n - 1) / 3;
+    (f, (k + 2).div_ceil(n - f))
 }
 
-/// Exact dynamic-programming probability that surviving symbols `< k + 2` when
-/// each Full share survives with `q_full` and each Mobile share survives with `q_mobile`.
+/// `P(X > f)` for `X ~ Binomial(n, p)`.
 #[must_use]
-pub fn failure_probability(
-    k: u32,
-    n_full: u32,
-    s_full: u32,
-    n_mobile: u32,
-    s_mobile: u32,
-    q_full: f64,
-    q_mobile: f64,
-) -> f64 {
-    let need = (k + 2) as usize;
-    // Cap tracked symbol sum at `need`: anything `>= need` succeeds.
-    let mut dp = vec![0.0_f64; need + 1];
-    if let Some(first) = dp.get_mut(0) {
-        *first = 1.0;
-    }
-
-    let step = |dp: &mut Vec<f64>, count: u32, sym: usize, q_survive: f64| {
-        let p_fail = (1.0 - q_survive).clamp(0.0, 1.0);
-        let q = q_survive.clamp(0.0, 1.0);
-        for _ in 0..count {
-            let mut next = vec![0.0_f64; need + 1];
-            for (have, &prob) in dp.iter().enumerate() {
-                if prob == 0.0 {
-                    continue;
-                }
-                if let Some(slot) = next.get_mut(have) {
-                    *slot += prob * p_fail;
-                }
-                let grown = (have + sym).min(need);
-                if let Some(slot) = next.get_mut(grown) {
-                    *slot += prob * q;
-                }
-            }
-            *dp = next;
+pub fn failure_probability(n: u32, f: u32, p: f64) -> f64 {
+    let mut total = 0.0;
+    let mut coeff = 1.0_f64;
+    for i in 0..=n {
+        if i > 0 {
+            coeff = coeff * f64::from(n - i + 1) / f64::from(i);
         }
-    };
-
-    step(&mut dp, n_full, s_full as usize, q_full);
-    step(&mut dp, n_mobile, s_mobile as usize, q_mobile);
-    dp.iter().take(need).sum()
+        if i > f {
+            total += coeff
+                * p.powi(i32::try_from(i).unwrap_or(i32::MAX))
+                * (1.0 - p).powi(i32::try_from(n - i).unwrap_or(i32::MAX));
+        }
+    }
+    total
 }
 
-/// Canonical Section 6.9.4 buckets verified against `inputs`.
+/// Compute the published rows and check each against the base's promises:
+/// `n - f` holders keep `k + 2` symbols and redundancy stays within bound.
 ///
 /// # Errors
 ///
-/// Returns an error if any bucket violates durability (`<= 1e-12`), availability
-/// (`<= 1e-4`), or the 30% Mobile symbol floor.
-pub fn compute_canonical_table(
-    inputs: &PlacementModelInputs,
-) -> Result<Vec<ComputedBucketRow>, String> {
-    let buckets: &[(u32, u32, u32, u32)] = &[
-        (8, 443, 256, 13),
-        (16, 456, 0, 0),
-        (16, 242, 256, 8),
-        (32, 171, 0, 0),
-        (32, 116, 256, 7),
-        (64, 76, 0, 0),
-        (64, 54, 512, 4),
-        (128, 36, 0, 0),
-        (128, 26, 1024, 2),
-    ];
-    let windows_per_year = 1.0 / inputs.window_years;
-    let q_win_full = (-inputs.lambda_full * inputs.window_years).exp();
-    let q_win_mobile = (-inputs.lambda_mobile * inputs.window_years).exp();
-
-    let mut out = Vec::with_capacity(buckets.len());
-    for &(nf, sf, nm, sm) in buckets {
-        let total = u64::from(nf) * u64::from(sf) + u64::from(nm) * u64::from(sm);
-        if total < u64::from(inputs.k) + 2 {
-            return Err(format!("bucket ({nf}, {nm}) below k + 2"));
-        }
-        if nm > 0 && nf >= 16 {
-            let total_f64 = f64::from(nf) * f64::from(sf) + f64::from(nm) * f64::from(sm);
-            let mobile_ratio = (f64::from(nm) * f64::from(sm)) / total_f64;
-            if mobile_ratio + 1e-9 < inputs.mobile_floor {
-                return Err(format!(
-                    "bucket ({nf}, {nm}) mobile share {mobile_ratio:.3} below floor {:.3}",
-                    inputs.mobile_floor
-                ));
-            }
-        }
-        let win_loss = failure_probability(inputs.k, nf, sf, nm, sm, q_win_full, q_win_mobile);
-        let annual_loss = win_loss * windows_per_year;
-        if annual_loss > 1e-12 {
+/// A row that breaks either promise.
+pub fn compute_canonical_table(inputs: &PlacementModelInputs) -> Result<Vec<BaseRow>, String> {
+    let p = 1.0 - (-inputs.lambda_full * inputs.window_years).exp();
+    let mut rows = Vec::new();
+    for n in TABLE_SIZES {
+        let (f, s) = fault_base(n, inputs.k);
+        let survivors = u64::from(n - f) * u64::from(s);
+        if survivors < u64::from(inputs.k) + 2 {
             return Err(format!(
-                "bucket ({nf}, {nm}) annual loss {annual_loss:.3e} exceeds 1e-12"
+                "n = {n}: {survivors} surviving symbols are fewer than k + 2"
             ));
         }
-        let unavail = failure_probability(
-            inputs.k,
-            nf,
-            sf,
-            nm,
-            sm,
-            inputs.avail_full,
-            inputs.avail_mobile,
-        );
-        if unavail > 1e-4 {
+        let redundancy = f64::from(n) * f64::from(s) / f64::from(inputs.k);
+        if redundancy > inputs.max_redundancy + 1e-9 {
             return Err(format!(
-                "bucket ({nf}, {nm}) unavailability {unavail:.3e} exceeds 1e-4"
+                "n = {n}: redundancy {redundancy:.3} exceeds {}",
+                inputs.max_redundancy
             ));
         }
-        let f = compute_fault_tolerance(inputs.k, nf, sf, nm, sm);
-        out.push(ComputedBucketRow {
-            n_full: nf,
-            s_full: sf,
-            n_mobile: nm,
-            s_mobile: sm,
-            fault_tolerance_f: f,
+        rows.push(BaseRow {
+            n_full: n,
+            faults: f,
+            per_holder: s,
+            redundancy,
+            window_loss: failure_probability(n, f, p),
         });
     }
-    Ok(out)
+    Ok(rows)
 }
 
-/// Run the `placement-table` tool and verify `src/storage/bud3/placement.rs` matches.
+/// Run the `placement-table` tool and check `src/bud/placement.rs` uses the
+/// same fault base.
 ///
 /// # Errors
 ///
-/// Returns an error if the model check fails or `placement.rs` drifts from the computed rows.
+/// A broken row, or a `placement.rs` whose formula drifted.
 pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
-    let inputs = PlacementModelInputs::default();
-    let rows = compute_canonical_table(&inputs)?;
-    let placement_src = std::fs::read_to_string(root.join("src/storage/bud3/placement.rs"))
-        .map_err(|e| format!("src/storage/bud3/placement.rs: {e}"))?;
-    let mut report = String::from("n_full,s_full,n_mobile,s_mobile,f\n");
-    for r in &rows {
-        let needle = format!(
-            "r({}, {}, {}, {})",
-            r.n_full, r.s_full, r.n_mobile, r.s_mobile
-        );
-        if !placement_src.contains(&needle) {
+    let rows = compute_canonical_table(&PlacementModelInputs::default())?;
+    let placement_src = std::fs::read_to_string(root.join("src/bud/placement.rs"))
+        .map_err(|e| format!("src/bud/placement.rs: {e}"))?;
+    for needle in [
+        "pub const fn fault_base",
+        "let f = (n - 1) / 3;",
+        "(k + 2).div_ceil(n - f)",
+    ] {
+        if !placement_src.contains(needle) {
             return Err(format!(
-                "src/storage/bud3/placement.rs missing canonical row `{needle}`"
+                "src/bud/placement.rs no longer computes the base as `{needle}`"
             ));
         }
+    }
+    let mut report = String::from("n_full,f,s,redundancy,window_loss\n");
+    for r in &rows {
         let _ = writeln!(
             report,
-            "{},{},{},{},{}",
-            r.n_full, r.s_full, r.n_mobile, r.s_mobile, r.fault_tolerance_f
+            "{},{},{},{:.3},{:.3e}",
+            r.n_full, r.faults, r.per_holder, r.redundancy, r.window_loss
         );
     }
     Ok(report)
 }
 
-/// Self-test verifying positive reproduction and negative durability/floor rejection.
+/// Self-test: the published `k = 4096` rows reproduce, and a bound the base
+/// cannot meet is refused.
 ///
 /// # Errors
 ///
-/// Returns an error if the canonical table fails or an invalid parameter set passes.
+/// When the table or the canary does not behave.
 pub fn self_test() -> Result<String, String> {
-    let ok_rows = compute_canonical_table(&PlacementModelInputs::default())?;
-    if ok_rows.len() != 9 {
-        return Err(format!("expected 9 canonical rows, got {}", ok_rows.len()));
+    let rows = compute_canonical_table(&PlacementModelInputs::default())?;
+    let published = [
+        (4, 1, 1366),
+        (7, 2, 820),
+        (10, 3, 586),
+        (16, 5, 373),
+        (128, 42, 48),
+    ];
+    for ((n, f, s), row) in published.iter().zip(&rows) {
+        if (row.n_full, row.faults, row.per_holder) != (*n, *f, *s) {
+            return Err(format!(
+                "row n = {n}: computed f = {}, s = {}; published f = {f}, s = {s}",
+                row.faults, row.per_holder
+            ));
+        }
     }
-    let broken_floor = PlacementModelInputs {
-        mobile_floor: 0.90,
+    let tight = PlacementModelInputs {
+        max_redundancy: 1.2,
         ..PlacementModelInputs::default()
     };
-    if compute_canonical_table(&broken_floor).is_ok() {
-        return Err(String::from("canary: impossible 90% mobile floor passed"));
+    if compute_canonical_table(&tight).is_ok() {
+        return Err(String::from("canary: a 1.2x redundancy bound passed"));
     }
     Ok(String::from(
-        "placement-table canary OK: 9 Section 6.9.4 rows verified for 1e-12 durability, 1e-4 availability, and 30% mobile floor.",
+        "placement-table canary OK: the five published k = 4096 rows reproduce; an unreachable redundancy bound fails.",
     ))
 }

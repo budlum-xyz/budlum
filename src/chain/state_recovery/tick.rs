@@ -11,15 +11,15 @@
 //!
 //! - `Medusa` is the latest finalized checkpoint. The node's own block hash
 //!   at that height is the commitment it holds; the canonical commitment is
-//!   the checkpoint hash of a certificate whose ML-DSA-65 QC was verified.
-//! - `Ephyra` is the latest verified Anchor V2 at or below it. The node holds
+//!   the checkpoint hash of a certificate whose disabled signature profile QC was verified.
+//! - `Ephyra` is the latest verified LDF certificate at or below it. The node holds
 //!   the aggregate root it recomputes from its own header archive.
-//! - `Polyp` is the latest Root Seal. The commitment is the seal digest.
+//! - `Polyp` is the latest deep lock. The commitment is the deep lock digest.
 //!
 //! A checkpoint whose canonical commitment carries no seal that anchors its
 //! stage and height with a post-quantum family counts as having no canonical
 //! commitment at all: a BLS-only certificate, an unsigned snapshot or an
-//! unverified anchor is never a source, and the verdict becomes an alarm.
+//! unverified certificate is never a source, and the verdict becomes an alarm.
 //!
 //! # Where the cost estimates come from
 //!
@@ -69,9 +69,9 @@ pub struct CheckpointView {
     /// Height of the latest finalized checkpoint. Zero means nothing is
     /// finalized yet.
     pub live: u64,
-    /// Height of the latest verified anchor at or below `live` (Ephyra).
+    /// Height of the latest verified LDF certificate at or below `live` (Ephyra).
     pub previous: Option<u64>,
-    /// Height of the latest Root Seal (Polyp).
+    /// Height of the latest deep lock (Polyp).
     pub polyp: Option<u64>,
     /// Every checkpoint the node fetched for this tick: at least `live`,
     /// `previous`, `polyp` and [`StateRecoveryTick::held_stage`] at
@@ -81,9 +81,17 @@ pub struct CheckpointView {
 
 impl CheckpointView {
     fn at(&self, stage: Stage, height: u64) -> Option<&Checkpoint> {
-        self.checkpoints
+        let mut matches = self
+            .checkpoints
             .iter()
-            .find(|c| c.stage == stage && c.height == height)
+            .filter(|c| c.stage == stage && c.height == height);
+        let first = matches.next()?;
+        // Fail closed when multiple entries exist for the same `(stage, height)`
+        // with differing contents rather than letting vector order decide.
+        if matches.any(|other| other != first) {
+            return None;
+        }
+        Some(first)
     }
 
     /// The canonical commitment, only when a post-quantum seal of this stage
@@ -198,12 +206,24 @@ impl StateRecoveryTick {
         let canonical = |stage: Stage, height: u64| view.canonical(stage, height);
         let stage_height = |stage: Stage| view.stage_height(stage);
 
+        let mut live_missing = false;
         if self.ledger.stage == Stage::Medusa {
             // The adult stage follows the live checkpoint. A missing block
-            // holds no commitment, so it cannot match the certificate.
+            // holds no commitment, so it cannot match the certificate even if
+            // the canonical commitment happens to be all-zero.
             let live = view.at(Stage::Medusa, view.live).and_then(|c| c.local);
             self.ledger.height = view.live;
-            self.ledger.commitment = live.unwrap_or_default();
+            if let Some(commitment) = live {
+                self.ledger.commitment = commitment;
+            } else {
+                live_missing = true;
+                let expected = view.canonical(Stage::Medusa, view.live);
+                self.ledger.commitment = if expected == Some([0u8; 32]) {
+                    [0xFF; 32]
+                } else {
+                    [0u8; 32]
+                };
+            }
         } else if let Some(next) = self.ledger.stage.later() {
             // A reverted stage grows back one stage at a time, and only when
             // the node's own block at that checkpoint is canonical.
@@ -226,10 +246,19 @@ impl StateRecoveryTick {
         }
 
         let repair_cost = self.ledger.height;
-        let regrowth_cost = self
+        // Price re-growth against the actual post-quantum sealed target stage
+        // rather than raw `view.previous`/`view.polyp` heights, so an unsealed
+        // or revoked anchor cannot underprice a deep Polyp reversion.
+        let regrowth_anchor = self
             .ledger
             .height
-            .saturating_sub(view.previous.or(view.polyp).unwrap_or(0));
+            .checked_sub(1)
+            .and_then(|damaged_below| self.ledger.cheapest_target(damaged_below, &stage_height))
+            .and_then(&stage_height)
+            .or_else(|| view.stage_height(Stage::Ephyra))
+            .or_else(|| view.stage_height(Stage::Polyp))
+            .unwrap_or(0);
+        let regrowth_cost = self.ledger.height.saturating_sub(regrowth_anchor);
         let verdict = assess(
             &self.ledger,
             &self.policy,
@@ -254,11 +283,13 @@ impl StateRecoveryTick {
             _ => true,
         };
         match verdict {
-            HealthVerdict::Healthy if reverted && live_diverged => TickOutcome::Repair {
-                stress: Stress::Divergence,
-                repair_cost,
-                regrowth_cost,
-            },
+            HealthVerdict::Healthy if live_missing || (reverted && live_diverged) => {
+                TickOutcome::Repair {
+                    stress: Stress::Divergence,
+                    repair_cost,
+                    regrowth_cost,
+                }
+            }
             HealthVerdict::Healthy => TickOutcome::Healthy,
             HealthVerdict::RepairRecommended {
                 stress,
@@ -293,10 +324,11 @@ impl StateRecoveryTick {
     }
 }
 
-/// Decodes a 32-byte hex hash. Anything else holds no commitment.
+/// Decodes a 32-byte hex hash. Anything else holds no commitment. Test
+/// fixture for the recovery scenarios.
+#[cfg(test)]
 #[must_use]
-/// WIRING: unwired - production has no caller in this tree; tests pin the behaviour and the caller lands with the code that ships the path.
-pub fn hash32(hex_str: &str) -> Option<[u8; 32]> {
+pub(crate) fn hash32(hex_str: &str) -> Option<[u8; 32]> {
     hex::decode(hex_str).ok()?.try_into().ok()
 }
 
@@ -354,6 +386,36 @@ mod tests {
     fn nothing_finalized_is_idle() {
         let mut tick = StateRecoveryTick::default();
         assert_eq!(tick.observe(&CheckpointView::default()), TickOutcome::Idle);
+    }
+
+    #[test]
+    fn two_different_checkpoints_at_one_stage_and_height_are_no_answer() {
+        let mut twin = honest_at(Stage::Ephyra, 200);
+        twin.canonical = Some([0xAB; 32]);
+        let mut v = view(honest(300));
+        v.checkpoints.push(twin);
+        assert_eq!(v.canonical(Stage::Ephyra, 200), None, "order must not pick");
+        // An identical duplicate is the same answer.
+        let mut same = view(honest(300));
+        same.checkpoints.push(honest_at(Stage::Ephyra, 200));
+        assert_eq!(same.canonical(Stage::Ephyra, 200), Some(hash_of(200)));
+    }
+
+    #[test]
+    fn a_missing_live_block_never_matches_even_an_all_zero_commitment() {
+        let mut tick = StateRecoveryTick::default();
+        let missing = Checkpoint {
+            local: None,
+            canonical: Some([0u8; 32]),
+            ..honest(300)
+        };
+        let outcome = tick.observe(&view(missing));
+        assert_ne!(
+            outcome,
+            TickOutcome::Healthy,
+            "a missing block is not healthy"
+        );
+        assert!(outcome.opens_sync() || matches!(outcome, TickOutcome::Alarm { .. }));
     }
 
     #[test]
@@ -488,7 +550,7 @@ mod tests {
         let mut tick = StateRecoveryTick::default();
         let live = Checkpoint {
             seal: Some(SealId::new(
-                SealKind::FinalityQc,
+                SealKind::FinalityCheckpoint,
                 2000,
                 &[SchemeId::BLS12381_MINSIG],
             )),
@@ -527,13 +589,13 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_anchor_target_is_refused() {
+    fn a_forged_certificate_target_is_refused() {
         // The live checkpoint diverged, so the tick wants to revert to the
-        // Ephyra anchor. That anchor's seal names another height: it does not
+        // Ephyra certificate. That certificate's seal names another height: it does not
         // anchor this stage and height, so the target has no canonical source
         // and the ledger never moves.
         let mut tick = StateRecoveryTick::default();
-        let forged_anchor = Checkpoint {
+        let forged_certificate = Checkpoint {
             seal: Some(test_seal(Stage::Ephyra, 1)),
             ..honest_at(Stage::Ephyra, 1900)
         };
@@ -541,24 +603,25 @@ mod tests {
             live: 2000,
             previous: Some(1900),
             polyp: None,
-            checkpoints: vec![diverged(2000), forged_anchor],
+            checkpoints: vec![diverged(2000), forged_certificate],
         };
         let outcome = tick.observe(&view);
         assert!(
             !matches!(outcome, TickOutcome::Reverted(_)),
-            "a forged anchor must not be a reversion target, got {outcome:?}"
+            "a forged certificate must not be a reversion target, got {outcome:?}"
         );
         assert_eq!(tick.ledger.stage, Stage::Medusa);
         assert!(tick.ledger.reversion_events.is_empty());
     }
 
     #[test]
-    fn a_dead_anchor_seal_makes_the_tick_descend_to_the_root_seal() {
-        // Damage that the Ephyra anchor would normally clear. A lattice break
-        // took the anchor's family away, so the observation carries no seal for
-        // it and the tick reverts two stages, to the root seal.
+    fn a_dead_certificate_seal_makes_the_tick_descend_to_the_deep_lock() {
+        // Damage that the Ephyra certificate would normally clear. A break of
+        // both lane hash families took the certificate away, so the observation
+        // carries no seal for it and the tick reverts two stages, to the deep
+        // lock.
         let mut tick = StateRecoveryTick::default();
-        let dead_anchor = Checkpoint {
+        let dead_certificate = Checkpoint {
             canonical: None,
             seal: None,
             ..honest_at(Stage::Ephyra, 1900)
@@ -567,7 +630,11 @@ mod tests {
             live: 2000,
             previous: Some(1900),
             polyp: Some(1800),
-            checkpoints: vec![diverged(2000), dead_anchor, honest_at(Stage::Polyp, 1800)],
+            checkpoints: vec![
+                diverged(2000),
+                dead_certificate,
+                honest_at(Stage::Polyp, 1800),
+            ],
         };
         // The Polyp snapshot is two stages down: the default policy allows two
         // stages per event.
@@ -576,14 +643,14 @@ mod tests {
                 assert_eq!(reversion.to, Stage::Polyp);
                 assert_eq!(reversion.height_after, 1800);
             }
-            other => panic!("expected the descent to the root seal, got {other:?}"),
+            other => panic!("expected the descent to the deep lock, got {other:?}"),
         }
     }
 
     #[test]
-    fn the_root_seal_is_the_polyp_target_of_a_full_reversion() {
+    fn the_deep_lock_is_the_polyp_target_of_a_full_reversion() {
         let mut tick = StateRecoveryTick::default();
-        // No anchor is held, so only the Polyp seal can clear the damage.
+        // No certificate is held, so only the Polyp seal can clear the damage.
         let view = CheckpointView {
             live: 2000,
             previous: None,
@@ -595,7 +662,7 @@ mod tests {
                 assert_eq!(reversion.to, Stage::Polyp);
                 assert_eq!(reversion.height_after, 1900);
             }
-            other => panic!("expected a reversion to the root seal, got {other:?}"),
+            other => panic!("expected a reversion to the deep lock, got {other:?}"),
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::core::address::Address;
 use serde::{Deserialize, Serialize};
 
-/// Budlum budlumxyz - Unified Ecosystem Interface for dApp Registration.
+/// Budlum app registry - Unified Ecosystem Interface for dApp Registration.
 /// Every blockchain application can register here to be visible to Budlum users.
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub struct AppRecord {
     pub developer: Address, // Owner of the app record
     pub category: AppCategory,
     pub website_url: String, // Can point to a .bud BNS name
-    pub manifest_id: Option<crate::storage::content_id::ContentId>, // B.U.D. link for the app frontend
+    pub manifest_id: Option<crate::bud::ContentId>, // B.U.D. link for the app frontend
     pub registered_at_epoch: u64,
     /// Developer self-attestation only (ownership proof). NOT third-party audit.
     pub developer_attested: bool,
@@ -30,19 +30,19 @@ pub struct AppRecord {
 }
 
 impl AppRecord {
-    /// Convert the optional frontend content digest and object commitment into a B.U.D. 3.0 [`ContentRef`](crate::storage::bud3::ContentRef).
-    /// exposed for app registry frontend resolution over `Bud3ContentGateway`.
+    /// Convert the optional frontend content digest and object commitment into a B.U.D. [`ContentRef`](crate::bud::ContentRef).
+    /// exposed for app registry frontend resolution over `BudContentGateway`.
     #[must_use]
-    pub fn bud3_content_ref(
+    pub fn bud_content_ref(
         &self,
         object_commitment: [u8; 32],
         content_len: u64,
-    ) -> Option<crate::storage::bud3::ContentRef> {
+    ) -> Option<crate::bud::ContentRef> {
         let cid = self.manifest_id?;
-        crate::storage::bud3::ContentRef::new(
-            crate::storage::bud3::ContentId {
-                kind: crate::storage::bud3::content_id::ContentIdKind::Public,
-                digest: cid.0,
+        crate::bud::ContentRef::new(
+            crate::bud::ContentId {
+                kind: crate::bud::content_id::ContentIdKind::Public,
+                digest: cid.digest,
                 len: content_len,
             },
             object_commitment,

@@ -80,8 +80,8 @@ fn the_mandatory_alert_rules_exist_and_have_metrics() {
     for mandatory in [
         "budlum_finality_stalled",
         "budlum_finality_lag_checkpoints",
-        "budlum_bud3_segments_at_risk",
-        "budlum_bud3_repair_backlog",
+        "budlum_bud_segments_at_risk",
+        "budlum_bud_repair_backlog",
         "budlum_relay_reservations",
         "budlum_state_root_mismatch_total",
         "budlum_rpc_rate_limited_total",
@@ -136,8 +136,8 @@ fn the_dashboard_queries_series_the_node_exports() {
     for mandatory in [
         "budlum_finality_stalled",
         "budlum_finality_lag_checkpoints",
-        "budlum_bud3_segments_at_risk",
-        "budlum_bud3_repair_backlog",
+        "budlum_bud_segments_at_risk",
+        "budlum_bud_repair_backlog",
         "budlum_relay_reservations",
         "budlum_state_root_mismatch_total",
         "budlum_rpc_rate_limited_total",

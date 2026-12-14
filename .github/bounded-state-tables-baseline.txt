@@ -1,0 +1,18 @@
+# Bounded state tables with no owner share and no deposit, on purpose.
+# One line per file: `path  reason`. The gate fails a file outside this list,
+# fails a line whose file no longer looks like an unshared table, and fails a
+# line without a reason. The list only shrinks.
+src/ai/verification_layer.rs  node-local pool of guest-execution inference assumptions; it refuses inserts at the ceiling and is not part of the state root
+src/chain/state_recovery/mempool.rs  node-local stash of a recovering node, never part of the state root
+src/cross_domain/evm/mpt.rs  per-proof node and depth bounds on a Merkle-Patricia proof, not a table rows accumulate in
+src/cross_domain/external/avalanche_warp.rs  per-certificate validator-set bound with duplicate-key sets, not a table rows accumulate in
+src/cross_domain/external/ouroboros_mithril.rs  per-certificate signer bound with a duplicate-epoch set, not a table rows accumulate in
+src/cross_domain/external/sentry.rs  protocol-written observation ring over registered domains; nobody opens a row with a transaction
+src/domain/pq_canonical.rs  per-proof entry bound on one canonical finality encoding
+src/execution/budzero_ee/mod.rs  per-contract code size bound on one deployment, not a table rows accumulate in
+src/explorer_evidence/mod.rs  off-chain explorer evidence atlas, not consensus state
+src/light_client/mod.rs  client-side header chain bound, not consensus state
+src/prover/mod.rs  off-chain prover program and claim bounds, not consensus state
+src/registry/poa_onboarding.rs  audit log inside an isolated permissioned PoA island; the permissionless core never reads it
+src/registry/presence.rs  gossip inbox of BLS-verified signals keyed by (validator, window): one row per registered validator per window, oldest window evicted first, never part of the state root
+src/settlement/shared_security.rs  rows are keyed by bonded validator identity and spent allocation messages (replay protection), not opened freely

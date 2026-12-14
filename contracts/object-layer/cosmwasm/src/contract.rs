@@ -1,7 +1,8 @@
 //! Budlum settlement endpoint, CosmWasm family.
 //!
 //! Custody and home calls are closed until departure and escape can return
-//! assets. Only finalized checkpoint tracking remains available. Instantiated
+//! assets. Only finalized checkpoint tracking remains available, through
+//! the `wasm-ldf` verifier (`verifier.rs`). Instantiated
 //! with no migrate admin:
 //! no admin, no upgrade, no pause.
 //!
@@ -38,8 +39,9 @@ const HOME_NONCE: Map<&str, u64> = Map::new("home_nonce");
 #[cw_serde]
 #[derive(Default)]
 pub struct InstantiateMsg {
-    /// Optional pinned finality committee bound once at instantiation.
-    pub committee: Option<verifier::CommitteeConfig>,
+    /// The lane set roots `bud_getLdfTrust` answers, confirmed out of band
+    /// and bound once. Without them every checkpoint is refused.
+    pub trust: Option<verifier::LdfTrustMsg>,
 }
 
 #[cw_serde]
@@ -53,16 +55,11 @@ pub enum ExecuteMsg {
     HomeCall {
         calls: Binary,
     },
-    /// Permissionlessly rotate the finality committee via a `> 2/3` handoff certificate.
-    RotateCommittee {
-        handoff: verifier::CommitteeHandoffProof,
-    },
-    /// Verify and record a finalized Budlum checkpoint via signature-format proof.
-    RecordCheckpoint {
-        height: u64,
-        state_root: [u8; 32],
-        header_hash: [u8; 32],
-        proof: verifier::SignedFinalityProof,
+    /// Verify and record a Budlum checkpoint: `proof` is the JSON of the
+    /// node's `bud_getLdfExportProof` answer for the `wasm-ldf` profile.
+    /// Anyone may submit; a rotation it carries moves the trusted sets.
+    SubmitCheckpoint {
+        proof: Binary,
     },
     AcceptHeader {
         height: u64,
@@ -84,11 +81,21 @@ pub struct ArriveMsg {
 
 #[cw_serde]
 pub enum QueryMsg {
-    HeightFinal { height: u64 },
-    RootAtHeight { height: u64 },
+    HeightFinal {
+        height: u64,
+    },
+    RootAtHeight {
+        height: u64,
+    },
     LatestFinalHeight {},
-    FinalityModeAtHeight { height: u64 },
+    FinalityModeAtHeight {
+        height: u64,
+    },
     AcceptedProofFormat {},
+    /// The pull profile: `"wasm-ldf"`.
+    Profile {},
+    /// The trusted lane set roots and the height they were committed at.
+    TrustedSets {},
 }
 
 #[entry_point]
@@ -103,8 +110,8 @@ pub fn instantiate(
     }
     LAST_ACCEPTED_HEIGHT.save(deps.storage, &0)?;
     LAST_ACCEPTED_AT.save(deps.storage, &env.block.time.seconds())?;
-    if let Some(committee) = msg.committee.as_ref() {
-        verifier::initialize_committee(deps.storage, committee)?;
+    if let Some(trust) = msg.trust.as_ref() {
+        verifier::initialize_trust(deps.storage, trust)?;
     }
     Ok(Response::new())
 }
@@ -125,6 +132,8 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&verifier::finality_mode_at_height(deps.storage, height))
         }
         QueryMsg::AcceptedProofFormat {} => to_json_binary(&verifier::accepted_proof_format()),
+        QueryMsg::Profile {} => to_json_binary(&verifier::PROFILE),
+        QueryMsg::TrustedSets {} => to_json_binary(&verifier::trusted_sets(deps.storage)),
     }
 }
 
@@ -227,28 +236,11 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                     .add_attribute("calls", hex::encode(calls.as_slice())),
             ))
         }
-        ExecuteMsg::RotateCommittee { handoff } => {
-            let new_epoch = verifier::rotate_committee(deps.storage, deps.api, &handoff)?;
+        ExecuteMsg::SubmitCheckpoint { proof } => {
+            let height = verifier::submit(deps.storage, deps.api, proof.as_slice())?;
             Ok(Response::new()
-                .add_attribute("action", "rotate_committee")
-                .add_attribute("epoch", new_epoch.to_string()))
-        }
-        ExecuteMsg::RecordCheckpoint {
-            height,
-            state_root,
-            header_hash,
-            proof,
-        } => {
-            verifier::record(
-                deps.storage,
-                deps.api,
-                height,
-                state_root,
-                header_hash,
-                &proof,
-            )?;
-            Ok(Response::new()
-                .add_attribute("action", "record_checkpoint")
+                .add_attribute("action", "submit_checkpoint")
+                .add_attribute("profile", verifier::PROFILE)
                 .add_attribute("height", height.to_string()))
         }
         ExecuteMsg::AcceptHeader { height } => {

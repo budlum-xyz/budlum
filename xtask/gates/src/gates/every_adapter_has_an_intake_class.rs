@@ -2,27 +2,26 @@
 //!
 //! # The failure this gate closes
 //!
-//! Measured 2026-11-27 on `src/cross_domain/external`, production code only
-//! (`#[cfg(test)]` stripped, and a `pub use` in `mod.rs` not counted - the
-//! sibling gate [`super::no_idle_code`] already states why: a re-export is an
-//! import, not a use). Thirty-two `pub struct *Adapter*`, and three different
-//! fates:
+//! Measured on the source tree, production code only (`#[cfg(test)]` stripped,
+//! and a `pub use` in `mod.rs` not counted - the sibling gate
+//! [`super::no_idle_code`] already states why: a re-export is an import, not a
+//! use). Twenty-nine `pub struct *Adapter*` remain in three fates:
 //!
 //! | class | count | what it means |
 //! |---|---|---|
 //! | named by `intake.rs` | 21 | a verified finality proof can reach a global header |
-//! | named only by `economic_guard.rs` | **8** | the family is verified and tested, and its finality cannot be recorded |
-//! | named by neither | 3 | not wired at all |
+//! | named only by `economic_guard.rs` | **7** | the family is verified and tested, and its finality cannot be recorded |
+//! | named by neither | 1 | not wired at all |
 //!
-//! The three in the last row each carry `WIRING: unwired - ... awaits
+//! The remaining adapter in the last row carries `WIRING: unwired - ... awaits
 //! AdapterSpec` in their own module header. They are declared debt, and the
 //! `unwired declarations` ratchet shrinks them.
 //!
-//! The eight in the middle row carry nothing. They are not dead code - they
-//! have tests and they pass the `selftest::admit` probes - but eight consensus
-//! families (Algorand state proofs, merged-mining `AuxPoW`, based
-//! preconfirmation, restaking AVS, Simplex BFT, Stellar SCP, Mina recursion,
-//! TON Catchain) can be *verified* and cannot be *recorded*. For a layer whose
+//! The seven in the middle row carry nothing. They are not dead code - they
+//! have tests and they pass the `selftest::admit` probes - but seven consensus
+//! families (merged-mining `AuxPoW`, based preconfirmation, restaking AVS,
+//! Simplex BFT, Stellar SCP, Mina recursion, TON Catchain) can be *verified*
+//! and cannot be *recorded*. For a layer whose
 //! whole claim is "we fold every family's finality into one header", that is
 //! the claim being half true in a way nothing in the tree reports.
 //!
@@ -39,7 +38,7 @@
 //!
 //! An adapter in none of them fails by name. The point is not to force any
 //! particular wiring: it is that the answer to "can this family's finality
-//! reach a global header" is written down for all thirty-two, so the count of
+//! reach a global header" is written down for all twenty-nine, so the count of
 //! families Budlum settles is a number anyone can read off the tree instead of
 //! a claim.
 //!
@@ -60,6 +59,10 @@ pub const ECONOMIC_ONLY: &str = "INTAKE: economic-guard-only";
 
 /// The declaration the already-recorded unwired adapters carry.
 pub const UNWIRED: &str = "WIRING: unwired";
+
+/// A family the feature matrix keeps closed: its module header says so and
+/// intake refuses it. Accepted exactly like an unwired declaration.
+pub const CLOSED: &str = "WIRING: closed";
 
 /// Files that define adapters but are infrastructure, not a domain family.
 const NOT_A_FAMILY: &[&str] = &["spec.rs", "registry.rs", "intake.rs", "mod.rs"];
@@ -156,7 +159,7 @@ pub fn classify(sources: &[(String, String)]) -> Vec<Adapter> {
         for name in adapter_structs(src) {
             let class = if names(&intake, &name) {
                 Class::Intake
-            } else if header.contains(UNWIRED) {
+            } else if header.contains(UNWIRED) || header.contains(CLOSED) {
                 Class::Unwired
             } else if header.contains(ECONOMIC_ONLY) {
                 Class::EconomicGuardOnly
@@ -193,7 +196,7 @@ pub fn findings(sources: &[(String, String)]) -> Vec<Finding> {
                 at: format!("{} `{}`", a.file, a.name),
                 why: format!(
                     "`{INTAKE_FILE}` does not name it and its module header declares neither \
-                     `{UNWIRED}` nor `{ECONOMIC_ONLY} - <reason>`. Say which: a family whose \
+                     `{CLOSED} - <reason>` nor `{ECONOMIC_ONLY} - <reason>`. Say which: a family whose \
                      finality cannot reach a global header is a fact about the settlement \
                      layer, not a detail of one file."
                 ),
@@ -298,7 +301,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     let count = |c: Class| adapters.iter().filter(|a| a.class == c).count();
     Ok(format!(
         "every-adapter-has-an-intake-class OK: {} adapter(s) - {} named by {INTAKE_FILE}, {} \
-         declaring `{UNWIRED}`, {} declaring `{ECONOMIC_ONLY}`, 0 silent",
+         declaring `{CLOSED}`, {} declaring `{ECONOMIC_ONLY}`, 0 silent",
         adapters.len(),
         count(Class::Intake),
         count(Class::Unwired),
@@ -344,15 +347,27 @@ pub fn self_test() -> Result<String, String> {
 
     // Declared unwired is the other accepted class.
     let unwired = (
-        "arweave_spora.rs".to_string(),
+        "unwired_sample.rs".to_string(),
         String::from(
-            "//! WIRING: unwired - awaits AdapterSpec.\npub struct ArweaveSpOraAdapter {\n    n: \
+            "//! WIRING: unwired - awaits AdapterSpec.\npub struct DeferredAdapter {\n    n: \
              u8,\n}\n",
         ),
     );
     if !findings(&[intake.clone(), wired.clone(), unwired]).is_empty() {
         return Err(String::from(
             "canary: a declared unwired adapter must produce no finding",
+        ));
+    }
+    let closed = (
+        "closed_sample.rs".to_string(),
+        String::from(
+            "//! WIRING: closed - no domain record names it.\npub struct ClosedAdapter {\n    n: \
+             u8,\n}\n",
+        ),
+    );
+    if !findings(&[intake.clone(), wired.clone(), closed]).is_empty() {
+        return Err(String::from(
+            "canary: a declared closed adapter must produce no finding",
         ));
     }
 

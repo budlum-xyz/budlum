@@ -24,14 +24,14 @@ fn header_hashes(chain: &Blockchain) -> Vec<[u8; 32]> {
         .settlement
         .global_headers
         .iter()
-        .map(crate::settlement::GlobalBlockHeader::calculate_hash_bytes)
+        .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash_bytes)
         .collect()
 }
 
 /// Produce `blocks` blocks on `producer` and import each into `followers`.
 fn run(producer: &mut Blockchain, followers: &mut [Blockchain], blocks: usize) {
     for _ in 0..blocks {
-        let (block, _) = producer
+        let block = producer
             .produce_block(Address::from([0x11; 32]))
             .expect("a block is produced");
         for follower in followers.iter_mut() {

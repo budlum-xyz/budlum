@@ -16,15 +16,17 @@ chain_id = 11155111
 budlum_chain_id = 45261
 
 [verifier]
-# BudlumFinalityVerifier constructor commitments, published as the key-hash
-# manifest of the deployment ceremony. Empty until the ceremony (Ayaz).
-challenge_window_blocks = 7200
-fraud_proof_verifier = ""
-committee_pubkey_hash = ""
+# BudlumFinalityVerifier (the evm-ldf pull profile) constructor arguments:
+# the finality policy and the two lane set roots `bud_getLdfTrust` answers at
+# the deployment ceremony, confirmed out of band. Empty until the ceremony
+# (Ayaz). The verifier follows every later committee rotation itself.
+policy_id = ""
+lane_a_root = ""
+lane_b_root = ""
+# The BLS12-381 G2 generator hash the shared security registrar pins.
 g2_generator_hash = ""
-ml_dsa_pubkey_hash = ""
 
-[mikoriza]
+[shared_security]
 # EigenLayer Sepolia AllocationManager and the strategies the operator set
 # uses. Empty until an EigenLayer test operator exists (Ayaz).
 allocation_manager = ""

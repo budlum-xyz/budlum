@@ -8,51 +8,54 @@ when all six packages are closed.
 
 | Package | Status |
 |---|---|
-| A1 Signatures, composite, key derivation | OPEN (not yet sent) |
-| A2 Filiz Chain | OPEN (not yet sent) |
-| A3 Frost Alarm (canaries) | OPEN (not yet sent) |
+| A1 Signatures, account policy, key derivation | OPEN (not yet sent) |
+| A2 HCLE chain | OPEN (not yet sent) |
+| A3 Quantum canary alarm | OPEN (not yet sent) |
 | A4 PUL-Lite, Seal Layer, regeneration | OPEN (not yet sent) |
 | A5 BudZero parameters, VerifyMerkle, Poseidon set | OPEN (not yet sent) |
 | A6 Network PQ layer and HPKE | OPEN (not yet sent) |
 
-## A1 Signatures, composite, key derivation
+## A1 Signatures, account policy, key derivation
 
 Scope:
 
-- `src/crypto/scheme.rs`: scheme ids, suites, the status ladder and the
+- `src/crypto/scheme.rs`: scheme ids, the status ladder and the
   chain-state registry.
 - `src/crypto/pq.rs`: the verification facade and the dual ML-DSA verifier
   (RustCrypto `ml-dsa` and `libcrux-ml-dsa`, portable backend), the
   disagreement metric.
-- `src/crypto/composite.rs`: the composite message representative and the
-  two-component verification.
+- `src/crypto/auth_policy.rs`: the policy message representative, the
+  three-domain verification (Ed25519, ML-DSA-87, device BPQS), the root key
+  and Address V4.
+- `src/crypto/authority.rs`: the `PoA` authority pair (Ed25519 and ML-DSA-87).
 - `src/crypto/ctx.rs`: FIPS 204/205 context strings.
 - `src/crypto/key_derivation.rs`, `crates/wallet-core`: the SHAKE256 branch
   derivation, 24-word entropy, passphrase, account and index.
-- `src/crypto/address_v3.rs`: address V3.
-- `src/core/transaction.rs`, `src/core/tx_bundle.rs`: TxV7, TxV8, bundles,
-  recovery rotation.
+- `src/core/transaction.rs`: the policy transaction (version 9) and the
+  device leaf rule; `src/account_abstraction/auth_policy.rs`: the policy
+  state and the policy change door.
 
-Threat: a forged user or validator signature; a scheme confusion; a context or
-suite substitution; key branch correlation.
+Threat: a forged user or authority signature; a scheme confusion; a context
+substitution; a reused device leaf; key branch correlation.
 
 Evidence: `src/crypto/pq_vector_tests.rs` (ACVP, Wycheproof and known-bug
-vectors), composite rejection tests in `src/crypto/composite.rs`,
+vectors), the rejection tests in `src/crypto/auth_policy.rs` and
+`src/crypto/authority.rs`,
 `crates/wallet-core/kat/`, gates `scheme-is-never-inferred`, `pq-ctx-is-bound`,
 `wallet-node-address-agree`, `classical-crypto-is-paired`.
 
-## A2 Filiz Chain
+## A2 HCLE chain
 
-Scope: `src/consensus/filiz.rs`, the registration binding in
-`src/consensus/registration.rs`, and the epoch randomness derivation.
+Scope: `src/consensus/hash_chain_election.rs`, including the chain
+registration and its activation delay, and the epoch randomness derivation.
 
 Threat: leader prediction before the reveal, grinding, commitment copying,
 chain exhaustion.
 
-Evidence: unit tests in `src/consensus/filiz.rs` (valid reveal, wrong
+Evidence: unit tests in `src/consensus/hash_chain_election.rs` (valid reveal, wrong
 preimage, uniqueness, activation delay, exhaustion, threshold distribution).
 
-## A3 Frost Alarm (canaries)
+## A3 Quantum canary alarm
 
 Scope: `src/security/quantum_canary.rs`, `src/security/alarm_effects.rs`, the
 `CanaryCommit` and `CanaryReveal` executor arms.
@@ -64,21 +67,19 @@ between nodes.
 Evidence: pinned genesis digests of the canary set, commit and reveal tests,
 alarm effect tests per level.
 
-## A4 PUL-Lite, Seal Layer, regeneration
+## A4 PUL-Lite, LDF, regeneration
 
 Scope: witness budgets and pruning (`src/consensus/budget.rs`,
-`src/chain/snapshot.rs` pruning), the Handoff Certificate
-(`src/consensus/handoff.rs`), Anchor V2 and its ledger
-(`src/settlement/pq_anchor.rs`, `pq_anchor_verify.rs`, `anchor_ledger.rs`,
-`anchor_production.rs`), the Root Seal (`src/settlement/root_seal.rs`), the
-cold committee (`src/settlement/cold_quorum.rs`), resealing
-(`src/settlement/reseal.rs`), and regeneration
-(`src/domain/pq_canonical.rs`, `regen_health.rs`, `regen_mempool.rs`,
-`regeneration_stage.rs`).
+`src/chain/snapshot.rs` pruning), the LDF dual-lane finality
+(`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
+lock, echo, leak), the LMS signer (`crates/bpqs/src/lms.rs`), and
+regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
+`regen_mempool.rs`, `regeneration_stage.rs`).
 
-Threat: a witness deleted before finality, a below-threshold anchor or handoff
-accepted, a node regenerated onto a fork from a classical or unsigned source,
-an honest block lost during a lattice-alarm reseal.
+Threat: a witness deleted before finality, a one-lane certificate, a deep lock
+without its bridge, or a lane set change that `next_lane_set_root` does not
+commit accepted, an LMS leaf reused,
+a node regenerated onto a fork from a classical or unsigned source.
 
 Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
 
@@ -99,10 +100,10 @@ and AIR parity tests.
 
 Scope: `src/crypto/tls.rs` (rustls with aws-lc-rs, X25519MLKEM768 only), the
 RPC TLS listener, `src/crypto/hpke.rs` (KEM 0x647a, HKDF-SHA256,
-ChaCha20-Poly1305), the B.U.D. key package (`src/storage/view_grant.rs`), the
-Pollen policy (`src/pollen/data_rights.rs`). The ML-DSA peer identity proof
-in `src/network/peer_auth.rs` is not called from the transport and is
-therefore outside the layer that is enforced today.
+ChaCha20-Poly1305), the B.U.D. key package (`src/bud/keys.rs`), the
+Data market policy (`src/data_market/data_rights.rs`). Peer identity on the
+transport is libp2p's Noise handshake; there is no separate ML-DSA peer
+identity proof in the tree.
 
 Threat: a classical-only key exchange, a downgrade, a recipient confusion in
 HPKE, a gossip author signature treated as consensus input.

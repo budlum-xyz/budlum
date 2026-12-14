@@ -5,7 +5,7 @@
 //!
 //! * **Content bytes** cannot lie: if the hash does not match, the bytes are
 //!   thrown away ([`crate::fetch`]).
-//! * **BNS resolution** can lie: a node that returns the attacker's manifest ID
+//! * **BNS resolution** can lie: a node that returns the attacker's content ID
 //!   shows a page that is *verified and wrong*. Resolution has to be bound to a
 //!   state proof ([`crate::bns_proof`]).
 //! * **Chain headers**: knowing which state root is valid means following a
@@ -125,6 +125,16 @@ impl HeaderStore {
     /// or a different hash at an index already held. The last is a sign of a
     /// fork, and is never quietly overwritten.
     pub fn accept(&mut self, header: TrackedHeader) -> Result<(), String> {
+        let zero64 = "0".repeat(64);
+        if header.hash.trim().is_empty()
+            || header.state_root.trim().is_empty()
+            || header.state_root == zero64
+            || header.hash == zero64
+        {
+            return Err(String::from(
+                "header hash and state_root must both be non-empty and non-zero",
+            ));
+        }
         if !header.is_epoch_boundary() {
             return Err(format!(
                 "header {} is not an epoch boundary (EPOCH_LENGTH={EPOCH_LENGTH}); \
@@ -194,7 +204,7 @@ impl HeaderStore {
     /// must be final, and the result cannot be stronger than the strength of
     /// whatever source asserted that finality.
     pub fn strength_of<S: FinalitySource>(&self, source: &S, state_root: &str) -> Evidence {
-        let Some(header) = self.headers.iter().find(|h| h.state_root == state_root) else {
+        let Some(header) = self.headers.iter().rfind(|h| h.state_root == state_root) else {
             return Evidence::new().with(Claim::new(
                 "light-client",
                 Strength::Refused,
@@ -212,7 +222,7 @@ impl Default for HeaderStore {
 }
 
 // ---------------------------------------------------------------------------
-// Sparse Merkle trie proof: the same rule as `src/persistence/state_trie.rs`.
+// Sparse Merkle trie proof: a 256-level keyed trie over account state.
 // ---------------------------------------------------------------------------
 
 const TRIE_DEPTH: usize = 256;
@@ -220,11 +230,9 @@ const DOMAIN_PREFIX: &[u8] = b"BDLM_MERKLE_TRIE_V1";
 
 /// A state proof for one address.
 ///
-/// The same shape as the proof `src/persistence/state_trie.rs` produces. That
-/// module is **not wired** today - its own file says so: account state is still
-/// hashed through the old root - so this verifier does not run against the live
-/// chain yet. It is here so that the browser side is ready the day the trie is
-/// wired, and the rule does not get reinvented that day.
+/// The node never produced this shape: account proofs come from the
+/// consensus accounts tree, so this verifier does not run against the live
+/// chain. It is kept so the browser side has the rule written down once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleProof {
     pub address: [u8; 32],
@@ -282,6 +290,9 @@ impl MerkleProof {
     /// must match the target address strictly.
     #[must_use]
     pub fn verify(&self, expected_root: &[u8; 32]) -> bool {
+        if self.leaf_hash == [0u8; 32] || *expected_root == [0u8; 32] {
+            return false;
+        }
         if self.siblings.len() != TRIE_DEPTH || self.directions.len() != TRIE_DEPTH {
             return false;
         }
@@ -359,17 +370,32 @@ pub fn select_quorum_header(
             .or_insert((1, hdr));
     }
 
-    let winner = counts
+    let qualified: Vec<(usize, &TrackedHeader)> = counts
         .into_values()
-        .filter(|(n, _)| *n >= min_quorum)
-        .max_by_key(|(n, _)| *n)
-        .map(|(_, hdr)| hdr.clone())
-        .ok_or_else(|| {
-            format!(
-                "RPC quorum disagreement: no header reached {min_quorum}-of-{} agreement",
-                responses.len()
-            )
-        })?;
+        .filter(|(n, hdr)| {
+            *n >= min_quorum
+                && !hdr.state_root.trim().is_empty()
+                && !hdr.hash.trim().is_empty()
+                && hdr.is_epoch_boundary()
+                && hdr.epoch == hdr.index / EPOCH_LENGTH
+        })
+        .collect();
+    let top_votes = qualified.iter().map(|(n, _)| *n).max().ok_or_else(|| {
+        format!(
+            "RPC quorum disagreement: no valid header reached {min_quorum}-of-{} agreement",
+            responses.len()
+        )
+    })?;
+    let mut tied_top = qualified.into_iter().filter(|(n, _)| *n == top_votes);
+    let (_, first_winner) = tied_top
+        .next()
+        .ok_or_else(|| "RPC quorum winner missing".to_string())?;
+    if tied_top.next().is_some() {
+        return Err(format!(
+            "RPC split-brain quorum tie at {top_votes} votes; refusing ambiguous header"
+        ));
+    }
+    let winner = first_winner.clone();
 
     if let Some(pin) = pinned_checkpoint {
         if winner.index == pin.index
@@ -447,6 +473,18 @@ mod tests {
         twin.hash = String::from("different");
         let err = store.accept(twin).unwrap_err();
         assert!(err.contains("a sign of a fork"), "{err}");
+    }
+
+    #[test]
+    fn a_header_with_an_empty_hash_or_state_root_is_refused() {
+        let mut store = HeaderStore::new();
+        let mut no_hash = header(10);
+        no_hash.hash.clear();
+        assert!(store.accept(no_hash).is_err());
+        let mut no_root = header(10);
+        no_root.state_root.clear();
+        assert!(store.accept(no_root).is_err());
+        assert!(store.accept(header(10)).is_ok(), "nothing was held");
     }
 
     #[test]
@@ -593,5 +631,88 @@ mod tests {
             state_root: "root20".to_string(),
         };
         assert!(select_quorum_header(&[honest_a.clone(), honest_a], 2, Some(&bad_pin)).is_err());
+
+        // Split-brain tie (2 honest vs 2 Sybil at min_quorum = 2) and empty/zero roots must be refused.
+        let fork_a = header(30);
+        let fork_b = TrackedHeader {
+            index: 30,
+            epoch: 3,
+            state_root: "sybil_root".to_string(),
+            hash: "sybil_hash".to_string(),
+        };
+        assert!(
+            select_quorum_header(&[fork_a.clone(), fork_a, fork_b.clone(), fork_b], 2, None)
+                .is_err(),
+            "2-vs-2 split-brain quorum tie must be refused"
+        );
+        let mut store = HeaderStore::new();
+        assert!(
+            store
+                .accept(TrackedHeader {
+                    index: 10,
+                    epoch: 1,
+                    state_root: String::new(),
+                    hash: "hash10".to_string(),
+                })
+                .is_err(),
+            "empty state_root must be refused by HeaderStore"
+        );
+    }
+
+    #[test]
+    fn empty_leaf_sentinel_is_refused_as_positive_account_inclusion_proof() {
+        let empty_root = finalize_root(&[0u8; 32]);
+        let target = [0x42u8; 32];
+        let mut directions = Vec::with_capacity(TRIE_DEPTH);
+        for i in 0..TRIE_DEPTH {
+            directions.push(get_bit(&target, TRIE_DEPTH - 1 - i));
+        }
+        let absent = MerkleProof {
+            address: target,
+            siblings: vec![[0u8; 32]; TRIE_DEPTH],
+            directions,
+            leaf_hash: [0u8; 32],
+        };
+        assert!(
+            !absent.verify(&empty_root),
+            "empty subtree sentinel [0; 32] indicates absence, never positive inclusion"
+        );
+    }
+
+    #[test]
+    fn header_store_refuses_blank_fields_and_evaluates_newest_matching_epoch() {
+        struct EpochThresholdFinality;
+        impl FinalitySource for EpochThresholdFinality {
+            fn finality_of(&self, header: &TrackedHeader) -> Claim {
+                if header.epoch >= 2 {
+                    Claim::new("finality", Strength::Verified, "epoch >= 2 finalized")
+                } else {
+                    Claim::new("finality", Strength::RpcClaimOnly, "older epoch")
+                }
+            }
+        }
+
+        let mut store = HeaderStore::new();
+        let mut blank_root = header(10);
+        blank_root.state_root = "   ".to_string();
+        assert!(store.accept(blank_root).is_err());
+
+        let mut blank_hash = header(10);
+        blank_hash.hash = String::new();
+        assert!(store.accept(blank_hash).is_err());
+
+        let mut h10 = header(10);
+        h10.state_root = "idle_root".to_string();
+        let mut h20 = header(20);
+        h20.state_root = "idle_root".to_string();
+        store.accept(h10).unwrap();
+        store.accept(h20).unwrap();
+
+        let ev = store.strength_of(&EpochThresholdFinality, "idle_root");
+        assert_eq!(
+            ev.weakest(),
+            Strength::Verified,
+            "strength_of must evaluate the newest followed epoch carrying state_root"
+        );
     }
 }

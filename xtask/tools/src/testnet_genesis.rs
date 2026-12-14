@@ -10,12 +10,16 @@
 //!     --operators <dir of operator records> \
 //!     --community <faucet account> --liquidity <addr> --ecosystem <addr> \
 //!     --team <addr> --burn-reserve <addr> \
+//!     --work-members <dir of work-member records> \
+//!     --poa-authority <addr> (x4) --bft-validator <addr> (x4) \
 //!     --out config/testnet-genesis.json
 //! ```
 //!
-//! Each operator writes its record with `bud validator init`; the records
-//! hold public keys only. The tool prints the genesis hash every operator
-//! compares before starting its node.
+//! Each operator writes its record with `bud validator init`, each
+//! work-lane member with `bud work init`; the records hold public keys
+//! only. The genesis seats both lanes of dual-lane finality (at least eight
+//! members each) and the `PoW`, BFT and `PoA` echo domains. The tool prints
+//! the genesis hash every operator compares before starting its node.
 
 use std::path::Path;
 use std::process::Command;
@@ -25,10 +29,14 @@ fn check_args(args: &[&str]) -> Result<(), String> {
     if args.contains(&"--network") {
         return Err("testnet-genesis fixes --network testnet; drop the flag".into());
     }
-    if !args.contains(&"--operators") || !args.contains(&"--out") {
+    if !args.contains(&"--operators")
+        || !args.contains(&"--work-members")
+        || !args.contains(&"--out")
+    {
         return Err(
-            "usage: testnet-genesis --operators <dir> --community <faucet> --liquidity <addr> \
-             --ecosystem <addr> --team <addr> --burn-reserve <addr> --out <file>"
+            "usage: testnet-genesis --operators <dir> --work-members <dir> --community <faucet> \
+             --liquidity <addr> --ecosystem <addr> --team <addr> --burn-reserve <addr> \
+             --poa-authority <addr> (x4) --bft-validator <addr> (x4) --out <file>"
                 .into(),
         );
     }
@@ -75,13 +83,27 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
 ///
 /// When a refused or a complete argument list is judged wrongly.
 pub fn self_test() -> Result<String, String> {
-    if check_args(&["--operators", "d", "--out", "f", "--network", "mainnet"]).is_ok() {
+    if check_args(&[
+        "--operators",
+        "d",
+        "--work-members",
+        "w",
+        "--out",
+        "f",
+        "--network",
+        "mainnet",
+    ])
+    .is_ok()
+    {
         return Err("a caller-chosen network passed".into());
     }
     if check_args(&["--operators", "d"]).is_ok() {
         return Err("a list without --out passed".into());
     }
-    check_args(&["--operators", "d", "--out", "f"])?;
+    if check_args(&["--operators", "d", "--out", "f"]).is_ok() {
+        return Err("a list without --work-members passed".into());
+    }
+    check_args(&["--operators", "d", "--work-members", "w", "--out", "f"])?;
     Ok(String::from(
         "testnet-genesis canary OK: the network is fixed and the required flags are checked.",
     ))

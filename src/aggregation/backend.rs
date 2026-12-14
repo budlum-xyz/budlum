@@ -1,50 +1,76 @@
 //! The proving backend: what produces and checks the proof of a frame.
 
+use std::sync::{Arc, Mutex};
+
+use budlum_bpqs::lms::LmsHeight;
 use zeroize::Zeroizing;
 
-use super::frame::{aggregator_address_from_seed, ClaimFrame, FrameError};
+use super::agg_key::AggregatorKey;
+use super::frame::{ClaimFrame, FrameError};
 use super::object::ObjectError;
 use super::pool::PoolItem;
 use crate::core::address::Address;
 use crate::domain::types::DomainId;
 
-/// What a tick is proven for.
-#[derive(Clone, PartialEq, Eq)]
+/// What a tick is proven for, and the aggregator key that attests it.
+///
+/// The key is stateful (every LMS leaf signs once), so every clone of a
+/// context shares the one key.
+#[derive(Clone)]
 pub struct TickCtx {
     /// The domain of the claims.
     pub domain: DomainId,
     /// The aggregator that proves the tick and earns its share.
     pub aggregator: Address,
-    /// The aggregator's 32-byte FIPS 204 ML-DSA-87 seed used to attest
-    /// ownership of each tick segment. Redacted in `Debug` and zeroized on drop.
-    pub signer_seed: Zeroizing<[u8; 32]>,
+    key: Arc<Mutex<AggregatorKey>>,
 }
+
+impl PartialEq for TickCtx {
+    fn eq(&self, other: &Self) -> bool {
+        self.domain == other.domain && self.aggregator == other.aggregator
+    }
+}
+
+impl Eq for TickCtx {}
 
 impl std::fmt::Debug for TickCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TickCtx")
             .field("domain", &self.domain)
             .field("aggregator", &self.aggregator)
-            .field("signer_seed", &"[REDACTED]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl TickCtx {
-    /// Construct a `TickCtx` whose `aggregator` address matches `signer_seed`.
+    /// The context of `key` on `domain`; the aggregator is the key's address.
+    #[must_use]
+    pub fn new(domain: DomainId, key: AggregatorKey) -> Self {
+        Self {
+            domain,
+            aggregator: key.address(),
+            key: Arc::new(Mutex::new(key)),
+        }
+    }
+
+    /// The context of the key `seed` derives at `height`, no leaf spent.
+    #[must_use]
+    pub fn from_seed(domain: DomainId, seed: &Zeroizing<[u8; 32]>, height: LmsHeight) -> Self {
+        Self::new(domain, AggregatorKey::new(seed, height))
+    }
+
+    /// Run `f` with the aggregator key.
     ///
     /// # Errors
     ///
-    /// [`AggError::InvalidSegmentAttestation`] if `signer_seed` fails ML-DSA-87
-    /// key derivation.
-    pub fn from_seed(domain: DomainId, signer_seed: Zeroizing<[u8; 32]>) -> Result<Self, AggError> {
-        let aggregator = aggregator_address_from_seed(&signer_seed)
+    /// [`AggError::InvalidSegmentAttestation`] when the key is unusable
+    /// because a signer panicked while holding it.
+    pub fn with_key<R>(&self, f: impl FnOnce(&mut AggregatorKey) -> R) -> Result<R, AggError> {
+        let mut key = self
+            .key
+            .lock()
             .map_err(|_| AggError::InvalidSegmentAttestation(0))?;
-        Ok(Self {
-            domain,
-            aggregator,
-            signer_seed,
-        })
+        Ok(f(&mut key))
     }
 }
 

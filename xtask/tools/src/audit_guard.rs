@@ -75,9 +75,9 @@ const ACTIVE_PREFIXES: &[&str] = &[
     "crates/",
     "budzero/",
     "xtask/",
-    // `contracts/` is compile-only in CI
+    // `contracts/` is compiled and tested in CI
     // (solidity.yml) and deliberately un-deployed - BudlumFinalityVerifier
-    // is quarantined behind its fixes. The guard watches the path
+    // waits for its deployment ceremony. The guard watches the path
     // for action-pin drift like any other active source tree; watching it
     // is not a statement that the contract ships.
     "contracts/",

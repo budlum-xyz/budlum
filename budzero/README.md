@@ -1,6 +1,6 @@
 # BudZero: BudZKVM
 
-STARK-provable execution for **[Budlum](https://github.com/budlum-xyz/budlum)**’s Universal Settlement Layer.
+STARK-provable execution for **[Budlum](https://github.com/budlum-xyz/budlum)**, the consensus of consensuses.
 
 A compact deterministic ISA, a gas-metered VM that emits execution traces, and a [Plonky3](https://github.com/Plonky3/Plonky3) 0.5.x STARK prover/verifier. Domains produce state; BudZKVM proves the computation that produced it.
 

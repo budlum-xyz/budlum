@@ -51,11 +51,25 @@ pub fn build_tree<H: BpqsHash, P: BpqsParams>(
             "tree leaves do not match the parameter row's epoch headroom",
         ));
     }
-    let mut levels: Levels = Vec::new();
     let mut leaves = Vec::with_capacity(leaf_count);
     for digest in vk_digests {
         leaves.push(leaf::<H, P>(digest));
     }
+    fold_leaves::<H, P>(leaves)
+}
+
+/// Fold a leaf row (already committed with [`leaf`]) into the tree: the
+/// rebuild a device runs from its stored row once the seeds below its chain
+/// link are gone.
+pub fn fold_leaves<H: BpqsHash, P: BpqsParams>(
+    leaves: Vec<[u8; 32]>,
+) -> Result<([u8; 32], Levels), BpqsError> {
+    if leaves.len() != 1usize << P::T_LOG2 {
+        return Err(BpqsError::Malformed(
+            "tree leaves do not match the parameter row's epoch headroom",
+        ));
+    }
+    let mut levels: Levels = Vec::new();
     levels.push(leaves);
     while levels.last().map(|l| l.len()) != Some(1) {
         let lower = &levels[levels.len() - 1];

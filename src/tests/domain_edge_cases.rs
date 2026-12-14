@@ -123,8 +123,8 @@ mod tests {
         );
 
         let (h1, h2) = (
-            r1.expect("checked above").0.index,
-            r2.expect("checked above").0.index,
+            r1.expect("checked above").index,
+            r2.expect("checked above").index,
         );
         assert_ne!(
             h1, h2,

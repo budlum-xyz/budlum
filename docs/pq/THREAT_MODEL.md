@@ -10,11 +10,11 @@ The attacker has five capabilities. The design is judged against all of them at 
 
 | # | Capability | Consequence for Budlum | Answer |
 |---|---|---|---|
-| A1 | Runs Shor's algorithm. | Elliptic-curve, pairing and RSA schemes fall: Ed25519, sr25519, BLS12-381, secp256k1, P-256, X25519. | No signature stands on a classical scheme alone. The five permitted classical components are named, and each is paired or marked. |
+| A1 | Runs Shor's algorithm. | Elliptic-curve, pairing and RSA schemes fall: Ed25519, BLS12-381, secp256k1, P-256, X25519. | No signature stands on a classical scheme alone. The five permitted classical components are named, and each is paired or marked. |
 | A2 | Runs Grover's algorithm. | Symmetric key search and hash preimage search speed up by a square root. | Symmetric keys are 256 bits, no AES-128. Every hash output that binds security is at least 256 bits. Grover reductions of the proof system are written next to its parameters. |
 | A3 | Records today's traffic and decrypts it later. | Anything encrypted under a classical key exchange is already lost. | Transport key exchange is X25519MLKEM768 only. Data sharing is HPKE with the hybrid KEM 0x647a, and the X25519-only KEM 0x0020 is refused on mainnet. |
-| A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the Frost Alarm (the quantum canary of section 6.4) turns a proven break into an automatic state change in the same block. |
-| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | Value-bearing keys depend on a second assumption family: the composite user signature is ML-DSA-87 and Ed25519, and every address is bound to a hash-based SLH-DSA-SHAKE-256s recovery key. The recovery path opens only when the ML-DSA family is `Disabled`. |
+| A4 | Hides the ability to break a scheme. | The system cannot wait for a public break. | Defence does not depend on an announcement: classical components are always paired, and the quantum canary alarm (section 6.4) turns a proven break into an automatic state change in the same block. |
+| A5 | Finds a classical attack on a lattice scheme. | A scheme that was the only line of defence falls. | Value-bearing keys depend on a second assumption family: the account policy signs with Ed25519, ML-DSA-87 and a hash-based device BPQS key, all three required, and every address commits to a hash-based SLH-DSA-SHAKE-256s root key that alone changes the policy. Finality carries no lattice signature. |
 
 ## 2. What "complete" means
 
@@ -45,9 +45,10 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| User signature | ML-DSA-87 and Ed25519 (composite), SLH-DSA-SHAKE-256s recovery | module lattices and a classical group; hash-based for recovery | Category 5 |
-| Validator signature | ML-DSA-65 and Ed25519 (composite), BLS12-381 finality peer | module lattices; classical pairing for the peer only | Category 3 |
-| Anchor and seal | 2-of-3 ML-DSA-87 anchor, SLH-DSA-SHAKE-256s root seal, 3-of-6 SLH-DSA cold committee | module lattices and hashes; hashes only for the seals | Category 5 |
+| User signature | Account policy: Ed25519, ML-DSA-87 and a device BPQS key (SHAKE-256), all three; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 |
+| Validator signature | Lane A BPQS (SHAKE-256) and BLS12-381 finality peer; Ed25519 block identity | hash family; classical pairing for the peer only | Category 5 |
+| `PoA` authority signature | Ed25519 and ML-DSA-87, both required | a classical group and module lattices | Category 5 |
+| LDF finality | BPQS L5 (SHAKE-256) lane A, LMS (SHA-256) lane B, both lanes at two thirds | two independent hash families, no lattice | Category 5 |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |
 | Hashes | SHA-256, SHA3-256, Keccak-256 outside the VM | hash assumption | 256 bit output |
@@ -61,11 +62,11 @@ binds only within one proof.
 
 ## 5. Out of scope and where it stands
 
-- $LUM, DeEd, DeArt, SocialFi, Budlum Go, and the bridge and swap modules are not developed here. They inherit the
-  account layer's cryptography.
+- $LUM, DeArt and Budlum Go are not developed here. The education domain, SocialFi and the bridge and swap
+  modules carry no post-quantum claim of their own: they inherit the account layer's cryptography.
 - Budlum Network (mesh), Budweb and Lubot follow one rule from the first line: to apply.
 - TEE attestation is not on the security path. It carries the label "classical vendor signature" in the profile,
-  and TEE shortcuts close on a Kiragi (Watch) alarm.
+  and TEE shortcuts close on a Watch alarm.
 - FN-DSA has a reserved scheme id and is closed. It opens only when four conditions hold, and it is never described as a
   final standard before then.
 - No pairing-based SNARK (Groth16, KZG-based PLONK, anything over BN254) is on a verification path. Those names stay

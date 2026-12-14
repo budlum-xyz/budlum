@@ -7,15 +7,14 @@
 //! fees without noticing, and the free, rate limited lane is what makes a
 //! phone's duty work affordable.
 
+use crate::bud::tx::BudTx;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::crypto::primitives::{KeyPair, ValidatorKeys};
-use crate::crypto::scheme::SchemeId;
 use crate::execution::executor::Executor;
 use crate::mempool::duty_lane::{block_bytes, block_share_bytes, is_duty, window_at, DutyRefusal};
 use crate::mempool::pool::{Mempool, MempoolConfig, MempoolError, DEFAULT_DUTY_BLOCK_BYTES};
-use crate::storage::bud3::tx::StorageTxV3;
 use crate::validators::{
     quota_update_message, LeaderCommitment, SeatFields, ValidatorClass, ValidatorRegistration,
     ValidatorTx,
@@ -28,18 +27,17 @@ fn operator_seed(n: u8) -> [u8; 32] {
 }
 
 fn operator_key(n: u8) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_public_key(SchemeId::ML_DSA_65, &operator_seed(n)).unwrap()
+    crate::validators::operator_public_key(&operator_seed(n)).unwrap()
 }
 
 fn operator_sign(n: u8, chain_id: u64, owner: &Address, quota: u64, seq: u64) -> Vec<u8> {
-    crate::crypto::pq::ml_dsa_sign(
-        SchemeId::ML_DSA_65,
-        &operator_seed(n),
-        &quota_update_message(chain_id, owner, quota, seq),
-        crate::crypto::ctx::VALIDATOR_V1,
-        &[0u8; 32],
-    )
-    .unwrap()
+    crate::validators::operator_key(&operator_seed(n))
+        .unwrap()
+        .sign(
+            crate::crypto::ctx::VALIDATOR_V1,
+            &quota_update_message(chain_id, owner, quota, seq),
+        )
+        .unwrap()
 }
 
 struct Fixture {
@@ -61,8 +59,9 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_key: bls.public_key.clone(),
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
-            vrf_key: keys.vrf_key.public.to_bytes().to_vec(),
-            pq_vote_key: keys.pq_key.as_ref().unwrap().public_key_bytes().to_vec(),
+            lane_key: keys
+                .lane_key_bytes(chain_id)
+                .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],
                 length: 1024,
@@ -478,7 +477,7 @@ fn roles_5_and_9_are_reserved_and_refused() {
     let who = Address::from([9u8; 32]);
     let mut state = funded(&who, 10_000_000);
     let min = crate::registry::MIN_REGISTRATION_STAKE;
-    for role in [roles::STORAGE_OPERATOR, roles::CONTENT_VALIDATOR] {
+    for role in [roles::RETIRED[0], roles::CONTENT_VALIDATOR] {
         assert!(matches!(
             state.bond_role(&who, role, min),
             Err(crate::registry::RegistryError::UnsupportedRole { .. })
@@ -746,7 +745,7 @@ fn duty_ack(keypair: &KeyPair, nonce: u64, object: [u8; 32]) -> Transaction {
         nonce,
         Vec::new(),
         DEFAULT_CHAIN_ID,
-        TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object })),
+        TransactionType::Bud(Box::new(BudTx::CustodyAck { object })),
     );
     tx.hash = tx.calculate_hash();
     tx.sign(keypair);
@@ -814,9 +813,9 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     assert!(pool.admit_at(later, next_window).is_ok());
     assert_eq!(pool.len(), 2);
 
-    // The lane's pool ceiling is four blocks of its share. One byte of block
-    // budget is four bytes of ceiling, and no batch is that small, so the batch
-    // is refused rather than admitted and dropped later.
+    // One byte of block budget is smaller than any batch. The batch is refused
+    // for exceeding the per-block share before the lane ceiling is consulted,
+    // rather than admitted and dropped later.
     let mut tiny = Mempool::new(MempoolConfig {
         min_fee: 1,
         duty_block_bytes: 1,
@@ -828,7 +827,7 @@ fn mobile_duty_tx_lane_is_rate_limited() {
     assert!(matches!(
         refused,
         Err(MempoolError::DutyLaneRefused(
-            DutyRefusal::LaneBytesFull { .. }
+            DutyRefusal::BatchExceedsBlockShare { .. }
         ))
     ));
     assert_eq!(tiny.len(), 0);
@@ -1017,7 +1016,7 @@ fn chain_admission_door_gives_the_free_duty_lane_only_to_bonded_validators() {
             nonce,
             Vec::new(),
             DEFAULT_CHAIN_ID,
-            TransactionType::StorageV3(Box::new(StorageTxV3::CustodyAck { object: [9u8; 32] })),
+            TransactionType::Bud(Box::new(BudTx::CustodyAck { object: [9u8; 32] })),
         );
         tx.hash = tx.calculate_hash();
         tx.sign(key);

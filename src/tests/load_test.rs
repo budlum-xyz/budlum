@@ -71,7 +71,7 @@ async fn test_chaos_v2_heavy_load_under_pressure() {
     // Usually takes as many as possible or a default limit.
     let mut total_processed = 0;
     while !bc.mempool.is_empty() {
-        if let Some((block, _)) = bc.produce_block(Address::zero()) {
+        if let Some(block) = bc.produce_block(Address::zero()) {
             total_processed += block.transactions.len();
             println!(
                 "Produced block #{} with {} txs (mempool: {})",

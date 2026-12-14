@@ -46,13 +46,23 @@ async fn main() {
         ..Default::default()
     };
     let validator_keys = ValidatorKeys::generate().unwrap();
-    let consensus = Arc::new(PoSEngine::new(pos_config, Some(validator_keys.clone())));
+    // A slot leader reveals the next link of its HCLE chain in every block,
+    // so the engine holds the chain and the validator registers its
+    // commitment at genesis.
+    let hcle_chain = || {
+        validator_keys
+            .hcle_chain(chain_id)
+            .expect("validator keys carry a lane seed")
+    };
+    let consensus = Arc::new(
+        PoSEngine::new(pos_config, Some(validator_keys.clone())).with_hcle_chain(hcle_chain()),
+    );
 
     let mut blockchain = Blockchain::new(consensus, None, chain_id, None);
     // PoS fails closed with an empty validator set: keys living only inside
     // the engine produce nothing. Register the benchmark validator the way
     // the passing produce tests do - genesis-seeded entries cleared, then
-    // one funded, staked, fully keyed (VRF + BLS + PoP + PQ) and active
+    // one funded, staked, fully keyed (HCLE + BLS + PoP + lane key) and active
     // validator - or `produce_block` returns `None` for the whole run and
     // the harness measures an empty chain.
     let producer_addr = Address::from(validator_keys.sig_key.public_key_bytes());
@@ -66,15 +76,19 @@ async fn main() {
             .as_ref()
             .expect("validator keys carry BLS");
         let mut validator = budlum_core::core::account::Validator::new(producer_addr, 2_000);
-        validator.vrf_public_key = validator_keys.vrf_key.public.to_bytes().to_vec();
         validator.bls_public_key = bls.public_key.clone();
         validator.pop_signature = bls.generate_pop(chain_id, &producer_addr);
-        validator.pq_public_key = validator_keys
-            .pq_key
-            .as_ref()
-            .expect("validator keys carry PQ")
-            .public_key_bytes()
-            .to_vec();
+        validator.lane_key = validator_keys
+            .lane_key_bytes(chain_id)
+            .expect("validator keys carry a lane seed");
+        validator.hcle = Some(
+            budlum_core::consensus::hash_chain_election::HcleRegistration::genesis(
+                producer_addr.0,
+                hcle_chain().commitment(),
+                hcle_chain().remaining(),
+            )
+            .expect("a fresh HCLE chain registers"),
+        );
         validator.active = true;
         blockchain.state.validators.insert(producer_addr, validator);
     }
@@ -166,7 +180,7 @@ async fn main() {
     let producer = Address::from(validator_keys.sig_key.public_key_bytes());
 
     while processed < ingested {
-        if let Some((block, _)) = chain.produce_block(producer).await {
+        if let Some(block) = chain.produce_block(producer).await {
             processed += block.transactions.len();
             blocks += 1;
             if blocks % 2 == 0 {

@@ -58,6 +58,20 @@ pub const MAX_ACTIVE_DOMAINS_PER_OPERATOR: usize = 32;
 /// registry slot returns to the shared pool.
 pub const DOMAIN_INACTIVITY_RETIREMENT_BLOCKS: u64 = 100_000;
 
+// Cross-layer domain capacity invariants: every downstream catalog, sentry,
+// finality certificate, and light-proof bundle ceiling derives from or stays
+// bounded by `MAX_REGISTERED_DOMAINS` so no layer can silently exclude an
+// admitted domain.
+const _: () = {
+    assert!(MAX_ACTIVE_DOMAINS_PER_OPERATOR > 0);
+    assert!(MAX_ACTIVE_DOMAINS_PER_OPERATOR < MAX_REGISTERED_DOMAINS);
+    assert!(MAX_ZK_PROGRAMS_PER_DOMAIN > 0);
+    assert!(crate::unification::domain_catalog::MAX_UNIVERSAL_DOMAINS == MAX_REGISTERED_DOMAINS);
+    assert!(crate::cross_domain::external::sentry::MAX_SENTRY_DOMAINS == MAX_REGISTERED_DOMAINS);
+    assert!(crate::aggregation::universal_light_proof::MAX_ULP_DOMAINS > 0);
+    assert!(crate::aggregation::universal_light_proof::MAX_ULP_DOMAINS <= MAX_REGISTERED_DOMAINS);
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsensusDomainRegistry {
     domains: BTreeMap<DomainId, ConsensusDomain>,
@@ -142,22 +156,29 @@ impl ConsensusDomainRegistry {
         domain_id: DomainId,
         caip2: &str,
     ) -> Result<String, String> {
-        if !self.domains.contains_key(&domain_id) {
-            return Err(format!("Domain {domain_id} is not registered"));
-        }
+        let domain = self
+            .domains
+            .get(&domain_id)
+            .ok_or_else(|| format!("Domain {domain_id} is not registered"))?;
         let normalized = normalize_caip2(caip2)?;
-        if let Some(existing_domain) = self.domain_id_by_caip2(&normalized) {
-            if existing_domain != domain_id {
-                return Err(format!(
-                    "CAIP-2 reference '{normalized}' is already registered to domain {existing_domain}"
-                ));
-            }
-            return Ok(normalized);
-        }
         if let Some(existing_ref) = self.caip2_by_domain.get(&domain_id) {
             if existing_ref != &normalized {
                 return Err(format!(
                     "Domain {domain_id} is already bound to CAIP-2 '{existing_ref}'"
+                ));
+            }
+            return Ok(normalized);
+        }
+        if domain.status != DomainStatus::Active {
+            return Err(format!(
+                "Domain {domain_id} must be Active to bind CAIP-2 '{normalized}' (current: {:?})",
+                domain.status
+            ));
+        }
+        if let Some(existing_domain) = self.domain_id_by_caip2(&normalized) {
+            if existing_domain != domain_id {
+                return Err(format!(
+                    "CAIP-2 reference '{normalized}' is already registered to domain {existing_domain}"
                 ));
             }
         }
@@ -222,9 +243,10 @@ impl ConsensusDomainRegistry {
         }
     }
 
-    /// Retires and reclaims domains whose recorded activity has been stale for
-    /// at least `inactivity_window` global blocks, freeing their registry slots
-    /// and CAIP-2 bindings for new registrations.
+    /// Retires and reclaims non-frozen domains whose recorded activity has been
+    /// stale for at least `inactivity_window` global blocks, freeing their
+    /// registry slots and CAIP-2 bindings for new registrations while keeping
+    /// security-frozen (`DomainStatus::Frozen`) domains permanently quarantined.
     pub fn reclaim_inactive_domains(
         &mut self,
         current_block_height: u64,
@@ -233,10 +255,19 @@ impl ConsensusDomainRegistry {
         if inactivity_window == 0 {
             return Vec::new();
         }
+        // Only domains that hold a liveness lease are candidates. Every
+        // registration through the settlement path takes a lease at once;
+        // genesis bootstrap domains hold none and are never reclaimed here.
         let stale: Vec<DomainId> = self
             .last_activity_block
             .iter()
             .filter_map(|(&id, &last_seen)| {
+                // The root settlement domain is never deleted, and a frozen
+                // domain cannot idle its way out of a pending investigation.
+                let domain = self.domains.get(&id)?;
+                if id == 0 || domain.status == DomainStatus::Frozen {
+                    return None;
+                }
                 if current_block_height.saturating_sub(last_seen) >= inactivity_window {
                     Some(id)
                 } else {
@@ -350,14 +381,18 @@ impl ConsensusDomainRegistry {
         }
         if require_active {
             if let Some(op) = domain.operator {
+                // Count every leaf still occupying `self.domains` (including Retired
+                // leaves awaiting reclamation), because retired leaves still count
+                // against `MAX_REGISTERED_DOMAINS` and per-block root hashing.
                 let held = self
                     .domains
                     .values()
-                    .filter(|d| d.operator == Some(op) && d.status != DomainStatus::Retired)
+                    .filter(|d| d.operator == Some(op))
                     .count();
                 if held >= MAX_ACTIVE_DOMAINS_PER_OPERATOR {
                     return Err(format!(
-                        "Domain {} rejected: operator already holds {held} active domains                          (quota {MAX_ACTIVE_DOMAINS_PER_OPERATOR}); retire an unused domain first",
+                        "Domain {} rejected: operator already holds {held} domains \
+                         (quota {MAX_ACTIVE_DOMAINS_PER_OPERATOR}); reclaim unused slots first",
                         domain.id
                     ));
                 }
@@ -428,36 +463,6 @@ impl ConsensusDomainRegistry {
             ));
         }
 
-        // (B.U.D. Storage ConsensusDomain, vision)
-        // A `StorageAttestation` domain MUST use the dedicated
-        // `STORAGE_ATTESTATION_ADAPTER` finality adapter, and the
-        // Parameters must validate. This is the same fail-fast-at-the-edge
-        // Pattern as the PoW header-chain branch above.
-        if let crate::domain::types::ConsensusKind::StorageAttestation(params) = &domain.kind {
-            if domain.finality_adapter != crate::domain::types::STORAGE_ATTESTATION_ADAPTER {
-                return Err(format!(
-                    "Domain {} uses StorageAttestation with non-storage finality adapter '{}' \
-                     (expected '{}')",
-                    domain.id,
-                    domain.finality_adapter,
-                    crate::domain::types::STORAGE_ATTESTATION_ADAPTER
-                ));
-            }
-            if domain.operator_bond < params.min_operator_bond {
-                return Err(format!(
-                    "Domain {} operator_bond {} below StorageAttestation min_operator_bond {}",
-                    domain.id, domain.operator_bond, params.min_operator_bond
-                ));
-            }
-            params.validate()?;
-        } else if domain.finality_adapter == crate::domain::types::STORAGE_ATTESTATION_ADAPTER {
-            return Err(format!(
-                "Domain {} uses the storage-attestation adapter with a non-StorageAttestation \
-                 consensus kind",
-                domain.id
-            ));
-        }
-
         self.domains.insert(domain.id, domain);
         Ok(())
     }
@@ -477,7 +482,7 @@ impl ConsensusDomainRegistry {
     ///
     /// Returns an error if the operation fails.
     ///
-    /// WIRING: unwired for production as of the Garden application-layer
+    /// WIRING: library for production as of the Garden application-layer
     /// removal. Its one non-test production caller was
     /// `Blockchain::apply_verified_garden_commitment`'s equivocation freeze,
     /// which went with the rest of the now-unreachable Garden commitment
@@ -609,9 +614,10 @@ impl ConsensusDomainRegistry {
             if domain.status != DomainStatus::Active {
                 continue;
             }
-            let class = self.observed(id).quantum_class().unwrap_or_else(|| {
-                crate::settlement::pq_anchor::domain_quantum_class(&domain.kind)
-            });
+            let class = self
+                .observed(id)
+                .quantum_class()
+                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
             if class == QuantumClass::Classical {
                 if let Some(domain) = self.domains.get_mut(&id) {
                     domain.status = DomainStatus::Frozen;
@@ -754,31 +760,6 @@ fn base_domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
             domain.finality_adapter.as_bytes(),
             &domain.min_confirmations.to_le_bytes(),
             &pow_parameters,
-            &[u8::from(domain.bridge_enabled)],
-            &block_scheme,
-            &state_scheme,
-            &tx_scheme,
-        ])
-    } else if let crate::domain::types::ConsensusKind::StorageAttestation(storage) = &domain.kind {
-        // B.U.D. storage domains get a V3 leaf that mixes the
-        // Storage parameters into the leaf. Without this, two storage domains
-        // With different chunk_size / challenge_interval would hash to the
-        // Same leaf and the registry root would no longer be a sound
-        // Commitment to the per-domain parameters.
-        let storage_params = crate::domain::storage_params::storage_params_bytes(storage);
-        hash_fields_bytes(&[
-            b"BDLM_DOMAIN_REGISTRY_LEAF_V3",
-            &domain.id.to_le_bytes(),
-            &kind,
-            status,
-            &domain.domain_chain_id.to_le_bytes(),
-            &operator,
-            &domain.operator_bond.to_le_bytes(),
-            &domain.config_hash,
-            &domain.validator_set_hash,
-            domain.finality_adapter.as_bytes(),
-            &domain.min_confirmations.to_le_bytes(),
-            &storage_params,
             &[u8::from(domain.bridge_enabled)],
             &block_scheme,
             &state_scheme,
@@ -1261,5 +1242,60 @@ mod tests {
             normalize_caip2("eip155:1.2").is_err(),
             "dot is disallowed in CAIP-2 reference"
         );
+    }
+
+    #[test]
+    fn frozen_domain_and_caip2_survive_inactivity_reclaim_and_refuse_inactive_caip2_binding() {
+        let mut reg = ConsensusDomainRegistry::new();
+        let d_frozen = default_domain(201, ConsensusKind::PoS, 10, "pos-qc-finality", 1);
+        let d_idle = default_domain(202, ConsensusKind::PoS, 42_161, "pos-qc-finality", 1);
+        let d_unbinder = default_domain(203, ConsensusKind::PoS, 8453, "pos-qc-finality", 1);
+
+        reg.register_with_caip2(d_frozen, "eip155:10")
+            .expect("register d_frozen");
+        reg.register_with_caip2(d_idle, "eip155:42161")
+            .expect("register d_idle");
+        reg.register(d_unbinder).expect("register d_unbinder");
+        reg.note_activity(201, 50);
+        reg.note_activity(202, 50);
+        reg.note_activity(203, 50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
+
+        // Freeze domain 201 (e.g. proven fraud or quantum alarm isolation) and freeze 203.
+        reg.transition_status_checked(201, DomainStatus::Frozen)
+            .expect("freeze 201");
+        reg.transition_status_checked(203, DomainStatus::Frozen)
+            .expect("freeze 203");
+
+        // Binding a fresh CAIP-2 onto a non-Active (Frozen or Retired) domain must be refused
+        // without mutating registry state so inactive rows cannot squat CAIP-2 identities.
+        let root_before_squat = reg.root();
+        let squat_err = reg
+            .bind_caip2(203, "eip155:8453")
+            .expect_err("non-active domain must not acquire a new CAIP-2 binding");
+        assert!(squat_err.contains("Active"), "{squat_err}");
+        assert_eq!(reg.root(), root_before_squat);
+
+        // Advance past the inactivity retirement window: idle Active domain 202 must be reclaimed,
+        // whereas Frozen domain 201 and its CAIP-2 quarantine ("eip155:10") must survive!
+        let reclaimed = reg.reclaim_inactive_domains(
+            50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
+            DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
+        );
+        assert_eq!(reclaimed, vec![202]);
+        assert_eq!(
+            reg.get(201).map(|d| d.status),
+            Some(DomainStatus::Frozen),
+            "frozen domain must never evaporate through inactivity reclamation"
+        );
+        assert_eq!(reg.domain_id_by_caip2("eip155:10"), Some(201));
+
+        // Attempting to re-register the quarantined CAIP-2 under a fresh domain id must be refused.
+        let d_reentry = default_domain(204, ConsensusKind::PoS, 10, "pos-qc-finality", 1);
+        let root_after_reclaim = reg.root();
+        let reentry_err = reg
+            .register_with_caip2(d_reentry, "eip155:10")
+            .expect_err("quarantined CAIP-2 must remain blocked while domain is Frozen");
+        assert!(reentry_err.contains("already registered"), "{reentry_err}");
+        assert_eq!(reg.root(), root_after_reclaim);
     }
 }

@@ -1,9 +1,9 @@
-# BudZero Commitment Hash Suites & V2 Note Packing
+# BudZero Commitment Hashes & V2 Note Packing
 
-## 1. Registered Hash Suites (`crates/note-packing/src/digest4.rs`)
+## 1. Registered Commitment Hashes (`crates/note-packing/src/digest4.rs`)
 
 Every V2 commitment and blinded consent record carries an explicit 1-byte
-`HashSuiteId` prefix (`KP-5: commitments_carry_hash_suite`):
+`CommitmentHash` prefix:
 
 | Tag | Variant | Domain / Role |
 |---|---|---|
@@ -13,14 +13,14 @@ Every V2 commitment and blinded consent record carries an explicit 1-byte
 
 ---
 
-## 2. `Digest4` V2 256-Bit Packing (`KP-2: no_64bit_commitments`)
+## 2. `Digest4` V2 256-Bit Packing
 
 - V1 privacy notes packed a single Goldilocks element (`64` bits) with 24 zero
  bytes.
 - V2 commitments use `Digest4([u64; 4])`: four canonical Goldilocks field limbs
  (`limb < 0xFFFF_FFFF_0000_0001`), serialized in little-endian order into 32
- bytes (`SuiteTaggedCommitment` = `33` bytes with leading suite byte).
-- `SuiteTaggedCommitment::from_poseidon_digest4` and `decode` reject single-limb
+ bytes (`HashTaggedCommitment` = `33` bytes with a leading hash tag).
+- `HashTaggedCommitment::from_poseidon_digest4` and `decode` reject single-limb
  64-bit truncated digests (`limbs[0] != 0 && limbs[1..4] == [0, 0, 0]`) as well
  as any non-canonical limb `>= GOLDILOCKS_P`.
 

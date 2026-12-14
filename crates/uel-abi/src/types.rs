@@ -112,9 +112,14 @@ impl Namespace {
     pub fn new(name: &str) -> Result<Self, WireError> {
         let ok = !name.is_empty()
             && name.len() <= MAX_NAMESPACE_BYTES
+            && !name.starts_with('/')
+            && !name.ends_with('/')
             && name
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-./".contains(&b));
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-./".contains(&b))
+            && name
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
         if ok {
             Ok(Self(name.to_string()))
         } else {
@@ -361,6 +366,8 @@ pub enum HostError {
     Insufficient(String),
     /// The Universal Call stack is at its limit.
     DepthExceeded,
+    /// The host does not offer this operation.
+    Unsupported(String),
 }
 
 impl fmt::Display for HostError {
@@ -372,6 +379,7 @@ impl fmt::Display for HostError {
             Self::Invalid(m) => write!(f, "invalid: {m}"),
             Self::Insufficient(m) => write!(f, "insufficient: {m}"),
             Self::DepthExceeded => write!(f, "universal call depth exceeded"),
+            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }

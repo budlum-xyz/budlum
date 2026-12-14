@@ -1,6 +1,7 @@
 use crate::chain::finality::FinalityCert;
+use crate::consensus::global_block::GlobalBlockHeader;
+use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::Checkpoint;
-use crate::consensus::qc::QcBlob;
 use crate::core::account::Account;
 use crate::core::address::Address;
 use crate::core::block::{Block, BlockHeader};
@@ -8,7 +9,6 @@ use crate::core::transaction::Transaction;
 use crate::cross_domain::message::CrossDomainMessage;
 use crate::cross_domain::BridgeState;
 use crate::domain::{ConsensusDomain, DomainCommitment};
-use crate::settlement::GlobalBlockHeader;
 use std::collections::HashMap;
 
 pub type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
@@ -78,17 +78,17 @@ pub trait BlockchainStorage: Send + Sync {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn save_qc_blob(&self, height: u64, blob: &QcBlob) -> std::io::Result<()>;
+    fn save_ldf_certificate(&self, height: u64, cert: &LdfCertificate) -> std::io::Result<()>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn get_qc_blob(&self, height: u64) -> std::io::Result<Option<QcBlob>>;
+    fn get_ldf_certificate(&self, height: u64) -> std::io::Result<Option<LdfCertificate>>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn delete_qc_blob(&self, height: u64) -> std::io::Result<()>;
+    fn delete_ldf_certificate(&self, height: u64) -> std::io::Result<()>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
@@ -227,21 +227,6 @@ pub trait BlockchainStorage: Send + Sync {
     fn load_external_intake(
         &self,
     ) -> std::io::Result<Option<crate::cross_domain::external::IntakeState>>;
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    fn save_storage_economics_state(
-        &self,
-        snapshot: &crate::chain::blockchain::StorageEconomicsStateSnapshot,
-    ) -> std::io::Result<()>;
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    fn load_storage_economics_state(
-        &self,
-    ) -> std::io::Result<Option<crate::chain::blockchain::StorageEconomicsStateSnapshot>>;
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused

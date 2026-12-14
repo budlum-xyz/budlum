@@ -87,12 +87,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-pq-build
-      - name: "Feature matrix: pq-ml-dsa solo"
+      - name: "Feature matrix: no default features"
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo check --no-default-features --features "pq-ml-dsa wallet-ml-dsa"
-          cargo clippy --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --all-targets -- -D warnings
+          cargo check --no-default-features
+          cargo clippy --no-default-features --all-targets -- -D warnings
   budlum-pq-crypto:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -132,17 +132,13 @@ jobs:
         run: |
           set -euo pipefail
           # `check` and `clippy` prove it compiles. They do not run a single
-          # signature. `pq-ml-dsa` is a consensus choice - `PQ_SCHEME_ID` is
-          # written into genesis and `validate_pq_scheme` refuses to start on a
-          # mismatch, so an operator can select it for mainnet, and until now
-          # no test had ever generated a key or verified a signature under it.
-          # The crypto module's own tests are the minimum bar for a signature
-          # scheme that gates validator registration.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
+          # signature. The ML-DSA-87 account-policy component is in every
+          # build, so the crypto module's own tests are the minimum bar.
+          cargo test --no-default-features --lib crypto:: 2>&1 | tee /tmp/mldsa-tests.log
           # Guard against the filter silently matching nothing: a `cargo test`
           # that runs zero tests exits 0 and looks identical to a pass.
           if grep -qE 'running 0 tests' /tmp/mldsa-tests.log; then
-            echo "ERROR: 0 tests ran under pq-ml-dsa -> the filter did not match (vacuous)"
+            echo "ERROR: 0 tests ran under crypto:: -> the filter did not match (vacuous)"
             exit 1
           fi
           # And that the ones that matter are among them. `crypto::` also
@@ -150,7 +146,7 @@ jobs:
           # a single signature being produced.
           for t in test_keypair_generation test_sign_and_verify test_deterministic_signature; do
             grep -qE "primitives::tests::$t \.\.\. ok" /tmp/mldsa-tests.log \
-              || { echo "ERROR: $t did not run/pass under pq-ml-dsa"; exit 1; }
+              || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/mldsa-tests.log
   budlum-pq-aa:
@@ -191,27 +187,31 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          # `account_abstraction` is compiled only under `wallet-ml-dsa`.
+          # `account_abstraction` is part of every build.
           # The directory sat unreachable from lib.rs and never compiled at
           # all: invalid Rust was written into it and `cargo check --lib` still
           # passed. Inside it three functions named like security checks could
           # not reject anything. The crypto test job stops at `crypto::`, so
           # without this test the checks would not run.
-          cargo test --no-default-features --features "pq-ml-dsa wallet-ml-dsa" \
-            --lib account_abstraction:: 2>&1 | tee /tmp/aa-tests.log
-          if grep -qE 'running 0 tests' /tmp/aa-tests.log; then
+          # Guardian approvals moved to the identity registry, where each one
+          # is an account-policy signature checked at the crypto door, so the
+          # run takes its tests too.
+          cargo test --no-default-features --lib -- \
+            account_abstraction:: registry::identity::tests:: 2>&1 | tee /tmp/aa-tests.log
+          if ! grep -qE '^test account_abstraction::' /tmp/aa-tests.log; then
             echo "ERROR: 0 tests ran under account_abstraction -> the module may be unwired again"
             exit 1
           fi
-          # Name the signature-verification locks explicitly. A threshold that
-          # counts the same owner twice, or an attestation that accepts a
-          # digest in place of a signature, must both stay rejected.
+          # Name the signature-verification locks explicitly. An approval
+          # that is not a sound signature, a recovery short of its guardian
+          # quorum, a transfer whose amount moves after committing and the
+          # closed unmasked transfer door must all stay rejected.
           for t in \
-            threshold_mldsa::tests::the_same_owner_signing_twice_does_not_meet_a_threshold_of_two \
-            threshold_mldsa::tests::a_signature_over_another_message_is_refused \
-            tee_attestation::tests::a_digest_in_place_of_a_signature_is_refused \
-            private_transfer_auth::tests::raising_the_amount_after_signing_is_refused; do
-            grep -qE "account_abstraction::$t \.\.\. ok" /tmp/aa-tests.log \
+            registry::identity::tests::unsound_approvals_die_at_the_crypto_door_not_in_the_quorum \
+            registry::identity::tests::recovery_needs_the_quorum_it_promised \
+            account_abstraction::private_transfer_auth::tests::a_well_formed_unmasked_transfer_is_refused_as_closed \
+            account_abstraction::private_transfer_auth::tests::raising_the_amount_after_committing_is_refused; do
+            grep -qE "^test $t \.\.\. ok" /tmp/aa-tests.log \
               || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
           grep -E 'test result:' /tmp/aa-tests.log
@@ -273,7 +273,7 @@ jobs:
       - name: CLI (bud) tests
         if: always() && steps.rust.outcome == 'success'
         # The CLI carries the publish path's own end-to-end tests - the site
-        # bundle, the B.U.D. 3.0 registration and the proof JSON a user is shown.
+        # bundle, the B.U.D. registration and the proof JSON a user is shown.
         # Nothing tested them: `bud` was built in the rehearsal workflow and
         # never run, so a payload fixture that the executor had started refusing
         # stayed red without a single job saying so.
@@ -314,9 +314,25 @@ jobs:
               exit 1
             }
           done
+      # The root `tests/` targets. Each file there (and each directory with a
+      # `main.rs`) is its own test crate, and none ran in any workflow: five
+      # of them sat red unnoticed. The target list is read from the tree, so a
+      # new file joins without editing this step; `tests/aggregation/` holds
+      # only the feature-gated devnet target, which the next step runs.
+      - name: Root integration tests
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          targets=()
+          for f in tests/*.rs; do targets+=(--test "$(basename "$f" .rs)"); done
+          for d in tests/*/main.rs; do targets+=(--test "$(basename "$(dirname "$d")")"); done
+          echo "integration targets: $(( ${#targets[@]} / 2 ))"
+          cargo test --locked "${targets[@]}" 2>&1 | tee /tmp/integration-tests.log
+          # A run that executed nothing is not a pass.
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/integration-tests.log
       # Aggregation phase 1 exit: a real node built with the native backend
-      # runs a devnet whose genesis turns the layer on, takes signed
-      # ML-DSA-87 transfers over JSON-RPC and carries them as claims. The
+      # runs a devnet whose genesis turns the layer on, takes account-policy
+      # transfers over JSON-RPC and carries them inline. The
       # feature is not a default one, so nothing else in this job builds or
       # runs this test. The grep refuses a run that matched no test.
       - name: Aggregation devnet (native backend, real node)
@@ -324,7 +340,46 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features agg-native-backend --test agg_devnet -- --nocapture 2>&1 | tee /tmp/agg-devnet.log
-          grep -Eq 'a_devnet_with_the_native_backend_builds_blocks_without_signature_bytes \.\.\. ok' /tmp/agg-devnet.log
+          grep -Eq 'a_devnet_with_the_aggregation_layer_on_carries_policy_transfers \.\.\. ok' /tmp/agg-devnet.log
+  bud-real-size:
+    # The per-change real-size B.U.D. run: an object of 64 MiB and one byte,
+    # public and sealed, on the network profile through placement on seven
+    # holders, audits, the loss of `f` holders, the repair on fresh symbols
+    # and the view from the survivors and the repair alone. Too heavy for a
+    # debug build, so the library test ignores it and this job runs it in
+    # release. The 4 GiB, 16 GiB and RaptorQ acceptance runs are nightly
+    # (`bud-nightly.yml`).
+    if: github.actor != 'dependabot[bot]'
+    name: B.U.D. real size (64 MiB + 1 byte)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+      - id: protoc
+        name: Install protoc
+        if: always() && steps.rust.outcome == 'success'
+        run: python3 .github/scripts/install_protoc.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bud-real-size
+      - name: Real-size custody, repair and view (release)
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo test --release --lib -- --ignored real_size_ 2>&1 | tee /tmp/bud-real-size.log
+          grep -Eq 'real_size_an_object_of_64_mib_and_one_byte_survives_f_losses_through_repair \.\.\. ok' /tmp/bud-real-size.log || {
+            echo "::error::the real-size B.U.D. run did not pass"
+            exit 1
+          }
   budlum-bpqs:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -407,10 +462,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core-quality
-      # pq-dilithium took the mutually-exclusive pair with it (304cfe8): the
-      # remaining backends coexist, so --all-features MUST BUILD. A refusal
-      # here now means a feature broke, and a guard that no longer exists
-      # cannot be what refused it.
+      # No two features are mutually exclusive, so --all-features MUST BUILD.
+      # A refusal here means a feature combination broke.
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
@@ -427,7 +480,7 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features pq-ml-dsa 2>&1 | tee /tmp/doc.log
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps 2>&1 | tee /tmp/doc.log
           echo "cargo doc: warnings as errors - passed"
   # The gate suite used to sit at the tail of `budlum`, after Format, Clippy and Test.
   # GitHub Actions skips every step after the first failure of a job, and run 50
@@ -462,7 +515,7 @@ jobs:
       - name: Clippy (lib only - no test target to prop dead code up)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --lib -- -D warnings
-      - name: Clippy pedantic/nursery ratchet (izleme modu)
+      - name: Clippy pedantic/nursery ratchet (monitoring)
         if: always() && steps.rust.outcome == 'success'
         # Warning visibility + ratchet against count growth (baseline 191,
         # evidence .github/clippy-extra-baseline.txt). Driving to zero is gradual and deliberate.
@@ -671,12 +724,12 @@ jobs:
       # The gates crate is its own cargo workspace, so no root `--workspace` clippy
       # ever saw it, and the pedantic debt it carries is invisible: measured 2026-09-10
       # only after a build failure in it red six jobs' canaries at once. This step is
-      # monitoring, not enforcement - the same `izleme modu` shape the pedantic ratchet
+      # monitoring, not enforcement - the same monitoring shape the pedantic ratchet
       # uses in `budlum` - because making a lint surface visible and enforcing it in the
       # same commit is how a repo ends up reverting the visibility. The count is an
       # annotation, so the number survives a log host nobody can reach.
       - name: Clippy (gates workspace)
-        # Graduated from izleme modu (monitoring) on 2026-09-11: the step's own
+        # Graduated from monitoring on 2026-09-11: the step's own
         # surface annotation measured `0 warning/error headline line(s)` in the run
         # for aaf491e, three denied lints in dead_pub_api.rs fixed and nothing else
         # outstanding. It refuses now. Enforcing it is only safe because every step
@@ -762,12 +815,15 @@ jobs:
           rc=0
           for g in \
             paid-content-cannot-be-read-for-free \
-            generated-content-is-verifiable \
-            bud3-module-claims-do-not-collide \
-            bud3-proto-is-total \
-            qr-is-derivative-only \
-            three-is-recipe-only \
-            zero-storage-bytes-are-frozen \
+            bud-module-claims-do-not-collide \
+            bud-proto-is-total \
+            no-numbered-bud \
+            bud-params-from-genesis \
+            no-legacy-signature-names \
+            scheme-registry-is-the-chains \
+            no-legacy-storage \
+            no-private-blob-store \
+            module-contract \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -776,12 +832,8 @@ jobs:
             no-float-in-consensus-paths \
             workflows-cover-every-workspace \
             nightly-workflows-are-required \
-            repair-fires-on-loss \
             ai-inference-reads-but-does-not-generate \
             indexing-is-not-new \
-            derived-content-stays-byte-exact \
-            threshold-rates-share-one-scale \
-            a-derivation-cannot-outlive-its-master \
             reduction-claims-state-both-units \
             readme-definition-block-is-verbatim \
             readme-has-no-placeholders \
@@ -789,10 +841,8 @@ jobs:
             launch-matrix-tests-exist \
             domain-tags \
             serialize-map-keys-are-strings \
-            bud-e2e \
             economy-invariants \
             fork-choice \
-            storage-provider \
             node-classification \
             network-hardening \
             poa-compliance \
@@ -803,12 +853,15 @@ jobs:
           done
           for g in \
             paid-content-cannot-be-read-for-free \
-            generated-content-is-verifiable \
-            bud3-module-claims-do-not-collide \
-            bud3-proto-is-total \
-            qr-is-derivative-only \
-            three-is-recipe-only \
-            zero-storage-bytes-are-frozen \
+            bud-module-claims-do-not-collide \
+            bud-proto-is-total \
+            no-numbered-bud \
+            bud-params-from-genesis \
+            no-legacy-signature-names \
+            scheme-registry-is-the-chains \
+            no-legacy-storage \
+            no-private-blob-store \
+            module-contract \
             guards-are-reachable \
             dead-public-api-is-ratcheted \
             source-reading-tests-are-narrowed \
@@ -817,12 +870,8 @@ jobs:
             no-float-in-consensus-paths \
             workflows-cover-every-workspace \
             nightly-workflows-are-required \
-            repair-fires-on-loss \
             ai-inference-reads-but-does-not-generate \
             indexing-is-not-new \
-            derived-content-stays-byte-exact \
-            threshold-rates-share-one-scale \
-            a-derivation-cannot-outlive-its-master \
             reduction-claims-state-both-units \
             readme-definition-block-is-verbatim \
             readme-has-no-placeholders \
@@ -833,10 +882,8 @@ jobs:
             cargo run --release --manifest-path xtask/gates/Cargo.toml -- "$g" 2>&1 | tee -a /tmp/gate-out.log || rc=1
           done
           for g in \
-            bud-e2e \
             economy-invariants \
             fork-choice \
-            storage-provider \
             node-classification \
             network-hardening \
             poa-compliance \
@@ -1041,7 +1088,7 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # wallet-core multisig/social recovery primitives.
+    # wallet-core: mnemonics, account-policy signing and the browser build.
     name: Wallet Core
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -1056,7 +1103,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: wallet-core
-          workspaces: wallet-core
+          workspaces: crates/wallet-core
       - name: Wallet Core gate self-test
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- wallet-core-gate --self-test
       - name: wallet-core tests
@@ -1076,6 +1123,10 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build --manifest-path crates/wallet-core/Cargo.toml --lib --release \
             --target wasm32-unknown-unknown --features wasm
+      # The extension's host parser, lookalike refusal and payment URI codec
+      # are plain modules; the runner's Node runs their tests without a build.
+      - name: browser extension tests (host parser, lookalike refusal, payment URI)
+        run: node --test browser-extension/extension.test.mjs
 
   # ============================ Mobile core ============================
   mobile-core:
@@ -1282,7 +1333,7 @@ jobs:
       - name: Clippy (pedantic, -D warnings)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/budlum-explorer/Cargo.toml --all-targets -- -D warnings
-      - name: budlum-explorer testleri
+      - name: budlum-explorer tests
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budlum-explorer/Cargo.toml
       - name: budlum-explorer own canaries
@@ -1820,15 +1871,19 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Covers all active fuzz targets including consensus, relayer, and zk.
     # Long runs are handled by fuzz-nightly.yml (schedule, 4h/target, corpus cache).
-    # Quick: 60s/target (10 targets x 60s ~ 10min + build; timeout-minutes 60).
-    name: Fuzz Quick (60s x 12 targets)
+    # Quick: 60 s per target. The build cache is cold on every run ("No cache
+    # found"): in the passing runs the first target's build took about 23
+    # minutes and the whole job 36 to 43, and one run hit the old 60 minute
+    # limit before it finished. 90 minutes leaves room for a slow runner
+    # without hiding a hang.
+    name: Fuzz Quick (60s x 13 targets)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust (nightly - cargo-fuzz gereksinimi)
+      - name: Install Rust (nightly, which cargo-fuzz requires)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           # Pin this nightly to avoid the later compiler ICE in p3-goldilocks.
@@ -1845,12 +1900,12 @@ jobs:
       # an empty corpus, so the same 60 seconds re-explores the same shallow
       # surface each time and the gate never gets deeper. `fuzz-nightly.yml`
       # already caches per target; this is the same pattern for the quick set,
-      # in one entry because the quick job runs all nine in a single job.
+      # in one entry because the quick job runs every target in a single job.
       #
       # `restore-keys` is the part that matters: the exact key contains the
       # run id and will never hit, so the prefix match is what pulls the most
       # recent corpus forward.
-      - name: Corpus cache (rolling, nine targets together)
+      - name: Corpus cache (rolling, all quick targets together)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1858,7 +1913,7 @@ jobs:
           key: fuzz-quick-corpus-${{ github.run_id }}
           restore-keys: |
             fuzz-quick-corpus-
-      - name: Her target 60 saniye fuzz
+      - name: Fuzz each target for 60 seconds
         # cargo-fuzz resolves fuzz/Cargo.toml relative to the CURRENT crate root;
         # it must be run from the repo root (calling from fuzz/ gives a fuzz/fuzz error).
         run: |
@@ -1904,7 +1959,7 @@ jobs:
             cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
-      - name: Crash artifact (varsa)
+      - name: Crash artifact (if any)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2021,12 +2076,6 @@ jobs:
       # printed here are measurements of a path that is provably equivalent.
       - name: Ratio rayon vs serial throughput
         run: cargo bench --bench ratio_rayon
-      # Erasure parity rows: serial loop against the pool dispatch above the
-      # window, plus the encode->verify reference roundtrip. The step dies
-      # (exit 2, no numbers) if the pool result differs by any byte, so the
-      # printed MB/s always describe an equal-output path.
-      - name: Erasure parity rows rayon vs serial throughput
-        run: cargo bench --bench erasure_rows
       # Aggregation Phase 0 baseline: post-quantum witness bytes and verify
       # time per scheme and per block of 100 and 1000 transfers. The harness
       # exits 2 without numbers if a signature it made does not verify or a
@@ -2163,7 +2212,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: budlum-core
-      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 kur (sha256 pinli)
+      - name: cargo-llvm-cov v0.8.7 + nextest 0.9.140 install (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/clcov.tar.gz \
@@ -2241,7 +2290,7 @@ jobs:
       - name: Build repository gates
         id: build
         run: cargo build --release --manifest-path xtask/gates/Cargo.toml
-      - name: actionlint v1.7.12 kur (sha256 pinli)
+      - name: actionlint v1.7.12 install (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/actionlint.tar.gz \
@@ -2512,7 +2561,7 @@ jobs:
       # reached this step. It failed with `Could not find protoc` from build.rs.
       - name: Install protoc
         run: python3 .github/scripts/install_protoc.py
-      # the size, QC blob and daily traffic tables of docs/pq/MEASUREMENTS.md come
+      # the size, LDF certificate and daily traffic tables of docs/pq/MEASUREMENTS.md come
       # from the node library (examples/pq_measure.rs) and must be current. The timings
       # depend on the machine: they are produced here and uploaded, never compared.
       - name: are the post-quantum measurement tables current + timings artifact
@@ -2595,26 +2644,16 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- test-module-imports
-      # B.U.D. storage cost `epochs * fee_per_epoch`, with no byte count in it,
-      # so a 1 KiB and a 16 MiB shard cost the same for the same duration. The
-      # client picks the size, so this was ordinary use rather than an attack.
-      # The size was never missing: `open_deal` already looks the shard up in
-      # the manifest to check membership, so `ShardRef.size` was in hand where
-      # the price was computed and simply went unread.
-      - name: is storage priced by size + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-is-priced-by-size --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-is-priced-by-size
       # Section 11.5 prices storage in **physical** bytes. The two numbers that
       # are easy to mistake for it are the content length the uploader started
       # from and the symbol count the fountain produced. Pricing either one
       # charges for bytes nobody holds, or prices the same object differently
       # after every repair. The fee module keeps the inputs apart by name and
       # this step keeps the distinction from being edited out.
-      - name: is the B.U.D. 3.0 fee priced in physical bytes + canary
+      - name: is the B.U.D. fee priced in physical bytes + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-fee-uses-physical-bytes --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-fee-uses-physical-bytes
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-fee-uses-physical-bytes --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-fee-uses-physical-bytes
       # The endowment pays symbol bytes times the presence multiplier, pays a
       # share nothing for a window it missed, and sends what it could not
       # distribute to the network security pool. Each rule is one line of code
@@ -2622,20 +2661,12 @@ jobs:
       # the shape of all three is held here.
       - name: do custody rewards follow audits and presence + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud3-custody-rewards
-      # Two entry points take a manifest an untrusted caller built.
-      # Registration (now the `StorageTx::RegisterManifest` door) ran
-      # `validate_untrusted`; `open_deal` ran
-      # `verify_id` and stopped, and it is the path that also takes the payer's
-      # money. `verify_id` proves the id derives from the fields present, not
-      # that they agree: `manifest_id` covers k and n, so three data shards
-      # with no parity declared (k=1, n=3) hashes consistently and reports a
-      # loss tolerance of two on an object that survives nothing.
-      - name: is an untrusted manifest fully checked + canary
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-custody-rewards --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bud-custody-rewards
+      # Evidence a caller supplies names where it came from, and every opcode
+      # carries a test that tries to forge its result.
+      - name: is evidence provenance checked + canary
         run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- untrusted-manifests-are-fully-validated --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- untrusted-manifests-are-fully-validated
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- evidence-provenance-is-checked --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- evidence-provenance-is-checked
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- every-opcode-has-a-forgery-test --self-test
@@ -2721,17 +2752,6 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- forgery-tests-are-named --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- forgery-tests-are-named
-      # `src/storage/README.md` listed under maturity warnings that redundancy
-      # was replication and there was no parity shard concept. By then
-      # `ShardKind::Parity` existed, `ErasureScheme` was on the manifest and
-      # `erasure.rs` was a working Reed-Solomon coder with sixteen tests;
-      # docs/STORAGE.md now carries current construction status. The old pair
-      # gave one tree opposite answers. A caveat list is only useful while every
-      # entry on it is true.
-      - name: does the readme deny what the code owns + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-does-not-deny-shipped-code --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- readme-does-not-deny-shipped-code
       # The licence is named in LICENSE.md, budzero/LICENSE, every Cargo.toml,
       # the README badge and docs/NOTICE. They once contradicted each other
       # (MIT in one file, Apache-2.0 in the next) and the python check that
@@ -2742,34 +2762,6 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- license-consistency --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- license-consistency
-      # Two storage rules with the same failure mode: the data exists, the
-      # tests pass, and nothing on the operator's path reads it. An operator
-      # that misses a challenge sits out six hours, and a mobile operator may
-      # hold a second copy but never the first. `mobile_self.rs` already
-      # showed how this ends: it held the rule that critical content needs a
-      # paid replica, had tests, and was never called by anything.
-      - name: are storage penalties applied + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-penalties-are-enforced --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- storage-penalties-are-enforced
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- content-encryption-bound --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- content-encryption-bound
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- shard-placement-is-sticky-and-staked --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- shard-placement-is-sticky-and-staked
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- coding-audit-samples-the-relationship --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- coding-audit-samples-the-relationship
-      # The storage challenge verifier named three public inputs the AIR does
-      # not produce for the program it names, so it rejected every proof
-      # including a correct one, and the caller reads a rejection as a wrong
-      # answer and takes the operator's bond. Every test was green because
-      # every one of them passed `test-mock-proof`, which the production path
-      # short-circuits. Designing how the Merkle path reaches the verifier is
-      # a consensus-visible decision; until it is made, the penalty must not
-      # fire on a rejection the chain cannot justify.
-      - name: an unprovable path must not slash + canary
-        run: |
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- uncheckable-proof-paths-do-not-slash --self-test
-          cargo run --release --manifest-path xtask/gates/Cargo.toml -- uncheckable-proof-paths-do-not-slash
       # B35: the fixed-point slash expression was written out at five call
       # sites across two workspaces, and the narrowing was not spelled the same
       # way in all of them. `as u64` truncated where the Kani mirror panicked,
@@ -2796,6 +2788,20 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- consensus-maps-are-ordered --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- consensus-maps-are-ordered
+      # A MAX_* ceiling on a table that transactions grow is a global pool:
+      # the first account to fill it locks everyone else out. Every such table
+      # also bounds one owner's share or prices its rows.
+      - name: do bounded state tables carry an owner share + canary
+        run: |
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- bounded-state-tables-have-owner-share
+      # New supply has one door, `try_mint_balance`, which checks the ceiling.
+      # Every other balance credit (transfer calls and direct `.balance`
+      # writes) is counted per file against a written justification.
+      - name: are minting paths counted + canary
+        run: |
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- minting-paths-are-counted --self-test
+          cargo run --release --manifest-path xtask/gates/Cargo.toml -- minting-paths-are-counted
       # The Dockerfile said it had been moved to 1.94.0 and was still on
       # 1.97.1 - tag *and* digest, verified against the registry. Codegen
       # differs between releases, so the shipped container was outside the
@@ -2805,7 +2811,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- docker-toolchain-matches-pin
-      # The nextest step was named "(sha256 pinli)" and fetched the .sha256
+      # The nextest step was named "(sha256 pinned)" and fetched the .sha256
       # from the same release as the tarball. Whoever can replace one can
       # replace the other, so it verified transit and not provenance.
       - name: are download pins actually pins + canary
@@ -2869,7 +2875,7 @@ jobs:
       # A test name is the claim a reader trusts when counting coverage.
       # `pow_empty_block_rejected_by_validation` asserted is_some();
       # `pos_double_producer_address_rejected` asserted both blocks succeed;
-      # the four qcblob_quorum tests never called import_qc_blob at all.
+      # four quorum tests once never called the import function they named.
       - name: do tests claiming refusal assert the refusal + canary
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- rejection-tests-assert-rejection --self-test
@@ -2892,7 +2898,7 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults --self-test
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- containment-defaults
-      - name: buf v1.71.0 kur (sha256 pinli)
+      - name: Install buf v1.71.0 (sha256 pinned)
         run: |
           set -euo pipefail
           curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/buf \
@@ -2905,11 +2911,11 @@ jobs:
           set -o pipefail
           buf build
           buf lint
-      - name: "buf breaking: baseline varsa aktif"
+      - name: "buf breaking: against main, owner-accepted changes listed"
         run: |
           set -euo pipefail
-          # Main'de buf.yaml yoksa against-resolve "file deleted" yanilgisina duser;
-          # The baseline is established by this push -> an honest SKIP marker.
+          # Without buf.yaml on main the against-resolve would fail with a
+          # misleading "file deleted" error, so that case is an honest SKIP.
           # On non-main branches there is no 'branch=main' ref -> Repo Lint goes red.
           # The correct form is 'origin/main' (GitHub docs: .git#branch=<remote>/<branch>).
           # `git cat-file -e` is a boolean question, so its stderr is the noise
@@ -2923,12 +2929,33 @@ jobs:
             echo "::error::origin/main is not in this checkout, so the buf breaking baseline cannot be resolved - this would SKIP as if main simply had no buf.yaml. Check the checkout depth/refs, not the protos."
             exit 1
           fi
-          if git cat-file -e origin/main:buf.yaml 2>/dev/null; then
-            buf breaking --against '.git#branch=origin/main'
-            echo "buf breaking: clean against main."
-          else
+          if ! git cat-file -e origin/main:buf.yaml 2>/dev/null; then
             echo "SKIP (honest marker): main has no buf.yaml yet - the baseline is established by this wave."
+            exit 0
           fi
+          # Every finding must be listed in .github/buf-breaking-accepted.txt
+          # exactly (position dropped); anything else fails the step.
+          rc=0
+          buf breaking --against '.git#branch=origin/main' > /tmp/buf-breaking.txt 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "buf breaking: clean against main."
+            exit 0
+          fi
+          # A rename keeps only its new name, and a deleted file under the
+          # retired storage/v3 directory is named by its directory (main holds
+          # one file there): the old names are retired concept names that the
+          # tree no longer spells. The field number still pins each change.
+          sed -E -e 's/^([^:]+):[0-9]+:[0-9]+:/\1:/' \
+            -e 's/changed name from "[^"]+" to /changed name to /' \
+            -e 's#^<input>:Previously present file "budlum/storage/v3/[^"]+" was deleted\.$#<input>:Previously present file under "budlum/storage/v3/" was deleted.#' \
+            /tmp/buf-breaking.txt > /tmp/buf-breaking-found.txt
+          sed -e '/^#/d' -e '/^$/d' .github/buf-breaking-accepted.txt > /tmp/buf-breaking-accepted.txt
+          if grep -vxFf /tmp/buf-breaking-accepted.txt /tmp/buf-breaking-found.txt > /tmp/buf-breaking-new.txt; then
+            echo "::error::buf breaking found changes nobody accepted:"
+            cat /tmp/buf-breaking-new.txt
+            exit 1
+          fi
+          echo "buf breaking: $(wc -l < /tmp/buf-breaking-found.txt) change(s) against main, every one owner-accepted."
       # The scheduling keys (chain_id, epochs_per_year, slot_duration_secs,
       # epoch_length_slots) must be strictly positive; the python version
       # declared that set and never applied it, so a zero-slot epoch passed.

@@ -408,7 +408,6 @@ jobs:
   # to exist, printing a stub message and pointing at a file absent from the tree;
   # no workflow ran it. It counted as a gate but proved nothing, so it was deleted.
   # This is the real one that replaces it.
-  # kurulum.
   #
   # The harnesses live in a separate package under `kani/`, like `fuzz/`. The reason
   # is technical: Kani ships its own pinned nightly (0.67.0 -> rustc 1.93.0-nightly)

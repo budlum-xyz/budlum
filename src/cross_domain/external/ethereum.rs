@@ -1000,7 +1000,10 @@ pub struct SszCommitteeRotation {
     pub next_member_pubkeys: [[u8; 48]; 512],
     /// Compressed 48-byte aggregate G1 public key for `next_period`.
     pub next_aggregate_pubkey: [u8; 48],
-    /// Verified finalized `BeaconBlockHeader.state_root` from `current.period`.
+    /// `BeaconBlockHeader.state_root` the branch opens. In a real
+    /// `LightClientUpdate` this is the attested header's state root (the
+    /// consensus specs prove `next_sync_committee` there); the field keeps its
+    /// wire name. The roster is admitted only by the pinned SSZ commitment.
     pub finalized_state_root: [u8; 32],
     /// Fork-matched `next_sync_committee` generalized index (`55` Deneb / `87` Electra).
     pub next_sync_committee_gindex: u64,
@@ -1025,7 +1028,10 @@ pub struct EthereumSyncRotationPayload {
     pub next_member_pubkeys: Vec<Vec<u8>>,
     /// Compressed 48-byte aggregate G1 public key for `next_period`.
     pub next_aggregate_pubkey: Vec<u8>,
-    /// Verified finalized `BeaconBlockHeader.state_root` from `current.period`.
+    /// `BeaconBlockHeader.state_root` the branch opens. In a real
+    /// `LightClientUpdate` this is the attested header's state root (the
+    /// consensus specs prove `next_sync_committee` there); the field keeps its
+    /// wire name. The roster is admitted only by the pinned SSZ commitment.
     pub finalized_state_root: [u8; 32],
     /// Fork-matched `next_sync_committee` generalized index (`55` Deneb / `87` Electra).
     pub next_sync_committee_gindex: u64,
@@ -2204,9 +2210,14 @@ mod slashable_policy_tests {
             Some(Box::new(AcceptAllBls)),
         );
         let ev = evidence(&adapter);
-        assert!(adapter
+        let att = adapter
             .verify(&ev, &VerificationPolicy::strict(1_000))
-            .is_ok());
+            .expect("sync committee verifies");
+        crate::domain::finality_proof_model::FinalityProofShape::from_external_attestation(
+            &adapter.descriptor(),
+            &att,
+        )
+        .expect("a verified attestation has a canonical proof shape");
         let mut policy = VerificationPolicy::strict(1_000);
         policy.require_slashable = true;
         let err = adapter.verify(&ev, &policy).unwrap_err();

@@ -9,11 +9,38 @@ here.
 - **Maturity:** live (the NFT registry plus the boost economy).
 - **Code location:** `src/socialfi/`, with `mod.rs` (`NftRegistry`) and
   `types.rs` (`Nft`).
-- **Test count:** 4 unit tests in `src/socialfi/mod.rs`, plus 2 async tests in
-  `src/tests/socialfi.rs`. They run inside the core suite; there is no separate
-  module gate.
+- **Test count:** 13 unit tests in `src/socialfi/mod.rs`, 5 in
+  `src/socialfi/nft_folders.rs` and 13 in `src/socialfi/vault.rs`. They run
+  inside the core suite; there is no separate module gate.
 - **Snapshot:** `StateSnapshotV2.nft_registry: Option<NftRegistry>` (inside the
   GAP-2 digest).
+
+## The NFT record
+
+An NFT names one B.U.D. object. Its record is
+`Nft { id, owner, object, content_id, visibility, meta_commitment,
+minted_at_epoch, lineage_head, public_meta }`:
+
+- `object` is the live object commitment and `content_id` the content id that
+  object's record holds. The `NftMint` transaction carries only the object and
+  the metadata (`NftMintData`); the executor resolves the object (following a
+  finalized replacement), reads the content id from its record, and refuses
+  an object it does not hold.
+- `visibility` is `Sealed` or `Public`. Public metadata (author name, tags and
+  luminance) is open in `public_meta`, and `meta_commitment` commits to the
+  name and the tags. A sealed NFT has no `public_meta`: its metadata lives in
+  the sealed metadata block inside the object, and `meta_commitment` is that
+  block's commitment, opaque to the chain.
+- Sealed metadata is accepted only over a sealed content id with no length
+  (as a sealed object record holds it), and only from the sealed object's
+  owner; public metadata only over a public content id. `NftTag` and
+  `NftUpdateLight` refuse a sealed NFT.
+- `lineage_head` is the newest object of the NFT's lineage, the minted object
+  at first.
+
+So a sealed NFT's chain record holds a keyed digest without a length, a
+commitment and epochs: no content type, name or tag can be read from it
+(`a_sealed_nft_record_reveals_no_type_name_or_tag`).
 
 ## Maturity warnings
 
@@ -21,7 +48,7 @@ here.
   (`distribute_bud_boost_share_in_state` in `src/chain/blockchain.rs`, the F4
   fix). `NftBurn` triggers the storage pruning hook
   (`NodeCommand::StoragePrune`).
-- **Out of scope for mainnet v1** (debt M10: SocialFi, budlumxyz and the
+- **Out of scope for mainnet v1** (debt M10: SocialFi, the app registry and the
   marketplace are all post-launch). `nft_registry` stays empty on mainnet until
   governance activates it.
 - **The NftBoost integer overflow** (security review H3) is closed. The guard

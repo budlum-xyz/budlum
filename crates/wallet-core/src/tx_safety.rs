@@ -161,6 +161,8 @@ pub enum TxSafetyError {
         /// Account acting as both sender and recipient.
         account: [u8; 32],
     },
+    /// The account-policy signature could not be made.
+    SigningFailed(String),
 }
 
 impl std::fmt::Display for TxSafetyError {
@@ -352,7 +354,7 @@ impl AgentSpendGuard {
                 expires_at_height: policy.expires_at_height,
             });
         }
-        if !policy.allowed_targets.iter().any(|t| t == target) {
+        if *target == [0u8; 32] || !policy.allowed_targets.iter().any(|t| t == target) {
             return Err(TxSafetyError::TargetNotAllowlisted { target: *target });
         }
         if amount_atoms > policy.human_veto_above_atoms && !human_countersigned {
@@ -791,6 +793,16 @@ mod tests {
         assert!(guard
             .authorize_spend(&policy, 501, &target, 10, false)
             .is_err());
+
+        // The zero address is never a valid target, even when a policy lists it.
+        let zero_listed = AgentExecutionPolicy {
+            allowed_targets: vec![[0u8; 32]],
+            ..policy.clone()
+        };
+        assert!(matches!(
+            guard.authorize_spend(&zero_listed, 491, &[0u8; 32], 10, false),
+            Err(TxSafetyError::TargetNotAllowlisted { .. })
+        ));
 
         guard.advance_epoch(2);
         assert!(guard

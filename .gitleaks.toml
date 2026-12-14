@@ -52,12 +52,23 @@ paths = ['''^budzero/bud-proof/src/plonky3_prover\.rs$''', '''^budzero/bud-vm/sr
 regexes = ['''let key = 0x[0-9a-f_]+u64;''']
 
 # A PKCS#11 field copy: the right-hand side is another field, not a literal.
+# The line is gone from the tree, but the scan reads the whole history.
 [[allowlists]]
 description = "PKCS#11 label field assignment"
 condition = "AND"
 regexTarget = "line"
 paths = ['''^src/cli/commands\.rs$''']
 regexes = ['''self\.pkcs11_pq_key_label = pkcs11\.pq_key_label;''']
+
+# The CosmWasm LDF fixture: the public lane keys of a test committee (an LMS
+# export key and the digest of a lane key), hex the node writes and the
+# contract test reads. Public keys, not secrets.
+[[allowlists]]
+description = "Public lane keys in the CosmWasm LDF fixture"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^contracts/object-layer/cosmwasm/src/testdata/wasm_ldf_fixture\.json$''']
+regexes = ['''^\s*"(keyDigest|exportKey)": "[0-9a-f]+",?$''']
 
 # Key-derivation prose in the wallet module documentation.
 [[allowlists]]

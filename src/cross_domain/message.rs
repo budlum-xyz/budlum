@@ -98,13 +98,13 @@ pub struct CrossDomainMessage {
 pub const MESSAGE_ENVELOPE_VERSION: u8 = 3;
 
 /// The byte a class takes in the id and in the signed relay preimage:
-/// `0` for no class, `1` classical, `2` lattice, `3` hash.
+/// `0` for no class, `1` classical, `3` hash. `2` named the retired lattice
+/// class and is refused.
 #[must_use]
 pub const fn quantum_class_code(class: Option<QuantumClass>) -> u8 {
     match class {
         None => 0,
         Some(QuantumClass::Classical) => 1,
-        Some(QuantumClass::Lattice) => 2,
         Some(QuantumClass::Hash) => 3,
     }
 }
@@ -116,7 +116,6 @@ pub const fn quantum_class_from_code(code: u8) -> Option<Option<QuantumClass>> {
     match code {
         0 => Some(None),
         1 => Some(Some(QuantumClass::Classical)),
-        2 => Some(Some(QuantumClass::Lattice)),
         3 => Some(Some(QuantumClass::Hash)),
         _ => None,
     }
@@ -272,7 +271,11 @@ impl CrossDomainMessage {
 
     #[must_use]
     pub fn verify_id(&self) -> bool {
-        self.message_id == self.calculate_message_id()
+        let expected = self.calculate_message_id();
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.message_id.as_slice(),
+            expected.as_slice(),
+        ))
     }
 }
 
@@ -311,6 +314,20 @@ pub fn register_cross_domain_on_state(
         return Err(
             "Cross-domain message ID does not match canonical preimage (potential forgery)".into(),
         );
+    }
+    if message.source_domain == 0 || message.target_domain == 0 {
+        return Err("Cross-domain message source_domain and target_domain must be non-zero".into());
+    }
+    if message.sender == Address::zero() || message.recipient == Address::zero() {
+        return Err("Cross-domain message sender and recipient must be non-zero".into());
+    }
+    if let MessageKind::Custom(ref kind_bytes) = message.kind {
+        if kind_bytes.is_empty() || kind_bytes.len() > 256 {
+            return Err(format!(
+                "Cross-domain Custom message kind length {} outside 1..=256 bytes",
+                kind_bytes.len()
+            ));
+        }
     }
     if message.source_domain == message.target_domain {
         return Err(format!(
@@ -433,9 +450,7 @@ pub fn register_relayed_cross_domain_on_state(
             .domains
             .observed(message.source_domain)
             .quantum_class()
-            .unwrap_or_else(|| {
-                crate::settlement::pq_anchor::domain_quantum_class(&source_domain.kind)
-            }),
+            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
     );
     if message.source_quantum_class != derived {
         return Err(format!(
@@ -511,11 +526,7 @@ mod tests {
         let plain = CrossDomainMessage::new(params);
         assert_eq!(plain.source_quantum_class, None);
         let mut ids = vec![plain.message_id];
-        for class in [
-            QuantumClass::Classical,
-            QuantumClass::Lattice,
-            QuantumClass::Hash,
-        ] {
+        for class in [QuantumClass::Classical, QuantumClass::Hash] {
             let classed = plain.clone().with_source_quantum_class(Some(class));
             assert_eq!(classed.source_quantum_class, Some(class));
             assert!(classed.verify_id());
@@ -526,7 +537,7 @@ mod tests {
         }
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 4, "every class names another message");
+        assert_eq!(ids.len(), 3, "every class names another message");
     }
 
     #[test]
@@ -534,7 +545,6 @@ mod tests {
         for class in [
             None,
             Some(QuantumClass::Classical),
-            Some(QuantumClass::Lattice),
             Some(QuantumClass::Hash),
         ] {
             assert_eq!(
@@ -543,6 +553,11 @@ mod tests {
             );
         }
         assert_eq!(quantum_class_from_code(4), None);
+        assert_eq!(
+            quantum_class_from_code(2),
+            None,
+            "the retired lattice code is refused"
+        );
         assert_eq!(MESSAGE_ENVELOPE_VERSION, 3);
     }
 
@@ -637,14 +652,14 @@ mod tests {
             m
         };
 
-        // 1) CrossDomainMessage door refuses forged Lattice label on Classical domain 2.
-        let forged_signed = build_msg(1, Some(QuantumClass::Lattice), true);
+        // 1) CrossDomainMessage door refuses a forged hash label on Classical domain 2.
+        let forged_signed = build_msg(1, Some(QuantumClass::Hash), true);
         let err = register_relayed_on_state(&mut state, &forged_signed, relayer)
-            .expect_err("forged Lattice class on Classical domain must be refused");
+            .expect_err("forged hash class on Classical domain must be refused");
         assert!(err.contains("carries source quantum class"), "got: {err}");
 
-        // 2) RelayCrossDomainMessage transaction door also refuses forged Lattice label.
-        let forged_tx_msg = build_msg(2, Some(QuantumClass::Lattice), false);
+        // 2) RelayCrossDomainMessage transaction door also refuses the forged label.
+        let forged_tx_msg = build_msg(2, Some(QuantumClass::Hash), false);
         let relay_tx = Transaction::new_with_chain_id(
             relayer,
             crate::core::address::Address::zero(),
@@ -695,6 +710,9 @@ mod tests {
                     sequence: 0,
                     producer: None,
                     state_updates: std::collections::BTreeMap::new(),
+                    hub_echo: None,
+                    echo_opening: None,
+                    delivered: Vec::new(),
                 },
                 1,
             )
@@ -768,7 +786,7 @@ mod tests {
             kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: 500,
         });
-        to_disabled.source_quantum_class = Some(QuantumClass::Lattice);
+        to_disabled.source_quantum_class = Some(QuantumClass::Hash);
         to_disabled.message_id = to_disabled.calculate_message_id();
         let derr = register_relayed_cross_domain_on_state(&mut state, &to_disabled)
             .expect_err("relayed message to bridge-disabled target domain must be refused");
@@ -786,7 +804,7 @@ mod tests {
             kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: u64::MAX - 1,
         });
-        far_horizon.source_quantum_class = Some(QuantumClass::Lattice);
+        far_horizon.source_quantum_class = Some(QuantumClass::Hash);
         far_horizon.message_id = far_horizon.calculate_message_id();
         let herr = register_relayed_cross_domain_on_state(&mut state, &far_horizon)
             .expect_err("relayed message with immortal expiry horizon must be refused");

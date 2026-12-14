@@ -95,8 +95,8 @@ pub enum RelayerActionKind {
         name: String,
     },
     PollenRead {
-        asset_id: crate::pollen::AssetId,
-        grant_id: crate::pollen::GrantId,
+        asset_id: crate::data_market::AssetId,
+        grant_id: crate::data_market::GrantId,
     },
 }
 
@@ -154,8 +154,8 @@ impl RelayerActionKind {
                 }
             }
             Self::PollenRead { asset_id, grant_id } => {
-                if *asset_id == crate::pollen::AssetId::zero()
-                    || *grant_id == crate::pollen::GrantId::zero()
+                if *asset_id == crate::data_market::AssetId::zero()
+                    || *grant_id == crate::data_market::GrantId::zero()
                 {
                     return Err("RelayerAction pollen ids cannot be zero".into());
                 }
@@ -671,8 +671,8 @@ pub struct SolverConcentrationReport {
 /// Enforce K4-J O-J.5 quantum canary posture on a payment/intent leg.
 ///
 /// Classical-signature legs close fail-closed at `AlarmLevel::Restrict`
-/// and `AlarmLevel::Isolate`, while post-quantum legs (`Lattice`,
-/// `Hash`) remain open unless their own cryptographic family breaks.
+/// and `AlarmLevel::Isolate`, while hash-based legs remain open unless
+/// their own hash family breaks.
 ///
 /// # Errors
 ///
@@ -690,16 +690,8 @@ pub fn check_quantum_leg_posture(
                 ));
             }
         }
-        QuantumClass::Lattice => {
-            if alarm.has(AlarmKind::LatticeBreak) {
-                return Err(
-                    "RelayerPolicyRegistry lattice payment leg closed by quantum canary alarm"
-                        .into(),
-                );
-            }
-        }
         QuantumClass::Hash => {
-            if alarm.has(AlarmKind::HashBreak) {
+            if alarm.has(AlarmKind::HashBreakShake) || alarm.has(AlarmKind::HashBreakSha2) {
                 return Err(
                     "RelayerPolicyRegistry hash payment leg closed by quantum canary alarm".into(),
                 );
@@ -1674,8 +1666,8 @@ mod tests {
     #[test]
     fn pollen_read_action_requires_nonzero_ids() {
         let action = RelayerActionKind::PollenRead {
-            asset_id: crate::pollen::AssetId::zero(),
-            grant_id: crate::pollen::GrantId::from([1u8; 32]),
+            asset_id: crate::data_market::AssetId::zero(),
+            grant_id: crate::data_market::GrantId::from([1u8; 32]),
         };
         assert!(action.validate().unwrap_err().contains("cannot be zero"));
     }

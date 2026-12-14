@@ -6,7 +6,7 @@
 //! It is the reference the signature chips of phase 2 are compared with,
 //! and what the cost of one verification is measured on.
 //!
-//! WIRING: unwired - a tick is proven over `agg_tick`, which embeds the same verifier; this program is run by the tests and by `benches/agg_tick_steps`, and by the chip work of phase 2 as its oracle.
+//! WIRING: library - a tick is proven over `agg_tick`, which embeds the same verifier; this program is run by the tests and by `benches/agg_tick_steps`, and by the chip work of phase 2 as its oracle.
 
 use super::asm::{Asm, AsmError, Program};
 use super::bytes::Bytes;

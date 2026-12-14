@@ -9,10 +9,6 @@ pub enum AggMode {
     /// The system is off. Behaviour does not change.
     #[default]
     Off,
-    /// The node treats the inline signatures of blocks as objects, proves
-    /// them and compares the result with native verification. It publishes
-    /// no frame and consensus does not change.
-    Shadow,
     /// The block rules of the aggregation layer are in force.
     On,
 }

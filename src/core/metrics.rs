@@ -74,8 +74,6 @@ pub struct Metrics {
     pub pending_poa_freeze_rows: IntGauge,
     /// Governance `PoA` unfreeze requests waiting for block-end application.
     pub pending_poa_unfreeze_rows: IntGauge,
-    /// B.U.D. boost share waiting for storage-operator distribution.
-    pub pending_bud_boost_atoms: IntGauge,
     pub block_propagation_seconds: Histogram,
     pub mempool_sender_count: IntGauge,
     pub peer_connection_quality: IntGauge,
@@ -85,10 +83,6 @@ pub struct Metrics {
     /// chain-specific eight-checkpoint recovery threshold (Section 7.7).
     pub finality_stalled: IntGauge,
     pub storage_db_size_bytes: IntGauge,
-    /// Content chunks retained by the durable B.U.D. content store.
-    pub content_store_chunks: IntGauge,
-    /// Bytes retained by the durable B.U.D. content store.
-    pub content_store_bytes: IntGauge,
     pub storage_write_seconds: Histogram,
     pub storage_read_seconds: Histogram,
     pub settlement_commitments_total: IntCounter,
@@ -105,7 +99,7 @@ pub struct Metrics {
     pub app_binding_transactions_total: IntCounter,
     /// `BudZKVM` contract calls in committed blocks.
     pub contract_calls_total: IntCounter,
-    /// Mikoriza restaked validator rows in account state.
+    /// Shared security restaked validator rows in account state.
     pub restaked_validator_rows: IntGauge,
     /// Active proof-market tasks retained in account state.
     pub proof_market_active_tasks: IntGauge,
@@ -175,18 +169,6 @@ pub struct Metrics {
     pub poa_admitted_authorities: IntGauge,
     /// Accounts frozen by the `PoA` compliance registry.
     pub poa_compliance_frozen_accounts: IntGauge,
-    /// Rows in the storage reallocation ticket map. Settled tickets leave it
-    /// after `REALLOCATION_RECORD_RETENTION_EPOCHS`; a gauge that only ever
-    /// rises means the sweep is not running.
-    pub storage_reallocation_rows: IntGauge,
-    /// Content manifests retained in the B.U.D. storage registry.
-    pub storage_manifest_rows: IntGauge,
-    /// Storage deals retained in the B.U.D. storage registry.
-    pub storage_deal_rows: IntGauge,
-    /// Retrieval challenges retained in the B.U.D. storage registry.
-    pub storage_challenge_rows: IntGauge,
-    /// Challenge results retained in the B.U.D. storage registry.
-    pub storage_result_rows: IntGauge,
     pub ai_requests_total: IntCounter,
     pub ai_outcomes_finalized: IntCounter,
     /// AI models retained in the state-rooted registry.
@@ -323,18 +305,18 @@ pub struct Metrics {
     /// cleared or completed. The worker logs it once per pass; this gauge is
     /// the count an alert can page on.
     pub relay_inflight_reservations: IntGauge,
-    /// Live B.U.D. 3.0 objects in the rooted registry.
-    pub bud3_objects: IntGauge,
+    /// Live B.U.D. objects in the rooted registry.
+    pub bud_objects: IntGauge,
     /// Segments with at least one lost share.
     ///
-    /// Distinct from [`Self::bud3_repair_backlog`] on purpose: repair is lazy
+    /// Distinct from [`Self::bud_repair_backlog`] on purpose: repair is lazy
     /// and fires at `f / 2` lost shares, so a segment can be deteriorating
     /// while no task is open. The first gauge is the warning, the second is
     /// the work.
-    pub bud3_segments_at_risk: IntGauge,
+    pub bud_segments_at_risk: IntGauge,
     /// Segments that have reached the repair threshold and have an open
     /// repair task.
-    pub bud3_repair_backlog: IntGauge,
+    pub bud_repair_backlog: IntGauge,
     /// Age of a currently open custody audit, sampled in seconds.
     ///
     /// The age is derived from the canonical audit deadline and class window;
@@ -344,14 +326,14 @@ pub struct Metrics {
     /// distribution: "are holders answering inside their window" is answered
     /// by a high quantile against the window length, not by the age of the
     /// oldest audit.
-    pub bud3_audit_latency_seconds: Histogram,
+    pub bud_audit_latency_seconds: Histogram,
     /// Live custody bytes per validator class (`class="full"` and
     /// `class="mobile"`).
     ///
     /// The class split is the point: the mobile floor is a promise about how
     /// much of the network's custody sits on phones, and a single total
     /// hides it.
-    pub bud3_custody_bytes: IntGaugeVec,
+    pub bud_custody_bytes: IntGaugeVec,
 }
 
 impl Metrics {
@@ -461,10 +443,6 @@ impl Metrics {
             "budlum_pending_poa_unfreeze_rows",
             "Governance PoA unfreeze requests waiting for block-end application",
         )?;
-        let pending_bud_boost_atoms = IntGauge::new(
-            "budlum_pending_bud_boost_atoms",
-            "B.U.D. boost share waiting for storage-operator distribution",
-        )?;
         let block_propagation_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_block_propagation_seconds",
             "Observed block propagation time in seconds",
@@ -488,14 +466,6 @@ impl Metrics {
         let storage_db_size_bytes = IntGauge::new(
             "budlum_storage_db_size_bytes",
             "Approximate storage size in bytes",
-        )?;
-        let content_store_chunks = IntGauge::new(
-            "budlum_content_store_chunks",
-            "Content chunks retained by the durable B.U.D. content store",
-        )?;
-        let content_store_bytes = IntGauge::new(
-            "budlum_content_store_bytes",
-            "Bytes retained by the durable B.U.D. content store",
         )?;
         let storage_write_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_storage_write_seconds",
@@ -543,7 +513,7 @@ impl Metrics {
         )?;
         let restaked_validator_rows = IntGauge::new(
             "budlum_restaked_validator_rows",
-            "Mikoriza restaked validator rows retained in account state",
+            "shared security restaked validator rows retained in account state",
         )?;
         let proof_market_active_tasks = IntGauge::new(
             "budlum_proof_market_active_tasks",
@@ -683,26 +653,6 @@ impl Metrics {
         let poa_compliance_frozen_accounts = IntGauge::new(
             "budlum_poa_compliance_frozen_accounts",
             "Accounts frozen by the PoA compliance registry",
-        )?;
-        let storage_reallocation_rows = IntGauge::new(
-            "budlum_storage_reallocation_rows",
-            "Rows in the storage reallocation ticket map (settled tickets are swept after the retention window)",
-        )?;
-        let storage_manifest_rows = IntGauge::new(
-            "budlum_storage_manifest_rows",
-            "Content manifests retained in the B.U.D. storage registry",
-        )?;
-        let storage_deal_rows = IntGauge::new(
-            "budlum_storage_deal_rows",
-            "Storage deals retained in the B.U.D. storage registry",
-        )?;
-        let storage_challenge_rows = IntGauge::new(
-            "budlum_storage_challenge_rows",
-            "Retrieval challenges retained in the B.U.D. storage registry",
-        )?;
-        let storage_result_rows = IntGauge::new(
-            "budlum_storage_result_rows",
-            "Challenge results retained in the B.U.D. storage registry",
         )?;
         let ai_requests_total = IntCounter::new(
             "budlum_ai_requests_total",
@@ -923,32 +873,32 @@ impl Metrics {
             "budlum_relay_inflight_reservations",
             "Relayer reservations whose external action is in flight and needs an operator",
         )?;
-        let bud3_objects = IntGauge::new(
-            "budlum_bud3_objects",
-            "Live B.U.D. 3.0 objects in the rooted registry",
+        let bud_objects = IntGauge::new(
+            "budlum_bud_objects",
+            "Live B.U.D. objects in the rooted registry",
         )?;
-        let bud3_segments_at_risk = IntGauge::new(
-            "budlum_bud3_segments_at_risk",
-            "B.U.D. 3.0 segments with at least one lost share",
+        let bud_segments_at_risk = IntGauge::new(
+            "budlum_bud_segments_at_risk",
+            "B.U.D. segments with at least one lost share",
         )?;
-        let bud3_repair_backlog = IntGauge::new(
-            "budlum_bud3_repair_backlog",
-            "B.U.D. 3.0 segments past the repair threshold with an open repair task",
+        let bud_repair_backlog = IntGauge::new(
+            "budlum_bud_repair_backlog",
+            "B.U.D. segments past the repair threshold with an open repair task",
         )?;
-        let bud3_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
-            "budlum_bud3_audit_latency_seconds",
-            "Age of a currently open B.U.D. 3.0 custody audit in seconds",
+        let bud_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
+            "budlum_bud_audit_latency_seconds",
+            "Age of a currently open B.U.D. custody audit in seconds",
         ))?;
-        let bud3_custody_bytes = IntGaugeVec::new(
+        let bud_custody_bytes = IntGaugeVec::new(
             prometheus::Opts::new(
-                "budlum_bud3_custody_bytes",
-                "B.U.D. 3.0 custody bytes required by live placement per validator class",
+                "budlum_bud_custody_bytes",
+                "B.U.D. custody bytes required by live placement per validator class",
             ),
             &["class"],
         )?;
-        bud3_custody_bytes.with_label_values(&["full"]).set(0);
-        bud3_custody_bytes.with_label_values(&["mobile"]).set(0);
-        bud3_custody_bytes
+        bud_custody_bytes.with_label_values(&["full"]).set(0);
+        bud_custody_bytes.with_label_values(&["mobile"]).set(0);
+        bud_custody_bytes
             .with_label_values(&["mobile_opportunistic"])
             .set(0);
 
@@ -980,7 +930,6 @@ impl Metrics {
         registry.register(Box::new(sentry_alerts_total.clone()))?;
         registry.register(Box::new(pending_poa_freeze_rows.clone()))?;
         registry.register(Box::new(pending_poa_unfreeze_rows.clone()))?;
-        registry.register(Box::new(pending_bud_boost_atoms.clone()))?;
         registry.register(Box::new(block_propagation_seconds.clone()))?;
         registry.register(Box::new(mempool_sender_count.clone()))?;
         registry.register(Box::new(peer_connection_quality.clone()))?;
@@ -988,8 +937,6 @@ impl Metrics {
         registry.register(Box::new(finality_lag.clone()))?;
         registry.register(Box::new(finality_stalled.clone()))?;
         registry.register(Box::new(storage_db_size_bytes.clone()))?;
-        registry.register(Box::new(content_store_chunks.clone()))?;
-        registry.register(Box::new(content_store_bytes.clone()))?;
         registry.register(Box::new(storage_write_seconds.clone()))?;
         registry.register(Box::new(storage_read_seconds.clone()))?;
         registry.register(Box::new(settlement_commitments_total.clone()))?;
@@ -1038,11 +985,6 @@ impl Metrics {
         registry.register(Box::new(poa_admission_domains.clone()))?;
         registry.register(Box::new(poa_admitted_authorities.clone()))?;
         registry.register(Box::new(poa_compliance_frozen_accounts.clone()))?;
-        registry.register(Box::new(storage_reallocation_rows.clone()))?;
-        registry.register(Box::new(storage_manifest_rows.clone()))?;
-        registry.register(Box::new(storage_deal_rows.clone()))?;
-        registry.register(Box::new(storage_challenge_rows.clone()))?;
-        registry.register(Box::new(storage_result_rows.clone()))?;
         registry.register(Box::new(ai_requests_total.clone()))?;
         registry.register(Box::new(ai_outcomes_finalized.clone()))?;
         registry.register(Box::new(ai_model_rows.clone()))?;
@@ -1098,11 +1040,11 @@ impl Metrics {
         registry.register(Box::new(state_root_mismatch_total.clone()))?;
         registry.register(Box::new(relay_reservations.clone()))?;
         registry.register(Box::new(relay_inflight_reservations.clone()))?;
-        registry.register(Box::new(bud3_objects.clone()))?;
-        registry.register(Box::new(bud3_segments_at_risk.clone()))?;
-        registry.register(Box::new(bud3_repair_backlog.clone()))?;
-        registry.register(Box::new(bud3_audit_latency_seconds.clone()))?;
-        registry.register(Box::new(bud3_custody_bytes.clone()))?;
+        registry.register(Box::new(bud_objects.clone()))?;
+        registry.register(Box::new(bud_segments_at_risk.clone()))?;
+        registry.register(Box::new(bud_repair_backlog.clone()))?;
+        registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
+        registry.register(Box::new(bud_custody_bytes.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1134,7 +1076,6 @@ impl Metrics {
             sentry_alerts_total,
             pending_poa_freeze_rows,
             pending_poa_unfreeze_rows,
-            pending_bud_boost_atoms,
             block_propagation_seconds,
             mempool_sender_count,
             peer_connection_quality,
@@ -1142,8 +1083,6 @@ impl Metrics {
             finality_lag,
             finality_stalled,
             storage_db_size_bytes,
-            content_store_chunks,
-            content_store_bytes,
             storage_write_seconds,
             storage_read_seconds,
             settlement_commitments_total,
@@ -1193,11 +1132,6 @@ impl Metrics {
             poa_admission_domains,
             poa_admitted_authorities,
             poa_compliance_frozen_accounts,
-            storage_reallocation_rows,
-            storage_manifest_rows,
-            storage_deal_rows,
-            storage_challenge_rows,
-            storage_result_rows,
             ai_requests_total,
             ai_outcomes_finalized,
             ai_model_rows,
@@ -1252,11 +1186,11 @@ impl Metrics {
             state_root_mismatch_total,
             relay_reservations,
             relay_inflight_reservations,
-            bud3_objects,
-            bud3_segments_at_risk,
-            bud3_repair_backlog,
-            bud3_audit_latency_seconds,
-            bud3_custody_bytes,
+            bud_objects,
+            bud_segments_at_risk,
+            bud_repair_backlog,
+            bud_audit_latency_seconds,
+            bud_custody_bytes,
         })
     }
 
@@ -1333,7 +1267,6 @@ mod tests {
             "budlum_sentry_alerts_total",
             "budlum_pending_poa_freeze_rows",
             "budlum_pending_poa_unfreeze_rows",
-            "budlum_pending_bud_boost_atoms",
             "budlum_mempool_size",
             "budlum_mempool_bytes",
             "budlum_mempool_sender_count",
@@ -1358,14 +1291,7 @@ mod tests {
             "budlum_poa_admission_domains",
             "budlum_poa_admitted_authorities",
             "budlum_poa_compliance_frozen_accounts",
-            "budlum_storage_reallocation_rows",
-            "budlum_storage_manifest_rows",
-            "budlum_storage_deal_rows",
-            "budlum_storage_challenge_rows",
-            "budlum_storage_result_rows",
             "budlum_storage_db_size_bytes",
-            "budlum_content_store_chunks",
-            "budlum_content_store_bytes",
             "budlum_p2p_peers_connected",
             "budlum_p2p_gossip_duplicates",
             "budlum_p2p_sync_requests",
@@ -1464,11 +1390,11 @@ mod tests {
             "budlum_state_root_mismatch_total",
             "budlum_relay_reservations",
             "budlum_relay_inflight_reservations",
-            "budlum_bud3_objects",
-            "budlum_bud3_segments_at_risk",
-            "budlum_bud3_repair_backlog",
-            "budlum_bud3_audit_latency_seconds",
-            "budlum_bud3_custody_bytes",
+            "budlum_bud_objects",
+            "budlum_bud_segments_at_risk",
+            "budlum_bud_repair_backlog",
+            "budlum_bud_audit_latency_seconds",
+            "budlum_bud_custody_bytes",
         ] {
             assert!(
                 scrape.contains(name),

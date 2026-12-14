@@ -1,0 +1,2847 @@
+//! `bud storage`: the user's door to B.U.D.
+//!
+//! Coding and sealing run here, on the user's machine; a node only answers
+//! reads, takes signed transactions and carries symbols to their holders.
+//! A sealed object's content key derives from the wallet's Data Root and a
+//! derivation path the wallet catalog records, so the same 24 words on
+//! another machine read the catalog back from the chain and open every
+//! object it lists.
+//!
+//! What a command does on chain is an ordinary transaction from the wallet
+//! (`RegisterObject`, `SetCatalog`, `MoveNft`, `IssueViewGrant`, ...); the
+//! symbols go to each holder through `bud_storagePutSymbols`, every symbol
+//! with its custody proof, so no node is trusted with anything it could
+//! forge.
+//!
+//! Local state lives next to the key file, in `<key file>.storage/`: the
+//! device id that enters every content-key path, and the last catalog
+//! version this machine sealed (sealed, so it says nothing to a reader of
+//! the disk), which finishes a delivery that was cut short.
+
+use super::{
+    open_key_entropy, parse_rpc_u64, rpc_call, send_v5_hash, v5_template, TransactionType,
+    V5Signer, WalletKey,
+};
+use budlum_core::bud::bof1::Object;
+use budlum_core::bud::client::{self, GrantRequest, Share};
+use budlum_core::bud::content_id::{ContentIdKind, ContentKey};
+use budlum_core::bud::custody::{prove_segment_root, PathStep};
+use budlum_core::bud::fountain::{FountainError, Symbol};
+use budlum_core::bud::grants::{Capsule, GrantPolicy};
+use budlum_core::bud::limits::BudLimits;
+use budlum_core::bud::meter::Meter;
+use budlum_core::bud::pipeline::{
+    decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
+    PreparedUpload,
+};
+use budlum_core::bud::registry::ObjectKey;
+use budlum_core::bud::segment::{commit_object, Segmentation};
+use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
+use budlum_core::bud::tx::BudTx;
+use budlum_core::bud::visibility::{self, Visibility};
+use budlum_core::bud::wallet_data::{
+    Catalog, CatalogEntry, CatalogGrant, CatalogOp, CatalogView, DataRoot, EntryVisibility,
+    GrantOrigin,
+};
+use budlum_core::socialfi::nft_folders::derive_bud_nft_id;
+use budlum_core::socialfi::{NftMeta, NftMintData};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The lifetime every catalog version is paid for. A new version replaces
+/// the last one at each change, so this bounds only a wallet left alone.
+const CATALOG_DAYS: u64 = 365;
+
+/// How often a wait polls the node.
+const POLL: Duration = Duration::from_secs(3);
+
+/// Symbols fetched beyond a segment's source count before decoding: the
+/// fountain decodes from `k` with a small overhead.
+const FETCH_SLACK: u64 = 4;
+
+/// Base candidates a near-copy upload views before storing alone.
+const BASE_CANDIDATES: usize = 3;
+
+/// Retries of one symbol read the node's rate limit refused.
+const RATE_LIMIT_RETRIES: u32 = 20;
+
+/// `bud storage` subcommands.
+#[derive(clap::Subcommand)]
+pub(super) enum StorageAction {
+    /// Upload a file. Sealed by default: coded and sealed on this machine
+    /// under a key only this wallet's words derive.
+    Put {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The file to upload.
+        file: PathBuf,
+        /// Upload in the open: anyone reads it.
+        #[arg(long)]
+        public: bool,
+        /// Days paid for.
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Mint a `SocialFi` NFT over the object and bind it.
+        #[arg(long)]
+        mint: bool,
+        /// The name the catalog lists it under (default: the file name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Its media type.
+        #[arg(long, default_value = "application/octet-stream")]
+        kind: String,
+        /// Seconds to wait for the placement and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+        /// Code a public upload against this shared dictionary object (its
+        /// commitment): the object names it as its base.
+        #[arg(long, requires = "public")]
+        dictionary: Option<String>,
+    },
+    /// Train a shared dictionary for one class of small public objects from
+    /// sample files, and write it out to publish with `put --public`.
+    Dictionary {
+        /// The class the dictionary serves (for example `application/json`).
+        #[arg(long)]
+        class: String,
+        /// Where the dictionary is written.
+        #[arg(long)]
+        out: PathBuf,
+        /// The largest dictionary trained, in bytes.
+        #[arg(long, default_value_t = 64 * 1024)]
+        max_bytes: usize,
+        /// The sample files: public objects of the class.
+        #[arg(required = true)]
+        samples: Vec<PathBuf>,
+    },
+    /// Finish delivering an upload's shares from its file, after `put` gave
+    /// up waiting; also finishes the wallet catalog's last version.
+    Deliver {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The object (catalog name or commitment). Omit to finish only the
+        /// catalog.
+        target: Option<String>,
+        /// The file the object was uploaded from.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Serve the S3-compatible face on this machine: `PUT`, `GET` and
+    /// `HEAD` object calls and `ListObjectsV2`, path-style, with the
+    /// wallet's BNS name as the only bucket. Objects are sealed here with
+    /// this wallet's keys before they leave the machine.
+    S3 {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The wallet's BNS name (`name.bud`): the bucket.
+        #[arg(long, required = true)]
+        bucket: String,
+        /// Where to listen. Loopback only: the face holds the wallet.
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        listen: String,
+        /// Days paid for each uploaded object.
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Seconds an upload waits for its placement and transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Download an object to a file.
+    Get {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment. Omit with `--grant`.
+        target: Option<String>,
+        /// Where to write the bytes.
+        #[arg(long, required = true)]
+        out: PathBuf,
+        /// A grant someone gave this wallet (`bud storage grant --out`).
+        #[arg(long)]
+        grant: Option<PathBuf>,
+    },
+    /// Print an object as text: its lines, or with `--bof` the BOF-1 text
+    /// form of the object, which carries it through any text channel.
+    Text {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        /// The first line printed (from 0).
+        #[arg(long, default_value_t = 0)]
+        from: u64,
+        /// Lines printed (default: all).
+        #[arg(long)]
+        lines: Option<u64>,
+        /// Print the object's BOF-1 text form instead.
+        #[arg(long)]
+        bof: bool,
+    },
+    /// Render an object as QR frames, or play frames back into its bytes.
+    Qr {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        /// Render: write one PNG per frame here.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Play: read the PNG frames of this directory, or the one Single
+        /// Frame PNG this file is.
+        #[arg(long)]
+        play: Option<PathBuf>,
+        /// Single Frame: write the whole object as one QR PNG here, for an
+        /// object one symbol holds.
+        #[arg(long)]
+        single: Option<PathBuf>,
+        /// Play: where to write the bytes.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Repair frames per segment rendered.
+        #[arg(long, default_value_t = 2)]
+        repair: u32,
+    },
+    /// Print a public object's Embedded Link (hex and its Base45 corner
+    /// text), or with `--resolve` the object a link names. With `--mark`
+    /// the link goes into a preview picture; with `--scan` it is read off
+    /// one and resolved. Pictures are binary PGM (8-bit luminance).
+    Link {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment, with `--resolve` a link, with
+        /// `--scan` a picture.
+        target: String,
+        /// Resolve `target` as a link through `bud_storageResolveLink`.
+        #[arg(long)]
+        resolve: bool,
+        /// Read the link the picture `target` carries and resolve it.
+        #[arg(long, conflicts_with = "resolve")]
+        scan: bool,
+        /// Mark this preview picture with the object's link.
+        #[arg(long, requires = "out", conflicts_with_all = ["resolve", "scan"])]
+        mark: Option<PathBuf>,
+        /// Where `--mark` writes the marked preview.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// List the wallet: its objects and the grants it gave and received.
+    Ls {
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Custody and placement of an object.
+    Status {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+    },
+    /// Pay for more days.
+    Renew {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        #[arg(long, required = true)]
+        days: u64,
+    },
+    /// Delete an object and drop it from the catalog.
+    Delete {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Let another wallet open a sealed object.
+    Grant {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        /// The grantee's receive key (`bud storage receive-key`).
+        #[arg(long, required = true)]
+        to: String,
+        /// The grantee may open it once.
+        #[arg(long)]
+        once: bool,
+        /// The last epoch the grant holds (default: 30 days on).
+        #[arg(long)]
+        until: Option<u64>,
+        /// A note the catalog keeps: whom it was given to.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Write the grant for the grantee here (default: print it).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Revoke a grant this wallet gave.
+    Revoke {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The grant tag (`bud storage ls` lists them).
+        grant_tag: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Publish a sealed object: its content becomes a public object, its NFT
+    /// moves with it, and the sealed object is deleted.
+    Publish {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Reseal a public object: its content becomes a new sealed object, its
+    /// NFT moves with it, and the public object is deleted.
+    Reseal {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Print this wallet's receive key: others seal grants to it.
+    ReceiveKey {
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// List a sealed object for sale on Polen: buyers encapsulate to this
+    /// wallet's receive key and the seller answers each sale.
+    Sell {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+        /// The price, in atoms.
+        #[arg(long, required = true)]
+        price: u64,
+        /// The bond, in atoms (default: the price).
+        #[arg(long)]
+        bond: Option<u64>,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Buy a listing; the ticket keeps the seed that opens or disputes it.
+    Buy {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The listing id.
+        listing: String,
+        /// Where to write the ticket.
+        #[arg(long, required = true)]
+        ticket: PathBuf,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Answer every sale awaiting its key under a listing of this wallet.
+    Answer {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The listing id.
+        listing: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Open a bought object with its posted key, or dispute a wrong key.
+    Unlock {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The ticket `buy` wrote.
+        ticket: PathBuf,
+        /// Where to write the content.
+        #[arg(long, required = true)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Settle a sale whose window passed.
+    CloseSale {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The sale id.
+        sale: String,
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+}
+
+/// Run one `bud storage` command.
+pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
+    match action {
+        StorageAction::Put {
+            signer,
+            file,
+            public,
+            days,
+            mint,
+            name,
+            kind,
+            wait_secs,
+            dictionary,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let name = match name {
+                Some(n) => n.clone(),
+                None => file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .ok_or("give the object a --name")?,
+            };
+            let dictionary = dictionary.as_deref().map(parse_key).transpose()?;
+            let how = PutHow {
+                public: *public,
+                days: *days,
+                mint: *mint,
+                dictionary,
+            };
+            put(&mut s, file, &how, &name, kind)
+        }
+        StorageAction::Dictionary {
+            class,
+            out,
+            max_bytes,
+            samples,
+        } => train_dictionary(class, out, *max_bytes, samples),
+        StorageAction::Deliver {
+            signer,
+            target,
+            file,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            deliver_cmd(&mut s, target.as_deref(), file.as_deref())
+        }
+        StorageAction::S3 {
+            signer,
+            bucket,
+            listen,
+            days,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            serve_s3(&mut s, bucket, listen, *days)
+        }
+        StorageAction::Get {
+            signer,
+            target,
+            out,
+            grant,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let (object, key) = match grant {
+                Some(path) => {
+                    let (object, key) = open_granted(&s, path, target.as_deref())?;
+                    (object, Some(key))
+                }
+                None => {
+                    let target = target
+                        .as_deref()
+                        .ok_or("name the object, or give --grant")?;
+                    let (cat, _) = s.load_catalog()?;
+                    let t = resolve(&cat.view(), target)?;
+                    let key = t.entry.as_ref().and_then(|e| s.key_of(e));
+                    (t.object, key)
+                }
+            };
+            let len = s.view_to_file(&object, key.as_ref(), out)?;
+            println!("wrote {len} bytes to {}", out.display());
+            Ok(())
+        }
+        StorageAction::Text {
+            signer,
+            target,
+            from,
+            lines,
+            bof,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            if *bof {
+                let object = s.fetch_bof(&t.object)?;
+                let text = object
+                    .encode_text()
+                    .map_err(|e| format!("text form: {e:?}"))?;
+                println!("{text}");
+                return Ok(());
+            }
+            let bytes = s.open_content(&t)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| "the object is not UTF-8 text")?;
+            let take = lines.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            for line in text
+                .lines()
+                .skip(usize::try_from(*from).unwrap_or(usize::MAX))
+                .take(take)
+            {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        StorageAction::Qr {
+            signer,
+            target,
+            out_dir,
+            play,
+            single,
+            out,
+            repair,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            match (out_dir, play, single) {
+                (Some(dir), None, None) => qr_render(&s, &t, dir, *repair),
+                (None, None, Some(png)) => {
+                    let object = s.fetch_bof(&t.object)?;
+                    let picture = budlum_core::bud::single_frame::single_frame_png(&object)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(png, &picture).map_err(|e| format!("{}: {e}", png.display()))?;
+                    println!("one symbol in {}", png.display());
+                    Ok(())
+                }
+                (None, Some(path), None) => {
+                    let out = out.as_ref().ok_or("--play needs --out")?;
+                    if path.is_file() {
+                        single_frame_play(&s, &t, path, out)
+                    } else {
+                        qr_play(&s, &t, path, out)
+                    }
+                }
+                _ => Err(
+                    "give one of --out-dir (render), --single (one symbol) or --play (read back)"
+                        .into(),
+                ),
+            }
+        }
+        StorageAction::Link {
+            signer,
+            target,
+            resolve: by_link,
+            scan,
+            mark,
+            out,
+        } => {
+            use budlum_core::bud::embed::{self, EmbeddedLink};
+            let s = Session::open(rpc_url, signer, 0)?;
+            let query = if *scan {
+                let (luma, w, h) = read_pgm(Path::new(target))?;
+                let link = embed::read_mark(&luma, w, h).map_err(|e| format!("{target}: {e}"))?;
+                println!("link {}", hex::encode(link.to_bytes()));
+                Some(hex::encode(link.to_bytes()))
+            } else if *by_link {
+                Some(target.clone())
+            } else {
+                None
+            };
+            if let Some(query) = query {
+                let answer = s.call("bud_storageResolveLink", json!({ "link": query }))?;
+                if answer.is_null() {
+                    return Err("the link names no live public object".into());
+                }
+                println!("{answer:#}");
+                return Ok(());
+            }
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            let link = EmbeddedLink::for_object(&t.object);
+            if let (Some(preview), Some(out)) = (mark, out) {
+                if !embed::MARK_OPEN {
+                    return Err("the Embedded Link mark is not open".into());
+                }
+                // Only a live public object has a preview: the chain's own
+                // answer for the link decides, so a sealed one is never marked.
+                let named = s.call(
+                    "bud_storageResolveLink",
+                    json!({ "link": hex::encode(link.to_bytes()) }),
+                )?;
+                if named.is_null() {
+                    return Err("only a live public object has a preview to mark".into());
+                }
+                let (mut luma, w, h) = read_pgm(preview)?;
+                embed::embed_mark(&mut luma, w, h, &link)
+                    .map_err(|e| format!("{}: {e}", preview.display()))?;
+                write_pgm(out, &luma, w, h)?;
+                println!("marked {}", out.display());
+            }
+            println!("link {}", hex::encode(link.to_bytes()));
+            println!("text {}", link.to_text());
+            Ok(())
+        }
+        StorageAction::Ls { signer } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let (cat, head) = s.load_catalog()?;
+            print_catalog(&cat.view(), head);
+            Ok(())
+        }
+        StorageAction::Status { signer, target } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            status(&s, &t)
+        }
+        StorageAction::Renew {
+            signer,
+            target,
+            days,
+        } => {
+            let mut s = Session::open(rpc_url, signer, 600)?;
+            let (cat, _) = s.load_catalog()?;
+            let t = resolve(&cat.view(), target)?;
+            let plan = s.plan(1, 1)?;
+            let extra_epochs = days.saturating_mul(plan.epochs_per_day);
+            let hash = s.send_bud(BudTx::RenewObject {
+                object: t.object,
+                extra_epochs,
+            })?;
+            s.wait_included(&[hash])?;
+            println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
+            Ok(())
+        }
+        StorageAction::Delete {
+            signer,
+            target,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            delete(&mut s, target)
+        }
+        StorageAction::Grant {
+            signer,
+            target,
+            to,
+            once,
+            until,
+            note,
+            out,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let req = GrantArgs {
+                target,
+                to,
+                once: *once,
+                until: *until,
+                note,
+                out: out.as_deref(),
+            };
+            grant(&mut s, &req)
+        }
+        StorageAction::Revoke {
+            signer,
+            grant_tag,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            revoke(&mut s, grant_tag)
+        }
+        StorageAction::Publish {
+            signer,
+            target,
+            days,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            change_visibility(&mut s, target, *days, EntryVisibility::Public)
+        }
+        StorageAction::Reseal {
+            signer,
+            target,
+            days,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            change_visibility(&mut s, target, *days, EntryVisibility::Sealed)
+        }
+        StorageAction::Sell {
+            signer,
+            target,
+            price,
+            bond,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sell(&mut s, target, *price, bond.unwrap_or(*price))
+        }
+        StorageAction::Buy {
+            signer,
+            listing,
+            ticket,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            buy(&mut s, listing, ticket)
+        }
+        StorageAction::Answer {
+            signer,
+            listing,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            answer(&mut s, listing)
+        }
+        StorageAction::Unlock {
+            signer,
+            ticket,
+            out,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            unlock(&mut s, ticket, out)
+        }
+        StorageAction::CloseSale {
+            signer,
+            sale,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let sale = parse_key(sale)?;
+            let hash = s.send_bud(BudTx::CloseSale { sale })?;
+            s.wait_included(&[hash])?;
+            println!("closed {}", hex::encode(sale));
+            Ok(())
+        }
+        StorageAction::ReceiveKey { signer } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            let pair = s
+                .root
+                .receive_key()
+                .map_err(|e| format!("receive key: {e}"))?;
+            println!("{}", hex::encode(pair.public_key()));
+            Ok(())
+        }
+    }
+}
+
+/// What `bud_storagePlan` answers, the fields a command reads.
+struct Plan {
+    registrable: bool,
+    symbols_per_segment: u32,
+    lifetime_epochs: u64,
+    epoch: u64,
+    epochs_per_day: u64,
+    fee_atoms: u64,
+    full_holders: u64,
+    needed_holders: u64,
+}
+
+/// An object a command names, and its catalog entry when the wallet has one.
+#[derive(Debug)]
+struct Target {
+    object: ObjectKey,
+    entry: Option<CatalogEntry>,
+}
+
+/// How long a delivery waits for placements, and whether it said so.
+struct Wait {
+    deadline: Instant,
+    told: bool,
+}
+
+impl Wait {
+    fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            told: false,
+        }
+    }
+}
+
+/// A file removed when this goes out of scope, unless kept.
+struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    fn new(path: &Path) -> Self {
+        Self(Some(path.to_path_buf()))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// One invocation: the wallet, its Data Root, the node and the nonce run.
+struct Session {
+    rpc: String,
+    key: WalletKey,
+    root: DataRoot,
+    device: u32,
+    state_dir: PathBuf,
+    fee: Option<u64>,
+    next_nonce: Option<u64>,
+    wait: Duration,
+    limits: BudLimits,
+}
+
+impl Session {
+    fn open(rpc_url: &str, signer: &V5Signer, wait_secs: u64) -> Result<Self, String> {
+        let (key, entropy) = open_key_entropy(&signer.key_file, signer.password_file.as_deref())?;
+        let root = DataRoot::from_seed(&entropy);
+        let mut state = signer.key_file.clone().into_os_string();
+        state.push(".storage");
+        let state_dir = PathBuf::from(state);
+        let device = load_device(&state_dir)?;
+        Ok(Self {
+            rpc: rpc_url.to_owned(),
+            key,
+            root,
+            device,
+            state_dir,
+            fee: signer.fee,
+            next_nonce: None,
+            wait: Duration::from_secs(wait_secs),
+            limits: BudLimits::default(),
+        })
+    }
+
+    /// Call a `bud_storage*` method: its one parameter is a JSON object.
+    fn call(&self, method: &str, request: Value) -> Result<Value, String> {
+        rpc_call(&self.rpc, method, json!([request]))
+    }
+
+    fn address_hex(&self) -> String {
+        hex::encode(self.key.address().0)
+    }
+
+    /// Sign and send a transaction of `tx_type` carrying `data`, at the next
+    /// nonce of this run.
+    fn send(&mut self, tx_type: TransactionType, data: Vec<u8>) -> Result<String, String> {
+        let nonce = match self.next_nonce {
+            Some(n) => n,
+            None => {
+                let value = rpc_call(
+                    &self.rpc,
+                    "bud_getNonce",
+                    json!([self.key.address().to_hex()]),
+                )?;
+                parse_rpc_u64(&value, "bud_getNonce")?
+            }
+        };
+        let mut tx = v5_template(tx_type, 0, self.fee);
+        tx.data = data;
+        let hash = send_v5_hash(&self.rpc, &self.key, tx, Some(nonce))?;
+        self.next_nonce = Some(nonce.saturating_add(1));
+        Ok(hash)
+    }
+
+    fn send_bud(&mut self, tx: BudTx) -> Result<String, String> {
+        self.send(TransactionType::Bud(Box::new(tx)), Vec::new())
+    }
+
+    /// Wait until every transaction of `hashes` is in a block.
+    fn wait_included(&self, hashes: &[String]) -> Result<(), String> {
+        let deadline = Instant::now() + self.wait.max(Duration::from_secs(60));
+        for hash in hashes {
+            loop {
+                let receipt = rpc_call(
+                    &self.rpc,
+                    "bud_getTransactionReceipt",
+                    json!([hash.as_str()]),
+                )?;
+                if !receipt.is_null() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "transaction {hash} is not in a block yet; the chain refused it or \
+                         is slow (check it with `bud_txPrecheck`)"
+                    ));
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        Ok(())
+    }
+
+    fn plan(&self, object_len: u64, days: u64) -> Result<Plan, String> {
+        let v = self.call(
+            "bud_storagePlan",
+            json!({ "object_len": object_len.max(1), "lifetime_days": days.max(1) }),
+        )?;
+        let num = |field: &str| -> Result<u64, String> {
+            v.get(field)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("bud_storagePlan answered no `{field}`"))
+        };
+        Ok(Plan {
+            registrable: v
+                .get("registrable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            symbols_per_segment: u32::try_from(num("symbols_per_segment")?)
+                .map_err(|_| "symbols_per_segment out of range")?,
+            lifetime_epochs: num("lifetime_epochs")?,
+            epoch: num("epoch")?,
+            epochs_per_day: num("epochs_per_day")?.max(1),
+            fee_atoms: v
+                .pointer("/standalone/fee_atoms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            full_holders: num("full_holders")?,
+            needed_holders: num("needed_holders")?,
+        })
+    }
+
+    /// The wallet catalog the chain points at, and that version's object.
+    /// A wallet that never wrote one starts empty.
+    fn load_catalog(&self) -> Result<(Catalog, Option<ObjectKey>), String> {
+        let ptr = self.call(
+            "bud_storageGetCatalog",
+            json!({ "tag": hex::encode(self.root.catalog_tag()) }),
+        )?;
+        let Some(raw) = ptr.get("object").and_then(Value::as_str) else {
+            return Ok((Catalog::new(), None));
+        };
+        let head = parse_key(raw)?;
+        match self.open_with(&head, Some(&self.root.catalog_key())) {
+            Ok(bytes) => {
+                let cat = Catalog::decode(&bytes).map_err(|e| format!("catalog: {e}"))?;
+                Ok((cat, Some(head)))
+            }
+            Err(fetch_err) => {
+                // This machine sealed the version the chain points at and
+                // its delivery was cut short: read the sealed copy it kept.
+                match self.local_catalog()? {
+                    Some((object, key)) if key == head => {
+                        let (cat, _) = Catalog::open(&object, &self.root)
+                            .map_err(|e| format!("catalog: {e}"))?;
+                        Ok((cat, Some(head)))
+                    }
+                    _ => Err(format!(
+                        "the wallet catalog {} does not download yet ({fetch_err}); \
+                         if this machine wrote it, run `bud storage deliver`",
+                        hex::encode(head)
+                    )),
+                }
+            }
+        }
+    }
+
+    /// The last catalog version this machine sealed, and its commitment.
+    fn local_catalog(&self) -> Result<Option<(Object, ObjectKey)>, String> {
+        let path = self.state_dir.join("catalog.bof");
+        let Ok(raw) = std::fs::read(&path) else {
+            return Ok(None);
+        };
+        let mut meter = Meter::for_object((raw.len() as u64).saturating_mul(8) + (1 << 20));
+        let object =
+            Object::decode(&raw, &mut meter).map_err(|e| format!("{}: {e:?}", path.display()))?;
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let key = commit_object(&raw, &profile).ok_or("the local catalog does not commit")?;
+        Ok(Some((object, key)))
+    }
+
+    /// Seal `cat` as the next catalog version over `prev`, keep a sealed
+    /// copy, register it and point the chain at it. Returns what to deliver.
+    fn commit_catalog(
+        &mut self,
+        cat: &Catalog,
+        prev: Option<ObjectKey>,
+        pending: &mut Vec<String>,
+    ) -> Result<PreparedUpload, String> {
+        let object = cat
+            .seal(&self.root, fresh_sealed_salt(), prev)
+            .map_err(|e| format!("catalog: {e}"))?;
+        let encoded = object.encode().map_err(|e| format!("catalog: {e:?}"))?;
+        let plan = self.plan(encoded.len() as u64, CATALOG_DAYS)?;
+        let prepared = client::prepare_sealed(&object, plan.symbols_per_segment)
+            .map_err(|e| format!("catalog: {e}"))?;
+        write_private(&self.state_dir.join("catalog.bof"), &encoded)?;
+        pending.push(self.send_bud(BudTx::RegisterObject {
+            record: prepared.record.clone(),
+            lifetime_epochs: plan.lifetime_epochs,
+            gateway: None,
+        })?);
+        pending.push(self.send_bud(BudTx::SetCatalog {
+            tag: self.root.catalog_tag(),
+            object: prepared.record.commitment,
+        })?);
+        Ok(prepared)
+    }
+
+    /// Deliver a new catalog version, then delete the version it replaced:
+    /// each version holds every device's whole log.
+    fn finish_catalog(
+        &mut self,
+        prepared: &PreparedUpload,
+        prev: Option<ObjectKey>,
+    ) -> Result<(), String> {
+        self.deliver(prepared)?;
+        if let Some(prev) = prev.filter(|p| *p != prepared.record.commitment) {
+            if let Err(e) = self.send_bud(BudTx::DeleteObject { object: prev }) {
+                eprintln!("note: the previous catalog version stays until it expires: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for each segment's placement and hand every holder its share.
+    fn deliver(&self, prepared: &PreparedUpload) -> Result<(), String> {
+        let object = prepared.record.commitment;
+        let mut wait = Wait::until(Instant::now() + self.wait);
+        for (segment, symbols) in (0u64..).zip(&prepared.segments) {
+            let path = prepared
+                .segment_path(segment)
+                .ok_or("the upload has no path for a segment")?;
+            self.deliver_segment(&object, segment, symbols, &path, &mut wait)?;
+        }
+        println!("delivered {}", hex::encode(object));
+        Ok(())
+    }
+
+    /// [`Self::deliver`] for a streaming upload: each segment is coded
+    /// again from the source and handed over, one segment in memory.
+    /// `roots` are the segment roots [`StreamUpload::record`] returned.
+    fn deliver_stream(
+        &self,
+        stream: &StreamUpload<'_>,
+        object: &ObjectKey,
+        roots: &[[u8; 32]],
+    ) -> Result<(), String> {
+        let mut wait = Wait::until(Instant::now() + self.wait);
+        let mut failure = None;
+        let coded = stream.for_each_segment(|segment, symbols, root| {
+            let index = usize::try_from(segment).map_err(|_| PipelineError::TooLarge)?;
+            let path = (roots.get(index) == Some(root))
+                .then(|| prove_segment_root(roots, index))
+                .flatten()
+                .ok_or(PipelineError::CommitmentMismatch)?;
+            self.deliver_segment(object, segment, symbols, &path, &mut wait)
+                .map_err(|e| {
+                    failure = Some(e);
+                    PipelineError::ContentMismatch
+                })
+        });
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        match coded {
+            Ok(commitment) if commitment == *object => {
+                println!("delivered {}", hex::encode(object));
+                Ok(())
+            }
+            Ok(_) | Err(PipelineError::CommitmentMismatch) => {
+                Err("the source no longer rebuilds the object".into())
+            }
+            Err(e) => Err(format!("coding: {e:?}")),
+        }
+    }
+
+    /// Hand every holder of `segment` its share of `symbols`, waiting for
+    /// the placement to be drawn first.
+    fn deliver_segment(
+        &self,
+        object: &ObjectKey,
+        segment: u64,
+        symbols: &[Symbol],
+        path: &[PathStep],
+        wait: &mut Wait,
+    ) -> Result<(), String> {
+        let object_hex = hex::encode(object);
+        let shares: Vec<Share> = loop {
+            let answer = self.call(
+                "bud_storageGetPlacement",
+                json!({ "object": object_hex, "segment": segment }),
+            )?;
+            let shares = client::shares_from_answer(segment, &answer);
+            if !shares.is_empty() {
+                break shares;
+            }
+            if Instant::now() > wait.deadline {
+                return Err(format!(
+                    "the placement of {object_hex} is not drawn yet; run \
+                     `bud storage deliver {object_hex} --file <the file>` later"
+                ));
+            }
+            if !wait.told {
+                println!("waiting for the placement of {object_hex} ...");
+                wait.told = true;
+            }
+            std::thread::sleep(POLL);
+        };
+        for share in &shares {
+            for batch in client::cut_share(object, symbols, path, share)
+                .map_err(|e| format!("cutting a share: {e}"))?
+            {
+                let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
+                let answer = self.call(
+                    "bud_storagePutSymbols",
+                    json!({
+                        "holder": hex::encode(share.holder),
+                        "object": object_hex,
+                        "segment": segment,
+                        "items": items,
+                    }),
+                )?;
+                if let Some(err) = answer.get("relay_error").and_then(Value::as_str) {
+                    eprintln!(
+                        "note: holder {} did not take segment {segment} yet: {err}",
+                        hex::encode(share.holder)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The record of a live object and its segmentation.
+    fn record_of(&self, object: &ObjectKey) -> Result<(ObjectRecord, Segmentation), String> {
+        let object_hex = hex::encode(object);
+        let answer = self.call("bud_storageGetObject", json!({ "object": object_hex }))?;
+        let record =
+            client::record_from_answer(&answer).map_err(|e| format!("{object_hex}: {e}"))?;
+        let seg = Segmentation::new(record.object_len, &record.profile)
+            .ok_or("the record names no segmentation")?;
+        Ok((record, seg))
+    }
+
+    /// The record of a live object and enough symbols of every segment to
+    /// decode it, Full holders first. Nothing is trusted yet: the caller
+    /// checks the symbols against the record. Small objects only: the
+    /// whole object is in memory; [`Self::view_to`] streams.
+    fn fetch(&self, object: &ObjectKey) -> Result<(ObjectRecord, Vec<Symbol>), String> {
+        let (record, seg) = self.record_of(object)?;
+        let mut symbols = Vec::new();
+        for segment in 0..seg.count() {
+            symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+        }
+        Ok((record, symbols))
+    }
+
+    /// Enough symbols of one segment to decode it, Full holders first, and
+    /// the roots the holders claim for it. Nothing is trusted yet.
+    fn fetch_segment(
+        &self,
+        object: &ObjectKey,
+        seg: &Segmentation,
+        segment: u64,
+    ) -> Result<SegmentFetch, String> {
+        let object_hex = hex::encode(object);
+        let need = seg
+            .source_symbols(segment)
+            .unwrap_or(0)
+            .saturating_add(FETCH_SLACK);
+        let placement = self.call(
+            "bud_storageGetPlacement",
+            json!({ "object": object_hex, "segment": segment }),
+        )?;
+        let mut fetch = SegmentFetch::default();
+        let mut got = 0u64;
+        for share in client::shares_from_answer(segment, &placement) {
+            let end = share.first_esi.saturating_add(share.symbols);
+            let mut esi = share.first_esi;
+            while esi < end && got < need {
+                let count = (end - esi).min(64);
+                let Ok(answer) = self.read_symbols(&share, &object_hex, esi, count) else {
+                    break;
+                };
+                for claim in client::roots_from_answer(&answer) {
+                    if !fetch.roots.contains(&claim) {
+                        fetch.roots.push(claim);
+                    }
+                }
+                let batch = client::symbols_from_answer(&answer);
+                if batch.is_empty() {
+                    break;
+                }
+                got = got.saturating_add(batch.len() as u64);
+                fetch.symbols.extend(batch);
+                esi = esi.saturating_add(count);
+            }
+            if got >= need {
+                break;
+            }
+        }
+        Ok(fetch)
+    }
+
+    /// One `bud_storageGetSymbols` answer, retried while the node's rate
+    /// limit refuses it.
+    fn read_symbols(
+        &self,
+        share: &Share,
+        object_hex: &str,
+        first_esi: u32,
+        count: u32,
+    ) -> Result<Value, String> {
+        let request = json!({
+            "holder": hex::encode(share.holder),
+            "object": object_hex,
+            "segment": share.segment,
+            "first_esi": first_esi,
+            "count": count,
+        });
+        let mut tries = 0;
+        loop {
+            match self.call("bud_storageGetSymbols", request.clone()) {
+                Ok(answer) => return Ok(answer),
+                Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// View `object`, sealed under `key` or public, segment by segment into
+    /// `out`: one segment in memory whatever the object's size. Returns the
+    /// content length. Bytes reach `out` as each segment is accepted, so a
+    /// failed view leaves a prefix behind: [`Self::view_into`] removes it.
+    fn view_to(
+        &self,
+        object: &ObjectKey,
+        key: Option<&ContentKey>,
+        out: &mut dyn Write,
+    ) -> Result<u64, String> {
+        let (record, seg) = self.record_of(object)?;
+        // A derivative is small (one base-codec block): its base is viewed
+        // first, then its delta rebuilds the content against it.
+        if let Some(base) = record.reference.base {
+            let mut base_content = Vec::new();
+            self.view_to(&base, None, &mut base_content)?;
+            let mut symbols = Vec::new();
+            for segment in 0..seg.count() {
+                symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+            }
+            let content = client::open_view_derived(&record, symbols, &base_content)
+                .map_err(|e| e.to_string())?;
+            out.write_all(&content).map_err(|e| e.to_string())?;
+            return u64::try_from(content.len()).map_err(|e| e.to_string());
+        }
+        client::open_view_stream(&record, key, out, |segment| {
+            self.fetch_segment(object, &seg, segment)
+                .map_err(|e| PipelineError::Fountain(FountainError::Io(e)))
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::view_to`] into a new file at `path`, readable by this user
+    /// alone, removed again if the view fails.
+    fn view_into(
+        &self,
+        object: &ObjectKey,
+        key: Option<&ContentKey>,
+        path: &Path,
+    ) -> Result<u64, String> {
+        let guard = TempFile::new(path);
+        let file = create_private(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let len = self.view_to(object, key, &mut writer)?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| format!("{}: {}", path.display(), e.error()))?;
+        file.sync_all()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        guard.keep();
+        Ok(len)
+    }
+
+    /// [`Self::view_into`] a `.part` file beside `out`, renamed to `out`
+    /// once the whole content is checked.
+    fn view_to_file(
+        &self,
+        object: &ObjectKey,
+        key: Option<&ContentKey>,
+        out: &Path,
+    ) -> Result<u64, String> {
+        let mut part = out.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let len = self.view_into(object, key, &part)?;
+        std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok(len)
+    }
+
+    /// Download and open a small `object`, sealed under `key` or public.
+    fn open_with(&self, object: &ObjectKey, key: Option<&ContentKey>) -> Result<Vec<u8>, String> {
+        let mut content = Vec::new();
+        self.view_to(object, key, &mut content)?;
+        Ok(content)
+    }
+
+    /// The content key of a sealed catalog entry.
+    fn key_of(&self, entry: &CatalogEntry) -> Option<ContentKey> {
+        (entry.visibility == EntryVisibility::Sealed)
+            .then(|| self.root.content_key(entry.device, entry.index))
+    }
+
+    fn open_content(&self, t: &Target) -> Result<Vec<u8>, String> {
+        let key = t.entry.as_ref().and_then(|e| self.key_of(e));
+        self.open_with(&t.object, key.as_ref())
+    }
+
+    /// The BOF-1 object itself, checked against the record.
+    fn fetch_bof(&self, object: &ObjectKey) -> Result<Object, String> {
+        let (record, symbols) = self.fetch(object)?;
+        let verified = verify_object_symbols(&record, symbols).map_err(|e| format!("{e:?}"))?;
+        let bytes = decode_object(&record, verified).map_err(|e| format!("{e:?}"))?;
+        let mut meter = Meter::for_object(record.object_len.saturating_mul(8) + (1 << 20));
+        Object::decode(&bytes, &mut meter).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Mint a `SocialFi` NFT over `object` and bind it; its id.
+    fn mint_and_bind(
+        &mut self,
+        object: &ObjectKey,
+        name: &str,
+        visibility: EntryVisibility,
+    ) -> Result<u64, String> {
+        let meta = match visibility {
+            EntryVisibility::Sealed => NftMeta::Sealed {
+                meta_commitment: self.root.nft_meta_commitment(object, name),
+            },
+            EntryVisibility::Public => NftMeta::Public {
+                author_name: None,
+                tags: Vec::new(),
+            },
+        };
+        let data = bincode::serialize(&NftMintData {
+            object: *object,
+            meta,
+        })
+        .map_err(|e| e.to_string())?;
+        let before = self.nfts_over(object)?;
+        let hash = self.send(TransactionType::NftMint, data)?;
+        self.wait_included(&[hash])?;
+        let id = self
+            .nfts_over(object)?
+            .into_iter()
+            .find(|id| !before.contains(id))
+            .ok_or("the mint left no NFT over the object")?;
+        let hash = self.send_bud(BudTx::BindNft {
+            nft: derive_bud_nft_id(id),
+            object: *object,
+        })?;
+        self.wait_included(&[hash])?;
+        println!("minted NFT {id} over {}", hex::encode(object));
+        Ok(id)
+    }
+
+    /// Public `source` coded against the shared dictionary object `dict`,
+    /// when that pays; `None` stores it alone. The dictionary is viewed and
+    /// checked first, so a commitment that names no dictionary is refused.
+    fn derive_from_dictionary(
+        &self,
+        source: &FileSource,
+        dict: &ObjectKey,
+        symbols_per_segment: u32,
+    ) -> Result<Option<PreparedUpload>, String> {
+        if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
+            return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
+        }
+        let mut dictionary = Vec::new();
+        self.view_to(dict, None, &mut dictionary)?;
+        if !bud_codec::codecs::is_shared_dictionary(&dictionary) {
+            return Err(format!("{} is not a shared dictionary", hex::encode(dict)));
+        }
+        let mut content = Vec::new();
+        source
+            .reopen()
+            .and_then(|mut r| r.read_to_end(&mut content))
+            .map_err(|e| format!("cannot read the source: {e}"))?;
+        let prepared = client::prepare_derived(
+            &content,
+            (&dictionary, *dict),
+            symbols_per_segment,
+            &self.limits,
+        )
+        .map_err(|e| format!("coding: {e}"))?;
+        match &prepared {
+            Some(p) => println!(
+                "coded against dictionary {}: {} bytes",
+                hex::encode(dict),
+                p.record.object_len
+            ),
+            None => println!("the dictionary does not pay for this file: stored alone"),
+        }
+        Ok(prepared)
+    }
+
+    /// A delta of public `source` against a near copy the network already
+    /// holds, when one pays: the node's own similarity index names the
+    /// candidates, the client views each and keeps the first delta under
+    /// half of storing the content alone. `None`: store it alone.
+    fn derive_from_base(
+        &self,
+        source: &FileSource,
+        record: &ObjectRecord,
+        symbols_per_segment: u32,
+    ) -> Result<Option<PreparedUpload>, String> {
+        let Some(sketch) = record.reference.sketch else {
+            return Ok(None);
+        };
+        if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
+            return Ok(None);
+        }
+        // A node without the index answers an error: the content is then
+        // stored alone, as it always may be.
+        let Ok(answer) = self.call(
+            "bud_storageFindBase",
+            json!({ "sketch": hex::encode(sketch.0) }),
+        ) else {
+            return Ok(None);
+        };
+        let candidates: Vec<ObjectKey> = answer
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|c| {
+                        c.get("content_len")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|l| l <= 2 * bud_codec::MAX_BLOCK_BYTES)
+                    })
+                    .filter_map(|c| c.get("object").and_then(Value::as_str))
+                    .filter_map(|h| hex::decode(h).ok()?.try_into().ok())
+                    .take(BASE_CANDIDATES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut content = Vec::new();
+        source
+            .reopen()
+            .and_then(|mut r| r.read_to_end(&mut content))
+            .map_err(|e| format!("cannot read the source: {e}"))?;
+        for base in candidates {
+            let mut base_content = Vec::new();
+            if self.view_to(&base, None, &mut base_content).is_err() {
+                continue;
+            }
+            if let Some(prepared) = client::prepare_derived(
+                &content,
+                (&base_content, base),
+                symbols_per_segment,
+                &self.limits,
+            )
+            .map_err(|e| format!("coding: {e}"))?
+            {
+                println!(
+                    "near copy of {}: storing a {}-byte delta",
+                    hex::encode(base),
+                    prepared.record.object_len
+                );
+                return Ok(Some(prepared));
+            }
+        }
+        Ok(None)
+    }
+
+    fn nfts_over(&self, object: &ObjectKey) -> Result<Vec<u64>, String> {
+        let answer = self.call(
+            "bud_storageGetNftObject",
+            json!({ "owner": self.address_hex(), "object": hex::encode(object) }),
+        )?;
+        Ok(answer
+            .get("nfts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|n| n.get("socialfi_id").and_then(Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// How `put` stores a file.
+struct PutHow {
+    /// In the open.
+    public: bool,
+    /// Days paid for.
+    days: u64,
+    /// Mint and bind an NFT over the object.
+    mint: bool,
+    /// The shared dictionary a public upload codes against.
+    dictionary: Option<ObjectKey>,
+}
+
+/// Train a shared dictionary for `class` from `samples` and write it to
+/// `out`: each sample joins the class corpus as public content, and the
+/// first generation is trained from them.
+fn train_dictionary(
+    class: &str,
+    out: &Path,
+    max_bytes: usize,
+    samples: &[PathBuf],
+) -> Result<(), String> {
+    use budlum_core::bud::compression_context::ContextState;
+    use budlum_core::bud::content_id::ContentId;
+    let mut state = ContextState::default();
+    for path in samples {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        state
+            .register_corpus_candidate(ContentId::public(&bytes), class, &bytes)
+            .map_err(|e| format!("{}: {e:?}", path.display()))?;
+    }
+    let manifest = state
+        .rotate_context(class, max_bytes)
+        .map_err(|e| format!("training: {e:?}"))?;
+    std::fs::write(out, &manifest.dictionary).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "trained a {}-byte dictionary for {class} from {} samples, manifest {}",
+        manifest.dictionary.len(),
+        manifest.corpus_ids.len(),
+        hex::encode(manifest.manifest_digest)
+    );
+    println!(
+        "publish it with `bud storage put --public {}`, then upload with `--dictionary <its commitment>`",
+        out.display()
+    );
+    Ok(())
+}
+
+fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Result<(), String> {
+    let PutHow {
+        public,
+        days,
+        mint,
+        dictionary,
+    } = *how;
+    let source =
+        FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let len = source.content_len();
+    let plan = s.plan(len, days)?;
+    if !plan.registrable {
+        return Err(format!(
+            "the network holds {} Full custodians of the {} a registration needs",
+            plan.full_holders, plan.needed_holders
+        ));
+    }
+    let (mut cat, head) = s.load_catalog()?;
+    let index = cat.next_index(s.device);
+    let visibility = if public {
+        EntryVisibility::Public
+    } else {
+        EntryVisibility::Sealed
+    };
+    let stream = code(
+        s,
+        &source,
+        visibility,
+        (s.device, index),
+        plan.symbols_per_segment,
+    )?;
+    let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    // Public content coded against a named shared dictionary, or close to
+    // a base already held, is stored as a derivative.
+    let derived = match (public, dictionary) {
+        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.symbols_per_segment)?,
+        (true, None) => s.derive_from_base(&source, &record, plan.symbols_per_segment)?,
+        (false, _) => None,
+    };
+    let record = derived.as_ref().map_or(record, |d| d.record.clone());
+    let object = record.commitment;
+    if cat.view().entries.contains_key(&object) {
+        return Err(format!(
+            "the wallet already holds this object ({}); `bud storage deliver` finishes it",
+            hex::encode(object)
+        ));
+    }
+    println!(
+        "{} {} bytes as {} for {} epochs, fee {} atoms",
+        if public { "uploading" } else { "sealing" },
+        len,
+        hex::encode(object),
+        plan.lifetime_epochs,
+        plan.fee_atoms
+    );
+    let hash = s.send_bud(BudTx::RegisterObject {
+        record,
+        lifetime_epochs: plan.lifetime_epochs,
+        gateway: None,
+    })?;
+    s.wait_included(&[hash])?;
+    let nft = if mint {
+        Some(s.mint_and_bind(&object, name, visibility)?)
+    } else {
+        None
+    };
+    cat.append(
+        s.device,
+        CatalogOp::Add(CatalogEntry {
+            device: s.device,
+            index,
+            object,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            visibility,
+            len,
+            nft,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    match &derived {
+        Some(prepared) => s.deliver(prepared)?,
+        None => s.deliver_stream(&stream, &object, &roots)?,
+    }
+    s.finish_catalog(&cat_prepared, head)?;
+    println!("object: {}", hex::encode(object));
+    Ok(())
+}
+
+/// Stream `source` for upload: sealed at the wallet's path `(device,
+/// index)` or public. Coding reads the source again at each pass and keeps
+/// one segment in memory; the codec's spool lives in the state directory.
+fn code<'a>(
+    s: &Session,
+    source: &'a dyn Reopen,
+    visibility: EntryVisibility,
+    path: (u32, u64),
+    symbols_per_segment: u32,
+) -> Result<StreamUpload<'a>, String> {
+    match visibility {
+        EntryVisibility::Sealed => client::seal_stream(
+            source,
+            &s.root,
+            path,
+            symbols_per_segment,
+            &s.limits,
+            &s.state_dir,
+        ),
+        EntryVisibility::Public => client::prepare_upload_stream(
+            source,
+            None,
+            symbols_per_segment,
+            &s.limits,
+            &s.state_dir,
+        ),
+    }
+    .map_err(|e| format!("coding: {e}"))
+}
+
+fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Result<(), String> {
+    // The catalog first: a version this machine sealed and did not finish.
+    if let Some((object, key)) = s.local_catalog()? {
+        let answer = s.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(key) }),
+        )?;
+        if answer.get("status").and_then(Value::as_str) == Some("live")
+            && answer.get("custody_confirmed").and_then(Value::as_bool) != Some(true)
+        {
+            let sps = record_sps(&answer)?;
+            let prepared = client::prepare_sealed(&object, sps).map_err(|e| e.to_string())?;
+            s.deliver(&prepared)?;
+        }
+    }
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let file = file.ok_or("give --file: the object is rebuilt from it")?;
+    let (cat, _) = s.load_catalog()?;
+    let t = resolve(&cat.view(), target)?;
+    let entry = t
+        .entry
+        .ok_or("the wallet catalog does not list this object")?;
+    let source =
+        FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(t.object) }),
+    )?;
+    // The seal salt derives from the Data Root, the path and the content,
+    // so any device of this wallet rebuilds the same object.
+    let stream = code(
+        s,
+        &source,
+        entry.visibility,
+        (entry.device, entry.index),
+        record_sps(&answer)?,
+    )?;
+    let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    if record.commitment != t.object {
+        return Err(format!(
+            "{} does not rebuild object {}",
+            file.display(),
+            hex::encode(t.object)
+        ));
+    }
+    s.deliver_stream(&stream, &t.object, &roots)
+}
+
+fn record_sps(answer: &Value) -> Result<u32, String> {
+    answer
+        .get("symbols_per_segment")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| "the object is not live".to_owned())
+}
+
+/// What `bud storage grant --out` writes for the grantee.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GrantToken {
+    grant_tag: String,
+    object: String,
+    capsule: String,
+}
+
+/// The object a grant someone gave this wallet names, and its content key
+/// once the grant row and the capsule check out.
+fn open_granted(
+    s: &Session,
+    path: &Path,
+    target: Option<&str>,
+) -> Result<(ObjectKey, ContentKey), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let token: GrantToken =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let grant_tag = parse_key(&token.grant_tag)?;
+    let capsule_bytes =
+        hex::decode(token.capsule.trim_start_matches("0x")).map_err(|e| format!("capsule: {e}"))?;
+    let status = s.call(
+        "bud_storageGetGrant",
+        json!({ "grant_tag": hex::encode(grant_tag) }),
+    )?;
+    match status.get("status").and_then(Value::as_str) {
+        Some("active") => {}
+        Some(other) => return Err(format!("the grant is {other}")),
+        None => return Err("the chain holds no such grant".into()),
+    }
+    if status
+        .get("capsule")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        != budlum_core::bud::grants::capsule_commitment(&capsule_bytes).map(hex::encode)
+    {
+        return Err("the capsule is not the one the grant row commits to".into());
+    }
+    let capsule = Capsule::from_bytes(&capsule_bytes).map_err(|e| format!("capsule: {e:?}"))?;
+    let receive = s
+        .root
+        .receive_key()
+        .map_err(|e| format!("receive key: {e}"))?;
+    let (object, key) = capsule
+        .open_direct(&receive, &grant_tag)
+        .map_err(|_| "the grant was not sealed to this wallet")?;
+    if let Some(target) = target {
+        if parse_key(target)? != object {
+            return Err("the grant opens another object".into());
+        }
+    }
+    Ok((object, key))
+}
+
+fn delete(s: &mut Session, target: &str) -> Result<(), String> {
+    let (mut cat, head) = s.load_catalog()?;
+    let t = resolve(&cat.view(), target)?;
+    let mut pending = vec![s.send_bud(BudTx::DeleteObject { object: t.object })?];
+    if t.entry.is_none() {
+        s.wait_included(&pending)?;
+        println!("deleted {}", hex::encode(t.object));
+        return Ok(());
+    }
+    cat.append(s.device, CatalogOp::Remove { object: t.object })
+        .map_err(|e| e.to_string())?;
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    s.finish_catalog(&cat_prepared, head)?;
+    println!("deleted {}", hex::encode(t.object));
+    Ok(())
+}
+
+struct GrantArgs<'a> {
+    target: &'a str,
+    to: &'a str,
+    once: bool,
+    until: Option<u64>,
+    note: &'a str,
+    out: Option<&'a Path>,
+}
+
+fn grant(s: &mut Session, args: &GrantArgs<'_>) -> Result<(), String> {
+    let (mut cat, head) = s.load_catalog()?;
+    let t = resolve(&cat.view(), args.target)?;
+    let mut entry = t
+        .entry
+        .ok_or("the wallet catalog does not list this object")?;
+    let content_key = s
+        .key_of(&entry)
+        .ok_or("a public object needs no grant: anyone reads it")?;
+    let receive_public =
+        hex::decode(args.to.trim_start_matches("0x")).map_err(|e| format!("--to: {e}"))?;
+    let plan = s.plan(1, 1)?;
+    // A grant hangs on an NFT: mint one over the object if it has none.
+    let id = match entry.nft {
+        Some(id) => id,
+        None => {
+            let id = s.mint_and_bind(&t.object, &entry.name, entry.visibility)?;
+            entry.nft = Some(id);
+            cat.append(
+                s.device,
+                CatalogOp::Move {
+                    from: t.object,
+                    to: entry.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+    let nft = derive_bud_nft_id(id);
+    let mut grant_nonce = [0u8; 32];
+    {
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut grant_nonce);
+    }
+    let until = args
+        .until
+        .unwrap_or_else(|| plan.epoch.saturating_add(30 * plan.epochs_per_day));
+    let policy = if args.once {
+        GrantPolicy::ONCE
+    } else {
+        GrantPolicy::DIRECT
+    };
+    let (row, tx) = client::grant(
+        &s.root,
+        &GrantRequest {
+            nft,
+            grant_nonce,
+            object: t.object,
+            content_key: &content_key,
+            receive_public: &receive_public,
+            policy,
+            expires_at_epoch: until,
+        },
+        plan.epoch,
+    )
+    .map_err(|e| e.to_string())?;
+    let BudTx::IssueViewGrant { capsule, .. } = &tx else {
+        return Err("the grant builder made another transaction".into());
+    };
+    let token = GrantToken {
+        grant_tag: hex::encode(row.grant_tag),
+        object: hex::encode(t.object),
+        capsule: hex::encode(capsule),
+    };
+    let mut pending = vec![s.send_bud(tx.clone())?];
+    cat.append(
+        s.device,
+        CatalogOp::GrantGiven(CatalogGrant {
+            grant_tag: row.grant_tag,
+            object: t.object,
+            note: args.note.to_owned(),
+            until_epoch: until,
+            origin: Some(GrantOrigin { nft, grant_nonce }),
+            capsule: None,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    let text = serde_json::to_string_pretty(&token).map_err(|e| e.to_string())?;
+    match args.out {
+        Some(path) => {
+            write_private(path, text.as_bytes())?;
+            println!("grant written to {}", path.display());
+        }
+        None => println!("{text}"),
+    }
+    s.finish_catalog(&cat_prepared, head)
+}
+
+fn revoke(s: &mut Session, grant_tag: &str) -> Result<(), String> {
+    let (mut cat, head) = s.load_catalog()?;
+    let tag = parse_key(grant_tag)?;
+    let given = cat
+        .view()
+        .given
+        .get(&tag)
+        .cloned()
+        .ok_or("this wallet gave no such grant")?;
+    let origin = given
+        .origin
+        .ok_or("the catalog keeps no origin for this grant")?;
+    let mut pending =
+        vec![s.send_bud(client::revoke(&s.root, &origin.nft, &origin.grant_nonce))?];
+    cat.append(s.device, CatalogOp::GrantRevoked { grant_tag: tag })
+        .map_err(|e| e.to_string())?;
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    println!("revoked {}", hex::encode(tag));
+    s.finish_catalog(&cat_prepared, head)
+}
+
+/// What `buy` keeps for `unlock`: the seed opens the posted key and, if the
+/// key is wrong, proves the dispute.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SaleTicket {
+    listing: String,
+    sale: String,
+    object: String,
+    seed: String,
+}
+
+fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), String> {
+    use budlum_core::data_market::sale::{listing_id, sale_key_digest};
+    let (mut cat, head) = s.load_catalog()?;
+    let t = resolve(&cat.view(), target)?;
+    let mut entry = t
+        .entry
+        .ok_or("the wallet catalog does not list this object")?;
+    let content_key = s
+        .key_of(&entry)
+        .ok_or("public content is not sold: anyone reads it already")?;
+    let mut pending = Vec::new();
+    // A listing hangs on an NFT the seller holds: mint one if it has none.
+    let id = match entry.nft {
+        Some(id) => id,
+        None => {
+            let id = s.mint_and_bind(&t.object, &entry.name, entry.visibility)?;
+            entry.nft = Some(id);
+            cat.append(
+                s.device,
+                CatalogOp::Move {
+                    from: t.object,
+                    to: entry.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+    let receive = s
+        .root
+        .receive_key()
+        .map_err(|e| format!("receive key: {e}"))?;
+    let key_digest = sale_key_digest(&t.object, &content_key.0);
+    pending.push(s.send_bud(BudTx::ListForSale {
+        nft: derive_bud_nft_id(id),
+        object: t.object,
+        price_atoms: price,
+        key_digest,
+        receive_key: receive.public_key().to_vec(),
+        board_grant: None,
+        bond_atoms: bond,
+        preview: None,
+    })?);
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    let mut seller = [0u8; 32];
+    seller.copy_from_slice(&s.key.address().0);
+    println!(
+        "listed {}",
+        hex::encode(listing_id(&seller, &t.object, &key_digest))
+    );
+    s.finish_catalog(&cat_prepared, head)
+}
+
+fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
+    use budlum_core::crypto::hpke::encapsulate_seeded;
+    use budlum_core::data_market::sale::sale_id;
+    let id = parse_key(listing)?;
+    let answer = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
+    if answer.get("mode").and_then(Value::as_str) != Some("online") {
+        return Err("no online listing with this id".into());
+    }
+    let receive_key = answer
+        .get("receive_key")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no receive key")
+        .and_then(|k| hex::decode(k).map_err(|_| "a malformed receive key"))?;
+    let object = answer
+        .get("object")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no object")?
+        .to_owned();
+    let mut seed = [0u8; 32];
+    {
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut seed);
+    }
+    let (encapsulated, _) =
+        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+    let mut buyer = [0u8; 32];
+    buyer.copy_from_slice(&s.key.address().0);
+    let sale = sale_id(&id, &buyer, &encapsulated, 0);
+    let record = SaleTicket {
+        listing: hex::encode(id),
+        sale: hex::encode(sale),
+        object,
+        seed: hex::encode(seed),
+    };
+    // The ticket is written before the payment: without its seed the key
+    // could neither be opened nor disputed.
+    let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    write_private(ticket, text.as_bytes())?;
+    let hash = s.send_bud(BudTx::BuySale {
+        listing: id,
+        encapsulated,
+    })?;
+    s.wait_included(&[hash])?;
+    println!("bought: sale {}, ticket {}", record.sale, ticket.display());
+    Ok(())
+}
+
+fn answer(s: &mut Session, listing: &str) -> Result<(), String> {
+    use budlum_core::data_market::sale::{apply_mask, sale_mask};
+    let id = parse_key(listing)?;
+    let found = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
+    let object = found
+        .get("object")
+        .and_then(Value::as_str)
+        .ok_or("no such listing")?;
+    let (cat, _) = s.load_catalog()?;
+    let t = resolve(&cat.view(), object)?;
+    let content_key = t
+        .entry
+        .as_ref()
+        .and_then(|e| s.key_of(e))
+        .ok_or("the wallet catalog holds no key for the listed object")?;
+    let receive = s
+        .root
+        .receive_key()
+        .map_err(|e| format!("receive key: {e}"))?;
+    let sales: Vec<[u8; 32]> = found
+        .get("sales")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|v| v.get("sale").and_then(Value::as_str))
+                .filter_map(|h| parse_key(h).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut pending = Vec::new();
+    for sale in sales {
+        let state = s.call("bud_storageGetSale", json!({ "sale": hex::encode(sale) }))?;
+        if state.get("stage").and_then(Value::as_str) != Some("awaiting_key") {
+            continue;
+        }
+        let enc = state
+            .get("encapsulated")
+            .and_then(Value::as_str)
+            .and_then(|h| hex::decode(h).ok())
+            .ok_or("a sale without its encapsulated key")?;
+        let secret = receive
+            .decapsulate(&enc)
+            .map_err(|e| format!("decapsulate: {e}"))?;
+        let masked_key = apply_mask(&content_key.0, &sale_mask(&sale, &secret));
+        pending.push(s.send_bud(BudTx::AnswerSale { sale, masked_key })?);
+        println!("answered {}", hex::encode(sale));
+    }
+    s.wait_included(&pending)
+}
+
+fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
+    use budlum_core::crypto::hpke::encapsulate_seeded;
+    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask};
+    let raw = std::fs::read_to_string(ticket)
+        .map_err(|e| format!("cannot read {}: {e}", ticket.display()))?;
+    let record: SaleTicket =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", ticket.display()))?;
+    let (sale, seed, object) = (
+        parse_key(&record.sale)?,
+        parse_key(&record.seed)?,
+        parse_key(&record.object)?,
+    );
+    let listing = s.call("bud_storageGetSale", json!({ "listing": record.listing }))?;
+    let state = s.call("bud_storageGetSale", json!({ "sale": record.sale }))?;
+    if state.get("stage").and_then(Value::as_str) != Some("key_posted") {
+        return Err("the seller has not posted the key yet".into());
+    }
+    let masked = state
+        .get("masked_key")
+        .and_then(Value::as_str)
+        .ok_or("no masked key")
+        .and_then(|h| parse_key(h).map_err(|_| "a malformed masked key"))?;
+    let receive_key = listing
+        .get("receive_key")
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
+        .ok_or("the listing names no receive key")?;
+    let digest = listing
+        .get("key_digest")
+        .and_then(Value::as_str)
+        .ok_or("the listing names no key digest")
+        .and_then(|h| parse_key(h).map_err(|_| "a malformed digest"))?;
+    let (_, secret) =
+        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+    let key = apply_mask(&masked, &sale_mask(&sale, &secret));
+    if sale_key_digest(&object, &key) != digest {
+        // The key is wrong: the seed proves it and the chain refunds.
+        let hash = s.send_bud(BudTx::DisputeSale { sale, seed })?;
+        s.wait_included(&[hash])?;
+        return Err("the posted key was wrong: disputed, the payment is refunded".into());
+    }
+    let content = s.open_with(&object, Some(&ContentKey(key)))?;
+    write_private(out, &content)?;
+    println!("opened {} into {}", hex::encode(object), out.display());
+    Ok(())
+}
+
+/// `publish` and `reseal`: the content moves to a new object of the other
+/// visibility, the NFT follows, the old object is deleted.
+fn change_visibility(
+    s: &mut Session,
+    target: &str,
+    days: u64,
+    to: EntryVisibility,
+) -> Result<(), String> {
+    let (mut cat, head) = s.load_catalog()?;
+    let t = resolve(&cat.view(), target)?;
+    let entry = t
+        .entry
+        .clone()
+        .ok_or("the wallet catalog does not list this object")?;
+    // Publishing and resealing always make a new object: what was public
+    // is only no longer served, never secret again.
+    let step = match to {
+        EntryVisibility::Public => visibility::Move::Publish,
+        EntryVisibility::Sealed => visibility::Move::Reseal,
+    };
+    match visibility::step(visibility_of(&cat.view(), &entry), step) {
+        Ok(visibility::Landing::NewObject(_)) => {}
+        _ => return Err(format!("the object is already {to:?}")),
+    }
+    // The content passes through a private file in the state directory,
+    // removed when this returns: one segment in memory at each step.
+    let plain = s
+        .state_dir
+        .join(format!("view-{}.part", hex::encode(t.object)));
+    let _plain_guard = TempFile::new(&plain);
+    let key = s.key_of(&entry);
+    let len = s.view_into(&t.object, key.as_ref(), &plain)?;
+    let source =
+        FileSource::open(&plain).map_err(|e| format!("cannot read {}: {e}", plain.display()))?;
+    let plan = s.plan(len, days)?;
+    let index = cat.next_index(s.device);
+    let stream = code(s, &source, to, (s.device, index), plan.symbols_per_segment)?;
+    let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    let object = record.commitment;
+    let mut pending = vec![s.send_bud(BudTx::RegisterObject {
+        record,
+        lifetime_epochs: plan.lifetime_epochs,
+        gateway: None,
+    })?];
+    if let Some(id) = entry.nft {
+        pending.push(
+            s.send_bud(BudTx::MoveNft {
+                nft: derive_bud_nft_id(id),
+                object,
+                sealed_meta: (to == EntryVisibility::Sealed)
+                    .then(|| s.root.nft_meta_commitment(&object, &entry.name)),
+            })?,
+        );
+    }
+    let moved = CatalogEntry {
+        device: s.device,
+        index,
+        object,
+        visibility: to,
+        ..entry
+    };
+    cat.append(
+        s.device,
+        CatalogOp::Move {
+            from: t.object,
+            to: moved,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    s.deliver_stream(&stream, &object, &roots)?;
+    s.finish_catalog(&cat_prepared, head)?;
+    let hash = s.send_bud(BudTx::DeleteObject { object: t.object })?;
+    s.wait_included(&[hash])?;
+    println!(
+        "{} {} as {}",
+        if to == EntryVisibility::Public {
+            "published"
+        } else {
+            "resealed"
+        },
+        hex::encode(t.object),
+        hex::encode(object)
+    );
+    Ok(())
+}
+
+fn status(s: &Session, t: &Target) -> Result<(), String> {
+    let object_hex = hex::encode(t.object);
+    let answer = s.call("bud_storageGetObject", json!({ "object": object_hex }))?;
+    let placement = s.call("bud_storageGetPlacement", json!({ "object": object_hex }))?;
+    let out = json!({
+        "object": object_hex,
+        "name": t.entry.as_ref().map(|e| e.name.clone()),
+        "status": answer.get("status"),
+        "sealed": answer.get("sealed"),
+        "object_len": answer.get("object_len"),
+        "segments": answer.get("segments"),
+        "custody_confirmed": answer.get("custody_confirmed"),
+        "expires_at_epoch": answer.get("expires_at_epoch"),
+        "repairs_due": answer.get("repairs_due"),
+        "placement": placement,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// Where a catalog entry stands: public, granted while the wallet has
+/// given a grant over it, sealed otherwise.
+fn visibility_of(view: &CatalogView, entry: &CatalogEntry) -> Visibility {
+    match entry.visibility {
+        EntryVisibility::Public => Visibility::Public,
+        EntryVisibility::Sealed if view.given.values().any(|g| g.object == entry.object) => {
+            Visibility::Granted
+        }
+        EntryVisibility::Sealed => Visibility::Sealed,
+    }
+}
+
+fn print_catalog(view: &CatalogView, head: Option<ObjectKey>) {
+    match head {
+        Some(head) => println!("catalog: {}", hex::encode(head)),
+        None => println!("catalog: none yet"),
+    }
+    for entry in view.entries.values() {
+        let state = visibility_of(view, entry);
+        println!(
+            "{}  {:>12}  {:<7}  {:<6}  {}  {}{}",
+            hex::encode(entry.object),
+            entry.len,
+            format!("{state:?}").to_lowercase(),
+            match visibility::card(state, false) {
+                visibility::Card::Open => "open",
+                visibility::Card::Preview => "preview",
+                visibility::Card::Sealed => "sealed",
+            },
+            entry.kind,
+            entry.name,
+            entry
+                .nft
+                .map(|id| format!("  nft {id}"))
+                .unwrap_or_default()
+        );
+    }
+    for (label, grants) in [("given", &view.given), ("received", &view.received)] {
+        for g in grants.values() {
+            println!(
+                "grant {label}  {}  object {}  until epoch {}  {}",
+                hex::encode(g.grant_tag),
+                hex::encode(g.object),
+                g.until_epoch,
+                g.note
+            );
+        }
+    }
+}
+
+fn qr_render(s: &Session, t: &Target, dir: &Path, repair: u32) -> Result<(), String> {
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(t.object) }),
+    )?;
+    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
+    let object = s.fetch_bof(&t.object)?;
+    let seconds = budlum_core::bud::qr::render_optical_seconds(&object, &record.profile, repair)
+        .map_err(|e| format!("rendering: {e:?}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut n = 0usize;
+    for second in &seconds {
+        for png in &second.png_frames {
+            let path = dir.join(format!("{n:06}.png"));
+            std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+            n += 1;
+        }
+    }
+    println!(
+        "{n} frames in {} ({} per second)",
+        dir.display(),
+        record.profile.fps
+    );
+    Ok(())
+}
+
+fn qr_play(s: &Session, t: &Target, dir: &Path, out: &Path) -> Result<(), String> {
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(t.object) }),
+    )?;
+    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    paths.sort();
+    let mut meter = Meter::for_object(record.object_len.saturating_mul(8) + (1 << 20));
+    let mut frames = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let png = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // An unreadable frame is skipped: the fountain needs only enough.
+        if let Ok(frame) = budlum_core::bud::qr::png_to_frame(&png, &mut meter) {
+            frames.push(frame);
+        }
+    }
+    let object = budlum_core::bud::two_path::extract_object_from_frames(
+        &frames,
+        &record.commitment,
+        &record.profile,
+        &mut meter,
+    )
+    .map_err(|e| format!("the frames do not rebuild the object: {e:?}"))?;
+    let bytes = match record.content_id.kind {
+        ContentIdKind::Public => object.public_content().map_err(|e| format!("{e:?}"))?,
+        ContentIdKind::Sealed => {
+            let entry = t
+                .entry
+                .as_ref()
+                .ok_or("a sealed object needs its catalog entry")?;
+            let key = s.key_of(entry).ok_or("no content key")?;
+            budlum_core::bud::seal::open_sealed_object(&object, &key, &mut meter)
+                .map_err(|e| format!("{e:?}"))?
+        }
+    };
+    write_private(out, &bytes)?;
+    println!(
+        "{} frames read, {} bytes to {}",
+        frames.len(),
+        bytes.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+/// Read a Single Frame picture back into the object's content, checked
+/// against the record it names.
+fn single_frame_play(s: &Session, t: &Target, png: &Path, out: &Path) -> Result<(), String> {
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(t.object) }),
+    )?;
+    let record = client::record_from_answer(&answer).map_err(|e| e.to_string())?;
+    let picture = std::fs::read(png).map_err(|e| format!("{}: {e}", png.display()))?;
+    let mut meter = Meter::for_object(1 << 20);
+    let object = budlum_core::bud::single_frame::object_from_single_frame_png(&picture, &mut meter)
+        .map_err(|e| e.to_string())?;
+    let bin = object.encode().map_err(|e| format!("{e:?}"))?;
+    if commit_object(&bin, &record.profile) != Some(record.commitment) {
+        return Err("the symbol holds another object".into());
+    }
+    let bytes = match record.content_id.kind {
+        ContentIdKind::Public => object.public_content().map_err(|e| format!("{e:?}"))?,
+        ContentIdKind::Sealed => {
+            let entry = t
+                .entry
+                .as_ref()
+                .ok_or("a sealed object needs its catalog entry")?;
+            let key = s.key_of(entry).ok_or("no content key")?;
+            budlum_core::bud::seal::open_sealed_object(&object, &key, &mut meter)
+                .map_err(|e| format!("{e:?}"))?
+        }
+    };
+    write_private(out, &bytes)?;
+    println!(
+        "one symbol read, {} bytes to {}",
+        bytes.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+/// A catalog name, or a commitment in hex.
+fn resolve(view: &CatalogView, target: &str) -> Result<Target, String> {
+    let named: Vec<&CatalogEntry> = view.entries.values().filter(|e| e.name == target).collect();
+    match named.as_slice() {
+        [one] => {
+            return Ok(Target {
+                object: one.object,
+                entry: Some((*one).clone()),
+            })
+        }
+        [] => {}
+        many => {
+            let list: Vec<String> = many.iter().map(|e| hex::encode(e.object)).collect();
+            return Err(format!(
+                "`{target}` names {} objects; give one commitment: {}",
+                many.len(),
+                list.join(", ")
+            ));
+        }
+    }
+    let object = parse_key(target)
+        .map_err(|_| format!("`{target}` is neither a catalog name nor a commitment"))?;
+    Ok(Target {
+        object,
+        entry: view.entries.get(&object).cloned(),
+    })
+}
+
+/// A binary PGM picture (`P5`, 8-bit): its luminance, width and height.
+fn read_pgm(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bad = || format!("{}: not a binary 8-bit PGM picture", path.display());
+    let mut fields: Vec<&[u8]> = Vec::new();
+    let mut at = 0usize;
+    while fields.len() < 4 {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'#') {
+            while bytes.get(at).is_some_and(|b| *b != b'\n') {
+                at += 1;
+            }
+            continue;
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        fields.push(
+            bytes
+                .get(start..at)
+                .filter(|f| !f.is_empty())
+                .ok_or_else(bad)?,
+        );
+    }
+    let number = |field: &[u8]| -> Result<usize, String> {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(bad)
+    };
+    let [magic, width, height, depth] = fields.as_slice() else {
+        return Err(bad());
+    };
+    if *magic != b"P5" || number(depth)? != 255 {
+        return Err(bad());
+    }
+    let (w, h) = (number(width)?, number(height)?);
+    let pixels = bytes
+        .get(at + 1..)
+        .and_then(|rest| rest.get(..w.checked_mul(h)?))
+        .ok_or_else(bad)?;
+    Ok((pixels.to_vec(), w, h))
+}
+
+/// Write a binary PGM picture.
+fn write_pgm(path: &Path, luma: &[u8], width: usize, height: usize) -> Result<(), String> {
+    let mut bytes = format!("P5\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(luma);
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse_key(raw: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw.trim().trim_start_matches("0x")).map_err(|e| e.to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "expected 32 bytes of hex".to_owned())
+}
+
+/// The device id this machine writes under, made on first use. Every
+/// content-key path carries it, so two machines never derive one key for
+/// two objects.
+fn load_device(state_dir: &Path) -> Result<u32, String> {
+    let path = state_dir.join("device");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        return raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let mut bytes = [0u8; 4];
+    {
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut bytes);
+    }
+    let device = u32::from_le_bytes(bytes);
+    write_private(&path, device.to_string().as_bytes())?;
+    Ok(device)
+}
+
+/// Write a file only its owner reads, making its directory as needed.
+/// A new file at `path`, truncated, readable by this user alone.
+/// One HTTP response of the S3 face.
+struct S3Reply {
+    status: u16,
+    content_type: &'static str,
+    etag: Option<[u8; 32]>,
+    body: S3Body,
+}
+
+enum S3Body {
+    Bytes(Vec<u8>),
+    /// A file streamed back and removed afterwards; `send` false for HEAD.
+    File {
+        path: PathBuf,
+        len: u64,
+        send: bool,
+    },
+}
+
+impl S3Reply {
+    fn xml(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/xml",
+            etag: None,
+            body: S3Body::Bytes(body.into_bytes()),
+        }
+    }
+
+    fn error(e: &budlum_core::bud::s3_face::S3Error) -> Self {
+        Self::xml(e.status, e.xml())
+    }
+
+    fn write(self, stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+        let reason = match self.status {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            411 => "Length Required",
+            413 => "Payload Too Large",
+            _ => "Error",
+        };
+        let len = match &self.body {
+            S3Body::Bytes(b) => u64::try_from(b.len()).unwrap_or(u64::MAX),
+            S3Body::File { len, .. } => *len,
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nConnection: close\r\n",
+            self.status, self.content_type
+        );
+        if let Some(etag) = self.etag {
+            head.push_str(&format!("ETag: \"{}\"\r\n", hex::encode(etag)));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        match self.body {
+            S3Body::Bytes(b) => stream.write_all(&b)?,
+            S3Body::File { path, send, .. } => {
+                let guard = TempFile::new(&path);
+                if send {
+                    let mut file = std::fs::File::open(&path)?;
+                    std::io::copy(&mut file, stream)?;
+                }
+                drop(guard);
+            }
+        }
+        stream.flush()
+    }
+}
+
+/// The request line, headers and the rest of the stream of one call.
+struct S3Request {
+    method: String,
+    target: String,
+    content_length: Option<u64>,
+    content_type: String,
+    reader: std::io::BufReader<std::net::TcpStream>,
+}
+
+fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
+    use std::io::BufRead as _;
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    let mut head_len = 0usize;
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    head_len += line.len();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().ok_or("an empty request")?.to_string();
+    let target = parts.next().ok_or("a request with no target")?.to_string();
+    let (mut content_length, mut content_type) = (None, String::from("application/octet-stream"));
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).map_err(|e| e.to_string())?;
+        head_len += header.len();
+        if head_len > MAX_HEAD {
+            return Err(String::from("the request head is over 16 KiB"));
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.trim().parse().ok(),
+                "content-type" => content_type = value.trim().chars().take(128).collect(),
+                _ => {}
+            }
+        }
+    }
+    Ok(S3Request {
+        method,
+        target,
+        content_length,
+        content_type,
+        reader,
+    })
+}
+
+/// `bud storage s3`: serve the S3 face until interrupted.
+fn serve_s3(s: &mut Session, bucket: &str, listen: &str, days: u64) -> Result<(), String> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| format!("--listen {listen}: {e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(String::from(
+            "the S3 face holds the wallet and listens on loopback only",
+        ));
+    }
+    let owner = rpc_call(&s.rpc, "bud_bnsResolve", json!([bucket]))?;
+    let owner = owner.as_str().unwrap_or_default().trim_start_matches("0x");
+    if !owner.eq_ignore_ascii_case(&s.address_hex()) {
+        return Err(format!(
+            "{bucket} does not resolve to this wallet; the bucket is the wallet's own BNS name"
+        ));
+    }
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("{listen}: {e}"))?;
+    println!("S3 face for {bucket} on http://{addr} (path-style; objects sealed on this machine)");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let reply = match read_s3_request(&stream) {
+            Ok(request) => s3_call(s, bucket, days, request),
+            Err(e) => S3Reply::xml(
+                400,
+                budlum_core::bud::s3_face::S3Error {
+                    status: 400,
+                    code: "BadRequest",
+                    message: e,
+                }
+                .xml(),
+            ),
+        };
+        if let Err(e) = reply.write(&mut stream) {
+            eprintln!("s3 face: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn s3_call(s: &mut Session, bucket: &str, days: u64, mut request: S3Request) -> S3Reply {
+    use budlum_core::bud::s3_face::{self, S3Error, S3Op};
+    let fail = |status: u16, code: &'static str, message: String| {
+        S3Reply::error(&S3Error {
+            status,
+            code,
+            message,
+        })
+    };
+    let op = match s3_face::parse_request(&request.method, &request.target) {
+        Ok(op) => op,
+        Err(e) => return S3Reply::error(&e),
+    };
+    let named = match &op {
+        S3Op::Put { bucket: b, .. }
+        | S3Op::Get { bucket: b, .. }
+        | S3Op::Head { bucket: b, .. }
+        | S3Op::List { bucket: b, .. } => b.clone(),
+    };
+    if named != bucket {
+        return fail(
+            404,
+            "NoSuchBucket",
+            format!("this face serves {bucket} only"),
+        );
+    }
+    let catalog = match s.load_catalog() {
+        Ok((cat, _)) => cat.view(),
+        Err(e) => return fail(500, "InternalError", e),
+    };
+    match op {
+        S3Op::List { prefix, .. } => {
+            let objects: Vec<s3_face::ListedObject> = catalog
+                .entries
+                .values()
+                .filter_map(|e| {
+                    let key = s3_face::key_of(bucket, &e.name)?;
+                    key.starts_with(&prefix).then(|| s3_face::ListedObject {
+                        key: key.to_string(),
+                        size: e.len,
+                        commitment: e.object,
+                    })
+                })
+                .collect();
+            S3Reply::xml(200, s3_face::list_objects_xml(bucket, &prefix, &objects))
+        }
+        S3Op::Get { key, .. } | S3Op::Head { key, .. } => {
+            let name = s3_face::catalog_name(bucket, &key);
+            let Some(entry) = catalog.entries.values().find(|e| e.name == name).cloned() else {
+                return fail(404, "NoSuchKey", format!("no object {key}"));
+            };
+            let content_key = s.key_of(&entry);
+            let path = std::env::temp_dir().join(format!(
+                "bud-s3-{}-{}",
+                std::process::id(),
+                hex::encode(entry.object)
+            ));
+            let len = match s.view_into(&entry.object, content_key.as_ref(), &path) {
+                Ok(len) => len,
+                Err(e) => return fail(500, "InternalError", e),
+            };
+            S3Reply {
+                status: 200,
+                content_type: "application/octet-stream",
+                etag: Some(entry.object),
+                body: S3Body::File {
+                    path,
+                    len,
+                    send: request.method == "GET",
+                },
+            }
+        }
+        S3Op::Put { key, .. } => {
+            let name = s3_face::catalog_name(bucket, &key);
+            if catalog.entries.values().any(|e| e.name == name) {
+                return fail(
+                    409,
+                    "ObjectExists",
+                    format!("{key} exists; an object never changes (delete it first)"),
+                );
+            }
+            let Some(len) = request.content_length else {
+                return fail(411, "MissingContentLength", "a PUT names its length".into());
+            };
+            if len > s3_face::MAX_PUT_BYTES {
+                return fail(
+                    413,
+                    "EntityTooLarge",
+                    "a larger file goes through bud storage put".into(),
+                );
+            }
+            let path = std::env::temp_dir().join(format!("bud-s3-put-{}", std::process::id()));
+            let guard = TempFile::new(&path);
+            let copied = create_private(&path).and_then(|mut file| {
+                let mut body = (&mut request.reader).take(len);
+                std::io::copy(&mut body, &mut file).map_err(|e| e.to_string())
+            });
+            match copied {
+                Ok(n) if n == len => {}
+                Ok(_) => return fail(400, "IncompleteBody", "the body ended early".into()),
+                Err(e) => return fail(500, "InternalError", e),
+            }
+            let kind = request.content_type.clone();
+            let how = PutHow {
+                public: false,
+                days,
+                mint: false,
+                dictionary: None,
+            };
+            if let Err(e) = put(s, &path, &how, &name, &kind) {
+                return fail(500, "InternalError", e);
+            }
+            drop(guard);
+            let etag = s.load_catalog().ok().and_then(|(cat, _)| {
+                cat.view()
+                    .entries
+                    .values()
+                    .find(|e| e.name == name)
+                    .map(|e| e.object)
+            });
+            S3Reply {
+                status: 200,
+                content_type: "application/xml",
+                etag,
+                body: S3Body::Bytes(Vec::new()),
+            }
+        }
+    }
+}
+
+fn create_private(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    create_private(path)?
+        .write_all(bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, b: u8) -> CatalogEntry {
+        CatalogEntry {
+            device: 1,
+            index: u64::from(b),
+            object: [b; 32],
+            name: name.to_owned(),
+            kind: "text/plain".to_owned(),
+            visibility: EntryVisibility::Sealed,
+            len: 3,
+            nft: None,
+        }
+    }
+
+    #[test]
+    fn a_target_is_a_catalog_name_or_a_commitment() {
+        let mut view = CatalogView::default();
+        view.entries.insert([1; 32], entry("a.txt", 1));
+        view.entries.insert([2; 32], entry("twice", 2));
+        view.entries.insert([3; 32], entry("twice", 3));
+        let t = resolve(&view, "a.txt").unwrap();
+        assert_eq!(t.object, [1; 32]);
+        assert!(t.entry.is_some());
+        assert!(resolve(&view, "twice")
+            .unwrap_err()
+            .contains("names 2 objects"));
+        let t = resolve(&view, &hex::encode([3u8; 32])).unwrap();
+        assert_eq!(t.entry.unwrap().index, 3);
+        let t = resolve(&view, &format!("0x{}", hex::encode([9u8; 32]))).unwrap();
+        assert!(t.entry.is_none());
+        assert!(resolve(&view, "nothing").is_err());
+    }
+
+    #[test]
+    fn the_device_id_is_made_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("bud-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = load_device(&dir).unwrap();
+        assert_eq!(load_device(&dir).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

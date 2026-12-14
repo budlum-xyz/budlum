@@ -1,0 +1,842 @@
+//! `BudTx`: the transactions of B.U.D. and their one apply door.
+//!
+//! Every variant names who must sign it; [`apply`] receives the verified
+//! signer from the transaction envelope and refuses a variant signed by
+//! anyone else. Apply is all-or-nothing: a refused transaction leaves the
+//! registry state root unchanged.
+
+use super::content_id::ContentId;
+use super::custody::CustodyProof;
+use super::delete::{GrantShredAuth, ShredOutcome};
+use super::grants::GrantRow;
+use super::pipeline::ObjectRecord;
+use super::registry::{
+    Address, BudRegistry, LineageEvidence, NftId, ObjectKey, Registered, RegistryError,
+};
+
+/// The `BudTx` transactions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BudTx {
+    /// Register an object. Signed by the uploader. The transaction carries
+    /// no holder list: the placement is drawn by rule from the seed of epoch
+    /// `e + seed_lag_epochs` and the custody directory of that epoch.
+    RegisterObject {
+        /// The object record.
+        record: ObjectRecord,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it: the
+        /// fee's gateway share is paid to it. None: the share stays in the
+        /// Custody Endowment.
+        #[serde(default)]
+        gateway: Option<Address>,
+    },
+    /// Confirm the signer's shares of an object. Signed by the holder.
+    CustodyAck {
+        /// The object.
+        object: ObjectKey,
+    },
+    /// Answer open audits. Signed by the holder.
+    CustodyProofBatch {
+        /// `(object, proof)` pairs.
+        proofs: Vec<(ObjectKey, CustodyProof)>,
+    },
+    /// A lost holder that still keeps its shares answers the reclaim
+    /// challenges of the current epoch seed and becomes healthy again; the
+    /// renewals that replace it and are not acknowledged yet are dropped.
+    /// Signed by the holder.
+    ReclaimShare {
+        /// The object.
+        object: ObjectKey,
+        /// One proof per reclaim challenge, in challenge order.
+        proofs: Vec<CustodyProof>,
+    },
+    /// Bind an NFT to an object. Signed by the NFT holder.
+    BindNft {
+        /// The NFT.
+        nft: NftId,
+        /// The object.
+        object: ObjectKey,
+    },
+    /// Burn an NFT's reference. Signed by the NFT holder.
+    BurnReference {
+        /// The NFT.
+        nft: NftId,
+    },
+    /// Delete an object outright. Signed by the object's owner. Third-party
+    /// NFT references do not block the owner; they are unbound with it.
+    DeleteObject {
+        /// The object.
+        object: ObjectKey,
+    },
+    /// Extend the paid lifetime. Anyone may sign.
+    RenewObject {
+        /// The object.
+        object: ObjectKey,
+        /// Extra epochs.
+        extra_epochs: u64,
+    },
+    /// Refuse future shares of a content id. Signed by the validator.
+    DeclineContent {
+        /// The content.
+        content: ContentId,
+    },
+    /// Issue an unlinkable view grant for a sealed object (`IssueViewGrant`).
+    IssueViewGrant {
+        /// NFT reference whose holder authorizes the view grant.
+        nft: NftId,
+        /// Per-grant random nonce binding `row.grant_tag` to `nft`.
+        grant_nonce: [u8; 32],
+        /// The 112-byte grant row the state keeps.
+        row: GrantRow,
+        /// The capsule bytes the row commits to. Checked against the row and
+        /// carried in the block; the state keeps only their commitment.
+        capsule: Vec<u8>,
+    },
+    /// Revoke a view grant by revealing its lock's preimage (`RevokeViewGrant`).
+    RevokeViewGrant {
+        /// Unlinkable grant tag.
+        grant_tag: [u8; 32],
+        /// The preimage of the row's `revoke_lock`.
+        revoke_secret: [u8; 32],
+    },
+    /// Atomically shred listed grants and burn an NFT reference (`SocialDelete`).
+    SocialDelete {
+        /// NFT reference to burn.
+        nft: NftId,
+        /// Revocation secrets of the live grants to shred with it.
+        grant_shreds: Vec<GrantShredAuth>,
+    },
+    /// Voluntarily release shares and lower declared custody quota without penalty (`ReleaseShares`).
+    ReleaseShares {
+        /// Object holding the share(s) to release.
+        object: ObjectKey,
+        /// Specific segment index, or `None` for all segments of `object`.
+        segment: Option<u64>,
+        /// Bytes by which to lower the holder's declared custody quota.
+        lower_quota_bytes: u64,
+    },
+    /// Atomically replace an object with a new codec representation verified to
+    /// decode to the identical `ContentId` (`ReplaceObject`, Section 6.14).
+    ReplaceObject {
+        /// Existing object commitment being replaced.
+        old_object: ObjectKey,
+        /// New object record carrying the identical `ContentId`. Its
+        /// placement is drawn by rule like any registration.
+        new_record: ObjectRecord,
+        /// Independent Full-validator attestations (`>= 3`).
+        attestations: Vec<super::replace::ReplaceAttestation>,
+        /// Proposer stake subject to 1% slash on `ContentId` mismatch.
+        proposer_stake: u64,
+    },
+    /// Take public content down. It is applied only by the governance
+    /// executor, after a two-lane vote passed with LDF finality
+    /// ([`apply_governance`]); a signed submission is refused. Its content id
+    /// is refused at registration from then on, whoever uploads it.
+    Takedown {
+        /// The public content.
+        content: ContentId,
+    },
+    /// Move a bound NFT to another live object: the chain step of a
+    /// publish, a reseal or a rebind. Signed by the NFT's owner. The NFT's
+    /// lineage gains the link in the same transaction.
+    MoveNft {
+        /// The NFT.
+        nft: NftId,
+        /// The object it names from now on.
+        object: ObjectKey,
+        /// For a reseal: the commitment of the sealed metadata block.
+        sealed_meta: Option<[u8; 32]>,
+    },
+    /// Point the signer's wallet catalog at its latest catalog object.
+    /// Signed by the owner of the object; the first setter of a tag owns it.
+    SetCatalog {
+        /// The catalog tag the wallet derives from its data root.
+        tag: [u8; 32],
+        /// The latest catalog object, a sealed object the signer owns.
+        object: ObjectKey,
+    },
+    /// Seat a Key Release Board receive key. The executor sets `lane` from
+    /// the validator sets, never from the signer.
+    RegisterBoardKey {
+        /// The member's X-Wing receive key.
+        kem_public: Vec<u8>,
+        /// The member's lane, filled by the executor.
+        lane: Option<crate::consensus::ldf::sig::Lane>,
+    },
+    /// Claim a board grant with an ephemeral receive key and escrow the
+    /// release fee. The executor sets `height` to the including block's.
+    ConsumeGrant {
+        /// The grant claimed.
+        grant_tag: [u8; 32],
+        /// The requester's ephemeral X-Wing receive key.
+        ephemeral_public: Vec<u8>,
+        /// The fee escrowed for the members that release.
+        fee_atoms: u64,
+        /// The including block's height, filled by the executor.
+        height: u64,
+    },
+    /// A board member reports its release and takes its part of the fee;
+    /// after the grant ends, the payer takes back the rest.
+    ReportRelease {
+        /// The consumed grant.
+        grant_tag: [u8; 32],
+    },
+    /// Pay on-chain for a G8 validator fallback decode receipt (`bud_storageGetContent`).
+    PayFallbackView {
+        /// Target public object commitment.
+        object: ObjectKey,
+        /// Unique receipt id matching the off-chain `PaidViewReceipt`.
+        receipt_id: [u8; 32],
+        /// Paid fee in BUD base units (`>= MIN_PAID_VIEW_FEE_ATOMS`).
+        amount_atoms: u64,
+    },
+    /// Finish a base's retirement once every dependent stands on the
+    /// successor: the moved NFTs' lineages are checked, the base's shares
+    /// released, and its burning NFT deleted. Signed by anyone (the worker);
+    /// the evidence, not the signer, decides. Appended last: the wire
+    /// encodes the variant index.
+    CompleteRetire {
+        /// The retiring base.
+        object: ObjectKey,
+        /// One lineage per moved NFT.
+        evidence: Vec<LineageEvidence>,
+    },
+    /// List a sealed object for sale on Polen
+    /// ([`crate::data_market::sale`]); the bond goes to the sale escrow.
+    ListForSale {
+        /// The NFT the seller holds for the object.
+        nft: NftId,
+        /// The sealed object.
+        object: ObjectKey,
+        /// The price, in atoms.
+        price_atoms: u64,
+        /// The digest of the sale key.
+        key_digest: [u8; 32],
+        /// The seller's X-Wing receive key for an online listing; empty for
+        /// a board listing.
+        receive_key: Vec<u8>,
+        /// A board listing's escrowed grant tag and the nonce proving it.
+        board_grant: Option<([u8; 32], [u8; 32])>,
+        /// The bond, in atoms.
+        bond_atoms: u64,
+        /// An open preview object.
+        preview: Option<ObjectKey>,
+    },
+    /// Buy a listing: the price goes to the sale escrow.
+    BuySale {
+        /// The listing.
+        listing: [u8; 32],
+        /// The encapsulated key of the sale's shared secret (empty for a
+        /// board listing).
+        encapsulated: Vec<u8>,
+    },
+    /// The seller posts the sale key under the sale's mask.
+    AnswerSale {
+        /// The sale.
+        sale: [u8; 32],
+        /// The masked sale key.
+        masked_key: [u8; 32],
+    },
+    /// The buyer disputes a posted key by revealing the encapsulation seed.
+    DisputeSale {
+        /// The sale.
+        sale: [u8; 32],
+        /// The seed of the sale's encapsulation.
+        seed: [u8; 32],
+    },
+    /// Settle a sale whose window passed. Signed by anyone.
+    CloseSale {
+        /// The sale.
+        sale: [u8; 32],
+    },
+    /// Close a listing with no sale in flight; the bond returns.
+    Delist {
+        /// The listing.
+        listing: [u8; 32],
+    },
+}
+
+/// What an applied transaction did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// Registration outcome.
+    Registered(Registered),
+    /// Shares confirmed.
+    Acked(usize),
+    /// Proofs accepted.
+    Proved(usize),
+    /// A lost holder reclaimed this many shares.
+    Reclaimed(usize),
+    /// NFT bound.
+    Bound,
+    /// Reference burned; `true` when the object was deleted.
+    Burned(bool),
+    /// Object deleted by its owner.
+    Deleted,
+    /// New expiry epoch.
+    Renewed(u64),
+    /// Decline recorded.
+    Declined,
+    /// Unlinkable view grant recorded.
+    GrantIssued,
+    /// View grant revoked; its capsule is no longer served.
+    GrantRevoked,
+    /// Social delete shredded grants and burned the NFT reference.
+    SociallyDeleted(ShredOutcome),
+    /// Shares voluntarily released for reassignment without penalty.
+    Released(usize),
+    /// Object atomically replaced with a new commitment for the same `ContentId`.
+    Replaced(ObjectKey),
+    /// On-chain paid fallback view receipt recorded.
+    PaidFallbackView,
+    /// The wallet catalog pointer moved.
+    CatalogSet,
+    /// The NFT moved; the object it named before.
+    NftMoved(ObjectKey),
+    /// A board key was seated.
+    BoardKeySeated,
+    /// A board grant was consumed; the fee to escrow.
+    GrantConsumed(u64),
+    /// A release report paid this many atoms from the grant's escrow.
+    ReleaseReported(u64),
+    /// A retirement completed; the burning NFT it deleted and its holder.
+    RetireCompleted(Option<(NftId, Address)>),
+    /// A Polen sale step; the atoms it moves through the sale escrow.
+    SaleMoved(crate::data_market::sale::SaleFlow),
+    /// Public content taken down: objects deleted now, objects kept for
+    /// their dependents until those are gone.
+    TakenDown {
+        /// Objects deleted now.
+        deleted: usize,
+        /// Objects retiring.
+        retiring: usize,
+    },
+}
+
+/// Apply a transaction governance decided: a passed two-lane vote with LDF
+/// finality. Only [`BudTx::Takedown`] runs here.
+///
+/// # Errors
+///
+/// [`RegistryError::BadRecord`] for sealed content or a transaction that is
+/// not a governance action.
+pub fn apply_governance(
+    registry: &mut BudRegistry,
+    tx: &BudTx,
+    epoch: u64,
+) -> Result<Applied, RegistryError> {
+    match tx {
+        BudTx::Takedown { content } => {
+            if content.kind != super::content_id::ContentIdKind::Public {
+                return Err(RegistryError::BadRecord(
+                    "only public content is taken down",
+                ));
+            }
+            let (deleted, retiring) = registry.takedown(&content.digest, epoch);
+            Ok(Applied::TakenDown {
+                deleted: deleted.len(),
+                retiring: retiring.len(),
+            })
+        }
+        _ => Err(RegistryError::BadRecord("not a governance action")),
+    }
+}
+
+/// Apply one transaction signed by `signer` at `epoch`.
+///
+/// # Errors
+///
+/// The [`RegistryError`] of the refused step; the registry is unchanged.
+pub fn apply(
+    registry: &mut BudRegistry,
+    signer: Address,
+    tx: BudTx,
+    epoch: u64,
+) -> Result<Applied, RegistryError> {
+    apply_with_validators_and_nft_owner(
+        registry,
+        signer,
+        tx,
+        (crate::core::transaction::DEFAULT_CHAIN_ID, epoch),
+        &std::collections::BTreeMap::new(),
+        None,
+        &crate::crypto::scheme::SchemeStatusRegistry::refusing_all(),
+    )
+}
+
+/// Apply one transaction signed by `signer` at `epoch` on `chain_id`,
+/// supplying the active consensus disabled signature profile validator key directory and, for
+/// `BindNft`, the chain-verified owner of the referenced NFT id.
+///
+/// `ReplaceObject` attestations are verified against the digest for
+/// `chain_id`: a quorum signed for one network is refused on any
+/// other network that shares the same validators and object keys. Callers
+/// without access to `AccountState::nft_registry` pass `None`, so `BindNft`
+/// fails closed instead of recording an unverified caller-chosen id.
+///
+/// # Errors
+///
+/// The [`RegistryError`] of the refused step; the registry is unchanged.
+pub(crate) fn apply_with_validators_and_nft_owner(
+    registry: &mut BudRegistry,
+    signer: Address,
+    tx: BudTx,
+    (chain_id, epoch): (u64, u64),
+    validator_keys: &std::collections::BTreeMap<Address, Vec<u8>>,
+    verified_nft_owner: Option<Address>,
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+) -> Result<Applied, RegistryError> {
+    match tx {
+        BudTx::RegisterObject {
+            record,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_object(signer, record, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        // An acknowledgement that acknowledges nothing - from an account that
+        // holds no share, or one already acknowledged - is refused, so it
+        // pays no fee for an empty write.
+        BudTx::CustodyAck { object } => match registry.ack(&object, &signer)? {
+            0 => Err(RegistryError::NotAuthorized),
+            n => Ok(Applied::Acked(n)),
+        },
+        BudTx::CustodyProofBatch { proofs } => registry
+            .submit_proofs(&signer, &proofs, epoch)
+            .map(Applied::Proved),
+        BudTx::ReclaimShare { object, proofs } => registry
+            .reclaim(&signer, &object, &proofs)
+            .map(Applied::Reclaimed),
+        BudTx::BindNft { nft, object } => registry
+            .bind_nft(nft, signer, verified_nft_owner, &object)
+            .map(|()| Applied::Bound),
+        BudTx::BurnReference { nft } => registry
+            .burn_reference(&nft, &signer, epoch)
+            .map(Applied::Burned),
+        BudTx::DeleteObject { object } => registry
+            .delete_object(&object, &signer, epoch)
+            .map(|()| Applied::Deleted),
+        BudTx::RenewObject {
+            object,
+            extra_epochs,
+        } => registry.renew(&object, extra_epochs).map(Applied::Renewed),
+        BudTx::DeclineContent { content } => registry
+            .decline(signer, &content, epoch)
+            .map(|()| Applied::Declined),
+        // A takedown is a governance decision, never a signed transaction.
+        BudTx::Takedown { .. } => Err(RegistryError::NotAuthorized),
+        BudTx::IssueViewGrant {
+            nft,
+            grant_nonce,
+            row,
+            capsule,
+        } => registry
+            .issue_view_grant(&nft, &grant_nonce, &signer, (row, &capsule), epoch)
+            .map(|()| Applied::GrantIssued),
+        BudTx::RevokeViewGrant {
+            grant_tag,
+            revoke_secret,
+        } => registry
+            .revoke_view_grant(&grant_tag, &revoke_secret)
+            .map(|()| Applied::GrantRevoked),
+        BudTx::SocialDelete { nft, grant_shreds } => registry
+            .social_delete(&nft, &signer, &grant_shreds, epoch)
+            .map(Applied::SociallyDeleted),
+        BudTx::ReleaseShares {
+            object,
+            segment,
+            lower_quota_bytes,
+        } => registry
+            .release_shares(&signer, &object, segment, lower_quota_bytes, epoch)
+            .map(Applied::Released),
+        BudTx::ReplaceObject {
+            old_object,
+            new_record,
+            attestations,
+            proposer_stake,
+        } => registry
+            .replace_object(
+                (signer, proposer_stake),
+                &old_object,
+                new_record,
+                &attestations,
+                (chain_id, epoch, validator_keys, schemes),
+            )
+            .map(Applied::Replaced),
+        BudTx::PayFallbackView {
+            object,
+            receipt_id,
+            amount_atoms,
+        } => registry
+            .record_paid_view(signer, object, receipt_id, amount_atoms, epoch)
+            .map(|()| Applied::PaidFallbackView),
+        BudTx::MoveNft { nft, object, .. } => registry
+            .move_nft(nft, signer, verified_nft_owner, &object)
+            .map(Applied::NftMoved),
+        BudTx::SetCatalog { tag, object } => registry
+            .set_catalog(tag, signer, &object, epoch)
+            .map(|()| Applied::CatalogSet),
+        BudTx::RegisterBoardKey { kem_public, lane } => registry
+            .register_board_key(signer, lane, kem_public)
+            .map(|()| Applied::BoardKeySeated),
+        BudTx::ConsumeGrant {
+            grant_tag,
+            ephemeral_public,
+            fee_atoms,
+            height,
+        } => registry
+            .consume_grant(
+                signer,
+                &grant_tag,
+                ephemeral_public,
+                (fee_atoms, height, epoch),
+            )
+            .map(|()| Applied::GrantConsumed(fee_atoms)),
+        BudTx::ReportRelease { grant_tag } => registry
+            .report_release(&signer, &grant_tag, epoch)
+            .map(Applied::ReleaseReported),
+        BudTx::CompleteRetire { object, evidence } => registry
+            .complete_retire(&object, &evidence, epoch)
+            .map(Applied::RetireCompleted),
+        BudTx::ListForSale {
+            nft,
+            object,
+            price_atoms,
+            key_digest,
+            receive_key,
+            board_grant,
+            bond_atoms,
+            preview,
+        } => {
+            use crate::data_market::sale::{ListingTerms, SaleMode};
+            let (mode, nonce) = match board_grant {
+                Some((grant_tag, nonce)) if receive_key.is_empty() => {
+                    (SaleMode::Board { grant_tag }, Some(nonce))
+                }
+                None => (SaleMode::Online { receive_key }, None),
+                Some(_) => {
+                    return Err(RegistryError::BadRecord(
+                        "a listing is online or through the board, not both",
+                    ))
+                }
+            };
+            let terms = ListingTerms {
+                object,
+                price_atoms,
+                key_digest,
+                mode,
+                bond_atoms,
+                preview,
+            };
+            registry
+                .list_for_sale(&signer, &nft, terms, nonce, epoch)
+                .map(|(_, flow)| Applied::SaleMoved(flow))
+        }
+        BudTx::BuySale {
+            listing,
+            encapsulated,
+        } => registry
+            .buy_sale(&signer, &listing, encapsulated, epoch)
+            .map(|(_, flow)| Applied::SaleMoved(flow)),
+        BudTx::AnswerSale { sale, masked_key } => registry
+            .answer_sale(&signer, &sale, masked_key, epoch)
+            .map(|()| Applied::SaleMoved(crate::data_market::sale::SaleFlow::default())),
+        BudTx::DisputeSale { sale, seed } => registry
+            .dispute_sale(&signer, &sale, &seed, epoch)
+            .map(Applied::SaleMoved),
+        BudTx::CloseSale { sale } => registry.close_sale(&sale, epoch).map(Applied::SaleMoved),
+        BudTx::Delist { listing } => registry
+            .delist_sale(&signer, &listing)
+            .map(Applied::SaleMoved),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::limits::{BudLimits, Profile};
+    use super::super::pipeline::prepare_public_upload;
+    use super::*;
+
+    const P: Profile = Profile {
+        id: 0,
+        qr_version: 40,
+        symbol_size: 128,
+        fps: 10,
+        k_max: 16,
+    };
+
+    fn register_tx() -> (BudTx, ObjectKey) {
+        let space = super::super::pipeline::committed_symbols(
+            &P,
+            &super::super::params::BudParams::default(),
+        )
+        .unwrap();
+        let up = prepare_public_upload(b"via the door", &P, &BudLimits::default(), space).unwrap();
+        let key = up.record.commitment;
+        (
+            BudTx::RegisterObject {
+                record: up.record,
+                lifetime_epochs: 50,
+                gateway: None,
+            },
+            key,
+        )
+    }
+
+    #[test]
+    fn the_door_applies_the_object_lifecycle() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (tx, key) = register_tx();
+        assert_eq!(
+            apply(&mut r, [1; 32], tx, 0),
+            Ok(Applied::Registered(Registered::New(key)))
+        );
+        r.place_pending(0);
+        // Four Full custodians, f = 1: every one holds a share.
+        for h in 0..4u8 {
+            assert_eq!(
+                apply(&mut r, [10 + h; 32], BudTx::CustodyAck { object: key }, 3),
+                Ok(Applied::Acked(1))
+            );
+        }
+        let empty_keys = std::collections::BTreeMap::new();
+        // Direct `apply` carries no verified NFT owner and must fail closed.
+        assert_eq!(
+            apply(
+                &mut r,
+                [2; 32],
+                BudTx::BindNft {
+                    nft: [7; 32],
+                    object: key
+                },
+                1
+            ),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            apply_with_validators_and_nft_owner(
+                &mut r,
+                [2; 32],
+                BudTx::BindNft {
+                    nft: [7; 32],
+                    object: key
+                },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
+                &empty_keys,
+                Some([2; 32]),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
+            Ok(Applied::Bound)
+        );
+        assert_eq!(
+            apply(
+                &mut r,
+                [9; 32],
+                BudTx::RenewObject {
+                    object: key,
+                    extra_epochs: 5
+                },
+                2
+            ),
+            Ok(Applied::Renewed(55))
+        );
+        // Only the NFT holder burns, and a non-owner cannot burn the sole reference.
+        let before = r.state_root();
+        assert_eq!(
+            apply(&mut r, [3; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(r.state_root(), before, "a refusal writes nothing");
+        assert_eq!(
+            apply_with_validators_and_nft_owner(
+                &mut r,
+                [1; 32],
+                BudTx::BindNft {
+                    nft: [8; 32],
+                    object: key
+                },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 3),
+                &empty_keys,
+                Some([1; 32]),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
+            Ok(Applied::Bound)
+        );
+        assert_eq!(
+            apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
+            Ok(Applied::Burned(false))
+        );
+        assert_eq!(
+            apply(&mut r, [1; 32], BudTx::BurnReference { nft: [8; 32] }, 3),
+            Ok(Applied::Burned(true))
+        );
+        assert_eq!(r.tombstone(&key), Some(3));
+    }
+
+    #[test]
+    fn the_door_deletes_an_object_by_its_owner_only() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (tx, key) = register_tx();
+        assert_eq!(
+            apply(&mut r, [1; 32], tx, 0),
+            Ok(Applied::Registered(Registered::New(key)))
+        );
+        // A third party cannot delete the owner's object.
+        assert_eq!(
+            apply(&mut r, [2; 32], BudTx::DeleteObject { object: key }, 1),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert!(r.object(&key).is_some());
+        // The owner deletes it outright.
+        assert_eq!(
+            apply(&mut r, [1; 32], BudTx::DeleteObject { object: key }, 2),
+            Ok(Applied::Deleted)
+        );
+        assert!(r.object(&key).is_none());
+        // Deletion is final.
+        assert_eq!(
+            apply(&mut r, [1; 32], BudTx::DeleteObject { object: key }, 3),
+            Err(RegistryError::UnknownObject)
+        );
+    }
+
+    #[test]
+    fn transactions_round_trip_through_the_wire_codec() {
+        use super::super::custody::{prove, symbol_leaf};
+        let (tx, key) = register_tx();
+        let leaves = vec![(0u32, symbol_leaf(&[1u8; 100]))];
+        let proof = prove(0, &leaves, 0, &[1u8; 100], 1).unwrap();
+        for t in [
+            tx,
+            BudTx::CustodyProofBatch {
+                proofs: vec![(key, proof)],
+            },
+        ] {
+            let bytes = bincode::serialize(&t).unwrap();
+            let back: BudTx = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(back, t);
+            let json = serde_json::to_string(&t).unwrap();
+            assert_eq!(serde_json::from_str::<BudTx>(&json).unwrap(), t);
+        }
+    }
+
+    #[test]
+    fn registration_waits_for_four_full_custodians() {
+        let mut r = BudRegistry::with_full_custodians(3);
+        let (tx, _) = register_tx();
+        let before = r.state_root();
+        assert_eq!(
+            apply(&mut r, [1; 32], tx, 0),
+            Err(RegistryError::NotEnoughHolders { full: 3, needed: 4 })
+        );
+        assert_eq!(r.state_root(), before);
+    }
+
+    #[test]
+    fn only_a_lost_holder_reclaims() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (tx, key) = register_tx();
+        apply(&mut r, [1; 32], tx, 0).unwrap();
+        r.place_pending(0);
+        r.ack_all(&key);
+        assert!(matches!(
+            apply(
+                &mut r,
+                [10; 32],
+                BudTx::ReclaimShare {
+                    object: key,
+                    proofs: Vec::new()
+                },
+                4
+            ),
+            Err(RegistryError::BadRepair(_))
+        ));
+    }
+
+    #[test]
+    fn bind_nft_requires_live_socialfi_nft_ownership() {
+        let mut nfts = crate::socialfi::NftRegistry::new();
+        let alice = crate::core::address::Address([0x11; 32]);
+        let bob = crate::core::address::Address([0x22; 32]);
+        let minted_id = nfts
+            .mint(
+                alice,
+                crate::socialfi::NftMint::public(
+                    [0xAA; 32],
+                    crate::bud::ContentId::from_public_digest([0xAA; 32], 0),
+                    None,
+                ),
+                1,
+            )
+            .unwrap();
+        let derived = crate::socialfi::derive_bud_nft_id(minted_id);
+        let unminted = crate::socialfi::derive_bud_nft_id(999);
+
+        assert!(nfts.signer_owns_bud_nft_id(&alice, &derived));
+        assert!(!nfts.signer_owns_bud_nft_id(&bob, &derived));
+        assert!(!nfts.signer_owns_bud_nft_id(&alice, &unminted));
+
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (tx, key) = register_tx();
+        apply(&mut r, alice.0, tx, 0).unwrap();
+
+        let keys = std::collections::BTreeMap::new();
+        let bob_owner = nfts.signer_owns_bud_nft_id(&bob, &derived).then_some(bob.0);
+        assert_eq!(
+            apply_with_validators_and_nft_owner(
+                &mut r,
+                bob.0,
+                BudTx::BindNft {
+                    nft: derived,
+                    object: key,
+                },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
+                &keys,
+                bob_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
+            Err(RegistryError::NotAuthorized)
+        );
+        let unminted_owner = nfts
+            .signer_owns_bud_nft_id(&alice, &unminted)
+            .then_some(alice.0);
+        assert_eq!(
+            apply_with_validators_and_nft_owner(
+                &mut r,
+                alice.0,
+                BudTx::BindNft {
+                    nft: unminted,
+                    object: key,
+                },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
+                &keys,
+                unminted_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
+            Err(RegistryError::NotAuthorized)
+        );
+        let alice_owner = nfts
+            .signer_owns_bud_nft_id(&alice, &derived)
+            .then_some(alice.0);
+        assert_eq!(
+            apply_with_validators_and_nft_owner(
+                &mut r,
+                alice.0,
+                BudTx::BindNft {
+                    nft: derived,
+                    object: key,
+                },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 1),
+                &keys,
+                alice_owner,
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            ),
+            Ok(Applied::Bound)
+        );
+    }
+}

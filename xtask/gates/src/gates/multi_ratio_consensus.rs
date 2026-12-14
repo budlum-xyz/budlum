@@ -129,8 +129,8 @@ fn sayim(body: &str, list: &[(usize, String)], arms: usize) -> (usize, Vec<Strin
     (ok, problems)
 }
 
-/// The successor surface: B.U.D. 3.0's own module tree.
-const SUCCESSOR_ROOTS: [&str; 2] = ["src/storage/bud3", "src/storage"];
+/// The successor surface: B.U.D.'s own module tree.
+const SUCCESSOR_ROOTS: [&str; 2] = ["src/bud", "src/storage"];
 
 /// Every `.rs` file under [`SUCCESSOR_ROOTS`], sorted, so the walk is
 /// deterministic and a canary tree is measured the same way as the real one.
@@ -180,7 +180,7 @@ fn walk_rs(
 ///
 /// The earlier `bud/`-only arm returned `Ok` as soon as the directory was gone.
 /// That made the gate pass by deletion: a generative or optical candidate list
-/// could reappear in the successor B.U.D. 3.0 tree and the gate would still
+/// could reappear in the successor B.U.D. tree and the gate would still
 /// report the ratio consensus as contained. The measurement below is the
 /// surviving half of the same claim - no candidate list may name a generative
 /// pipeline - and it reads the successor tree wherever the legacy one is gone.
@@ -191,8 +191,8 @@ fn missing_bud_format(root: &Path, f: &Path) -> Result<String, String> {
     let sources = successor_sources(root)?;
     if sources.is_empty() {
         return Err(String::from(
-            "the standalone bud/ ratio tree is gone and no successor B.U.D. 3.0 source \
-             (src/storage/bud3) was found; a ratio consensus that cannot be read is not \
+            "the standalone bud/ ratio tree is gone and no successor B.U.D. source \
+             (src/bud) was found; a ratio consensus that cannot be read is not \
              a ratio consensus that was checked",
         ));
     }
@@ -211,7 +211,7 @@ fn missing_bud_format(root: &Path, f: &Path) -> Result<String, String> {
     }
     if let Some(first) = offenders.first() {
         return Err(format!(
-            "the successor B.U.D. 3.0 ratio surface offers a pipeline a vote cannot \
+            "the successor B.U.D. ratio surface offers a pipeline a vote cannot \
              reproduce ({first}); {} offending site(s) in {candidate_lists} candidate \
              list(s)",
             offenders.len()
@@ -219,7 +219,7 @@ fn missing_bud_format(root: &Path, f: &Path) -> Result<String, String> {
     }
     Ok(format!(
         "multi-ratio-consensus OK: standalone bud/ legacy ratio tree removed; {} successor \
-         B.U.D. 3.0 source file(s) measured in src/storage/bud3, {candidate_lists} candidate \
+         B.U.D. source file(s) measured in src/bud, {candidate_lists} candidate \
          list(s), none naming a generative or optical pipeline.",
         sources.len()
     ))
@@ -362,10 +362,10 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("canary: a zero pipe id passed"));
     }
     // The retired tree must not retire the invariant. With `bud/` gone and the
-    // successor B.U.D. 3.0 tree present, a reappeared generative candidate has
+    // successor B.U.D. tree present, a reappeared generative candidate has
     // to fail - and an absent successor tree has to fail as unreadable rather
     // than pass.
-    let successor = dir.join("src/storage/bud3");
+    let successor = dir.join("src/bud");
     std::fs::create_dir_all(&successor).map_err(|e| e.to_string())?;
     std::fs::write(successor.join("pipeline.rs"), "pub struct Pipeline;\n")
         .map_err(|e| e.to_string())?;

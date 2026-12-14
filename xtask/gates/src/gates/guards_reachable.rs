@@ -154,8 +154,12 @@ fn is_guard_fn(name: &str) -> bool {
     GUARD_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Leading module-doc `//! WIRING: unwired - <reason>` for the file itself.
-fn has_file_level_unwired_marker(text: &str) -> bool {
+/// The class lines of the leading module doc: `//! WIRING: <class> - <reason>`
+/// where the class is `unwired`, `closed` (off in the feature matrix, with a
+/// refusal test) or `library` (a tool, a client, a benchmark or another crate
+/// calls it).
+fn class_lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let stripped = line.trim();
         if stripped.is_empty() {
@@ -164,8 +168,10 @@ fn has_file_level_unwired_marker(text: &str) -> bool {
         if stripped.starts_with("//!") {
             if stripped.starts_with("//! WIRING: unwired - ")
                 || stripped.starts_with("//! WIRING: unwired-")
+                || stripped.starts_with("//! WIRING: closed - ")
+                || stripped.starts_with("//! WIRING: library - ")
             {
-                return true;
+                out.push(stripped);
             }
             continue;
         }
@@ -173,7 +179,42 @@ fn has_file_level_unwired_marker(text: &str) -> bool {
             break;
         }
     }
-    false
+    out
+}
+
+/// Whether `word` appears in `line` with no identifier character on either
+/// side.
+fn names(line: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    line.match_indices(word).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+/// Every `pub fn` the file defines outside its tests.
+fn pub_fns(text: &str) -> Vec<String> {
+    strip_test_mods(text)
+        .lines()
+        .filter_map(pub_fn_name)
+        .collect()
+}
+
+/// A class line that names none of the file's functions classes the whole
+/// file, the same rule the capability-wiring gate reads. A line that names
+/// functions classes only those (see [`fn_has_class`]).
+fn has_file_level_unwired_marker(text: &str) -> bool {
+    let fns = pub_fns(text);
+    class_lines(text)
+        .iter()
+        .any(|line| !fns.iter().any(|f| names(line, f)))
+}
+
+/// Whether a class line of the module doc names `name`: that one function is
+/// declared unwired, closed or library, and the rest of the file is not.
+fn fn_has_class(text: &str, name: &str) -> bool {
+    class_lines(text).iter().any(|line| names(line, name))
 }
 
 /// Is `name(` called somewhere in `code`, other than at its own definition?
@@ -181,9 +222,14 @@ fn has_file_level_unwired_marker(text: &str) -> bool {
 /// the line that defines *this* name is skipped: skipping every line that
 /// starts with a function header hid the call in a one-line wrapper such as
 /// `pub fn a() { check_b(1) }`, so a wired guard was counted as unwired.
+///
+/// A guard handed over as a function value (`check_with(x, lock::verify_lock)`)
+/// is called through the parameter it is bound to, so a path that ends in the
+/// name followed by `)` or `,` counts too; an import line does not.
 fn is_called(name: &str, prod: &BTreeMap<String, String>) -> bool {
     let needle = format!("{name}(");
     let def = format!("fn {name}(");
+    let as_value = [format!("::{name})"), format!("::{name},")];
     for text in prod.values() {
         // A module that declares itself unwired is not reached from the node,
         // so a call from it is no wiring.
@@ -192,6 +238,11 @@ fn is_called(name: &str, prod: &BTreeMap<String, String>) -> bool {
         }
         let c = code(text);
         for line in c.lines() {
+            let passed = as_value.iter().any(|v| line.contains(v.as_str()))
+                && !line.trim_start().starts_with("use ");
+            if passed {
+                return true;
+            }
             if !line.contains(&needle) {
                 continue;
             }
@@ -224,7 +275,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         let body = strip_test_mods(text);
         for line in body.lines() {
             if let Some(name) = pub_fn_name(line) {
-                if is_guard_fn(&name) {
+                if is_guard_fn(&name) && !fn_has_class(text, &name) {
                     guards.push((path.clone(), name));
                 }
             }
@@ -315,9 +366,69 @@ pub fn self_test() -> Result<String, String> {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(String::from("canary: a wired guard stayed in the count"));
     }
+    // A guard handed over as a function value is wired; a guard that is only
+    // imported is not.
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod guarded;\nfn with(f: fn(u8) -> Result<(), String>) { let _ = f(1); }\npub fn drive() { with(guarded::check_thing_is_allowed) }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    if run(&dir).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: a guard passed as a function value stayed in the count",
+        ));
+    }
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod guarded;\nuse guarded::check_thing_is_allowed,\npub fn drive() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    if run(&dir).is_ok() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: an imported but uncalled guard was counted as wired",
+        ));
+    }
+    // A class line naming one guard exempts that guard and not its
+    // neighbour; a class line naming no function exempts the file.
+    std::fs::write(
+        dir.join("src/guarded.rs"),
+        format!(
+            "//! WIRING: library - check_thing_is_allowed: a client calls it.\n{guard}pub fn check_other(x: u8) -> bool {{ x > 0 }}\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub mod guarded;\npub fn drive() {}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    match run(&dir) {
+        Err(msg) if msg.contains("check_other") && !msg.contains("\tcheck_thing_is_allowed") => {}
+        other => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "canary: a fn-scoped class line was read as file-wide or ignored: {other:?}"
+            ));
+        }
+    }
+    std::fs::write(
+        dir.join("src/guarded.rs"),
+        format!(
+            "//! WIRING: library - a client crate calls every check here.\n{guard}pub fn check_other(x: u8) -> bool {{ x > 0 }}\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    if run(&dir).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: a file-wide class line did not exempt the file",
+        ));
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(String::from(
-        "guards-reachable canary OK: an uncalled guard is counted, a called one is not, and a call written on a definition line is not mistaken for a definition.",
+        "guards-reachable canary OK: an uncalled guard is counted, a called one is not, a guard passed as a function value is wired, an import alone is not, a class line naming a guard exempts only that guard, and a call written on a definition line is not mistaken for a definition.",
     ))
 }
 

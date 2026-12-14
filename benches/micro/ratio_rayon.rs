@@ -1,11 +1,10 @@
-//! Ratio pipeline throughput: one core against a rayon pool, on the packing
-//! function the carousel and the recipe pipe feed. `harness = false`; this binary
+//! Ratio pipeline throughput: one core against a rayon pool, on the B.U.D.
+//! codec selection every object payload passes through before it is coded. `harness = false`; this binary
 //! prints measurements and refuses when the two paths disagree.
 //!
 //! # Why this file both measures and refuses
 //!
-//! `BUD-3.0-SARTNAME.md` item 12 asks for real rayon-side numbers rather than an
-//! estimate. A bare number is unrepeatable, and a speedup is worth nothing if the
+//! The throughput claim needs real rayon-side numbers rather than an estimate. A bare number is unrepeatable, and a speedup is worth nothing if the
 //! parallel path returns different bytes: the packed output is what a commitment
 //! folds over, so a result that depends on how the work was split is a fork, not
 //! an optimization. The comparison below is part of the measurement - any
@@ -24,7 +23,6 @@
 use std::process::exit;
 use std::time::{Duration, Instant};
 
-use budlum_core::storage::{pack_payload, PayloadKind};
 use rayon::prelude::*;
 
 /// Chunk size: the size class the pipe actually sees, not a synthetic byte count.
@@ -35,16 +33,14 @@ const COUNT: usize = 96;
 /// measurement.
 const REPEAT: usize = 7;
 
-/// Pack one chunk. A packing error means the corpus is malformed, and measuring
-/// nothing is worse than not measuring.
+/// Pack one chunk: the codec the selector chose, then its verified payload.
+/// The selector never fails; raw always remains as the fallback.
 fn pack_one(chunk: &[u8]) -> Vec<u8> {
-    match pack_payload(PayloadKind::ContentBytes, chunk) {
-        Ok(packed) => packed,
-        Err(e) => {
-            eprintln!("ratio_rayon: pack_payload refused the corpus: {e:?}");
-            exit(2);
-        }
-    }
+    let selected = bud_codec::select(chunk);
+    let mut packed = Vec::with_capacity(2 + selected.payload.len());
+    packed.extend_from_slice(&selected.codec.to_le_bytes());
+    packed.extend_from_slice(&selected.payload);
+    packed
 }
 
 /// A deterministic corpus with real compressibility: a striding mix, so chunks

@@ -142,8 +142,24 @@ pub fn decode_sierra_class(raw: &[u8]) -> Result<SierraContractClass, EeRefusal>
     let body = raw.get(4..).unwrap_or_default();
     let cls: SierraContractClass = serde_json::from_slice(body)
         .map_err(|e| ee_bad_code(format!("malformed Sierra class: {e}")))?;
-    if cls.entrypoints.is_empty() {
-        return Err(ee_bad_code("Sierra class has no entrypoints".into()));
+    if cls.sierra_version.is_empty() || cls.entrypoints.is_empty() || cls.entrypoints.len() > 512 {
+        return Err(ee_bad_code(
+            "Sierra class version or entrypoints invalid".into(),
+        ));
+    }
+    for (idx, ep) in cls.entrypoints.iter().enumerate() {
+        if ep.name.is_empty() || ep.ops.len() > 16_384 {
+            return Err(ee_bad_code("invalid Cairo entrypoint definition".into()));
+        }
+        let sel = sn_keccak_selector(&ep.name);
+        if cls.entrypoints[(idx + 1)..]
+            .iter()
+            .any(|other| other.name == ep.name || sn_keccak_selector(&other.name) == sel)
+        {
+            return Err(ee_bad_code(
+                "duplicate Cairo entrypoint name or selector".into(),
+            ));
+        }
     }
     Ok(cls)
 }
@@ -356,14 +372,20 @@ fn run_entrypoint(
     let Ok(ns) = cairo_ns() else {
         return Err(b"cairo ns err");
     };
-    let Ok(Some(ch_bytes)) = host.read(&ns, &inst_key(contract_addr)) else {
-        return Err(b"CONTRACT_NOT_FOUND");
+    let ch_bytes = match host.read(&ns, &inst_key(contract_addr)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(b"CONTRACT_NOT_FOUND"),
+        Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+        Err(_) => return Err(b"CAIRO_STORAGE_READ_ERR"),
     };
     let Ok(ch32) = <[u8; 32]>::try_from(ch_bytes.as_slice()) else {
         return Err(b"corrupt contract class_hash");
     };
-    let Ok(Some(cls_bytes)) = host.read(&ns, &class_key(&ch32)) else {
-        return Err(b"CLASS_NOT_DECLARED");
+    let cls_bytes = match host.read(&ns, &class_key(&ch32)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(b"CLASS_NOT_DECLARED"),
+        Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+        Err(_) => return Err(b"CAIRO_STORAGE_READ_ERR"),
     };
     if !charge_class_bytes(gas_used, gas_limit, cls_bytes.len(), host) {
         return Err(b"OUT_OF_GAS");
@@ -454,6 +476,17 @@ fn run_entrypoint(
                 ret_felts.push(felt);
             }
             CairoSyscallOp::EmitEvent { keys, data } => {
+                if data.len() > 256 {
+                    return Err(b"CAIRO_EVENT_FELT_LIMIT");
+                }
+                let log_gas = u64::try_from(data.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(200);
+                let after_log = gas_used.saturating_add(log_gas);
+                if after_log > gas_limit || host.charge(log_gas).is_err() {
+                    return Err(b"OUT_OF_GAS");
+                }
+                *gas_used = after_log;
                 let topics: Vec<Vec<u8>> = keys.iter().take(8).map(|k| k.to_vec()).collect();
                 let mut payload = Vec::with_capacity(data.len() * 32);
                 for d in data {
@@ -474,23 +507,28 @@ fn run_entrypoint(
                 input,
                 gas_limit: sub_limit,
             } => {
+                if target.is_empty() {
+                    return Err(b"INVALID_UNIVERSAL_TARGET");
+                }
+                let Ok(target_id) = EeIdentity::new(EeId(*target_ee), target.clone()) else {
+                    return Err(b"INVALID_UNIVERSAL_TARGET");
+                };
                 let cap = (*sub_limit).min(gas_limit.saturating_sub(*gas_used));
-                let Ok(res) = host.universal_call(UniversalCall {
+                let res = match host.universal_call(UniversalCall {
                     from: EeIdentity {
                         ee: EeId::CAIRO,
                         id: contract_addr.to_vec(),
                     },
                     to_ee: EeId(*target_ee),
-                    target: EeIdentity {
-                        ee: EeId(*target_ee),
-                        id: target.clone(),
-                    },
+                    target: target_id,
                     value: BudAmount(0),
                     input: input.clone(),
                     gas_limit: cap,
                     is_static: false,
-                }) else {
-                    return Err(b"UNIVERSAL_CALL_FAILED");
+                }) {
+                    Ok(r) => r,
+                    Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+                    Err(_) => return Err(b"UNIVERSAL_CALL_FAILED"),
                 };
                 let after = gas_used.saturating_add(res.gas_used);
                 if after > gas_limit || host.charge(res.gas_used).is_err() {
@@ -773,6 +811,11 @@ impl ExecutionEnvironment for CairoWorker {
                 let mut ret: Vec<[u8; 32]> = Vec::new();
                 for op in &ep.ops {
                     if let CairoSyscallOp::StorageReadReturn { slot } = op {
+                        if ret.len() >= 64 {
+                            return Err(ee_denied(
+                                "CairoQuery::Call exceeded query read limit (64)".into(),
+                            ));
+                        }
                         let v = host
                             .read(&ns, &storage_key(&contract_address, slot))
                             .map_err(|e| ee_denied(e.to_string()))?
@@ -1387,5 +1430,208 @@ mod tests {
         };
         assert_eq!(decl_ok.status, OutcomeStatus::Success);
         assert!(decl_ok.gas_used > CAIRO_AA_BASE_BGU + 50_000);
+    }
+
+    #[test]
+    fn cairo_caps_query_reads_bounds_event_felts_and_validates_universal_target() {
+        let mut slot = [0u8; 32];
+        slot[31] = 7;
+        let cls = SierraContractClass {
+            sierra_version: String::from("1.6.0"),
+            entrypoints: vec![
+                CairoEntrypoint {
+                    name: String::from("flood_view"),
+                    ops: vec![CairoSyscallOp::StorageReadReturn { slot }; 80],
+                },
+                CairoEntrypoint {
+                    name: String::from("flood_event"),
+                    ops: vec![CairoSyscallOp::EmitEvent {
+                        keys: vec![slot],
+                        data: vec![[0xAB; 32]; 300],
+                    }],
+                },
+                CairoEntrypoint {
+                    name: String::from("bad_bridge"),
+                    ops: vec![CairoSyscallOp::UniversalCall {
+                        target_ee: EeId::EVM.0,
+                        target: Vec::new(),
+                        input: Vec::new(),
+                        gas_limit: 10_000,
+                    }],
+                },
+            ],
+        };
+        let Ok(bundle) = encode_sierra_class(&cls) else {
+            panic!("encode");
+        };
+        let mut worker = CairoWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(20_000_000);
+        let Ok(caller) = EeIdentity::new(EeId::CAIRO, vec![0x33; 32]) else {
+            panic!("caller");
+        };
+        let Ok(dep) = worker.execute(
+            &active_ctx(),
+            &EeCall {
+                kind: EeCallKind::Deploy,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: bundle,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xD1; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("deploy");
+        };
+        assert_eq!(dep.status, OutcomeStatus::Success);
+        let Ok(class_hash) = <[u8; 32]>::try_from(dep.output.as_slice()) else {
+            panic!("class_hash");
+        };
+        let Ok(inst_in) = serde_json::to_vec(&CairoAction::DeployContract {
+            class_hash,
+            salt: [0x11; 32],
+            constructor_calldata: Vec::new(),
+            nonce: 0,
+        }) else {
+            panic!("inst_in");
+        };
+        let Ok(inst) = worker.execute(
+            &active_ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: inst_in,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0xD4; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("inst");
+        };
+        assert_eq!(inst.status, OutcomeStatus::Success);
+        let Ok(contract_address) = <[u8; 32]>::try_from(inst.output.as_slice()) else {
+            panic!("addr");
+        };
+
+        // 1. Gasless CairoQuery::Call with >64 StorageReadReturn ops must be refused.
+        let Ok(q_bytes) = serde_json::to_vec(&CairoQuery::Call {
+            contract_address,
+            entrypoint: String::from("flood_view"),
+            calldata: Vec::new(),
+        }) else {
+            panic!("q_bytes");
+        };
+        let q_res = worker.query(
+            &active_ctx(),
+            &EeQuery {
+                target: caller.clone(),
+                input: q_bytes,
+            },
+            &host,
+        );
+        let Err(q_err) = q_res else {
+            panic!("CairoQuery::Call must cap uncharged StorageReadReturn iterations");
+        };
+        assert!(q_err.message.contains("query read limit"));
+
+        // 2. Oversized EmitEvent (>256 felts) must revert (nonce = 1).
+        let Ok(ev_in) = serde_json::to_vec(&CairoAction::InvokeAccount {
+            calls: vec![StarknetCall {
+                contract_address,
+                entrypoint: String::from("flood_event"),
+                calldata: Vec::new(),
+            }],
+            nonce: 1,
+        }) else {
+            panic!("ev_in");
+        };
+        let Ok(ev_out) = worker.execute(
+            &active_ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: caller.clone(),
+                target: caller.clone(),
+                value: BudAmount(0),
+                input: ev_in,
+                gas_limit: 2_000_000,
+                depth: 0,
+                tx_hash: [0xD2; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("ev_out");
+        };
+        assert_eq!(ev_out.status, OutcomeStatus::Revert);
+        assert_eq!(ev_out.output, b"CAIRO_EVENT_FELT_LIMIT");
+
+        // 3. UniversalCall with empty target identity must revert (nonce still 1 after rollback).
+        let Ok(br_in) = serde_json::to_vec(&CairoAction::InvokeAccount {
+            calls: vec![StarknetCall {
+                contract_address,
+                entrypoint: String::from("bad_bridge"),
+                calldata: Vec::new(),
+            }],
+            nonce: 1,
+        }) else {
+            panic!("br_in");
+        };
+        let Ok(br_out) = worker.execute(
+            &active_ctx(),
+            &EeCall {
+                kind: EeCallKind::Call,
+                caller: caller.clone(),
+                target: caller,
+                value: BudAmount(0),
+                input: br_in,
+                gas_limit: 2_000_000,
+                depth: 0,
+                tx_hash: [0xD3; 32],
+            },
+            &mut host,
+        ) else {
+            panic!("br_out");
+        };
+        assert_eq!(br_out.status, OutcomeStatus::Revert);
+        assert_eq!(br_out.output, b"INVALID_UNIVERSAL_TARGET");
+    }
+
+    #[test]
+    fn sierra_class_rejects_empty_version_and_duplicate_entrypoint_selectors() {
+        let empty_ver = encode_sierra_class(&SierraContractClass {
+            sierra_version: String::new(),
+            entrypoints: vec![CairoEntrypoint {
+                name: "run".into(),
+                ops: Vec::new(),
+            }],
+        })
+        .unwrap();
+        assert!(
+            decode_sierra_class(&empty_ver).is_err(),
+            "empty Sierra version must be refused"
+        );
+
+        let dup_ep = encode_sierra_class(&SierraContractClass {
+            sierra_version: "1.5.0".into(),
+            entrypoints: vec![
+                CairoEntrypoint {
+                    name: "run".into(),
+                    ops: Vec::new(),
+                },
+                CairoEntrypoint {
+                    name: "run".into(),
+                    ops: Vec::new(),
+                },
+            ],
+        })
+        .unwrap();
+        assert!(
+            decode_sierra_class(&dup_ep).is_err(),
+            "duplicate Cairo entrypoint names/selectors must be refused"
+        );
     }
 }

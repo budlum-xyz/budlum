@@ -182,7 +182,7 @@ pub fn answer() -> &'static str { r#\"unbalanced { [ (\"# }\n\
             ),
             (
                 "orphan-variant",
-                "pub enum E { A }\nBud3NotReady,\npub fn g() -> u8 { 0 }\n",
+                "pub enum E { A }\nBudNotReady,\npub fn g() -> u8 { 0 }\n",
             ),
         ] {
             put("src/bad.rs", broken)?;

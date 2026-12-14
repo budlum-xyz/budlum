@@ -48,10 +48,10 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use budlum_core::crypto::composite::CompositeKeypair;
+use budlum_core::crypto::authority::AuthorityKeypair;
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::pq;
-use budlum_core::crypto::scheme::{SchemeId, SuiteId};
+use budlum_core::crypto::scheme::SchemeId;
 use budlum_core::rpc::server::constant_time_eq_str;
 
 /// The dudect standard decision threshold (statistical significance).
@@ -343,27 +343,17 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
     let slh_samples = getenv_usize("TIMING_SAFE_SLH_SAMPLES", 10).max(6);
     let mut rng = XorShift(0x5151_A11C_E5EE_D001);
     type Signer<'a> = (&'a str, usize, Box<dyn Fn(&[u8], &[u8]) + 'a>, usize);
+    // ML-DSA-87 signs only as one half of an AND signature: the standalone
+    // signer is retired and refuses. The PoA authority signer below runs that
+    // half on the same seed class, so the lattice signer is measured there.
     let signers: Vec<Signer> = vec![
         (
-            "ml-dsa-87 sign",
+            "PoA authority sign (Ed25519 + ML-DSA-87)",
             samples,
             Box::new(|seed: &[u8], msg: &[u8]| {
                 let seed: [u8; 32] = seed.try_into().unwrap();
-                black_box(
-                    pq::ml_dsa_sign(SchemeId::ML_DSA_87, &seed, msg, ctx::TX_V7, &[0u8; 32])
-                        .unwrap(),
-                );
-            }),
-            32,
-        ),
-        (
-            "composite sign (suite 0x0001)",
-            samples,
-            Box::new(|seed: &[u8], msg: &[u8]| {
-                let keys =
-                    CompositeKeypair::from_seeds(SuiteId::USER, seed, seed.try_into().unwrap())
-                        .unwrap();
-                black_box(keys.sign(ctx::TX_V7, msg, &[0u8; 32]).unwrap());
+                let keys = AuthorityKeypair::from_seeds(&seed, &seed).unwrap();
+                black_box(keys.sign(ctx::POA_V2, msg, &[0u8; 32]).unwrap());
             }),
             32,
         ),
@@ -372,8 +362,14 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
             slh_samples,
             Box::new(|seed: &[u8], msg: &[u8]| {
                 black_box(
-                    pq::slh_dsa_sign(SchemeId::SLH_DSA_SHAKE_256S, seed, msg, ctx::SEAL_V1, None)
-                        .unwrap(),
+                    pq::slh_dsa_sign(
+                        SchemeId::SLH_DSA_SHAKE_256S,
+                        seed,
+                        msg,
+                        ctx::AUTH_POLICY_V1,
+                        None,
+                    )
+                    .unwrap(),
                 );
             }),
             96,

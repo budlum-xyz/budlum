@@ -16,9 +16,6 @@ use super::{
 };
 use crate::core::account::{AccountState, ATTOS_PER_ATOM};
 use crate::core::address::Address;
-use crate::crypto::pq;
-use crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key;
-use crate::crypto::scheme::SchemeId;
 use crate::execution::coordinator::alias::{
     derive_foreign_account, AccountQuantumClass, ForeignScheme, MOVE_ALIAS_SCHEME_BYTE,
 };
@@ -262,9 +259,7 @@ fn uel_quantum_alert_closes_foreign_lane() {
     let mut coord = ExecutionCoordinator::new();
     let now_secs = 1_700_000_000u64;
 
-    let pq_seed = [0x12u8; 32];
-    let pq_pk = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &pq_seed).expect("ml-dsa-87 pk");
-    let pq_addr = wallet_address_from_ml_dsa_87_public_key(&pq_pk).expect("pq addr");
+    let (_, pq_addr) = crate::execution::coordinator::test_uel_signer(0x12);
 
     let eth_sk = [0x62u8; 32];
     let eth_addr = evm_address_from_secret_key(&eth_sk).expect("evm addr");
@@ -487,9 +482,7 @@ fn adopt_moves_holdings_once() {
         .expect("fund foreign account with sub-atom precision");
     let supply_before = state.total_bud_committed_attos();
 
-    let pq_seed = [0x33u8; 32];
-    let pq_pk = pq::ml_dsa_public_key(SchemeId::ML_DSA_87, &pq_seed).expect("ml-dsa-87 pk");
-    let pq_target = wallet_address_from_ml_dsa_87_public_key(&pq_pk).expect("pq target");
+    let (pq_seed, pq_target) = crate::execution::coordinator::test_uel_signer(0x33);
 
     let digest = adopt_signing_digest(
         ForeignScheme::EthereumSecp256k1,
@@ -497,14 +490,11 @@ fn adopt_moves_holdings_once() {
         &pq_target,
         BUDLUM_EVM_CHAIN_ID,
     );
-    let pq_sig = pq::ml_dsa_sign(
-        SchemeId::ML_DSA_87,
+    let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
         &pq_seed,
-        &digest,
         crate::crypto::ctx::ADOPT_FOREIGN_V1,
-        &[0u8; 32],
-    )
-    .expect("ml-dsa-87 sign");
+        &digest,
+    );
 
     let secp_key = SecpSigningKey::from_bytes((&eth_sk).into()).expect("secp key");
     let (sig, rec_id) = secp_key.sign_prehash_recoverable(&digest);
@@ -516,8 +506,8 @@ fn adopt_moves_holdings_once() {
         scheme: ForeignScheme::EthereumSecp256k1,
         local_id: eth_addr.to_vec(),
         native_pq_target: pq_target,
-        pq_public_key: pq_pk,
-        pq_signature: pq_sig,
+        policy_keys,
+        policy_signature,
         classical_proof: ClassicalAdoptProof::EthereumSecp256k1 { signature65: sig65 },
         chain_id: BUDLUM_EVM_CHAIN_ID,
     });

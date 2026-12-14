@@ -18,7 +18,7 @@ pub const MIN_REHEARSAL_PROVIDERS: usize = 2;
 /// Minimum libp2p circuit-relay v2 nodes.
 pub const MIN_REHEARSAL_RELAYS: usize = 4;
 
-/// Minimum B.U.D. 3.0 upload gateways.
+/// Minimum B.U.D. upload gateways.
 pub const MIN_REHEARSAL_GATEWAYS: usize = 2;
 
 /// Minimum physical Android phones participating in the rehearsal.

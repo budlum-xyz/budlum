@@ -63,9 +63,9 @@ enum ProtoTransactionType {
     // Social-fi vault folder mutation: ids only, ownership read from the
     // NFT registry at every operation rather than carried here.
     VAULT = 46;
-    // B.U.D. storage write applied in block: manifest registration first,
-    // with deals, challenges and audits joining the same family.
-    STORAGE = 47;
+    // 47 retired with the earlier storage door; never reuse.
+    reserved 47;
+    reserved "STORAGE";
     // PoA admission door: a candidate applies for themselves, an admin of
     // the target domain decides. The payload is the registry door's own
     // transaction struct; no authority field crosses the wire.
@@ -123,8 +123,8 @@ enum ProtoTransactionType {
     // Quantum canary claim, step two: the proof. The block that accepts a
     // valid reveal applies the alarm effect.
     CANARY_REVEAL = 65;
-    // Register a Filiz Chain commitment for leader election.
-    REGISTER_FILIZ = 66;
+    // Register a HCLE Chain commitment for leader election.
+    REGISTER_HCLE = 66;
     // Move an active delegation from one validator to another.
     REDELEGATE = 67;
     // Claim the delegator rewards an epoch close credited.
@@ -132,8 +132,8 @@ enum ProtoTransactionType {
     // The validator door: registration, class change, operator key rotation
     // and the operator-signed custody quota increase.
     VALIDATOR = 69;
-    // The B.U.D. 3.0 storage door (StorageTx v3).
-    STORAGE_V3 = 70;
+    // The B.U.D. storage door (BudTx).
+    BUD = 70;
     // Open a Primary or Resale .bud domain listing on the marketplace.
     BNS_CREATE_OFFER = 71;
     // Seller-only cancellation of an active .bud domain listing.
@@ -148,12 +148,17 @@ enum ProtoTransactionType {
     BNS_SET_RECORDS = 76;
     // Remove an existing subdomain under a live .bud parent name owned by the signer.
     BNS_REMOVE_SUBDOMAIN = 77;
-    // Bind or clear a verified B.U.D. 3.0 ContentRef on a live .bud name.
-    BNS_SET_BUD3_CONTENT = 78;
+    // Bind or clear a verified B.U.D. ContentRef on a live .bud name.
+    BNS_SET_BUD_CONTENT = 78;
     // Set or clear the content a subdomain serves. Signed by the subdomain owner.
     BNS_SET_SUBDOMAIN_CONTENT = 79;
     // Phase 5 split-STARK verification transaction (`verify_algebra` against `AirRegistry`).
     VERIFY_STARK = 80;
+    // A lane write: work-lane registration, HCLE renewal, exit, withdrawal
+    // and lane evidence.
+    LANE = 81;
+    // An account policy change authorized by the account's root key.
+    AUTH_POLICY = 82;
 }
 
 message ProtoTransaction {
@@ -172,6 +177,8 @@ message ProtoTransaction {
     uint32 signature_version = 13;
     uint64 max_fee = 14;
     uint64 priority_fee = 15;
+    // 54 carried the earlier storage payload; never reuse.
+    reserved 54;
     oneof type_payload {
         ProtoNftBoost nft_boost = 20;
         ProtoNftUpdateLight nft_update_light = 21;
@@ -207,7 +214,6 @@ message ProtoTransaction {
         ProtoStateUpdate state_update = 51;
         ProtoIdentityTx identity = 52;
         ProtoVaultTx vault = 53;
-        ProtoStorageTx storage = 54;
         ProtoPoaOnboardingTx poa_onboarding = 55;
         ProtoRoleBond role_bond = 56;
         ProtoBridgeBurn bridge_burn = 57;
@@ -220,13 +226,15 @@ message ProtoTransaction {
         ProtoValidatorCommission validator_commission = 64;
         ProtoCanaryCommit canary_commit = 65;
         ProtoCanaryReveal canary_reveal = 66;
-        ProtoFilizRegistration register_filiz = 67;
+        ProtoHcleRegistration register_hcle = 67;
         ProtoRedelegate redelegate = 68;
         ProtoCrossDomainMessagePayload relay_cross_domain_message = 69;
         ProtoRoleBond role_unbond = 70;
         ProtoValidatorTx validator = 71;
-        ProtoStorageV3Tx storage_v3 = 72;
+        ProtoBudTx bud = 72;
         ProtoVerifyStarkTx verify_stark = 73;
+        ProtoLaneTx lane = 74;
+        ProtoAuthPolicyTx auth_policy = 75;
     }
     // ML-DSA-87 (FIPS 204) public key for V5 user transactions.
     // For V4 transactions this is empty.
@@ -244,6 +252,9 @@ message ProtoTransaction {
     // The digests of the other claims the transaction uses: 32 bytes each,
     // one after the other, in the order the transaction lists them.
     bytes claim_refs = 17;
+    // The proofs of a proof-carrying transaction (binding proofs and fact
+    // ids), bincode-encoded; empty when it carries none.
+    bytes proofs = 18;
 }
 
 // A t-of-n owner set and the signatures authorizing one transaction.
@@ -308,10 +319,15 @@ message ProtoValidatorCommission {
 
 message ProtoConsensusKeyRegistration {
     string scheme_id = 1;
-    bytes vrf_public_key = 2;
+    // Field 2 carried the removed slot VRF key.
+    reserved 2;
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
-    bytes pq_public_key = 5;
+    // The validator's lane A key (BPQS epoch-tree root), canonical encoding.
+    bytes lane_key = 5;
+    // The head of the validator's lane A HCLE chain (32 bytes) and its length.
+    bytes hcle_commitment = 6;
+    uint64 hcle_length = 7;
 }
 
 message ProtoNftBoost {
@@ -520,18 +536,19 @@ message ProtoBlockHeader {
     uint64 nonce = 10;
     uint64 epoch = 11;
     uint64 slot = 12;
-    bytes vrf_output = 13;
-    bytes vrf_proof = 14;
+    bytes domain_digest = 13;
+    bytes domain_witness = 14;
     string validator_set_hash = 15;
-    bytes storage_root = 16;
+    // Field 16 carried the removed storage-tree root.
+    reserved 16;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
     // when sharding is not active for the block.
     bytes shards_root = 17;
     repeated bytes slashing_reports = 18;
     // Witness root. Empty when the block carries none.
     bytes witness_root = 19;
-    // Producer key of a composite (0x06) or ML-DSA-87 (0x05) block
-    // signature; empty for Ed25519.
+    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
+    // Ed25519.
     bytes producer_public_key = 20;
     // Seat participation record (directive section 7.5.1). Absent on a block
     // that is not a checkpoint.
@@ -539,6 +556,29 @@ message ProtoBlockHeader {
     // Hash of the claim frame of the block. Empty when the block carries no
     // frame.
     bytes frame_hash = 22;
+    // Block lock fields. All of them enter the block hash.
+    ProtoBlockLockFields lock_fields = 23;
+    // Digest of the LDF certificate the block carries. Empty when it carries
+    // none.
+    bytes ldf_certificate_digest = 24;
+    // The producer's next HCLE link: 32 bytes on a hub block, empty on a
+    // domain block.
+    bytes hcle_reveal = 25;
+}
+
+// The block lock fields of a header: lane A's proposal commitment, the
+// parent lock, the ladder, the lane flags, the hub echo and the next set
+// commitments. A zero hash travels as 32 zero bytes; an absent optional hash
+// travels as empty bytes.
+message ProtoBlockLockFields {
+    bytes proposal_commit = 1;
+    bytes parent_lock_hash = 2;
+    uint64 ladder_index = 3;
+    bytes ladder_value = 4;
+    uint32 lane_flags = 5;
+    bytes hub_echo = 6;
+    bytes next_validator_set_hash = 7;
+    bytes next_lane_set_root = 8;
 }
 
 // The seats whose precommits for `checkpoint` the proposer collected. The
@@ -565,12 +605,13 @@ message ProtoBlock {
     string tx_root = 13;
     uint64 epoch = 14;
     uint64 slot = 15;
-    bytes vrf_output = 16;
-    bytes vrf_proof = 17;
+    bytes domain_digest = 16;
+    bytes domain_witness = 17;
     string validator_set_hash = 18;
-    bytes storage_root = 19;
-    // ML-DSA-87 (FIPS 204) public key for V5 block producer signatures.
-    // For legacy V3 blocks (Ed25519) this is empty.
+    // Field 19 carried the removed storage-tree root.
+    reserved 19;
+    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
+    // Ed25519.
     bytes producer_public_key = 20;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
     // when sharding is not active for the block.
@@ -587,6 +628,20 @@ message ProtoBlock {
     // The claim frame in its canonical encoding. Empty when the block
     // carries none.
     bytes claim_frame = 26;
+    // Block lock fields. All of them enter the block hash.
+    ProtoBlockLockFields lock_fields = 27;
+    // The lane B lock over the parent block, bincode-encoded. Empty when the
+    // block carries none.
+    bytes parent_lock = 28;
+    // Digest of the LDF certificate the block carries. Empty when it carries
+    // none.
+    bytes ldf_certificate_digest = 29;
+    // The LDF certificate in its wire encoding. Empty when the block carries
+    // none.
+    bytes ldf_certificate = 30;
+    // The producer's next HCLE link: 32 bytes on a hub block, empty on a
+    // domain block.
+    bytes hcle_reveal = 31;
 }
 
 
@@ -636,8 +691,8 @@ message ProtoCanaryCommit {
     bytes commitment = 1;
 }
 
-// The Filiz registration payload: the chain's top link and its length.
-message ProtoFilizRegistration {
+// The HCLE registration payload: the chain's top link and its length.
+message ProtoHcleRegistration {
     bytes commitment = 1;
     uint64 length = 2;
 }
@@ -669,9 +724,9 @@ message ProtoValidatorTx {
     bytes data = 1;
 }
 
-// A B.U.D. 3.0 storage transaction: the bincode encoding of StorageTxV3. The
+// A B.U.D. storage transaction: the bincode encoding of BudTx. The
 // signature preimage carries the same bytes, length-prefixed.
-message ProtoStorageV3Tx {
+message ProtoBudTx {
     bytes data = 1;
 }
 
@@ -681,20 +736,23 @@ message ProtoVerifyStarkTx {
     bytes data = 1;
 }
 
+// A lane transaction, bincode-encoded.
+message ProtoLaneTx {
+    bytes data = 1;
+}
+
+// An account policy change (`AuthPolicyTx`), bincode-encoded.
+message ProtoAuthPolicyTx {
+    bytes data = 1;
+}
+
 // A relayed cross-domain message: bincode-encoded
 // `cross_domain::message::CrossDomainMessage`, sender signature included.
 message ProtoCrossDomainMessageTx {
     bytes data = 1;
 }
 
-// The storage transaction payload: bincode-encoded `domain::StorageTx`, the
-// same convention as identity and vault. The signature preimage is built
-// field by field in core::transaction::encode_storage_tx.
-message ProtoStorageTx {
-    bytes data = 1;
-}
-
-// The external-domain payload, bincode-encoded like the storage payload.
+// The external-domain payload, bincode-encoded like the vault payload.
 // The signing preimage writes every field explicitly; these bytes are only
 // the wire form.
 message ProtoExternalDomainTx {
@@ -734,9 +792,9 @@ message ProtoNetworkMessage {
         ProtoPrevote prevote = 15;
         ProtoPrecommit precommit = 16;
         ProtoFinalityCert finality_cert = 17;
-        ProtoGetQcBlob get_qc_blob = 18;
-        ProtoQcBlobResponse qc_blob_response = 19;
-        ProtoQcFaultProof qc_fault_proof = 20;
+        ProtoGetLdfCertificate get_ldf_certificate = 18;
+        ProtoLdfCertificateResponse ldf_certificate_response = 19;
+        ProtoLdfAttestation ldf_attestation = 20;
         ProtoDomainCommitment domain_commitment = 21;
         ProtoGlobalHeader global_header = 22;
         ProtoCrossDomainMessage cross_domain_message = 23;
@@ -746,7 +804,13 @@ message ProtoNetworkMessage {
         ProtoFinalityCertResponse finality_cert_response = 27;
         ProtoAggObject agg_object = 28;
         ProtoAggFrame agg_frame = 29;
+        ProtoBlockLock block_lock = 30;
     }
+}
+
+// A lane B lock over one block, bincode-encoded.
+message ProtoBlockLock {
+    bytes data = 1;
 }
 
 // agg/object: a heavy object on its way to the aggregators with the
@@ -846,10 +910,9 @@ message ProtoPrecommit {
     string voter_id = 4;
     bytes sig_bls = 5;
     bytes auth_sig = 6;
-    // The signer's ML-DSA attestation of the same checkpoint. A precommit
-    // without it still counts for the BLS half of finality, but the
-    // checkpoint's QC blob is then short its signer.
-    bytes pq_sig = 7;
+    // The signer's lane A attestation of the same checkpoint: a BPQS
+    // (SHAKE-256) signature over the checkpoint subject's lane A message.
+    bytes lane_sig = 7;
 }
 
 message ProtoFinalityCert {
@@ -874,25 +937,32 @@ message ProtoFinalityCertResponse {
     ProtoFinalityCert cert = 2;
 }
 
-message ProtoGetQcBlob {
+message ProtoGetLdfCertificate {
     uint64 epoch = 1;
     uint64 checkpoint_height = 2;
-    // Zero is the first chunk, preserving older two-field requests.
+    // Zero is the first chunk.
     uint32 chunk_index = 3;
 }
 
-message ProtoQcBlobResponse {
+message ProtoLdfCertificateResponse {
     uint64 epoch = 1;
     uint64 checkpoint_height = 2;
     string checkpoint_hash = 3;
-    bytes blob_data = 4;
+    bytes certificate_data = 4;
     bool found = 5;
     uint32 chunk_index = 6;
     uint32 chunk_count = 7;
 }
 
-message ProtoQcFaultProof {
-    bytes proof_data = 1;
+// One lane attestation of a checkpoint subject. Lane A attestations also
+// travel inside precommits; lane B (work lane committee) attestations travel
+// only here.
+message ProtoLdfAttestation {
+    uint32 lane = 1;
+    uint64 checkpoint_height = 2;
+    bytes subject_digest = 3;
+    bytes member = 4;
+    bytes signature = 5;
 }
 
 message ProtoDomainCommitment {

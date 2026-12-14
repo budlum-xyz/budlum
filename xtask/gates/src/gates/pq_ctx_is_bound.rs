@@ -43,15 +43,15 @@ const MOUNT_FILE: &str = "crates/wallet-core/src/crypto.rs";
 /// `(callee, index of the context argument)`.
 const CTX_CALLS: &[(&str, usize)] = &[
     ("verify_ml_dsa_87_signature(", 0),
-    ("PqKeyPair::verify(", 1),
+    ("DisabledSignatureProfile::verify(", 1),
     ("pq::verify(", 3),
     ("pq::verify_in(", 4),
     ("pq::ml_dsa_sign(", 3),
     ("pq::slh_dsa_sign(", 3),
     ("pq::verify_ml_dsa_single(", 4),
-    ("composite::verify(", 1),
-    ("composite::verify_in(", 2),
-    ("message_representative(", 1),
+    ("auth_policy::verify_in(", 2),
+    ("authority::verify_in(", 2),
+    ("representative(", 0),
     (".sign_in(", 1),
     (".sign_for(", 0),
     ("Wallet::verify_for(", 1),
@@ -168,7 +168,7 @@ pub fn self_test() -> Result<String, String> {
     let bad = [
         "fn f() { verify_ml_dsa_87_signature(b\"\", &m, &s, &k) }",
         "fn f() { pq::verify(scheme, &pk, &msg, &[], &sig) }",
-        "fn f() { PqKeyPair::verify(&pk, \"\", &m, &s) }",
+        "fn f() { DisabledSignatureProfile::verify(&pk, \"\", &m, &s) }",
         "fn f() { kp.sign_for(b\"tx\", &m) }",
         "fn f() { vk.verify_with_context(&m, ctx, &s) }",
         "fn f() { sk.sign_randomized(&m, ctx, &mut rng) }",
@@ -181,7 +181,7 @@ pub fn self_test() -> Result<String, String> {
     let good = [
         "fn f() { verify_ml_dsa_87_signature(crate::crypto::ctx::TX_V5, &m, &s, &k) }",
         "fn f() { pq::verify(scheme, &pk, &msg, ctx, &sig) }",
-        "fn f() { PqKeyPair::verify(&pk, ctx::QC_V2, &m, &s) }",
+        "fn f() { DisabledSignatureProfile::verify(&pk, ctx::QC_V2, &m, &s) }",
         "fn f() { kp.sign_for(ctx, &m) }",
         "// pq::verify(a, b, c, b\"\", e)\nfn f() {}",
         "fn f() { my_pq::verify(a, b, c, b\"\", e) }",

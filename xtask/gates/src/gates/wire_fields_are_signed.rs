@@ -332,6 +332,50 @@ fn bound_in(text: &str, field: &str) -> bool {
     false
 }
 
+/// The fields a full destructuring pattern `Type { a, b: alias } = ..` binds
+/// in `text` and then uses after the pattern. A pattern with `..` binds
+/// nothing here: it can drop a field without a compile error, while a full
+/// pattern breaks the build the day a field is added.
+fn destructured_fields(text: &str, type_name: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let needle = format!("{type_name} {{");
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(&needle) {
+        let at = from + rel;
+        from = at + needle.len();
+        if at > 0 && is_ident_byte(text.as_bytes()[at - 1]) {
+            continue;
+        }
+        let open = at + type_name.len() + 1;
+        let pattern = balanced(text, open);
+        let after = &text[open + pattern.len()..];
+        let rest = after.trim_start();
+        if !rest.starts_with('=') || rest.starts_with("==") || pattern.contains("..") {
+            continue;
+        }
+        let inner = &pattern[1..pattern.len().saturating_sub(1)];
+        for part in inner.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (field, binding) = part.split_once(':').unwrap_or((part, part));
+            let field = field.trim();
+            let binding = binding
+                .trim()
+                .trim_start_matches("ref ")
+                .trim_start_matches("mut ");
+            if field.bytes().all(is_ident_byte)
+                && binding.bytes().all(is_ident_byte)
+                && word_in(after, binding)
+            {
+                out.insert(field.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Every `encode_*` helper name called directly in the text.
 fn helpers_called(text: &str, all_helpers: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -363,18 +407,44 @@ fn without_comments(body: &str) -> String {
     out
 }
 
-/// Every capitalised word in the enum body: the carried struct types.
+/// Every capitalised word in the enum body that names a type: the carried
+/// struct types.
+///
+/// A word followed by `(` or `{` opens a variant: it is the variant's name,
+/// not a type it carries. Without this, a variant `Swap(Box<SwapTx>)` read as
+/// carrying the unrelated state struct `Swap` and reported its fields.
 fn carried_types(enum_body: &str) -> BTreeSet<String> {
     let bytes = enum_body.as_bytes();
     let mut out = BTreeSet::new();
+    // Depth 1 is the enum's own braces: only variant names stand there. A
+    // unit variant (`NftMint,`) carries nothing, even when a struct of the
+    // same name exists; its payload, if any, rides in the transaction's
+    // signed data bytes. Types are carried only inside a variant's own
+    // parentheses or braces, at depth 2 and below.
+    let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_uppercase() {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' | b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if bytes[i].is_ascii_uppercase() && (i == 0 || !is_ident_byte(bytes[i - 1])) {
             let start = i;
             while i < bytes.len() && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            if i > start {
+            let next = enum_body[i..].trim_start().as_bytes().first().copied();
+            let at_variant_level = depth <= 1 && enum_body.starts_with('{');
+            if i > start && !matches!(next, Some(b'(' | b'{')) && !at_variant_level {
                 out.insert(enum_body[start..i].to_string());
             }
             continue;
@@ -547,9 +617,10 @@ fn check_struct_fields(
     out: &mut Outcome,
 ) {
     out.structs += 1;
+    let destructured = destructured_fields(committed, type_name);
     for (field, doc) in fields {
         out.fields += 1;
-        let bound = bound_in(committed, field);
+        let bound = bound_in(committed, field) || destructured.contains(field);
         let declared = signing_excluded(doc);
         if !bound && declared.is_none() {
             out.problems.push(format!(
@@ -654,8 +725,11 @@ fn measure(root: &Path) -> Result<Outcome, String> {
     };
     let carried = carried_types(&without_comments(&enum_body));
     if carried.is_empty() {
+        // Unit variants carry nothing: an enum of only those leaves the gate
+        // nothing to measure, which is a measured-nothing verdict, not a pass.
         return Err(String::from(
-            "TransactionType carries no named types - wrong parse?",
+            "no struct carried by `TransactionType`: every variant is a unit \
+             variant, or the parse found none - wrong parse?",
         ));
     }
     walk_carried(&carried, &structs, &enums, &committed, &mut out);
@@ -753,6 +827,16 @@ const CANARIES: &[Canary] = &[
         name: "array_return",
         body: "pub struct Spec {\n    pub model_id: [u8; 32],\n    pub weights_digest: Option<[u8; 32]>,\n}\npub enum TransactionType {\n    Register(Spec),\n}\nfn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>) {\n    match tx_type {\n        TransactionType::Register(spec) => encode_spec(spec, out),\n    }\n}\nfn encode_spec(spec: &Spec, out: &mut Vec<u8>) -> [u8; 32] {\n    put_fixed(out, &spec.model_id);\n    put_option_fixed32(out, spec.weights_digest);\n    [0u8; 32]\n}",
         expect: Expect::Pass,
+    },
+    Canary {
+        name: "destructured",
+        body: "pub struct Spec {\n    pub model_id: [u8; 32],\n    pub weights_digest: [u8; 32],\n}\npub enum TransactionType {\n    Register(Spec),\n}\nfn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>) {\n    match tx_type {\n        TransactionType::Register(spec) => {\n            let Spec { model_id, weights_digest: digest } = spec;\n            put_fixed(out, model_id);\n            put_fixed(out, digest);\n        }\n    }\n}",
+        expect: Expect::Pass,
+    },
+    Canary {
+        name: "destructured_rest",
+        body: "pub struct Spec {\n    pub model_id: [u8; 32],\n    pub weights_digest: [u8; 32],\n}\npub enum TransactionType {\n    Register(Spec),\n}\nfn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>) {\n    match tx_type {\n        TransactionType::Register(spec) => {\n            let Spec { model_id, weights_digest, .. } = spec;\n            put_fixed(out, model_id);\n        }\n    }\n}",
+        expect: Expect::Finding,
     },
     Canary {
         name: "empty",

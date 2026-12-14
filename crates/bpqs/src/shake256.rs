@@ -1,13 +1,9 @@
-//! Cross-check backend 2: SHAKE-256 (the FIPS 202 extendable-output member).
+//! The canonical backend: SHAKE-256 (the FIPS 202 extendable-output member).
 //!
 //! ## Why this module exists at all
 //!
-//! The 2026-09-19 decision named "SHAKE-256 cross-reference" for a reason:
-//! the canonical Poseidon backend carries the weakest PQ-hash literature
-//! (risk R3 in the pre-registration), so an auditor wants the construction
-//! re-scored against a sponge whose analysis base is public and old. The
-//! sha3 0.12 crate ships no SHAKE surface (M1 fell back to the SHA3-256
-//! fixed-output member for exactly that reason), so this module builds the
+//! The construction rests on a sponge whose analysis base is public and old.
+//! The sha3 0.12 crate ships no SHAKE surface, so this module builds the
 //! XOF directly on the vetted `keccak` permutation crate: Keccak-f[1600]
 //! sponge, rate 1088 (136 bytes), capacity 512, SHAKE domain suffix 0x1F,
 //! pad10*1, 32-byte output read. Nothing here is new cryptography; it is the
@@ -65,11 +61,10 @@ fn xor_block(st: &mut [u64; 25], block: &[u8]) {
 }
 
 /// SHAKE-256 backend behind the [`BpqsHash`] seam: FIPS 202 XOF with the
-/// 0x1F suffix. This is the canonical backend for long-lived use (
-///), exported as [`super::CanonicalHash`]. Distinct function from
+/// 0x1F suffix. This is the canonical backend for long-lived use, exported
+/// as [`super::CanonicalHash`]. Distinct function from
 /// [`super::hash::Sha3_256Hash`] (their domain suffixes differ by
-/// construction); SHA3-256 stays as the cross-check, Poseidon2 as the
-/// research-only algebraic backend.
+/// construction); SHA3-256 stays as the cross-check.
 ///
 /// WIRING: exposed as the canonical backend for whoever instantiates the
 /// scheme behind the `BpqsHash` seam; the differential audit battery and the

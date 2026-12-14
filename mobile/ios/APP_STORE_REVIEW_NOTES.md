@@ -24,7 +24,7 @@ than requesting capabilities the current code does not implement.
 ## Data and keys
 
 Canonical share files are excluded from backup and stored below the app's
-`bud3` directory. Segment IDs are validated before constructing paths.
+`bud` directory. Segment IDs are validated before constructing paths.
 Unknown files are not deleted by Leave. Audit signing fails closed when no
 production signer is connected; raw share bytes are not audit proofs.
 

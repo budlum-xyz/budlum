@@ -178,7 +178,7 @@ sealed interface DutyTx {
 }
 
 /**
- * Manages `noBackupFilesDir/bud3/` segment share files (Section 7.9.5).
+ * Manages `noBackupFilesDir/bud/` segment share files (Section 7.9.5).
  */
 class ShareCustodyDirectory(
     private val rootDir: File,

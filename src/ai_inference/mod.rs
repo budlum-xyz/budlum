@@ -19,11 +19,10 @@
 
 use crate::ai::AiRegistry;
 use crate::core::address::Address;
-use crate::pollen::data_rights::{AccessGrant, AccessGrantStatus};
+use crate::data_market::data_rights::{AccessGrant, AccessGrantStatus};
 
 pub mod effort;
 pub mod executor;
-pub mod i18n;
 pub mod inference;
 pub mod metrics;
 // What a model may read, and in what form. Reading only: AI inference layer does not
@@ -34,7 +33,6 @@ pub mod metrics;
 pub mod perception;
 pub mod query;
 pub mod social;
-pub mod storage;
 pub mod verify;
 
 // Operator (validator hardening: a separate compute-bond role)
@@ -142,7 +140,7 @@ pub fn admit_inference_request(
     // take the same path, so a malformed reference passed with no asset
     // comparison at all.
     if let Some(data_ref) =
-        crate::pollen::data_rights::AiDataInputRef::decode(req.input_ref.as_slice())?
+        crate::data_market::data_rights::AiDataInputRef::decode(req.input_ref.as_slice())?
     {
         if data_ref.asset_id != perception.asset_id {
             return Err(
@@ -260,48 +258,6 @@ impl TrainingDataGrant {
     }
 }
 
-// B.U.D. hardening: AI-dataset metadata (an addition for StorageDeal)
-
-/// AI dataset type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum AiDatasetKind {
-    /// Inference cache (answers to frequent queries).
-    #[default]
-    InferenceCache,
-    /// Training corpus.
-    TrainingCorpus,
-}
-
-/// AI-dataset metadata to attach to a `StorageDeal` (B.U.D. hardening).
-#[derive(Clone, Debug, Default)]
-pub struct AiDatasetMetadata {
-    pub kind: AiDatasetKind,
-    pub model_target: Option<[u8; 32]>,
-    pub sample_count: u64,
-}
-
-impl AiDatasetMetadata {
-    /// Produce training corpus metadata.
-    #[must_use]
-    pub fn training(model_target: [u8; 32], sample_count: u64) -> Self {
-        Self {
-            kind: AiDatasetKind::TrainingCorpus,
-            model_target: Some(model_target),
-            sample_count,
-        }
-    }
-
-    /// Produce inference cache metadata.
-    #[must_use]
-    pub fn inference_cache(model_target: [u8; 32]) -> Self {
-        Self {
-            kind: AiDatasetKind::InferenceCache,
-            model_target: Some(model_target),
-            sample_count: 0,
-        }
-    }
-}
-
 // SocialFi hardening: social content as an AI inference layer data source
 
 /// An AI inference layer data reference from `SocialFi` NFT content (expects a Data Market grant).
@@ -339,7 +295,7 @@ impl SocialDataRef {
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn build_ai_inference_grant(
-    asset_id: crate::pollen::AssetId,
+    asset_id: crate::data_market::AssetId,
     owner: Address,
     requester: Address,
     price_paid: u64,
@@ -372,7 +328,7 @@ mod tests {
 
     fn inference_grant(max_reads: u32, expires: u64) -> AccessGrant {
         build_ai_inference_grant(
-            crate::pollen::AssetId([1; 32]),
+            crate::data_market::AssetId([1; 32]),
             addr(2),
             addr(3),
             100,
@@ -465,16 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn ai_dataset_metadata_builders() {
-        let t = AiDatasetMetadata::training([9; 32], 1000);
-        assert_eq!(t.kind, AiDatasetKind::TrainingCorpus);
-        assert_eq!(t.sample_count, 1000);
-        let i = AiDatasetMetadata::inference_cache([9; 32]);
-        assert_eq!(i.kind, AiDatasetKind::InferenceCache);
-        assert_eq!(i.sample_count, 0);
-    }
-
-    #[test]
     fn social_data_ref_from_social() {
         let s = SocialDataRef::from_social(42, [7; 32], addr(1));
         assert_eq!(s.nft_id, 42);
@@ -503,7 +449,7 @@ mod tests {
 
         // Build the AI inference layer transaction.
         let grant = AccessGrant::new_unsigned(
-            crate::pollen::AssetId([9; 32]),
+            crate::data_market::AssetId([9; 32]),
             Address([8; 32]),
             owner,
             owner,
@@ -560,8 +506,8 @@ mod tests {
 
     fn text_perception() -> crate::ai_inference::perception::PerceptionRequest {
         crate::ai_inference::perception::PerceptionRequest {
-            asset_id: crate::pollen::AssetId([1; 32]),
-            content_id: crate::storage::content_id::ContentId([2; 32]),
+            asset_id: crate::data_market::AssetId([1; 32]),
+            content_id: crate::bud::ContentId::from_public_digest([2; 32], 0),
             kind: crate::ai_inference::perception::PerceptionKind::Text,
             declared_units: 100,
         }
@@ -625,9 +571,9 @@ mod tests {
             super::inference::register_ai_model(&mut registry, Address([1; 32]), [9u8; 32])
                 .unwrap();
         // input_ref points at asset A; the declaration at asset B.
-        let data_ref = crate::pollen::data_rights::AiDataInputRef {
-            asset_id: crate::pollen::AssetId([7; 32]),
-            grant_id: crate::pollen::AssetId([8; 32]),
+        let data_ref = crate::data_market::data_rights::AiDataInputRef {
+            asset_id: crate::data_market::AssetId([7; 32]),
+            grant_id: crate::data_market::AssetId([8; 32]),
         };
         let mut req = text_request(model_id, Some(text_perception()));
         req.input_ref = crate::ai::types::BoundedBytes::try_new(data_ref.encode()).unwrap();
@@ -643,7 +589,7 @@ mod tests {
         let model_id =
             super::inference::register_ai_model(&mut registry, Address([1; 32]), [9u8; 32])
                 .unwrap();
-        let mut truncated = crate::pollen::data_rights::POLLEN_AI_INPUT_REF_PREFIX.to_vec();
+        let mut truncated = crate::data_market::data_rights::POLLEN_AI_INPUT_REF_PREFIX.to_vec();
         truncated.extend_from_slice(&[7u8; 16]);
         let mut req = text_request(model_id, Some(text_perception()));
         req.input_ref = crate::ai::types::BoundedBytes::try_new(truncated.clone()).unwrap();

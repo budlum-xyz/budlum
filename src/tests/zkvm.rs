@@ -202,7 +202,7 @@ mod zkvm_tests {
             .expect("valid contract call should enter mempool");
 
         let producer = test_addr_from_byte(9);
-        let (block, _burned_cids) = blockchain
+        let block = blockchain
             .produce_block(producer)
             .expect("contract call block should be produced");
 

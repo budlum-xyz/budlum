@@ -277,7 +277,7 @@ this document has to be updated with the change.
 
 ## The zkVM opcode
 
-`VerifyInference` (0x1F) has 30-round Poseidon2 AIR constraints. The default testnet activation keeps it closed. `VerifyMerkle` (0x1E) also remains closed until its own opening gate and independent review pass.
+`VerifyInference` (0x1F) has 30-round Poseidon AIR constraints. The default testnet activation keeps it closed. `VerifyMerkle` (0x1E) also remains closed until its own opening gate and independent review pass.
 
 Transaction-level AI STARK verification stays disabled on testnet (`FULL_AI_STARK_VERIFICATION_LIVE = false`) until all proof-verifier soundness prerequisites and the VL-1 opening gate are verified. The proof implementation and its low-level tests do not enable the consensus feature. Arbitrary large transformer models outside the fixed-point MLP guest remain unsupported on-chain.
 

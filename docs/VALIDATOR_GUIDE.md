@@ -1,19 +1,108 @@
 # Validator guide (testnet)
 
-Budlum is the consensus of consensuses. Every network keeps its own rules.
-Budlum unifies their finality into a single proof.
+Budlum is the consensus of consensuses. Every block is built by two local
+consensus lanes that check each other, every checkpoint becomes final only
+when both lanes have signed it, and the finality of other chains is echoed on
+top as extra, independent confirmation.
 
-This guide covers the Budlum settlement chain's own validators: proof of
-stake with VRF leader election and BLS finality votes. It follows the
-. Every value marked TESTNET-DEFAULT is a testnet
-parameter; mainnet values are decided separately.
+This guide covers the hub's own validators in both lanes of Locked Dual
+Finality, and the producers of the in-tree echo domains. Every value marked
+TESTNET-DEFAULT is a testnet parameter; mainnet values are decided
+separately.
 
-## 1. What a validator does
+## Two lanes
 
-- Proposes blocks when its VRF output wins the slot (leader rounds widen
-  when a slot stalls, so a missing leader does not stop the chain).
-- Signs finality votes (prevote and precommit, BLS) at every finality
-  checkpoint. A checkpoint finalizes with a two-thirds stake quorum.
+Every hub validator serves exactly one lane. An address cannot be in both
+lanes: the chain refuses a work-lane registration from a lane A member, and
+the lane A set leaves out every work-lane member. Switching takes effect at
+the next epoch boundary.
+
+| | Lane A (proof of stake) | Lane B (work lane) |
+|---|---|---|
+| Job | Propose blocks, vote on checkpoints, hold B.U.D. custody shares | Run the delay ladder, lock blocks, attest checkpoints, produce proof work |
+| Keys | Ed25519 signing key, BLS with proof of possession, BPQS-2 hash signature key, HCLE chain (derived from the lane seed) | LMS hash signature key, HCLE chain (its leader election proof) |
+| Join | `bud validator init --lane a`, then `bud validator join --lane a` | `bud validator init --lane b --member <wallet>`, then `bud validator join --lane b --wallet-key-file <wallet file>` |
+| Minimum stake | 1,000 BUD | 1,000 BUD |
+
+`bud validator init --lane b` and `bud validator join --lane b` are the same
+as `bud work init` and `bud work join`. The lane B bond is never below the
+network's validator minimum stake.
+
+Each node keeps its keys in one sealed key file: `bud validator init` seals
+it with PBKDF2 and XChaCha20-Poly1305 under the password that
+`BUDLUM_KEY_PASSWORD_FILE` (an owner-only file holding the password on its
+first line) or `BUDLUM_KEY_PASSWORD` gives, and the node opens it with the
+same variable. A testnet node refuses an unsealed key file; `--plaintext`
+writes one for a devnet only.
+
+Hash signature keys are stateful. The work-lane node keeps the LMS leaf
+counter in the key file itself (its `next_leaf` line, outside the sealed
+part) and replaces the whole file crash-safely before every signature. The lane A node resumes above the
+last leaf the chain accepted from its key (section 7). Never copy a key file
+to a second machine and never restore an old copy of a work key: signing
+twice with one leaf is slashable.
+
+## Lane A duties
+
+1. Propose blocks in your slot and vote on every checkpoint.
+2. Keep your B.U.D. custody shares online. An audit must be answered within
+   2 hours (Full) or 24 hours (Mobile). A share is lost only after 1 day
+   (Full) or 7 days (Mobile) unseen, and it can be reclaimed before it is
+   replaced.
+3. When you are the assigned repairer or rebaser, do the work within the
+   handover window or the task moves to the next validator.
+
+## Lane B duties
+
+1. Keep the delay ladder running; every lock and attestation carries its
+   newest value.
+2. When you are the lock leader for a height, validate the proposal as a full
+   node and sign the block lock. Three ranks may lock each round and each
+   backup rank waits one second (`lock_rank_timeout_ms`) after the one before
+   it. Every lock reveals the next link of your HCLE chain. The lock order
+   and the committee draw come from the HCLE epoch seed, the reveals of two
+   epochs back, so no block content moves them.
+3. When you hold a committee seat, verify the lane A openings of every
+   checkpoint and attest the LDF certificate.
+4. Never lock two blocks at the same height and round: half the bond is
+   burned. Signing two different checkpoints in either lane burns all of it.
+
+```
+export BUDLUM_KEY_PASSWORD_FILE=./secrets/key-password
+bud validator init --lane b --member <wallet address> \
+  --key-file ./secrets/work-lane.key --record-out ./work-record.json
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
+  validator join --lane b --key-file ./secrets/work-lane.key \
+  --wallet-key-file ./secrets/wallet.json --stake-bud 1000
+BUDLUM_WORK_LANE_KEY_FILE=./secrets/work-lane.key budlum-core --config config/testnet.toml
+```
+
+The work key file holds the LMS seed sealed, mode 0600; the node reads it
+only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
+`bud work exit` leaves the lane at once; `bud work withdraw` returns the bond
+after the unbonding delay.
+
+## Domain producer
+
+`budlum-domain-producer` produces the blocks of an in-tree domain (PoW, BFT,
+PoA). Each block carries the echo of the newest final hub checkpoint
+(`HubEcho`) and every hub message older than the delivery deadline (8
+checkpoints): a block that takes in hub messages without an echo, or whose
+echo commits another delivery list, is refused, and a domain block that
+leaves out an overdue hub message is invalid. Write an echo only for a
+checkpoint whose LDF certificate you verified yourself. The hub checks every
+echo against its own LDF window: an echo that names another certificate or
+another block for a checkpoint the hub recorded freezes the domain.
+
+## 1. What a lane A validator does
+
+- Proposes blocks when its HCLE reveal wins the slot (leader rounds widen
+  when a slot stalls, so a missing leader does not stop the chain). The
+  reveal is the next link of a hash chain the validator registered; nobody
+  else knows it before the block.
+- Signs finality votes (BLS and its BPQS-2 hash signature) at every finality
+  checkpoint. A checkpoint is final only when two thirds of each lane have
+  signed it: lane A by stake, lane B by committee seat.
 - Earns a share of the validation reward pool every epoch, by stake.
 - Risks its stake: a double signature is slashed, a liveness fault is
   jailed.
@@ -26,27 +115,29 @@ parameter; mainnet values are decided separately.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, VRF key, BLS key with proof of possession, PQ key | `bud validator init` |
+| Keys | signing key, BLS key with proof of possession, lane A key (BPQS-2), HCLE chain (derived from the lane seed) | `bud validator init --lane a` |
 
 Hardware figures are not published yet: they have not been measured (see
-section 9). Nothing in this guide is an estimate presented as a measurement.
+section 11). Nothing in this guide is an estimate presented as a measurement.
 
 ## 3. Generate keys and the public record
 
 ```
-bud validator init \
+export BUDLUM_KEY_PASSWORD_FILE=./secrets/key-password
+bud validator init --lane a \
   --key-file ./secrets/testnet-validator.key \
   --record-out ./validator-record.json \
   --chain-id 45261 \
   --moniker my-validator
 ```
 
-- The key file holds the secret keys in plaintext, mode 0600. Keep it on the
-  validator host and back it up offline. Mainnet refuses this file; mainnet
-  validators use an HSM.
-- The record holds public keys only: the validator address, the VRF key, the
-  BLS key, the BLS proof of possession bound to chain 45261 and to the
-  address, and the PQ key. It is safe to publish.
+- The key file holds the secret keys sealed under the key password, mode
+  0600. Keep it on the validator host and back it up offline with the
+  password kept apart. Mainnet refuses any key file; mainnet validators use
+  an HSM.
+- The record holds public keys only: the validator address, the BLS key, the
+  BLS proof of possession bound to chain 45261 and to the address, the lane A
+  key, and the head of the HCLE chain. It is safe to publish.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
 
@@ -77,6 +168,14 @@ it.
    hash before starting its node. All inputs are public, so the assembly is
    reproducible.
 
+The genesis file is where the consensus parameters come from. Its `ldf`
+section holds the Locked Dual Finality set (committee seats, lock ranks and
+their timeout, the leak and deep lock bounds, the work lane's shares, the
+echo stale bound, overlap cap and work depth); its `bud` section holds the
+B.U.D. set. A file without `ldf` runs the chain's profile, the values in
+`docs/TESTNET.md`. A set whose epoch or checkpoint differs from the chain's
+block production, or whose shares are not basis points, is refused.
+
 ## 5. Run the node
 
 ```
@@ -91,13 +190,13 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
 
 ## 6. Join a running testnet
 
-1. Get BUD from the faucet, or
-   from another holder. Joining needs the minimum stake plus two fees.
+1. Get BUD from the faucet (`bud faucet request --url <faucet url>
+   --address <address>`) or from another holder. Joining needs the minimum stake plus two fees.
 2. Bond the stake and register the keys:
 
    ```
    bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
-     validator join --key-file ./secrets/testnet-validator.key --stake-bud 1000
+     validator join --lane a --key-file ./secrets/testnet-validator.key --stake-bud 1000
    ```
 
    This sends a `Stake` transaction and then a `RegisterConsensusKeys`
@@ -110,35 +209,72 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
 3. The validator is active from the next epoch and starts producing and
    voting once its node runs with the same key file.
 
-## 7. Leave
+## 7. Hand the lane A key over to its next era
+
+The lane A key signs one finality checkpoint per leaf of its BPQS tree. The
+testnet row has 65,536 leaves, so one era covers 65,536 checkpoints (327,680
+blocks, about 11 days at 3 s). Every era's tree is derived from the same root
+seed through a forward-secure seed chain: once a checkpoint is signed, the
+running signer overwrites the chain link that produced it and every link
+below, so its memory holds no seed of an earlier position. The key file keeps
+the root seed, from which every era derives: guard it like the stake itself.
+
+Before the era ends, register the next era's key:
+
+```
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
+  validator handover --key-file ./secrets/testnet-validator.key \
+  --era-start <chain epoch>
+```
+
+A chain epoch here is `height / checkpoint interval`: the index of the
+checkpoint a leaf signs.
+
+- The next era may start at any chain epoch after the current one and no
+  later than the end of the current era. The node prints the exact command,
+  with the right `--era-start`, four consensus epochs before the era runs
+  out.
+- The chain checks that the new key is on the same row and window, was not
+  registered by anyone else, and that its scheme is active. It takes over at
+  the first epoch boundary at or after its start.
+- Eras may overlap: one position signs one message with one digest under
+  either key, because the randomizer is keyed by the absolute position. No
+  one-time key is used twice.
+- The chain records, per validator, the last checkpoint it accepted from the
+  lane A key. A restarted node resumes above it and never signs a checkpoint
+  the chain already holds.
+
+## 8. Leave
 
 Send an `Unstake` transaction. The stake enters the unbonding queue and is
 released after the unbonding period. Stake in the queue stays slashable: a
 fault proven during unbonding cuts the queue entry by the same ratio.
 
-## 8. Faults
+## 9. Faults
 
 | Fault | Evidence | Result |
 |---|---|---|
 | Double signature (two different blocks signed for the same height) | Slashing evidence in a block | Stake slashed by the registry's rate; validator jailed |
+| LDF double sign (two different checkpoints signed at one position, either lane) | Two signatures in a block | The whole bond burned |
+| Lock equivocation (lane B: two locks for one height and round) | Two locks in a block | Half the bond burned |
 | Liveness (missed participation over an epoch) | Recorded at the epoch close | Jailed; slashed only where the registry parameters enable it |
 
 A jailed validator is paid nothing from the reward pool while jailed.
 
-## 9. Rewards
+## 10. Rewards
 
 Rewards come from a pre-funded pool, not from minting. The testnet genesis
-moves 10M BUD from the ecosystem share into a keyless pool account
-. At every epoch boundary the block transition pays
+moves 10M BUD from the ecosystem share into a keyless pool account. At every
+epoch boundary the block transition pays
 the closing epoch's budget (pool divided by 100,000 epochs, capped by what
 the pool holds) to the active, unjailed, unslashed validators, in proportion
 to stake. There is no fixed yield: what a validator earns is what the
 transition paid, readable from its balance history.
 
-## 10. Resource measurement (open)
+## 11. Resource measurement (open)
 
- item 10 asks for measured CPU, memory, disk and bandwidth for one
-validator, and separately for a personal validator (phone, mini PC). No
+The launch checklist asks for measured CPU, memory, disk and bandwidth for
+one validator, and separately for a personal validator (phone, mini PC). No
 measurement has been taken yet, so no figure is given. The method:
 
 1. Run the four-validator rehearsal (`ops/docker-compose.yml`, see
@@ -147,11 +283,10 @@ measurement has been taken yet, so no figure is given. The method:
 3. Record the data directory size every 1,000 blocks.
 4. Repeat on the personal-validator hardware with the same profile.
 
-## 11. Mainnet gap: VRF in an HSM
+## 12. Leader election needs no HSM key
 
-Mainnet validators sign from an HSM, and no PKCS#11 backend computes the
-chain's VRF (schnorrkel over Ristretto). A mainnet PoS validator therefore
-exits at startup today. Options, for Ayaz to choose: an HSM with a
-native VRF over the chain's curve; the VRF in a separate signing process
-with its own key isolation; or a VRF construction an HSM supports, which
-changes consensus.
+A slot leader proves its election with the next link of its HCLE chain, a
+hash chain whose head it registered with its consensus keys. The chain is
+derived from the lane seed, so an HSM-held signing key does not stop a
+validator from producing: the node opens the chain from the key file or the
+seed file the environment names.

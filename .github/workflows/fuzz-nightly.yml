@@ -56,14 +56,22 @@ jobs:
           - evm_rlp_decode
           # The worker-socket frame codec reads bytes from a peer process.
           - uel_abi_frame
-          # B.U.D. 3.0 parsers: the BOF-1 object and the RFC 6330 symbol
+          # B.U.D. parsers: the BOF-1 object and the RFC 6330 symbol
           # decoder both read bytes from untrusted holders.
-          - bud3_bof1_decode
-          - bud3_symbol_decode
+          - bud_bof1_decode
+          - bud_symbol_decode
+          # The A0 codec decoders: every open codec over untrusted payloads,
+          # and the selected payload must decode back to its content.
+          - bud_codec_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
-          - bud3_qr_frame_decode
+          - bud_qr_frame_decode
+          # The text form arrives through any text channel and the grant
+          # capsule from holders and grant transactions: both parsers read
+          # untrusted input and must hold one canonical form.
+          - bud_text_decode
+          - bud_grant_capsule_decode
           # The aggregation layer: a claim frame arrives from any peer and in
           # every block body, an envelope from any peer. Both parsers read
           # lengths from a header before anything else.
@@ -84,7 +92,7 @@ jobs:
           persist-credentials: false
       # DELIBERATE-TOOLCHAIN-DIVERGENCE
       # cargo-fuzz needs a nightly compiler, so this job cannot use the stable pin.
-      - name: Install Rust (nightly - cargo-fuzz gereksinimi)
+      - name: Install Rust (nightly, which cargo-fuzz requires)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: nightly
@@ -136,7 +144,7 @@ jobs:
       # the step also runs when the job died before fuzzing at all (a build
       # break, a toolchain failure), and in that state there is legitimately
       # no artifact and no second finding to report.
-      - name: Crash artifact (varsa)
+      - name: Crash artifact (if any)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

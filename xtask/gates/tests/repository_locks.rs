@@ -117,10 +117,7 @@ fn workflows_and_dependabot_are_current() {
 /// `u32::MAX`, which silently capped any larger measurement.
 #[test]
 fn micro_benches_do_not_clamp_to_u32_max() {
-    for file in [
-        "benches/micro/ratio_rayon.rs",
-        "benches/micro/erasure_rows.rs",
-    ] {
+    for file in ["benches/micro/ratio_rayon.rs"] {
         let text = read(file);
         for clamp in [
             "u32::try_from(bytes)",
@@ -199,7 +196,7 @@ fn required_fee_is_classified_as_a_read() {
 /// keeps the Bloom-filter sizing operation explicit.
 #[test]
 fn the_bloom_filter_uses_div_ceil() {
-    let src = read("src/storage/bud3/dedup_index.rs");
+    let src = read("src/bud/dedup_index.rs");
     assert!(
         src.contains("bits.div_ceil(64)"),
         "the filter must use the checked integer method, not a manual ceiling"
@@ -218,7 +215,7 @@ fn the_two_runtime_indexes_are_panic_free() {
         http.contains("octets.get_mut(8..)"),
         "the IPv6 bucket must use get_mut, not a runtime slice index"
     );
-    let filter = read("src/storage/bud3/dedup_index.rs");
+    let filter = read("src/bud/dedup_index.rs");
     // Either constant-size chunking API is acceptable: `as_chunks` yields
     // arrays and `chunks_exact` yields slices. What the lock is really about is
     // that the lanes are filled by `zip`, never by a runtime index.
@@ -232,13 +229,13 @@ fn the_two_runtime_indexes_are_panic_free() {
     );
 }
 
-/// The B.U.D. 3.0 key-backup parser reads untrusted bytes, so it must not index
+/// The B.U.D. key-backup parser reads untrusted bytes, so it must not index
 /// them: `pair[..32]` panics out of bounds on a body that somehow reached it
 /// short, and a panic in a parser is a denial of service on every node that
 /// loads the package.
 #[test]
 fn the_key_backup_parser_indexes_nothing() {
-    let keys = read("src/storage/bud3/keys.rs");
+    let keys = read("src/bud/keys.rs");
     assert!(
         keys.contains("pair.as_chunks::<32>().0"),
         "the backup pair must be split by pattern, not by range"
@@ -251,18 +248,18 @@ fn the_key_backup_parser_indexes_nothing() {
 
 /// Pin the formatter-stable shapes around these protocol vectors and calls.
 #[test]
-fn bud3_source_shapes_match_the_formatter() {
+fn bud_source_shapes_match_the_formatter() {
     let codec = read("crates/bud-codec/src/lib.rs");
     assert!(
         codec.contains("0x20, // single segment, one-byte content size"),
         "the codec vector is not rustfmt-shaped"
     );
-    let bof1 = read("src/storage/bud3/bof1.rs");
+    let bof1 = read("src/bud/bof1.rs");
     assert!(
         bof1.contains("bud_codec::decode(codec, &payload, id.len).map_err"),
         "the BOF-1 decoder call is not rustfmt-shaped"
     );
-    let door = read("src/tests/bud3_door.rs");
+    let door = read("src/tests/bud_door.rs");
     assert!(
         door.contains("state.calculate_state_root(),\n        root,"),
         "the state-root assertion is not rustfmt-shaped"

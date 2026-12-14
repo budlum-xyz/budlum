@@ -6,9 +6,9 @@
 //! claims of a block must look like and who pays for them.
 //!
 //! [`ChainBackend`] is the backend of a chain: the aggregator of a node
-//! proves with it and block validation verifies with it. [`claim_signature`]
-//! is where a signed transaction enters the layer: the node splits it into
-//! the object for `agg/object` and the transaction the claim stands for.
+//! proves with it and block validation verifies with it.
+//! [`account_claim_for`] is where a signed transaction enters the layer: it
+//! gives the claim the transaction stands for.
 //!
 //! Phase 1 claims ML-DSA-87 signatures of V5 transactions, and Phase 4 claims
 //! `BudZKVM` authorization programs bound via `Account.auth_program_hash`. The
@@ -27,7 +27,7 @@ use super::air_registry::AirRegistry;
 use super::backend::{AggBackend, AggError, TickCtx};
 use super::block::{check_block_claims, claim_payers, TxClaims};
 use super::claim::Claim;
-use super::envelope::{Envelope, ObjectKind};
+use super::envelope::Envelope;
 use super::fees::{settle, ClaimSettlement};
 use super::frame::{ClaimFrame, FrameLimits};
 use super::hash::{auth_ok, h};
@@ -37,8 +37,8 @@ use super::programs::prog_claim::StarkProofObject;
 use crate::core::account::AccountState;
 use crate::core::block::Block;
 use crate::core::chain_config::Network;
-use crate::core::transaction::{Transaction, TransactionType, SIGNATURE_VERSION_V5};
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::core::transaction::{Transaction, TransactionType};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
 /// The largest frame the wire and the block store decode. The consensus
@@ -178,45 +178,21 @@ const fn backend_available() -> bool {
     true
 }
 
-/// Whether the account of a transaction signs with a scheme this layer
-/// claims. Phase 1: ML-DSA-87, which is a V5 transaction.
-const fn is_claimable(tx: &Transaction) -> bool {
-    tx.signature_version == SIGNATURE_VERSION_V5 && tx.authorization.is_none()
-}
-
-/// The claim the account rule asks for: `Claim::Sig { scheme of the
-/// account, signer: tx.from, msg_hash: tx.signing_hash() }`. `None` when the
-/// account cannot be authorized by a claim.
-/// Returns the required authorization claim for `tx`.
+/// The claim the account rule asks for, `None` when the account cannot be
+/// authorized by a claim.
 ///
-/// For a program account (`auth_program_hash == Some(h)`), this is
-/// `Claim::Prog { program_hash: h, input_hash: tx.signing_hash(), output_hash: AUTH_OK }`.
-/// Otherwise for an ML-DSA-87 V5 account, this is
-/// `Claim::Sig { scheme: ML_DSA_87, signer: tx.from, msg_hash: tx.signing_hash() }`.
-///
-/// Returns `None` when the account cannot be authorized by a claim.
+/// Only a program account (`auth_program_hash == Some(h)`) is authorized by
+/// a claim: `Claim::Prog { program_hash: h, input_hash: tx.signing_hash(),
+/// output_hash: AUTH_OK }`. Every other account signs with its account
+/// policy (Ed25519, ML-DSA-87 and a device hash key, all three), and that
+/// signature travels inline: no single domain of it may stand for the
+/// account, so no signature claim does either.
 #[must_use]
 pub fn account_claim_for(tx: &Transaction, auth_program_hash: Option<Hash32>) -> Option<Claim> {
-    if let Some(program_hash) = auth_program_hash {
-        return Some(Claim::Prog {
-            program_hash,
-            input_hash: tx.signing_hash(),
-            output_hash: auth_ok(),
-        });
-    }
-    account_claim(tx)
-}
-
-/// Returns the signature authorization claim for a standard V5 account.
-///
-/// Produces `Claim::Sig { scheme: ML_DSA_87, signer: tx.from, msg_hash: tx.signing_hash() }`,
-/// or `None` when the account cannot be authorized by a signature claim.
-#[must_use]
-pub fn account_claim(tx: &Transaction) -> Option<Claim> {
-    is_claimable(tx).then(|| Claim::Sig {
-        scheme: SchemeId::ML_DSA_87,
-        signer: tx.from,
-        msg_hash: tx.signing_hash(),
+    auth_program_hash.map(|program_hash| Claim::Prog {
+        program_hash,
+        input_hash: tx.signing_hash(),
+        output_hash: auth_ok(),
     })
 }
 
@@ -247,41 +223,11 @@ pub fn claim_program_auth(
     Some((claimed, envelope))
 }
 
-/// Turn a signed V5 transaction into its claimed form and the object that
-/// goes to the aggregators: the transaction keeps its id and loses its
-/// signature and key, the envelope carries both.
-///
-/// `None` when the transaction is not a signed V5 transaction or the chain
-/// has no claim domain.
-#[must_use]
-pub fn claim_signature(tx: &Transaction) -> Option<(Transaction, Envelope)> {
-    let domain = claim_domain(tx.chain_id)?;
-    let claim = account_claim(tx)?;
-    let signature = tx.signature.as_ref()?;
-    if tx.signer_public_key.is_empty() || tx.is_claimed() {
-        return None;
-    }
-    let mut payload = tx.signer_public_key.clone();
-    payload.extend_from_slice(signature);
-    let envelope = Envelope {
-        kind: ObjectKind::Signature,
-        scheme: SchemeId::ML_DSA_87,
-        payload,
-        tx_hash: tx.signing_hash(),
-        domain,
-    };
-    let mut claimed = tx.clone();
-    claimed.signature = None;
-    claimed.signer_public_key = Vec::new();
-    claimed.auth_claim = Some(claim.digest(domain));
-    Some((claimed, envelope))
-}
-
 /// What the block rules need to know about the transactions of a block.
 struct TxView {
     claimed: Option<Hash32>,
     account_claim: Option<Hash32>,
-    quantum_safe: bool,
+    must_claim: bool,
 }
 
 fn views_with_accounts(
@@ -298,7 +244,7 @@ fn views_with_accounts(
                 claimed: tx.auth_claim,
                 account_claim: account_claim_for(tx, auth_program)
                     .map(|claim| claim.digest(domain)),
-                quantum_safe: auth_program.is_some() || is_claimable(tx),
+                must_claim: auth_program.is_some(),
             }
         })
         .collect()
@@ -311,7 +257,7 @@ fn tx_claims<'a>(views: &[TxView], block: &'a Block) -> Vec<TxClaims<'a>> {
         .map(|(view, tx)| TxClaims {
             claimed: view.claimed,
             account_claim: view.account_claim,
-            quantum_safe: view.quantum_safe,
+            must_claim: view.must_claim,
             claim_refs: &tx.claim_refs,
         })
         .collect()
@@ -483,7 +429,7 @@ pub fn validate_params(params: &AggParams, chain_id: u64) -> Result<(), String> 
     // AggMode ladder gate: Mainnet stays closed until external audit + 30-night
     // fuzz sign-off (Rung 6); public Testnet opens `On` only when Rung-4
     // conditions (`activation_height > 0` and `require_proven_ticks = true`)
-    // are explicitly pinned (`Off` and `Shadow` remain unconditionally allowed).
+    // are explicitly pinned (`Off` remains unconditionally allowed).
     match Network::from_chain_id(chain_id) {
         Some(Network::Mainnet) => {
             return Err("aggregation: the main network does not turn the layer on yet".into());
@@ -514,10 +460,10 @@ pub fn validate_params(params: &AggParams, chain_id: u64) -> Result<(), String> 
 /// block that carries no claim frame.
 ///
 /// While the layer is not on, no transaction may use it: a block that held
-/// one would be refused by every validator. While it is on, a quantum-safe
-/// signature may not travel inline (block rule), and a transaction that
-/// uses a claim needs a block frame, which the producer of this node does
-/// not build yet.
+/// one would be refused by every validator. While it is on, a transaction
+/// that uses a claim enters with its proof object on `agg/object`, not
+/// through the mempool: the aggregation side of the node holds it until a
+/// block carries its frame.
 ///
 /// # Errors
 ///
@@ -540,11 +486,6 @@ pub fn check_pool_transaction(params: &AggParams, tx: &Transaction) -> Result<()
         return Err(
             "aggregation: a transaction that uses claims enters with its object, not through the mempool"
                 .into(),
-        );
-    }
-    if is_claimable(tx) {
-        return Err(
-            "aggregation is on: an ML-DSA-87 signature travels as a claim, not inline".into(),
         );
     }
     Ok(())

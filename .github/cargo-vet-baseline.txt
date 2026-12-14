@@ -1,4 +1,4 @@
-405
+398
 # ---------------------------------------------------------------------------
 # cargo-vet ratchet baseline: the number of unvetted dependencies.
 # The FIRST bare-number line of this file is the baseline.
@@ -27,7 +27,7 @@
 # inflated by "imports not fetched yet", it shows the real audit debt.
 #
 # Debt paydown priority (the crypto/FFI surface first):
-#   ring, pqcrypto-dilithium, cryptoki, bls12_381, aes-gcm, chacha20
+#   ring, cryptoki, bls12_381, aes-gcm, chacha20
 #
 # 2026-11-19: 409 -> 405. Dropping the unused default feature of a
 # serialization dependency removed a fixed-capacity collection crate and its
@@ -37,3 +37,9 @@
 # reports `unvetted dependencies: 405 | baseline: 405` with no slack. Tightened
 # on this branch and on the one it merges into together, so no branch carries a
 # ratchet sitting above the debt it measures.
+#
+# 2026-12-11: 405 -> 398. Slot election moved to the hash chain alone (the
+# sr25519 stack left), the algebraic hash backend was removed and the BudZero
+# node crate with its networking stack was retired, so seven entries left the
+# unvetted set. cargo-vet 0.10.2 on Rust 1.97.1 printed the improvement line
+# and the ratchet is tightened in the same change.

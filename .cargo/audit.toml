@@ -7,15 +7,8 @@
 
 [advisories]
 # RUSTSEC-2026-0118 / -0119 stay closed by the hickory-proto 0.26.1 and
-# yamux 0.14.0 locks. The one entry below is RUSTSEC-2026-0620
-# (curve25519-dalek AVX-512 scalar multiplication): 4.1.3 stays in the graph
-# through schnorrkel 0.11.5's `^4.1.3` requirement, 0.11.5 is the whole
-# published 0.11 line, and the patched 5.1.0 cannot satisfy a `^4` requirement.
-# Every lockfile we own is on 5.1.0 for the direct pin. The reachability proof
-# is a test, not a note:
-# src/tests/advisory_reachability.rs::curve25519_avx512_backend_is_never_selected
-# fails if any manifest selects the AVX-512 backend, which is the advisory's
-# own workaround. Expiry: deleted the day schnorrkel accepts 5.1.0.
+# yamux 0.14.0 locks, and RUSTSEC-2026-0620 by curve25519-dalek 5.1.0: the
+# sr25519 dependency that held 4.1.3 in the graph is gone.
 #
 # RUSTSEC-2025-0141 (bincode 1.3.3, unmaintained, no fixed upgrade): the 3.x
 # line is a non-functional placeholder release (`compile_error!` on use, not
@@ -26,4 +19,4 @@
 # RUSTSEC-2024-0436 (paste 1.0.15, unmaintained, no fixed upgrade): transitive
 # through the `p3-*` Plonky3 proving stack (bud-proof); no maintained
 # replacement exists upstream and no vulnerability is claimed.
-ignore = ["RUSTSEC-2026-0620", "RUSTSEC-2025-0141", "RUSTSEC-2024-0436"]
+ignore = ["RUSTSEC-2025-0141", "RUSTSEC-2024-0436"]

@@ -48,6 +48,7 @@ fn private_transfer_fee_market_gates_inclusion() {
         tx_type: TransactionType::PrivateTransferSubmit(Box::new(sub)),
         auth_claim: None,
         claim_refs: Vec::new(),
+        proofs: Vec::new(),
     };
     tx.hash = tx.calculate_hash();
 

@@ -32,7 +32,7 @@
 //!    bind `(epoch, block.parent_view, block.view, block.parent_hash)`. Missing
 //!    skip or NEC proofs fail closed with [`AdapterError::ConsensusRule`].
 //! 4. **Hybrid post-quantum non-downgrade**: every validator carrying a
-//!    non-empty ML-DSA-65 public key MUST attach a valid ML-DSA-65 co-signature
+//!    non-empty disabled signature profile public key MUST attach a valid disabled signature profile co-signature
 //!    under [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
 //! 5. **Dual safety-theorem slashing ([`verify_simplex_slashing`])**: verifies
 //!    either `DoubleNotarize` (two distinct blocks notarized in the same view)
@@ -43,10 +43,8 @@
 //! by [`crate::cross_domain::economic_guard`] for Simplex/`MonadBFT` ceiling
 //! checks and safety-violation slashing.
 //!
-//! INTAKE: economic-guard-only - Simplex BFT notarisation and finalisation are verified here and priced by
-//! `cross_domain/economic_guard.rs`; `intake.rs` does not name this adapter, so Simplex
-//! finality cannot yet be folded into a global header. The missing piece is one
-//! `AdapterSpec` registration.
+//! Reached from `AdapterSpec::SimplexBft` through `IntakeState::register_domain`,
+//! where an unpinned spec is refused with `IntakeError::CommitteeNotPinned`.
 
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::facts::{CryptoObserver, ObservedScheme};
@@ -80,7 +78,7 @@ pub struct SimplexValidator {
     pub ed25519_pubkey: [u8; 32],
     /// Non-zero slashable stake weight.
     pub stake_weight: u64,
-    /// Optional ML-DSA-65 public key; when non-empty, ML-DSA-65 co-signatures
+    /// Optional disabled signature profile public key; when non-empty, disabled signature profile co-signatures
     /// under `CROSS_DOMAIN_V1` are mandatory on every vote.
     #[serde(default)]
     pub pq_pubkey: Vec<u8>,
@@ -121,7 +119,7 @@ impl PinnedSimplexCommittee {
         acc
     }
 
-    /// Return the slashable stake weight and whether an ML-DSA-65 key is bound
+    /// Return the slashable stake weight and whether an disabled signature profile key is bound
     /// for `pubkey`.
     ///
     /// WIRING: used by `crate::cross_domain::economic_guard` for incremental
@@ -142,7 +140,7 @@ pub struct SimplexSignature {
     pub signer_pubkey: [u8; 32],
     /// Detached Ed25519 signature bytes.
     pub ed25519_sig: Vec<u8>,
-    /// Mandatory ML-DSA-65 co-signature when `pq_pubkey` is non-empty.
+    /// Mandatory disabled signature profile co-signature when `pq_pubkey` is non-empty.
     #[serde(default)]
     pub pq_sig: Vec<u8>,
 }
@@ -490,9 +488,9 @@ fn index_simplex_committee<'a>(
             });
         }
         if !v.pq_pubkey.is_empty() {
-            pq::validate_public_key(SchemeId::ML_DSA_65, &v.pq_pubkey).map_err(|_| {
+            pq::validate_public_key(SchemeId::BURNED_0102, &v.pq_pubkey).map_err(|_| {
                 AdapterError::ConsensusRule {
-                    rule: format!("invalid ML-DSA-65 public key in {label}"),
+                    rule: format!("invalid disabled signature profile public key in {label}"),
                 }
             })?;
         }
@@ -526,27 +524,23 @@ fn verify_simplex_sig(
     if pq_pk.is_empty() {
         if !sig.pq_sig.is_empty() {
             return Err(AdapterError::Crypto {
-                what: format!("{label} carries unexpected ML-DSA-65 signature"),
+                what: format!("{label} carries unexpected disabled signature profile signature"),
             });
         }
         return Ok(false);
     }
     if sig.pq_sig.is_empty() {
         return Err(AdapterError::Crypto {
-            what: format!("{label} missing mandatory ML-DSA-65 co-signature"),
+            what: format!("{label} missing mandatory disabled signature profile co-signature"),
         });
     }
-    pq::verify(
-        SchemeId::ML_DSA_65,
-        pq_pk,
-        msg,
-        crate::crypto::ctx::CROSS_DOMAIN_V1,
-        &sig.pq_sig,
-    )
-    .map_err(|e| AdapterError::Crypto {
-        what: format!("{label} ML-DSA-65 verification failed: {e}"),
-    })?;
-    Ok(true)
+    // The co-signature profile is burned: no signature in it verifies, so
+    // a signature that carries one is refused rather than checked.
+    Err(AdapterError::Crypto {
+        what: format!(
+            "{label} carries a co-signature in the disabled signature profile, which never verifies"
+        ),
+    })
 }
 
 fn verify_simplex_quorum(
@@ -1111,7 +1105,7 @@ impl SimplexBftAdapter {
         }
 
         let scheme = if all_pq {
-            ObservedScheme::Scheme(SchemeId::ML_DSA_65)
+            ObservedScheme::Scheme(SchemeId::BURNED_0102)
         } else {
             ObservedScheme::Scheme(SchemeId::ED25519)
         };
@@ -1183,7 +1177,7 @@ impl ExternalFinalityAdapter for SimplexBftAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, all_pq) = self.verify_inner(evidence, policy)?;
         if all_pq {
-            observer.observe(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+            observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
         } else {
             observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         }
@@ -1263,6 +1257,17 @@ impl ExternalFinalityAdapter for SimplexBftAdapter {
     fn golden_evidence(&self) -> Option<RawConsensusEvidence> {
         self.golden.clone()
     }
+
+    /// The parent block hash the verified block header commits to. Read only
+    /// from evidence this adapter re-verifies here, so a payload that does not
+    /// verify binds no parent, and a zero hash is no parent.
+    fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
+        let bundle = decode_simplex_evidence(&evidence.payload).ok()?;
+        let parent = bundle.block.parent_hash;
+        (parent != [0u8; 32]).then_some(parent)
+    }
 }
 
 #[cfg(test)]
@@ -1271,14 +1276,13 @@ mod tests {
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
     use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
-    use crate::crypto::primitives::{KeyPair, PqKeyPair};
+    use crate::crypto::primitives::KeyPair;
     use crate::crypto::scheme::SchemeId;
 
     const NET: &str = "monad-simplex-1";
 
     struct ValSigner {
         ed: KeyPair,
-        pq: PqKeyPair,
         stake: u64,
     }
 
@@ -1286,7 +1290,6 @@ mod tests {
         fn new(seed: u8, stake: u64) -> Self {
             Self {
                 ed: KeyPair::from_seed(&[seed; 32]).unwrap(),
-                pq: PqKeyPair::generate(),
                 stake,
             }
         }
@@ -1295,7 +1298,7 @@ mod tests {
             SimplexValidator {
                 ed25519_pubkey: self.ed.public_key_bytes(),
                 stake_weight: self.stake,
-                pq_pubkey: self.pq.public_key_bytes().to_vec(),
+                pq_pubkey: Vec::new(),
             }
         }
 
@@ -1303,10 +1306,7 @@ mod tests {
             SimplexSignature {
                 signer_pubkey: self.ed.public_key_bytes(),
                 ed25519_sig: self.ed.sign(msg).to_vec(),
-                pq_sig: self
-                    .pq
-                    .sign(crate::crypto::ctx::CROSS_DOMAIN_V1, msg)
-                    .unwrap(),
+                pq_sig: Vec::new(),
             }
         }
     }
@@ -1437,11 +1437,11 @@ mod tests {
             .expect("valid 2-round Simplex + NEC evidence verifies");
         assert_eq!(att.height, 1_500);
         assert_eq!(att.attested_event_root, Some([0x63; 32]));
-        assert_eq!(facts.quantum_class(), Some(QuantumClass::Lattice));
+        assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
         assert!(matches!(
             att.security,
             SecurityBacking::SignatureSet {
-                scheme: ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                scheme: ObservedScheme::Scheme(SchemeId::ED25519),
                 total_weight: 1_000,
                 slashable: false,
                 ..
@@ -1627,5 +1627,16 @@ mod tests {
             skip_sigs: vec![vals[3].sign(&sm)],
         };
         assert!(verify_simplex_slashing(NET, &pinned, &disjoint).is_err());
+    }
+
+    #[test]
+    fn the_attested_parent_is_the_verified_blocks_parent() {
+        let (_, pinned, bundle, raw) = build_gap_fixture();
+        let adapter = SimplexBftAdapter::new(NET, Some(pinned));
+        crate::cross_domain::external::spec::assert_parent_is_read_only_from_verified_evidence(
+            &adapter,
+            &raw,
+            bundle.block.parent_hash,
+        );
     }
 }

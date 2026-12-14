@@ -148,15 +148,6 @@ impl Network {
     }
 
     #[must_use]
-    pub fn finality_quorum(&self) -> (u64, u64) {
-        let params = self.consensus_params();
-        (
-            params.finality_quorum_numerator,
-            params.finality_quorum_denominator,
-        )
-    }
-
-    #[must_use]
     pub fn slot_ms(&self) -> u64 {
         self.consensus_params().slot_ms
     }
@@ -173,8 +164,8 @@ impl Network {
                 min_stake_mobile: crate::tokenomics::bud(1),
                 slot_ms: 6_000,
                 finality_checkpoint_interval: 10,
-                finality_quorum_numerator: 2,
-                finality_quorum_denominator: 3,
+                // 14 days of 600 s epochs.
+                unbonding_epochs: 2_016,
                 max_votes_per_msg: 128,
                 transport_v2_activation_height: 0,
             },
@@ -186,8 +177,8 @@ impl Network {
                 min_stake_mobile: crate::tokenomics::bud(10),
                 slot_ms: 3_000,
                 finality_checkpoint_interval: 5,
-                finality_quorum_numerator: 2,
-                finality_quorum_denominator: 3,
+                // TESTNET-DEFAULT: 48 hours of 150 s epochs.
+                unbonding_epochs: 1_152,
                 max_votes_per_msg: 128,
                 transport_v2_activation_height: 0,
             },
@@ -197,8 +188,8 @@ impl Network {
                 min_stake_mobile: 100,
                 slot_ms: 1_000,
                 finality_checkpoint_interval: 2,
-                finality_quorum_numerator: 1,
-                finality_quorum_denominator: 2,
+                // 20 minutes of 10 s epochs.
+                unbonding_epochs: 120,
                 max_votes_per_msg: 64,
                 transport_v2_activation_height: 0,
             },
@@ -365,6 +356,23 @@ pub fn reward_pool_for_chain_id(
     Network::from_chain_id(chain_id).and_then(|network| network.reward_pool())
 }
 
+/// The smallest unbonding window any chain may run: twice the longest deep
+/// lock interval of any profile (60 devnet epochs), so a leaving validator
+/// stays slashable across two deep locks.
+pub const MIN_UNBONDING_EPOCHS: u64 = 120;
+/// The largest unbonding window any chain may run.
+pub const MAX_UNBONDING_EPOCHS: u64 = 100_000;
+
+/// The unbonding window of `chain_id`: its network's profile, or the devnet
+/// profile for a chain id no network names (local and test chains).
+#[must_use]
+pub fn unbonding_epochs_for_chain_id(chain_id: u64) -> u64 {
+    Network::from_chain_id(chain_id)
+        .unwrap_or(Network::Devnet)
+        .consensus_params()
+        .unbonding_epochs
+}
+
 #[must_use]
 pub fn epoch_len_for_chain_id(chain_id: u64) -> u64 {
     Network::from_chain_id(chain_id).map_or(EPOCH_LEN, |network| network.epoch_len())
@@ -424,10 +432,17 @@ pub fn finality_checkpoint_interval_for_chain_id(chain_id: u64) -> u64 {
     })
 }
 
+/// The share of the lane weight finality needs. One value for every
+/// network: no profile, devnet included, finalizes on less than two thirds.
 pub const FINALITY_QUORUM_NUMERATOR: u64 = 2;
+/// See [`FINALITY_QUORUM_NUMERATOR`].
 pub const FINALITY_QUORUM_DENOMINATOR: u64 = 3;
+const _: () = assert!(crate::core::constitution::guard::quorum_holds(
+    FINALITY_QUORUM_NUMERATOR,
+    FINALITY_QUORUM_DENOMINATOR
+));
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
-pub const VRF_BASE_PROB: u64 = FIXED_POINT_SCALE;
+pub const LEADER_BASE_PROB: u64 = FIXED_POINT_SCALE;
 
 /// The penalty a slash of `slash_ratio_fixed` takes from `stake`, capped at
 /// the bond.
@@ -475,9 +490,6 @@ pub fn slash_penalty(stake: u64, slash_ratio_fixed: u64) -> u64 {
         narrow
     }
 }
-pub const QC_BLOB_TTL_EPOCHS: u64 = 10;
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const MAX_QC_BLOB_BYTES: usize = 1_048_576;
 pub const MAX_VOTES_PER_MSG: usize = 128;
 
 // Empty until the mainnet genesis ceremony fills in real multiaddrs.
@@ -559,8 +571,11 @@ pub struct ConsensusParams {
     pub min_stake_mobile: u64,
     pub slot_ms: u64,
     pub finality_checkpoint_interval: u64,
-    pub finality_quorum_numerator: u64,
-    pub finality_quorum_denominator: u64,
+    /// Epochs a validator's stake or a work bond stays slashable after it
+    /// leaves. It is also the evidence window and the weak subjectivity
+    /// window: a node syncing from further back starts from a trusted deep
+    /// lock record.
+    pub unbonding_epochs: u64,
     pub max_votes_per_msg: usize,
     /// (P0 Transport v2) activation block height for fail-closed v2 wire transport.
     pub transport_v2_activation_height: u64,
@@ -626,6 +641,29 @@ mod tests {
         assert_eq!(Network::Testnet.chain_id().value(), 45261);
         assert_eq!(Network::Devnet.chain_id().value(), 45262);
         assert_eq!(Network::Mainnet.default_port(), 4001);
+    }
+
+    #[test]
+    fn the_unbonding_window_is_the_evidence_window_of_each_network() {
+        let wall_clock_secs = |network: Network| {
+            let params = network.consensus_params();
+            params.unbonding_epochs * params.epoch_len * params.slot_ms / 1_000
+        };
+        assert_eq!(Network::Testnet.consensus_params().unbonding_epochs, 1_152);
+        assert_eq!(wall_clock_secs(Network::Testnet), 48 * 3_600);
+        assert_eq!(Network::Mainnet.consensus_params().unbonding_epochs, 2_016);
+        assert_eq!(wall_clock_secs(Network::Mainnet), 14 * 24 * 3_600);
+        assert_eq!(Network::Devnet.consensus_params().unbonding_epochs, 120);
+        assert_eq!(wall_clock_secs(Network::Devnet), 20 * 60);
+        for network in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            let epochs = network.consensus_params().unbonding_epochs;
+            assert!((MIN_UNBONDING_EPOCHS..=MAX_UNBONDING_EPOCHS).contains(&epochs));
+            assert_eq!(
+                unbonding_epochs_for_chain_id(network.chain_id().value()),
+                epochs
+            );
+        }
+        assert_eq!(unbonding_epochs_for_chain_id(1_337), 120);
     }
 
     #[test]

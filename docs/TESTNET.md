@@ -1,15 +1,169 @@
-# Budlum testnet operator notes (pre-launch)
+# Budlum Testnet
 
-Budlum is the consensus of consensuses. Every network keeps its own rules.
-Budlum unifies their finality into a single proof.
+Budlum Testnet is the public test network of the consensus of consensuses.
+Chain id `45261`, network magic `BDLT`. Testnet BUD has no value. The network
+can be reset; resets are announced on `<STATUS_PAGE>` at least 72 hours ahead
+unless a security incident requires otherwise.
 
-This file describes local testnet tooling, not a live public network. No public
-DNS name, genesis ceremony or launch-gate approval is recorded here. Check
-[the launch-gate evidence ledger](audit/TLG_REPORT.md) before claiming a
-public testnet or relying on a service. Values marked TESTNET-DEFAULT are
-configuration targets, not measured results.
+`<TESTNET_DOMAIN>` and `<STATUS_PAGE>` are published by the operators at
+launch. Until then no public endpoint exists, and every address below is the
+one a node, faucet or indexer listens on locally. Common questions are
+answered in `docs/FAQ.md`.
 
-## First run: SoftHSM signer
+## Services
+
+| Service | Public address | Local listener |
+|---|---|---|
+| P2P | `/dns4/seed1.<TESTNET_DOMAIN>/tcp/5001/p2p/<peer id>` | `0.0.0.0:5001` |
+| JSON-RPC (HTTPS) | `https://rpc.<TESTNET_DOMAIN>` | `127.0.0.1:18545` |
+| WebSocket | `wss://rpc.<TESTNET_DOMAIN>` | `127.0.0.1:18545` |
+| Faucet | `https://faucet.<TESTNET_DOMAIN>` | `127.0.0.1:18600` |
+| Explorer API | `https://explorer-api.<TESTNET_DOMAIN>` | `127.0.0.1:18700` |
+| Content gateway | `https://bud.<TESTNET_DOMAIN>` | `budlum-gateway` |
+| Metrics | not public | `127.0.0.1:19090` |
+| Status page | `<STATUS_PAGE>` | - |
+
+Subscriptions: `bud_subscribe("newHeads" | "finalizedHeads" | "logs", address?)`.
+A finalized head carries a `finality` object with its covering checkpoint, the
+LDF certificate digest and the current grade; the newest heads are sent again
+when an echo raises their grade. The public listener accepts keyless reads
+and signed transactions (`bud_sendRawTransaction`, `eth_sendRawTransaction`)
+at 600 requests per minute per client IP. Operator
+methods are refused there and need `BUDLUM_RPC_API_KEY` on the loopback
+operator listener (`127.0.0.1:18546`), which is never exposed.
+
+TLS is terminated by Caddy (`ops/Caddyfile.testnet`); the node, the faucet
+and the indexer speak plain HTTP on loopback. The explorer API contract is
+[explorer-api.openapi.yaml](explorer-api.openapi.yaml).
+
+## Parameters
+
+| Parameter | Value |
+|---|---|
+| Slot | 3 s |
+| Epoch | 50 slots (150 s) |
+| Checkpoint | every 5 blocks |
+| Finality | LDF certificate: two thirds of lane A weight and two thirds of lane B committee seats, each counted separately |
+| Lane A (proof of stake) | proposes and votes; at least 8 validators at genesis |
+| Lane B (work lane) | locks blocks and attests checkpoints; at least 8 validators at genesis |
+| Lane B committee | `min(32, 2 × lane B validators)` seats, 2 seats per validator |
+| Lock candidates per height | 3, one second apart |
+| Provisional blocks | after round 2 without a lock |
+| Deep lock | every 3,600 s (1,200 blocks) |
+| Echo domains at genesis | PoW (work), BFT (stake quorum), PoA (authority) |
+| Echo counted | BFT and PoA after their own finality; PoW after 6 confirmations; a domain silent for 8 checkpoints is stale |
+| Minimum validator stake | 1,000 BUD in either lane |
+| Work lane share | 25% of net fees and 25% of the consensus share of the epoch reward |
+| Block reward | none; rewards come from the reward pool and fees |
+| Reward pool | 10M BUD over 100,000 epochs, paid by stake every epoch |
+| Mempool | 50,000 entries, 200 per sender, minimum fee 1 |
+| Supply | 100M BUD fixed; the testnet genesis carries the mainnet distribution |
+| Governance | two thirds of eligible weight in each lane |
+| B.U.D. price | 1 BUD per GiB per year, minimum 0.001 BUD |
+| B.U.D. lifetime | 30 to 3,650 days |
+| B.U.D. redundancy | `n / (n - f)` with `f = floor((n - 1) / 3)` of `n` Full holders: 1.33x to 1.50x |
+| B.U.D. audit answer window | 2 h (Full), 24 h (Mobile) |
+
+## Use the testnet
+
+1. **Open a wallet.** `bud wallet create --key-file ./secrets/wallet.json`
+   prints 24 words once and seals them with your password
+   (`--password-file` or `BUD_WALLET_PASSWORD`). The wallet is an account
+   policy: Ed25519, ML-DSA-87 and a hash signature key for this device, and an
+   SLH-DSA root key that alone changes the policy. The 24 words derive every
+   key, the root key included: keep them offline and apart from every device.
+   12-word phrases are refused. Sealed content cannot be recovered without
+   your keys. `bud wallet import` restores from the 24 words (read from
+   standard input); `bud wallet address` prints the address.
+2. **Get test BUD.**
+   `bud faucet request --url https://faucet.<TESTNET_DOMAIN> --address <address>`
+   solves the faucet's work challenge and asks for a grant. Limits: 100 BUD
+   per grant, one grant per address and per client IP per 24 hours, and
+   100,000 BUD per UTC day. Do not send an address-only `POST /request`: the
+   server requires a fresh challenge and a solved nonce.
+3. **Send a transaction.** `bud` speaks plain HTTP, so point it at a node you
+   run (or reach over an SSH tunnel):
+   ```
+   bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 tx send \
+     --key-file ./secrets/wallet.json --to <recipient> --amount 1000000
+   ```
+   1 BUD = 1,000,000 units. `--signing-chain-id` has no default on purpose:
+   the node's `bud_chainId` answer is untrusted input, so the client compares
+   the flag with it and refuses to sign on a mismatch. The ids are 45260
+   mainnet, 45261 testnet and 45262 devnet.
+4. **Watch it become final.** `bud_getTransactionReceipt` reports the
+   transaction `in_block` (lane A proposed, lane B locked; `provisional` when
+   the block was accepted without a lock), then `final` (both lanes signed the
+   checkpoint). After that its `grade` rises as echo domains confirm it:
+   `dual`, `dual_family`, `triple`, `triple_family`. Value is settled at
+   `final`.
+5. **Add a device.** `bud wallet device add` registers this device's own hash
+   signature key in your account policy. Each device keeps its own counter.
+6. **Store content.** `bud storage put --key-file ./secrets/wallet.json <file>`
+   seals it on your machine and stores it.
+   `bud storage get --key-file ./secrets/wallet.json <commitment> --out <file>`
+   brings it back. See `docs/BUD.md`.
+7. **Become a validator.** Choose a lane and follow `docs/VALIDATOR_GUIDE.md`.
+8. **Delegate.** `bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261
+   delegate --key-file ./secrets/wallet.json --validator <validator>
+   --amount-bud <amount>` signs from that wallet; `bud undelegate` starts the
+   exit and `bud withdraw-delegation` pays it out after the unbonding period
+   (see the [delegation guide](DELEGATION.md)).
+9. **Back a bridged domain.** On the public testnet a bridge flow from an
+   external domain is refused until governance installs a ceiling for it.
+   A prover backs that ceiling with `bud --rpc-url http://127.0.0.1:18545
+   --signing-chain-id 45261 bridge post-bond --key-file
+   ./secrets/wallet.json --domain <id> --bond-bud <amount>` and pins the
+   key its state statements are signed with by `bud ... bridge pin-prover
+   --domain <id> --prover-ed25519-pubkey 0x<32 bytes>`. Anyone holding two
+   of that key's signatures over different roots for one height sends
+   `bud ... bridge report-double-root --domain <id> --domain-height <h>
+   --state-root-a 0x<32> --ed25519-sig-a <hex> --state-root-b 0x<32>
+   --ed25519-sig-b <hex>`: the node checks both signatures, slashes the
+   bond, pays the sender the finder's share and freezes the domain.
+
+## What is open
+
+Everything is open from the first block: locked blocks, LDF finality, deep
+locks and echo grades; the in-tree PoW, BFT and PoA domains; B.U.D. sealed and
+public storage, custody, repair and deletion; direct grants; text, QR and
+single-frame codes; enshrined, user-carried and pull carriage and the
+settlement registry; the key release board; Polen; the wallet catalog,
+guardian recovery and per-device keys; the reference fabric, successor
+assignment and lineage proofs; embedded links; outbound data facts and
+external echoes; live content; shared dictionaries for public content. Private transfers open with real zero-knowledge
+masking; there is no unmasked private transfer. Cross-owner deduplication of
+sealed content is off by design. Each verdict is proved by a test named in
+`.quality/testnet-feature-matrix.toml`.
+
+## Network shape
+
+The testnet is a multi-device network. There is no single-device mode, and
+Garden also needs more than one device. The smallest healthy network is eight
+lane A validators, eight lane B validators, four PoA authorities, four BFT
+validators and at least one PoW miner, each on its own machine.
+
+## Known limits
+
+- No independent audit yet. Locked Dual Finality is new.
+- Finality needs both lanes. If either lane loses quorum, blocks continue as
+  provisional and finality pauses until the lane returns; silent weight leaks.
+- BudZero proofs start as open blobs; proof compression gains authority only
+  after its soundness and recursion criteria pass. A proof is never the only
+  safeguard.
+- An external chain without BLS pairing support cannot run the Budlum
+  verifier; its gas cost is measured and published (`docs/EVM_LDF_GAS.md`).
+- Content made public cannot be made private again; re-sealing creates a new
+  object.
+
+## Report a problem
+
+Security issues: `docs/SECURITY.md`, privately. Everything else: the issue
+tracker.
+
+## Operator notes
+
+### First run: SoftHSM signer
 
 `config/testnet.toml` uses the SoftHSM signer. A fresh host has no token and
 no SoftHSM2 configuration, so follow `ops/TESTNET_FIRST_RUN.md` before
@@ -18,114 +172,10 @@ starting a node. The short form: install `softhsm2`, copy
 write the user PIN to `/etc/budlum/hsm.env`, and prepare a testnet-specific
 systemd override. The unit exports `SOFTHSM2_CONF`, but its generic mainnet
 `ExecStart` must not be started unchanged; genesis, peers and key paths remain
-operator prerequisites. The compatibility gateways and their public hosts are listed in
-`ops/Caddyfile.testnet`; the host-level startup and backup procedures are in
+operator prerequisites. The host-level startup and backup procedures are in
 `ops/TESTNET_FIRST_RUN.md` and `ops/BACKUP_AND_RESTORE.md`.
 
-`<TESTNET_DOMAIN>` stands for the testnet's DNS name. It is filled in when
-the operators publish it; until then no public endpoint exists, and every
-address below is the one a node, faucet or indexer listens on locally.
-
-## Endpoint map
-
-| Service | Public address | Local listener | Status |
-|---|---|---|---|
-| Chain id | `45261` | - | fixed |
-| Network magic | `BDLT` | - | fixed |
-| P2P | `/dns4/seed1.<TESTNET_DOMAIN>/tcp/5001/p2p/<peer id>` | `0.0.0.0:5001` | waits for operators |
-| JSON-RPC (HTTPS) | `https://rpc.<TESTNET_DOMAIN>` | `127.0.0.1:28545` | waits for the domain |
-| WebSocket subscriptions | `wss://rpc.<TESTNET_DOMAIN>` | `127.0.0.1:28545` | `bud_subscribe("newHeads" \| "finalizedHeads" \| "logs", address?)` |
-| Faucet | `https://faucet.<TESTNET_DOMAIN>/request` (not published) | `127.0.0.1:18600` | binary in tree; public deployment unverified |
-| Explorer API | `https://explorer-api.<TESTNET_DOMAIN>` (not published) | `127.0.0.1:18700` | `budlum-indexer`; contract [explorer-api.openapi.yaml](explorer-api.openapi.yaml); public deployment unverified |
-| Metrics | not public | `127.0.0.1:29091` | configured, not verified here |
-| Sepolia contracts | see below | - | not deployed |
-
-TLS is terminated by Caddy (`ops/Caddyfile.testnet`); the node, the faucet
-and the indexer speak plain HTTP on loopback. The operator RPC listener
-(`127.0.0.1:18546`) is never exposed.
-
-**Public vs. operator RPC authentication.** On testnet
-(`config/testnet.toml`, `chain_id = 45261`), the public listener sets
-`auth_required = false` for keyless public reads and signed-transaction
-submission (`bud_sendRawTransaction` / `eth_sendRawTransaction`) at 600 requests
-per minute per client IP, while all operator and administrative methods are
-refused on the public listener and require `BUDLUM_RPC_API_KEY` on the loopback
-operator listener (`operator_auth_required = true`). See
-[the launch-gate ledger](audit/TLG_REPORT.md).
-
-## Use the testnet
-
-1. **Open a wallet.** `bud wallet create --key-file ./secrets/wallet.json`
-   prints 24 words once and seals the key with your password
-   (`--password-file` or `BUD_WALLET_PASSWORD`). The key is ML-DSA-87 (V5);
-   12-word phrases are refused. `bud wallet import` restores from the
-   24 words (read from standard input); `bud wallet address` prints the
-   address.
-2. **Get BUD when an operator makes the faucet available.** Its configured
-   limits are 100 BUD per grant, one grant per address and per client IP per
-   24 hours, and 100,000 BUD per UTC day (TESTNET-DEFAULT values in
-   `src/bin/budlum-faucet.rs`). There is no published public faucet URL yet.
-   After the operator verifies the challenge/response client and resolves
-   upstream node authentication, request from the locally started faucet
-   using the faucet client's work-challenge solver:
-
-   ```bash
-   budlum-faucet request --url http://127.0.0.1:28600 \
-     --address 0x<64-hex-character-address>
-   ```
-
-   The `budlum-faucet request` client and server challenge/response are
-   implemented in source; `bud faucet request` uses the shared challenge
-   client too. Neither command is **verified by a running testnet**. Do not
-   send an address-only `POST /request`: the server requires a fresh challenge
-   and solved nonce. A focused loopback harness exercised the shared client,
-   but it did not build the full `bud` binary or demonstrate a live HTTPS
-   transfer. Build both clients, run challenge/replay tests and prove a live
-   transfer before publishing either command as an operational step.
-3. **Send a transaction.** `bud` speaks plain HTTP, so point it at a node
-   you run (or reach over an SSH tunnel):
-
-   ```
-   bud --rpc-url http://127.0.0.1:28545 --signing-chain-id 45261 tx send \
-     --key-file ./secrets/wallet.json --to 0x<recipient> --amount 1000000 --fee 1000
-   ```
-
-   Amounts are in base units: 1 BUD = 1,000,000 units. `bud stake`,
-   `bud unstake`, `bud bns register`, `bud bns renew` and `bud bns transfer`
-   sign the same way.
-
-   `--signing-chain-id` is required on every signing command (`tx send`,
-   `stake`, `delegate`, `bns ...`, `validator join`): it names the replay
-   domain the signature is valid on. It has no default, because the node's
-   `bud_chainId` answer is untrusted input - a signature carrying a chain id
-   the node chose is a signature for the node's network, not yours. The ids
-   are 45260 mainnet, 45261 testnet and 45262 devnet; the client compares the
-   flag with the node's answer and refuses to sign on a mismatch.
-4. **See it.** `GET https://explorer-api.<TESTNET_DOMAIN>/v1/txs/<hash>`
-   once its block is finalized, or `/v1/addresses/<address>/txs` for the
-   history. On the RPC: `bud_getTransactionByHash`, `bud query balance`.
-5. **Become a validator.** Follow `docs/VALIDATOR_GUIDE.md`: `bud validator
-   init`, then `bud validator join` with at least 1,000 BUD of stake.
-6. **Delegate.** `bud --rpc-url http://127.0.0.1:28545
-   --signing-chain-id 45261 delegate --key-file ./secrets/wallet.json
-   --validator 0x<validator> --amount-bud <amount>` signs from that wallet;
-   `bud undelegate` starts the exit and `bud withdraw-delegation` pays it out
-   after the unbonding period. `bud_validatorProfile` and `bud_validatorList`
-   expose commission and stake (see [delegation guide](DELEGATION.md)).
-
-## Parameters
-
-| Parameter | Value |
-|---|---|
-| Slot | 3 s |
-| Epoch | 50 slots |
-| Finality checkpoint | every 5 blocks, two-thirds stake quorum |
-| Minimum validator stake | 1,000 BUD |
-| Reward pool | 10M BUD over 100,000 epochs, paid by stake every epoch |
-| Mempool | 50,000 entries, 200 per sender, minimum fee 1 |
-| Supply | 100M BUD fixed; the testnet genesis carries the mainnet distribution |
-
-## Run a node
+### Run a node
 
 ```
 budlum-core --config config/testnet.toml
@@ -138,7 +188,8 @@ The public Caddy host runs the services in **proxy mode**, not direct mode:
 
 ```
 budlum-faucet serve --rpc-url http://127.0.0.1:18545 \
-  --key-file ./secrets/faucet.seed --state-file ./data/testnet/faucet-state.json \
+  --key-file ./secrets/faucet.key --password-file ./secrets/faucet.password \
+  --state-file ./data/testnet/faucet-state.json \
   --listen 127.0.0.1:18600 --trusted-proxy 127.0.0.1
 budlum-indexer --rpc-url http://127.0.0.1:18545 \
   --db ./data/testnet/indexer --listen 127.0.0.1:18700 \
@@ -154,37 +205,32 @@ header supplied by an untrusted client. Loopback is a boundary between
 machines, not between users on one machine: do not let untrusted local
 processes connect directly to these listeners. For direct local use, replace
 `--trusted-proxy` with `--allow-direct`; forwarded headers are then ignored.
-The Docker rehearsal explicitly uses direct mode and is not an Internet
-service; its NAT may make local users appear to share one IP.
 
 Both services cap concurrent connections and enforce header and connection
 lifetimes; the faucet also bounds body reads. The explorer limits each client
 and globally budgets forwarded node RPCs (120 per minute, eight concurrently).
 Its follower uses at most 300 RPCs per minute, leaving capacity under a
-600-per-minute node limit for other local users. Provision a dedicated node or
-adjust the node's quota if multiple indexers or other clients share its source
-IP. The faucet reserves a request's cooldown and daily allowance before RPC
-submission: if the node rejects a transaction or the reply is lost, do not
-assume the allowance is available to retry. Start the faucet with the required
-`--state-file` on durable, access-controlled storage; keep it across restarts
-and back it up together with the funding key, following
+600-per-minute node limit for other local users. The faucet reserves a
+request's cooldown and daily allowance before RPC submission: if the node
+rejects a transaction or the reply is lost, do not assume the allowance is
+available to retry. Start the faucet with the required `--state-file` on
+durable, access-controlled storage; keep it across restarts and back it up
+together with the funding key, following
 [the backup procedure](../ops/BACKUP_AND_RESTORE.md). Do not delete or reset
-this file to clear a cooldown or daily cap. Restore the state file before
-restarting the faucet; without it, restart safety and previously reserved
-allowances cannot be claimed. Verify the node's chain ID and funding balance
-before exposing the service.
+this file to clear a cooldown or daily cap. Verify the node's chain ID and
+funding balance before exposing the service.
 
 Two local rehearsals use the same image:
 
-- `ops/testnet-local.yml`: the testnet profile end to end on one machine:
-  ceremony, four validators, an RPC node (`127.0.0.1:28545`), the faucet
-  (`127.0.0.1:28600`), the explorer API (`127.0.0.1:28700`), Prometheus and
-  Grafana (`127.0.0.1:23000`).
+- `ops/testnet-local.yml`: the testnet profile end to end on one machine,
+  for rehearsal only: ceremony, validators, an RPC node (`127.0.0.1:28545`),
+  the faucet (`127.0.0.1:28600`), the explorer API (`127.0.0.1:28700`),
+  Prometheus and Grafana (`127.0.0.1:23000`).
   `docker compose -f ops/testnet-local.yml up -d --build`
-- `ops/docker-compose.yml`: the four-validator devnet the CI smoke drives
+- `ops/docker-compose.yml`: the devnet the CI smoke drives
   (`cargo run --manifest-path xtask/tools/Cargo.toml -- devnet-multinode-smoke`).
 
-## Sepolia contracts
+### Sepolia contracts
 
 None are deployed yet. `contracts deploy` writes the addresses to
 `config/testnet-ethereum.toml`; they are listed here after the deployment
@@ -195,10 +241,10 @@ ceremony. See `contracts/README.md`.
 | `BudlumFinalityVerifier` | not deployed |
 | `AppBindingExecutor` | not deployed |
 | `BudlumRemoteAccountFactory` | not deployed |
-| `BudlumRegistrar` (Mikoriza AVS) | not deployed |
+| `BudlumRegistrar` (shared security AVS) | not deployed |
 | `BudlumSlasher` (deployed by the registrar) | not deployed |
 
-## Validator resources
+### Validator resources
 
 Measured, never estimated. Run against a live validator:
 
@@ -210,18 +256,3 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- resource-sample --pid <node 
 |---|---|---|---|---|
 | Server validator | not yet measured | not yet measured | not yet measured | not yet measured |
 | Personal validator (mini PC, phone) | not yet measured | not yet measured | not yet measured | not yet measured |
-
-## Coordinated registry-root upgrade
-
-The framed `BDLM_PERMISSIONLESS_REGISTRY_V2` root replaces the ambiguous V1
-encoding for nonempty registries. It is a consensus change: all validators,
-replayers, snapshot producers and bridge consumers must run the same version.
-Use a fresh testnet genesis; do not mix V1/V2 nodes or replay a V1 history as
-V2 without an explicitly scheduled, consensus-wide activation/migration.
-Canary commit books refuse new entries at capacity until an existing entry
-expires or is revealed; accepted commits are never evicted to admit newcomers.
-A valid proof raises the alarm even without a commitment. Such an alarm is
-uncredited; a previously mature commitment can still claim it. Publishing a
-proof before its own commitment matures sacrifices claim eligibility. Canary
-alarm and claim rules are consensus changes and require coordinated activation
-or a fresh genesis, not an uncoordinated rolling upgrade.

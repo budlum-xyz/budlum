@@ -1,0 +1,4 @@
+# Legacy files that still carry a B.U.D. forbidden phrase. A ratchet:
+# lines may only be removed. The legacy storage removal empties it.
+src/security/quantum_canary.rs
+src/socialfi/vault.rs

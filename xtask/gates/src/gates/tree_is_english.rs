@@ -340,7 +340,7 @@ const SKIP_EXTS: &[&str] = &[
 
 /// The source of the bilingual storage-claims dictionary. Only exact string
 /// literal entries from its actual phrase list are exempt, not other lines.
-const FORBIDDEN_PHRASES_SOURCE: &str = "xtask/gates/src/gates/bud3_forbidden_phrases.rs";
+const FORBIDDEN_PHRASES_SOURCE: &str = "xtask/gates/src/gates/bud_forbidden_phrases.rs";
 
 /// The recorded per-file counts of Turkish lines that still remain.
 const BASELINE_PATH: &str = ".github/turkish-baseline.txt";
@@ -458,7 +458,7 @@ fn is_dictionary_literal(rel: &str, line: &str) -> bool {
             .trim()
             .strip_prefix('"')
             .and_then(|text| text.strip_suffix("\","))
-            .is_some_and(|phrase| super::bud3_forbidden_phrases::PHRASES.contains(&phrase))
+            .is_some_and(|phrase| super::bud_forbidden_phrases::PHRASES.contains(&phrase))
 }
 
 /// Is this path skipped by extension?
@@ -1158,7 +1158,7 @@ fn exemption_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
 }
 
 fn dictionary_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
-    let phrase = super::bud3_forbidden_phrases::PHRASES
+    let phrase = super::bud_forbidden_phrases::PHRASES
         .iter()
         .find(|phrase| turkish_char(phrase).is_some())
         .ok_or_else(|| String::from("canary: the bilingual dictionary has no Turkish phrase"))?;

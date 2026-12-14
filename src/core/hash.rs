@@ -23,6 +23,62 @@ pub fn hash_fields_bytes(fields: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// [`hash_fields_bytes`] over fields that arrive in pieces: a field is
+/// opened with its whole length, then fed, so a file is hashed as one field
+/// without being held. The same fields give the same digest.
+#[derive(Clone, Default)]
+pub struct FieldsHasher {
+    hasher: Sha256,
+    open: u64,
+}
+
+impl FieldsHasher {
+    /// An empty preimage.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Absorb one whole field. `false` while an opened field is unfinished.
+    pub fn field(&mut self, field: &[u8]) -> bool {
+        if self.open != 0 {
+            return false;
+        }
+        self.hasher.update((field.len() as u64).to_le_bytes());
+        self.hasher.update(field);
+        true
+    }
+
+    /// Open a field of `len` bytes, fed by [`Self::update`]. `false` while
+    /// another opened field is unfinished.
+    pub fn begin(&mut self, len: u64) -> bool {
+        if self.open != 0 {
+            return false;
+        }
+        self.hasher.update(len.to_le_bytes());
+        self.open = len;
+        true
+    }
+
+    /// Feed the opened field. `false`, absorbing nothing, for more bytes
+    /// than it has left.
+    pub fn update(&mut self, bytes: &[u8]) -> bool {
+        let n = bytes.len() as u64;
+        if n > self.open {
+            return false;
+        }
+        self.hasher.update(bytes);
+        self.open -= n;
+        true
+    }
+
+    /// The digest, or `None` while an opened field is unfinished.
+    #[must_use]
+    pub fn finish(self) -> Option<[u8; 32]> {
+        (self.open == 0).then(|| self.hasher.finalize().into())
+    }
+}
+
 /// Encode an optional 32-byte root for a hash preimage so that `None` and
 /// `Some([0; 32])` stay distinct: one presence byte, then the root or zeros.
 ///
@@ -57,5 +113,28 @@ mod tests {
         let hash1 = hash_fields_bytes(&fields1);
         let hash2 = hash_fields_bytes(&fields2);
         assert_ne!(hash1, hash2);
+    }
+}
+
+#[cfg(test)]
+mod fields_hasher_tests {
+    use super::*;
+
+    #[test]
+    fn a_field_fed_in_pieces_hashes_as_the_whole_field() {
+        let content: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let mut h = FieldsHasher::new();
+        assert!(h.field(b"tag"));
+        assert!(h.begin(content.len() as u64));
+        assert!(!h.field(b"early"));
+        for piece in content.chunks(777) {
+            assert!(h.update(piece));
+        }
+        assert!(!h.update(b"x"));
+        assert_eq!(h.finish(), Some(hash_fields_bytes(&[b"tag", &content])));
+        let mut open = FieldsHasher::new();
+        assert!(open.begin(3));
+        assert!(open.update(b"ab"));
+        assert_eq!(open.finish(), None);
     }
 }

@@ -53,6 +53,15 @@ pub struct ProverBond {
     pub accepted: u64,
     /// Attestations this prover carried that were refused.
     pub refused: u64,
+    /// The epoch at which this bond began to leave, if it did.
+    ///
+    /// Appended last. The bond stays escrowed and slashable for the chain's
+    /// unbonding window (the evidence window, `RegistryParams::unbonding_epochs`)
+    /// counted from this epoch; only then can it be withdrawn. `None` is a
+    /// standing bond. `serde(default)` is not a bincode migration: a state
+    /// written before this field existed does not decode.
+    #[serde(default)]
+    pub unbonding_epoch: Option<u64>,
 }
 
 /// One slashing.
@@ -83,6 +92,14 @@ impl ProverBond {
     #[must_use]
     pub const fn live_atoms(&self) -> u128 {
         self.bond_atoms
+    }
+
+    /// Whether this bond's exit has served the whole unbonding window at
+    /// `epoch`. A bond that never began to leave is never withdrawable.
+    #[must_use]
+    pub fn unbonding_matured(&self, epoch: u64, window_epochs: u64) -> bool {
+        self.unbonding_epoch
+            .is_some_and(|at| epoch >= at.saturating_add(window_epochs))
     }
 
     /// Applies a slashing. Returns the amount actually taken, which may be
@@ -295,6 +312,16 @@ impl DomainEconomics {
         value_atoms.min(bond_atoms)
     }
 
+    /// What a lying prover actually loses on an attestation carrying
+    /// `value_atoms`: the penalty net of the challenger's share. Nothing binds
+    /// the challenger to a stranger, so a prover with a second address
+    /// presents its own contradiction and takes the share back; the deterrent
+    /// is what is left.
+    fn net_loss_for(&self, value_atoms: u128) -> u128 {
+        let penalty = self.penalty_for(value_atoms, self.required_bond_atoms());
+        penalty.saturating_sub(self.challenge.for_slash(penalty))
+    }
+
     /// Carrier reward for serving an attestation carrying `value_atoms` after
     /// `idle_heights` heights of inactivity. Escalates monotonically while a
     /// domain goes unserved, yet stays strictly below the prover's slashing
@@ -305,7 +332,7 @@ impl DomainEconomics {
         let escalated = self
             .fee
             .for_value_with_idle_escalation(value_atoms, idle_heights);
-        let loss = self.penalty_for(value_atoms, self.required_bond_atoms());
+        let loss = self.net_loss_for(value_atoms);
         if loss > 0 {
             escalated.min(loss.saturating_sub(1))
         } else {
@@ -326,13 +353,90 @@ impl DomainEconomics {
 #[must_use]
 pub fn honesty_is_cheaper(economics: &DomainEconomics, value_atoms: u128) -> bool {
     let gain = economics.fee.for_value(value_atoms);
-    let loss = economics.penalty_for(value_atoms, economics.required_bond_atoms());
-    gain < loss
+    gain < economics.net_loss_for(value_atoms)
+}
+
+/// Whether honesty is cheaper at every value the domain may route, not only
+/// at the ceiling. The fee is a base plus a value-scaled term, so the share
+/// of the routed value a prover earns shrinks as the value grows while the
+/// penalty grows with it: the ceiling is the easy end. The net loss is
+/// concave in the routed value and the fee affine, so the two ends of the
+/// range decide it. The low end is `BPS_DEN` atoms (or the ceiling, if
+/// lower): below it the basis-point term rounds up to a whole atom for any
+/// non-zero rate, a rounding artefact rather than a stance.
+#[must_use]
+pub fn honesty_is_cheaper_across_the_range(economics: &DomainEconomics) -> bool {
+    let ceiling = economics.routing_ceiling_atoms;
+    let floor = BPS_DEN.min(ceiling);
+    honesty_is_cheaper(economics, floor) && honesty_is_cheaper(economics, ceiling)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fee is a base on a value-scaled term, so the ceiling is the easy
+    /// end: economics honest at the ceiling can pay a liar at the small end.
+    #[test]
+    fn honesty_is_measured_across_the_routed_range() {
+        let econ = DomainEconomics {
+            routing_ceiling_atoms: 10_000_000,
+            fee: ProverFee {
+                base_atoms: 20_000,
+                value_bps: 5,
+            },
+            challenge: ChallengeReward::default(),
+            unbonding_heights: 100,
+        };
+        assert!(honesty_is_cheaper(&econ, econ.routing_ceiling_atoms));
+        assert!(!honesty_is_cheaper(&econ, BPS_DEN));
+        assert!(!honesty_is_cheaper_across_the_range(&econ));
+        let fair = DomainEconomics {
+            fee: ProverFee {
+                base_atoms: 1,
+                value_bps: 5,
+            },
+            ..econ
+        };
+        assert!(honesty_is_cheaper_across_the_range(&fair));
+    }
+
+    /// A prover presents its own contradiction from a second address and
+    /// takes the challenger's share back: a whole-slash rebate leaves a liar
+    /// nothing to lose, though the gross penalty alone would read as honest.
+    #[test]
+    fn the_deterrent_is_the_penalty_net_of_the_challenger_share() {
+        let econ = DomainEconomics {
+            routing_ceiling_atoms: 1_000_000,
+            fee: ProverFee {
+                base_atoms: 1,
+                value_bps: 10,
+            },
+            challenge: ChallengeReward {
+                bps_of_slash: 10_000,
+                floor_atoms: 0,
+            },
+            unbonding_heights: 100,
+        };
+        let ceiling = econ.routing_ceiling_atoms;
+        let gross = econ.penalty_for(ceiling, econ.required_bond_atoms());
+        assert!(econ.fee.for_value(ceiling) < gross);
+        assert_eq!(econ.net_loss_for(ceiling), 0);
+        assert!(!honesty_is_cheaper(&econ, ceiling));
+        assert_eq!(
+            econ.carrier_reward_for_idle(ceiling, 0),
+            econ.fee.for_value(ceiling)
+        );
+        let half = DomainEconomics {
+            challenge: ChallengeReward {
+                bps_of_slash: 5_000,
+                floor_atoms: 0,
+            },
+            ..econ
+        };
+        assert_eq!(half.net_loss_for(ceiling), gross / 2);
+        assert!(half.carrier_reward_for_idle(ceiling, 10_000) < half.net_loss_for(ceiling));
+    }
 
     #[test]
     fn idle_domain_escalates_carrier_reward_until_cap_and_preserves_honesty_rule() {

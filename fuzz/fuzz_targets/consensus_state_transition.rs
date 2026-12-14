@@ -49,7 +49,7 @@ fuzz_target!(|data: &[u8]| {
     let mut produced = Vec::with_capacity(produce_n);
     for _ in 0..produce_n {
         let who = producer_from(take_u8(data, &mut i));
-        if let Some((block, _)) = chain.produce_block(who) {
+        if let Some(block) = chain.produce_block(who) {
             produced.push(block);
         }
     }

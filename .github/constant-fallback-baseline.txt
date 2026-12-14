@@ -1,0 +1,17 @@
+# Files whose serialization failure still turns into fixed bytes, with their
+# site count. Each remaining site hashes a plain derived type whose encoding
+# cannot fail on any input. This list only shrinks.
+src/account_abstraction/auth_policy.rs	3
+src/bud/registry.rs	1
+src/chain/snapshot.rs	5
+src/consensus/ldf/echo.rs	1
+src/core/account.rs	4
+src/core/block.rs	3
+src/core/governance.rs	4
+src/core/transaction.rs	14
+src/network/proto_conversions.rs	5
+src/object_layer/rule.rs	1
+src/prover/mod.rs	1
+src/registry/permissionless.rs	7
+src/settlement/registries.rs	1
+src/validators/mod.rs	1

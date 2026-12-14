@@ -34,6 +34,10 @@ pub struct PoWHeader {
     pub timestamp_ms: u128,
     pub nonce: u64,
     pub difficulty_bits: u32,
+    /// The digest of the hub checkpoint echo this block carries
+    /// ([`crate::domain::types::HubEcho::digest`]). Hashed only when present.
+    #[serde(default)]
+    pub hub_echo: Option<Hash32>,
 }
 
 impl PoWHeader {
@@ -48,6 +52,12 @@ impl PoWHeader {
         bytes.extend_from_slice(&self.timestamp_ms.to_le_bytes());
         bytes.extend_from_slice(&self.nonce.to_le_bytes());
         bytes.extend_from_slice(&self.difficulty_bits.to_le_bytes());
+        // Appended only when present, tagged: a header without an echo
+        // hashes as it did before the field existed.
+        if let Some(echo) = &self.hub_echo {
+            bytes.extend_from_slice(b"BDLM_POW_HUB_ECHO_V1");
+            bytes.extend_from_slice(echo);
+        }
         bytes
     }
 }
@@ -235,18 +245,19 @@ pub enum FinalityProof {
     PoWHeaderChain {
         headers: Vec<PoWHeader>,
     },
-    /// `PoS` finality with the post-quantum half: the BLS
-    /// certificate and the ML-DSA-65 QC blob of the same signers over the
-    /// same checkpoint. Appended so earlier bincode indices stay stable.
+    /// `PoS` finality with the hash-signature half: the BLS certificate
+    /// and, from every BLS signer, a lane signature (BPQS over SHAKE-256)
+    /// under the lane key its snapshot entry registers, over the same
+    /// checkpoint ([`domain_lane_message`]). Appended so earlier bincode
+    /// indices stay stable.
     PoSPq {
         cert: FinalityCert,
         validator_snapshot: ValidatorSetSnapshot,
-        qc: crate::consensus::qc::QcBlob,
+        lanes: Vec<crate::consensus::ldf::certificate::LaneAttestation>,
     },
-    /// `PoA` finality with composite authority signatures: each
-    /// authority signs with the validator suite (`0x0002`, ML-DSA-65 and
-    /// Ed25519, context `BDLM/POA/V2`), and the registered set hash commits
-    /// to every authority's composite key.
+    /// `PoA` finality with authority signatures: each authority signs with
+    /// its fixed Ed25519 and ML-DSA-87 pair (context `BDLM/POA/V2`), and the
+    /// registered set hash commits to every authority's key.
     PoAPq {
         authorities: Vec<PoAAuthorityKey>,
         signatures: Vec<PoAAuthoritySignature>,
@@ -257,7 +268,7 @@ pub enum FinalityProof {
         commit_hash: Hash32,
         cert: FinalityCert,
         validator_snapshot: ValidatorSetSnapshot,
-        qc: crate::consensus::qc::QcBlob,
+        lanes: Vec<crate::consensus::ldf::certificate::LaneAttestation>,
     },
     /// Bitcoin SPV finality: a window of Bitcoin headers, oldest first, whose
     /// first header binds the commitment and whose successors supply the
@@ -300,7 +311,7 @@ pub enum FinalityProof {
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum DAG structural finality: causal-anchor verification plus a
-    /// composite validator-suite (`Ed25519 + ML-DSA-65`) authority quorum bound
+    /// (`Ed25519 + ML-DSA-87`) authority quorum bound
     /// via [`poa_pq_authority_set_hash`]. Appended after `Pospace` so existing
     /// bincode discriminants `0..=12` stay byte-exact.
     DagPq {
@@ -311,15 +322,15 @@ pub enum FinalityProof {
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum `PoH` structural finality: sequential `PoH` hash-ladder
-    /// verification plus a composite (`Ed25519 + ML-DSA-65`) authority quorum.
+    /// verification plus a (`Ed25519 + ML-DSA-87`) authority quorum.
     PohPq {
         chain: Vec<Hash32>,
         authorities: Vec<PoAAuthorityKey>,
         signatures: Vec<PoAAuthoritySignature>,
     },
     /// Post-quantum `PoSpace` structural finality: recomputed plot quality, a
-    /// composite (`Ed25519 + ML-DSA-65`) plot-owner signature bound to
-    /// `prover` (a member of `authorities`), and a composite authority quorum.
+    /// (`Ed25519 + ML-DSA-87`) plot-owner signature bound to
+    /// `prover` (a member of `authorities`), and a authority quorum.
     PospacePq {
         prover: crate::core::address::Address,
         plot_id: Hash32,
@@ -348,8 +359,8 @@ impl FinalityProof {
     /// A quorum proof that carries only classical signatures: the BLS-only
     /// `PoS` and BFT certificates, the Ed25519-only `PoA` signatures, and the
     /// classical Ed25519 `Dag` / `Poh` / `Pospace` proofs. Mainnet refuses
-    /// these and requires their composite ML-DSA-65 peers (`PoSPq`, `BftPq`,
-    /// `PoAPq`, `DagPq`, `PohPq`, `PospacePq`).
+    /// these and requires their peers with a post-quantum half (`PoSPq` and
+    /// `BftPq` with lane signatures, `PoAPq`, `DagPq`, `PohPq`, `PospacePq`).
     #[must_use]
     pub const fn is_classical_only_quorum(&self) -> bool {
         matches!(
@@ -482,16 +493,16 @@ impl FinalityProof {
     }
 }
 
-/// A `PoA` authority with its composite key. The address is the
-/// Ed25519 half of the key, as for a validator.
+/// A `PoA` authority with its key. The address is the Ed25519 half of the
+/// key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PoAAuthorityKey {
     pub authority: crate::core::address::Address,
-    /// `CompositePublicKey::encode` of the authority's validator-suite key.
+    /// `AuthorityPublicKey::encode` of the authority's key.
     pub public_key: Vec<u8>,
 }
 
-/// The digest a `PoA` authority signs with its composite key.
+/// The digest a `PoA` authority signs with its key.
 #[must_use]
 pub fn poa_commit_digest(
     chain_id: u64,
@@ -503,9 +514,9 @@ pub fn poa_commit_digest(
     )])
 }
 
-/// The set hash a `PoA` domain with composite authorities registers: the
-/// same derivation as [`poa_authority_set_hash`] with each authority's
-/// composite key in the entry's PQ key field.
+/// The set hash a `PoA` domain with post-quantum authorities registers: the
+/// same derivation as [`poa_authority_set_hash`] with each authority's key in
+/// the entry's PQ key field.
 ///
 /// # Errors
 ///
@@ -522,7 +533,7 @@ pub fn poa_pq_authority_set_hash(
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: key.public_key.clone(),
+            lane_key: key.public_key.clone(),
         })
         .collect();
     Ok(crate::domain::types::validator_set_commitment(
@@ -533,43 +544,68 @@ pub fn poa_pq_authority_set_hash(
     ))
 }
 
-/// Check the post-quantum half of a quorum proof.
+/// The message a domain validator's lane key signs for a checkpoint: the
+/// lane A tag, then the BLS checkpoint message of the certificate.
+#[must_use]
+pub fn domain_lane_message(cert: &FinalityCert) -> Vec<u8> {
+    let mut message = vec![crate::consensus::ldf::sig::Lane::A.tag()];
+    message.extend_from_slice(&crate::chain::finality::checkpoint_signing_message(
+        cert.chain_id,
+        cert.epoch,
+        cert.checkpoint_height,
+        &cert.checkpoint_hash,
+    ));
+    message
+}
+
+/// Check the hash-signature half of a quorum proof.
 ///
-/// The QC blob must attest the checkpoint the BLS certificate attests (epoch,
-/// height and hash), and every BLS signer must have a verified ML-DSA-65
-/// signature in it, under the scheme statuses of `registry`.
+/// Every BLS signer of the certificate must have a verified lane signature
+/// over [`domain_lane_message`] under the lane key of its snapshot entry; an
+/// attestation from anyone else, or a second one from the same signer, is
+/// refused.
 ///
 /// # Errors
 ///
-/// A message naming the first mismatch or the first missing or invalid
-/// signature.
-pub fn verify_pq_quorum(
-    registry: &crate::crypto::scheme::SchemeStatusRegistry,
+/// A message naming the first missing, duplicate or invalid signature.
+fn verify_lane_quorum(
     cert: &FinalityCert,
     snapshot: &ValidatorSetSnapshot,
-    qc: &crate::consensus::qc::QcBlob,
+    lanes: &[crate::consensus::ldf::certificate::LaneAttestation],
 ) -> Result<(), String> {
-    if qc.epoch != cert.epoch {
-        return Err(format!(
-            "QC epoch {} does not match the certificate epoch {}",
-            qc.epoch, cert.epoch
-        ));
-    }
-    if qc.checkpoint_height != cert.checkpoint_height {
-        return Err(format!(
-            "QC height {} does not match the certificate height {}",
-            qc.checkpoint_height, cert.checkpoint_height
-        ));
-    }
-    if qc.checkpoint_hash != cert.checkpoint_hash {
-        return Err("QC checkpoint hash does not match the certificate".into());
-    }
+    use crate::consensus::ldf::sig::LaneKey;
     let signers = cert.signer_indices(snapshot.validators.len());
     if signers.is_empty() {
         return Err("the certificate names no signer".into());
     }
-    qc.verify_against_snapshot_in(registry, snapshot, Some(&signers), None)
-        .map(|_| ())
+    let mut by_member = std::collections::BTreeMap::new();
+    for att in lanes {
+        if by_member.insert(att.member, &att.signature).is_some() {
+            return Err("a signer attests twice".into());
+        }
+    }
+    if by_member.len() != signers.len() {
+        return Err(format!(
+            "{} lane signatures for {} BLS signers",
+            by_member.len(),
+            signers.len()
+        ));
+    }
+    let message = domain_lane_message(cert);
+    for index in signers {
+        let entry = snapshot
+            .validators
+            .get(index)
+            .ok_or("a signer index is outside the snapshot")?;
+        let signature = by_member
+            .get(&entry.address.0)
+            .ok_or_else(|| format!("signer {} has no lane signature", entry.address))?;
+        let key = LaneKey::from_bytes(&entry.lane_key)
+            .map_err(|_| format!("signer {} registers no lane key", entry.address))?;
+        key.verify(cert.checkpoint_height, &message, signature)
+            .map_err(|_| format!("signer {} lane signature does not verify", entry.address))?;
+    }
+    Ok(())
 }
 
 /// A single `PoA` authority's ed25519 signature over a commitment binding message.
@@ -597,7 +633,7 @@ pub struct PoAAuthoritySignature {
 /// fields) does not verify here, so no pre-fix attestation can be replayed
 /// against the chain- and commitment-metadata-bound verifier.
 ///
-/// WIRING: unwired for production as of the Garden application-layer
+/// WIRING: library for production as of the Garden application-layer
 /// removal. Its one non-test production caller reached this function only
 /// through the Garden RPC surface's commitment-submission path, which is
 /// gone; every remaining call site is a test. This is core PoA
@@ -674,33 +710,42 @@ impl std::error::Error for FinalityError {}
 pub trait DomainFinalityAdapter: Send + Sync {
     fn adapter_name(&self) -> &'static str;
 
-    /// Performs the requested operation.
+    /// Judges `proof` for `commitment` under the scheme statuses of the chain
+    /// that reads it. An adapter that verifies no post-quantum signature
+    /// ignores the registry; one that does refuses a scheme the chain has
+    /// retired, so production passes the chain's own registry, never a fresh
+    /// genesis one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    fn verify_finality(
+    /// Returns an error when the proof is malformed for this adapter.
+    fn verify_finality_in(
         &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError>;
 
-    /// [`Self::verify_finality`] under the scheme statuses of a chain
-    ///. An adapter that verifies no post-quantum signature ignores
-    /// the registry.
+    /// [`Self::verify_finality_in`] under the genesis scheme statuses: test
+    /// shorthand only.
     ///
     /// # Errors
     ///
-    /// Whatever [`Self::verify_finality`] refuses with.
-    fn verify_finality_in(
+    /// Whatever [`Self::verify_finality_in`] refuses with.
+    #[cfg(test)]
+    fn verify_finality(
         &self,
-        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality(domain, commitment, proof)
+        self.verify_finality_in(
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            domain,
+            commitment,
+            proof,
+        )
     }
 
     /// The schemes a finalized `proof` of this adapter's kind was checked
@@ -724,25 +769,7 @@ pub trait DomainFinalityAdapter: Send + Sync {
         }
     }
 
-    /// [`Self::verify_finality`], reporting what the verification checked.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`Self::verify_finality`] refuses with.
-    fn verify_finality_observed(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-        observer: &mut dyn CryptoObserver,
-    ) -> Result<FinalityStatus, FinalityError> {
-        let status = self.verify_finality(domain, commitment, proof)?;
-        self.observe_finalized(&status, proof, observer);
-        Ok(status)
-    }
-
-    /// [`Self::verify_finality_observed`] under the scheme statuses of a
-    /// chain.
+    /// [`Self::verify_finality_in`], reporting what the verification checked.
     ///
     /// # Errors
     ///
@@ -762,8 +789,8 @@ pub trait DomainFinalityAdapter: Send + Sync {
 }
 
 /// The schemes a BLS finality certificate rests on: the BLS12-381 aggregate
-/// always, and ML-DSA-65 when every signer's validator entry binds a PQ key
-///. The QC blob that carries the ML-DSA signatures themselves is
+/// always, and BPQS L5 when every signer's validator entry binds a lane A
+/// key. The LDF certificate that carries the lane signatures themselves is
 /// checked on the chain's own import path, not here; what this adapter has
 /// verified is the set hash, which commits to both keys of each validator.
 fn certificate_schemes(
@@ -781,10 +808,10 @@ fn certificate_schemes(
                 .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
         })
         .peekable();
-    let all_bound = signers.peek().is_some()
-        && signers.all(|(_, validator)| !validator.pq_public_key.is_empty());
+    let all_bound =
+        signers.peek().is_some() && signers.all(|(_, validator)| !validator.lane_key.is_empty());
     if all_bound {
-        schemes.push(ObservedScheme::Scheme(SchemeId::ML_DSA_65));
+        schemes.push(ObservedScheme::Scheme(SchemeId::BPQS2_L5));
     }
     schemes
 }
@@ -814,8 +841,9 @@ impl DomainFinalityAdapter for PoWHeaderChainFinalityAdapter {
         crate::domain::types::POW_HEADER_CHAIN_ADAPTER
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -975,8 +1003,9 @@ impl DomainFinalityAdapter for BitcoinSpvFinalityAdapter {
         crate::domain::types::BITCOIN_SPV_ADAPTER
     }
 
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1138,23 +1167,9 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
         }
     }
 
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
-    }
-
     fn verify_finality_in(
         &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1167,18 +1182,16 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
             FinalityProof::PoSPq {
                 cert,
                 validator_snapshot,
-                qc,
+                lanes,
             } => {
                 let status = verify_pos_cert(domain, commitment, cert, validator_snapshot)?;
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(
-                    match verify_pq_quorum(registry, cert, validator_snapshot, qc) {
-                        Ok(()) => FinalityStatus::Finalized,
-                        Err(e) => FinalityStatus::Rejected(format!("PoS PQ quorum: {e}")),
-                    },
-                )
+                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
+                    Ok(()) => FinalityStatus::Finalized,
+                    Err(e) => FinalityStatus::Rejected(format!("PoS lane quorum: {e}")),
+                })
             }
             _ => Err(FinalityError("Expected PoS finality proof".into())),
         }
@@ -1322,8 +1335,8 @@ impl PoAFinalityAdapter {
         usize::try_from(required).unwrap_or(usize::MAX)
     }
 
-    /// The composite path: the declared keys must hash to the
-    /// registered set, every signature must be a composite signature by a
+    /// The post-quantum path: the declared keys must hash to the
+    /// registered set, every signature must be a authority signature by a
     /// declared authority's key over [`poa_commit_digest`], and distinct
     /// signers must reach the count quorum.
     fn verify_poa_pq(
@@ -1355,7 +1368,7 @@ impl PoAFinalityAdapter {
             .collect();
         if keys.is_empty() || keys.len() != authorities.len() {
             return Ok(FinalityStatus::Rejected(
-                "PoA composite authority set is empty or repeats an authority".into(),
+                "PoA authority set is empty or repeats an authority".into(),
             ));
         }
         if domain.validator_set_hash == [0u8; 32] {
@@ -1374,14 +1387,14 @@ impl PoAFinalityAdapter {
                 }
                 if keys.len() != admitted_set.len() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "PoA composite authority set does not match the admitted set for domain {}",
+                        "PoA authority set does not match the admitted set for domain {}",
                         domain.id
                     )));
                 }
             }
         } else if poa_pq_authority_set_hash(domain, authorities)? != domain.validator_set_hash {
             return Ok(FinalityStatus::Rejected(format!(
-                "PoA composite authority set does not match the set registered for domain {}",
+                "PoA authority set does not match the set registered for domain {}",
                 domain.id
             )));
         }
@@ -1392,7 +1405,7 @@ impl PoAFinalityAdapter {
                 .count();
             if count == 0 {
                 return Ok(FinalityStatus::Rejected(format!(
-                    "PoA domain {} has no admitted authorities in the registered composite set",
+                    "PoA domain {} has no admitted authorities in the registered authority set",
                     domain.id
                 )));
             }
@@ -1417,7 +1430,7 @@ impl PoAFinalityAdapter {
                     "PoA signature from a non-authority".into(),
                 ));
             };
-            if crate::consensus::block_signature::verify_poa(
+            if crate::consensus::authority_signature::verify_poa(
                 registry,
                 sig.authority.as_bytes(),
                 public_key,
@@ -1427,7 +1440,7 @@ impl PoAFinalityAdapter {
             .is_err()
             {
                 return Ok(FinalityStatus::Rejected(
-                    "PoA composite signature verification failed".into(),
+                    "PoA authority signature verification failed".into(),
                 ));
             }
             valid_signers.insert(sig.authority);
@@ -1543,7 +1556,7 @@ pub fn poa_authority_set_hash(
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         })
         .collect();
 
@@ -1609,7 +1622,7 @@ fn reject_unregistered_set_for_bridge(
 /// `ceil(3 * 2 / 3) = 2` is met, so the commitment finalizes. Every
 /// stake-weighted adapter here already binds its validator set to
 /// `domain.validator_set_hash` (`PoSFinalityAdapter`, `BftFinalityAdapter`,
-/// and both certificate branches of `StorageAttestationFinalityAdapter`); the
+/// and both certificate branches of `AttestationQuorumFinality`); the
 /// two count-weighted `PoA` branches were the ones that did not.
 ///
 /// A domain with a zero `validator_set_hash` has no registered set to compare
@@ -1640,14 +1653,14 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         "poa-authority-quorum"
     }
 
-    /// The authority signatures this adapter checks are Ed25519 today. The
-    /// composite `PoA` signature (suite 0x0002) adds ML-DSA-65 when lands.
+    /// The authority signatures this adapter checks: Ed25519, and ML-DSA-87
+    /// for the post-quantum `PoA` form.
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
         match proof {
             FinalityProof::PoA { .. } => vec![ObservedScheme::Scheme(SchemeId::ED25519)],
             FinalityProof::PoAPq { .. } => vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
@@ -1660,33 +1673,12 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        match proof {
-            FinalityProof::PoAPq {
-                authorities,
-                signatures,
-            } => self.verify_poa_pq(registry, domain, commitment, authorities, signatures),
-            _ => self.verify_finality(domain, commitment, proof),
-        }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
         if let FinalityProof::PoAPq {
             authorities,
             signatures,
         } = proof
         {
-            return self.verify_poa_pq(
-                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-                domain,
-                commitment,
-                authorities,
-                signatures,
-            );
+            return self.verify_poa_pq(registry, domain, commitment, authorities, signatures);
         }
         // PoA finality now verifies REAL ed25519 signatures from the
         // Approved authority set (count-based quorum), instead of trusting a
@@ -1804,23 +1796,9 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
         }
     }
 
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
-    }
-
     fn verify_finality_in(
         &self,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1837,19 +1815,17 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
                 commit_hash,
                 cert,
                 validator_snapshot,
-                qc,
+                lanes,
             } => {
                 let status =
                     verify_bft_cert(domain, commitment, commit_hash, cert, validator_snapshot)?;
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(
-                    match verify_pq_quorum(registry, cert, validator_snapshot, qc) {
-                        Ok(()) => FinalityStatus::Finalized,
-                        Err(e) => FinalityStatus::Rejected(format!("BFT PQ quorum: {e}")),
-                    },
-                )
+                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
+                    Ok(()) => FinalityStatus::Finalized,
+                    Err(e) => FinalityStatus::Rejected(format!("BFT lane quorum: {e}")),
+                })
             }
             _ => Err(FinalityError("Expected BFT finality proof".into())),
         }
@@ -1933,7 +1909,7 @@ fn verify_bft_cert(
       // string to the snapshot's and never re-derives either, so a proof
       // whose set hash parses to nothing would otherwise name its own
       // validator set and sign with it. The PoS adapter and both branches
-      // of the storage attestation adapter already refuse here; this was
+      // of the attestation quorum adapter already refuse here; this was
       // the one remaining fall-through.
     let decoded_set_hash = hex::decode(&validator_snapshot.set_hash)
         .ok()
@@ -2074,8 +2050,9 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
     /// [`ZkFinalityAdapter::verify_finality_with_claim`] with the registry
     /// Lookup. This fail-closed default prevents a second, registry-less
     /// Verification path from re-emerging.
-    fn verify_finality(
+    fn verify_finality_in(
         &self,
+        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
         _domain: &ConsensusDomain,
         _commitment: &DomainCommitment,
         _proof: &FinalityProof,
@@ -2087,12 +2064,15 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
     }
 }
 
+/// The attester-quorum check shared by attestation domains: a registered
+/// authority set (PoA, Ed25519 retired by the registry) or a registered
+/// stake set (PoS or BFT certificate) signed this commitment.
 #[derive(Debug, Clone, Default)]
-pub struct StorageAttestationFinalityAdapter;
+struct AttestationQuorumFinality;
 
-impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
+impl DomainFinalityAdapter for AttestationQuorumFinality {
     fn adapter_name(&self) -> &'static str {
-        crate::domain::types::STORAGE_ATTESTATION_ADAPTER
+        crate::domain::types::AI_INFERENCE_ADAPTER
     }
 
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
@@ -2108,20 +2088,6 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             }
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -2143,12 +2109,12 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation Ed25519 scheme is retired by registry".into(),
+                        "Attestation quorum Ed25519 scheme is retired by registry".into(),
                     ));
                 }
                 if authorities.is_empty() || signatures.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Empty storage attestation signatures".into(),
+                        "Empty attestation quorum signatures".into(),
                     ));
                 }
                 let authority_set: std::collections::BTreeSet<crate::core::address::Address> =
@@ -2159,7 +2125,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 if let Some(rejected) = reject_unregistered_poa_authorities(
                     domain,
                     &authority_set,
-                    "Storage attestation",
+                    "Attestation quorum",
                 )? {
                     return Ok(rejected);
                 }
@@ -2168,7 +2134,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 for sig in signatures {
                     if !authority_set.contains(&sig.authority) {
                         return Ok(FinalityStatus::Rejected(
-                            "Storage attestation signature from unlisted authority".into(),
+                            "Attestation quorum signature from unlisted authority".into(),
                         ));
                     }
                     if crate::crypto::primitives::verify_signature(
@@ -2179,7 +2145,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .is_err()
                     {
                         return Ok(FinalityStatus::Rejected(
-                            "Storage attestation signature verification failed".into(),
+                            "Attestation quorum signature verification failed".into(),
                         ));
                     }
                     valid_signers.insert(sig.authority);
@@ -2200,7 +2166,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BLS12-381 scheme is retired by registry".into(),
+                        "Attestation quorum BLS12-381 scheme is retired by registry".into(),
                     ));
                 }
                 // Real PoS verification - same checks as
@@ -2208,35 +2174,35 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 // Checked agg_sig_bls.is_empty and height/hash match, which
                 // Allowed a fake agg_sig_bls to pass if height/hash matched.
                 if let Some(rejected) =
-                    reject_unregistered_set_for_bridge(domain, "Storage attestation PoS")
+                    reject_unregistered_set_for_bridge(domain, "Attestation quorum PoS")
                 {
                     return Ok(rejected);
                 }
                 if validator_snapshot.validators.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS validator set is empty".into(),
+                        "Attestation quorum PoS validator set is empty".into(),
                     ));
                 }
                 if cert.chain_id != domain.domain_chain_id {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation PoS cert chain id {} does not match domain {} chain id {}",
+                        "Attestation quorum PoS cert chain id {} does not match domain {} chain id {}",
                         cert.chain_id, domain.id, domain.domain_chain_id
                     )));
                 }
                 if cert.checkpoint_height != commitment.domain_height {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert height mismatch".into(),
+                        "Attestation quorum PoS cert height mismatch".into(),
                     ));
                 }
                 let commitment_hash = hex::encode(commitment.domain_block_hash);
                 if cert.checkpoint_hash != commitment_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert hash mismatch".into(),
+                        "Attestation quorum PoS cert hash mismatch".into(),
                     ));
                 }
                 if validator_snapshot.set_hash != cert.set_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS cert set hash does not match validator snapshot"
+                        "Attestation quorum PoS cert set hash does not match validator snapshot"
                             .into(),
                     ));
                 } // A set hash that cannot be decoded is a refusal, not a step
@@ -2248,7 +2214,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .filter(|bytes| bytes.len() == 32)
                     .ok_or_else(|| {
                         FinalityError(format!(
-                            "storage attestation PoS finality proof validator set hash is not 32 bytes of hex: {:?}",
+                            "attestation quorum PoS finality proof validator set hash is not 32 bytes of hex: {:?}",
                             validator_snapshot.set_hash
                         ))
                     })?;
@@ -2256,27 +2222,25 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 snapshot_set_hash.copy_from_slice(&decoded_set_hash);
                 if let Err(e) = validator_snapshot.validate_metadata() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation PoS validator snapshot metadata invalid: {e}"
+                        "Attestation quorum PoS validator snapshot metadata invalid: {e}"
                     )));
                 }
                 if domain.validator_set_hash != [0u8; 32]
                     && snapshot_set_hash != domain.validator_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS validator snapshot does not match registered domain set".into(),
+                        "Attestation quorum PoS validator snapshot does not match registered domain set".into(),
                     ));
                 }
                 if commitment.validator_set_hash != [0u8; 32]
                     && commitment.validator_set_hash != snapshot_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation PoS commitment validator set does not match finality proof".into(),
+                        "Attestation quorum PoS commitment validator set does not match finality proof".into(),
                     ));
                 }
                 cert.verify(validator_snapshot).map_err(|e| {
-                    FinalityError(format!(
-                        "Invalid storage attestation PoS finality cert: {e}"
-                    ))
+                    FinalityError(format!("Invalid attestation quorum PoS finality cert: {e}"))
                 })?;
                 Ok(FinalityStatus::Finalized)
             }
@@ -2288,47 +2252,47 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
             } => {
                 if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT BLS12-381 scheme is retired by registry".into(),
+                        "Attestation quorum BFT BLS12-381 scheme is retired by registry".into(),
                     ));
                 }
                 // Real BFT verification - same checks as
                 // BftFinalityAdapter (lines 665-730). Previously this branch only
                 // Checked agg_sig_bls.is_empty and height/hash match.
                 if let Some(rejected) =
-                    reject_unregistered_set_for_bridge(domain, "Storage attestation BFT")
+                    reject_unregistered_set_for_bridge(domain, "Attestation quorum BFT")
                 {
                     return Ok(rejected);
                 }
                 if validator_snapshot.validators.is_empty() {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT validator set is empty".into(),
+                        "Attestation quorum BFT validator set is empty".into(),
                     ));
                 }
                 if *commit_hash != commitment.domain_block_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT commit hash does not match commitment".into(),
+                        "Attestation quorum BFT commit hash does not match commitment".into(),
                     ));
                 }
                 if cert.chain_id != domain.domain_chain_id {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation BFT cert chain id {} does not match domain {} chain id {}",
+                        "Attestation quorum BFT cert chain id {} does not match domain {} chain id {}",
                         cert.chain_id, domain.id, domain.domain_chain_id
                     )));
                 }
                 if cert.checkpoint_height != commitment.domain_height {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert height mismatch".into(),
+                        "Attestation quorum BFT cert height mismatch".into(),
                     ));
                 }
                 let commitment_hash = hex::encode(commitment.domain_block_hash);
                 if cert.checkpoint_hash != commitment_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert hash mismatch".into(),
+                        "Attestation quorum BFT cert hash mismatch".into(),
                     ));
                 }
                 if validator_snapshot.set_hash != cert.set_hash {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT cert set hash does not match validator snapshot"
+                        "Attestation quorum BFT cert set hash does not match validator snapshot"
                             .into(),
                     ));
                 } // A set hash that cannot be decoded is a refusal, not a step
@@ -2340,7 +2304,7 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                     .filter(|bytes| bytes.len() == 32)
                     .ok_or_else(|| {
                         FinalityError(format!(
-                            "storage attestation BFT finality proof validator set hash is not 32 bytes of hex: {:?}",
+                            "attestation quorum BFT finality proof validator set hash is not 32 bytes of hex: {:?}",
                             validator_snapshot.set_hash
                         ))
                     })?;
@@ -2348,32 +2312,30 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
                 snapshot_set_hash.copy_from_slice(&decoded_set_hash);
                 if let Err(e) = validator_snapshot.validate_metadata() {
                     return Ok(FinalityStatus::Rejected(format!(
-                        "Storage attestation BFT validator snapshot metadata invalid: {e}"
+                        "Attestation quorum BFT validator snapshot metadata invalid: {e}"
                     )));
                 }
                 if domain.validator_set_hash != [0u8; 32]
                     && snapshot_set_hash != domain.validator_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT validator snapshot does not match registered domain set".into(),
+                        "Attestation quorum BFT validator snapshot does not match registered domain set".into(),
                     ));
                 }
                 if commitment.validator_set_hash != [0u8; 32]
                     && commitment.validator_set_hash != snapshot_set_hash
                 {
                     return Ok(FinalityStatus::Rejected(
-                        "Storage attestation BFT commitment validator set does not match finality proof".into(),
+                        "Attestation quorum BFT commitment validator set does not match finality proof".into(),
                     ));
                 }
                 cert.verify(validator_snapshot).map_err(|e| {
-                    FinalityError(format!(
-                        "Invalid storage attestation BFT finality cert: {e}"
-                    ))
+                    FinalityError(format!("Invalid attestation quorum BFT finality cert: {e}"))
                 })?;
                 Ok(FinalityStatus::Finalized)
             }
             _ => Ok(FinalityStatus::Rejected(
-                "Unsupported or unverified storage attestation proof format".into(),
+                "Unsupported or unverified attestation quorum proof format".into(),
             )),
         }
     }
@@ -2387,8 +2349,8 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
 /// question is the same one every other attestation domain answers: did
 /// enough registered attesters sign *this* commitment.
 ///
-/// This exists as its own type rather than reusing
-/// [`StorageAttestationFinalityAdapter`] because of the name. Registration
+/// This exists as its own type rather than reusing a shared attestation
+/// adapter because of the name. Registration
 /// requires `finality_adapter == "ai-inference-threshold"`
 /// (`blockchain.rs`), and the runtime path re-checks the selected adapter's
 /// `adapter_name()` against that same field. Pointing the `AiInference` arm at
@@ -2404,7 +2366,6 @@ impl DomainFinalityAdapter for StorageAttestationFinalityAdapter {
 /// PoA                record=poa-authority-quorum   runtime=poa-authority-quorum   OK
 /// Bft                record=bft-quorum-commit      runtime=bft-quorum-commit      OK
 /// Zk                 record=zk-proof-verification  runtime=zk-proof-verification  OK
-/// StorageAttestation record=storage-attestation-v1 runtime=storage-attestation-v1 OK
 /// AiInference        record=ai-inference-threshold runtime=storage-attestation-v1 DISAGREES
 /// ```
 ///
@@ -2419,21 +2380,7 @@ impl DomainFinalityAdapter for AiInferenceFinalityAdapter {
     }
 
     fn observed_schemes(&self, proof: &FinalityProof) -> Vec<ObservedScheme> {
-        StorageAttestationFinalityAdapter.observed_schemes(proof)
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
+        AttestationQuorumFinality.observed_schemes(proof)
     }
 
     fn verify_finality_in(
@@ -2443,7 +2390,7 @@ impl DomainFinalityAdapter for AiInferenceFinalityAdapter {
         commitment: &DomainCommitment,
         proof: &FinalityProof,
     ) -> Result<FinalityStatus, FinalityError> {
-        StorageAttestationFinalityAdapter.verify_finality_in(registry, domain, commitment, proof)
+        AttestationQuorumFinality.verify_finality_in(registry, domain, commitment, proof)
     }
 }
 
@@ -2665,8 +2612,8 @@ pub fn pospace_commit_signing_message(
     msg
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest a post-quantum DAG authority signs.
-/// WIRING: domain producer signing surface paired with `verify_dag_pq_anchor_finality`.
+/// The (`Ed25519 + ML-DSA-87`) digest a post-quantum DAG authority signs.
+/// WIRING: domain producer signing surface paired with `verify_dag_paired_quorum_finality`.
 #[must_use]
 pub fn dag_pq_commit_digest(
     chain_id: u64,
@@ -2687,7 +2634,7 @@ pub fn dag_pq_commit_digest(
     crate::core::hash::hash_fields_bytes(&[b"BDLM_DAG_PQ_COMMIT_V1", &body])
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest a post-quantum `PoH` authority signs.
+/// The (`Ed25519 + ML-DSA-87`) digest a post-quantum `PoH` authority signs.
 /// WIRING: domain producer signing surface paired with `verify_poh_pq_ladder_finality`.
 #[must_use]
 pub fn poh_pq_commit_digest(
@@ -2701,7 +2648,7 @@ pub fn poh_pq_commit_digest(
     crate::core::hash::hash_fields_bytes(&[b"BDLM_POH_PQ_COMMIT_V1", &first_tick, &body])
 }
 
-/// Composite (`Ed25519 + ML-DSA-65`) digest signed by both the plot owner and
+/// The (`Ed25519 + ML-DSA-87`) digest signed by both the plot owner and
 /// the authority quorum in [`FinalityProof::PospacePq`], binding `prover` so a
 /// valid plot response cannot be transplanted across authority identities.
 /// WIRING: domain producer signing surface paired with `verify_pospace_pq_quality_finality`.
@@ -2720,7 +2667,7 @@ pub fn pospace_pq_commit_digest(
 }
 
 /// Post-quantum agreement half for `DagPq`, `PohPq`, and `PospacePq`: distinct
-/// validator-suite (`Ed25519 + ML-DSA-65`) authorities matching the domain's
+/// (`Ed25519 + ML-DSA-87`) authorities matching the domain's
 /// registered [`poa_pq_authority_set_hash`], verified against `registry`.
 fn dag_family_pq_quorum(
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
@@ -2733,24 +2680,24 @@ fn dag_family_pq_quorum(
 ) -> Result<FinalityStatus, FinalityError> {
     if domain.validator_set_hash == [0u8; 32] {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} domain {} has no registered composite authority set hash",
+            "{label} domain {} has no registered authority set hash",
             domain.id
         )));
     }
     if authorities.is_empty() {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set is empty"
+            "{label} authority set is empty"
         )));
     }
     if authorities.len() > DAG_FAMILY_MAX_AUTHORITIES {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set declares {} members, maximum is {DAG_FAMILY_MAX_AUTHORITIES}",
+            "{label} authority set declares {} members, maximum is {DAG_FAMILY_MAX_AUTHORITIES}",
             authorities.len()
         )));
     }
     if signatures.is_empty() {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite signature list is empty"
+            "{label} authority signature list is empty"
         )));
     }
     let mut keys: std::collections::BTreeMap<crate::core::address::Address, &[u8]> =
@@ -2761,19 +2708,19 @@ fn dag_family_pq_quorum(
             .is_some()
         {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite authority set repeats a member"
+                "{label} authority set repeats a member"
             )));
         }
     }
     let set_hash = poa_pq_authority_set_hash(domain, authorities)?;
     if set_hash != domain.validator_set_hash {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} composite authority set does not match registered domain validator_set_hash"
+            "{label} authority set does not match registered domain validator_set_hash"
         )));
     }
     if commitment.validator_set_hash != [0u8; 32] && commitment.validator_set_hash != set_hash {
         return Ok(FinalityStatus::Rejected(format!(
-            "{label} commitment validator_set_hash disagrees with composite authority set"
+            "{label} commitment validator_set_hash disagrees with authority set"
         )));
     }
     let mut valid_signers: std::collections::BTreeSet<crate::core::address::Address> =
@@ -2781,15 +2728,15 @@ fn dag_family_pq_quorum(
     for sig in signatures {
         let Some(public_key) = keys.get(&sig.authority) else {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite signature from a non-authority"
+                "{label} authority signature from a non-authority"
             )));
         };
         if !valid_signers.insert(sig.authority) {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} duplicate composite authority signature"
+                "{label} duplicate authority signature"
             )));
         }
-        if let Err(err) = crate::consensus::block_signature::verify_poa(
+        if let Err(err) = crate::consensus::authority_signature::verify_poa(
             registry,
             sig.authority.as_bytes(),
             public_key,
@@ -2797,7 +2744,7 @@ fn dag_family_pq_quorum(
             &sig.signature,
         ) {
             return Ok(FinalityStatus::Rejected(format!(
-                "{label} composite signature verification failed: {err:?}"
+                "{label} authority signature verification failed: {err:?}"
             )));
         }
     }
@@ -2952,7 +2899,7 @@ fn verify_dag_anchor_finality_in(
     dag_family_quorum(registry, domain, authorities, signatures, &msg, "DAG")
 }
 
-fn verify_dag_pq_anchor_finality(
+fn verify_dag_paired_quorum_finality(
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
     domain: &ConsensusDomain,
     commitment: &DomainCommitment,
@@ -3268,7 +3215,7 @@ fn verify_pospace_pq_quality_finality(
     }
     let Some(prover_entry) = authorities.iter().find(|entry| entry.authority == *prover) else {
         return Ok(FinalityStatus::Rejected(
-            "PoSpace PQ prover is not a member of the declared composite authority set".into(),
+            "PoSpace PQ prover is not a member of the declared authority set".into(),
         ));
     };
     let digest = pospace_pq_commit_digest(
@@ -3279,7 +3226,7 @@ fn verify_pospace_pq_quality_finality(
         *quality_bits,
         commitment,
     );
-    if let Err(err) = crate::consensus::block_signature::verify_poa(
+    if let Err(err) = crate::consensus::authority_signature::verify_poa(
         registry,
         prover.as_bytes(),
         &prover_entry.public_key,
@@ -3287,7 +3234,7 @@ fn verify_pospace_pq_quality_finality(
         prover_signature,
     ) {
         return Ok(FinalityStatus::Rejected(format!(
-            "PoSpace PQ prover composite signature failed: {err:?}"
+            "PoSpace PQ prover authority signature failed: {err:?}"
         )));
     }
     dag_family_pq_quorum(
@@ -3319,24 +3266,10 @@ impl DomainFinalityAdapter for DagFinalityAdapter {
             }
             FinalityProof::DagPq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => BftFinalityAdapter::default().observed_schemes(proof),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -3361,7 +3294,7 @@ impl DomainFinalityAdapter for DagFinalityAdapter {
                 verify_dag_anchor_finality_in(registry, domain, commitment, proof)
             }
             FinalityProof::DagPq { .. } => {
-                verify_dag_pq_anchor_finality(registry, domain, commitment, proof)
+                verify_dag_paired_quorum_finality(registry, domain, commitment, proof)
             }
             _ => Err(FinalityError("Expected DAG quorum finality proof".into())),
         }
@@ -3392,24 +3325,10 @@ impl DomainFinalityAdapter for PohFinalityAdapter {
             }
             FinalityProof::PohPq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -3505,24 +3424,10 @@ impl DomainFinalityAdapter for PospaceFinalityAdapter {
             }
             FinalityProof::PospacePq { .. } => vec![
                 ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ED25519),
-                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(crate::crypto::scheme::SchemeId::ML_DSA_87),
             ],
             _ => Vec::new(),
         }
-    }
-
-    fn verify_finality(
-        &self,
-        domain: &ConsensusDomain,
-        commitment: &DomainCommitment,
-        proof: &FinalityProof,
-    ) -> Result<FinalityStatus, FinalityError> {
-        self.verify_finality_in(
-            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            domain,
-            commitment,
-            proof,
-        )
     }
 
     fn verify_finality_in(
@@ -3611,6 +3516,9 @@ mod tests {
             sequence: 0,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 
@@ -4208,6 +4116,7 @@ mod tests {
                 timestamp_ms: 100,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         commitment.domain_block_hash = target_hash;
@@ -4223,6 +4132,7 @@ mod tests {
                 timestamp_ms: 101,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
         let (tip, _) = mine_header(
@@ -4236,6 +4146,7 @@ mod tests {
                 timestamp_ms: 102,
                 nonce: 0,
                 difficulty_bits: 4,
+                hub_echo: None,
             },
         );
 
@@ -4642,7 +4553,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: Vec::new(),
+                lane_key: Vec::new(),
             }];
             snapshot.set_hash = unparsable.to_string();
             let cert = FinalityCert {
@@ -4749,7 +4660,7 @@ mod tests {
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         }];
         let cert = FinalityCert {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -4862,7 +4773,7 @@ mod tests {
                 stake: 100,
                 bls_public_key: vec![i as u8 + 1; 96],
                 pop_signature: Vec::new(),
-                pq_public_key: if *has_pq { vec![9u8; 8] } else { Vec::new() },
+                lane_key: if *has_pq { vec![9u8; 8] } else { Vec::new() },
             })
             .collect();
         ValidatorSetSnapshot::new(0, validators)
@@ -4881,14 +4792,14 @@ mod tests {
         }
     }
 
-    /// the native `PoS` and BFT adapters name BLS12-381 and ML-DSA-65.
-    /// ML-DSA-65 is named only when every signer's entry binds a PQ key; a
+    /// the native `PoS` and BFT adapters name BLS12-381 and BPQS L5.
+    /// BPQS L5 is named only when every signer's entry binds a lane A key; a
     /// signer without one leaves BLS as the only fact.
     #[test]
-    fn native_certificates_report_bls_and_ml_dsa_65() {
+    fn native_certificates_report_bls_and_bpqs_l5() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
         let bls = ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG);
-        let ml_dsa = ObservedScheme::Scheme(SchemeId::ML_DSA_65);
+        let lane = ObservedScheme::Scheme(SchemeId::BPQS2_L5);
 
         let bound = snapshot_with_pq_keys(&[true, true, true]);
         let cert = cert_with_bitmap(&bound, vec![0b0000_0111]);
@@ -4905,7 +4816,7 @@ mod tests {
         let mut facts = CryptoFacts::new();
         PoSFinalityAdapter.observe_finalized(&FinalityStatus::Finalized, &pos, &mut facts);
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
         assert_eq!(facts.quantum_class(), Some(QuantumClass::Classical));
 
         let mut facts = CryptoFacts::new();
@@ -4915,7 +4826,7 @@ mod tests {
             &mut facts,
         );
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
 
         let mut facts = CryptoFacts::new();
         PoSFinalityAdapter.observe_finalized(&FinalityStatus::Finalized, &bft, &mut facts);
@@ -4934,7 +4845,7 @@ mod tests {
             &mut facts,
         );
         assert_eq!(facts.count(bls), 1);
-        assert_eq!(facts.count(ml_dsa), 0);
+        assert_eq!(facts.count(lane), 0);
 
         // A validator outside the bitmap does not count against the binding.
         let cert = cert_with_bitmap(&partial, vec![0b0000_0101]);
@@ -4947,7 +4858,7 @@ mod tests {
             },
             &mut facts,
         );
-        assert_eq!(facts.count(ml_dsa), 1);
+        assert_eq!(facts.count(lane), 1);
     }
 
     /// A refused or pending proof reports nothing: a fact is a check that
@@ -4963,7 +4874,8 @@ mod tests {
         cert.checkpoint_height = 9;
         let mut facts = CryptoFacts::new();
         let status = PoSFinalityAdapter
-            .verify_finality_observed(
+            .verify_finality_observed_in(
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
                 &domain,
                 &commitment,
                 &FinalityProof::PoS {
@@ -5015,30 +4927,28 @@ mod tests {
         );
     }
 
-    /// The two certificate branches of the storage-attestation adapter carry
+    /// The two certificate branches of the attestation-quorum check carry
     /// The same silent fall-through as
     /// `pos_finality_refuses_a_set_hash_it_cannot_decode`: the checks that bind
     /// The proof's validator set to the registered one sit inside a
     /// `hex::decode(..).len() == 32` guard with no else, and the string arrives
     /// Inside the proof.
     #[test]
-    fn storage_attestation_refuses_a_set_hash_it_cannot_decode() {
+    fn attestation_quorum_refuses_a_set_hash_it_cannot_decode() {
         use crate::chain::finality::ValidatorEntry;
         use crate::crypto::primitives::KeyPair;
 
-        let adapter = StorageAttestationFinalityAdapter;
+        let adapter = AiInferenceFinalityAdapter;
         // Bridge off, for the same reason as the PoS twin above.
         let mut domain = default_domain(
             5,
-            ConsensusKind::StorageAttestation(crate::domain::StorageDomainParams::default()),
+            ConsensusKind::AiInference,
             45262,
-            crate::domain::types::STORAGE_ATTESTATION_ADAPTER,
+            crate::domain::types::AI_INFERENCE_ADAPTER,
             0,
         );
         domain.bridge_enabled = false;
-        let mut commitment = commitment(ConsensusKind::StorageAttestation(
-            crate::domain::StorageDomainParams::default(),
-        ));
+        let mut commitment = commitment(ConsensusKind::AiInference);
         commitment.domain_id = 5;
 
         let kp = KeyPair::generate().unwrap();
@@ -5049,7 +4959,7 @@ mod tests {
                 stake: 1,
                 bls_public_key: vec![],
                 pop_signature: vec![],
-                pq_public_key: vec![],
+                lane_key: vec![],
             }],
         );
         // Not hex, so not 32 bytes of it: the old guard skipped every binding
@@ -5075,10 +4985,10 @@ mod tests {
                     validator_snapshot: snapshot.clone(),
                 },
             )
-            .expect_err("storage attestation PoS must not fall through an undecodable set hash");
+            .expect_err("attestation quorum PoS must not fall through an undecodable set hash");
         assert!(
             err.0.contains("set hash"),
-            "storage attestation PoS branch fell through to: {}",
+            "attestation quorum PoS branch fell through to: {}",
             err.0
         );
 
@@ -5093,34 +5003,26 @@ mod tests {
                     validator_snapshot: snapshot,
                 },
             )
-            .expect_err("storage attestation BFT must not fall through an undecodable set hash");
+            .expect_err("attestation quorum BFT must not fall through an undecodable set hash");
         assert!(
             err.0.contains("set hash"),
-            "storage attestation BFT branch fell through to: {}",
+            "attestation quorum BFT branch fell through to: {}",
             err.0
         );
     }
 
     #[test]
-    fn test_storage_attestation_finality_enforces_cryptographic_signatures_and_quorum() {
+    fn attestation_quorum_finality_enforces_cryptographic_signatures_and_quorum() {
         use crate::crypto::primitives::KeyPair;
-        let adapter = StorageAttestationFinalityAdapter;
+        let adapter = AiInferenceFinalityAdapter;
         let mut domain = default_domain(
             5,
-            crate::domain::ConsensusKind::StorageAttestation(crate::domain::StorageDomainParams {
-                min_operator_bond: 100,
-                require_merkle_proof: false,
-                chunk_size: 1024,
-                challenge_interval: 10,
-                ..Default::default()
-            }),
+            crate::domain::ConsensusKind::AiInference,
             45262,
-            crate::domain::types::STORAGE_ATTESTATION_ADAPTER,
+            crate::domain::types::AI_INFERENCE_ADAPTER,
             0,
         );
-        let mut commitment = commitment(crate::domain::ConsensusKind::StorageAttestation(
-            crate::domain::StorageDomainParams::default(),
-        ));
+        let mut commitment = commitment(crate::domain::ConsensusKind::AiInference);
         commitment.domain_id = 5;
 
         assert!(matches!(
@@ -5166,24 +5068,25 @@ mod tests {
         );
     }
 
-    /// Three validators with ML-DSA-65 keys, a certificate whose bitmap names
-    /// the first two, and a QC with their signatures over the same checkpoint.
+    /// Three validators with lane keys, a certificate whose bitmap names the
+    /// first two, and their signers.
     fn pq_quorum_fixture() -> (
         FinalityCert,
         ValidatorSetSnapshot,
-        Vec<crate::crypto::primitives::PqKeyPair>,
+        Vec<crate::consensus::ldf::sig::LaneSigner>,
     ) {
         use crate::chain::finality::ValidatorEntry;
         let mut validators = Vec::new();
         let mut keys = Vec::new();
         for i in 0..3u8 {
-            let key = crate::crypto::primitives::PqKeyPair::generate();
+            let key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([i + 1; 32], 10)
+                .expect("a test lane key");
             validators.push(ValidatorEntry {
                 address: crate::core::address::Address::from([i + 1; 32]),
                 stake: 1_000,
                 bls_public_key: Vec::new(),
                 pop_signature: Vec::new(),
-                pq_public_key: key.public_key_bytes().to_vec(),
+                lane_key: key.key().to_bytes(),
             });
             keys.push(key);
         }
@@ -5201,58 +5104,51 @@ mod tests {
         (cert, snapshot, keys)
     }
 
-    fn qc_signed_by(
+    fn lanes_signed_by(
         cert: &FinalityCert,
         snapshot: &ValidatorSetSnapshot,
-        keys: &[crate::crypto::primitives::PqKeyPair],
+        keys: &mut [crate::consensus::ldf::sig::LaneSigner],
         signers: &[usize],
-    ) -> crate::consensus::qc::QcBlob {
-        let entries = signers
+    ) -> Vec<crate::consensus::ldf::certificate::LaneAttestation> {
+        let message = domain_lane_message(cert);
+        signers
             .iter()
-            .map(|&i| {
-                crate::consensus::qc::sign_attestation(
-                    &keys[i],
-                    cert.epoch,
-                    cert.checkpoint_height,
-                    &cert.checkpoint_hash,
-                    u32::try_from(i).expect("small index"),
-                    snapshot.validators[i].address.to_string(),
-                )
-                .expect("signs")
+            .map(|&i| crate::consensus::ldf::certificate::LaneAttestation {
+                member: snapshot.validators[i].address.0,
+                signature: keys[i]
+                    .sign(cert.checkpoint_height, &message)
+                    .expect("signs"),
             })
-            .collect();
-        crate::consensus::qc::QcBlob::new(
-            cert.epoch,
-            cert.checkpoint_height,
-            cert.checkpoint_hash.clone(),
-            entries,
-        )
+            .collect()
     }
 
     #[test]
-    fn a_qc_of_every_bls_signer_completes_the_pq_quorum() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0, 1]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert_eq!(verify_pq_quorum(&registry, &cert, &snapshot, &qc), Ok(()));
+    fn lane_signatures_of_every_bls_signer_complete_the_quorum() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
+        assert_eq!(verify_lane_quorum(&cert, &snapshot, &lanes), Ok(()));
+        let mut twice = lanes.clone();
+        twice.push(lanes[0].clone());
+        assert!(verify_lane_quorum(&cert, &snapshot, &twice).is_err());
     }
 
     #[test]
-    fn a_qc_missing_a_bls_signer_is_refused() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert!(verify_pq_quorum(&registry, &cert, &snapshot, &qc).is_err());
+    fn lane_signatures_missing_a_bls_signer_are_refused() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 2]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
     }
 
     #[test]
-    fn a_qc_over_another_checkpoint_is_refused() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
+    fn lane_signatures_over_another_checkpoint_are_refused() {
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
         let mut other = cert.clone();
-        other.checkpoint_height += 10;
-        let qc = qc_signed_by(&other, &snapshot, &keys, &[0, 1]);
-        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
-        assert!(verify_pq_quorum(&registry, &cert, &snapshot, &qc).is_err());
+        other.checkpoint_hash = hex::encode([8u8; 32]);
+        let lanes = lanes_signed_by(&other, &snapshot, &mut keys, &[0, 1]);
+        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
     }
 
     /// A zero quorum denominator is a configuration error, and it used to
@@ -5279,8 +5175,8 @@ mod tests {
 
     #[test]
     fn only_the_bls_only_quorum_variants_are_classical_only() {
-        let (cert, snapshot, keys) = pq_quorum_fixture();
-        let qc = qc_signed_by(&cert, &snapshot, &keys, &[0, 1]);
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
         assert!(FinalityProof::PoS {
             cert: cert.clone(),
             validator_snapshot: snapshot.clone(),
@@ -5289,7 +5185,7 @@ mod tests {
         assert!(!FinalityProof::PoSPq {
             cert,
             validator_snapshot: snapshot,
-            qc,
+            lanes,
         }
         .is_classical_only_quorum());
     }
@@ -5319,6 +5215,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         };
         let raw_proof = FinalityProof::Raw(vec![0xAA; 64]);
         let dag_status = DagFinalityAdapter
@@ -6049,7 +5948,7 @@ mod tests {
             stake: 1,
             bls_public_key: Vec::new(),
             pop_signature: Vec::new(),
-            pq_public_key: Vec::new(),
+            lane_key: Vec::new(),
         }];
         // The certificate was signed under a foreign chain id: the BFT
         // delegation must refuse it before any quorum math.
@@ -6228,21 +6127,17 @@ mod tests {
 
     #[test]
     fn dag_poh_pospace_and_attestation_pq_proofs_finalize_observe_ml_dsa_and_refuse_tampering() {
-        use crate::consensus::block_signature::sign_poa;
-        use crate::crypto::composite::CompositeKeypair;
-        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry, SuiteId};
+        use crate::consensus::authority_signature::sign_poa;
+        use crate::crypto::authority::AuthorityKeypair;
+        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 
         let make_pq_set = |domain: &mut ConsensusDomain, seeds: &[[u8; 32]; 4]| {
             let mut kps = Vec::with_capacity(4);
             let mut auths = Vec::with_capacity(4);
             for (idx, ed_seed) in seeds.iter().enumerate() {
-                let kp = CompositeKeypair::from_seeds(
-                    SuiteId::VALIDATOR,
-                    &[(idx as u8) + 0x41; 32],
-                    ed_seed,
-                )
-                .expect("validator composite keypair");
-                let pub_key = kp.public_key().expect("composite pubkey");
+                let kp = AuthorityKeypair::from_seeds(&[(idx as u8) + 0x41; 32], ed_seed)
+                    .expect("validator authority keypair");
+                let pub_key = kp.public_key();
                 let pub_enc = pub_key.encode();
                 let addr = crate::core::address::Address::from(pub_key.ed);
                 auths.push(PoAAuthorityKey {
@@ -6254,7 +6149,7 @@ mod tests {
             domain.validator_set_hash = poa_pq_authority_set_hash(domain, &auths).expect("pq hash");
             (kps, auths)
         };
-        let sign_quorum = |kps: &[CompositeKeypair], auths: &[PoAAuthorityKey], digest: &Hash32| {
+        let sign_quorum = |kps: &[AuthorityKeypair], auths: &[PoAAuthorityKey], digest: &Hash32| {
             [0usize, 1, 2]
                 .into_iter()
                 .map(|i| PoAAuthoritySignature {
@@ -6306,10 +6201,10 @@ mod tests {
             DagFinalityAdapter.observed_schemes(&dag_proof),
             vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ]
         );
-        // Flip one byte in the ML-DSA-65 half of signature 0 -> Rejected.
+        // Flip one byte in the ML-DSA-87 half of signature 0 -> Rejected.
         let mut bad_dag = dag_proof.clone();
         if let FinalityProof::DagPq { signatures, .. } = &mut bad_dag {
             let last = signatures[0].signature.len() - 1;
@@ -6418,7 +6313,7 @@ mod tests {
             FinalityStatus::Finalized
         );
 
-        // 4. StorageAttestation & AiInference accept composite PoAPq for mainnet finality.
+        // 4. AiInference accepts PoAPq for mainnet finality.
         let mut ai_domain = default_domain(
             34,
             ConsensusKind::AiInference,
@@ -6450,7 +6345,7 @@ mod tests {
             AiInferenceFinalityAdapter.observed_schemes(&ai_proof),
             vec![
                 ObservedScheme::Scheme(SchemeId::ED25519),
-                ObservedScheme::Scheme(SchemeId::ML_DSA_65),
+                ObservedScheme::Scheme(SchemeId::ML_DSA_87),
             ]
         );
     }
@@ -6478,6 +6373,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 
@@ -6555,6 +6453,9 @@ mod tests {
             sequence: 1,
             producer: None,
             state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
         }
     }
 

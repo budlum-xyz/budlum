@@ -44,11 +44,11 @@ impl std::fmt::Display for RoleId {
             roles::VERIFIER => write!(f, "master_verifier"),
             roles::RELAYER => write!(f, "relayer"),
             roles::PROVER => write!(f, "prover"),
-            roles::STORAGE_OPERATOR => write!(f, "storage_operator"),
             roles::AI_VERIFIER => write!(f, "ai_verifier"),
             roles::ATTESTER => write!(f, "attester"),
             roles::AI_OPERATOR => write!(f, "ai_operator"),
             roles::CONTENT_VALIDATOR => write!(f, "content_validator"),
+            roles::WORK_VALIDATOR => write!(f, "work_validator"),
             Self(id) => write!(f, "role#{id}"),
         }
     }
@@ -57,7 +57,7 @@ impl std::fmt::Display for RoleId {
 /// Well-known protocol-level roles. These are *conveniences*, not an exhaustive
 /// List - the registry never checks membership against this set.
 ///
-/// Unified stake-based registry for v1 - master verifiers (`DeEd`),
+/// Unified stake-based registry for v1 - master verifiers (education domain),
 /// `SocialFi` content validator, relayer, supply-chain attester all share the
 /// Same primitive. `RoleIds` 1-8 are pinned from budzero/verifier-registry crate
 /// For consistency; 9 is new for `SocialFi` content validator.
@@ -68,7 +68,7 @@ pub mod roles {
     pub const VALIDATOR: RoleId = RoleId(1);
     /// Settlement / proof verifier (generic).
     pub const VERIFIER: RoleId = RoleId(2);
-    /// `DeEd` master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
     /// Distinct semantic label matrix. Preserves `AI_OPERATOR`=8.
     pub const MASTER_VERIFIER: RoleId = RoleId(2);
     /// Cross-domain message relayer (permissionless).
@@ -77,24 +77,13 @@ pub mod roles {
     /// Submission is fully permissionless (STARK proofs are self-verifying);
     /// Registering as a PROVER is only required to be eligible for rewards.
     pub const PROVER: RoleId = RoleId(4);
-    /// B.U.D. storage operator.
+    /// Role ids that no longer name a role and are never issued again.
     ///
-    /// Registration is OPTIONAL - opening a `StorageDeal` is itself
-    /// Permissionless (the deal's `operator_bond` is the only gate on
-    /// `open_deal`). Registering as
-    /// `STORAGE_OPERATOR` is only required to be eligible for the
-    /// Per-deal reward stream.
-    ///
-    /// **Note:** `bud_storageActiveOperators`
-    /// RPC is now implemented (`src/rpc/api.rs` + `server.rs`) - queries active
-    /// `PermissionlessRegistry` members for `RoleId(5)`. Previously it was ghost
-    /// Docs only.
-    ///
-    /// Like every other role, it is permissionless: any account can
-    /// Register by staking the `min_stake` floor from
-    /// `PermissionlessRegistry::params`. No whitelist, no admin gate
-    /// (see README, "Permissionless" section).
-    pub const STORAGE_OPERATOR: RoleId = RoleId(5);
+    /// `5` was the B.U.D. storage operator. B.U.D. content is held by Full
+    /// validators drawn from the custody directory, so there is no separate
+    /// role to bond. The id stays spent: a bond recorded under it before the
+    /// removal can still be withdrawn, and no new role can ever read it.
+    pub const RETIRED: &[RoleId] = &[RoleId(5)];
 
     /// AI Inference Verifier.
     ///
@@ -116,6 +105,14 @@ pub mod roles {
     /// `SocialFi` content validator - validates D-Web content authenticity
     /// For `SocialFi` NFT registry. New (`RoleId` 9).
     pub const CONTENT_VALIDATOR: RoleId = RoleId(9);
+
+    /// This constant is exposed for the `Display` impl of `RoleId` in this file and for its tests.
+    ///
+    /// Work-lane validator: a member of lane B, the second local lane of
+    /// LDF finality (`crate::consensus::ldf`). It bonds its own collateral,
+    /// signs block locks and LDF certificates with LMS over SHA-256, and may
+    /// not also sit in lane A (the stake lane). New (`RoleId` 10).
+    pub const WORK_VALIDATOR: RoleId = RoleId(10);
 }
 
 #[cfg(test)]
@@ -135,7 +132,6 @@ mod tests {
         assert_eq!(format!("{}", roles::MASTER_VERIFIER), "master_verifier");
         assert_eq!(format!("{}", roles::RELAYER), "relayer");
         assert_eq!(format!("{}", roles::PROVER), "prover");
-        assert_eq!(format!("{}", roles::STORAGE_OPERATOR), "storage_operator");
         assert_eq!(format!("{}", roles::AI_VERIFIER), "ai_verifier");
         assert_eq!(format!("{}", roles::ATTESTER), "attester");
         assert_eq!(format!("{}", roles::AI_OPERATOR), "ai_operator");
@@ -143,8 +139,9 @@ mod tests {
     }
 
     #[test]
-    fn storage_operator_role_id_value_is_5() {
-        assert_eq!(roles::STORAGE_OPERATOR.value(), 5);
+    fn role_id_5_is_retired_and_has_no_name() {
+        assert!(roles::RETIRED.contains(&RoleId(5)));
+        assert_eq!(format!("{}", RoleId(5)), "role#5");
     }
 
     #[test]
@@ -171,6 +168,12 @@ mod tests {
     #[test]
     fn content_validator_role_id_value_is_9() {
         assert_eq!(roles::CONTENT_VALIDATOR.value(), 9);
+    }
+
+    #[test]
+    fn work_validator_role_id_value_is_10() {
+        assert_eq!(roles::WORK_VALIDATOR.value(), 10);
+        assert_eq!(format!("{}", roles::WORK_VALIDATOR), "work_validator");
     }
 
     #[test]

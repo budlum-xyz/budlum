@@ -13,8 +13,6 @@ use crate::bns_proof::{self, BnsInclusionProof, ResolvedName};
 use crate::content_id::ContentId;
 use crate::ens::{self, ContentHash};
 use crate::evidence::{Claim, Evidence, Strength};
-#[cfg(test)]
-use crate::fetch::BudManifest;
 use crate::fetch::{self, Fetched, Target, Transport};
 use crate::name_rule;
 use crate::query::{self, Query};
@@ -197,6 +195,13 @@ fn plan<R: NameResolver>(resolver: &R, raw: &str) -> Result<Plan, String> {
 /// looked for.
 fn plan_bud<R: NameResolver>(resolver: &R, raw: &str, name: &str) -> Result<Plan, String> {
     let (record, proof) = resolver.resolve_bud(name)?;
+    if record.name != name {
+        return Ok(Plan::stop(refusal(
+            raw,
+            "bns-resolution",
+            "the resolver returned a record for a different .bud name than requested",
+        )));
+    }
     let mut evidence = bns_proof::evaluate(
         &record,
         &proof,
@@ -212,13 +217,32 @@ fn plan_bud<R: NameResolver>(resolver: &R, raw: &str, name: &str) -> Result<Plan
         }));
     }
     let id = if let Some(cid) = record.content_id {
+        if matches!(proof, BnsInclusionProof::PerName { .. }) {
+            if record.content_binding.is_none() {
+                return Ok(Plan::stop(refusal(
+                    raw,
+                    "bns-content-binding",
+                    "the per-name leaf commits to no content_binding, so the returned \
+                     content_id contradicts on-chain state",
+                )));
+            }
+            // `BDLM_BNS_LEAF_V1` commits to `content_binding`, not `content_id`
+            // directly. Until the binding preimage is opened against `cid`, the
+            // fetched target is an RPC claim rather than a proven commitment.
+            evidence.push(Claim::new(
+                "bns-content-binding",
+                Strength::RpcClaimOnly,
+                "per-name leaf commits to content_binding; content_id was not opened \
+                 against that binding",
+            ));
+        }
         cid
     } else if let Some(sr) = record.storage_root {
         evidence.push(Claim::new(
             "bns-storage-fallback",
             Strength::RpcClaimOnly,
             "content_id is absent; falling back to storage_root, which is not a verified \
-             content manifest commitment",
+             content commitment",
         ));
         ContentId(sr)
     } else {
@@ -344,7 +368,6 @@ mod tests {
 
     struct Table {
         bytes: HashMap<String, Vec<u8>>,
-        manifests: HashMap<String, BudManifest>,
     }
 
     impl Transport for Table {
@@ -359,13 +382,6 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("{key} not found"))
         }
-
-        fn fetch_bud_manifest(&self, id: &ContentId) -> Result<BudManifest, String> {
-            self.manifests
-                .get(&id.to_string())
-                .cloned()
-                .ok_or_else(|| format!("manifest {id} not found"))
-        }
     }
 
     fn table(pairs: &[(&str, &[u8])]) -> Table {
@@ -374,23 +390,18 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_vec()))
                 .collect(),
-            manifests: HashMap::new(),
         }
     }
 
-    /// The manifest id of an unsharded upload of `bytes`.
+    /// The public content id of `bytes`.
     fn bud_id(bytes: &[u8]) -> ContentId {
-        BudManifest::single_shard(bytes).manifest_id()
+        ContentId::of(bytes)
     }
 
-    /// A transport holding the manifest of `honest` and serving `served` under
-    /// its id.
+    /// A transport serving `served` under the content id of `honest`.
     fn bud_table(honest: &[u8], served: &[u8]) -> Table {
-        let manifest = BudManifest::single_shard(honest);
-        let key = manifest.manifest_id().to_string();
-        let mut t = table(&[(&key, served)]);
-        t.manifests.insert(key, manifest);
-        t
+        let key = bud_id(honest).to_string();
+        table(&[(&key, served)])
     }
 
     fn bud_resolver(bytes: &[u8], proven: bool) -> Resolver {
@@ -443,6 +454,18 @@ mod tests {
         assert!(page.is_renderable());
         assert_eq!(page.evidence.weakest(), Strength::Verified);
         assert!(page.address_bar().starts_with("ayaz.bud"));
+    }
+
+    #[test]
+    fn a_record_for_another_name_is_refused_even_with_a_valid_proof() {
+        // The resolver answers `ayaz.bud` with a proven record; asked for
+        // another name, that record must not be shown under it.
+        let bytes = b"<html>ayaz</html>";
+        let r = bud_resolver(bytes, true);
+        let t = bud_table(bytes, bytes);
+        let page = open(&r, &t, "other.bud").unwrap();
+        assert!(!page.is_renderable());
+        assert!(page.bytes.is_none());
     }
 
     #[test]

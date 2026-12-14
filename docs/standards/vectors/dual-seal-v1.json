@@ -1,0 +1,368 @@
+{
+  "accepted": [
+    {
+      "bitmap": "07",
+      "members": 3,
+      "name": "a_full_bitmap"
+    },
+    {
+      "indices": [
+        0,
+        2
+      ],
+      "members": 3,
+      "name": "increasing_lane_b_signers"
+    }
+  ],
+  "expected": {
+    "bls_message": "4255444c554d5f505245434f4d4d49545f5632424c535f5349475f424c53313233383147315f584d443a5348412d3235365f535357555f524f5f504f505fceb00000000000000a00000000000000800200000000000030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303562",
+    "empty_lane_root": "3e2314a574af5f086bd6a2b6481b42aa0e91239bf8bc410a3a0eb652fafd54a1",
+    "lane_a_key_digests": [
+      "e68ea01c192a991f0ae0f97003b8a61022807861974aedae77289ae6977cb434",
+      "0b2d3e5d27e1364694e0495194cc21f4a651e8e13e0b0a5f2ccddb13d310871d",
+      "1b61321c4664b47c378836784d3ba8b97af12d70147fdd07d6c27040e87e5503"
+    ],
+    "lane_a_root": "e79efcc345d3aff007832f279579cde504306c7edf0a1719f931aca9d93447a6",
+    "lane_b_key_digests": [
+      "071cb15a23202a274e342c622e4890476d27c4d6ee7bc7ed5e8d4240c7b835ae",
+      "b1b4aefbe66ef2655764a0be25d0d6620931612ba5e738a1d00804afcb4c91d0",
+      "6f0dfc70a4f88b646ac6d47d3dacb13312e5b094d286eeb955fb5c3f3668fa80"
+    ],
+    "lane_b_message": "42444c4d5f4c44465f4154544553545f5631b09ac1b1c3f1c49c854101418780c7e97cba25842b4bd5cb296cf1d915a47d616e",
+    "lane_b_root": "5096f45c0faab68d83d5f53f0791f1122b44e783b9cedf8ec21831cab65ebe73",
+    "next_lane_set_root": "52f552362b92d0d3f6478c684f6aabf9214927c5f749bd6d3f846e034a2453ca",
+    "subject_digest": "9ac1b1c3f1c49c854101418780c7e97cba25842b4bd5cb296cf1d915a47d616e"
+  },
+  "hash": "SHA-256 over fields, each prefixed by its u64 little-endian length; integers inside fields are little-endian",
+  "input": {
+    "epoch": 10,
+    "lane_a": [
+      {
+        "export_key": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "id": "00000000000000000000000000000000000000000000000000000000000000a1",
+        "key": {
+          "era_start": 0,
+          "root": "00000000000000000000000000000000000000000000000000000000000001a1",
+          "row": 0,
+          "window": 64
+        },
+        "weight": 40
+      },
+      {
+        "export_key": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "id": "00000000000000000000000000000000000000000000000000000000000000a2",
+        "key": {
+          "era_start": 0,
+          "root": "00000000000000000000000000000000000000000000000000000000000001a2",
+          "row": 0,
+          "window": 64
+        },
+        "weight": 35
+      },
+      {
+        "export_key": "",
+        "id": "00000000000000000000000000000000000000000000000000000000000000a3",
+        "key": {
+          "era_start": 2,
+          "root": "00000000000000000000000000000000000000000000000000000000000001a3",
+          "row": 0,
+          "window": 64
+        },
+        "weight": 25
+      }
+    ],
+    "lane_b": [
+      {
+        "id": "00000000000000000000000000000000000000000000000000000000000000b1",
+        "public_key": "0000000600000003b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        "weight": 10
+      },
+      {
+        "id": "00000000000000000000000000000000000000000000000000000000000000b2",
+        "public_key": "0000000600000003b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "weight": 10
+      },
+      {
+        "id": "00000000000000000000000000000000000000000000000000000000000000b3",
+        "public_key": "0000000600000003b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "weight": 10
+      }
+    ],
+    "seats_root": "0000000000000000000000000000000000000000000000000000000000005ea7",
+    "subject": {
+      "block_hash": "000000000000000000000000000000000000000000000000000000000000005b",
+      "chain_id": 45262,
+      "height": 640,
+      "lane_a_root": "e79efcc345d3aff007832f279579cde504306c7edf0a1719f931aca9d93447a6",
+      "lane_b_root": "5096f45c0faab68d83d5f53f0791f1122b44e783b9cedf8ec21831cab65ebe73",
+      "lock_hash": "000000000000000000000000000000000000000000000000000000000000005c",
+      "policy_id": 1,
+      "prev_certificate": "000000000000000000000000000000000000000000000000000000000000005e",
+      "state_root": "000000000000000000000000000000000000000000000000000000000000005d"
+    }
+  },
+  "negative": [
+    {
+      "a": "e79efcc345d3aff007832f279579cde504306c7edf0a1719f931aca9d93447a6",
+      "b": "9903e708709a54ec3b61bb0ee41a7bb49929bdbf3506b6fe1965fe3d0bf3e8d3",
+      "name": "a_new_member_moves_the_lane_a_root",
+      "why_rejected": "a proof naming a member the trusted root does not commit fails the set-root check"
+    },
+    {
+      "a": "5096f45c0faab68d83d5f53f0791f1122b44e783b9cedf8ec21831cab65ebe73",
+      "b": "c7b60ccb20c1479fb32c9a59d79b9b10a02f8617b7d4af527cf2ffd5f47e6991",
+      "name": "a_weight_change_moves_the_lane_b_root",
+      "why_rejected": "weights are committed: a lane cannot be re-weighted to manufacture a quorum"
+    },
+    {
+      "a": [
+        "9ac1b1c3f1c49c854101418780c7e97cba25842b4bd5cb296cf1d915a47d616e",
+        "4255444c554d5f505245434f4d4d49545f5632424c535f5349475f424c53313233383147315f584d443a5348412d3235365f535357555f524f5f504f505fceb00000000000000a00000000000000800200000000000030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303562"
+      ],
+      "b": [
+        "b8928a6c2b6b9661a58c4524262db961a3afa66e8250d39ec491c5b819495baa",
+        "4255444c554d5f505245434f4d4d49545f5632424c535f5349475f424c53313233383147315f584d443a5348412d3235365f535357555f524f5f504f505fcdb00000000000000a00000000000000800200000000000030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303562"
+      ],
+      "name": "the_chain_id_moves_both_seals",
+      "why_rejected": "a seal produced on one chain does not verify on another"
+    },
+    {
+      "a": "4255444c554d5f505245434f4d4d49545f5632424c535f5349475f424c53313233383147315f584d443a5348412d3235365f535357555f524f5f504f505fceb00000000000000a00000000000000800200000000000030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303562",
+      "b": "4255444c554d5f505245434f4d4d49545f5632424c535f5349475f424c53313233383147315f584d443a5348412d3235365f535357555f524f5f504f505fceb00000000000000b00000000000000800200000000000030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303562",
+      "name": "the_epoch_moves_only_the_bls_seal",
+      "why_rejected": "lane A signs per epoch; lane B signs the subject, which does not carry the epoch"
+    },
+    {
+      "expect": "refused",
+      "lane": "a",
+      "members": [
+        {
+          "export_key": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "id": "00000000000000000000000000000000000000000000000000000000000000a2",
+          "key": {
+            "era_start": 0,
+            "root": "00000000000000000000000000000000000000000000000000000000000001a2",
+            "row": 0,
+            "window": 64
+          },
+          "weight": 35
+        },
+        {
+          "export_key": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "id": "00000000000000000000000000000000000000000000000000000000000000a1",
+          "key": {
+            "era_start": 0,
+            "root": "00000000000000000000000000000000000000000000000000000000000001a1",
+            "row": 0,
+            "window": 64
+          },
+          "weight": 40
+        }
+      ],
+      "name": "unordered_lane_members_are_refused",
+      "why_rejected": "members are committed in strictly increasing id order"
+    },
+    {
+      "expect": "refused",
+      "lane": "a",
+      "members": [
+        {
+          "export_key": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "id": "00000000000000000000000000000000000000000000000000000000000000a1",
+          "key": {
+            "era_start": 0,
+            "root": "00000000000000000000000000000000000000000000000000000000000001a1",
+            "row": 0,
+            "window": 64
+          },
+          "weight": 40
+        }
+      ],
+      "name": "a_short_export_key_is_refused",
+      "why_rejected": "a lane A export key is a 96-byte compressed G2 point"
+    },
+    {
+      "expect": "refused",
+      "lane": "b",
+      "members": [
+        {
+          "id": "00000000000000000000000000000000000000000000000000000000000000b1",
+          "public_key": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+          "weight": 10
+        }
+      ],
+      "name": "a_short_lms_key_is_refused",
+      "why_rejected": "an RFC 8554 LMS public key is 56 bytes"
+    },
+    {
+      "bitmap": "0b",
+      "expect": "refused",
+      "members": 3,
+      "name": "a_bitmap_bit_past_the_last_member_is_refused",
+      "why_rejected": "a bit with no member behind it is not a signer"
+    },
+    {
+      "bitmap": "",
+      "expect": "refused",
+      "members": 3,
+      "name": "a_short_bitmap_is_refused",
+      "why_rejected": "one bit per lane A member"
+    },
+    {
+      "expect": "refused",
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "members": 3,
+      "name": "a_repeated_lane_b_signer_is_refused",
+      "why_rejected": "one member counts once: indices strictly increase"
+    },
+    {
+      "expect": "refused",
+      "indices": [
+        0,
+        3
+      ],
+      "members": 3,
+      "name": "an_out_of_range_lane_b_signer_is_refused",
+      "why_rejected": "an index names a committed member"
+    }
+  ],
+  "quorum": [
+    {
+      "expected": true,
+      "name": "lane_a_two_of_three_by_weight",
+      "signed": 75,
+      "total": 100
+    },
+    {
+      "expected": true,
+      "name": "lane_a_exactly_two_thirds",
+      "signed": 2,
+      "total": 3
+    },
+    {
+      "expected": false,
+      "name": "lane_b_one_short",
+      "signed": 19,
+      "total": 30
+    },
+    {
+      "expected": true,
+      "name": "lane_b_two_of_three",
+      "signed": 20,
+      "total": 30
+    },
+    {
+      "expected": false,
+      "name": "empty_lane",
+      "signed": 0,
+      "total": 0
+    }
+  ],
+  "solidity": {
+    "declarations": [
+      {
+        "canonical_signature": "rootAtHeight(uint64)",
+        "declaration": "function rootAtHeight(uint64 height) external view returns (bytes32);",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 20,
+        "selector": "0xe695796c"
+      },
+      {
+        "canonical_signature": "heightFinal(uint64)",
+        "declaration": "function heightFinal(uint64 height) external view returns (bool);",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 21,
+        "selector": "0xbafa9edb"
+      },
+      {
+        "canonical_signature": "latestFinalHeight()",
+        "declaration": "function latestFinalHeight() external view returns (uint64);",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 22,
+        "selector": "0x8931c55e"
+      },
+      {
+        "canonical_signature": "finalityModeAtHeight(uint64)",
+        "declaration": "function finalityModeAtHeight(uint64 height) external view returns (FinalityMode);",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 23,
+        "selector": "0xef30003e"
+      },
+      {
+        "canonical_signature": "submit(tuple(tuple(uint64,uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint32),tuple(bytes32,uint128,bytes32,bytes)[],tuple(bytes32,uint128,bytes)[],tuple(uint64,bytes,bytes[],bytes),tuple(uint32,bytes)[]))",
+        "declaration": "function submit(LdfProof calldata p) external {",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 168,
+        "selector": "0xd6b72d19"
+      },
+      {
+        "canonical_signature": "rotate(tuple(tuple(uint64,uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint32),tuple(bytes32,uint128,bytes32,bytes)[],tuple(bytes32,uint128,bytes)[],tuple(uint64,bytes,bytes[],bytes),tuple(uint32,bytes)[]),tuple(bytes[],tuple(bytes32,uint128,bytes32,bytes)[],tuple(bytes32,uint128,bytes)[],bytes32))",
+        "declaration": "function rotate(LdfProof calldata p, Rotation calldata r) external {",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 176,
+        "selector": "0x7b56744f"
+      },
+      {
+        "canonical_signature": "isFinalizedHeader(uint64,bytes32,bytes32)",
+        "declaration": "function isFinalizedHeader(uint64 height, bytes32 headerHash, bytes32 stateRootBody)",
+        "file": "contracts/external-domain/BudlumFinalityVerifier.sol",
+        "line": 196,
+        "selector": "0x5d8d5e77"
+      },
+      {
+        "canonical_signature": "isFinalizedHeader(uint64,bytes32,bytes32)",
+        "declaration": "function isFinalizedHeader(uint64 height, bytes32 headerHash, bytes32 stateRootBody) external view returns (bool);",
+        "file": "contracts/object-layer/BudlumFinalityVerifier.sol",
+        "line": 22,
+        "selector": "0x5d8d5e77"
+      },
+      {
+        "canonical_signature": "finalityModeAtHeight(uint64)",
+        "declaration": "function finalityModeAtHeight(uint64 height) external view returns (FinalityMode);",
+        "file": "contracts/object-layer/BudlumFinalityVerifier.sol",
+        "line": 23,
+        "selector": "0xef30003e"
+      },
+      {
+        "canonical_signature": "heightFinal(uint64)",
+        "declaration": "function heightFinal(uint64 height) external view returns (bool);",
+        "file": "contracts/object-layer/BudlumFinalityVerifier.sol",
+        "line": 27,
+        "selector": "0xbafa9edb"
+      },
+      {
+        "canonical_signature": "heightFinal(uint64)",
+        "declaration": "function heightFinal(uint64 height)",
+        "file": "contracts/object-layer/BudlumFinalityVerifier.sol",
+        "line": 87,
+        "selector": "0xbafa9edb"
+      },
+      {
+        "canonical_signature": "finalityModeAtHeight(uint64)",
+        "declaration": "function finalityModeAtHeight(uint64 height) external view override returns (FinalityMode) {",
+        "file": "contracts/object-layer/BudlumFinalityVerifier.sol",
+        "line": 96,
+        "selector": "0xef30003e"
+      }
+    ],
+    "declared_selector": {
+      "finalityModeAtHeight": "0xef30003e",
+      "heightFinal": "0xbafa9edb",
+      "isFinalizedHeader": "0x5d8d5e77",
+      "latestFinalHeight": "0x8931c55e",
+      "rootAtHeight": "0xe695796c",
+      "rotate": "0x7b56744f",
+      "submit": "0xd6b72d19"
+    },
+    "note": "selectors are derived from these declarations, not transcribed; a struct parameter appears in canonical form as the tuple of its member types, so reordering `LdfProof`'s fields changes `submit`'s selector and every caller's ABI",
+    "source_files": [
+      "contracts/external-domain/BudlumFinalityVerifier.sol",
+      "contracts/object-layer/BudlumFinalityVerifier.sol",
+      "contracts/lib/BudlumLaneSet.sol"
+    ]
+  }
+}
