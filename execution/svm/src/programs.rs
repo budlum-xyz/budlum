@@ -1,4 +1,4 @@
-//! Canonical SVM built-in program catalog (`Section 8.7.2` SVM row, `8.15`).
+//! Canonical SVM built-in program catalog.
 //!
 //! Supported built-ins:
 //! - System Program (`11111111111111111111111111111111`)
@@ -9,17 +9,17 @@
 //! - BPF Upgradeable Loader (`BPFLoaderUpgradeab1e11111111111111111111111`)
 //! - Budlum Universal Call (`SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")`)
 //!
-//! Explicitly refused (`Section 8.15`):
+//! Explicitly refused:
 //! - Solana Vote (`Vote111111111111111111111111111111111111111`)
 //! - Solana Stake (`Stake11111111111111111111111111111111111111`)
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Canonical `ee/svm/account` namespace (`Section 8.10` item 3).
+/// Canonical `ee/svm/account` namespace.
 pub const NS_SVM_ACCOUNT: &str = "ee/svm/account";
 
-/// `1 lamport = 10^9 attoBUD` (`Section 8.5`).
+/// `1 lamport = 10^9 attoBUD`.
 pub const ATTOS_PER_LAMPORT: u128 = 1_000_000_000;
 
 /// Solana System Program (`11111111111111111111111111111111`).
@@ -122,15 +122,14 @@ pub struct SvmAccountMeta {
     pub is_writable: bool,
 }
 
-/// SVM instruction envelope executed by `budlum-ee-svm` (`Section 8.7.1`).
+/// SVM instruction envelope executed by `budlum-ee-svm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SvmInstructionEnvelope {
     pub accounts: Vec<SvmAccountMeta>,
     pub data: Vec<u8>,
 }
 
-/// Borsh-decoded `UniversalCall` payload targeting `UNIVERSAL_CALL_PROGRAM_ID`
-/// (`Section 8.7.2` SVM row).
+/// Borsh-decoded `UniversalCall` payload targeting `UNIVERSAL_CALL_PROGRAM_ID`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BorshUniversalCall {
     pub target_ee: u8,

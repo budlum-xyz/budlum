@@ -1,5 +1,4 @@
-//! JSON-RPC bodies and answers for the node's public listener (testnet
-//! item 5).
+//! JSON-RPC bodies and answers for the node's public listener.
 //!
 //! Transport-free: the host sends a body this module builds over HTTP (the
 //! browser's `fetch`, the platform client on mobile, any HTTP client in Rust)

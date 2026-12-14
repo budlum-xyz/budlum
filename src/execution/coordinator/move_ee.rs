@@ -7,7 +7,7 @@
 //!   `0x1::randomness` (domain-separated length-prefixed hash over `BlockContext`,
 //!   `EeCall::tx_hash`, `EeCall::depth`, `signer`, `target`, `function_name`, and `args`),
 //!   and native `0x1::budlum_universal::call` (`1 octa = 10^10 attoBUD`).
-//! - Aptos staking and governance modules are explicitly refused (section 8.15).
+//! - Aptos staking and governance modules are explicitly refused.
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
@@ -34,12 +34,12 @@ use sha3::{Digest, Sha3_256};
 pub const MOVE_BINARY_MAGIC: [u8; 4] = [0xa1, 0x1c, 0xeb, 0x0b];
 /// Maximum Move module bundle size (256 KiB).
 pub const MAX_MOVE_BUNDLE_BYTES: usize = 256 * 1024;
-/// Conversion factor from Aptos Move gas units to BGU (`1 Move unit = 100 BGU`, 8.9.3).
+/// Conversion factor from Aptos Move gas units to BGU (`1 Move unit = 100 BGU`).
 pub const BGU_PER_MOVE_GAS_UNIT: u64 = 100;
-/// Number of attoBUD per Aptos octa (`10^10`, section 8.5).
+/// Number of attoBUD per Aptos octa (`10^10`).
 pub const ATTOS_PER_OCTA: u128 = 10_000_000_000;
 
-/// Forbidden Aptos staking and governance modules refused on Budlum (section 8.15).
+/// Forbidden Aptos staking and governance modules refused on Budlum.
 pub const FORBIDDEN_MOVE_MODULES: &[&str] = &[
     "0x1::stake",
     "0x1::staking_contract",
@@ -66,7 +66,7 @@ impl Default for MoveRuntimeConfig {
 }
 
 impl MoveRuntimeConfig {
-    /// Verifies Block-STM parallel execution is disabled ( item 1).
+    /// Verifies Block-STM parallel execution is disabled.
     ///
     /// # Errors
     ///

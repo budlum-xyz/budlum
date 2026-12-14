@@ -11,7 +11,7 @@
 #   e  retired (enclosure attestation, removed from the tree); not reused,
 #   f  UEL foreign Compatibility Lane (`src/execution/coordinator/foreign/`),
 #      where a classical account is tagged `Classical`, moves only its own
-#      classical holdings (K-3), and closes under Quantum Alert Levels 2 and 3.
+#      classical holdings, and closes under Quantum Alert Levels 2 and 3.
 #
 # The gate (xtask/gates/src/gates/classical_crypto_is_paired.rs) turns every use of
 # ed25519_dalek, schnorrkel, bls12_381, x25519 and libp2p::noise in production code

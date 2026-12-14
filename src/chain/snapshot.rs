@@ -1377,7 +1377,7 @@ impl StateSnapshotV2 {
     ///   Ed25519(`calculate_digest`, signer) + the signer must be in the trust list.
     ///
     /// `trust_list` = None accepts any signer, for tests and devnet; in production
-    /// The loader supplies the trust list from config (genesis bundle + CLI override, section 7.2).
+    /// The loader supplies the trust list from config (genesis bundle + CLI override).
     ///
     /// # Errors
     ///

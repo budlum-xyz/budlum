@@ -474,7 +474,7 @@ fn ten_percent_full_departure_keeps_finality() {
 
 #[test]
 fn all_mobile_departure_does_not_touch_finality() {
-    // V-2: 100% of Mobile validators go offline simultaneously; finality never
+    // 100% of Mobile validators go offline simultaneously; finality never
     // pauses or drops a single checkpoint.
     let mut sim = ChurnSimulator::new(
         ChurnConfig {
@@ -523,7 +523,7 @@ fn finality_stall_enters_recovery_mode() {
     assert_eq!(sim.stalled_metric(), 0);
 
     // Crash half of the Full validators (only 6 remain online < quorum 9) and
-    // keep Mobile validators online to prove V-2 holds during recovery too.
+    // keep Mobile validators online to prove the Full-only finality path holds during recovery too.
     sim.set_full_online_prefix(6);
 
     // Advance 39 blocks past finalized height 5 (to height 44): not stalled yet.

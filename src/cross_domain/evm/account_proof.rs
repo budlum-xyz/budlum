@@ -1,4 +1,4 @@
-//! Ethereum account and storage proofs for the EVM migration kit (directive 8.12.2).
+//! Ethereum account and storage proofs for the EVM migration kit.
 //!
 //! * `verify_account` proves `{nonce, balance_be, storageRoot, codeHash}` of a
 //!   contract at a finalized block, keyed by `keccak256(address)` in the state trie.

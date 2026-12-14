@@ -38,8 +38,8 @@
 # why the tempfile crate cannot be used). The rule triggers on no file in main,
 # so the exclusion loses no coverage for real code.
 #
-# The container image is pinned by version + digest (Security Plan section 3.1
-# supply-chain discipline; the same way actions are pinned to full SHAs repo-wide).
+# The container image is pinned by version + digest (the same
+# supply-chain discipline as actions pinned to full SHAs repo-wide).
 
 name: Semgrep
 

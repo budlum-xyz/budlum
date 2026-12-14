@@ -1,8 +1,8 @@
-//! B.U.D. `SocialFi` NFT bindings and `nft_folders` registry (Section 5.6).
+//! B.U.D. `SocialFi` NFT bindings and `nft_folders` registry.
 //! exposed for `SocialFi` transaction execution, RPC handlers, and wallet folder organization.
 //!
 //! * Every B.U.D. `SocialFi` NFT binds both its [`ContentId`] and its
-//!   `object_commitment` ([`ObjectKey`], Section 6.4 Y15).
+//!   `object_commitment` ([`ObjectKey`]).
 //! * Minting and burning strictly enforce ownership:
 //!   - A caller cannot mint an NFT bound to a third party's sealed object.
 //!   - Burning an NFT requires `nft.owner == caller` and decrements the
@@ -84,7 +84,7 @@ impl std::fmt::Display for SocialFiBudError {
 
 impl std::error::Error for SocialFiBudError {}
 
-/// B.U.D. commitment metadata attached to a minted `SocialFi` NFT (Section 6.4 Y15).
+/// B.U.D. commitment metadata attached to a minted `SocialFi` NFT.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudNftCommitment {
     pub id: u64,

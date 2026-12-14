@@ -1,4 +1,4 @@
-//! `TranscriptChip` (R-1): Fiat-Shamir duplex transcript over the Keccak chip.
+//! `TranscriptChip`: Fiat-Shamir duplex transcript over the Keccak chip.
 //!
 //! Mirrors the exact byte-level schedule of BudZero's native STARK challenger
 //! (`SerializingChallenger64<Goldilocks, HashChallenger<u8, Keccak256Hash, 32>>`):

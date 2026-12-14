@@ -28,7 +28,7 @@ pub const MAX_OFFER_ADDRESS_BYTES: usize = 256;
 /// The most relay multiaddresses one registration may carry.
 pub const MAX_RELAY_ADDRESSES: usize = 8;
 /// The custody quota ceiling of an iOS opportunistic validator: 8 GiB.
-/// Defined in `budlum-types` (K-4), where the phone's quota manager reads the
+/// Defined in `budlum-types`, where the phone's quota manager reads the
 /// same constant.
 pub use budlum_types::MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES;
 /// Epochs between a request and the moment it takes effect.
@@ -38,7 +38,7 @@ pub const BLS_KEY_LEN: usize = 96;
 /// Compressed BLS12-381 G1 proof-of-possession length.
 pub const BLS_POP_LEN: usize = 48;
 
-/// The class of a validator. Defined in `budlum-types` (K-4) so the mobile
+/// The class of a validator. Defined in `budlum-types` so the mobile
 /// core signs the same class tag this node verifies; re-exported here, so every
 /// `crate::validators::ValidatorClass` path keeps working unchanged.
 pub use budlum_types::ValidatorClass;
@@ -94,7 +94,7 @@ pub struct SeatFields {
     pub leader_commitment: LeaderCommitment,
 }
 
-/// The registration payload (section 7.3 table).
+/// The registration payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorRegistration {
     /// The stake owner. It must be the transaction sender.
@@ -138,7 +138,7 @@ pub enum ValidatorTx {
         seq: u64,
         operator_signature: Vec<u8>,
     },
-    /// `ResumeValidator` (section 7.8.7): lift a suspension. Takes effect
+    /// `ResumeValidator`: lift a suspension. Takes effect
     /// one epoch later. The mobile app sends it by itself.
     Resume,
 }

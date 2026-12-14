@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 pub const NS_BUDZERO_PROGRAM: &str = "ee/budzero/program";
 /// Canonical BudZero contract storage namespace.
 pub const NS_BUDZERO_STORAGE: &str = "ee/budzero/storage";
-/// BudZero UEL Universal Call syscall number (`Section 8.7.2` BudZero row: `0x40`).
+/// BudZero UEL Universal Call syscall number (`0x40`).
 pub const SYSCALL_UNIVERSAL_CALL: i32 = 0x40;
 
 const MAX_CODE_BYTES: usize = 1024 * 1024;

@@ -1,4 +1,4 @@
-//! Client-side share handover (section 7.6).
+//! Client-side share handover.
 //!
 //! If a share owner does not answer in two seconds, the client asks the
 //! next owner. No human step, no governance vote.

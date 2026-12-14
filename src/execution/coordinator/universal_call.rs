@@ -1,6 +1,6 @@
 //! Cross-environment Universal Call encoding, ABI precompile codec, and log events.
 //!
-//! Implements section 8.7 and  items 1-4:
+//! Implements:
 //! - EVM `0x000000000000000000000000000000000000B001` Solidity ABI `call(...)` and
 //!   `staticCall(...)` plus `UniversalCallExecuted(uint8 ee, bytes target, bool ok)` log.
 //! - WASM `BudlumMsg::UniversalCall` and `BudlumQuery::UniversalView`.
@@ -23,7 +23,7 @@ pub const EVM_UOL_PRECOMPILE: [u8; 20] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB0, 0x02,
 ];
 
-/// Decoded ABI selector for `0x...B002` UOL calls (`Section 9.4`).
+/// Decoded ABI selector for `0x...B002` UOL calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedUolPrecompileCall {
     BalanceOf {
@@ -150,7 +150,7 @@ pub fn decode_uol_precompile_calldata(calldata: &[u8]) -> Result<DecodedUolPreco
     Err(String::from("unknown 0x...B002 UOL precompile selector"))
 }
 
-/// `BudZero` `UNIVERSAL_CALL` syscall code (section 8.7.2).
+/// `BudZero` `UNIVERSAL_CALL` syscall code.
 pub const BUDZERO_SYSCALL_UNIVERSAL_CALL: u8 = 0x40;
 
 /// Envelope prefix marking a read-only (`static = true`) Universal Call over `HostApi`.
@@ -197,7 +197,7 @@ pub fn evm_universal_static_call_selector() -> [u8; 4] {
     [b0, b1, b2, b3]
 }
 
-/// `topic0 = keccak256("UniversalCallExecuted(uint8,bytes,bool)")` (section 8.7.3 item 8).
+/// `topic0 = keccak256("UniversalCallExecuted(uint8,bytes,bool)")`.
 #[must_use]
 pub fn universal_call_executed_topic0() -> [u8; 32] {
     Keccak256::digest(b"UniversalCallExecuted(uint8,bytes,bool)").into()
@@ -423,7 +423,7 @@ pub fn decode_precompile_return(raw: &[u8]) -> Result<(bool, Vec<u8>), String> {
 }
 
 /// Builds the canonical `UniversalCallExecuted(uint8 ee, bytes target, bool ok)` EVM log
-/// emitted from `0x000000000000000000000000000000000000B001` (section 8.7.3 item 8).
+/// emitted from `0x000000000000000000000000000000000000B001`.
 #[must_use]
 pub fn encode_evm_universal_call_log(target_ee: EeId, target: &[u8], ok: bool) -> EeLog {
     let mut data = Vec::new();
@@ -441,7 +441,7 @@ pub fn encode_evm_universal_call_log(target_ee: EeId, target: &[u8], ok: bool) -
     }
 }
 
-/// Custom `CosmWasm` `CosmosMsg::Custom(BudlumMsg)` message (section 8.7.2 WASM row).
+/// Custom `CosmWasm` `CosmosMsg::Custom(BudlumMsg)` message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumMsg {
@@ -454,7 +454,7 @@ pub enum BudlumMsg {
     },
 }
 
-/// Custom `CosmWasm` `QueryRequest::Custom(BudlumQuery)` read-only request (section 8.7.2).
+/// Custom `CosmWasm` `QueryRequest::Custom(BudlumQuery)` read-only request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumQuery {

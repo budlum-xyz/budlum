@@ -718,8 +718,8 @@ pub struct RpcServer {
     node: NodeClient,
     security: RpcSecurityConfig,
     mode: RpcMode,
-    /// Bounded, expiring, per-peer filter table of the Ethereum gateway
-    /// . It is node-local bookkeeping, never consensus state.
+    /// Bounded, expiring, per-peer filter table of the Ethereum gateway.
+    /// It is node-local bookkeeping, never consensus state.
     eth_filters: Arc<Mutex<ethereum::filters::FilterPool>>,
     /// Prometheus metrics handle for RPC latency and rate-limit counters.
     /// If `None`, metrics are silently skipped (e.g. in tests without a

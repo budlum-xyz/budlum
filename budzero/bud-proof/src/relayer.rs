@@ -450,7 +450,7 @@ fn check_degree_bits(
 }
 
 /// Verify and re-run the canonical transfer program against the bound public
-/// inputs ( of the BudZero regeneration design).
+/// inputs.
 ///
 /// Today the canonical transfer is a fixed specimen, and every field re-derived
 /// here (`event_digest`, `initial_state_root`, `trace_len`, `exit_code`,
@@ -513,7 +513,7 @@ fn mark_transfer_violation(report: &mut CanonicalRelayReport, detail: String) {
 }
 
 /// Verify and re-run the canonical transfer program against the bound public
-/// inputs ( of the BudZero regeneration design).
+/// inputs.
 ///
 /// Today the canonical transfer is a fixed specimen, and every field re-derived
 /// here (`event_digest`, `initial_state_root`, `trace_len`, `exit_code`,

@@ -1,4 +1,4 @@
-//! Isolated UEL transaction mempool lanes (Section 8.6.3).
+//! Isolated UEL transaction mempool lanes.
 //!
 //! Each envelope format owns an independent lane with its own capacity budget
 //! and replay/ordering rule so congestion in one lane never starves another:
@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-/// Recent blockhash window length for the Solana foreign lane (Section 8.6.2).
+/// Recent blockhash window length for the Solana foreign lane.
 pub const SOLANA_BLOCKHASH_WINDOW: usize = 150;
 
 /// The 32-byte digest the Solana lane keeps for a 64-byte signature.
@@ -29,7 +29,7 @@ fn sha256_32(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Envelope lane classification (Section 8.6.3 item 1).
+/// Envelope lane classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LaneKind {
     Local,

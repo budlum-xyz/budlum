@@ -1,5 +1,5 @@
 //! Relay pool: when a reservation drops, the core binds the next relay
-//! (section 7.6, relay row; section 7.9.7).
+//! (relay row).
 
 /// A relay a Full validator offered on chain.
 #[derive(Debug, Clone, PartialEq, Eq)]

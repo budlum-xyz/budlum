@@ -43,7 +43,7 @@ pub const DEFAULT_MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
 
 /// The duty lane's block share under the default block budget.
 ///
-/// Section 7.3 item 6 sets the share at 20 percent of a block's bytes
+/// The share is 20 percent of a block's bytes
 /// (TESTNET-DEFAULT), and the share is derived from `consensus::MAX_BLOCK_SIZE`
 /// rather than written as a number beside it: a block budget that changes
 /// changes the share with it.
@@ -80,7 +80,7 @@ pub struct MempoolConfig {
 
     /// The bytes of a block the duty lane may fill.
     ///
-    /// Section 7.3 item 6: the Mobile validator duty lane is bounded by this
+    /// The Mobile validator duty lane is bounded by this
     /// share of the block (20 percent, TESTNET-DEFAULT), measured the way the
     /// block validator measures a block. It is a field rather than a constant
     /// so a test can size a block in a few hundred bytes and watch the share
@@ -118,8 +118,7 @@ pub enum MempoolError {
     InvalidNonce,
     TransactionExpired,
     RbfFeeTooLow,
-    /// A duty transaction the mobile duty lane will not take (section 7.3,
-    /// item 6).
+    /// A duty transaction the mobile duty lane will not take.
     ///
     /// Distinct from `FeeTooLow` and from `SenderLimitReached` because the
     /// response differs: the lane's limit is a window, so the client waits for
@@ -351,7 +350,7 @@ impl Mempool {
 
     /// Selects ready UEL and duty envelopes across all lanes up to `block_bgu_limit`.
     ///
-    /// exposed for: proposer block assembly ( slice 2/2).
+    /// exposed for: proposer block assembly.
     #[must_use]
     pub fn select_lane_envelopes(
         &self,
@@ -397,7 +396,7 @@ impl Mempool {
     ///
     /// [`Self::add_transaction`] is this door with the wall clock, and it is
     /// the door every producer of transactions uses. The time is a parameter
-    /// because the duty lane's limit is a window (section 7.3, item 6): a test
+    /// because the duty lane's limit is a window: a test
     /// that had to reach a real window boundary would wait ten minutes, and a
     /// test that raced one would pass or fail on the second it ran.
     ///
@@ -421,7 +420,7 @@ impl Mempool {
             return Err(MempoolError::DuplicateTransaction);
         }
 
-        // The duty lane is free (section 7.3, item 6; section 11.6), ONLY for
+        // The duty lane is free, ONLY for
         // registered active validators synced via `sync_duty_validators`. An
         // unregistered account crafting a duty-shaped transaction does not get
         // free admission and must pay at least `min_fee` like any other sender.
@@ -846,8 +845,8 @@ impl Mempool {
     /// The transactions a block should carry, by fee, honouring the duty lane's
     /// share of the block.
     ///
-    /// The duty lane may fill at most `duty_block_bytes` of the block
-    /// (section 7.3, item 6). A duty batch past the share is skipped, not
+    /// The duty lane may fill at most `duty_block_bytes` of the block.
+    /// A duty batch past the share is skipped, not
     /// dropped: it waits in the pool for the next block, which is where the
     /// producer's own byte budget would have put it. Skipping it here rather
     /// than leaving it to the producer means the share holds even when the

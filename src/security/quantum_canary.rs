@@ -5,7 +5,7 @@
 //! a lattice or hash-based public key with no secret key, a hash whose
 //! collision nobody knows. Whoever solves one proves the underlying
 //! assumption is gone, and the chain reacts in the block that accepts the
-//! proof (INV-09).
+//! proof.
 //!
 //! # Claim protocol
 //!
@@ -205,7 +205,7 @@ impl CanaryId {
         }
     }
 
-    /// The effect of a valid proof (section 6.4).
+    /// The effect of a valid proof.
     #[must_use]
     pub const fn effect(self) -> CanaryEffect {
         match self {

@@ -1,9 +1,9 @@
 //! Aptos (`SignedTransaction` BCS) foreign envelope decoding and verification.
 //!
-//! Implements section 8.6.2 (`Foreign::Aptos`) and  items 2 & 4:
+//! Implements `Foreign::Aptos`:
 //! - Chain ID `205` (`45261 mod 256`), `sequence_number`, and `expiration_timestamp_secs`.
 //! - Authenticators: `Ed25519` (`0`), `MultiEd25519` (`1`), and `SingleSender`
-//!   secp256k1 (`2`). OIDC keyless accounts are refused at launch (section 8.15).
+//!   secp256k1 (`2`). OIDC keyless accounts are refused at launch.
 //! - Pins the Aptos authentication-key scheme table and proves `0xBD`
 //!   (`MOVE_ALIAS_SCHEME_BYTE`) is unused.
 //!
@@ -54,7 +54,7 @@ pub fn move_alias_scheme_is_disjoint() -> bool {
     !is_aptos_auth_scheme_byte(MOVE_ALIAS_SCHEME_BYTE)
 }
 
-/// Supported Aptos transaction payload variants (section 8.6.2).
+/// Supported Aptos transaction payload variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AptosPayloadKind {
     Script(Vec<u8>),

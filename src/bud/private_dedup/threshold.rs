@@ -1,4 +1,4 @@
-//! Private cross-owner deduplication for sealed B.U.D. objects (Section 6.20.2.6).
+//! Private cross-owner deduplication for sealed B.U.D. objects.
 //!
 //! exposed for expansion-tier sealed deduplication, threshold OPRF evaluation, and epoch-batched reference settlement.
 //!
@@ -27,7 +27,7 @@ use super::super::seal::padme_padded_len;
 /// Convenience: exposed for launch configuration gates.
 pub const TESTNET_PRIVATE_DEDUP_ENABLED: bool = false;
 
-/// Maximum private deduplication OPRF queries per account per epoch (`Section 6.20.2.6`).
+/// Maximum private deduplication OPRF queries per account per epoch.
 /// Convenience: exposed for rate-limiter inspection and tests.
 pub const MAX_PRIVATE_DEDUP_QUERIES_PER_EPOCH: u32 = 16;
 
@@ -46,7 +46,7 @@ const BLINDED_NFT_DOMAIN: &[u8] = b"budlum/bud/private-dedup/blinded-nft/v1";
 pub enum PrivateDedupError {
     /// Subsystem disabled in current network epoch.
     Disabled,
-    /// Per-account per-epoch query quota exceeded (`Section 6.20.2.6`).
+    /// Per-account per-epoch query quota exceeded.
     RateLimitExceeded {
         account: Address,
         epoch: u64,
@@ -54,7 +54,7 @@ pub enum PrivateDedupError {
     },
     /// Insufficient or duplicate threshold OPRF shares.
     InsufficientOprfShares { got: usize, threshold: usize },
-    /// Missing or invalid `BudZero` ownership proof (`Section 6.20.2.6`).
+    /// Missing or invalid `BudZero` ownership proof.
     InvalidOwnershipProof(&'static str),
 }
 
@@ -123,7 +123,7 @@ pub fn combine_threshold_oprf_shares(
     ]))
 }
 
-/// `BudZero` Plonky3 STARK-backed ownership proof bundle (`Section 6.20.2.6`).
+/// `BudZero` Plonky3 STARK-backed ownership proof bundle.
 /// Convenience: exposed for upload prover and verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipProofBundle {
@@ -280,7 +280,7 @@ impl OwnershipProofBundle {
     }
 }
 
-/// Publicly visible NFT storage descriptor emitted for every sealed upload (`Section 6.20.2.6`).
+/// Publicly visible NFT storage descriptor emitted for every sealed upload.
 ///
 /// Notice what is intentionally ABSENT:
 /// - No `matched_existing: bool` flag,
@@ -308,7 +308,7 @@ pub struct SealedDedupSubmission {
     pub ownership_proof: Option<OwnershipProofBundle>,
 }
 
-/// Private cross-owner deduplication coordinator (`Section 6.20.2.6`).
+/// Private cross-owner deduplication coordinator.
 /// Convenience: exposed for upload validators and expansion storage state.
 #[derive(Debug, Clone)]
 pub struct PrivateDedupEngine {
@@ -344,7 +344,7 @@ impl PrivateDedupEngine {
         self.committed_ref_counts.values().copied().sum()
     }
 
-    /// Process a sealed upload through private deduplication (`Section 6.20.2.6`).
+    /// Process a sealed upload through private deduplication.
     ///
     /// Verifies the attached `BudZero` STARK ownership proof via `bud_proof::predicates`
     /// and enforces per-epoch rate limits and reference-count batching.
@@ -409,7 +409,7 @@ impl PrivateDedupEngine {
         })
     }
 
-    /// Flush batched reference counts at epoch boundary (`Section 6.20.2.6`).
+    /// Flush batched reference counts at epoch boundary.
     /// Convenience: exposed for end-of-epoch storage settlement.
     pub fn flush_epoch_batch(&mut self) -> usize {
         let touched = self.pending_epoch_deltas.len();

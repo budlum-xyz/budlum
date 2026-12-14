@@ -1104,7 +1104,7 @@ pub enum LiquidationError {
     ArithmeticOverflow,
 }
 
-/// Stateless deterministic coordinator for cross-domain liquidations (`§3.3`).
+/// Stateless deterministic coordinator for cross-domain liquidations.
 pub struct UniversalLiquidationCoordinator;
 
 impl UniversalLiquidationCoordinator {

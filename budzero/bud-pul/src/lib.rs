@@ -1,4 +1,4 @@
-//! PUL: the signature stamp system of (section 6.1).
+//! PUL: the signature stamp system.
 //!
 //! This crate holds the chips, the combined AIR and the
 //! measurement entry. No claim depends on it.

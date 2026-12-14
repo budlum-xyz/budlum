@@ -1,6 +1,6 @@
 //! Bounded filter table for the Ethereum compatibility gateway .
 //!
-//! Section 8.11.2 names the filter methods and the Ethereum compatibility gateway card asks for a
+//! The Ethereum compatibility gateway card asks for a
 //! bounded number of filters, an idle timeout and a per-peer quota. The table
 //! below is that bound. It holds no chain state and no log data: it holds one
 //! small record per admitted filter on this node.
@@ -34,7 +34,7 @@ pub const FILTER_IDLE_TTL_SECS: u64 = 300;
 /// The ceiling on the serialized filter object one record holds.
 pub const MAX_FILTER_SPEC_BYTES: usize = 16 * 1024;
 
-/// The two filter shapes Section 8.11.2 names.
+/// The two filter shapes the gateway serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
     /// `eth_newFilter`: log criteria.

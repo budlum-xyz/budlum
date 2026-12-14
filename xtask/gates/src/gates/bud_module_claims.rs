@@ -210,7 +210,7 @@ pub fn run(root: &Path) -> Result<String, String> {
                 &mut problems,
                 format_args!(
                     "  `{name}` is declared {} times: {}\n    One file cannot be two packages' \
-                     module. Section 15.3 item 3 gives a lock path to one package; a merged \
+                     module. A lock path belongs to one package; a merged \
                      conflict that kept both sides reads exactly like this.\n",
                     group.len(),
                     lines.join(", ")

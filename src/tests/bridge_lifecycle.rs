@@ -1,5 +1,5 @@
-//! Integration test for the bridge lock → mint → burn → unlock happy path
-//!. After the `bud_lockBridgeTransfer` RPC was
+//! Integration test for the bridge lock → mint → burn → unlock happy path.
+//! After the `bud_lockBridgeTransfer` RPC was
 //! Removed (it allowed an unauthenticated caller to lock any `asset_id`
 //! Forever), the canonical bridge lifecycle is exercised here through
 //! The *internal* `Blockchain::lock_bridge_transfer` system path.

@@ -1,7 +1,7 @@
-//! Presence signal (section 7.8).
+//! Presence signal.
 //!
 //! The message, the signal and the network hint are defined once, in
-//! `budlum-types` (K-4): the node verifies the bytes the phone signs, so the
+//! `budlum-types`: the node verifies the bytes the phone signs, so the
 //! two must not each carry a copy. This core had its own copy of the class
 //! enum and of the preimage until the shared crate carried them; this module
 //! now re-exports the shared definitions and adds only the mobile-side duty
@@ -15,7 +15,7 @@ pub use budlum_types::presence::{
 pub use budlum_types::ValidatorClass;
 
 /// `ResumeValidator`: the duty that restores a suspended validator one epoch
-/// later (section 7.8.7).
+/// later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeValidator {
     /// Owner address.

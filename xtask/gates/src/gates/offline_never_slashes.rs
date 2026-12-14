@@ -1,6 +1,6 @@
-//! Static gate: `offline-never-slashes` (Section 7.8, Section 11.7).
+//! Static gate: `offline-never-slashes`.
 //!
-//! Enforces invariant V-4:
+//! Enforces that offline validators are suspended, never slashed:
 //! 1. `src/registry/presence.rs` implements `PresenceSignal`, `PresenceAggregate`
 //!    single-pairing BLS verification (`verify_single_pairing`), `hours_to_epochs`,
 //!    `apply_resume_validator` (1-epoch delay), and 1% presence double-sign slash
@@ -56,7 +56,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             .unwrap_or_default();
         if body.contains("stake_atoms") {
             return Err(
-                "invariant V-4 violation: `advance_epoch` touches `stake_atoms` on offline suspension"
+                "offline suspension violation: `advance_epoch` touches `stake_atoms` on offline suspension"
                     .to_owned(),
             );
         }
@@ -82,7 +82,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(
-        "offline-never-slashes: single-pairing presence aggregate and non-slashing V-4 suspension verified"
+        "offline-never-slashes: single-pairing presence aggregate and non-slashing suspension verified"
             .to_owned(),
     )
 }

@@ -153,7 +153,7 @@ fn a_valid_opening_is_admitted_with_its_claim() {
     );
 }
 
-/// Section 11: a forged object and an object under the wrong scheme are
+/// A forged object and an object under the wrong scheme are
 /// refused, blame the peer, and poison nothing.
 #[test]
 fn a_forged_opening_or_a_wrong_scheme_is_refused_and_blames_the_peer() {
@@ -441,7 +441,7 @@ fn a_tick_proves_the_pool_deletes_the_payloads_and_does_not_prove_twice() {
     // Claims are sorted by digest.
     let digests: Vec<Hash32> = frame.claims.iter().map(|c| c.digest(DOMAIN)).collect();
     assert!(digests.windows(2).all(|pair| pair[0] < pair[1]));
-    // Section 8: the payload bytes are gone from the pool.
+    // The payload bytes are gone from the pool.
     assert_eq!(
         (aggregator.pool().bytes(), aggregator.pool().ready_len()),
         (0, 0)
@@ -844,7 +844,7 @@ fn a_program_account_transaction_must_be_claimed_when_the_mode_is_on() {
     );
 }
 
-/// Section 11: a claim without a transaction, a claimed transaction without
+/// A claim without a transaction, a claimed transaction without
 /// a claim, and rule 6.
 #[test]
 fn transactions_and_claims_must_refer_to_each_other() {
@@ -949,7 +949,7 @@ fn the_header_must_carry_the_hash_of_the_frame() {
     assert_eq!(padded.check(), Err(BlockClaimError::FrameHashMismatch));
 }
 
-/// Section 11: duplicate and reordered claims; changed `count`,
+/// Duplicate and reordered claims; changed `count`,
 /// `claims_root`, `aggregator` and `shape`; swapped segments; the claims of
 /// another domain. Each makes the block invalid, with the header left alone
 /// and with the header recomputed by the attacker.
@@ -1049,7 +1049,7 @@ fn segment_attestations_bind_every_segment_to_its_aggregator() {
     );
 }
 
-/// Section 11: the proof of another parameter set, a truncated proof, an
+/// The proof of another parameter set, a truncated proof, an
 /// oversized proof, and a proof whose objects are wrong.
 #[test]
 fn a_wrong_proof_makes_the_block_invalid() {
@@ -1125,7 +1125,7 @@ fn a_wrong_proof_makes_the_block_invalid() {
     );
 }
 
-/// Section 11: a claim cannot be made for an object that stands for another
+/// A claim cannot be made for an object that stands for another
 /// claim. The frame is built by hand: a valid object, and claims that name
 /// another polynomial, point or value than the object proves.
 #[test]
@@ -1245,7 +1245,7 @@ fn a_native_proof_with_extra_objects_or_another_domain_is_refused() {
     );
 }
 
-/// Section 11, differential test: native verification of an object and
+/// Differential test: native verification of an object and
 /// verification of the proof made from it give the same answer.
 #[test]
 fn native_verification_and_proof_verification_agree() {
@@ -1311,7 +1311,7 @@ fn the_claim_fee_is_split_between_the_aggregators_and_the_producer() {
     assert_eq!(paid + settled.payout.producer, 5 * fee);
 }
 
-/// Section 11: a transaction that cannot pay the claim fee fails, and its
+/// A transaction that cannot pay the claim fee fails, and its
 /// claim stays in the frame.
 #[test]
 fn a_transaction_that_cannot_pay_the_claim_fee_fails_and_its_claim_stays() {
@@ -1352,7 +1352,7 @@ fn the_split_never_creates_or_loses_a_unit() {
 
 // ---- load -------------------------------------------------------------------
 
-/// Section 11, load test, in one process: four aggregators each prove a tick
+/// Load test, in one process: four aggregators each prove a tick
 /// of 16 objects, a fifth node collects the four frames, merges them and
 /// produces a block of 64 claims that passes every block rule. A native
 /// proof carries its objects, so this is the size the native backend is run

@@ -131,7 +131,7 @@ COPY --from=builder /usr/local/bin/budlum-indexer /usr/local/bin/budlum-indexer
 
 # Hadolint DL3066: non-numeric user-id. The user is created with the deterministic
 # UID 1000 and `USER 1000` uses the numeric form, so it resolves on the host side
-# (Security Plan section 3: the runtime user is not root).
+# (the runtime user is not root).
 RUN useradd --create-home --shell /bin/bash --uid 1000 budlum
 
 # Multi-node compose mount points (devnet-multinode-smoke): a named volume
@@ -148,7 +148,7 @@ WORKDIR /home/budlum
 #   4001 = P2P (devnet), 8545 = RPC public, 8546 = RPC operator, 9090 = Metrics
 EXPOSE 4001 8545 8546 9090
 
-# HEALTHCHECK (Security Plan section 3.7): verifies that the RPC port is listening.
+# HEALTHCHECK: verifies that the RPC port is listening.
 # `curl` is kept in the runtime image for this legitimate health check use.
 # If the container is up but the RPC port does not answer it is marked unhealthy.
 # The JSON form is hadolint DL3025's; the healthy/unhealthy decision is made by

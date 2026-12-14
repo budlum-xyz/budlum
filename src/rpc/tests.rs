@@ -1383,7 +1383,7 @@ mod rpc_tests {
         );
     }
 
-    /// . The bridge and relayer reads answer on an empty chain and
+    /// The bridge and relayer reads answer on an empty chain and
     /// refuse a malformed id instead of answering `null`: absence is a claim,
     /// and a caller cannot tell it from a typo it should fix.
     #[tokio::test]

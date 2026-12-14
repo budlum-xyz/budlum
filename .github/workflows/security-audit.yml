@@ -15,7 +15,7 @@
 #   - cross-architecture (x86_64 + arm64) determinism
 #   - OpenSSF Scorecard (scheduled, informational)
 #
-# ALL actions are pinned to a FULL commit SHA per Security Plan section 3.1
+# ALL actions are pinned to a FULL commit SHA
 # (SHA instead of tag - protection against supply-chain attacks). The SHAs are
 # updated by Dependabot (github-actions). checkout / rust-toolchain follow the
 # same pinning discipline as the SHAs in the repository's ci.yml.

@@ -1,4 +1,4 @@
-//! Solana JSON-RPC compatibility gateway (`127.0.0.1:18548`,  & section 8.11.3).
+//! Solana JSON-RPC compatibility gateway (`127.0.0.1:18548`).
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::account::AccountState;
@@ -125,7 +125,7 @@ const fn row(name: &'static str, effect: CompatEffect) -> CompatMethodClass {
     CompatMethodClass::new(name, CompatListener::Public, effect)
 }
 
-/// Complete Solana JSON-RPC method table (section 8.11.3: 25 HTTP + 5 WebSocket).
+/// Complete Solana JSON-RPC method table (25 HTTP + 5 WebSocket).
 pub const SOLANA_METHOD_CLASSES: &[CompatMethodClass] = &[
     row("getHealth", CompatEffect::Read),
     row("getVersion", CompatEffect::Read),

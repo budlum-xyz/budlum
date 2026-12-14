@@ -90,7 +90,7 @@ fn register_object(
     (key, full, mobile)
 }
 
-/// Section 7.7: the recovery trigger is stated in checkpoints, so the export is
+/// The recovery trigger is stated in checkpoints, so the export is
 /// in checkpoints, and the stall gauge turns on at the threshold.
 ///
 /// The unit is the point. The same lag in blocks means different things on two

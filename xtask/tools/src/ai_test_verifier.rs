@@ -1,5 +1,4 @@
-//! `ai-test-verifier`: the testnet AI verifier harness (
-//!). It does not use the Lubot crate and runs no model.
+//! `ai-test-verifier`: the testnet AI verifier harness. It does not use the Lubot crate and runs no model.
 //!
 //! It reads `bud_aiOpenRequests` from a node and answers each open request
 //! once through `bud ai-answer`, with a fixed test transform of the input

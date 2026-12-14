@@ -1,6 +1,6 @@
 //! The object-layer metric surface's acceptance tests (card step 10).
 //!
-//! The metric table in Section 9 names nine families. Three are durations and
+//! The metric table names nine families. Three are durations and
 //! are answered as `p50`/`p95` over a 256-slot ring; six are counters the state
 //! already holds. These tests measure the three properties a reader depends on
 //! and cannot check by reading one number:
@@ -48,7 +48,7 @@ fn object_layer_metrics_keep_the_last_256_observations() {
 #[test]
 fn object_layer_metrics_percentiles_are_reader_computed() {
     // Two readers of one ring get one answer, and the answer is the nearest
-    // rank the directive's "RPC computes the percentiles" line implies.
+    // rank implied by "RPC computes the percentiles".
     let mut ring = Ring::new();
     for v in [9u64, 1, 5, 5, 2].into_iter() {
         ring.push(v);

@@ -402,7 +402,7 @@
       "x-listener": "public"
     },
     {
-      "description": "One named root of the committed global header at global height `key`\n, with what ties it to a finalized block: the checkpoint block\nhash and state root, and the state root opening. A light client\nchecks `root_from_opening(stateRootBody, header.hash) == stateRoot`\nagainst a block its finality certificate covers. Null when the header\nis unknown.",
+      "description": "One named root of the committed global header at global height `key`,\nwith what ties it to a finalized block: the checkpoint block\nhash and state root, and the state root opening. A light client\nchecks `root_from_opening(stateRootBody, header.hash) == stateRoot`\nagainst a block its finality certificate covers. Null when the header\nis unknown.",
       "name": "bud_getGlobalHeaderProof",
       "paramStructure": "by-position",
       "params": [
@@ -426,7 +426,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "One named root of the committed global header at global height `key` , with what ties it to a finalized block: the checkpoint block hash and state root, and the state root opening.",
+      "summary": "One named root of the committed global header at global height `key`, with what ties it to a finalized block: the checkpoint block hash and state root, and the state root opening.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -5654,7 +5654,7 @@
       "x-listener": "public"
     },
     {
-      "description": "`eth_gasPrice`: the base fee in wei per gas unit (Section 8.9.7).",
+      "description": "`eth_gasPrice`: the base fee in wei per gas unit.",
       "name": "eth_gasPrice",
       "paramStructure": "by-position",
       "params": [],
@@ -5664,7 +5664,7 @@
           "type": "string"
         }
       },
-      "summary": "`eth_gasPrice`: the base fee in wei per gas unit (Section 8.9.7).",
+      "summary": "`eth_gasPrice`: the base fee in wei per gas unit.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -6111,7 +6111,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "`eth_getProof`: `-32601` on purpose (Section 8.10.6). The Budlum\nnative proof is `bud_getAccountProof`.",
+      "description": "`eth_getProof`: `-32601` on purpose. The Budlum\nnative proof is `bud_getAccountProof`.",
       "name": "eth_getProof",
       "paramStructure": "by-position",
       "params": [
@@ -6139,7 +6139,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "`eth_getProof`: `-32601` on purpose (Section 8.10.6).",
+      "summary": "`eth_getProof`: `-32601` on purpose.",
       "x-effect": "refused",
       "x-listener": "public"
     },

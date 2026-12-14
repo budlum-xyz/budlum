@@ -4,7 +4,7 @@
 //! from here. The provider is `aws-lc-rs` and the only key-exchange group it
 //! offers is X25519MLKEM768 (RFC 10024, code point 0x11EC), over TLS 1.3. A
 //! peer that offers X25519 alone cannot complete a handshake, so a recorded
-//! session cannot be opened by a quantum attacker later (INV-08).
+//! session cannot be opened by a quantum attacker later.
 //!
 //! The same provider is installed as the process default, so `reqwest` and
 //! any other rustls user in the binary inherit it.

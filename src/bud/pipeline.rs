@@ -398,7 +398,7 @@ fn code_public_object(
     })
 }
 
-/// Prepare small objects for one aggregation volume (section 6.12).
+/// Prepare small objects for one aggregation volume.
 ///
 /// Every object must be smaller than one symbol, so it is not placed on its
 /// own. The volume is coded and placed exactly like one segment. The capacity

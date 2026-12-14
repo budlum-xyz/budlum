@@ -1,13 +1,13 @@
 //! CosmWasm JSON message/query schema, `BudlumMsg::UniversalCall`,
 //! `BudlumQuery::UniversalView`, RFC 4648 Base64 (`Binary`), and BIP-173
-//! `"bud"` Bech32 address helpers ( &, `Sections 8.7.2, 8.15`).
+//! `"bud"` Bech32 address helpers.
 
 use serde::{Deserialize, Serialize};
 
 /// Canonical Bech32 human-readable prefix for Budlum WASM/Cosmos addresses.
 pub const BUD_BECH32_HRP: &str = "bud";
 
-/// Custom `CosmosMsg::Custom(BudlumMsg)` extension (`Section 8.7.2` WASM row).
+/// Custom `CosmosMsg::Custom(BudlumMsg)` extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumMsg {
@@ -31,7 +31,7 @@ fn zero_string() -> String {
     String::from("0")
 }
 
-/// Custom `QueryRequest::Custom(BudlumQuery)` read-only extension (`Section 8.7.2`).
+/// Custom `QueryRequest::Custom(BudlumQuery)` read-only extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudlumQuery {
@@ -170,7 +170,7 @@ pub enum CwWasmMsg {
 /// CosmWasm `CosmosMsg<BudlumMsg>`.
 ///
 /// `Staking`, `Distribution`, `Gov`, and `Ibc` variants deserialize cleanly so the
-/// worker can deterministically refuse them with an explicit error (`Section 8.15`).
+/// worker can deterministically refuse them with an explicit error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CwCosmosMsg {

@@ -2262,7 +2262,7 @@ impl AccountState {
 
     /// Run one epoch's liveness check on the state-level
     /// `LivenessTracker`. Returns the validators newly **suspended** this
-    /// Epoch (V-4: absence suspends, it never slashes). `participated` is
+    /// Epoch (absence suspends, it never slashes). `participated` is
     /// The set of validators that showed the expected participation;
     /// Everyone else in `validators` is treated as an absentee.
     pub fn record_liveness_epoch(
@@ -4235,10 +4235,10 @@ impl AccountState {
             );
         }
 
-        // ResumeValidator requests whose epoch has come lift the suspension
-        // (section 7.8.7); the validator re-enters the active set only if it
+        // ResumeValidator requests whose epoch has come lift the suspension;
+        // the validator re-enters the active set only if it
         // still carries at least the registry and network minimum stake floor.
-        // Absence itself never slashed (V-4).
+        // Absence itself never slashed.
         let resume_floor = self.full_validator_stake_floor(chain_id);
         for resumed in self.liveness.activate_due_resumes(self.epoch_index) {
             if let Some(v) = self.validators.get_mut(&resumed) {
@@ -5374,7 +5374,7 @@ impl AccountState {
     /// Executes a batch of UEL transactions against this `AccountState` through
     /// `coordinator`, committing the resulting `ExecutionState` and fee splits.
     ///
-    /// exposed for: block execution ( slice 2/2).
+    /// exposed for: block execution.
     pub fn execute_uel_block(
         &mut self,
         coordinator: &mut crate::execution::coordinator::ExecutionCoordinator,

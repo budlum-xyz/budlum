@@ -1,8 +1,7 @@
 //! The training plan.
 //!
 //! The adapter dtype is pinned to BF16/FP16 through the type system: FP4
-//! adapters carry a router-collapse risk (research section 1.5,
-//! published tuning guides). The example ranges: 1K-10K for LoRA, 100K+ for a full
+//! adapters carry a router-collapse risk (published tuning guides). The example ranges: 1K-10K for LoRA, 100K+ for a full
 //! SFT (from the same guide).
 
 use ai_core::manifest::AdapterDtype;

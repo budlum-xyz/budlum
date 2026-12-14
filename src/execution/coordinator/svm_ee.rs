@@ -7,7 +7,7 @@
 //! - Built-in programs: System (`[0; 32]`), SPL Token, Token-2022, Associated Token
 //!   Account, Memo, BPF Loader, and the UEL Universal Call program
 //!   (`SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")`).
-//! - Solana Vote and Stake programs are absent and explicitly refused (section 8.15).
+//! - Solana Vote and Stake programs are absent and explicitly refused.
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
@@ -31,7 +31,7 @@ use budlum_uel_abi::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Number of attoBUD per Solana lamport (`10^9`, section 8.5).
+/// Number of attoBUD per Solana lamport (`10^9`).
 pub const ATTOS_PER_LAMPORT: u128 = 1_000_000_000;
 /// Maximum SBPF program ELF size (512 KiB).
 pub const MAX_SBPF_PROGRAM_BYTES: usize = 512 * 1024;
@@ -50,13 +50,13 @@ pub const SVM_ATA_PROGRAM_ID: [u8; 32] = [0xA7u8; 32];
 pub const SVM_MEMO_PROGRAM_ID: [u8; 32] = [0x4Du8; 32];
 /// Built-in BPF Loader Program ID tag.
 pub const SVM_BPF_LOADER_ID: [u8; 32] = [0xBFu8; 32];
-/// Forbidden Solana Vote Program ID tag (refused at launch, section 8.15).
+/// Forbidden Solana Vote Program ID tag (refused at launch).
 pub const FORBIDDEN_SVM_VOTE_PROGRAM_ID: [u8; 32] = [0xF1u8; 32];
-/// Forbidden Solana Stake Program ID tag (refused at launch, section 8.15).
+/// Forbidden Solana Stake Program ID tag (refused at launch).
 pub const FORBIDDEN_SVM_STAKE_PROGRAM_ID: [u8; 32] = [0xF2u8; 32];
 
 /// Canonical 32-byte program ID of the built-in SVM Universal Call program:
-/// `SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")` (section 8.7.2 SVM row).
+/// `SHA256("BDLM_SVM_UNIVERSAL_PROGRAM_V1")`.
 #[must_use]
 pub fn svm_universal_program_id() -> [u8; 32] {
     Sha256::digest(b"BDLM_SVM_UNIVERSAL_PROGRAM_V1").into()
@@ -81,7 +81,7 @@ impl Default for SvmRuntimeConfig {
 }
 
 impl SvmRuntimeConfig {
-    /// Validates that JIT compilation is disabled ( item 1).
+    /// Validates that JIT compilation is disabled.
     pub fn ensure_deterministic(&self) -> Result<(), String> {
         if self.jit_enabled {
             return Err(String::from(

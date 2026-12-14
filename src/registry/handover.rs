@@ -1,12 +1,12 @@
-//! Instant Task Handover (AGD, Section 7.6), 40-block finality stall disaster
-//! recovery mode (Section 7.7), and multi-validator churn simulation.
+//! Instant Task Handover, 40-block finality stall disaster
+//! recovery mode, and multi-validator churn simulation.
 //! exposed for consensus proposer rotation, checkpoint seat handover, storage
 //! task schedulers, and the standalone rehearsal harness. The node's live
 //! recovery metric and `PoS` round path use `validators::handover`; this
 //! coordinator remains a separate drill model, not a second chain-state
 //! authority.
 //!
-//! # Risk R-03 (Section 7.7 item 5)
+//! # Risk R-03
 //!
 //! When more than one third of active seats vanish simultaneously, BFT finality
 //! halts while available-chain block production continues. After
@@ -15,7 +15,7 @@
 //! full epoch elapses in recovery mode, the next epoch's committee is derived
 //! from available-chain [`PresenceTracker`] records. During a network partition
 //! lasting longer than one epoch, both sides of the partition could derive
-//! fork-local recovery committees (Ethereum inactivity-leak risk class, R-03).
+//! fork-local recovery committees (Ethereum inactivity-leak risk class).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,16 +29,16 @@ use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
 
-/// Consecutive finalized `SeatParticipation` absences triggering seat handover (Section 7.6 row 2).
+/// Consecutive finalized `SeatParticipation` absences triggering seat handover.
 pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
 
-/// Client custody-share read timeout in milliseconds before switching holder (Section 7.6 row 3).
+/// Client custody-share read timeout in milliseconds before switching holder.
 pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
 
 /// Checkpoint interval in blocks on testnet (5 blocks = 15 seconds).
 pub const CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
-/// Blocks without finality before entering disaster recovery mode (Section 7.7: 8 checkpoints = 40 blocks).
+/// Blocks without finality before entering disaster recovery mode (8 checkpoints = 40 blocks).
 pub const FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40;
 
 /// Maximum per-validator seat share cap (`floor(S / 4)`, 25%).
@@ -47,7 +47,7 @@ pub const MAX_VALIDATOR_SEAT_FRACTION_DENOM: usize = 4;
 /// Maximum queued omitted presence aggregates retained before evicting oldest.
 const MAX_PENDING_PRESENCE_AGGREGATES: usize = 1_024;
 
-/// Every duty governed by Section 7.6 Instant Task Handover (AGD).
+/// Every duty governed by Instant Task Handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HandoverDutyKind {
     BlockProposal,
@@ -61,7 +61,7 @@ pub enum HandoverDutyKind {
     PresenceAggregation,
 }
 
-/// Disaster recovery mode state machine (Section 7.7).
+/// Disaster recovery mode state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryMode {
     Normal,
@@ -71,8 +71,8 @@ pub enum RecoveryMode {
     },
 }
 
-/// Coordinator executing all nine Section 7.6 Instant Task Handover rules and
-/// Section 7.7 finality-stall disaster recovery without human or governance votes.
+/// Coordinator executing all nine Instant Task Handover rules and
+/// finality-stall disaster recovery without human or governance votes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoverCoordinator {
     pub finalized_height: u64,
@@ -298,7 +298,7 @@ impl HandoverCoordinator {
     }
 
     /// Observe a new available-chain block at `(height, epoch)` and update
-    /// finality-stall disaster recovery state (Section 7.7).
+    /// finality-stall disaster recovery state.
     /// Convenience: exposed for block import recovery monitor.
     pub fn observe_block(&mut self, height: u64, epoch: u64, new_finalized_height: Option<u64>) {
         self.observe_block_at_interval(
@@ -347,7 +347,7 @@ impl HandoverCoordinator {
     }
 
     /// True once a full epoch has elapsed inside disaster recovery mode so the
-    /// next epoch's committee can be derived from available-chain presence (Section 7.7 item 4).
+    /// next epoch's committee can be derived from available-chain presence.
     /// Convenience: exposed for epoch boundary committee builder.
     #[must_use]
     pub const fn can_recompute_recovery_committee(&self, next_epoch: u64) -> bool {
@@ -360,7 +360,7 @@ impl HandoverCoordinator {
     }
 
     /// Derive the recovery committee eligible Full validators from available-chain
-    /// [`PresenceTracker`] records once one full recovery epoch has passed (Section 7.7 item 4).
+    /// [`PresenceTracker`] records once one full recovery epoch has passed.
     /// Convenience: exposed for disaster recovery committee election.
     #[must_use]
     pub fn compute_recovery_committee(

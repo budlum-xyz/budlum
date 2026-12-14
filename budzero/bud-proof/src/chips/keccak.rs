@@ -7,8 +7,8 @@
 //!
 //! The chip proves that the final-round row of each block equals Keccak-f applied to the
 //! preimage of its first row. Binding those two to the rest of a statement (the XOF of
-//! ExpandA, the message hash `mu`) is the job of the AIR that embeds the chip (
-//!); `input_state` and `output_state` read them back from a trace for that.
+//! ExpandA, the message hash `mu`) is the job of the AIR that embeds the chip;
+//! `input_state` and `output_state` read them back from a trace for that.
 
 use crate::plonky3_prover::{
     prove_chip, prove_chip_with_preprocessed, verify_chip, verify_chip_with_preprocessed, ChipProof,

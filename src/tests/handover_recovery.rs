@@ -1,5 +1,5 @@
-//! Instant Duty Handover (Section 7.6) and Disaster Recovery Mode
-//! (Section 7.7) unit and live-chain regression suite.
+//! Instant Duty Handover and Disaster Recovery Mode
+//! unit and live-chain regression suite.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -212,7 +212,7 @@ fn all_mobile_departure_does_not_touch_finality() {
         ([5u8; 32], ValidatorClass::MobileOpportunistic),
     ];
     let tracker = SeatHandoverTracker::from_epoch_candidates(10, &candidates);
-    // V-2: neither Mobile nor MobileOpportunistic ever enters active or standby seats.
+    // Neither Mobile nor MobileOpportunistic ever enters active or standby seats.
     assert_eq!(tracker.active_seats().len(), 3);
     assert_eq!(tracker.standby_len(), 0);
 }
@@ -248,7 +248,7 @@ fn finality_stall_enters_recovery_mode() {
     assert_eq!(metrics.finality_stalled.get(), 1);
     assert!(bc.recovery_tracker.entered_at().is_some());
 
-    // Verify 1-epoch wait and V-2 Full-only committee derivation in RecoveryTracker.
+    // Verify 1-epoch wait and Full-only committee derivation in RecoveryTracker.
     let mut tracker = RecoveryTracker::new();
     assert!(tracker.observe_block(40, 2, 0));
     assert!(!tracker.recovery_committee_ready(2));

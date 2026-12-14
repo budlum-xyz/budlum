@@ -349,7 +349,7 @@ impl SegmentDecoder {
 /// The object ceiling check the streamer runs before it reads one byte.
 ///
 /// The ceiling is the genesis parameter, not a constant in this module, so a
-/// governance change moves the streamer with it (section 6.21.1).
+/// governance change moves the streamer with it.
 ///
 /// # Errors
 ///
@@ -447,14 +447,14 @@ mod tests {
     }
 
     /// How many times the acceptance sweep repeats each loss case. The
-    /// directive asks for 10 000 independent trials over `k` in `{100, 1000,
+    /// full bar is 10 000 independent trials over `k` in `{100, 1000,
     /// 4096}`; that is the nightly figure and it is reached by setting
     /// `BUDLUM_BUD_ACCEPTANCE_TRIALS`. The everyday `cargo test --lib` keeps
     /// the sweep's shape (both loss models, every `k`) at one trial per case:
     /// measured at eight trials a single acceptance test ran 73 of the suite's
     /// 84 minutes on a two-core host, so the default is a smoke cost, not a
     /// statistical bar. The nightly `bud_fountain_acceptance_suite` and an
-    /// explicit `BUDLUM_BUD_ACCEPTANCE_TRIALS=10000` keep the directive's
+    /// explicit `BUDLUM_BUD_ACCEPTANCE_TRIALS=10000` keep the full
     /// 99.99 % figure.
     const DEFAULT_ACCEPTANCE_TRIALS: usize = 1;
 
@@ -490,7 +490,7 @@ mod tests {
         );
     }
 
-    /// The directive's stronger figures stay reachable through the env, and a
+    /// The stronger figures stay reachable through the env, and a
     /// malformed value falls closed to the cheap default instead of a panic
     /// or an accidental mega-sweep.
     #[test]
@@ -661,7 +661,7 @@ mod tests {
             trials * 3 * 2,
             "both loss models ran every k in the sweep"
         );
-        // The directive's bar: at least 99.99 % recovery. Stated as a ratio so
+        // The bar: at least 99.99 % recovery. Stated as a ratio so
         // the nightly figure and the default both read the same rule. At the
         // debug default the denominator is `trials * 6`, far below 10 000, so
         // here the rule degenerates into "no failure at all"; the sweep that

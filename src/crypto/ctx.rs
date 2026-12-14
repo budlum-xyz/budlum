@@ -7,7 +7,7 @@
 //! The context is a second separation layer under the `BDLM_*` hash tags; it
 //! does not replace them.
 //!
-//! The table below is section 6.5 of plus a small set of
+//! The table below is the frozen context table plus a small set of
 //! registered extras for signing surfaces that exist today and are not in the
 //! table (`EXTRAS`). A context is at most 255 bytes (FIPS 204
 //! section 5.2); every string here is far shorter.
@@ -166,7 +166,7 @@ pub const ACCOUNT_POLICY: [&[u8]; 8] = [
 
 /// This constant is exposed for the tests in `src/crypto/primitives.rs` and for library users through the re-export in `src/crypto/domain_tags.rs`.
 ///
-/// table, in the order of section 6.5.
+/// The frozen context table, in its fixed order.
 pub const TABLE: &[&[u8]] = &[
     TX_V7,
     TX_V8,
@@ -236,7 +236,7 @@ mod tests {
             assert!(!seen.contains(ctx), "duplicate context string");
             seen.push(ctx);
         }
-        assert_eq!(TABLE.len(), 20, "section 6.5 lists twenty contexts");
+        assert_eq!(TABLE.len(), 20, "the context table lists twenty contexts");
     }
 
     #[test]

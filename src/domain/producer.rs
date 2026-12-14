@@ -659,8 +659,8 @@ pub fn build_pospace_certificate_commitment(
     build_quorum_certificate_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
-/// Build a `PoA` commitment with authority signatures
-///. `authorities` is the whole registered
+/// Build a `PoA` commitment with authority signatures.
+/// `authorities` is the whole registered
 /// set; `signers` are the key pairs that sign (each must be in the set).
 ///
 /// # Errors

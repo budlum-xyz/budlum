@@ -12,7 +12,7 @@
 //!   near_root, polkavm_root, tvm_root, utxo_root, plutus_root)` once any
 //!   expansion environment writes state.
 //! - Permissionless Universal Asset ID derivation (`BDLM_UEL_ASSET_V1`) and
-//!   per-environment deploy feature flags (R-21).
+//!   per-environment deploy feature flags.
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
@@ -197,7 +197,7 @@ pub fn derive_uel_asset_id(home_ee: EeId, home_ref: &[u8]) -> [u8; 32] {
 pub struct ExecutionState {
     /// `namespace -> (hex_key -> value_bytes)`.
     pub namespaces: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-    /// Environments frozen against new contract deployments (R-21).
+    /// Environments frozen against new contract deployments.
     /// Existing contracts and state remain readable and callable.
     #[serde(default)]
     pub deploy_frozen_ees: BTreeSet<u8>,
@@ -312,7 +312,7 @@ impl ExecutionState {
 
     /// Sets whether `ee` accepts new contract deployments without halting the chain.
     ///
-    /// exposed for: governance/operator EE feature flag control (`R-21`).
+    /// exposed for: governance/operator EE feature flag control.
     pub fn set_deploy_enabled(&mut self, ee: EeId, enabled: bool) {
         if enabled {
             self.deploy_frozen_ees.remove(&ee.0);
@@ -340,7 +340,7 @@ impl ExecutionState {
     }
 
     /// Refuses a secp256k1 sender or `CREATE`/`CREATE2` target that collides
-    /// with any registered 20-byte EVM alias (section 8.4.2 rule 3).
+    /// with any registered 20-byte EVM alias.
     ///
     /// exposed for: EVM worker / foreign envelope admission.
     pub fn check_evm_alias_collision(&self, candidate_evm_addr: &[u8; 20]) -> Result<(), String> {
@@ -396,7 +396,7 @@ impl ExecutionState {
 
     /// Total stored payload bytes in `ns` (for `budlum_state_bytes{ns}` metering).
     ///
-    /// exposed for: state growth metering (`R-12`).
+    /// exposed for: state growth metering.
     #[must_use]
     pub fn namespace_bytes(&self, ns: &str) -> u64 {
         self.namespaces.get(ns).map_or(0, |bucket| {
@@ -545,7 +545,7 @@ fn sparse_merkle_subtree(entries: &[([u8; 32], [u8; 32])], depth: usize) -> [u8;
     }
 }
 
-/// Depth-256 sparse binary Merkle proof for `bud_getExecutionProof` (section 8.10.6).
+/// Depth-256 sparse binary Merkle proof for `bud_getExecutionProof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UelExecutionProof {
     pub namespace: String,

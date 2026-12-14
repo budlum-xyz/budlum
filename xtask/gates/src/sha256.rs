@@ -2,8 +2,8 @@
 //!
 //! # Why this is here rather than a crate
 //!
-//! One gate compares a byte-exact block of a README against a digest the
-//! directive states in its text. That needs SHA-256 over a slice and nothing
+//! One gate compares a byte-exact block of a README against a pinned
+//! digest. That needs SHA-256 over a slice and nothing
 //! else: no streaming, no HMAC, no hex of a struct. `sha2` is already a
 //! dependency of the node crate, but `xtask/gates` is its own workspace and
 //! decides what reaches `main`; adding a crate to it to hash about a thousand

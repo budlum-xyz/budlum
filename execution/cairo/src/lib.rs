@@ -1,12 +1,12 @@
 //! Out-of-process deterministic Cairo (Starknet) UEL execution worker (
 //! `EeId::CAIRO = 0x06`).
 //!
-//! Audited license posture (`Section 8.2`): `lambdaclass/cairo-vm` (`Apache-2.0`)
+//! Audited license posture: `lambdaclass/cairo-vm` (`Apache-2.0`)
 //! and `starkware-libs/sequencer` (`blockifier`, `Apache-2.0`).
 //! Binds Starknet Account Abstraction (`__validate__`, `__validate_declare__`,
 //! `__execute__`) directly to the caller's post-quantum Budlum local alias, stores
 //! Sierra/CASM classes, contract instances, nonces, and `felt252` storage under
-//! `ee/cairo/state`, and enforces `Section 1.5` launch-closure on testnet `45261`
+//! `ee/cairo/state`, and enforces launch-closure on testnet `45261`
 //! until `PROPOSED_CAIRO_ACTIVATION_HEIGHT`.
 
 #![forbid(unsafe_code)]
@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
 
-/// Audited SPDX license identifier for `cairo-vm` and `blockifier` (`Section 8.2`).
+/// Audited SPDX license identifier for `cairo-vm` and `blockifier`.
 pub const AUDITED_CAIRO_ENGINE_SPDX: &str = "Apache-2.0";
 
-/// Budlum testnet chain ID (`Section 1.5`).
+/// Budlum testnet chain ID.
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Explicit activation fixture height; the public-testnet default remains closed.

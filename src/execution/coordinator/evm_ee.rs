@@ -8,7 +8,7 @@
 //!   `CALL`, `STATICCALL`, `CREATE`, `CREATE2`, `RETURN`, `REVERT`).
 //! - `CREATE` and `CREATE2` target collision guard against `uel/alias` (8.4.2 rule 3).
 //! - `SSTORE` state-growth gas metering (`STATE_GROWTH_GAS_PER_BYTE`) and exact
-//!   zero-slot deletion so `namespace_bytes("ee/evm/storage")` reflects live state (`R-12`).
+//!   zero-slot deletion so `namespace_bytes("ee/evm/storage")` reflects live state.
 //! - Precompile `0x000000000000000000000000000000000000B001` (`IBudlumUniversal`)
 //!   emitting `UniversalCallExecuted(uint8 ee, bytes target, bool ok)`.
 //! - Zero-balance ERC-20 / ERC-721 UEL pointers forwarding to home WASM contracts.

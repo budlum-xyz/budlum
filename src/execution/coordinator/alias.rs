@@ -1,6 +1,6 @@
 //! Unified account identities and deterministic per-environment aliases.
 //!
-//! Implements section 8.4:
+//! Implements:
 //! - Native accounts (32-byte PQ Address V3)
 //! - Foreign accounts (`BDLM_FOREIGN_ACCOUNT_V1`, classical Compatibility Lane)
 //! - Contract accounts (`BDLM_CONTRACT_ACCOUNT_V1`, deployed code)
@@ -51,7 +51,7 @@ pub enum AccountQuantumClass {
 }
 
 impl AccountQuantumClass {
-    /// Returns `true` when `actor` may mutate holdings of `target_owner` (K-3 / Y-7).
+    /// Returns `true` when `actor` may mutate holdings of `target_owner`.
     ///
     /// A classical foreign account may never touch holdings owned by a PQ account.
     /// exposed for: foreign envelope admission and UEL asset/UOL guards.

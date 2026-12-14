@@ -30,6 +30,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 # Required by `budlum_uel_abi::serve_connection`: `std::panic::catch_unwind`
-# converts worker panics into `Fault::WorkerPanic` receipts (Section 8.3.2).
+# converts worker panics into `Fault::WorkerPanic` receipts.
 [profile.release]
 panic = "unwind"

@@ -13,7 +13,7 @@
 //! 1. **An unreachable message.** Every `message` must be named by a field of
 //!    another message, or be the body of a request/response pair whose name
 //!    ends in `Request`/`Response`. A message nothing names is a placeholder
-//!    that was written and not used, which is the shape the directive forbids.
+//!    that was written and not used.
 //! 2. **A field numbered twice** inside one message, and **a field number
 //!    reused after deletion**, which the file records as `reserved`.
 //! 3. **A BOF-1 field in the proto.** The object header is canonical in
@@ -44,7 +44,7 @@ const PROTO: &str = "proto/budlum/bud/v1/bud.proto";
 /// Field names that would be a second encoding of the BOF-1 header.
 ///
 /// `version` is deliberately absent. BOF-1's `version` is the object format's
-/// version (always 1, section 6.3.2); a `version` field here is the protocol's,
+/// version (always 1); a `version` field here is the protocol's,
 /// and every Request carries one because a peer speaking another version has to
 /// be refused before its body is read. The four names below have no honest
 /// reading on this wire: the magic, the sealing flags and the payload belong to

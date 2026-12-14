@@ -1,13 +1,13 @@
-//! Static gate: `handover-and-recovery` (Section 7.6, Section 7.7).
+//! Static gate: `handover-and-recovery`.
 //!
 //! Verifies:
-//! 1. `src/registry/handover.rs` implements all Section 7.6 Instant Task Handover
+//! 1. `src/registry/handover.rs` implements all Instant Task Handover
 //!    deadlines (`SEAT_ABSENCE_HANDOVER_CHECKPOINTS = 2`, `CUSTODY_READ_TIMEOUT_MS = 2_000`,
 //!    share ack handover at the ack deadline, 20-block repair duty handover, next-block presence
-//!    aggregate fallback) and Section 7.7 40-block disaster recovery mode
-//!    (`FINALITY_STALL_RECOVERY_BLOCKS = 40`, `budlum_finality_stalled`, R-03 doc).
+//!    aggregate fallback) and the 40-block disaster recovery mode
+//!    (`FINALITY_STALL_RECOVERY_BLOCKS = 40`, `budlum_finality_stalled`).
 //! 2. `src/core/metrics.rs` registers `"budlum_finality_stalled"`.
-//! 3. `tests/churn/main.rs` exercises all seven  churn scenarios.
+//! 3. `tests/churn/main.rs` exercises all seven churn scenarios.
 
 use std::fs;
 use std::path::Path;
@@ -62,7 +62,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
-    Ok("handover-and-recovery: Section 7.6 AGD, 40-block disaster recovery, and churn suite verified".to_owned())
+    Ok("handover-and-recovery: Instant Task Handover, 40-block disaster recovery, and churn suite verified".to_owned())
 }
 
 pub fn self_test() -> Result<String, String> {

@@ -15,8 +15,8 @@
 //! in [`AggNode::on_tick`], the block producer asks [`AggNode::block_input`]
 //! and every committed block reports through [`AggNode::on_block`].
 //!
-//! An object travels with its transaction. The directive lists the envelope
-//! alone on `agg/object`; a transaction without a witness that arrives on
+//! An object travels with its transaction, not as a bare envelope on
+//! `agg/object`: a transaction without a witness that arrives on
 //! its own cannot be told from a forgery, and a store of unauthenticated
 //! transactions is free to fill for anyone. Carried together, the native
 //! check of the object is also the check of the transaction.

@@ -724,7 +724,7 @@ impl KeyPair {
         Self::from_seed(&seed)
     }
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CryptoError> {
-        // , the same rule as `ValidatorKeys::load`: the read side and
+        // The same rule as `ValidatorKeys::load`: the read side and
         // the write side agree on what a key file may look like.
         super::key_file::require_owner_only(path.as_ref())
             .map_err(|e| CryptoError::Io(e.to_string()))?;

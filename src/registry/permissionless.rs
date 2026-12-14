@@ -1,8 +1,8 @@
 //! Permissionless verifier/validator/relayer registry.
 //!
-//! Master-context rule: on PoW/PoS/BFT domains there is **no whitelist, no
-//! Admin-approval and no central gate**. Participation == staking. Security is
-//! Provided by economic incentive (stake) + slashing, never by permission.
+//! Rule: on PoW/PoS/BFT domains there is **no whitelist, no
+//! admin approval and no central gate**. Participation == staking. Security is
+//! provided by economic incentive (stake) + slashing, never by permission.
 //!
 //! This is a shared primitive: it is generic over [`RoleId`] so future
 //! Application layers (out of scope here) can reuse it with their own roles.
@@ -1024,7 +1024,7 @@ impl PermissionlessRegistry {
         current_epoch: u64,
     ) -> Result<Option<SlashOutcome>, EvidenceError> {
         report.is_actionable()?;
-        // V-4: a downtime/absence claim is never slashable evidence. It is
+        // A downtime/absence claim is never slashable evidence. It is
         // observed by the suspension tracker instead. Explicit settlement
         // bonds for an awarded but unexecuted job use a different door.
         if matches!(
@@ -2465,7 +2465,7 @@ mod tests {
         assert!(reg.withdraw(addr(7), roles::VALIDATOR, release).is_ok());
     }
 
-    /// V-4: a liveness/absence report produces no slash outcome, writes no
+    /// A liveness/absence report produces no slash outcome, writes no
     /// history and leaves the full bond untouched.
     #[test]
     fn a_liveness_report_is_non_actionable_and_never_cuts_stake() {
@@ -2621,7 +2621,7 @@ mod tests {
     }
 
     /// Even a zero configured liveness ratio does not turn an absence claim
-    /// into a slash record: absence belongs to suspension, not slashing (V-4).
+    /// into a slash record: absence belongs to suspension, not slashing.
     #[test]
     fn a_zero_ratio_liveness_report_is_still_not_actionable() {
         let params = RegistryParams {

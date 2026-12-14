@@ -335,7 +335,7 @@ impl Executor {
     /// ingest gate, including the `tx.nonce == account.nonce` check - the
     /// per-arm nonce bump is `saturating_add(1)`, not a re-validation. Any
     /// new caller that bypasses the gate owns the nonce invariant (
-    ///stated in full at `Blockchain::apply_block_effects`).
+    /// stated in full at `Blockchain::apply_block_effects`).
     pub fn apply_transaction(state: &mut AccountState, tx: &Transaction) -> Result<(), String> {
         Self::apply_transaction_checked(state, tx).map_err(|e| e.message().to_string())
     }
@@ -378,7 +378,7 @@ impl Executor {
         let remainder = max_fee % count;
         // A later recipient can overflow after an earlier one has been paid.
         // Aggregate duplicates and check every resulting balance before any
-        // write, so a refused transaction changes no account (G-4).
+        // write, so a refused transaction changes no account.
         let mut payouts = std::collections::BTreeMap::<Address, u64>::new();
         for (i, verifier_addr) in verifiers.iter().enumerate() {
             let extra = u64::from((i as u64) < remainder);
@@ -646,7 +646,7 @@ impl Executor {
                     })?;
                     let new_self_bond = v.stake.saturating_sub(delegated_stake);
                     // `!v.jailed && !liveness_suspended` is not decoration:
-                    // neither a timed jail nor a V-4 liveness suspension can
+                    // neither a timed jail nor a liveness suspension can
                     // be lifted silently by a 1-unit stake top-up. Likewise,
                     // delegated stake cannot shield a sub-floor self-bond.
                     v.active = v.stake >= min_stake
@@ -2175,7 +2175,7 @@ impl Executor {
                     }
                 }
 
-                // Constitution section 1: when an NFT is burned the data is physically deleted from B.U.D. storage.
+                // When an NFT is burned, its data is physically deleted from B.U.D. storage.
                 // Physical pruning is handled at Blockchain level (storage_registry.prune_content);
                 // Here we record the CID for the post-block prune hook.
                 tracing::info!(%cid, "NftBurn recorded - storage content pruning delegated to blockchain");
@@ -4289,9 +4289,9 @@ impl Executor {
                             .request_quota_increase(owner, *new_quota_bytes, *seq, epoch)
                             .map_err(refuse)?;
                     }
-                    // ResumeValidator (section 7.8.7): the suspension lifts
+                    // ResumeValidator: the suspension lifts
                     // one epoch later via `LivenessTracker::activate_due_resumes`;
-                    // absence itself never slashed (V-4).
+                    // absence itself never slashed.
                     ValidatorTx::Resume => {
                         state.liveness.request_resume(&tx.from, epoch);
                     }
@@ -5296,7 +5296,7 @@ impl Executor {
             }
             TransactionType::CanaryReveal { canary, proof } => {
                 // /: step two. A valid proof applies the alarm
-                // effect to the book in this block (INV-09). The bounty is
+                // effect to the book in this block. The bounty is
                 // zero (`QUANTUM_CANARY_BOUNTY_ATOMS`); nothing is minted.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
@@ -5415,7 +5415,7 @@ impl Executor {
     }
 
     /// Apply the transactions of a block whose claim fees are `claims`
-    /// (aggregation layer, directive section 7).
+    /// (aggregation layer).
     ///
     /// A transaction whose fee does not cover the claims it pays for fails:
     /// it is not executed and pays nothing. The claim fee of every other
@@ -6320,7 +6320,7 @@ mod tests {
         assert_eq!(state.get_balance(&team), 5_000);
     }
 
-    /// , the class: no money gate in the executor reads the raw
+    /// The class: no money gate in the executor reads the raw
     /// balance of the sender. A raw read skips the vesting lock.
     #[test]
     fn no_executor_gate_reads_the_raw_sender_balance() {
@@ -6639,9 +6639,15 @@ mod tests {
         let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
             .expect_err("a private transfer must remain refused on mainnet");
         assert_eq!(err.code(), "privacy_mainnet_disabled");
-        assert!(state.note_registry.contains_commitment(&c_in), "G-4");
-        assert!(!state.note_registry.contains_commitment(&c_out), "G-4");
-        assert_eq!(state.get_balance(&who), 1_000, "G-4: no fee on a refusal");
+        assert!(
+            state.note_registry.contains_commitment(&c_in),
+            "a refusal mutates nothing"
+        );
+        assert!(
+            !state.note_registry.contains_commitment(&c_out),
+            "a refusal mutates nothing"
+        );
+        assert_eq!(state.get_balance(&who), 1_000, "no fee on a refusal");
     }
 
     /// Note insertion is open on devnet (`45262`) and refused on mainnet (`45260`).
@@ -6689,8 +6695,11 @@ mod tests {
         let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
             .expect_err("note insertion must remain refused on mainnet");
         assert_eq!(err.code(), "privacy_mainnet_disabled");
-        assert!(!state.note_registry.contains_commitment(&c_main), "G-4");
-        assert_eq!(state.get_balance(&who), 900, "G-4");
+        assert!(
+            !state.note_registry.contains_commitment(&c_main),
+            "a refusal mutates nothing"
+        );
+        assert_eq!(state.get_balance(&who), 900, "a refusal mutates nothing");
     }
 
     /// AI execution proofs are open on devnet (`45262`) and gated on mainnet (`45260`).
@@ -6744,8 +6753,12 @@ mod tests {
         let err = Executor::apply_transaction_checked(&mut state, &tx_mainnet)
             .expect_err("an AI execution proof must remain refused on mainnet");
         assert_eq!(err.code(), "ai_layer_testnet_closed");
-        assert_eq!(state.get_balance(&who), 1_000, "G-4");
-        assert_eq!(state.ai_registry.state_root(), [0u8; 32], "G-4");
+        assert_eq!(state.get_balance(&who), 1_000, "a refusal mutates nothing");
+        assert_eq!(
+            state.ai_registry.state_root(),
+            [0u8; 32],
+            "a refusal mutates nothing"
+        );
     }
 
     /// AI inference entry is open on devnet; public networks remain closed.
@@ -6785,8 +6798,16 @@ mod tests {
                     "chain {chain_id}: {:?}",
                     tx.tx_type
                 );
-                assert_eq!(state.get_balance(&who), 1_000_000, "G-4");
-                assert_eq!(state.ai_registry.state_root(), [0u8; 32], "G-4");
+                assert_eq!(
+                    state.get_balance(&who),
+                    1_000_000,
+                    "a refusal mutates nothing"
+                );
+                assert_eq!(
+                    state.ai_registry.state_root(),
+                    [0u8; 32],
+                    "a refusal mutates nothing"
+                );
             }
         }
     }
@@ -7122,7 +7143,7 @@ mod tests {
         );
     }
 
-    /// G-4 at the boundary itself: the guard runs before the liquidity probe,
+    /// Refusals mutate nothing, at the boundary itself: the guard runs before the liquidity probe,
     /// which creates the sender row. A refusal from an address that holds
     /// nothing must leave that address absent, not funded-with-zero.
     #[test]
@@ -7143,7 +7164,7 @@ mod tests {
         assert!(Executor::apply_transaction_checked(&mut state, &tx).is_err());
         assert!(
             !state.accounts.contains_key(&stranger),
-            "G-4: a refused door must not create an account row"
+            "a refused door must not create an account row"
         );
     }
 
@@ -7380,7 +7401,7 @@ mod tests {
             .expect("stake top-up succeeds without lifting liveness suspension");
         assert!(
             !state.get_validator(&validator).unwrap().active,
-            "1-unit Stake top-up must never lift a V-4 liveness suspension"
+            "1-unit Stake top-up must never lift a liveness suspension"
         );
         assert!(state.liveness.is_suspended(&validator));
     }

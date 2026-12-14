@@ -379,7 +379,7 @@ fn review_2_cross_ee_alias_collision_and_bounded_solana_window() {
         Err(ForeignAdmissionError::AliasCollision)
     );
 
-    // Bounded Solana signature eviction across 150-blockhash window (R-12).
+    // Bounded Solana signature eviction across 150-blockhash window.
     let bh0 = [0xA0u8; 32];
     state.execution_state.foreign_lane.record_blockhash(bh0);
     let sol_seed = [0x51u8; 32];
@@ -425,7 +425,7 @@ fn review_2_cross_ee_alias_collision_and_bounded_solana_window() {
             .foreign_lane
             .seen_solana_signatures
             .is_empty(),
-        "expired blockhash signatures must be evicted to bound memory ( / R-12)"
+        "expired blockhash signatures must be evicted to bound memory"
     );
     assert_eq!(
         coord.process_foreign_envelope(
@@ -613,7 +613,7 @@ fn review_2_random_cross_ee_bud_conservation_holds() {
             deployed_targets.push((ee, recs[0].output.clone()));
         }
 
-        // Verify Y-5 zero-balance pointer invariant alongside randomized cross-EE calls.
+        // Verify the zero-balance pointer invariant alongside randomized cross-EE calls.
         let evm_home = deployed_targets[0].1.clone();
         let asset = register_asset_entry(
             &mut state,
@@ -723,7 +723,7 @@ fn review_2_random_cross_ee_bud_conservation_holds() {
             assert_eq!(
                 state.get_attos_balance(&ptr_bud),
                 0,
-                "pointer contract must hold zero BUD balance (Y-5)"
+                "pointer contract must hold zero BUD balance"
             );
         }
 
@@ -735,7 +735,7 @@ fn review_2_random_cross_ee_bud_conservation_holds() {
     assert_eq!(supply_a, supply_b);
     assert_eq!(
         root_a, root_b,
-        "identical multi-EE workload must yield identical execution_root (G-2 / R-11)"
+        "identical multi-EE workload must yield identical execution_root"
     );
 }
 
@@ -762,7 +762,7 @@ impl ExecutionEnvironment for FaultingWorkerEe {
     ) -> Result<budlum_uel_abi::EeOutcome, EeFault> {
         Err(EeFault {
             ee: EeId::SVM,
-            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, "simulated worker crash R-01"),
+            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, "simulated worker crash"),
         })
     }
     fn query(
@@ -786,7 +786,7 @@ fn review_2_risk_matrix_r01_r08_r18_r21_and_rpc_isolation() {
     state.credit_account(&sender, 500);
     let supply_before = total_supply_invariant_attos(&state);
 
-    // R-01 / Y-6: Worker fault produces deterministic Fault receipt without halting node.
+    // Worker fault produces deterministic Fault receipt without halting node.
     let mut coord = ExecutionCoordinator::new();
     coord.register_worker(WorkerEndpoint::in_process(|| Box::new(FaultingWorkerEe)));
     let ctx1 = test_block_ctx(1);
@@ -819,13 +819,13 @@ fn review_2_risk_matrix_r01_r08_r18_r21_and_rpc_isolation() {
     ));
     assert_eq!(total_supply_invariant_attos(&state), supply_before);
 
-    // R-18: Per-EE soft BGU cap (`30_000_000 BGU` for EVM) refuses single-EE block monopolization.
+    // Per-EE soft BGU cap (`30_000_000 BGU` for EVM) refuses single-EE block monopolization.
     let mut meter = BlockBguMeter::new();
     assert!(meter.record_used(EeId::EVM, EVM_SOFT_BGU_LIMIT).is_ok());
     assert!(meter.check_admissible(EeId::EVM, 1).is_err());
     assert!(meter.check_admissible(EeId::WASM, 10_000_000).is_ok());
 
-    // R-21: Freezing deployments on one EE refuses new deploys while other EEs still deploy.
+    // Freezing deployments on one EE refuses new deploys while other EEs still deploy.
     let mut normal_coord = ExecutionCoordinator::new();
     state.execution_state.set_deploy_enabled(EeId::MOVE, false);
     let mut move_code = Vec::from(MOVE_BINARY_MAGIC);
@@ -857,7 +857,7 @@ fn review_2_risk_matrix_r01_r08_r18_r21_and_rpc_isolation() {
     assert_eq!(frozen_rec[0].status, UelReceiptStatus::DeployFrozen);
     state.execution_state.set_deploy_enabled(EeId::MOVE, true);
 
-    // R-08 / G-1: Compatibility RPC gateways accept `&AccountState` (cannot mutate state)
+    // Compatibility RPC gateways accept `&AccountState` (cannot mutate state)
     // and bound oversized/malformed requests deterministically.
     let root_pre_rpc = state.execution_state.execution_root();
     let oversized = "x".repeat(300 * 1024);

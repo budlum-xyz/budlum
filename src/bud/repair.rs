@@ -195,7 +195,7 @@ pub fn verify_renewal_symbol(
 }
 
 /// Deterministic 1%-per-epoch draw deciding whether a repair batch is audited
-/// against reconstructed source symbols (Section 6.10.8).
+/// against reconstructed source symbols.
 #[must_use]
 pub fn should_audit_repair_batch(epoch_seed: &[u8; 32], object: &ObjectKey, segment: u64) -> bool {
     let h = hash_fields_bytes(&[REPAIR_TAG, epoch_seed, object, &segment.to_le_bytes()]);
@@ -232,17 +232,17 @@ pub fn verify_repaired_symbol(
 }
 
 /// Calculate the 1% stake slash (`stake / 100`) imposed on a validator that
-/// submits a fraudulent repair (`bud_bad_repair_is_slashed`, Section 6.10.8).
+/// submits a fraudulent repair (`bud_bad_repair_is_slashed`).
 #[must_use]
 pub const fn bad_repair_slash_amount(repairer_stake: u64) -> u64 {
     ((repairer_stake as u128 * BAD_REPAIR_SLASH_BPS as u128) / 10_000) as u64
 }
 
 /// Blocks an assigned Full validator has to submit `RecordRepair` before
-/// Instant Task Handover transfers the task to the next candidate (Section 7.6: 20 blocks).
+/// Instant Task Handover transfers the task to the next candidate (20 blocks).
 pub const REPAIR_TASK_HANDOVER_BLOCKS: u64 = 20;
 
-/// Scheduled segment repair duty tracked for 20-block Instant Task Handover (Section 7.6).
+/// Scheduled segment repair duty tracked for 20-block Instant Task Handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduledRepairDuty {
     pub object: ObjectKey,
@@ -253,7 +253,7 @@ pub struct ScheduledRepairDuty {
 }
 
 /// Hand over a scheduled repair duty to the next Full candidate if `RecordRepair`
-/// was not initiated within `REPAIR_TASK_HANDOVER_BLOCKS` blocks (Section 7.6).
+/// was not initiated within `REPAIR_TASK_HANDOVER_BLOCKS` blocks.
 #[must_use]
 pub fn handover_expired_repair_duty(
     duty: &ScheduledRepairDuty,

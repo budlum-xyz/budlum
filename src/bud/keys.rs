@@ -3,7 +3,7 @@
 //!
 //! exposed for wallet SDK key derivation and X-Wing grant capsule sealing.
 //!
-//! Per Section 6.8.1.3 & Section 6.21.5:
+//! Key rules:
 //! * Content keys are derived deterministically per object from the wallet seed
 //!   (or supplied from fresh randomness).
 //! * Same-owner sealed deduplication maps `HMAC-SHA-256(owner_dedup_key, content)`
@@ -150,7 +150,7 @@ pub fn open_key_package(
     Ok((obj, ContentKey(key)))
 }
 
-/// Client-local same-owner sealed deduplication index (Section 6.8.1.3).
+/// Client-local same-owner sealed deduplication index.
 /// Never published on chain in plaintext.
 #[derive(Clone, Default)]
 pub struct ClientSealedDedupIndex {

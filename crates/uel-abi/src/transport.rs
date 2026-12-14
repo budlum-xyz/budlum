@@ -1,5 +1,4 @@
-//! The Unix-domain-socket transport between the coordinator and a worker
-//! .
+//! The Unix-domain-socket transport between the coordinator and a worker.
 //!
 //! Two roles. [`EeClient`] is the coordinator's side: it connects, handshakes,
 //! sends a request and, while the worker executes, answers the worker's host

@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 /// Activation and intra-EE (`Block-STM`) policy for deterministic parallel block
-/// scheduling (`Section 1.5`).
+/// scheduling.
 ///
 /// Convenience: passed to `execute_block_with_policy` by coordinator and benchmarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,7 +550,7 @@ fn run_isolated_transfer(base: &AccountState, tx: &Transaction) -> BudlumResult<
 /// Execute `transactions` against `state` using deterministic `AccessSet` waves,
 /// scoped worker threads, and sequential fallback on conflicts or global barriers.
 ///
-/// Failure-atomic (`G-4`): on any transaction error, `state` is left untouched.
+/// Failure-atomic: on any transaction error, `state` is left untouched.
 pub fn execute_block_checked(
     state: &mut AccountState,
     transactions: &[Transaction],

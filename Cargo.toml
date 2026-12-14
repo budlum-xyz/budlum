@@ -186,7 +186,7 @@ budlum-note-packing = { path = "crates/note-packing" }
 budlum-uel-abi = { path = "crates/uel-abi" }
 # B.U.D. A0 codec registry.
 bud-codec = { path = "crates/bud-codec" }
-# The wire types the node and the mobile core both bind (K-4). The phone must
+# The wire types the node and the mobile core both bind. The phone must
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }

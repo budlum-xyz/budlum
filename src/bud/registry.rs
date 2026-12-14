@@ -522,7 +522,7 @@ pub struct PaidViewRecord {
 }
 
 /// One replacement of an object: a second, better representation of the same
-/// content (section 6.14).
+/// content.
 ///
 /// The content id never changes. The replacement only moves which object
 /// carries the content: the references move at the proposal, the old shares
@@ -1067,7 +1067,7 @@ impl BudRegistry {
     }
 
     /// Whether `nft` authorizes reads of `object`, accounting for finalized and
-    /// pending Section 6.14 `ReplaceObject` redirects (`old -> new` moves
+    /// pending `ReplaceObject` redirects (`old -> new` moves
     /// `nfts[nft]` at proposal time while `old` stays live until `new` ACKs).
     #[must_use]
     pub fn nft_matches_object(&self, nft: &NftId, object: &ObjectKey) -> bool {
@@ -1083,7 +1083,7 @@ impl BudRegistry {
         if bound_key == resolved_key {
             return true;
         }
-        // During a pending (unfinalized) Section 6.14 replacement `old -> new`,
+        // During a pending (unfinalized) replacement `old -> new`,
         // `replace_object` moves `nfts[nft]` to `new` immediately while `old`
         // remains live until `new` is ACKed. Walk pending replacement targets
         // so NFT holders keep read access throughout the handover window.
@@ -1892,7 +1892,7 @@ impl BudRegistry {
             .map(|(old, _)| *old)
     }
 
-    /// Resolve `key` to its live [`ObjectEntry`], following finalized Section 6.14
+    /// Resolve `key` to its live [`ObjectEntry`], following finalized
     /// `ReplaceObject` redirects up to 16 hops while rejecting tombstoned,
     /// cyclic, or missing targets.
     #[must_use]
@@ -2134,7 +2134,7 @@ impl BudRegistry {
             .unwrap_or(0)
     }
 
-    /// Item 6 of section 6.14: every new share of `key` is confirmed, so every
+    /// Every new share of `key` is confirmed, so every
     /// object it replaced releases its shares. The old commitment keeps
     /// answering, as a redirect to `key`.
     fn release_replaced(&mut self, key: &ObjectKey) {
@@ -3532,7 +3532,7 @@ impl BudRegistry {
         Ok(())
     }
 
-    /// `ReplaceObject` (Section 6.14): propose a second representation of the
+    /// `ReplaceObject`: propose a second representation of the
     /// same content under the canonical attested transaction encoding.
     ///
     /// A public proposal comes from a Full holder of the old placement;
@@ -4068,8 +4068,7 @@ impl BudRegistry {
             }
         }
         // The new object carries the content from here on, so it enters the
-        // public dedup index and any replaced object may let its custody go
-        // (section 6.14, item 6).
+        // public dedup index and any replaced object may let its custody go.
         if n > 0
             && complete
             && self

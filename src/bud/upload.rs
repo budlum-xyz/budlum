@@ -20,10 +20,10 @@ use crate::core::hash::hash_fields_bytes;
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
-/// libp2p streaming upload protocol identifier (Section 6.11.3).
+/// libp2p streaming upload protocol identifier.
 pub const UPLOAD_PROTOCOL_ID: &str = "/budlum/bud/upload/1";
 
-/// Maximum content bytes per upload session (16 GiB, Section 6.21.1).
+/// Maximum content bytes per upload session (16 GiB).
 pub const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// The gateway session holds its whole input in memory, so it takes small
@@ -34,31 +34,31 @@ pub const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// holder its symbols.
 pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP (Section 6.11.3).
+/// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
 pub const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
 
-/// Maximum open upload sessions per account (Section 6.21.1).
+/// Maximum open upload sessions per account.
 pub const MAX_OPEN_SESSIONS_PER_ACCOUNT: usize = 4;
 
-/// Maximum daily uploaded bytes per account (64 GiB, Section 6.21.1).
+/// Maximum daily uploaded bytes per account (64 GiB).
 pub const MAX_DAILY_UPLOAD_BYTES_PER_ACCOUNT: u64 = 64 * 1024 * 1024 * 1024;
 
-/// Maximum concurrent upload sessions per gateway node (Section 6.21.1).
+/// Maximum concurrent upload sessions per gateway node.
 pub const MAX_GATEWAY_SESSIONS: usize = 64;
 
-/// Upload session TTL in seconds (6 hours, Section 6.21.1).
+/// Upload session TTL in seconds (6 hours).
 pub const UPLOAD_SESSION_TTL_SECS: u64 = 6 * 3600;
 
-/// Minimum paid lifetime in epochs (~30 days at 150s epochs = 17,280 epochs; Section 6.21.1).
+/// Minimum paid lifetime in epochs (~30 days at 150s epochs = 17,280 epochs).
 pub const MIN_LIFETIME_DAYS: u64 = 30;
 
-/// Maximum paid lifetime in days (10 years = 3,650 days; Section 6.21.1).
+/// Maximum paid lifetime in days (10 years = 3,650 days).
 pub const MAX_LIFETIME_DAYS: u64 = 3_650;
 
-/// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB, Section 6.4 rule 2).
+/// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB).
 pub const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Minimum pixel-verified frames per segment above 64 MiB (Section 6.4 rule 2).
+/// Minimum pixel-verified frames per segment above 64 MiB.
 pub const LARGE_OBJECT_MIN_SAMPLE_PER_SEGMENT: usize = 32;
 
 /// Closed BOF-1 flag bit 3 refused on testnet (`bud_closed_features_refuse`, T41).
@@ -148,7 +148,7 @@ pub fn admit_testnet_flags(raw_flags: u8) -> Result<Flags, UploadError> {
 }
 
 /// Deterministically choose which frame indices of a segment must undergo pixel
-/// QR round-trip verification per Section 6.4 rule 2:
+/// QR round-trip verification:
 /// - `payload_len <= 64 MiB`: every frame (`0..frame_count`).
 /// - `payload_len > 64 MiB`: at least `32` frames per segment AND at least `1%`
 ///   of `frame_count`, derived deterministically from `(commitment, segment)`.
@@ -260,12 +260,12 @@ struct ActiveUploadSession {
 
 impl Drop for ActiveUploadSession {
     fn drop(&mut self) {
-        // Section 6.4 Y14: wipe session content buffer on finish, cancel, or drop.
+        // Wipe session content buffer on finish, cancel, or drop.
         self.buffer.zeroize();
     }
 }
 
-/// Node-local upload session manager enforcing Section 6.21.1 limits.
+/// Node-local upload session manager enforcing upload limits.
 #[derive(Default)]
 pub struct UploadSessionManager {
     next_id: u64,

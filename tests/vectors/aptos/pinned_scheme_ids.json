@@ -6,5 +6,5 @@
   "scheme_ids": [0, 1, 2, 3, 4, 5, 250, 251, 252, 253, 254, 255],
   "reserved_alias_scheme_byte": 189,
   "reserved_byte_is_used": false,
-  "note": "Directive 8.4.2 rule 2. The Move alias is SHA3-256(address32 || 0xBD). A framework change requires repeating this verification for the new commit."
+  "note": "The Move alias is SHA3-256(address32 || 0xBD). A framework change requires repeating this verification for the new commit."
 }

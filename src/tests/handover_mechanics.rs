@@ -1,4 +1,4 @@
-//! Instant Duty Handover (Section 7.6) and Disaster Recovery (Section 7.7) tests.
+//! Instant Duty Handover and Disaster Recovery tests.
 
 use crate::validators::handover::{
     FINALITY_STALL_BLOCKS, FINALITY_STALL_CHECKPOINTS, FULL_DURABILITY_UNSEEN_HOURS,

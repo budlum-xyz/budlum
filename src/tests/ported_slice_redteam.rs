@@ -273,7 +273,7 @@ fn a_revocation_is_not_a_toggle() {
     let c = credential(9, 100, Some(1_000));
     let id = credential_id(&c);
     // Setup through the Op layer: this test is about revocation semantics
-    // ( moved third-party issuance consent to the door).
+    // (third-party issuance consent moved to the door).
     registry
         .apply(
             &POA,
@@ -420,7 +420,7 @@ fn the_same_credential_cannot_be_issued_twice() {
     let mut c = credential(9, 100, Some(1_000));
     c.subject = addr(9);
     // Setup through the Op layer: this test is about revocation semantics
-    // ( moved third-party issuance consent to the door).
+    // (third-party issuance consent moved to the door).
     registry
         .apply(
             &POA,

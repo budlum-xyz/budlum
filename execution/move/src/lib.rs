@@ -5,7 +5,7 @@
 //! - Block-STM disabled (`BLOCK_STM_ENABLED = false`): strictly sequential execution
 //!   within the out-of-process worker.
 //! - Reserved `0xBD` local-alias authentication-key scheme byte verified unused in the
-//!   pinned `aptos-core` commit (`move_alias_scheme_byte_is_unused`, Section 8.4.2 rule 2).
+//!   pinned `aptos-core` commit (`move_alias_scheme_byte_is_unused`).
 //! - `0x1` staking and governance modules disabled; `0x1::randomness` bound to Budlum
 //!   `BlockContext`.
 //! - Native module `0x1::budlum_universal::call` bridging `octa` (`10^10` attoBUD) value
@@ -35,16 +35,16 @@ use crate::framework::{
     verify_move_module_bytes, CompiledMoveModule, MoveOp, FRAMEWORK_ADDRESS,
 };
 
-/// Canonical UEL namespace for Move modules and account resources (Section 8.10).
+/// Canonical UEL namespace for Move modules and account resources.
 pub const NS_MOVE_STATE: &str = "ee/move/state";
 
 /// `Block-STM` parallel scheduler flag -- permanently `false` on Budlum.
 pub const BLOCK_STM_ENABLED: bool = false;
 
-/// Conversion factor from 1 Aptos internal gas unit to BGU (`Section 8.9`).
+/// Conversion factor from 1 Aptos internal gas unit to BGU.
 pub const APTOS_GAS_TO_BGU: u64 = 100;
 
-/// Environment soft gas cap in BGU (`Section 8.9`: `24,000,000` BGU).
+/// Environment soft gas cap in BGU (`24,000,000` BGU).
 pub const MOVE_SOFT_GAS_LIMIT_BGU: u64 = 24_000_000;
 
 /// AttoBUD per Move `octa` (`10^-8` BUD = `10^10` attoBUD).
@@ -282,7 +282,7 @@ impl MoveWorker {
     ) -> Result<Option<Vec<u8>>, StepErr> {
         if is_disabled_framework_module(&FRAMEWORK_ADDRESS, module_name) {
             return Err(StepErr::Revert(format!(
-                "Aptos module 0x1::{module_name} is disabled on Budlum (Section 8.15)"
+                "Aptos module 0x1::{module_name} is disabled on Budlum"
             )));
         }
         match (module_name, function_name) {
@@ -329,7 +329,7 @@ impl MoveWorker {
                 }
             }
             ("budlum_universal", "call") => {
-                // Signature (Section 8.7.2 Move):
+                // Signature:
                 // call(caller: &signer, ee: u8, target: vector<u8>, input: vector<u8>,
                 //      value_octas: u64, gas_bgu: u64): (bool, vector<u8>)
                 charge_bgu(host, gas_used, 8 * APTOS_GAS_TO_BGU, cap)?;

@@ -1,11 +1,11 @@
 //! Per-block IPC read cache and nested transaction/universal-call overlays.
 //!
-//! Implements sections 8.3.3 item 2, 8.3.4, and 8.7.3:
+//! Contents:
 //! - `BlockReadCache` caches committed `(namespace, key)` reads for one block
 //!   and invalidates keys touched by committed writes or universal calls.
 //! - `TxOverlay` stacks one root transaction frame plus up to 8 cross-EE
 //!   `UniversalCall` frames, rolling back failed frames without leaving state
-//!   mutations behind (G-4).
+//!   mutations behind.
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
@@ -16,7 +16,7 @@ use budlum_uel_abi::{EeId, EeLog, HostError};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum cross-environment `UniversalCall` nesting depth (section 8.7.3 item 5).
+/// Maximum cross-environment `UniversalCall` nesting depth.
 pub const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
 
 /// Block-scoped read cache in front of committed `ExecutionState`.
@@ -283,7 +283,7 @@ impl TxOverlay {
         }
     }
 
-    /// Rolls back the root transaction frame (`G-4`: zero state or balance mutations).
+    /// Rolls back the root transaction frame (zero state or balance mutations).
     pub fn rollback_root(&mut self, state: &mut AccountState) {
         while self.frames.len() > 1 {
             let _ = self.frames.pop();

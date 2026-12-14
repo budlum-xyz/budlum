@@ -172,7 +172,7 @@ pub fn commit_object(object: &[u8], profile: &Profile) -> Option<ObjectCommitmen
 
 /// Refusal reasons for [`SegmentStreamCommitter`].
 ///
-/// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+/// WIRING: streaming multi-GiB object ingestion path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCommitError {
     /// More bytes were pushed than declared in `expected_len`.
@@ -193,9 +193,9 @@ pub enum StreamCommitError {
 
 /// Streaming B.U.D. segment committer holding at most one active segment
 /// buffer in memory (`<= profile.segment_bytes()`, well below the two-segment
-/// ceiling of  item 4).
+/// ceiling).
 ///
-/// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+/// WIRING: streaming multi-GiB object ingestion path.
 #[derive(Debug, Clone)]
 pub struct SegmentStreamCommitter {
     layout: Segmentation,
@@ -210,7 +210,7 @@ pub struct SegmentStreamCommitter {
 impl SegmentStreamCommitter {
     /// Create a streaming committer for an object of `expected_len` bytes.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
     pub fn new(expected_len: u64, profile: &Profile) -> Option<Self> {
         let layout = Segmentation::new(expected_len, profile)?;
@@ -235,7 +235,7 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::LengthExceeded`] if `chunk` pushes total
     /// bytes past the declared `expected_len`.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), StreamCommitError> {
         let attempted = self.received.saturating_add(chunk.len() as u64);
         if attempted > self.layout.object_len() {
@@ -268,7 +268,7 @@ impl SegmentStreamCommitter {
 
     /// Peak bytes held in the segment buffer across the lifetime of this stream.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
     pub const fn peak_buffered_bytes(&self) -> usize {
         self.peak_buffered
@@ -282,7 +282,7 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::IncompleteObject`] if fewer than
     /// `expected_len` bytes were pushed.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path ( item 4; T3/T4).
+    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn finish(mut self) -> Result<ObjectCommitment, StreamCommitError> {
         if self.received != self.layout.object_len() {
             return Err(StreamCommitError::IncompleteObject {

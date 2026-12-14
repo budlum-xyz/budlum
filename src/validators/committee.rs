@@ -1,23 +1,23 @@
 //! The finality committee: seats, the seat quorum and the seat bitmap.
 //!
 //! Finality is counted in seats, not in validators and not in raw stake. Each
-//! epoch a committee of `S` seats is derived from the eligible Full validators
-//! (section 7.4.2). A validator holds seats in proportion to its weight, but no
+//! epoch a committee of `S` seats is derived from the eligible Full validators.
+//! A validator holds seats in proportion to its weight, but no
 //! validator holds more than a quarter of the seats, so one departure cannot
 //! drop the remaining seats below the two thirds quorum. The quorum for a
 //! checkpoint is `floor(2 * A / 3) + 1` seats, where `A` is the number of
-//! occupied seats (section 7.4.3). The validator-count quorum is gone: a
+//! occupied seats. The validator-count quorum is gone: a
 //! thousand low-weight validators no longer hold finality hostage to a head
 //! count, and a phone leaving never touches it.
 //!
 //! The table is a pure function of the epoch, the epoch randomness and the
 //! eligible set, so every honest node derives the same table from the same
-//! finalized state (V-3). Seat allocation uses the largest remainder method;
+//! finalized state. Seat allocation uses the largest remainder method;
 //! ties break on `SHA3-256(BDLM_SEAT_TIE_V1 || randomness || address)`, the
 //! smaller hash winning. Each seat carries an ordered standby list of `R`
 //! distinct other validators, ranked by a stake-weighted rendezvous hash
 //! `SHA3-256(BDLM_SEAT_STANDBY_V1 || randomness || epoch || seat || address)`.
-//! The instant seat handover (section 7.5) walks these lists.
+//! The instant seat handover walks these lists.
 //!
 //! All arithmetic is integer. The rendezvous score compares `hash * weight`
 //! cross products in `u128`, so the order is identical on every architecture
@@ -29,12 +29,12 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The ceiling on the committee size, `S_max` (section 7.4.2).
+/// The ceiling on the committee size, `S_max`.
 /// TESTNET-DEFAULT: governance replaces this once measured.
 pub const COMMITTEE_MAX_SEATS: usize = 128;
 /// The seats drawn per eligible validator before the ceiling binds: `S = min(S_max, 4 * |E|)`.
 pub const SEATS_PER_VALIDATOR: usize = 4;
-/// The length of each seat's standby list, `R` (section 7.4.2).
+/// The length of each seat's standby list, `R`.
 /// TESTNET-DEFAULT: governance replaces this once measured.
 pub const SEAT_STANDBY_DEPTH: usize = 3;
 
@@ -141,13 +141,13 @@ impl SeatBitmap {
     }
 }
 
-/// The participation record a checkpoint block carries (section 7.5.1).
+/// The participation record a checkpoint block carries.
 ///
 /// The block at `h_j` names the seats whose precommits for `h_{j-1}` the
 /// proposer collected. An honest proposer records every vote it saw. The
 /// record is consensus data: the next seat table is derived from the records
 /// of two consecutive finalized blocks, so every honest node derives the same
-/// table (V-3).
+/// table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatParticipation {
     /// The checkpoint the recorded votes were cast for, `h_{j-1}`.
@@ -209,7 +209,7 @@ pub struct CommitteeTable {
     /// The epoch the committee serves.
     pub epoch: u64,
     /// The finalized checkpoint height the table was derived from (the seat
-    /// table version a vote binds to, section 7.4.4).
+    /// table version a vote binds to).
     pub version: u64,
     /// The seats, in seat-index order.
     pub seats: Vec<Seat>,
@@ -318,7 +318,7 @@ impl CommitteeTable {
     }
 
     /// Derive the committee from a finality snapshot, using the epoch
-    /// randomness of the hash-chain election (section 7.4.7). The snapshot is
+    /// randomness of the hash-chain election. The snapshot is
     /// the eligible Full set: active, consensus-ready and PoP-verified. While
     /// the hash-chain election runs in shadow mode the reveal list is empty,
     /// so the randomness is the canonical epoch value the chain derives today;
@@ -360,8 +360,8 @@ impl CommitteeTable {
             .count()
     }
 
-    /// The seat quorum for `active` occupied seats: `floor(2 * active / 3) + 1`
-    /// (section 7.4.3). An empty committee needs one seat it does not have, so
+    /// The seat quorum for `active` occupied seats: `floor(2 * active / 3) + 1`.
+    /// An empty committee needs one seat it does not have, so
     /// it can never finalize.
     #[must_use]
     pub fn quorum(active: usize) -> usize {
@@ -391,7 +391,7 @@ impl CommitteeTable {
     }
 
     /// The number of seats covered by a set of voters. A voter signs once and
-    /// covers every seat it holds (section 7.4.3); a voter outside the
+    /// covers every seat it holds; a voter outside the
     /// committee covers nothing.
     pub fn covered_seats<'a>(&self, voters: impl IntoIterator<Item = &'a Address>) -> usize {
         // Count through the bitmap, not by summing per voter: a seat is covered
@@ -414,7 +414,7 @@ impl CommitteeTable {
         bitmap
     }
 
-    /// Apply Instant Seat Handover (section 7.5.1) and return the table for the
+    /// Apply Instant Seat Handover and return the table for the
     /// next checkpoint.
     ///
     /// `previous` and `current` are the participation records of the two
