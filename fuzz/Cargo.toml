@@ -225,6 +225,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_frame_stream_decode"
+path = "fuzz_targets/bud_frame_stream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_apng_decode"
+path = "fuzz_targets/bud_apng_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_qr_layout_read"
 path = "fuzz_targets/bud_qr_layout_read.rs"
 test = false
