@@ -116,6 +116,18 @@ gates = [
 ]
 
 [[feature]]
+id = "gateway_upload"
+state = "open"
+evidence = "gateway_upload_is_open_on_testnet"
+gates = [
+    "a_gateway_upload_reaches_every_first_holder",
+    "an_upload_finish_before_registration_delivers_nothing",
+    "a_full_delivery_queue_refuses_new_sessions",
+    "a_failed_push_is_sent_again",
+    "upload_finish_queues_a_new_object_until_its_registration",
+]
+
+[[feature]]
 id = "reference_discovery"
 state = "closed"
 evidence = "reference_discovery_is_closed_on_testnet"

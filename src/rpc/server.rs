@@ -9061,6 +9061,34 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageGetGrant", request).await
     }
 
+    async fn storage_upload_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageUploadOpen", request).await
+    }
+
+    async fn storage_upload_append(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageUploadAppend", request).await
+    }
+
+    async fn storage_upload_finish(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageUploadFinish", request).await
+    }
+
+    async fn storage_upload_status(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageUploadStatus", request).await
+    }
+
     async fn storage_put_symbols(
         &self,
         request: serde_json::Value,

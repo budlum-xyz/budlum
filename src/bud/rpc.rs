@@ -19,10 +19,16 @@
 //! * Unsigned transaction bodies: `bud_storagePrepareBurn`,
 //!   `bud_storagePrepareRenew`. Every write is an ordinary signed
 //!   transaction.
-//! * Node-local doors, not served on the public RPC: the upload sessions of
-//!   an upload gateway (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
-//!   `bud_storageUploadFinish`), `bud_storageFetchBundle` and
-//!   `bud_storageAuditRepairSymbol`.
+//! * Gateway uploads, for a user who reaches only this node: an upload
+//!   session (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
+//!   `bud_storageUploadFinish`) codes a small object (at most
+//!   `MAX_BUFFERED_UPLOAD_BYTES`) and queues it for delivery; the owner signs
+//!   its `RegisterObject` naming this gateway, and once the registration is
+//!   on chain the node pushes every share to its holder
+//!   (`crate::network::gateway_delivery`). `bud_storageUploadStatus` counts
+//!   the shares delivered. Longer content is coded on the client.
+//! * Node-local doors, not served on the public RPC: `bud_storageFetchBundle`
+//!   and `bud_storageAuditRepairSymbol`.
 //!
 //! Coding and sealing happen on the client. The node never assembles frames
 //! of an object for a viewer and never holds a sealed object's plaintext.
@@ -30,6 +36,7 @@
 use super::access_tiering::AccessTierTracker;
 use super::content_gateway::BudContentGateway;
 use super::content_ref::ContentRef;
+use super::delivery::{DeliveryQueue, Push};
 use super::fountain::Symbol;
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
@@ -64,17 +71,15 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetText",
     "bud_storagePrepareBurn",
     "bud_storagePrepareRenew",
-];
-
-/// Node-local methods of the same service, for an upload gateway and the
-/// custody streams; the public RPC does not serve them.
-pub const BUD_LOCAL_METHODS: &[&str] = &[
     "bud_storageUploadOpen",
     "bud_storageUploadAppend",
     "bud_storageUploadFinish",
-    "bud_storageFetchBundle",
-    "bud_storageAuditRepairSymbol",
+    "bud_storageUploadStatus",
 ];
+
+/// Node-local methods of the same service, for the custody streams; the
+/// public RPC does not serve them.
+pub const BUD_LOCAL_METHODS: &[&str] = &["bud_storageFetchBundle", "bud_storageAuditRepairSymbol"];
 
 /// The most lines one `bud_storageGetText` answer carries.
 /// WIRING: exposed for a client paging through a long text.
@@ -146,6 +151,7 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
 /// paid-view replay cache and the symbol request limiter.
 pub struct BudRpcService {
     uploads: UploadSessionManager,
+    delivery: DeliveryQueue,
     tiers: AccessTierTracker,
     limiter: SymbolPeerLimiter,
     metrics: BudStorageMetrics,
@@ -156,6 +162,7 @@ impl Default for BudRpcService {
     fn default() -> Self {
         Self {
             uploads: UploadSessionManager::new(BudLimits::default()),
+            delivery: DeliveryQueue::default(),
             tiers: AccessTierTracker::default(),
             limiter: SymbolPeerLimiter::default(),
             metrics: BudStorageMetrics::default(),
@@ -165,6 +172,17 @@ impl Default for BudRpcService {
 }
 
 impl BudRpcService {
+    /// The pushes due now from the delivery queue
+    /// ([`DeliveryQueue::due`]).
+    pub fn take_deliveries(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<Push> {
+        self.delivery.due(registry, now_sec)
+    }
+
+    /// The outcome of one push ([`DeliveryQueue::report`]).
+    pub fn report_delivery(&mut self, push: &Push, outcome: Result<usize, String>, now_sec: u64) {
+        self.delivery.report(push, outcome, now_sec);
+    }
+
     /// [`Self::handle_in`] against `registry` alone, at the paid-view epoch
     /// the registry last observed; lineage reads need the NFT registry and
     /// are refused here.
@@ -206,6 +224,12 @@ impl BudRpcService {
         match method {
             "bud_storageUploadOpen" => {
                 self.uploads.set_params(registry.params());
+                self.delivery.purge_expired(registry, now_sec);
+                if !self.delivery.has_room() {
+                    return Err(String::from(
+                        "the delivery queue is full: try again later or through another gateway",
+                    ));
+                }
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
@@ -249,7 +273,12 @@ impl BudRpcService {
                             )
                             .map_err(|e| format!("{e:?}"))?
                     };
-                Ok(json!({ "session_id": sid }))
+                // The gateway codes small objects only, and says so.
+                Ok(json!({
+                    "session_id": sid,
+                    "max_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
+                    "composite": false,
+                }))
             }
             "bud_storageUploadAppend" => {
                 let sid = params
@@ -272,21 +301,29 @@ impl BudRpcService {
                     .uploads
                     .finish_session(sid, &Profile::P0, registry, now_sec)
                     .map_err(|e| format!("{e:?}"))?;
-                // The current symbol protocol defines custody push messages but
-                // has no network send/receipt implementation. Until every new
-                // share is durably delivered, returning a successful commitment
-                // would discard `done.segments` and advertise unavailable data.
-                if done.deduplicated_existing.is_none() || !done.segments.is_empty() {
-                    return Err(String::from(
-                        "custody delivery unavailable: upload produced symbols but no verified holder receipts",
-                    ));
-                }
-                Ok(json!({
+                let base = json!({
                     "object_commitment": hex::encode(done.record.commitment),
                     "content_digest": hex::encode(done.record.content_id.digest),
                     "object_len": done.record.object_len,
+                    "record": serde_json::to_value(&done.record).map_err(|e| e.to_string())?,
                     "deduplicated_existing": done.deduplicated_existing.map(hex::encode),
-                }))
+                });
+                if done.segments.is_empty() {
+                    // The network holds it already: nothing to deliver.
+                    return Ok(base);
+                }
+                // The shares go out once the owner's registration is on
+                // chain and its placement is drawn.
+                self.delivery
+                    .enqueue(done, now_sec)
+                    .map_err(|_| String::from("the delivery queue is full: nothing was kept"))?;
+                let mut answer = base;
+                answer["delivery"] = json!("pending");
+                Ok(answer)
+            }
+            "bud_storageUploadStatus" => {
+                let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                Ok(self.delivery.status(&object, registry))
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
@@ -1093,14 +1130,22 @@ mod upload_delivery_tests {
     }
 
     #[test]
-    fn upload_finish_refuses_new_object_without_custody_delivery_receipts() {
-        let err = upload_from_rpc(
-            &mut BudRpcService::default(),
-            &BudRegistry::default(),
-            b"new object needs custody",
-        )
-        .unwrap_err();
-        assert!(err.contains("custody delivery unavailable"), "{err}");
+    fn upload_finish_queues_a_new_object_until_its_registration() {
+        let mut service = BudRpcService::default();
+        let registry = BudRegistry::default();
+        let reply = upload_from_rpc(&mut service, &registry, b"new object needs custody").unwrap();
+        assert_eq!(reply["delivery"], "pending");
+        let status = service
+            .handle(
+                "bud_storageUploadStatus",
+                &json!({ "object": reply["object_commitment"] }),
+                &registry,
+                &MemorySymbolNetwork::default(),
+                103,
+            )
+            .unwrap();
+        assert_eq!(status["delivery"], "awaiting_registration");
+        assert!(service.take_deliveries(&registry, 104).is_empty());
     }
 
     #[test]

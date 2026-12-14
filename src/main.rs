@@ -2242,6 +2242,15 @@ async fn async_main() {
         }
     }
 
+    // The gateway delivery loop: the shares of objects coded by this node's
+    // upload sessions go to their holders once the owner's registration is
+    // on chain.
+    tokio::spawn(budlum_core::network::gateway_delivery::run(
+        chain.clone(),
+        client.clone(),
+        network_params.slot_ms,
+    ));
+
     // The custody duty worker: acknowledgements, audit answers and repairs,
     // one duty transaction per block, signed with the validator's account
     // key, or with the wallet key `[custody] duty_key_file` names. Without

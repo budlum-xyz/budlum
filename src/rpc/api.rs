@@ -1593,6 +1593,42 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Open a gateway upload session: `{"account", "declared_len"}` with
+    /// `lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an
+    /// object sealed on the client. Answers the session id and the gateway's
+    /// limit: at most `max_upload_bytes`, never a composite (longer content
+    /// is coded on the client). Refused while the delivery queue is full.
+    #[method(name = "bud_storageUploadOpen")]
+    async fn storage_upload_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Append `{"session_id", "chunk_hex"}` to an open upload session.
+    #[method(name = "bud_storageUploadAppend")]
+    async fn storage_upload_append(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Finish `{"session_id"}`: the object is coded and its record answered
+    /// for the owner to sign in a `RegisterObject` naming this gateway. Its
+    /// shares are queued (`delivery: pending`) and pushed to their holders
+    /// once the registration is on chain and the placement drawn.
+    #[method(name = "bud_storageUploadFinish")]
+    async fn storage_upload_finish(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Where a gateway upload's delivery stands: `{"object"}` answers its
+    /// stage and the shares and symbols delivered.
+    #[method(name = "bud_storageUploadStatus")]
+    async fn storage_upload_status(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Validators that offer a relay.
     #[method(name = "bud_listRelays")]
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned>;

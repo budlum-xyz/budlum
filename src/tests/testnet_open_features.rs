@@ -337,3 +337,65 @@ fn pull_profiles_is_open_on_testnet() {
     assert!(ExportProfile::parse("evm-ldf").is_some());
     assert!(ExportProfile::parse("wasm-ldf").is_some());
 }
+
+#[test]
+fn gateway_upload_is_open_on_testnet() {
+    use crate::bud::registry::BudRegistry;
+    use crate::bud::rpc::{BudRpcService, BUD_RPC_METHODS};
+    use crate::bud::view::MemorySymbolNetwork;
+    use serde_json::json;
+    for method in [
+        "bud_storageUploadOpen",
+        "bud_storageUploadAppend",
+        "bud_storageUploadFinish",
+        "bud_storageUploadStatus",
+    ] {
+        assert!(BUD_RPC_METHODS.contains(&method), "{method} is served");
+    }
+    // A session codes the object; the owner signs its registration naming
+    // the gateway, which testnet admits; the shares then wait for it.
+    let registry = BudRegistry::with_full_custodians(4);
+    let network = MemorySymbolNetwork::default();
+    let mut service = BudRpcService::default();
+    let content = b"uploaded through a gateway".repeat(8);
+    let open = service
+        .handle(
+            "bud_storageUploadOpen",
+            &json!({ "account": hex::encode([2u8; 32]), "declared_len": content.len() }),
+            &registry,
+            &network,
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        open["max_upload_bytes"],
+        crate::bud::upload::MAX_BUFFERED_UPLOAD_BYTES
+    );
+    let sid = open["session_id"].clone();
+    service
+        .handle(
+            "bud_storageUploadAppend",
+            &json!({ "session_id": sid, "chunk_hex": hex::encode(&content) }),
+            &registry,
+            &network,
+            101,
+        )
+        .unwrap();
+    let done = service
+        .handle(
+            "bud_storageUploadFinish",
+            &json!({ "session_id": sid }),
+            &registry,
+            &network,
+            102,
+        )
+        .unwrap();
+    assert_eq!(done["delivery"], "pending");
+    let record: crate::bud::pipeline::ObjectRecord =
+        serde_json::from_value(done["record"].clone()).unwrap();
+    admitted(vec![BudTx::RegisterObject {
+        record,
+        lifetime_epochs: 100,
+        gateway: Some([7; 32]),
+    }]);
+}

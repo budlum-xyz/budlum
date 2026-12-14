@@ -1184,8 +1184,30 @@ Memory is one segment (11.9 MB under P0), its committed symbol space (up to
 uploads and views a generated sealed object with the two running side by side
 and holds the whole process under 256 MB resident: 48 MiB by default, and with
 `BUD_STREAM_TEST_BYTES` at 4 GiB and 16 GiB in the nightly run. The gateway
-upload session (`src/bud/upload.rs`) still buffers its input and takes small
-objects only.
+upload session (`src/bud/upload.rs`) buffers its input and takes small
+objects only (2 MiB, `MAX_BUFFERED_UPLOAD_BYTES`), and its open answer says
+so (`max_upload_bytes`, `composite: false`); longer content is coded on the
+client.
+
+### Gateway uploads
+
+A user who reaches only a gateway (a browser, a phone) uploads through
+`bud_storageUploadOpen`, `bud_storageUploadAppend` and
+`bud_storageUploadFinish`. The finish answers the coded record; the owner
+signs its `RegisterObject` with their own wallet and names the gateway in its
+`gateway` field (the gateway signs nothing). The shares wait in the node's
+delivery queue (`src/bud/delivery.rs`) with `delivery: pending`; once the
+registration is on chain and the placement is drawn, the node's delivery loop
+(`src/network/gateway_delivery.rs`) pushes each holder its share on
+`/budlum/bud/custody/1`, and a failed push goes again on a later round.
+`bud_storageUploadStatus` answers the stage and the shares and symbols
+delivered. The queue holds at most 32 objects and 512 MiB of symbols; while
+it is full, new sessions are refused. An object whose registration does not
+come within an hour is dropped with its symbols wiped, and so is a delivered
+one an hour after its delivery. The tests: `a_gateway_upload_reaches_every_first_holder`,
+`an_upload_finish_before_registration_delivers_nothing`,
+`a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`
+and `gateway_upload_is_open_on_testnet`.
 
 ### Live content
 
