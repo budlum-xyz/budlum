@@ -246,6 +246,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_text_stream_decode"
+path = "fuzz_targets/bud_text_stream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_text_decode"
 path = "fuzz_targets/bud_text_decode.rs"
 test = false

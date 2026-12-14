@@ -42,7 +42,8 @@ pub mod registry;
 
 pub use codecs::{decode_with_base, decode_with_base_at, encode_with_base, BaseAt};
 pub use map::{
-    decode_map, map_bases, map_content_len, BaseReader, MapSummary, MapWriter, REFERENCE_MAP,
+    decode_map, map_bases, map_content_len, walk_map, BaseReader, MapEntry, MapSummary, MapWriter,
+    REFERENCE_MAP,
 };
 
 /// Raw: the payload is the content.

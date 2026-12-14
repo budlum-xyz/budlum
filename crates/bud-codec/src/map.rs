@@ -312,6 +312,100 @@ pub fn decode_map<R: Read, B: BaseReader, W: Write>(
     })
 }
 
+/// One entry of a map as [`walk_map`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapEntry {
+    /// `len` bytes of base `base_index` from `offset`.
+    Copy {
+        /// The base's place in the map's base list.
+        base_index: u64,
+        /// Where the copy starts in the base's content.
+        offset: u64,
+        /// Bytes copied.
+        len: u64,
+        /// The reader's hint for the first byte.
+        hint: u64,
+    },
+    /// `len` bytes carried in the map, coded with `codec` in `coded_len`.
+    Literal {
+        /// Content bytes the literal decodes to.
+        len: u64,
+        /// The literal's codec.
+        codec: CodecId,
+        /// Its coded bytes.
+        coded_len: u64,
+    },
+}
+
+/// Read a map's bases and hand each entry to `visit` in order, without any
+/// base and without decoding a literal: what a reader shows a person.
+///
+/// # Errors
+///
+/// [`CodecError`] for a malformed map or trailing bytes.
+pub fn walk_map<R: Read, F: FnMut(&MapEntry)>(
+    payload: R,
+    mut visit: F,
+) -> Result<Vec<[u8; 32]>, CodecError> {
+    let mut src = Counted {
+        inner: payload,
+        read: 0,
+    };
+    let digests = read_bases(&mut src)?;
+    let base_count = digests.len() as u64;
+    let entries = src.varint()?;
+    if entries == 0 {
+        return Err(bad("no entry"));
+    }
+    let mut skip = vec![0u8; COPY_CHUNK];
+    for _ in 0..entries {
+        match src.byte()? {
+            COPY_TAG => {
+                let base_index = src.varint()?;
+                let offset = src.varint()?;
+                let len = src.varint()?;
+                let hint = src.varint()?;
+                if base_index >= base_count || len == 0 {
+                    return Err(bad("copy entry"));
+                }
+                visit(&MapEntry::Copy {
+                    base_index,
+                    offset,
+                    len,
+                    hint,
+                });
+            }
+            LITERAL_TAG => {
+                let len = src.varint()?;
+                let mut codec_bytes = [0u8; 2];
+                src.fill(&mut codec_bytes)?;
+                let codec = CodecId::from_le_bytes(codec_bytes);
+                let coded_len = src.varint()?;
+                if len == 0 || len > MAX_BLOCK_BYTES || coded_len > MAX_LITERAL_CODED {
+                    return Err(bad("literal entry"));
+                }
+                let mut left = coded_len;
+                while left > 0 {
+                    let step = usize::try_from(left.min(COPY_CHUNK as u64))
+                        .map_err(|_| bad("literal"))?;
+                    src.fill(skip.get_mut(..step).ok_or_else(|| bad("literal"))?)?;
+                    left -= step as u64;
+                }
+                visit(&MapEntry::Literal {
+                    len,
+                    codec,
+                    coded_len,
+                });
+            }
+            _ => return Err(bad("entry tag")),
+        }
+    }
+    if !src.at_end()? {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(digests)
+}
+
 /// The content length a map describes: the sum of its entries' lengths,
 /// read without any base and without decoding a literal. A sealed map
 /// carries no length outside its plaintext; this is how a reader learns it.
@@ -591,6 +685,32 @@ mod tests {
             crate::decode(REFERENCE_MAP, &payload, len),
             Err(CodecError::NeedsBase(REFERENCE_MAP))
         );
+    }
+
+    #[test]
+    fn a_map_walks_its_entries_without_its_bases() {
+        let mut w = MapWriter::new(&[[1; 32], [2; 32]]).unwrap();
+        w.copy(1, 7, 300, 0).unwrap();
+        w.literal(b"between").unwrap();
+        w.copy(0, 0, 5, 0).unwrap();
+        let (payload, _) = w.finish().unwrap();
+        let mut seen = Vec::new();
+        let bases = walk_map(payload.as_slice(), |e| seen.push(*e)).unwrap();
+        assert_eq!(bases, vec![[1; 32], [2; 32]]);
+        assert_eq!(seen.len(), 3);
+        assert!(matches!(
+            seen[0],
+            MapEntry::Copy {
+                base_index: 1,
+                offset: 7,
+                len: 300,
+                ..
+            }
+        ));
+        assert!(matches!(seen[1], MapEntry::Literal { len: 7, .. }));
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert!(walk_map(trailing.as_slice(), |_| {}).is_err());
     }
 
     /// A base reader over a content no memory holds: byte `i` is a function
