@@ -4499,6 +4499,20 @@ impl Executor {
                     {
                         *amount_atoms
                     }
+                    // A reference to another account's public object pays
+                    // its share; a delete or a burn that hands the object
+                    // over pays the handover fee. Both go to the object's
+                    // endowment, and a refused transaction pays neither.
+                    BudTx::BindNft { object, .. } => state
+                        .bud
+                        .reference_fee(tx.from.as_bytes(), object, state.epoch_index)
+                        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?,
+                    BudTx::DeleteObject { object } => {
+                        state.bud.handover_fee(object, tx.from.as_bytes(), None)
+                    }
+                    BudTx::BurnReference { nft } => state.bud.nft_object(nft).map_or(0, |key| {
+                        state.bud.handover_fee(&key, tx.from.as_bytes(), Some(nft))
+                    }),
                     // The release fee is escrowed for the board members.
                     BudTx::ConsumeGrant { fee_atoms, .. } => *fee_atoms,
                     // A listing's bond and a purchase's price go to the
@@ -4761,6 +4775,7 @@ impl Executor {
                     | Applied::Replaced(_)
                     | Applied::Renewed(_)
                     | Applied::PaidFallbackView => pre_storage_fee,
+                    Applied::Bound(fee) | Applied::HandedOver(fee) => fee,
                     _ => 0,
                 };
                 // A board grant's release fee sits in that grant's own

@@ -4076,6 +4076,16 @@ impl AccountState {
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
+        // A handover drawn at this boundary burned the former owner's NFT:
+        // it leaves the NFT registry in the same step.
+        for (nft, holder) in self.bud.take_nft_burns() {
+            let holder = crate::core::address::Address::from(holder);
+            if let Some(id) = self.nft_registry.owned_id_for_bud_nft(&holder, &nft) {
+                // The id was just read as the holder's own, so the burn
+                // cannot be refused for ownership.
+                let _ = self.nft_registry.burn(id, &holder);
+            }
+        }
         // A domain whose data object lost its custody (or the object) loses
         // its data availability at the same boundary.
         let bud = &self.bud;

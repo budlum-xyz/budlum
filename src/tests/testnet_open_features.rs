@@ -123,7 +123,7 @@ fn direct_grants_is_open_on_testnet() {
 }
 
 #[test]
-fn custody_duty_is_open_on_testnet() {
+fn custody_duty_worker_is_open_on_testnet() {
     let batch = BudTx::CustodyAckBatch {
         objects: vec![[1; 32], [2; 32]],
     };
@@ -145,6 +145,23 @@ fn custody_duty_is_open_on_testnet() {
             error.code()
         );
     }
+}
+
+#[test]
+fn object_handover_is_open_on_testnet() {
+    use crate::bud::params::{BudParams, RetireMode};
+    assert_eq!(
+        BudParams::TESTNET.reference.retire_mode,
+        RetireMode::Handover
+    );
+    admitted(vec![
+        BudTx::BindNft {
+            nft: [1; 32],
+            object: [2; 32],
+        },
+        BudTx::BurnReference { nft: [1; 32] },
+        BudTx::DeleteObject { object: [2; 32] },
+    ]);
 }
 
 #[test]

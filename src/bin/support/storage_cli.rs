@@ -1775,6 +1775,24 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         plan.lifetime_epochs,
         plan.fee_atoms
     );
+    // Public content the network already holds under another owner
+    // deduplicates onto that object: the uploader stands on it only
+    // through an NFT bound to it.
+    if public && !mint {
+        let held = s.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(object) }),
+        )?;
+        let owner = held.get("owner").and_then(Value::as_str);
+        if owner.is_some_and(|o| o != s.address_hex()) {
+            println!(
+                "this content deduplicates onto {}, owned by {}: without an NFT bound to it this \
+                 wallet does not stand on it and its owner may delete it; rerun with --mint",
+                hex::encode(object),
+                owner.unwrap_or_default()
+            );
+        }
+    }
     let hash = s.send_bud(BudTx::RegisterObject {
         record,
         lifetime_epochs: plan.lifetime_epochs,
@@ -1955,21 +1973,40 @@ fn open_granted(
     Ok((object, key))
 }
 
+/// What the chain says of an object's handover: the draw it waits for, or
+/// the epoch and the owner it passed to. `None` when it has neither.
+fn handover_line(answer: &Value) -> Option<String> {
+    if let Some(h) = answer.get("handover").filter(|h| !h.is_null()) {
+        let draw = h.get("draw_at").and_then(Value::as_u64).unwrap_or_default();
+        return Some(format!("waiting for the successor draw at epoch {draw}"));
+    }
+    let h = answer.get("handed_over").filter(|h| !h.is_null())?;
+    let epoch = h.get("epoch").and_then(Value::as_u64).unwrap_or_default();
+    let owner = answer.get("owner").and_then(Value::as_str).unwrap_or("?");
+    Some(format!("handed over at epoch {epoch} to {owner}"))
+}
+
 fn delete(s: &mut Session, target: &str) -> Result<(), String> {
     let (mut cat, head) = s.load_catalog()?;
     let t = resolve(&cat.view(), target)?;
     let mut pending = vec![s.send_bud(BudTx::DeleteObject { object: t.object })?];
-    if t.entry.is_none() {
+    if t.entry.is_some() {
+        cat.append(s.device, CatalogOp::Remove { object: t.object })
+            .map_err(|e| e.to_string())?;
+        let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
         s.wait_included(&pending)?;
-        println!("deleted {}", hex::encode(t.object));
-        return Ok(());
+        s.finish_catalog(&cat_prepared, head)?;
+    } else {
+        s.wait_included(&pending)?;
     }
-    cat.append(s.device, CatalogOp::Remove { object: t.object })
-        .map_err(|e| e.to_string())?;
-    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
-    s.wait_included(&pending)?;
-    s.finish_catalog(&cat_prepared, head)?;
-    println!("deleted {}", hex::encode(t.object));
+    // Others standing on the object keep it: the chain hands it over
+    // instead of deleting it.
+    let object_hex = hex::encode(t.object);
+    let answer = s.call("bud_storageGetObject", json!({ "object": object_hex }))?;
+    match handover_line(&answer) {
+        Some(line) => println!("{object_hex}: {line}"),
+        None => println!("deleted {object_hex}"),
+    }
     Ok(())
 }
 
@@ -2412,6 +2449,8 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
         "expires_at_epoch": answer.get("expires_at_epoch"),
         "remaining": remaining,
         "repairs_due": answer.get("repairs_due"),
+        "owner": answer.get("owner"),
+        "handover": handover_line(&answer),
         "placement": placement,
     });
     println!(

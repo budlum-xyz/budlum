@@ -2168,3 +2168,52 @@ fn object_replacement_is_closed_on_testnet() {
     assert!(err.contains("object replacement is closed"), "{err}");
     assert_eq!(state.get_balance(&sender), 1_000_000);
 }
+
+#[test]
+fn the_executor_charges_the_reference_share_and_the_handover_fee() {
+    let (alice, bob) = (Address::from([1u8; 32]), Address::from([2u8; 32]));
+    let mut state = AccountState::new();
+    state.add_balance(&alice, 1_000_000);
+    state.add_balance(&bob, 1_000_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let content = b"a public object others refer to".repeat(30);
+    let up = prepare_public_upload(&content, &P, &BudLimits::default(), space()).unwrap();
+    let key = up.record.commitment;
+    let register = BudTx::RegisterObject {
+        record: up.record,
+        lifetime_epochs: 400,
+        gateway: None,
+    };
+    apply(&mut state, &storage_tx(alice, 0, 1, 0, register)).unwrap();
+    place(&mut state);
+    state.bud.ack_all(&key);
+    let endowment = custody_endowment_account();
+
+    // Bob binds his NFT to Alice's public object: he pays its share.
+    let nft = mint_bud_nft(&mut state, bob, key);
+    let share = state
+        .bud
+        .reference_fee(bob.as_bytes(), &key, state.epoch_index)
+        .unwrap();
+    assert!(share > 0);
+    let (bob_before, pool_before) = (state.get_balance(&bob), state.get_balance(&endowment));
+    let deposited = state.bud.object(&key).unwrap().endowment.total_deposited;
+    let bind = BudTx::BindNft { nft, object: key };
+    apply(&mut state, &storage_tx(bob, 0, 1, 0, bind)).unwrap();
+    assert_eq!(bob_before - state.get_balance(&bob), 1 + share);
+    assert_eq!(state.get_balance(&endowment) - pool_before, share);
+    assert!(state.bud.object(&key).unwrap().endowment.total_deposited > deposited);
+
+    // Alice deletes it: it is handed over, and she pays the handover fee.
+    let fee = state.bud.params().fees.min_fee;
+    let (alice_before, pool_before) = (state.get_balance(&alice), state.get_balance(&endowment));
+    let delete = BudTx::DeleteObject { object: key };
+    apply(&mut state, &storage_tx(alice, 1, 1, 0, delete)).unwrap();
+    assert!(state.bud.is_retiring(&key));
+    assert_eq!(alice_before - state.get_balance(&alice), 1 + fee);
+    assert_eq!(state.get_balance(&endowment) - pool_before, fee);
+
+    // At the seed epoch Bob owns it.
+    place(&mut state);
+    assert_eq!(state.bud.object(&key).unwrap().owner, *bob.as_bytes());
+}

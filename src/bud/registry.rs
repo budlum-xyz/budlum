@@ -47,7 +47,7 @@ use super::key_release::{
     MAX_BOARD_CAPSULE_DAYS,
 };
 use super::lineage::{LineageError, Transition, TransitionKind};
-use super::params::BudParams;
+use super::params::{BudParams, RetireMode};
 use super::pipeline::ObjectRecord;
 use super::placement::{renewal_holder, Class, Directory, Share};
 use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT, MAX_DEPENDENTS};
@@ -588,6 +588,37 @@ pub struct Retirement {
     pub successor: Option<(ObjectKey, u64)>,
     /// The dependents moved so far.
     pub rebases: Vec<Rebase>,
+    /// How the base retires: a handover to a drawn owner, or rebases onto
+    /// a successor base. A record written before handovers existed is a
+    /// rebase.
+    #[serde(default = "rebase_mode")]
+    pub mode: RetireMode,
+}
+
+const fn rebase_mode() -> RetireMode {
+    RetireMode::Rebase
+}
+
+/// A handover that moved an object to a new owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandedOver {
+    /// The epoch of the draw.
+    pub epoch: u64,
+    /// The owner before.
+    pub from: Address,
+}
+
+/// What removing an object, or its owner's last NFT on it, does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Nothing stands on it: it is deleted.
+    Delete,
+    /// Others stand on it: ownership passes to one of them at the draw.
+    Handover,
+    /// Only foreign dependents stand on it and the chain retires by rebase.
+    Rebase,
+    /// Only the owner's own dependents stand on it: refused.
+    HasOwnDependents,
 }
 
 /// A moved NFT's lineage, as `CompleteRetire` carries it: the chain from
@@ -815,6 +846,10 @@ pub struct BudRegistry {
     consumptions: BTreeMap<[u8; 32], Consumption>,
     /// Bases retiring through a successor.
     retirements: BTreeMap<ObjectKey, Retirement>,
+    /// Objects a handover moved to a new owner: the epoch of the draw and
+    /// the former owner. Kept while the object lives.
+    #[serde(with = "crate::core::map_keys")]
+    handovers: BTreeMap<ObjectKey, HandedOver>,
     /// The registry root at the start of each epoch while a retirement is
     /// open: the checkpoint roots a lineage's record inclusions are checked
     /// against.
@@ -843,6 +878,10 @@ pub struct BudRegistry {
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
+    /// NFTs a handover burned, with their holders, waiting for the epoch
+    /// step to burn them in the NFT registry
+    /// ([`BudRegistry::take_nft_burns`]).
+    nft_burns: PendingBurns,
     /// Node-local indexes rebuilt from the objects on load; never part of
     /// the state root.
     local: LocalIndexes,
@@ -923,6 +962,20 @@ impl PartialEq for PendingDeletions {
 
 impl Eq for PendingDeletions {}
 
+/// The NFTs a handover draw burned, waiting for the epoch step that burns
+/// them in the NFT registry. Not state: drained in the same epoch step that
+/// wrote it, never serialized, and equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct PendingBurns(Vec<(NftId, Address)>);
+
+impl PartialEq for PendingBurns {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PendingBurns {}
+
 /// The serialized form of [`BudRegistry`].
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlatRegistry {
@@ -963,6 +1016,8 @@ struct FlatRegistry {
     consumptions: Vec<([u8; 32], Consumption)>,
     #[serde(default)]
     retirements: Vec<(ObjectKey, Retirement)>,
+    #[serde(default)]
+    handovers: Vec<(ObjectKey, HandedOver)>,
     #[serde(default)]
     epoch_roots: Vec<(u64, [u8; 32])>,
     #[serde(default)]
@@ -1009,6 +1064,7 @@ impl From<BudRegistry> for FlatRegistry {
             board_grants: r.board_grants.into_iter().collect(),
             consumptions: r.consumptions.into_iter().collect(),
             retirements: r.retirements.into_iter().collect(),
+            handovers: r.handovers.into_iter().collect(),
             epoch_roots: r.epoch_roots.into_iter().collect(),
             params: r.params,
             directory: r.directory,
@@ -1051,6 +1107,7 @@ impl From<FlatRegistry> for BudRegistry {
             board_grants: f.board_grants.into_iter().collect(),
             consumptions: f.consumptions.into_iter().collect(),
             retirements: f.retirements.into_iter().collect(),
+            handovers: f.handovers.into_iter().collect(),
             epoch_roots: f.epoch_roots.into_iter().collect(),
             sketch_index,
             params: f.params,
@@ -1061,6 +1118,7 @@ impl From<FlatRegistry> for BudRegistry {
             selection_seed: f.selection_seed,
             sales: f.sales,
             deletions: PendingDeletions::default(),
+            nft_burns: PendingBurns::default(),
             local: LocalIndexes::default(),
         }
         .with_local_indexes()
@@ -1559,6 +1617,9 @@ impl BudRegistry {
             return Err(RegistryError::Retire(
                 "a takedown completes when its last dependent is gone",
             ));
+        }
+        if ret.mode == RetireMode::Handover {
+            return Err(RegistryError::Retire("a handover completes at its draw"));
         }
         if self.has_dependents(object) {
             return Err(RegistryError::Retire("dependents still stand on the base"));
@@ -2809,6 +2870,7 @@ impl BudRegistry {
     fn drop_object(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
         self.retiring.remove(key);
         self.retirements.remove(key);
+        self.handovers.remove(key);
         self.sketch_index.remove(key);
         if let Some(obj) = self.take_object(key) {
             // Early burn or replacement never refunds prior storage fees; any
@@ -2872,15 +2934,181 @@ impl BudRegistry {
         std::mem::take(&mut self.deletions.0)
     }
 
-    /// `BurnReference`. At zero references the object is deleted. Returns
-    /// whether it was. The last reference of a base others stand on deletes
-    /// nothing yet: the base turns `Retiring` and the NFT `Burning` until
-    /// `CompleteRetire`.
+    /// Who stands on `key`: the holders of NFTs bound to it that are not its
+    /// owner, and the owners of objects built on it that are not its owner.
+    /// A sealed object and a `no_base` object have no one standing on them:
+    /// a foreign NFT on a `no_base` object never stops its deletion.
+    #[must_use]
+    pub fn standing(&self, key: &ObjectKey) -> BTreeSet<Address> {
+        let mut out = BTreeSet::new();
+        let Some(obj) = self.objects.get(key) else {
+            return out;
+        };
+        if obj.record.content_id.kind == ContentIdKind::Sealed || obj.record.reference.no_base {
+            return out;
+        }
+        for nft in &obj.references {
+            if let Some((_, holder)) = self.nfts.get(nft) {
+                if *holder != obj.owner {
+                    out.insert(*holder);
+                }
+            }
+        }
+        for dep in self.base_deps.get(key).into_iter().flatten() {
+            if let Some(d) = self.objects.get(dep) {
+                if d.owner != obj.owner {
+                    out.insert(d.owner);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether an NFT that is not the owner's is bound to `key`, counted
+    /// only where [`Self::standing`] counts it.
+    fn foreign_nft_stands(&self, key: &ObjectKey) -> bool {
+        let Some(obj) = self.objects.get(key) else {
+            return false;
+        };
+        if obj.record.content_id.kind == ContentIdKind::Sealed || obj.record.reference.no_base {
+            return false;
+        }
+        obj.references.iter().any(|nft| {
+            self.nfts
+                .get(nft)
+                .is_some_and(|(_, holder)| *holder != obj.owner)
+        })
+    }
+
+    /// What removing `key` does now: deleted when nothing stands on it,
+    /// handed over when others stand on it, refused when only the owner's
+    /// own dependents do. Under the rebase rule, a base only foreign
+    /// dependents stand on retires by rebase; a foreign NFT hands over
+    /// under either rule.
+    #[must_use]
+    pub fn removal(&self, key: &ObjectKey) -> Removal {
+        let standing = self.standing(key);
+        let has_deps = self.has_dependents(key);
+        match self.params.reference.retire_mode {
+            RetireMode::Handover => {
+                if !standing.is_empty() {
+                    Removal::Handover
+                } else if has_deps {
+                    Removal::HasOwnDependents
+                } else {
+                    Removal::Delete
+                }
+            }
+            RetireMode::Rebase => {
+                if self.foreign_nft_stands(key) {
+                    Removal::Handover
+                } else if has_deps {
+                    Removal::Rebase
+                } else {
+                    Removal::Delete
+                }
+            }
+        }
+    }
+
+    /// The fee a removal by `signer` pays: `fees.min_fee` when it starts a
+    /// handover, else nothing. `nft` names the reference a burn removes.
+    #[must_use]
+    pub fn handover_fee(&self, key: &ObjectKey, signer: &Address, nft: Option<&NftId>) -> u64 {
+        let Some(obj) = self.objects.get(key) else {
+            return 0;
+        };
+        if obj.owner != *signer || self.retiring.contains(key) {
+            return 0;
+        }
+        if let Some(nft) = nft {
+            if self.nfts.get(nft).is_none_or(|(_, h)| h != signer) || self.owner_nfts_on(key) > 1 {
+                return 0;
+            }
+        }
+        if self.removal(key) == Removal::Handover {
+            self.params.fees.min_fee
+        } else {
+            0
+        }
+    }
+
+    /// The share `holder` pays to bind an NFT to `key`: on another account's
+    /// public object, `shared_public_reference_fee_epochs` over the object's
+    /// physical bytes, the references after the bind and its remaining
+    /// epochs; nothing on its own or a sealed object.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::UnknownNft`], [`RegistryError::NotAuthorized`], or
-    /// [`RegistryError::Retire`] for an NFT already burning.
+    /// [`RegistryError::UnknownObject`], or [`RegistryError::FeeOverflow`].
+    pub fn reference_fee(
+        &self,
+        holder: &Address,
+        key: &ObjectKey,
+        epoch: u64,
+    ) -> Result<u64, RegistryError> {
+        let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
+        if obj.owner == *holder || obj.record.content_id.kind != ContentIdKind::Public {
+            return Ok(0);
+        }
+        let after = u64::try_from(obj.references.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let remaining = obj.expires_at.saturating_sub(epoch).max(1);
+        super::fees::shared_public_reference_fee_epochs(
+            obj.endowment.fee_record.user_physical_bytes.max(1),
+            after,
+            remaining,
+            &self.params.fee_schedule(),
+        )
+        .map_err(|_| RegistryError::FeeOverflow)
+    }
+
+    /// Put `fee` into `key`'s endowment, split as every storage fee is.
+    pub fn deposit_fee(&mut self, key: &ObjectKey, fee: u64) {
+        if fee == 0 {
+            return;
+        }
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.endowment.deposit(split_storage_fee(fee));
+        }
+    }
+
+    /// How many NFTs the owner of `key` has bound to it.
+    fn owner_nfts_on(&self, key: &ObjectKey) -> usize {
+        let Some(obj) = self.objects.get(key) else {
+            return 0;
+        };
+        obj.references
+            .iter()
+            .filter(|nft| {
+                self.nfts
+                    .get(*nft)
+                    .is_some_and(|(_, holder)| *holder == obj.owner)
+            })
+            .count()
+    }
+
+    /// The NFTs handovers burned since the last call, with their holders:
+    /// the epoch step burns them in the NFT registry.
+    pub fn take_nft_burns(&mut self) -> Vec<(NftId, Address)> {
+        std::mem::take(&mut self.nft_burns.0)
+    }
+
+    /// `BurnReference`. A holder who is not the object's owner only unbinds
+    /// its NFT; the object is never deleted for it. The owner's NFT, while
+    /// the owner has another on the object, only unbinds too. The owner's
+    /// last NFT removes the object by [`Self::removal`]: deleted once no
+    /// reference is left, handed over with the NFT `Burning` until the
+    /// draw, retired by rebase with the NFT `Burning` until
+    /// `CompleteRetire`, or refused while only the owner's own dependents
+    /// stand on it. Returns whether the object was deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::UnknownNft`], [`RegistryError::NotAuthorized`],
+    /// [`RegistryError::HasDependents`], or [`RegistryError::Retire`] for an
+    /// NFT already burning.
     pub fn burn_reference(
         &mut self,
         nft: &NftId,
@@ -2891,67 +3119,73 @@ impl BudRegistry {
         if holder != *signer {
             return Err(RegistryError::NotAuthorized);
         }
+        if self.is_burning(nft) {
+            return Err(RegistryError::Retire("the NFT is already burning"));
+        }
         self.refuse_if_sale_locked(&key, epoch)?;
         let owner = self
             .objects
             .get(&key)
             .ok_or(RegistryError::UnknownObject)?
             .owner;
-        let has_deps = self
-            .pending_replacement_sources(&key)
-            .into_iter()
-            .any(|k| self.base_deps.get(&k).is_some_and(|d| !d.is_empty()));
-        let nft_count = self.objects.get(&key).map_or(0, |o| o.references.len());
-        if self.is_burning(nft) {
-            return Err(RegistryError::Retire("the NFT is already burning"));
-        }
-        if nft_count <= 1 && has_deps {
-            // The last reference of a base others stand on: the base turns
-            // `Retiring`, the NFT `Burning`, and both go only once every
-            // dependent stands on the successor (`CompleteRetire`).
-            if owner != *signer {
-                return Err(RegistryError::NotAuthorized);
-            }
-            self.begin_retire(
-                key,
-                TombstoneKind::OwnerDeleted,
-                Some((*nft, holder)),
-                epoch,
-            );
+        if owner != *signer || self.owner_nfts_on(&key) > 1 || self.retiring.contains(&key) {
+            self.unbind(nft, &key);
             return Ok(false);
         }
-        // Emptying the reference set deletes the object and writes a tombstone
-        // that keeps its commitment from ever being registered again, so only
-        // the object's owner may take that loss. A reference is whatever
-        // `BindNft` named, verified against no NFT registry, so holding one is
-        // not authority over the object it points at.
-        if nft_count <= 1 && !has_deps && owner != *signer {
-            return Err(RegistryError::NotAuthorized);
+        match self.removal(&key) {
+            Removal::Handover => {
+                self.begin_retire(
+                    key,
+                    TombstoneKind::OwnerDeleted,
+                    Some((*nft, holder)),
+                    epoch,
+                    RetireMode::Handover,
+                );
+                Ok(false)
+            }
+            Removal::Rebase => {
+                self.begin_retire(
+                    key,
+                    TombstoneKind::OwnerDeleted,
+                    Some((*nft, holder)),
+                    epoch,
+                    RetireMode::Rebase,
+                );
+                Ok(false)
+            }
+            Removal::HasOwnDependents => Err(RegistryError::HasDependents),
+            Removal::Delete => {
+                self.unbind(nft, &key);
+                let empty = self
+                    .objects
+                    .get(&key)
+                    .is_some_and(|o| o.references.is_empty());
+                if empty {
+                    self.delete(&key, epoch, TombstoneKind::OwnerDeleted);
+                }
+                Ok(empty)
+            }
         }
-        self.nfts.remove(nft);
-        let no_nfts = self.objects.get_mut(&key).is_some_and(|o| {
-            o.references.remove(nft);
-            o.references.is_empty()
-        });
-        let deleted = no_nfts && !has_deps;
-        if deleted {
-            self.delete(&key, epoch, TombstoneKind::OwnerDeleted);
-        }
-        Ok(deleted)
     }
 
-    /// Delete an object outright. Only the object's owner may do this; an
-    /// object others stand on retires through a successor instead. Third-party
-    /// NFT references do not block the owner: they are unbound along with the
-    /// object (their holders keep the NFT itself; only this registry's
-    /// reference to it is dropped). The commitment is tombstoned when the
-    /// object was custody-confirmed, exactly as on the burn path.
+    fn unbind(&mut self, nft: &NftId, key: &ObjectKey) {
+        self.nfts.remove(nft);
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.references.remove(nft);
+        }
+    }
+
+    /// `DeleteObject`, by the object's owner only. Nothing standing on it:
+    /// it is deleted now, and the commitment is tombstoned when its custody
+    /// was confirmed. Others standing on it: it is handed over to one of
+    /// them at the draw ([`Self::removal`]). Only the owner's own
+    /// dependents on it: refused.
     ///
     /// # Errors
     ///
     /// [`RegistryError::UnknownObject`], [`RegistryError::NotAuthorized`] when
-    /// `signer` is not the object's owner, or [`RegistryError::Retire`] for an
-    /// object already retiring.
+    /// `signer` is not the object's owner, [`RegistryError::HasDependents`],
+    /// or [`RegistryError::Retire`] for an object already retiring.
     pub fn delete_object(
         &mut self,
         key: &ObjectKey,
@@ -2975,20 +3209,34 @@ impl BudRegistry {
         {
             return Err(RegistryError::NotAuthorized);
         }
-        let has_deps = lineage
-            .iter()
-            .any(|k| self.base_deps.get(k).is_some_and(|d| !d.is_empty()));
-        if has_deps {
-            // Others stand on it: it retires through a successor instead.
-            if self.retirements.contains_key(key)
-                || lineage.iter().any(|k| self.retirements.contains_key(k))
-            {
-                return Err(RegistryError::Retire("already retiring"));
-            }
-            self.begin_retire(*key, TombstoneKind::OwnerDeleted, None, epoch);
-            return Ok(());
+        if self.retiring.contains(key)
+            || self.retirements.contains_key(key)
+            || lineage.iter().any(|k| self.retirements.contains_key(k))
+        {
+            return Err(RegistryError::Retire("already retiring"));
         }
-        self.delete(key, epoch, TombstoneKind::OwnerDeleted);
+        match self.removal(key) {
+            Removal::Handover => {
+                self.begin_retire(
+                    *key,
+                    TombstoneKind::OwnerDeleted,
+                    None,
+                    epoch,
+                    RetireMode::Handover,
+                );
+            }
+            Removal::Rebase => {
+                self.begin_retire(
+                    *key,
+                    TombstoneKind::OwnerDeleted,
+                    None,
+                    epoch,
+                    RetireMode::Rebase,
+                );
+            }
+            Removal::HasOwnDependents => return Err(RegistryError::HasDependents),
+            Removal::Delete => self.delete(key, epoch, TombstoneKind::OwnerDeleted),
+        }
         Ok(())
     }
 
@@ -3000,6 +3248,7 @@ impl BudRegistry {
         kind: TombstoneKind,
         burning: Option<(NftId, Address)>,
         epoch: u64,
+        mode: RetireMode,
     ) {
         self.retiring.insert(key);
         self.retirements.entry(key).or_insert(Retirement {
@@ -3008,6 +3257,7 @@ impl BudRegistry {
             burning,
             successor: None,
             rebases: Vec::new(),
+            mode,
         });
     }
 
@@ -4289,7 +4539,7 @@ impl BudRegistry {
     /// Convenience: exposed for upload-session deduplication and RPC lookup.
     #[must_use]
     pub fn public_object(&self, public_digest: &[u8; 32]) -> Option<ObjectKey> {
-        let row = self.public_index.candidates(public_digest);
+        let row = self.public_candidates(public_digest);
         row.iter()
             .find(|key| {
                 self.objects
@@ -4305,6 +4555,9 @@ impl BudRegistry {
     /// opens; a squatting candidate costs a lookup, never the content.
     #[must_use]
     pub fn public_candidates(&self, public_digest: &[u8; 32]) -> &[ObjectKey] {
+        if self.takedowns.contains(public_digest) {
+            return &[];
+        }
         self.public_index.candidates(public_digest)
     }
 
@@ -4759,6 +5012,10 @@ impl BudRegistry {
             if epoch < ret.began_at.saturating_add(lag) {
                 continue;
             }
+            if ret.mode == RetireMode::Handover {
+                self.draw_handover(&key, epoch);
+                continue;
+            }
             let standing = ret.successor.is_some_and(|(s, _)| {
                 self.objects.contains_key(&s) || ret.rebases.iter().any(|rb| rb.old == s)
             });
@@ -4783,6 +5040,84 @@ impl BudRegistry {
                 r.successor = pick.map(|s| (s, epoch));
             }
         }
+    }
+
+    /// The handover draw of `key` at its seed epoch. The candidates are the
+    /// accounts standing on it, each weighted by the longest remaining
+    /// lifetime of its objects built on `key` (zero for one standing only
+    /// by an NFT; the draw adds one to every weight). The drawn account
+    /// owns the object from now on; the former owner's NFTs on it are
+    /// unbound and the burning one is burned. With no one left standing the
+    /// object is deleted as any other.
+    fn draw_handover(&mut self, key: &ObjectKey, epoch: u64) {
+        let Some(ret) = self.retirements.get(key).cloned() else {
+            return;
+        };
+        let Some(obj) = self.objects.get(key) else {
+            self.retirements.remove(key);
+            self.retiring.remove(key);
+            return;
+        };
+        // Taken-down content is never handed on: it stays for its
+        // dependents and goes with the last of them.
+        if obj.record.content_id.kind == ContentIdKind::Public
+            && self.takedowns.contains(&obj.record.content_id.digest)
+        {
+            self.retirements.remove(key);
+            if let Some(burning) = ret.burning {
+                self.nft_burns.0.push(burning);
+            }
+            self.complete_retirements(epoch);
+            return;
+        }
+        let former = obj.owner;
+        let mut weights: BTreeMap<Address, u64> = self
+            .standing(key)
+            .into_iter()
+            .map(|account| (account, 0))
+            .collect();
+        for dep in self.base_deps.get(key).into_iter().flatten() {
+            if let Some(d) = self.objects.get(dep) {
+                if let Some(w) = weights.get_mut(&d.owner) {
+                    *w = (*w).max(d.expires_at.saturating_sub(epoch));
+                }
+            }
+        }
+        let candidates: Vec<(Address, u64)> = weights.into_iter().collect();
+        self.retirements.remove(key);
+        self.retiring.remove(key);
+        if let Some(burning) = ret.burning {
+            self.nft_burns.0.push(burning);
+        }
+        let Some(successor) = select_successor(&self.selection_seed, key, &candidates) else {
+            self.delete(key, epoch, ret.kind);
+            return;
+        };
+        let former_nfts: Vec<NftId> = obj
+            .references
+            .iter()
+            .filter(|nft| self.nfts.get(*nft).is_some_and(|(_, h)| *h == former))
+            .copied()
+            .collect();
+        for nft in &former_nfts {
+            self.unbind(nft, key);
+        }
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.owner = successor;
+        }
+        self.handovers.insert(
+            *key,
+            HandedOver {
+                epoch,
+                from: former,
+            },
+        );
+    }
+
+    /// The handover that gave `key` its current owner, if one did.
+    #[must_use]
+    pub fn handed_over(&self, key: &ObjectKey) -> Option<HandedOver> {
+        self.handovers.get(key).copied()
     }
 
     /// Draw the placement of every record whose seed epoch has come. While
@@ -5843,6 +6178,19 @@ impl BudRegistry {
                         })).collect::<Vec<_>>(),
                         "references": o.references.len(),
                         "retiring": self.retiring.contains(key),
+                        // A handover waiting for its draw, or the one that
+                        // gave the object its owner.
+                        "handover": self.retirements.get(key)
+                            .filter(|r| r.mode == RetireMode::Handover)
+                            .map(|r| serde_json::json!({
+                                "began_at": r.began_at,
+                                "draw_at": r.began_at.saturating_add(self.params.placement.seed_lag_epochs),
+                                "standing": self.standing(key).len(),
+                            })),
+                        "handed_over": self.handovers.get(key).map(|h| serde_json::json!({
+                            "epoch": h.epoch,
+                            "from": hex::encode(h.from),
+                        })),
                         "dependents": self.dependents(key),
                         "custody_confirmed": o.custody_confirmed,
                         "expires_at_epoch": o.expires_at,
@@ -6273,12 +6621,18 @@ impl BudRegistry {
                 &burning,
                 &successor,
             ]);
+            if r.mode == RetireMode::Handover {
+                fold(&[b"retire_handover", key]);
+            }
             for rb in &r.rebases {
                 let settled = rb
                     .settled_at
                     .map_or_else(Vec::new, |e| e.to_le_bytes().to_vec());
                 fold(&[b"rebase", key, &rb.old, &rb.new, &settled]);
             }
+        }
+        for (key, h) in &self.handovers {
+            fold(&[b"handed_over", key, &h.epoch.to_le_bytes(), &h.from]);
         }
         for (epoch, root) in &self.epoch_roots {
             fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);
@@ -6421,6 +6775,13 @@ mod tests {
         k_max: 16,
     };
 
+    /// The rebase rule: the successor-rebase retirement runs under it.
+    fn under_rebase(r: &mut BudRegistry) {
+        let mut params = r.params().clone();
+        params.reference.retire_mode = RetireMode::Rebase;
+        r.set_params(params);
+    }
+
     fn addr(b: u8) -> Address {
         [b; 32]
     }
@@ -6538,9 +6899,11 @@ mod tests {
         );
         assert_eq!(
             bob.burn_reference(&[9; 32], &addr(8), 1),
-            Err(RegistryError::NotAuthorized),
-            "non-owner cannot tombstone sole reference"
+            Ok(false),
+            "a non-owner unbinds its sole reference and deletes nothing"
         );
+        assert!(bob.object(&key).is_some());
+        assert_eq!(bob.tombstone(&key), None);
 
         let mut without_index = registry.clone();
         without_index.public_index.remove(&digest);
@@ -6614,20 +6977,15 @@ mod tests {
             r.burn_reference(&[1; 32], &addr(2), 5),
             Err(RegistryError::NotAuthorized)
         );
-        assert_eq!(r.burn_reference(&[1; 32], &addr(1), 5), Ok(false));
-        assert_eq!(r.refcount(&key), 1);
-        // A non-owner holding the last reference cannot delete the object:
-        // the reference is self-declared, so it is not authority over it.
-        assert_eq!(
-            r.burn_reference(&[2; 32], &addr(2), 6),
-            Err(RegistryError::NotAuthorized)
-        );
+        // A non-owner holding a reference only unbinds it: the reference is
+        // self-declared, so it is not authority over the object.
+        assert_eq!(r.burn_reference(&[2; 32], &addr(2), 5), Ok(false));
         assert_eq!(r.refcount(&key), 1);
         assert!(r.object(&key).is_some());
         assert_eq!(r.tombstone(&key), None);
-        // The owner deleting the last reference does delete the object.
+        // The owner's second NFT only unbinds; its last one deletes.
         r.bind_nft([3; 32], addr(1), Some(addr(1)), &key).unwrap();
-        assert_eq!(r.burn_reference(&[2; 32], &addr(2), 6), Ok(false));
+        assert_eq!(r.burn_reference(&[1; 32], &addr(1), 6), Ok(false));
         assert_eq!(r.burn_reference(&[3; 32], &addr(1), 6), Ok(true));
         assert!(r.object(&key).is_none());
         assert_eq!(r.tombstone(&key), Some(6));
@@ -6730,39 +7088,6 @@ mod tests {
             hex::encode(key)
         );
         assert!(r.query_json(&BudQuery::Catalog([4; 32])).is_null());
-    }
-
-    #[test]
-    fn owner_delete_object_ignores_third_party_nft_references() {
-        let mut r = BudRegistry::with_full_custodians(4);
-        let up = upload(b"owner deletable content");
-        let key = up.record.commitment;
-        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
-        r.ack_all(&key);
-        // A third party binds its own NFT to the owner's public object.
-        r.bind_nft([9; 32], addr(2), Some(addr(2)), &key).unwrap();
-        assert_eq!(r.refcount(&key), 1);
-        // The third party cannot delete the owner's object.
-        assert_eq!(
-            r.delete_object(&key, &addr(2), 5),
-            Err(RegistryError::NotAuthorized)
-        );
-        assert!(r.object(&key).is_some());
-        // The owner can: the third-party reference is unbound with it.
-        r.delete_object(&key, &addr(1), 6).unwrap();
-        assert!(r.object(&key).is_none());
-        assert_eq!(r.tombstone(&key), Some(6));
-        assert_eq!(r.refcount(&key), 0);
-        // The NFT itself is untouched; only this registry's reference is gone.
-        assert_eq!(
-            r.burn_reference(&[9; 32], &addr(2), 7),
-            Err(RegistryError::UnknownNft)
-        );
-        // Deletion is final.
-        assert_eq!(
-            r.delete_object(&key, &addr(1), 8),
-            Err(RegistryError::UnknownObject)
-        );
     }
 
     #[test]
@@ -7979,6 +8304,7 @@ mod tests {
         use super::super::replace::sign_replace_attestation;
 
         let mut r = BudRegistry::with_full_custodians(4);
+        under_rebase(&mut r);
         let owner = addr(1);
         let outsider = addr(99);
         let base_up = sealed(b"pending replacement base dependency object", 0x31);
@@ -8268,6 +8594,7 @@ mod tests {
         use super::super::replace::sign_replace_attestation;
 
         let mut r = BudRegistry::with_full_custodians(4);
+        under_rebase(&mut r);
         let owner = addr(4);
         let base_up = upload(b"delete_object pending replacement dep guard");
         let base_old = base_up.record.commitment;
@@ -9224,6 +9551,7 @@ mod tests {
 
     fn retire_fixture() -> Retired {
         let mut r = BudRegistry::with_full_custodians(4);
+        under_rebase(&mut r);
         let lag = r.params().placement.seed_lag_epochs;
         let (alice, bob, carol) = (addr(1), addr(2), addr(3));
         let base = fabric_content(b"retire base", 96);
@@ -9471,6 +9799,7 @@ mod tests {
     #[test]
     fn a_retirement_past_its_deadline_stays_and_its_worker_hands_over() {
         let mut r = BudRegistry::with_full_custodians(4);
+        under_rebase(&mut r);
         let owner = addr(1);
         let base = fabric_content(b"deadline base", 96);
         let x_up = upload(&base);
@@ -10077,5 +10406,300 @@ mod tests {
         }
         assert_eq!(r.custody_page(&holder, None, 256, true)["count"], 0);
         assert_eq!(r.custody_page(&holder, None, 100_000, false)["count"], 5);
+    }
+
+    /// A base `x` of `alice` on the testnet rules, placed and acknowledged.
+    fn handover_base(r: &mut BudRegistry, tag: &[u8], lifetime: u64) -> (Vec<u8>, ObjectKey) {
+        let content = fabric_content(tag, 96);
+        let up = upload(&content);
+        let x = up.record.commitment;
+        placed(r, addr(1), up.record, 0, lifetime).unwrap();
+        r.ack_all(&x);
+        (content, x)
+    }
+
+    /// Run the epoch step of `epoch` with the selection seed `seed`.
+    fn step_with_seed(r: &mut BudRegistry, epoch: u64, seed: [u8; 32]) {
+        let directory = r.directory.clone();
+        r.begin_epoch(epoch, seed, seed, directory);
+    }
+
+    #[test]
+    fn an_owner_delete_hands_the_object_to_a_standing_nft_holder() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        assert_eq!(r.params().reference.retire_mode, RetireMode::Handover);
+        let lag = r.params().placement.seed_lag_epochs;
+        let (alice, bob) = (addr(1), addr(2));
+        let (_, x) = handover_base(&mut r, b"handed over by delete", 400);
+        r.bind_nft([0xB1; 32], bob, Some(bob), &x).unwrap();
+        let record = r.object(&x).unwrap().record.clone();
+        assert_eq!(r.standing(&x), BTreeSet::from([bob]));
+        // Only the owner deletes; the delete hands over instead.
+        assert_eq!(
+            r.delete_object(&x, &bob, 3),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(r.removal(&x), Removal::Handover);
+        r.delete_object(&x, &alice, 3).unwrap();
+        assert!(r.is_retiring(&x));
+        let ret = r.retirement(&x).unwrap();
+        assert_eq!((ret.mode, ret.began_at), (RetireMode::Handover, 3));
+        assert_eq!(r.tombstone(&x), None);
+        assert_eq!(r.nft_binding(&[0xB1; 32]), Some((x, bob)));
+        // A retiring object takes no new reference.
+        assert!(r.bind_nft([0xB2; 32], bob, Some(bob), &x).is_err());
+        // Nothing moves before the seed epoch.
+        step_with_seed(&mut r, 3 + lag - 1, [1; 32]);
+        assert_eq!(r.object(&x).unwrap().owner, alice);
+        // At the seed epoch the one standing on it owns it.
+        step_with_seed(&mut r, 3 + lag, [1; 32]);
+        let obj = r.object(&x).unwrap();
+        assert_eq!(obj.owner, bob);
+        assert_eq!(obj.record, record, "the commitment and its shares stay");
+        assert!(!r.is_retiring(&x));
+        assert!(r.retirement(&x).is_none());
+        assert_eq!(r.nft_binding(&[0xB1; 32]), Some((x, bob)));
+        assert_eq!(r.tombstone(&x), None);
+    }
+
+    #[test]
+    fn a_base_with_a_foreign_dependent_is_handed_over_not_deleted() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let lag = r.params().placement.seed_lag_epochs;
+        let (alice, bob) = (addr(1), addr(2));
+        let (content, x) = handover_base(&mut r, b"a base bob builds on", 400);
+        let d_up = derived(&near_copy(&content, 7), (&content, x));
+        let d = d_up.record.commitment;
+        placed(&mut r, bob, d_up.record, 0, 300).unwrap();
+        r.ack_all(&d);
+        assert_eq!(r.standing(&x), BTreeSet::from([bob]));
+        r.delete_object(&x, &alice, 2).unwrap();
+        assert!(r.is_retiring(&x));
+        step_with_seed(&mut r, 2 + lag, [2; 32]);
+        assert_eq!(r.object(&x).unwrap().owner, bob);
+        assert_eq!(r.dependents_of(&x), vec![d]);
+        assert!(r.object(&d).is_some());
+        assert_eq!(r.tombstone(&x), None);
+    }
+
+    #[test]
+    fn the_successor_is_drawn_from_the_seed_and_weighted_by_lifetime() {
+        let (bob, carol, dave) = (addr(2), addr(3), addr(4));
+        let build = || {
+            let mut r = BudRegistry::with_full_custodians(4);
+            let (content, x) = handover_base(&mut r, b"a base with three standing", 900);
+            for (owner, salt, life) in [(bob, 11u8, 60u64), (carol, 12, 800)] {
+                let up = derived(&near_copy(&content, salt), (&content, x));
+                let key = up.record.commitment;
+                placed(&mut r, owner, up.record, 0, life).unwrap();
+                r.ack_all(&key);
+            }
+            r.bind_nft([0xD4; 32], dave, Some(dave), &x).unwrap();
+            r.delete_object(&x, &addr(1), 1).unwrap();
+            (r, x)
+        };
+        let (probe, x) = build();
+        let draw_at = 1 + probe.params().placement.seed_lag_epochs;
+        let expires = |owner: Address| {
+            probe
+                .dependents_of(&x)
+                .iter()
+                .filter_map(|d| probe.object(d))
+                .filter(|o| o.owner == owner)
+                .map(|o| o.expires_at.saturating_sub(draw_at))
+                .max()
+                .unwrap_or(0)
+        };
+        // Weights: the longest remaining lifetime of each account's
+        // dependents, zero for one standing only by an NFT.
+        let candidates = vec![(bob, expires(bob)), (carol, expires(carol)), (dave, 0)];
+        assert!(expires(carol) > expires(bob) && expires(bob) > 0);
+        let mut drawn = BTreeMap::new();
+        for seed in 0..48u8 {
+            let (mut r, x) = build();
+            step_with_seed(&mut r, draw_at, [seed; 32]);
+            let owner = r.object(&x).unwrap().owner;
+            assert_eq!(
+                Some(owner),
+                select_successor(&[seed; 32], &x, &candidates),
+                "the draw is the seed's"
+            );
+            *drawn.entry(owner).or_insert(0u32) += 1;
+        }
+        let count = |a: &Address| drawn.get(a).copied().unwrap_or(0);
+        assert!(count(&carol) > count(&bob), "{drawn:?}");
+        assert!(count(&bob) > count(&dave), "{drawn:?}");
+    }
+
+    #[test]
+    fn a_handover_burns_the_deleters_nft_at_the_draw() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let lag = r.params().placement.seed_lag_epochs;
+        let (alice, bob) = (addr(1), addr(2));
+        let (_, x) = handover_base(&mut r, b"burned by its owner", 400);
+        let (a_nft, b_nft) = ([0xA1; 32], [0xB1; 32]);
+        r.bind_nft(a_nft, alice, Some(alice), &x).unwrap();
+        r.bind_nft(b_nft, bob, Some(bob), &x).unwrap();
+        assert_eq!(
+            r.handover_fee(&x, &alice, Some(&a_nft)),
+            r.params().fees.min_fee
+        );
+        assert_eq!(r.burn_reference(&a_nft, &alice, 4), Ok(false));
+        assert!(r.is_burning(&a_nft));
+        assert_eq!(
+            r.nft_binding(&a_nft),
+            Some((x, alice)),
+            "burning until the draw"
+        );
+        assert!(r.take_nft_burns().is_empty());
+        step_with_seed(&mut r, 4 + lag, [3; 32]);
+        assert_eq!(r.take_nft_burns(), vec![(a_nft, alice)]);
+        assert_eq!(r.nft_binding(&a_nft), None);
+        assert!(!r.is_burning(&a_nft));
+        assert_eq!(r.nft_binding(&b_nft), Some((x, bob)));
+        assert_eq!(r.object(&x).unwrap().owner, bob);
+    }
+
+    #[test]
+    fn binding_to_anothers_public_object_pays_its_share() {
+        use super::super::tx::{apply_with_validators_and_nft_owner, Applied, BudTx};
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (alice, bob) = (addr(1), addr(2));
+        let (_, x) = handover_base(&mut r, b"a public object bob refers to", 400);
+        let bind = |r: &mut BudRegistry, who: Address, nft: NftId| {
+            apply_with_validators_and_nft_owner(
+                r,
+                who,
+                BudTx::BindNft { nft, object: x },
+                (crate::core::transaction::DEFAULT_CHAIN_ID, 5),
+                &BTreeMap::new(),
+                Some(who),
+                &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            )
+        };
+        // The owner's own reference is free.
+        assert_eq!(r.reference_fee(&alice, &x, 5), Ok(0));
+        assert_eq!(bind(&mut r, alice, [0xA1; 32]), Ok(Applied::Bound(0)));
+        // Another account pays its share of the object's physical bytes
+        // over the references after its bind, for the remaining epochs.
+        let obj = r.object(&x).unwrap().clone();
+        let expected = super::super::fees::shared_public_reference_fee_epochs(
+            obj.endowment.fee_record.user_physical_bytes,
+            2,
+            obj.expires_at - 5,
+            &r.params().fee_schedule(),
+        )
+        .unwrap();
+        assert!(expected > 0);
+        assert_eq!(r.reference_fee(&bob, &x, 5), Ok(expected));
+        assert_eq!(bind(&mut r, bob, [0xB1; 32]), Ok(Applied::Bound(expected)));
+        let after = r.object(&x).unwrap().endowment;
+        assert_eq!(
+            after.total_deposited - obj.endowment.total_deposited,
+            split_storage_fee(expected).endowment_share,
+            "the share goes to the object's endowment"
+        );
+        // A refused bind pays nothing and changes nothing.
+        let root = r.state_root();
+        assert!(bind(&mut r, bob, [0xB1; 32]).is_err());
+        assert_eq!(r.state_root(), root);
+    }
+
+    #[test]
+    fn an_object_with_only_own_dependents_refuses_deletion() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let alice = addr(1);
+        let (content, x) = handover_base(&mut r, b"alice builds on her own base", 400);
+        let d_up = derived(&near_copy(&content, 9), (&content, x));
+        let d = d_up.record.commitment;
+        placed(&mut r, alice, d_up.record, 0, 300).unwrap();
+        r.ack_all(&d);
+        let nft = [0xA1; 32];
+        r.bind_nft(nft, alice, Some(alice), &x).unwrap();
+        assert!(r.standing(&x).is_empty());
+        assert_eq!(r.removal(&x), Removal::HasOwnDependents);
+        let root = r.state_root();
+        assert_eq!(
+            r.delete_object(&x, &alice, 3),
+            Err(RegistryError::HasDependents)
+        );
+        assert_eq!(
+            r.burn_reference(&nft, &alice, 3),
+            Err(RegistryError::HasDependents)
+        );
+        assert_eq!(r.state_root(), root, "a refusal writes nothing");
+        // Once her dependent is gone the base deletes.
+        r.delete_object(&d, &alice, 4).unwrap();
+        r.delete_object(&x, &alice, 4).unwrap();
+        assert!(r.object(&x).is_none());
+    }
+
+    #[test]
+    fn a_non_owner_unbinds_its_last_reference_without_deleting_the_object() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let bob = addr(2);
+        let (_, x) = handover_base(&mut r, b"bob leaves alice's object", 400);
+        let nft = [0xB1; 32];
+        r.bind_nft(nft, bob, Some(bob), &x).unwrap();
+        assert_eq!(r.refcount(&x), 1);
+        assert_eq!(r.burn_reference(&nft, &bob, 3), Ok(false));
+        assert_eq!(r.refcount(&x), 0);
+        assert_eq!(r.nft_binding(&nft), None);
+        let obj = r.object(&x).expect("the object stays");
+        assert_eq!(obj.owner, addr(1));
+        assert_eq!(r.tombstone(&x), None);
+        assert!(!r.is_retiring(&x));
+    }
+
+    #[test]
+    fn a_no_base_object_is_deleted_at_once_whatever_is_bound_to_it() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (alice, bob) = (addr(1), addr(2));
+        let mut up = upload(&fabric_content(b"a no-base object", 96));
+        up.record.reference.no_base = true;
+        let x = up.record.commitment;
+        placed(&mut r, alice, up.record, 0, 400).unwrap();
+        r.ack_all(&x);
+        r.bind_nft([0xB1; 32], bob, Some(bob), &x).unwrap();
+        assert!(r.standing(&x).is_empty());
+        assert_eq!(r.removal(&x), Removal::Delete);
+        assert_eq!(r.handover_fee(&x, &alice, None), 0);
+        r.delete_object(&x, &alice, 3).unwrap();
+        assert!(r.object(&x).is_none());
+        assert_eq!(r.tombstone(&x), Some(3));
+        assert_eq!(r.nft_binding(&[0xB1; 32]), None);
+    }
+
+    #[test]
+    fn a_taken_down_base_serves_only_its_dependents_until_they_leave() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let lag = r.params().placement.seed_lag_epochs;
+        let bob = addr(2);
+        let (content, x) = handover_base(&mut r, b"a base governance takes down", 400);
+        let digest = r.object(&x).unwrap().record.content_id.digest;
+        assert_eq!(r.public_object(&digest), Some(x));
+        let d_up = derived(&near_copy(&content, 4), (&content, x));
+        let d = d_up.record.commitment;
+        placed(&mut r, bob, d_up.record, 0, 300).unwrap();
+        r.ack_all(&d);
+        let (deleted, retiring) = r.takedown(&digest, 5);
+        assert!(deleted.is_empty());
+        assert_eq!(retiring, vec![x]);
+        // Not read by its content id any more; kept for its dependent.
+        assert_eq!(r.public_object(&digest), None);
+        assert!(r.public_candidates(&digest).is_empty());
+        assert!(r.object(&x).is_some());
+        assert_eq!(r.dependents_of(&x), vec![d]);
+        // No successor is drawn: the owner stays and it stays retiring.
+        step_with_seed(&mut r, 5 + lag, [5; 32]);
+        assert_eq!(r.object(&x).unwrap().owner, addr(1));
+        assert!(r.is_retiring(&x));
+        // The dependent leaves; the base goes with a takedown tombstone.
+        r.delete_object(&d, &bob, 6 + lag).unwrap();
+        assert!(r.object(&x).is_none());
+        assert_eq!(
+            r.tombstone_record(&x).map(|t| t.kind),
+            Some(TombstoneKind::Takedown)
+        );
     }
 }

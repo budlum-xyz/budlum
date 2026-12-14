@@ -213,7 +213,7 @@ fn bud_object_replacement_keeps_the_content_id_and_moves_the_references() {
             Some(addr(OWNER)),
             &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
         ),
-        Ok(Applied::Bound)
+        Ok(Applied::Bound(0))
     ));
     let atts = attestations(&old, &new_record);
     assert_eq!(

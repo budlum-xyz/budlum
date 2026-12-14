@@ -536,7 +536,41 @@ base; a sealed one only on its own owner's sealed base. A base outlives its
 derivatives: one paid past its base extends the base, paid with the
 derivative's registration.
 
-**Retirement.** Burning the last NFT of a base others stand on, or deleting
+**Who stands on an object.** An address stands on a public object when it
+holds an NFT bound to it, or owns an object derived from it, and is not the
+object's owner. A sealed object and one marked `reference.no_base` have no
+one standing on them: an NFT bound by someone else does not stop their
+deletion. Binding an NFT to another owner's public object pays a share of the
+object's storage, `shared_public_reference_fee_epochs` over its bytes, the
+references after the bind and the epochs left, into the object's endowment.
+
+**Handover (`bud.reference.retire_mode = Handover`, the testnet rule).** An
+owner who deletes an object others stand on, or burns the last NFT of its own
+bound to it, hands the object over instead of deleting it, and pays the
+minimum fee into its endowment. The object turns `retiring`: it takes no new
+dependent and no new NFT. At `began_at + seed_lag_epochs` the chain draws
+the new owner among those standing, `select_successor` over that epoch's
+seed, each weighted by the longest remaining lifetime of its dependents (an
+NFT holder alone weighs nothing; the draw adds one to every weight). The
+former owner's NFTs on the object are unbound, and the one it burned leaves
+the NFT registry at that epoch step. If everyone standing left before the
+draw, the object is deleted. An owner whose object carries only its own
+dependents is refused (`HasDependents`); one with nobody on it is deleted at
+once. A holder that is not the owner always leaves freely: burning its last
+reference unbinds it and never deletes the object. The commitment, the shares
+and the holders do not change through a handover; `bud storage delete` and
+`bud storage status` say "waiting for the successor draw at epoch N" or
+"handed over at epoch E to <owner>". `bud storage put --public` says when the
+content deduplicated onto an object someone else owns, and suggests `--mint`:
+the uploader stands on it only through an NFT. A taken-down object with
+dependents is not handed over: it stays `retiring`, is not served by its
+content id, resolves only its dependents and is deleted when the last leaves.
+
+**Retirement through rebasing (`Rebase`).** Under `Rebase`, a base whose
+dependents are all its owner's classic derivatives and on which no foreign NFT
+stands retires as follows; any other base is handed over whatever the mode.
+`ReplaceObject`, which the moves use, is closed on testnet.
+Burning the last NFT of a base others stand on, or deleting
 it, deletes nothing. The base turns `Retiring` (refused as a base, served
 only to resolve its dependents) and the NFT `Burning` (it neither moves nor
 shows). At the seed epoch the chain draws a successor among the dependents,
@@ -563,8 +597,18 @@ moves and the worker for a dependent.
 
 The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back`
 (a 256 KiB near copy is a delta under 1 % and views back only on its base),
-`a_burned_base_retires_through_a_successor_and_completes_on_its_lineage`,
-`a_tampered_lineage_does_not_complete_a_retirement`,
+`a_burned_base_retires_through_a_successor_and_completes_on_its_lineage` and
+`a_tampered_lineage_does_not_complete_a_retirement` (under `Rebase`),
+`an_owner_delete_hands_the_object_to_a_standing_nft_holder`,
+`a_base_with_a_foreign_dependent_is_handed_over_not_deleted`,
+`the_successor_is_drawn_from_the_seed_and_weighted_by_lifetime`,
+`a_handover_burns_the_deleters_nft_at_the_draw`,
+`binding_to_anothers_public_object_pays_its_share`,
+`an_object_with_only_own_dependents_refuses_deletion`,
+`a_non_owner_unbinds_its_last_reference_without_deleting_the_object`,
+`a_no_base_object_is_deleted_at_once_whatever_is_bound_to_it`,
+`a_taken_down_base_serves_only_its_dependents_until_they_leave`,
+`object_replacement_is_closed_on_testnet`,
 `deleted_content_uploads_again_and_is_offered_as_a_base_again`,
 `sealed_content_is_never_offered_as_a_base`,
 `a_base_that_refuses_dependents_or_is_full_is_not_offered` and

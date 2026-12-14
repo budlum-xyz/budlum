@@ -1,10 +1,11 @@
 //! Access tiering and temperature observation log.
 //! exposed for RPC access telemetry and archival tier monitoring.
 //!
-//! On testnet (`45261`), `SlowY` archival codecs are open and [`AccessTierTracker`]
-//! records access observations, [`TierTransition`] events, and archival
-//! candidates (`testnet_converts_objects() == true`).
-//! Sealed objects (`is_sealed == true`) are never converted by validators.
+//! [`AccessTierTracker`] records access observations, [`TierTransition`]
+//! events and archival candidates. It only observes: no network converts an
+//! object (`testnet_converts_objects() == false`), since a conversion is a
+//! replacement and object replacement is closed on testnet. Sealed objects
+//! (`is_sealed == true`) are never converted by validators.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -65,12 +66,12 @@ const MAX_ACCESS_SAMPLES_PER_OBJECT: usize = 64;
 const MAX_TRANSITION_LOG: usize = 4_096;
 
 impl AccessTierTracker {
-    /// On testnet (`45261`), `SlowY` codecs are open and archival tiering converts
-    /// cold public objects.
-    /// Convenience: exposed for maintenance policy inspection.
+    /// Whether testnet converts cold public objects to an archival codec. It
+    /// does not: a conversion is an object replacement, and replacement is
+    /// closed on testnet. The tracker only observes.
     #[must_use]
     pub const fn testnet_converts_objects() -> bool {
-        true
+        false
     }
 
     /// Track a newly observed object (`is_sealed` prevents validator-side tier conversion
@@ -186,7 +187,7 @@ impl AccessTierTracker {
     /// Return public objects eligible for archival `SlowY` / Codec `13` conversion
     /// when expansion-tier conversion is enabled.
     ///
-    /// Active on testnet (`AccessTierTracker::testnet_converts_objects() == true`);
+    /// Off on testnet (`AccessTierTracker::testnet_converts_objects() == false`);
     /// returns an empty list when `expansion_enabled == false` and never
     /// selects sealed objects (`is_sealed == true`).
     /// Convenience: exposed for expansion-tier archival re-encoding sweeps.
@@ -220,7 +221,7 @@ mod tests {
 
     #[test]
     fn hot_and_cold_thresholds_record_transitions_and_convert() {
-        assert!(AccessTierTracker::testnet_converts_objects());
+        assert!(!AccessTierTracker::testnet_converts_objects());
         let mut tracker = AccessTierTracker::default();
         let obj = [0x42u8; 32];
         tracker.track_object(obj, false);
@@ -274,10 +275,13 @@ mod tests {
         assert!(tracker
             .expansion_archival_candidates(after_dwell, false)
             .is_empty());
-        let cands = tracker.expansion_archival_candidates(
-            after_dwell,
-            AccessTierTracker::testnet_converts_objects(),
-        );
+        assert!(tracker
+            .expansion_archival_candidates(
+                after_dwell,
+                AccessTierTracker::testnet_converts_objects(),
+            )
+            .is_empty());
+        let cands = tracker.expansion_archival_candidates(after_dwell, true);
         assert_eq!(cands, vec![pub_obj]);
     }
 }

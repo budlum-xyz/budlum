@@ -59,9 +59,9 @@ gates = [
 ]
 
 [[feature]]
-id = "custody_duty"
+id = "custody_duty_worker"
 state = "open"
-evidence = "custody_duty_is_open_on_testnet"
+evidence = "custody_duty_worker_is_open_on_testnet"
 gates = [
     "a_full_node_acknowledges_only_shares_it_holds_whole",
     "an_open_audit_is_answered_from_the_store_and_the_chain_takes_it",
@@ -72,6 +72,22 @@ gates = [
     "a_lost_share_is_rebuilt_by_the_named_repairer_and_acknowledged",
     "a_repairer_that_cannot_decode_sends_nothing",
     "the_repair_duty_moves_to_the_next_holder_after_twenty_blocks",
+]
+
+[[feature]]
+id = "object_handover"
+state = "open"
+evidence = "object_handover_is_open_on_testnet"
+gates = [
+    "an_owner_delete_hands_the_object_to_a_standing_nft_holder",
+    "a_base_with_a_foreign_dependent_is_handed_over_not_deleted",
+    "the_successor_is_drawn_from_the_seed_and_weighted_by_lifetime",
+    "a_handover_burns_the_deleters_nft_at_the_draw",
+    "binding_to_anothers_public_object_pays_its_share",
+    "an_object_with_only_own_dependents_refuses_deletion",
+    "a_non_owner_unbinds_its_last_reference_without_deleting_the_object",
+    "a_no_base_object_is_deleted_at_once_whatever_is_bound_to_it",
+    "a_taken_down_base_serves_only_its_dependents_until_they_leave",
 ]
 
 [[feature]]
@@ -130,8 +146,6 @@ id = "reference_fabric"
 state = "open"
 evidence = "reference_fabric_is_open_on_testnet"
 gates = [
-    "a_burned_base_retires_through_a_successor_and_completes_on_its_lineage",
-    "a_tampered_lineage_does_not_complete_a_retirement",
     "deleted_content_uploads_again_and_is_offered_as_a_base_again",
     "a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back",
     "sealed_content_is_never_offered_as_a_base",
@@ -240,6 +254,11 @@ evidence = "near_wasm_is_closed_on_testnet"
 id = "note_registry"
 state = "closed"
 evidence = "note_registry_is_closed_on_testnet"
+
+[[feature]]
+id = "object_replacement"
+state = "closed"
+evidence = "object_replacement_is_closed_on_testnet"
 
 [[feature]]
 id = "object_layer"
