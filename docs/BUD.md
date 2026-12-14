@@ -755,7 +755,7 @@ the exceptions.
 and their current states; the table under "Codec Openness and Gate Status"
 below lists them. Open on testnet: raw (0), zstd (1), dictionary zstd (3),
 line columnar (4), JPEG (5), the two derivations (10, 11), the shared
-dictionary (12) and the block frame (27). The register describes speed classes, not measured performance.
+dictionary (12), the block frame (27) and the reference map (28). The register describes speed classes, not measured performance.
 Opening another codec requires its actual decoder, bounded decoding,
 reproducible round-trip tests, and the applicable measurement and review
 gates.
@@ -825,6 +825,7 @@ algorithm its name says and vectors from an independent implementation.
 | `13` | `context machine` | Closed | Cold-tier slow floor (`>= 0.5 MB/s`) |
 | `14..26` | Format-specific codecs | Reserved | A specification, vectors from an independent implementation and a round-trip fuzz target each |
 | `27` | block frame | Open | Independent blocks of at most 8 MiB, each with its own codec |
+| `28` | reference map | Open | Copies of byte ranges of up to 1 024 named bases and coded literals; decoded as a stream against a base reader (`decode_map`), never selected, never inside a frame; pinned vector `the_golden_map_decodes_to_its_digest`, fuzz target `bud_codec_map_decode` |
 
 Size: one codec stream decodes at most 8 MiB (one block); raw content has no
 limit, and larger content travels in the block frame, decoded block by block by

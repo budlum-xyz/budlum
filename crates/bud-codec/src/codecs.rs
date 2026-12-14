@@ -864,7 +864,9 @@ pub fn encode_codec(codec: CodecId, content: &[u8]) -> Result<Vec<u8>, CodecErro
             wrap_tagged_zstd(PCM_DELTA, 1, &delta, STORE_LEVEL, false)
         }
         CONTEXT_MIX => range_coder::encode(content),
-        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY => Err(CodecError::NeedsBase(codec)),
+        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
+            Err(CodecError::NeedsBase(codec))
+        }
         other => Err(CodecError::Unknown(other)),
     }
 }
@@ -911,7 +913,9 @@ pub fn decode_codec(
             Ok(stride_delta_decode(&inner, 2))
         }
         CONTEXT_MIX => range_coder::decode(payload, content_len),
-        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY => Err(CodecError::NeedsBase(codec)),
+        DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
+            Err(CodecError::NeedsBase(codec))
+        }
         other => Err(CodecError::Unknown(other)),
     }
 }

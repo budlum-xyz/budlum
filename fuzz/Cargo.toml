@@ -190,6 +190,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_codec_map_decode"
+path = "fuzz_targets/bud_codec_map_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_symbol_decode"
 path = "fuzz_targets/bud_symbol_decode.rs"
 test = false

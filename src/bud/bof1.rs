@@ -27,7 +27,7 @@
 //! it has checked the bytes are there, and charges a [`Meter`] for the copy.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use super::content_id::{ContentId, ContentIdKind};
+use super::content_id::{ContentId, ContentIdKind, PublicHasher};
 use super::limits::{Profile, ProfileId};
 use super::meter::{Meter, MeterError};
 use super::varint::{self, VarintError};
@@ -135,6 +135,9 @@ pub enum Bof1Error {
     CommitmentMismatch,
     /// A header flag and its field disagree; nothing was encoded.
     Inconsistent(&'static str),
+    /// A reference map (codec 28) is rebuilt from its bases:
+    /// [`Object::map_content`].
+    NeedsBases,
 }
 
 impl From<MeterError> for Bof1Error {
@@ -447,6 +450,36 @@ impl Object {
         })
     }
 
+    /// A public reference map (codec 28) for content `id`. The map names
+    /// its bases itself; the header carries no base. Whether the map
+    /// rebuilds `id` is checked when it is read
+    /// ([`Object::map_content`]), against bases the writer may not hold.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::ContentMismatch`] for a sealed id or a payload that is
+    /// not a map.
+    pub fn public_map(payload: Vec<u8>, id: ContentId) -> Result<Self, Bof1Error> {
+        if id.kind != ContentIdKind::Public || bud_codec::map_bases(&payload).is_err() {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        Ok(Self {
+            header: Header {
+                flags: Flags::default(),
+                profile: Profile::P0.id,
+                codec: bud_codec::REFERENCE_MAP,
+                dictionary: 0,
+                base: None,
+                content_len: id.len,
+                content_digest: id.digest,
+                payload_len: payload.len() as u64,
+                prev_object: None,
+                context_manifest: None,
+            },
+            payload,
+        })
+    }
+
     /// The content of a public derivative, rebuilt against its base's
     /// content. The base must be the one the header names.
     ///
@@ -591,6 +624,9 @@ impl Object {
         if h.codec == CODEC_RAW {
             return self.raw_public_content().map(|bytes| bytes.to_vec());
         }
+        if h.codec == bud_codec::REFERENCE_MAP {
+            return Err(Bof1Error::NeedsBases);
+        }
         let content = bud_codec::decode(h.codec, &self.payload, h.content_len)
             .map_err(|_| Bof1Error::ContentMismatch)?;
         let id = ContentId {
@@ -602,6 +638,53 @@ impl Object {
             return Err(Bof1Error::ContentMismatch);
         }
         Ok(content)
+    }
+
+    /// The content of a public reference map (codec 28), rebuilt as a
+    /// stream: the copies are read from `bases`, the content is written to
+    /// `out`, and its length and digest are checked against the header as
+    /// it passes. The caller keeps what was written only on `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`Bof1Error::ContentMismatch`] for a sealed object, another codec, a
+    /// map that does not decode, or content whose length or digest is not
+    /// the header's.
+    pub fn map_content<B: bud_codec::BaseReader, W: std::io::Write>(
+        &self,
+        bases: &mut B,
+        out: &mut W,
+    ) -> Result<bud_codec::MapSummary, Bof1Error> {
+        struct Checked<'a, W> {
+            out: &'a mut W,
+            id: PublicHasher,
+        }
+        impl<W: std::io::Write> std::io::Write for Checked<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.out.write(buf)?;
+                self.id.update(buf.get(..n).unwrap_or_default());
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.out.flush()
+            }
+        }
+        let h = &self.header;
+        if h.is_sealed() || h.codec != bud_codec::REFERENCE_MAP || h.flags.has(Flags::HAS_BASE) {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        let mut checked = Checked {
+            out,
+            id: PublicHasher::new(),
+        };
+        let summary =
+            bud_codec::decode_map(self.payload.as_slice(), h.content_len, bases, &mut checked)
+                .map_err(|_| Bof1Error::ContentMismatch)?;
+        let id = checked.id.finish();
+        if id.len != h.content_len || id.digest != h.content_digest {
+            return Err(Bof1Error::ContentMismatch);
+        }
+        Ok(summary)
     }
 
     /// Enforce public-testnet launch admission on a parsed object. A live
@@ -649,6 +732,46 @@ mod tests {
 
     fn meter() -> Meter {
         Meter::for_object(1 << 20)
+    }
+
+    #[test]
+    fn a_public_map_rebuilds_its_content_as_a_stream_and_checks_it() {
+        let base: Vec<u8> = (0..100_000u32).map(|i| (i % 249) as u8).collect();
+        let mut content = base[10..60_010].to_vec();
+        content.extend_from_slice(b"and a line of its own");
+        let mut w = bud_codec::MapWriter::new(&[ContentId::public(&base).digest]).unwrap();
+        w.copy(0, 10, 60_000, 0).unwrap();
+        w.literal(b"and a line of its own").unwrap();
+        let (payload, len) = w.finish().unwrap();
+        assert_eq!(len, content.len() as u64);
+        let obj = Object::public_map(payload, ContentId::public(&content)).unwrap();
+        assert!(obj.validate_testnet().is_ok());
+        assert!(!obj.header.flags.has(Flags::HAS_BASE));
+        assert_eq!(obj.public_content(), Err(Bof1Error::NeedsBases));
+        let encoded = obj.encode().unwrap();
+        let back = Object::decode(&encoded, &mut meter()).unwrap();
+        struct One<'a>(&'a [u8]);
+        impl bud_codec::BaseReader for One<'_> {
+            fn read(
+                &mut self,
+                _: u64,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> Result<(), bud_codec::CodecError> {
+                let at = usize::try_from(offset).unwrap();
+                buf.copy_from_slice(&self.0[at..at + buf.len()]);
+                Ok(())
+            }
+        }
+        let mut out = Vec::new();
+        back.map_content(&mut One(&base), &mut out).unwrap();
+        assert_eq!(out, content);
+        // Another base rebuilds other bytes, and the digest refuses them.
+        let other: Vec<u8> = base.iter().map(|b| b ^ 1).collect();
+        assert_eq!(
+            back.map_content(&mut One(&other), &mut Vec::new()),
+            Err(Bof1Error::ContentMismatch)
+        );
     }
 
     /// Public content above the old 64 MiB codec ceiling: the selected

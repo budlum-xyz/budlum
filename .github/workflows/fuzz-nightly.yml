@@ -63,6 +63,9 @@ jobs:
           # The A0 codec decoders: every open codec over untrusted payloads,
           # and the selected payload must decode back to its content.
           - bud_codec_decode
+          # Codec 28: a reference map's copies and literals, against bases
+          # cut from the input.
+          - bud_codec_map_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
