@@ -805,10 +805,15 @@ pub trait BudlumApi {
     #[method(name = "bud_partyDelete")]
     async fn party_delete(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Operator-only: the archive of a party session, every link byte for
-    /// byte, as hex.
+    /// Operator-only: every message of a party session, opened, for the
+    /// user to keep; with `sealed` true, the session's archive instead,
+    /// every link byte for byte, as hex.
     #[method(name = "bud_partyExport")]
-    async fn party_export(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn party_export(
+        &self,
+        session: String,
+        sealed: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Operator-only: fetch back from the other parties every link of a party
     /// session this node lost.

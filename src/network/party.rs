@@ -24,7 +24,7 @@ use crate::bud::party::session::{
 use crate::bud::party::store::{session_of, PartyKv, PartyStore, SessionState};
 use crate::bud::party::wire::{DeclineReason, PartyRequest, PartyResponse, RejectReason};
 use crate::bud::party::{
-    PartyError, PeerDirectory, MAX_FETCH_LINKS, MAX_LINK_BYTES, MAX_PARTIES_CEILING,
+    PartyError, PeerDirectory, MAX_FETCH_LINKS, MAX_LINK_BYTES, MAX_PARTIES_CEILING, UNACKED_WINDOW,
 };
 use crate::bud::registry::Address;
 use crate::bud::seal::SEAL_SALT_LEN;
@@ -46,6 +46,9 @@ const PART_LAST: u8 = 1;
 /// The hellos one peer may open in a minute.
 const HELLOS_PER_MINUTE: u32 = 30;
 
+/// The open sessions one opener may hold at this node.
+pub const MAX_SESSIONS_PER_OPENER: usize = 256;
+
 /// The longest wait before a party that is away is tried again.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -65,7 +68,8 @@ pub const DELIVERY_INTERVAL: Duration = Duration::from_millis(500);
 pub struct PartyConfig {
     /// The most bytes of links the store holds.
     pub store_max_bytes: u64,
-    /// The most kibibytes a second one peer pushes; 0 takes any rate.
+    /// The most kilobytes a second a peer pushes into one session; 0 takes
+    /// any rate.
     pub max_kbps: u32,
     /// When not empty, the only validators whose sessions this node takes.
     pub allow: Vec<String>,
@@ -79,7 +83,7 @@ impl Default for PartyConfig {
     fn default() -> Self {
         Self {
             store_max_bytes: crate::bud::party::store::DEFAULT_STORE_MAX_BYTES,
-            max_kbps: 8_192,
+            max_kbps: 8_000,
             allow: Vec::new(),
             deny: Vec::new(),
             max_parties: MAX_PARTIES_CEILING,
@@ -155,7 +159,8 @@ struct PartyState {
     deny: Vec<Address>,
     max_kbps: u32,
     max_parties: usize,
-    pushes: BTreeMap<PeerId, Bucket>,
+    pushes: BTreeMap<(PeerId, [u8; 32]), Bucket>,
+    call_buffer: BTreeMap<[u8; 32], Vec<u8>>,
     hellos: BTreeMap<PeerId, Bucket>,
     backoff: BTreeMap<Address, (Instant, Duration)>,
     refusals: BTreeMap<([u8; 32], Address), RejectReason>,
@@ -235,6 +240,7 @@ impl PartyService {
                 max_kbps: config.max_kbps,
                 max_parties: config.max_parties.min(MAX_PARTIES_CEILING),
                 pushes: BTreeMap::new(),
+                call_buffer: BTreeMap::new(),
                 hellos: BTreeMap::new(),
                 backoff: BTreeMap::new(),
                 refusals: BTreeMap::new(),
@@ -409,16 +415,72 @@ impl PartyService {
         Ok((first.unwrap_or(last), last))
     }
 
-    /// Store one call segment as this node's next link in `id` and push it
-    /// at once.
+    /// Whether a party of `id` has [`UNACKED_WINDOW`] of this node's links
+    /// still to take.
+    fn window_full(st: &PartyState, id: &[u8; 32]) -> bool {
+        let me = *st.store.me();
+        st.store.session(id).is_some_and(|s| {
+            s.parties.iter().filter(|p| **p != me).any(|p| {
+                st.store
+                    .pending(p)
+                    .iter()
+                    .filter(|(sid, _)| sid == id)
+                    .count() as u64
+                    >= UNACKED_WINDOW
+            })
+        })
+    }
+
+    /// Push one call segment in `id`: the sequence number of the link it
+    /// travels in. While a party has a full window of links still to take,
+    /// no new link is made: the segment waits and joins the next link, so
+    /// nothing is dropped.
     ///
     /// # Errors
     ///
     /// As [`Self::send`].
     pub async fn push_segment(&self, id: &[u8; 32], segment: &[u8]) -> Result<u64, String> {
-        let (_, seq) = self.append(id, segment, true)?;
+        let body = {
+            let mut st = self.lock();
+            let next = st
+                .store
+                .head(id, st.store.me())
+                .ok_or_else(|| String::from("no such session"))?
+                .objects;
+            let full = Self::window_full(&st, id);
+            let buf = st.call_buffer.entry(*id).or_default();
+            buf.extend_from_slice(segment);
+            if full {
+                return Ok(next);
+            }
+            std::mem::take(buf)
+        };
+        let (_, seq) = self.append(id, &body, true)?;
         self.deliver().await;
         Ok(seq)
+    }
+
+    /// Make a link of every call buffer whose window has room again.
+    fn flush_calls(&self) {
+        let ready: Vec<([u8; 32], Vec<u8>)> = {
+            let mut st = self.lock();
+            let ids: Vec<[u8; 32]> = st
+                .call_buffer
+                .keys()
+                .copied()
+                .filter(|id| !Self::window_full(&st, id))
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let buf = st.call_buffer.remove(&id)?;
+                    (!buf.is_empty()).then_some((id, buf))
+                })
+                .collect()
+        };
+        for (id, body) in ready {
+            // A closed or deleted session drops its unsent buffer.
+            let _ = self.append(&id, &body, true);
+        }
     }
 
     /// The next message of session `id` this node has not read, from any
@@ -618,6 +680,55 @@ impl PartyService {
         Ok(out)
     }
 
+    /// Every message of session `id`, every party's own included, opened:
+    /// what the user keeps for themself.
+    ///
+    /// # Errors
+    ///
+    /// An unknown session, a missing secret, or a link that does not open.
+    pub fn export_open(&self, id: &[u8; 32]) -> Result<Vec<PartyMessage>, String> {
+        let st = self.lock();
+        let stored = st
+            .store
+            .session(id)
+            .ok_or_else(|| String::from("no such session"))?;
+        let secret = st
+            .store
+            .secret(id)
+            .ok_or_else(|| String::from("no session secret"))?;
+        let mut out = Vec::new();
+        for sender in &stored.parties {
+            let head = st
+                .store
+                .head(id, sender)
+                .ok_or_else(|| String::from("no such chain"))?;
+            let key = secret.sender_key(id, sender);
+            let mut content = Vec::new();
+            let mut first = 0;
+            for seq in 0..head.objects {
+                let link = st
+                    .store
+                    .link(id, sender, seq)
+                    .ok_or_else(|| String::from("a link is missing: refill first"))?;
+                let body = open_link(&link, &key, seq).map_err(store_err)?;
+                let (flag, data) = body
+                    .split_first()
+                    .ok_or_else(|| String::from("an empty link"))?;
+                content.extend_from_slice(data);
+                if *flag == PART_LAST {
+                    out.push(PartyMessage {
+                        sender: *sender,
+                        first_seq: first,
+                        last_seq: seq,
+                        content: std::mem::take(&mut content),
+                    });
+                    first = seq + 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Fetch back from the other parties every link of `id` this node
     /// lacks: how many links were taken.
     ///
@@ -725,6 +836,7 @@ impl PartyService {
     /// link still to be delivered, to each party not in backoff.
     pub async fn deliver(&self) {
         let _one = self.delivering.lock().await;
+        self.flush_calls();
         let hellos = self.lock().store.hellos();
         for (id, to) in hellos {
             if self.in_backoff(&to) {
@@ -854,7 +966,8 @@ impl PartyService {
                 .link(&id, &me, seq)
                 .ok_or_else(|| String::from("a queued link is missing"))?;
             let started = Instant::now();
-            let answer = self
+            let size = link.len();
+            let answer = match self
                 .request(
                     to,
                     PartyRequest::Push {
@@ -864,12 +977,23 @@ impl PartyService {
                         object: link,
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    if let Some(m) = &self.metrics {
+                        m.bud_party_resends_total.inc();
+                    }
+                    return Err(e);
+                }
+            };
             match answer {
                 PartyResponse::Receipt { .. } => {
                     if let Some(m) = &self.metrics {
                         let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
                         m.bud_party_latency_ms.observe(f64::from(ms));
+                        let kib = u32::try_from(size / 1_024).unwrap_or(u32::MAX);
+                        m.bud_party_link_kib.observe(f64::from(kib));
                     }
                     let mut st = self.lock();
                     st.refusals.remove(&(id, *to));
@@ -887,6 +1011,9 @@ impl PartyService {
                     let mut st = self.lock();
                     for again in expected_seq..seq {
                         st.store.requeue(to, &id, again).map_err(store_err)?;
+                        if let Some(m) = &self.metrics {
+                            m.bud_party_resends_total.inc();
+                        }
                     }
                     skip = Some(id);
                 }
@@ -929,11 +1056,11 @@ impl PartyService {
                     };
                 }
                 let mut st = self.lock();
-                let rate = u64::from(st.max_kbps).saturating_mul(1_024);
+                let rate = u64::from(st.max_kbps).saturating_mul(1_000);
                 if rate > 0 {
                     let cap = rate.saturating_mul(2).max(MAX_LINK_BYTES);
                     let now = Instant::now();
-                    let bucket = st.pushes.entry(peer).or_insert(Bucket {
+                    let bucket = st.pushes.entry((peer, id)).or_insert(Bucket {
                         tokens: cap,
                         at: now,
                     });
@@ -1036,6 +1163,17 @@ impl PartyService {
         if let Some(stored) = st.store.session(&id) {
             if stored.opener != opener {
                 return decline(DeclineReason::NotParty);
+            }
+        } else {
+            let held = st
+                .store
+                .sessions()
+                .iter()
+                .filter_map(|s| st.store.session(s))
+                .filter(|s| s.opener == opener && s.state == SessionState::Open)
+                .count();
+            if held >= MAX_SESSIONS_PER_OPENER {
+                return decline(DeclineReason::RateLimited);
             }
         }
         if st.store.open(&session, &opener, None).is_err() {
@@ -1644,6 +1782,74 @@ pub(crate) mod tests {
             assert_eq!(got, expected);
         }
         let closed = b.party.close(&id).await.unwrap();
+        assert_eq!(closed["state"], "Closed");
+    }
+
+    /// A call at 250 KB/s in 250 ms windows: from push to the opened bytes
+    /// at the other party, 95 in 100 segments take under the window plus
+    /// 150 ms, no link is lost and both heads agree. Ten minutes unless
+    /// `BUD_PARTY_CALL_SECS` says otherwise; the nightly runs it in full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a ten-minute call: the nightly runs it"]
+    async fn party_call_p95_stays_under_the_window_plus_150_ms() {
+        const WINDOW_MS: u64 = 250;
+        const SEGMENT: usize = 62_500;
+        let secs: u64 = std::env::var("BUD_PARTY_CALL_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        let ids = [1, 2];
+        let (ka, kb) = (SharedKv::default(), SharedKv::default());
+        let cfg = PartyConfig::default();
+        let a = up(1, &ids, &ka, &cfg, &[]);
+        let b = up(2, &ids, &kb, &cfg, &[&a.multiaddr]);
+        let id = a.party.open(&[addr(2)], PartyKind::Call).await.unwrap();
+        eventually("B takes the call", || taken_by_all(&a.party, &id)).await;
+        let total = secs * 1_000 / WINDOW_MS;
+        let pushed: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let speaker = {
+            let party = a.party.clone();
+            let pushed = pushed.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(WINDOW_MS));
+                for n in 0..total {
+                    tick.tick().await;
+                    let mut seg = noise(SEGMENT, n);
+                    seg[..8].copy_from_slice(&n.to_le_bytes());
+                    pushed.lock().unwrap().push(Instant::now());
+                    party.push_segment(&id, &seg).await.unwrap();
+                }
+            })
+        };
+        let mut latencies_ms: Vec<u128> = Vec::new();
+        let mut next_index = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(secs + 60);
+        while next_index < total {
+            assert!(
+                Instant::now() < deadline,
+                "the call stalled at {next_index}"
+            );
+            for m in b.party.next_segments(&id, DEFAULT_CALL_BATCH).unwrap() {
+                let now = Instant::now();
+                for chunk in m.content.chunks(SEGMENT) {
+                    let n = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+                    assert_eq!(n, next_index, "a segment was lost or reordered");
+                    let at = pushed.lock().unwrap()[usize::try_from(n).unwrap()];
+                    latencies_ms.push(now.duration_since(at).as_millis());
+                    next_index += 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        speaker.await.unwrap();
+        latencies_ms.sort_unstable();
+        let p95 = latencies_ms[latencies_ms.len() * 95 / 100];
+        assert!(
+            p95 < u128::from(WINDOW_MS + 150),
+            "p95 {p95} ms over {} segments",
+            latencies_ms.len()
+        );
+        let closed = a.party.close(&id).await.unwrap();
         assert_eq!(closed["state"], "Closed");
     }
 }

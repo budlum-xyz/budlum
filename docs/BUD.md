@@ -1377,30 +1377,41 @@ a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`)
   full store refuses with `StoreFull` and the sender's status says so
   (`a_full_store_refuses_and_says_so`). A node whose disk lost its links
   fetches them back from another party (`a_lost_store_is_refilled_from_the_other_party`).
-- **Calls.** A call session pushes each segment as one raw link at once.
-  `bud_partyCallNext` hands out what waits, and a slow reader gets the oldest
-  segments joined so it catches up and loses nothing
+- **Calls.** `bud party call --segment-ms N` (default 250, 100 to 2000)
+  reads u32-length-prefixed records from stdin and pushes every window's
+  records as one raw link. While a party has 32 links still to take, no new
+  link is made: the segments wait and join the next one, so nothing is
+  dropped. `bud_partyCallNext` hands out what waits, and a slow reader gets
+  the oldest joined so it catches up and loses nothing
   (`a_slow_receiver_coalesces_and_loses_nothing`). Push-to-receipt time is
-  `budlum_bud_party_latency_ms`.
+  `budlum_bud_party_latency_ms`, link size `budlum_bud_party_link_kib` and
+  pushes made again `budlum_bud_party_resends_total`. The nightly runs a
+  ten-minute 250 KB/s call between two nodes on one machine and holds the
+  95th percentile from push to opened bytes under the window plus 150 ms
+  (`party_call_p95_stays_under_the_window_plus_150_ms`); no figure for a
+  real network is written here until one is measured.
 - **Close and archive.** `Close` compares every party's heads: `Closed` when
   they agree, `Mismatch` when one does not. `bud party export` writes every
-  link byte for byte with the session's nonce; the archive verifies against
-  the heads it was made from.
+  message opened, for the user; `--sealed` writes the archive instead, every
+  link byte for byte with the session's nonce, which verifies against the
+  heads it was made from.
 
 Configuration (`[party]` in the node file): `store_max_bytes` (default
-64 GiB), `max_kbps` (the push rate one peer may use, default 8192),
+64 GiB), `max_kbps` (the kilobytes a second one peer may push into one session,
+default 8000),
 `allow` and `deny` (validator addresses whose sessions the node takes or
-refuses) and `max_parties`.
+refuses) and `max_parties`. One opener holds at most 256 open sessions at a
+node, and a peer opens at most 30 sessions a minute.
 
 | Command | What it does |
 |---|---|
-| `bud party open --with <validator> [--with ...] [--call]` | Open a session; prints its id |
-| `bud party send <session> --file <f>` / `--text <t>` | Send a file (a voice message is one) or a text |
-| `bud party recv <session> [--out <f>] [--wait <s>]` | Take the next message |
-| `bud party call <session> [--segment-ms 60]` | Stream u32-length-prefixed segments from stdin; the others' come out on stdout |
+| `bud party open --with <validator>[,<validator>] [--call]` | Open a session; prints its id |
+| `bud party send <session> <file>` / `--text <t>` | Send a file, cut into links of at most 4 MiB (a voice message is one), or a text |
+| `bud party recv <session> [--out <folder>] [--wait <s>]` | Write every waiting message into the folder, or the next one to stdout |
+| `bud party call <session> [--segment-ms 250]` | Stream u32-length-prefixed segments from stdin; the others' come out on stdout in sender order |
 | `bud party ls` / `status <session>` | Sessions, heads, what waits and what was refused |
 | `bud party close <session>` | Compare heads with every party |
-| `bud party export <session> --out <f>` | The session's archive |
+| `bud party export <session> --out <f> [--sealed]` | Every message opened, or the sealed archive |
 | `bud party refill <session>` | Fetch back lost links from the other parties |
 | `bud party delete <session>` | Remove this node's copy; the others keep theirs |
 

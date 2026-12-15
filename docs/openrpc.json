@@ -2388,7 +2388,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Operator-only: the archive of a party session, every link byte for\nbyte, as hex.",
+      "description": "Operator-only: every message of a party session, opened, for the\nuser to keep; with `sealed` true, the session's archive instead,\nevery link byte for byte, as hex.",
       "name": "bud_partyExport",
       "paramStructure": "by-position",
       "params": [
@@ -2398,13 +2398,20 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "sealed",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
         }
       ],
       "result": {
         "name": "result",
         "schema": {}
       },
-      "summary": "Operator-only: the archive of a party session, every link byte for byte, as hex.",
+      "summary": "Operator-only: every message of a party session, opened, for the user to keep; with `sealed` true, the session's archive instead, every link byte for byte, as hex.",
       "x-effect": "read",
       "x-listener": "operator"
     },

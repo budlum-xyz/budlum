@@ -344,6 +344,11 @@ pub struct Metrics {
     /// Milliseconds from a party link's push to the other party's receipt:
     /// what a call's mouth-to-ear delay adds on the network.
     pub bud_party_latency_ms: Histogram,
+    /// The size of each party link a receipt came back for, in KiB.
+    pub bud_party_link_kib: Histogram,
+    /// Party links pushed again: a push that failed, or a link a party
+    /// lost and asked for again.
+    pub bud_party_resends_total: IntCounter,
     /// Live custody bytes per validator class (`class="full"` and
     /// `class="mobile"`).
     ///
@@ -939,6 +944,17 @@ impl Metrics {
                 5.0, 10.0, 25.0, 50.0, 100.0, 150.0, 250.0, 400.0, 1_000.0, 5_000.0,
             ]),
         )?;
+        let bud_party_link_kib = Histogram::with_opts(
+            HistogramOpts::new(
+                "budlum_bud_party_link_kib",
+                "Size of each party link a receipt came back for, in KiB",
+            )
+            .buckets(vec![1.0, 4.0, 16.0, 64.0, 256.0, 1_024.0, 4_096.0]),
+        )?;
+        let bud_party_resends_total = IntCounter::new(
+            "budlum_bud_party_resends_total",
+            "Party links pushed again after a failed push or a lost link",
+        )?;
         let bud_custody_bytes = IntGaugeVec::new(
             prometheus::Opts::new(
                 "budlum_bud_custody_bytes",
@@ -1095,6 +1111,8 @@ impl Metrics {
         registry.register(Box::new(bud_repair_backlog.clone()))?;
         registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
         registry.register(Box::new(bud_party_latency_ms.clone()))?;
+        registry.register(Box::new(bud_party_link_kib.clone()))?;
+        registry.register(Box::new(bud_party_resends_total.clone()))?;
         registry.register(Box::new(bud_custody_bytes.clone()))?;
         registry.register(Box::new(bud_duty_acks_total.clone()))?;
         registry.register(Box::new(bud_duty_proofs_total.clone()))?;
@@ -1254,6 +1272,8 @@ impl Metrics {
             bud_repair_undecodable_total,
             bud_audit_latency_seconds,
             bud_party_latency_ms,
+            bud_party_link_kib,
+            bud_party_resends_total,
             bud_custody_bytes,
         })
     }

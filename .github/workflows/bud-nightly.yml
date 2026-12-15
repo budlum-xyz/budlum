@@ -49,3 +49,14 @@ jobs:
               exit 1
             }
           done
+      - name: Party call at 250 KB/s for ten minutes (release)
+        # Two nodes on one machine, 250 ms windows: from push to the opened
+        # bytes at the other party the 95th percentile stays under the
+        # window plus 150 ms, no link is lost and both heads agree.
+        run: |
+          set -euo pipefail
+          cargo test --release --lib -- --ignored network::party::tests::party_call_p95_stays_under_the_window_plus_150_ms 2>&1 | tee /tmp/party-call.log
+          grep -Eq 'party_call_p95_stays_under_the_window_plus_150_ms \.\.\. ok' /tmp/party-call.log || {
+            echo "::error::the ten-minute party call did not pass"
+            exit 1
+          }

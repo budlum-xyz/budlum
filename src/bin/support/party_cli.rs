@@ -18,12 +18,19 @@ const SEND_CHUNK: usize = 3 << 20;
 /// The longest call segment record `bud party call` reads.
 const MAX_SEGMENT: u32 = 1 << 20;
 
+/// The call window when none is named, in milliseconds.
+const DEFAULT_SEGMENT_MS: u64 = 250;
+
+/// The shortest and the longest call window, in milliseconds.
+const SEGMENT_MS_RANGE: std::ops::RangeInclusive<u64> = 100..=2_000;
+
 #[derive(clap::Subcommand, Debug, Clone)]
 pub(super) enum PartyAction {
     /// Open a session with other validators: prints its id.
     Open {
-        /// Another party's validator address; repeat for up to seven.
-        #[arg(long = "with", required = true)]
+        /// The other parties' validator addresses, comma separated or
+        /// repeated; up to seven.
+        #[arg(long = "with", required = true, value_delimiter = ',')]
         with: Vec<String>,
         /// A call instead of messages.
         #[arg(long)]
@@ -33,18 +40,19 @@ pub(super) enum PartyAction {
     Send {
         /// The session id.
         session: String,
-        /// The file to send.
-        #[arg(long, conflicts_with = "text", required_unless_present = "text")]
+        /// The file to send, cut into links of at most 4 MiB.
+        #[arg(conflicts_with = "text", required_unless_present = "text")]
         file: Option<PathBuf>,
         /// A text to send.
         #[arg(long)]
         text: Option<String>,
     },
-    /// Take the next message: written to `--out`, or to stdout.
+    /// Take the messages waiting: each a file in `--out`, or the next one
+    /// to stdout.
     Recv {
         /// The session id.
         session: String,
-        /// Where to write it.
+        /// The folder to write every waiting message into, one file each.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Wait up to this many seconds for one.
@@ -68,13 +76,17 @@ pub(super) enum PartyAction {
         /// The session id.
         session: String,
     },
-    /// Write the session's archive: every link byte for byte.
+    /// Write every message of the session, opened, for yourself; with
+    /// `--sealed`, the session's archive, every link byte for byte.
     Export {
         /// The session id.
         session: String,
-        /// The archive file.
+        /// The file.
         #[arg(long)]
         out: PathBuf,
+        /// Write the sealed archive instead.
+        #[arg(long)]
+        sealed: bool,
     },
     /// Fetch back from the other parties the links this node lost.
     Refill {
@@ -82,14 +94,14 @@ pub(super) enum PartyAction {
         session: String,
     },
     /// Stream a call: length-prefixed segments (u32 little endian, then the
-    /// bytes) from stdin go to the other parties; theirs come out on stdout
-    /// the same way.
+    /// bytes) from stdin go to the other parties, every window's segments in
+    /// one link; theirs come out on stdout in sender order, the same way.
     Call {
         /// The session id.
         session: String,
-        /// The segment length the caller records, in milliseconds: how often
-        /// the other side is read.
-        #[arg(long, default_value_t = 60)]
+        /// The window, 100 to 2000 milliseconds: the segments read in one
+        /// window travel as one link.
+        #[arg(long, default_value_t = DEFAULT_SEGMENT_MS)]
         segment_ms: u64,
     },
 }
@@ -163,21 +175,20 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             if message.is_null() {
                 return Err(String::from("no message waiting"));
             }
-            let content = content_of(&message)?;
             match out {
-                Some(path) => {
-                    std::fs::write(&path, &content)
-                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-                    print(&serde_json::json!({
-                        "sender": message["sender"],
-                        "first_seq": message["first_seq"],
-                        "last_seq": message["last_seq"],
-                        "bytes": content.len(),
-                        "out": path.display().to_string(),
-                    }));
+                Some(dir) => {
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                    let mut written = Vec::new();
+                    let mut m = message;
+                    while !m.is_null() {
+                        written.push(write_message(&dir, &m)?);
+                        m = rpc_call(rpc_url, "bud_partyNext", serde_json::json!([session]))?;
+                    }
+                    print(&serde_json::json!({ "messages": written }));
                 }
                 None => std::io::stdout()
-                    .write_all(&content)
+                    .write_all(&content_of(&message)?)
                     .map_err(|e| format!("stdout: {e}"))?,
             }
         }
@@ -202,10 +213,22 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             "bud_partyRefill",
             serde_json::json!([session]),
         )?),
-        PartyAction::Export { session, out } => {
-            let r = rpc_call(rpc_url, "bud_partyExport", serde_json::json!([session]))?;
-            let bytes = hex::decode(r["archive_hex"].as_str().unwrap_or_default())
-                .map_err(|e| format!("the node answered an archive that is not hex: {e}"))?;
+        PartyAction::Export {
+            session,
+            out,
+            sealed,
+        } => {
+            let r = rpc_call(
+                rpc_url,
+                "bud_partyExport",
+                serde_json::json!([session, sealed]),
+            )?;
+            let bytes = if sealed {
+                hex::decode(r["archive_hex"].as_str().unwrap_or_default())
+                    .map_err(|e| format!("the node answered an archive that is not hex: {e}"))?
+            } else {
+                serde_json::to_vec_pretty(&r).map_err(|e| format!("export: {e}"))?
+            };
             std::fs::write(&out, &bytes)
                 .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             print(&serde_json::json!({ "out": out.display().to_string(), "bytes": bytes.len() }));
@@ -216,6 +239,29 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
         } => call(rpc_url, &session, segment_ms)?,
     }
     Ok(())
+}
+
+/// Write one message into `dir` as `<sender>-<first seq>`: what was
+/// written.
+fn write_message(
+    dir: &std::path::Path,
+    m: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let content = content_of(m)?;
+    let sender = m["sender"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start_matches("0x");
+    let name = format!("{sender}-{}", m["first_seq"]);
+    let path = dir.join(&name);
+    std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(serde_json::json!({
+        "sender": m["sender"],
+        "first_seq": m["first_seq"],
+        "last_seq": m["last_seq"],
+        "bytes": content.len(),
+        "out": path.display().to_string(),
+    }))
 }
 
 /// Read one length-prefixed record: `None` at the end of the input.
@@ -247,21 +293,58 @@ pub(super) fn write_record(out: &mut dyn Write, record: &[u8]) -> Result<(), Str
 }
 
 fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
+    if !SEGMENT_MS_RANGE.contains(&segment_ms) {
+        return Err(format!(
+            "--segment-ms {segment_ms} is outside {}..={}",
+            SEGMENT_MS_RANGE.start(),
+            SEGMENT_MS_RANGE.end()
+        ));
+    }
+    let window = Duration::from_millis(segment_ms);
+    // The reader hands records over as they come; the window loop pushes
+    // what one window gathered as one link, still in record form, so the
+    // other side writes it out unchanged.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || -> Result<(), String> {
+        let mut stdin = std::io::stdin().lock();
+        while let Some(segment) = read_record(&mut stdin)? {
+            let mut framed = Vec::with_capacity(segment.len() + 4);
+            write_record(&mut framed, &segment)?;
+            if tx.send(framed).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
     let url = rpc_url.to_string();
     let id = session.to_string();
     let sender = std::thread::spawn(move || -> Result<(), String> {
-        let mut stdin = std::io::stdin().lock();
-        while let Some(segment) = read_record(&mut stdin)? {
-            rpc_call(
-                &url,
-                "bud_partyCallPush",
-                serde_json::json!([id, hex::encode(&segment)]),
-            )?;
+        let mut open = true;
+        while open {
+            let until = Instant::now() + window;
+            let mut link = Vec::new();
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(left) {
+                    Ok(framed) => link.extend_from_slice(&framed),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        open = false;
+                        break;
+                    }
+                }
+            }
+            if !link.is_empty() {
+                rpc_call(
+                    &url,
+                    "bud_partyCallPush",
+                    serde_json::json!([id, hex::encode(&link)]),
+                )?;
+            }
         }
         Ok(())
     });
     let mut stdout = std::io::stdout().lock();
-    let tick = Duration::from_millis(segment_ms.max(1));
+    let tick = window;
     let mut quiet_since: Option<Instant> = None;
     loop {
         let r = rpc_call(
@@ -271,7 +354,11 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
         )?;
         let segments = r["segments"].as_array().cloned().unwrap_or_default();
         for s in &segments {
-            write_record(&mut stdout, &content_of(s)?)?;
+            // Already records: written as they came.
+            stdout
+                .write_all(&content_of(s)?)
+                .and_then(|()| stdout.flush())
+                .map_err(|e| format!("stdout: {e}"))?;
         }
         if sender.is_finished() {
             // The caller hung up: drain what is on its way, then stop.
@@ -284,6 +371,9 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
         }
         std::thread::sleep(tick);
     }
+    reader
+        .join()
+        .map_err(|_| String::from("the reading thread failed"))??;
     sender
         .join()
         .map_err(|_| String::from("the sending thread failed"))?

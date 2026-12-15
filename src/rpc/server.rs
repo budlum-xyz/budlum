@@ -5166,13 +5166,23 @@ impl BudlumApiServer for RpcServer {
         Ok(serde_json::json!({ "deleted": session }))
     }
 
-    async fn party_export(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+    async fn party_export(
+        &self,
+        session: String,
+        sealed: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
         self.require_operator("bud_partyExport")?;
         let party = self.party_service()?;
-        let archive = party
-            .export(&party_hex32(&session, "session")?)
-            .map_err(party_err)?;
-        Ok(serde_json::json!({ "archive_hex": hex::encode(archive) }))
+        let id = party_hex32(&session, "session")?;
+        if sealed.unwrap_or(false) {
+            let archive = party.export(&id).map_err(party_err)?;
+            return Ok(serde_json::json!({ "archive_hex": hex::encode(archive) }));
+        }
+        let messages = party.export_open(&id).map_err(party_err)?;
+        Ok(serde_json::json!({
+            "session": session,
+            "messages": messages.iter().map(party_message_json).collect::<Vec<_>>(),
+        }))
     }
 
     async fn party_refill(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
