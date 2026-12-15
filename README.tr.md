@@ -1,10 +1,19 @@
+![Budlum](assets/budlum-konsensuslerin-konsensusu.png)
+
 # Budlum
 
-**Budlum, konsensüslerin konsensüsüdür.** Her blok birbirini denetleyen iki
-yerel konsensüs şeridiyle kurulur, her kontrol noktası ancak iki şerit de
-imzaladığında kesinleşir ve başka zincirlerin kesinliği bunun üstüne ek ve
-bağımsız onay olarak yankılanır. Bütün Web3 ekosistemleri tek bir ortak yapıda
-buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız taşınır.
+**Budlum, konsensüslerin konsensüsüdür.** Her konsensüs Budlum'a bir alan
+(domain) olarak katılır: PoW, PoS, PoA, BFT, ZK, DAG, PoH ve alan ispatı
+(proof-of-space) ağları ile EVM, Bitcoin benzeri ve Cosmos zincirleri gibi dış
+zincirler kendi kurallarını ve kendi doğrulayıcılarını korur. Budlum onların
+konsensüsünün yerine geçmez. Her alanın kesinlik kanıtını doğrular, her alanın
+kesinleştirdiğini tek bir `GlobalBlockHeader` içinde kaydeder ve değerin ve
+verinin alanlar arasında aracısız taşınmasını sağlar. Merkezde birbirini
+denetleyen iki yerel konsensüs şeridi çalışır: bir kontrol noktası ancak iki
+şerit de imzaladığında kesinleşir ve alanlar bu kontrol noktasını kendi
+kesinlikleriyle ek ve bağımsız onay olarak geri yankılar. Bütün Web3
+ekosistemleri tek bir ortak yapıda buluşur: her şey kanıtlanır, bütün veri
+paylaşılabilir.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
@@ -16,6 +25,66 @@ buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız 
 > **Durum: Testnet (zincir kimliği `45261`).** Ana ağ yoktur. Kod bağımsız
 > denetimden geçmemiştir. Testnet durumu sıfırlanabilir. Buradaki hiçbir şey
 > yatırım tavsiyesi veya gelecekteki bir değerin sözü değildir.
+
+## Her konsensüs nasıl alan olarak bağlanır
+
+Budlum'un ilk işi budur: konsensüsleri, her birini bir alana dönüştürerek
+birleştirir. Alan kendi konsensüsünü korur; Budlum bir olguyu hangi
+konsensüsün ürettiğini değil, o olgu için hangi kesinlik kanıtının geçerli
+olduğunu sorar.
+
+```mermaid
+flowchart LR
+  subgraph Domains["Alanlar, her biri kendi konsensüsüyle"]
+    POW["PoW"]
+    POS["PoS"]
+    POA["PoA"]
+    BFT["BFT"]
+    ZK["ZK"]
+    MORE["DAG · PoH · PoSpace"]
+    EXT["Dış zincirler<br/>EVM · Bitcoin benzeri · Cosmos"]
+  end
+  ADP["Her alan için kesinlik adaptörü<br/>kanıtı doğrular"]
+  REG["Taahhüt kaydı<br/>tek GlobalBlockHeader"]
+  HUB["Merkez kontrol noktası<br/>Kilitli Çift Finalite"]
+  FACT["Olgular ve bağlama kanıtları<br/>değer ve veri alanlar arasında taşınır"]
+  Domains -->|taahhüt + kesinlik kanıtı| ADP --> REG --> HUB
+  HUB -->|alanın kendi kesinliğiyle yankı| Domains
+  REG --> FACT
+```
+
+1. **Kayıt.** Alan, konsensüs türü ve onu yargılayacak kesinlik adaptörüyle
+   zincire kaydedilir (`SettlementTx::RegisterDomain`). Dış ağlar kendi
+   kapılarını (`TransactionType::ExternalDomain`) ve bir
+   `ExternalFinalityAdapter` kullanır. Bkz. `docs/DOMAIN_ADAPTER_GUIDE.md`.
+2. **Kendi kurallarıyla kesinleşme.** Alan bloklarını kendi konsensüsü nasıl
+   diyorsa öyle üretir ve kesinleştirir: iş, pay, yetki, BFT çoğunluğu ya da
+   sıfır bilgi kanıtı. Üreticisi kesinleşmiş bloğu bir `DomainCommitment`
+   hâline getirir: yükseklik, durum kökü ve kesinlik kanıtı.
+3. **Taşıma.** Taahhüt merkez bloğuna `SettlementTx::SubmitCommitment` olarak
+   girer. Blok önericisi onu toplar, her kullanıcı taşıyabilir ve teminat
+   gerekmez: kararı kanıt verir.
+4. **Doğrulama.** Merkez o alanın adaptörünü (`src/domain/finality_adapter.rs`)
+   çalıştırır ve kanıtlayamadığı her şeyi reddeder. Yalnızca doğrulanmış
+   taahhüt, kökü her `GlobalBlockHeader` tarafından taahhüt edilen taahhüt
+   kaydına girer.
+5. **Yankı.** Alan, merkez kontrol noktasını ve LDF sertifikasının özetini
+   kendi bir sonraki bloğuna yazar (`HubEcho`) ve kendi kurallarıyla
+   kesinleştirir. Her yankı kontrol noktasının kesinlik derecesini yükseltir.
+6. **Bağlama.** Bir alanın kesinleştirdiği şey bir olguya dönüşür. Bağlama
+   kanıtı olguyu alanının kesinliğine bağlar; böylece başka her alan onu
+   kullanabilir: köprü basımı, teslim edilen mesaj, içerik kaydı. Bkz.
+   `docs/SETTLEMENT.md`.
+
+| Konsensüs | Adaptörünün denetlediği |
+|---|---|
+| PoW | başlık zinciri, birikmiş iş ve onay derinliği; Bitcoin benzeri zincirlerde SPV |
+| PoS | kayıtlı pay kümesi üzerinde BLS sertifikası |
+| PoA | kayıtlı yetki kümesinin imzaları |
+| BFT | doğrulayıcı kümesi üzerinde BLS onay sertifikası |
+| ZK | kayıtlı programdan gelen kanıt |
+| DAG, PoH, PoSpace | çoğunluk sertifikası ve türün kendi bağlaması (DAG uçları, PoH ebeveyn bağları, arsa sorgusu) |
+| Dış (EVM, Bitcoin benzeri, Cosmos) | `ExternalFinalityAdapter` üzerinden kanıt |
 
 ## Farkı ne
 

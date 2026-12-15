@@ -1,11 +1,18 @@
+![Budlum](assets/budlum-consensus-of-consensuses.png)
+
 # Budlum
 
-**Budlum is the consensus of consensuses.** Every block is built by two local
-consensus lanes that check each other, every checkpoint becomes final only when
-both lanes have signed it, and the finality of other chains is echoed on top as
-extra, independent confirmation. Every Web3 ecosystem meets in one common
-structure: everything is provable, all data is shareable, and data moves
-without relayers.
+**Budlum is the consensus of consensuses.** Every consensus joins Budlum as a
+domain: PoW, PoS, PoA, BFT, ZK, DAG, PoH and proof-of-space networks, and
+external chains such as EVM, Bitcoin-like and Cosmos chains, keep their own
+rules and their own validators. Budlum does not replace their consensus. It
+verifies each domain's finality proof, records what every domain finalized in
+one `GlobalBlockHeader`, and lets value and data move between domains without
+relayers. At the hub, two local consensus lanes check each other: a
+checkpoint becomes final only when both lanes have signed it, and the domains
+echo that checkpoint back under their own finality as extra, independent
+confirmation. Every Web3 ecosystem meets in one common structure: everything
+is provable and all data is shareable.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
@@ -17,6 +24,63 @@ without relayers.
 > **Status: Testnet (chain id `45261`).** There is no mainnet. The code has not
 > had an independent audit. Testnet state can be reset. Nothing here is
 > financial advice or a promise of future value.
+
+## How every consensus joins as a domain
+
+This is the first thing Budlum does: it unites consensuses by turning each of
+them into a domain. A domain keeps its own consensus; Budlum only asks which
+finality proof holds for a fact, never which consensus produced it.
+
+```mermaid
+flowchart LR
+  subgraph Domains["Domains, each under its own consensus"]
+    POW["PoW"]
+    POS["PoS"]
+    POA["PoA"]
+    BFT["BFT"]
+    ZK["ZK"]
+    MORE["DAG · PoH · PoSpace"]
+    EXT["External chains<br/>EVM · Bitcoin-like · Cosmos"]
+  end
+  ADP["Finality adapter per domain<br/>verifies the proof"]
+  REG["Commitment registry<br/>one GlobalBlockHeader"]
+  HUB["Hub checkpoint<br/>Locked Dual Finality"]
+  FACT["Facts and binding proofs<br/>value and data move between domains"]
+  Domains -->|commitment + finality proof| ADP --> REG --> HUB
+  HUB -->|echo under the domain's own finality| Domains
+  REG --> FACT
+```
+
+1. **Register.** A domain is registered on chain with its consensus kind and
+   the finality adapter that will judge it (`SettlementTx::RegisterDomain`).
+   External networks use their own door (`TransactionType::ExternalDomain`)
+   and an `ExternalFinalityAdapter`. See `docs/DOMAIN_ADAPTER_GUIDE.md`.
+2. **Finalize under its own rules.** The domain produces and finalizes its
+   blocks the way its consensus says: work, stake, authority, a BFT quorum or
+   a zero-knowledge proof. Its producer turns a finalized block into a
+   `DomainCommitment`: height, state root and the finality proof.
+3. **Carry.** The commitment reaches a hub block as
+   `SettlementTx::SubmitCommitment`. The block proposer gathers it, any user
+   may carry it, and no bond is needed: the proof decides.
+4. **Verify.** The hub runs that domain's adapter (`src/domain/finality_adapter.rs`)
+   and refuses anything it cannot prove. Only a verified commitment enters the
+   commitment registry, whose root every `GlobalBlockHeader` commits.
+5. **Echo.** The domain writes the hub checkpoint and its LDF certificate
+   digest into its own next block (`HubEcho`) and finalizes it under its own
+   rules. Each echo raises the checkpoint's finality grade.
+6. **Bind.** What a domain finalized becomes a fact. A binding proof ties the
+   fact to its domain's finality, so any other domain can use it: a bridge
+   mint, a delivered message, a content record. See `docs/SETTLEMENT.md`.
+
+| Consensus | What its adapter checks |
+|---|---|
+| PoW | header chain, accumulated work and confirmation depth; Bitcoin-like chains through SPV |
+| PoS | BLS certificate over the registered stake set |
+| PoA | signatures of the registered authority set |
+| BFT | BLS commit certificate over the validator set |
+| ZK | a proof from the registered program |
+| DAG, PoH, PoSpace | quorum certificate plus the kind's own binding (DAG tips, PoH parent links, plot challenge) |
+| External (EVM, Bitcoin-like, Cosmos) | evidence through an `ExternalFinalityAdapter` |
 
 ## What makes it different
 
