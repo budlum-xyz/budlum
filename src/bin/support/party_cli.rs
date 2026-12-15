@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::storage_cli::{party_step, PartyStep};
+use super::storage_cli::{party_step, promote, PartyStep, Promotion};
 use super::{hex32, rpc_call, V5Signer};
 
 /// What `bud party record` says before it puts a record on chain.
@@ -126,7 +126,8 @@ pub(super) enum PartyAction {
         #[command(flatten)]
         signer: V5Signer,
     },
-    /// Confirm a party record another party registered.
+    /// Confirm a party record another party registered, once this node's
+    /// heads of the session are the record's.
     Confirm {
         /// The record key.
         record: String,
@@ -136,7 +137,7 @@ pub(super) enum PartyAction {
     /// Mint an NFT over a record every party confirmed and bind it: one a
     /// party, and it does not transfer while bound.
     Mint {
-        /// The record key.
+        /// The record key, or the session id: its latest confirmed record.
         record: String,
         #[command(flatten)]
         signer: V5Signer,
@@ -165,6 +166,34 @@ pub(super) enum PartyAction {
         record: String,
         #[command(flatten)]
         signer: V5Signer,
+    },
+    /// Put the session on the network: its sealed archive as an ordinary
+    /// object paid for `--days`, your party NFT moved from the record to it,
+    /// and with `--grant-all` a grant to every other party.
+    Promote {
+        /// The session id.
+        session: String,
+        /// Paid lifetime in days.
+        #[arg(long)]
+        days: u64,
+        /// Grant every other party the object.
+        #[arg(long, requires = "receive_keys")]
+        grant_all: bool,
+        /// The other parties' wallet receive keys (`bud storage
+        /// receive-key`), comma separated, in party order.
+        #[arg(long, value_delimiter = ',')]
+        receive_keys: Vec<String>,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Check an archive read back from the network (`bud storage get` with
+    /// a grant): it names the session, makes the heads this node keeps, and
+    /// every link opens.
+    Check {
+        /// The session id.
+        session: String,
+        /// The archive file.
+        archive: PathBuf,
     },
     /// The party records an address is a party to.
     Records {
@@ -328,18 +357,17 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             )?;
         }
         PartyAction::Confirm { record, signer } => {
-            party_step(
-                rpc_url,
-                &signer,
-                PartyStep::Confirm(hex32(&record, "the record")?),
-            )?;
+            let key = hex32(&record, "the record")?;
+            let found = party_records(rpc_url, serde_json::json!({ "record": record }))?;
+            let row = found.first().ok_or("no such record on chain")?;
+            let session = row["session"].as_str().unwrap_or_default();
+            let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([session]))?;
+            check_heads(row, &status)?;
+            party_step(rpc_url, &signer, PartyStep::Confirm(key))?;
         }
         PartyAction::Mint { record, signer } => {
-            party_step(
-                rpc_url,
-                &signer,
-                PartyStep::Mint(hex32(&record, "the record")?),
-            )?;
+            let key = record_or_session(rpc_url, &record)?;
+            party_step(rpc_url, &signer, PartyStep::Mint(key))?;
         }
         PartyAction::Unbind { record, signer } => {
             party_step(
@@ -367,6 +395,52 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                 PartyStep::Leave(hex32(&record, "the record")?),
             )?;
         }
+        PartyAction::Promote {
+            session,
+            days,
+            grant_all,
+            receive_keys,
+            signer,
+        } => {
+            let r = rpc_call(
+                rpc_url,
+                "bud_partyExport",
+                serde_json::json!([session, true]),
+            )?;
+            let archive = hex::decode(r["archive_hex"].as_str().unwrap_or_default())
+                .map_err(|e| format!("the node answered an archive that is not hex: {e}"))?;
+            let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([session]))?;
+            let others = other_parties(&status)?;
+            let grants = if grant_all {
+                grant_pairs(&others, &receive_keys)?
+            } else {
+                Vec::new()
+            };
+            let object = promote(
+                rpc_url,
+                &signer,
+                &Promotion {
+                    session: hex32(&session, "the session id")?,
+                    archive: &archive,
+                    days,
+                    grants: &grants,
+                },
+            )?;
+            print(&serde_json::json!({
+                "object": hex::encode(object),
+                "archive_bytes": archive.len(),
+                "granted": grants.len(),
+            }));
+        }
+        PartyAction::Check { session, archive } => {
+            let bytes = std::fs::read(&archive)
+                .map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+            print(&rpc_call(
+                rpc_url,
+                "bud_partyCheckArchive",
+                serde_json::json!([session, hex::encode(bytes)]),
+            )?);
+        }
         PartyAction::Records { address } => {
             hex32(&address, "the address")?;
             print(&rpc_call(
@@ -377,6 +451,108 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The records a `bud_storageGetPartyRecords` query answers.
+fn party_records(
+    rpc_url: &str,
+    query: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let answer = rpc_call(
+        rpc_url,
+        "bud_storageGetPartyRecords",
+        serde_json::json!([query]),
+    )?;
+    Ok(answer["records"].as_array().cloned().unwrap_or_default())
+}
+
+/// The record `arg` names: a record key on chain, or else a session id this
+/// node keeps, whose latest record every party confirmed.
+fn record_or_session(rpc_url: &str, arg: &str) -> Result<[u8; 32], String> {
+    let key = hex32(arg, "the record or session")?;
+    if !party_records(rpc_url, serde_json::json!({ "record": arg }))?.is_empty() {
+        return Ok(key);
+    }
+    let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([arg]))?;
+    let me = status["parties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["me"].as_bool().unwrap_or(false))
+        .and_then(|row| row["address"].as_str())
+        .ok_or("the node names no party of its own in this session")?
+        .to_owned();
+    let records = party_records(rpc_url, serde_json::json!({ "address": me }))?;
+    latest_confirmed(&records, &hex::encode(key))
+}
+
+/// The confirmed record of `session` registered last.
+fn latest_confirmed(records: &[serde_json::Value], session: &str) -> Result<[u8; 32], String> {
+    records
+        .iter()
+        .filter(|r| r["session"].as_str() == Some(session))
+        .filter(|r| r["fully_confirmed"].as_bool().unwrap_or(false))
+        .max_by_key(|r| r["registered_at"].as_u64().unwrap_or(0))
+        .and_then(|r| r["record"].as_str())
+        .ok_or_else(|| String::from("no record of this session that every party confirmed"))
+        .and_then(|text| hex32(text, "the record"))
+}
+
+/// A record's parties and heads are the ones this node keeps.
+fn check_heads(record: &serde_json::Value, status: &serde_json::Value) -> Result<(), String> {
+    let (parties, heads) = parties_and_heads(status)?;
+    let named: Vec<String> = parties.iter().map(hex::encode).collect();
+    let on_chain_parties: Vec<String> = record["parties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
+    if on_chain_parties != named {
+        return Err(String::from(
+            "the record names other parties than this session",
+        ));
+    }
+    let rows = record["heads"]
+        .as_array()
+        .ok_or("the record has no heads")?;
+    let same = rows.len() == heads.len()
+        && rows.iter().zip(&heads).all(|(row, head)| {
+            row["head"].as_str() == Some(hex::encode(head.head).as_str())
+                && row["objects"].as_u64() == Some(head.objects)
+                && row["bytes"].as_u64() == Some(head.bytes)
+        });
+    if same {
+        Ok(())
+    } else {
+        Err(String::from(
+            "this node's heads differ from the record's: refill or wait for the links, then confirm",
+        ))
+    }
+}
+
+/// The parties of a `bud_partyStatus` answer other than this node, in
+/// party order.
+fn other_parties(status: &serde_json::Value) -> Result<Vec<[u8; 32]>, String> {
+    status["parties"]
+        .as_array()
+        .ok_or("the node answered no parties")?
+        .iter()
+        .filter(|row| !row["me"].as_bool().unwrap_or(false))
+        .map(|row| hex32(row["address"].as_str().unwrap_or_default(), "a party"))
+        .collect()
+}
+
+/// One receive key for each other party, in party order.
+fn grant_pairs(others: &[[u8; 32]], keys: &[String]) -> Result<Vec<([u8; 32], String)>, String> {
+    if keys.len() != others.len() {
+        return Err(format!(
+            "--grant-all needs one receive key for each of the {} other parties, got {}",
+            others.len(),
+            keys.len()
+        ));
+    }
+    Ok(others.iter().copied().zip(keys.iter().cloned()).collect())
 }
 
 /// Ask for consent on `input`: only `yes` gives it.
@@ -582,6 +758,55 @@ mod tests {
         assert_eq!((heads[1].objects, heads[1].bytes), (3, 40));
         let broken = serde_json::json!({ "parties": [{ "address": "00" }] });
         assert!(parties_and_heads(&broken).is_err());
+    }
+
+    #[test]
+    fn a_party_confirms_only_the_heads_it_keeps_and_mints_the_latest_confirmed_record() {
+        let a = hex::encode([1u8; 32]);
+        let b = hex::encode([2u8; 32]);
+        let status = serde_json::json!({
+            "parties": [
+                { "address": a, "head": hex::encode([5u8; 32]), "objects": 2, "bytes": 30 },
+                { "address": b, "head": hex::encode([6u8; 32]), "objects": 3, "bytes": 40 },
+            ]
+        });
+        let record = serde_json::json!({
+            "parties": [a, b],
+            "heads": [
+                { "head": hex::encode([5u8; 32]), "objects": 2, "bytes": 30 },
+                { "head": hex::encode([6u8; 32]), "objects": 3, "bytes": 40 },
+            ]
+        });
+        check_heads(&record, &status).unwrap();
+        let mut behind = record.clone();
+        behind["heads"][1]["objects"] = serde_json::json!(4);
+        assert!(check_heads(&behind, &status).is_err());
+
+        let session = hex::encode([9u8; 32]);
+        let records = vec![
+            serde_json::json!({ "session": session, "record": hex::encode([7u8; 32]), "fully_confirmed": true, "registered_at": 3 }),
+            serde_json::json!({ "session": session, "record": hex::encode([8u8; 32]), "fully_confirmed": true, "registered_at": 9 }),
+            serde_json::json!({ "session": session, "record": hex::encode([4u8; 32]), "fully_confirmed": false, "registered_at": 12 }),
+        ];
+        assert_eq!(latest_confirmed(&records, &session).unwrap(), [8u8; 32]);
+        assert!(latest_confirmed(&records, &hex::encode([1u8; 32])).is_err());
+    }
+
+    #[test]
+    fn a_promotion_grants_each_other_party_once() {
+        let status = serde_json::json!({
+            "parties": [
+                { "address": hex::encode([1u8; 32]), "me": true },
+                { "address": hex::encode([2u8; 32]), "me": false },
+                { "address": hex::encode([3u8; 32]), "me": false },
+            ]
+        });
+        let others = other_parties(&status).unwrap();
+        assert_eq!(others, vec![[2u8; 32], [3u8; 32]]);
+        let keys = vec![String::from("aa"), String::from("bb")];
+        let pairs = grant_pairs(&others, &keys).unwrap();
+        assert_eq!(pairs[1], ([3u8; 32], String::from("bb")));
+        assert!(grant_pairs(&others, &keys[..1]).is_err());
     }
 
     #[test]

@@ -820,6 +820,16 @@ pub trait BudlumApi {
     #[method(name = "bud_partyRefill")]
     async fn party_refill(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Operator-only: check a party archive read back from the network
+    /// (`archive_hex`): it names the session, its links make the heads this
+    /// node keeps, and every link opens under the session's keys.
+    #[method(name = "bud_partyCheckArchive")]
+    async fn party_check_archive(
+        &self,
+        session: String,
+        archive_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Operator-only: push one call segment (`segment_hex`) as the next link
     /// of a call session.
     #[method(name = "bud_partyCallPush")]

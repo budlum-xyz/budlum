@@ -729,6 +729,54 @@ impl PartyService {
         Ok(out)
     }
 
+    /// Check an archive read back from the network: it names session `id`,
+    /// its links make the heads this node keeps, and every link opens under
+    /// the session's sender keys. Returns how many links and bytes it holds.
+    ///
+    /// # Errors
+    ///
+    /// An archive that does not parse, names another session, makes other
+    /// heads, or holds a link that does not open.
+    pub fn check_archive(&self, id: &[u8; 32], bytes: &[u8]) -> Result<Value, String> {
+        let archive = PartyArchive::read_from(&mut &bytes[..]).map_err(store_err)?;
+        if archive.session_id != *id {
+            return Err(String::from("the archive names another session"));
+        }
+        let st = self.lock();
+        let stored = st
+            .store
+            .session(id)
+            .ok_or_else(|| String::from("no such session"))?;
+        if archive.parties != stored.parties {
+            return Err(String::from("the archive names other parties"));
+        }
+        let heads = st
+            .store
+            .heads(id)
+            .ok_or_else(|| String::from("no heads for this session"))?;
+        archive.verify(&heads).map_err(store_err)?;
+        let secret = st
+            .store
+            .secret(id)
+            .ok_or_else(|| String::from("no session secret"))?;
+        let mut links = 0u64;
+        let mut opened = 0u64;
+        for (sender, chain) in archive.parties.iter().zip(&archive.links) {
+            let key = secret.sender_key(id, sender);
+            for (seq, link) in (0u64..).zip(chain) {
+                let body = open_link(link, &key, seq).map_err(store_err)?;
+                links += 1;
+                opened += body.len().saturating_sub(1) as u64;
+            }
+        }
+        Ok(json!({
+            "session": h(id),
+            "matches_heads": true,
+            "links": links,
+            "content_bytes": opened,
+        }))
+    }
+
     /// Fetch back from the other parties every link of `id` this node
     /// lacks: how many links were taken.
     ///
@@ -1591,6 +1639,82 @@ pub(crate) mod tests {
             .heads(&id)
             .unwrap();
         parsed.verify(&heads).unwrap();
+    }
+
+    /// A promoted session is an ordinary sealed object: its archive is
+    /// coded and placed like any upload, read back from the shares its
+    /// custodians hold, and the other party checks it against the heads it
+    /// keeps, opening every link. A changed byte is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_promoted_session_reads_back_from_the_network_and_matches_its_heads() {
+        use crate::bud::content_id::ContentKey;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::params::BudParams;
+        use crate::bud::pipeline::{
+            committed_symbols, prepare_sealed_upload, verify_object_symbols, view_sealed,
+        };
+        use crate::bud::registry::{BudRegistry, Registered};
+
+        let ids = [1, 2];
+        let (ka, kb) = (SharedKv::default(), SharedKv::default());
+        let cfg = PartyConfig::default();
+        let a = up(1, &ids, &ka, &cfg, &[]);
+        let b = up(2, &ids, &kb, &cfg, &[&a.multiaddr]);
+        let id = a.party.open(&[addr(2)], PartyKind::Message).await.unwrap();
+        a.party.send(&id, &noise(20_000, 3)).await.unwrap();
+        eventually("B takes A's links", || taken_by_all(&a.party, &id)).await;
+        b.party.send(&id, b"heard you").await.unwrap();
+        eventually("A takes B's links", || taken_by_all(&b.party, &id)).await;
+        let archive = a.party.export(&id).unwrap();
+
+        // The upload: sealed and coded by the promoting wallet, placed by
+        // rule, read back from the custodians' shares.
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let limits = BudLimits::default();
+        let space = committed_symbols(&profile, &BudParams::default()).unwrap();
+        let content_key = ContentKey([0x5C; 32]);
+        let up_archive =
+            prepare_sealed_upload(&archive, &content_key, [0xA7; 32], &profile, &limits, space)
+                .unwrap();
+        let mut registry = BudRegistry::with_full_custodians(4);
+        let Ok(Registered::New(object)) =
+            registry.register_placed(addr(1), up_archive.record.clone(), 0, 100)
+        else {
+            panic!("the archive registers as an object");
+        };
+        let view = registry.object_view(&object).unwrap();
+        let mut symbols = Vec::new();
+        for seg in 0..view.segments() {
+            for live in view.live_shares(seg) {
+                let start = usize::try_from(live.share.first_esi).unwrap();
+                let end = start + usize::try_from(live.share.symbols).unwrap();
+                symbols.extend(
+                    up_archive.segments[usize::try_from(seg).unwrap()][start..end]
+                        .iter()
+                        .cloned(),
+                );
+            }
+        }
+        let verified = verify_object_symbols(&up_archive.record, symbols).unwrap();
+        let read = view_sealed(&up_archive.record, &content_key, verified).unwrap();
+        assert!(read == archive, "the archive reads back byte for byte");
+
+        // The other party checks it against its own heads and keys.
+        let checked = b.party.check_archive(&id, &read).unwrap();
+        assert_eq!(checked["matches_heads"], true);
+        assert_eq!(checked["links"], 2);
+        let mut changed = read.clone();
+        if let Some(last) = changed.last_mut() {
+            *last ^= 1;
+        }
+        assert!(b.party.check_archive(&id, &changed).is_err());
+        assert!(b.party.check_archive(&[9; 32], &read).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

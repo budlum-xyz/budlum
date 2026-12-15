@@ -5195,6 +5195,21 @@ impl BudlumApiServer for RpcServer {
         Ok(serde_json::json!({ "taken": taken }))
     }
 
+    async fn party_check_archive(
+        &self,
+        session: String,
+        archive_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyCheckArchive")?;
+        let party = self.party_service()?;
+        party
+            .check_archive(
+                &party_hex32(&session, "session")?,
+                &party_bytes(&archive_hex, "archive_hex")?,
+            )
+            .map_err(party_err)
+    }
+
     async fn party_call_push(
         &self,
         session: String,

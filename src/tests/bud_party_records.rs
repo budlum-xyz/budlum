@@ -462,3 +462,88 @@ fn the_party_record_fuzz_seeds_decode_to_their_transactions() {
         assert_eq!(decoded.tx_type, kind, "{name}");
     }
 }
+
+/// A sealed object `owner` registered: its key.
+fn sealed_object(state: &mut AccountState, owner: u8, content: &[u8]) -> [u8; 32] {
+    use crate::bud::content_id::ContentKey;
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::params::BudParams;
+    use crate::bud::pipeline::{committed_symbols, prepare_sealed_upload};
+    use crate::bud::registry::Registered;
+    let profile = Profile {
+        id: 0,
+        qr_version: 40,
+        symbol_size: 128,
+        fps: 10,
+        k_max: 16,
+    };
+    let space = committed_symbols(&profile, &BudParams::default()).unwrap();
+    let up = prepare_sealed_upload(
+        content,
+        &ContentKey([owner; 32]),
+        [0xA7; 32],
+        &profile,
+        &BudLimits::default(),
+        space,
+    )
+    .unwrap();
+    let Ok(Registered::New(key)) = state.bud.register_placed(addr(owner), up.record, 0, 100) else {
+        panic!("the object registers");
+    };
+    key
+}
+
+#[test]
+fn a_promoted_nft_moves_from_the_record_to_the_object() {
+    use crate::bud::lineage::{verify_chain, TransitionKind};
+    let mut state = state_with(&[1, 2], &[5]);
+    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4);
+    let key = confirmed_pair(&mut state, 1_000);
+    let id = mint(&mut state, 1, key).unwrap();
+    bind(&mut state, 1, id, key).unwrap();
+    let nft = derive_bud_nft_id(id);
+    let archive = sealed_object(&mut state, 1, b"the session's sealed archive");
+    let theirs = sealed_object(&mut state, 2, b"another wallet's object");
+
+    // While bound to the record the NFT binds to no object.
+    let bound = bud(
+        &mut state,
+        1,
+        BudTx::BindNft {
+            nft,
+            object: archive,
+        },
+    )
+    .unwrap_err();
+    assert!(bound.contains("PartyBound"), "{bound}");
+    bud(&mut state, 1, BudTx::UnbindPartyNft { nft }).unwrap();
+    // It moves only to a sealed object of its holder.
+    assert!(bud(
+        &mut state,
+        1,
+        BudTx::BindNft {
+            nft,
+            object: theirs
+        }
+    )
+    .is_err());
+    bud(
+        &mut state,
+        1,
+        BudTx::BindNft {
+            nft,
+            object: archive,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(state.bud.nft_object(&nft), Some(archive));
+    let held = state.nft_registry.get_nft(id).unwrap();
+    assert_eq!(held.object, archive);
+    let links = state.nft_registry.lineage(id).unwrap().to_vec();
+    assert_eq!(links.last().map(|l| l.kind), Some(TransitionKind::Promote));
+    assert_eq!(links.first().map(|l| l.new_object), Some(key));
+    verify_chain(&links, &held.lineage_head).unwrap();
+    // Bound to an object, it transfers like any NFT.
+    transfer(&mut state, 1, id, 5).unwrap();
+}

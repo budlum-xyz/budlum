@@ -2437,6 +2437,34 @@
       "x-listener": "operator"
     },
     {
+      "description": "Operator-only: check a party archive read back from the network\n(`archive_hex`): it names the session, its links make the heads this\nnode keeps, and every link opens under the session's keys.",
+      "name": "bud_partyCheckArchive",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "archive_hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: check a party archive read back from the network (`archive_hex`): it names the session, its links make the heads this node keeps, and every link opens under the session's keys.",
+      "x-effect": "read",
+      "x-listener": "operator"
+    },
+    {
       "description": "Operator-only: push one call segment (`segment_hex`) as the next link\nof a call session.",
       "name": "bud_partyCallPush",
       "paramStructure": "by-position",

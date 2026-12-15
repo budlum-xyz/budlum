@@ -4846,6 +4846,10 @@ impl Executor {
                         object,
                         sealed_meta,
                     } => Some(plan_nft_move(state, &tx.from, nft, object, *sealed_meta, epoch)?),
+                    // An NFT minted over a party record moves with the
+                    // record's promotion: bound to the sealed object that
+                    // holds the session's archive, its lineage names it.
+                    BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
                 let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
@@ -6027,6 +6031,54 @@ fn plan_retire_moves(
 /// under the B.U.D. id, and the transition the two objects make. Sealed to
 /// public is a publish, public to sealed a reseal, and two copies of the
 /// same content a rebind; anything else is refused.
+/// The lineage step of a `BindNft` that binds an NFT minted over a party
+/// record to a live sealed object; `None` for any other NFT, whose lineage a
+/// bind does not change.
+fn plan_party_promotion(
+    state: &AccountState,
+    signer: &Address,
+    nft: &crate::bud::registry::NftId,
+    object: &crate::bud::registry::ObjectKey,
+    epoch: u64,
+) -> BudlumResult<Option<crate::socialfi::RebindPlan>> {
+    use crate::bud::content_id::ContentIdKind;
+    use crate::bud::lineage::TransitionKind;
+    let refuse = |why: &str| BudlumError::validation("nft_promote_refused", why.to_string());
+    let Some(id) = state.nft_registry.owned_id_for_bud_nft(signer, nft) else {
+        return Ok(None);
+    };
+    let Some(held) = state.nft_registry.get_nft(id) else {
+        return Ok(None);
+    };
+    let party_minted = held.content_id.kind == ContentIdKind::Sealed
+        && held.content_id.len == 0
+        && held.content_id.digest == held.object;
+    if !party_minted {
+        return Ok(None);
+    }
+    let (key, entry) = state
+        .bud
+        .resolve_live_object(object)
+        .ok_or_else(|| refuse("the object is not live"))?;
+    if entry.record.content_id.kind != ContentIdKind::Sealed || entry.owner != signer.0 {
+        return Err(refuse(
+            "a party NFT moves only to a sealed object of its holder",
+        ));
+    }
+    state
+        .nft_registry
+        .plan_rebind(
+            id,
+            TransitionKind::Promote,
+            key,
+            entry.record.content_id,
+            epoch,
+            None,
+        )
+        .map(Some)
+        .map_err(|e| refuse(&e.to_string()))
+}
+
 fn plan_nft_move(
     state: &AccountState,
     signer: &Address,

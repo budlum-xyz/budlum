@@ -1419,7 +1419,8 @@ node, and a peer opens at most 30 sessions a minute.
 The commands use the operator RPC (`bud_partyOpen`, `bud_partySend`,
 `bud_partyNext`, `bud_partyStatus`, `bud_partyClose`, `bud_partyList`,
 `bud_partyDelete`, `bud_partyExport`, `bud_partyRefill`,
-`bud_partyCallPush`, `bud_partyCallNext`); the public listener refuses them.
+`bud_partyCallPush`, `bud_partyCallNext`, `bud_partyCheckArchive`); the public
+listener refuses them.
 
 #### Party records on chain
 
@@ -1452,12 +1453,30 @@ custody.
 | Command | What it does |
 |---|---|
 | `bud party record <session> --days N [--yes-public]` | Register the session's heads, after consent |
-| `bud party confirm <record>` | Confirm a record another party registered |
-| `bud party mint <record>` | Mint an NFT over a confirmed record and bind it |
+| `bud party confirm <record>` | Confirm a record another party registered, once this node's heads are the record's |
+| `bud party mint <record or session>` | Mint an NFT over a confirmed record (a session's latest one) and bind it |
 | `bud party unbind <record>` | Take your NFT off the record |
 | `bud party renew <record> --days N` | Extend the record |
 | `bud party leave <record>` | Leave the record |
 | `bud party records <address>` | The records an address is a party to (`bud_storageGetPartyRecords`) |
+| `bud party promote <session> --days N [--grant-all --receive-keys <k>,<k>]` | Put the session on the network (below) |
+| `bud party check <session> <archive>` | Check an archive read back from the network against this node's heads (`bud_partyCheckArchive`) |
+
+#### Promotion to the network
+
+A party who wants the session to stand on the network makes it an ordinary
+object; no consensus path is new. `bud party promote` takes the session's
+sealed archive from the node, uploads it as a sealed object the usual way
+(parts and a map past the object ceiling), paying, placed, delivered and
+acknowledged like any object. If the wallet bound a party NFT to a record of
+the session, it sends `UnbindPartyNft` and then `BindNft` to the uploaded
+object: the NFT's lineage gains a `promote` link from the record's mint to the
+sealed object, it binds to no other kind of object and to no other owner's,
+and once bound to the object it transfers like any NFT. With `--grant-all`,
+every other party gets a grant on the object, one wallet receive key each in
+party order; each reads the archive back with `bud storage get` and checks
+it with `bud party check`, which opens every link with the node's session
+keys and compares the chains with the heads the node keeps.
 
 ### Client SDK and the wallet's data
 

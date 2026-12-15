@@ -48,6 +48,9 @@ pub enum TransitionKind {
     Reseal,
     /// The NFT was burned.
     Burn,
+    /// An NFT minted over a party record moved to the sealed object that
+    /// holds the session's archive: the record was promoted to the network.
+    Promote,
 }
 
 impl TransitionKind {
@@ -61,6 +64,7 @@ impl TransitionKind {
             Self::Publish => 3,
             Self::Reseal => 4,
             Self::Burn => 5,
+            Self::Promote => 6,
         }
     }
 
@@ -74,6 +78,7 @@ impl TransitionKind {
             Self::Publish => "publish",
             Self::Reseal => "reseal",
             Self::Burn => "burn",
+            Self::Promote => "promote",
         }
     }
 }
@@ -159,6 +164,20 @@ pub enum LineageError {
     /// The recomputed head is not the one claimed.
     #[error("the recomputed head differs from the claimed head")]
     HeadMismatch,
+    /// A promotion that does not start at a party record's mint, or does
+    /// not end at a sealed object.
+    #[error("link {0} promotes something that is not a party record")]
+    BadPromote(usize),
+}
+
+/// Whether `link` is the mint over a party record: a sealed content id with
+/// no length whose digest is the record key it names.
+#[must_use]
+pub fn is_party_record_link(link: &Transition) -> bool {
+    link.kind == TransitionKind::Mint
+        && link.content_id.kind == ContentIdKind::Sealed
+        && link.content_id.len == 0
+        && link.content_id.digest == link.new_object
 }
 
 /// Check a chain against the head a record carries.
@@ -213,6 +232,13 @@ pub fn verify_chain(links: &[Transition], claimed_head: &[u8; 32]) -> Result<(),
                     || link.content_id.kind != ContentIdKind::Sealed
                 {
                     return Err(LineageError::BadVisibilityChange(i));
+                }
+            }
+            // Only from the party record the NFT was minted over, and only
+            // to a sealed object.
+            TransitionKind::Promote => {
+                if !is_party_record_link(prev) || link.content_id.kind != ContentIdKind::Sealed {
+                    return Err(LineageError::BadPromote(i));
                 }
             }
         }

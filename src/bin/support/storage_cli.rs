@@ -1194,6 +1194,129 @@ pub(super) fn party_step(rpc_url: &str, signer: &V5Signer, step: PartyStep) -> R
     Ok(())
 }
 
+/// What `bud party promote` uploads and to whom it grants it.
+pub(super) struct Promotion<'a> {
+    /// The session.
+    pub session: [u8; 32],
+    /// The session's sealed archive, every link byte for byte.
+    pub archive: &'a [u8],
+    /// Paid lifetime in days.
+    pub days: u64,
+    /// The other parties and each one's wallet receive key: a grant each.
+    pub grants: &'a [([u8; 32], String)],
+}
+
+/// `bud party promote`: the session's archive as an ordinary sealed object
+/// (an upload like any other, parts and a map past the object ceiling); the
+/// wallet's party NFT over the session's record moves to it; and, when
+/// asked, every other party gets a grant to read it back. Returns the
+/// object.
+pub(super) fn promote(
+    rpc_url: &str,
+    signer: &V5Signer,
+    p: &Promotion<'_>,
+) -> Result<ObjectKey, String> {
+    let mut s = Session::open(rpc_url, signer, 600)?;
+    let name = format!("party-{}", hex::encode(p.session));
+    if s.load_catalog()?
+        .0
+        .view()
+        .entries
+        .values()
+        .any(|e| e.name == name)
+    {
+        return Err(format!(
+            "the wallet already holds {name}: the session was promoted"
+        ));
+    }
+    let path = s.state_dir.join(format!("{name}.archive"));
+    write_private(&path, p.archive)?;
+    let how = PutHow {
+        public: false,
+        lifetime: Lifetime::Days(p.days),
+        mint: false,
+        dictionary: None,
+    };
+    let uploaded = put(
+        &mut s,
+        &path,
+        &how,
+        &name,
+        "application/x-bud-party-archive",
+    );
+    let _ = std::fs::remove_file(&path);
+    uploaded?;
+    let (mut cat, head) = s.load_catalog()?;
+    let mut entry = cat
+        .view()
+        .entries
+        .values()
+        .find(|e| e.name == name)
+        .cloned()
+        .ok_or("the catalog does not list the uploaded archive")?;
+    let object = entry.object;
+
+    // The party NFT this wallet bound to a record of the session moves to
+    // the object: unbound from the record, then bound like any NFT.
+    let me = s.address_hex();
+    let records = s.call("bud_storageGetPartyRecords", json!({ "address": me }))?;
+    let session_hex = hex::encode(p.session);
+    let party_nft = records
+        .get("records")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("session").and_then(Value::as_str) == Some(session_hex.as_str()))
+        .filter_map(|r| r.get("nfts").and_then(Value::as_array))
+        .flatten()
+        .find(|n| n.get("holder").and_then(Value::as_str) == Some(me.as_str()))
+        .and_then(|n| n.get("nft_id").and_then(Value::as_str))
+        .map(|text| super::hex32(text, "the party NFT id"))
+        .transpose()?;
+    if let Some(nft) = party_nft {
+        let hash = s.send_bud(BudTx::UnbindPartyNft { nft })?;
+        s.wait_included(&[hash])?;
+        let hash = s.send_bud(BudTx::BindNft { nft, object })?;
+        s.wait_included(&[hash])?;
+        let id = s
+            .nfts_over(&object)?
+            .into_iter()
+            .find(|id| derive_bud_nft_id(*id) == nft)
+            .ok_or("the party NFT did not move to the object")?;
+        entry.nft = Some(id);
+        cat.append(
+            s.device,
+            CatalogOp::Move {
+                from: object,
+                to: entry,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut pending = Vec::new();
+        let prepared = s.commit_catalog(&cat, head, &mut pending)?;
+        s.wait_included(&pending)?;
+        s.finish_catalog(&prepared, head)?;
+        println!("party NFT {id} moved to {}", hex::encode(object));
+    }
+
+    let target = hex::encode(object);
+    for (party, receive_key) in p.grants {
+        let note = format!("party {}", hex::encode(party));
+        grant(
+            &mut s,
+            &GrantArgs {
+                target: &target,
+                to: receive_key,
+                once: false,
+                until: None,
+                note: &note,
+                out: None,
+            },
+        )?;
+    }
+    Ok(object)
+}
+
 /// `bud bns publish-site`: the site at `root` as public objects and a
 /// manifest the name points at.
 pub(super) fn publish_site(
