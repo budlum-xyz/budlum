@@ -11209,8 +11209,12 @@ pub struct DutyView {
     /// The node's next nonce in committed state.
     pub nonce: u64,
     /// Whether the node's account is a duty-lane signer (an active
-    /// validator): only then is a duty transaction free.
+    /// validator): only then does a duty transaction pass the pool's own
+    /// floor and its lane.
     pub duty_signer: bool,
+    /// The consensus fee floor. A duty transaction pays it like every
+    /// other: the lane lifts the pool's floor above it, not this one.
+    pub fee: u64,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
     /// The renewals this node rebuilds at this block, each with the
@@ -11219,6 +11223,29 @@ pub struct DutyView {
         crate::bud::duty::RepairJob,
         Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
     )>,
+}
+
+impl DutyView {
+    /// The unsigned duty transaction `node` sends at `nonce`: no value, the
+    /// consensus fee floor this view names, the duty itself as the payload.
+    #[must_use]
+    pub fn transaction(
+        &self,
+        node: Address,
+        duty: Box<crate::bud::tx::BudTx>,
+        nonce: u64,
+    ) -> Transaction {
+        Transaction::new_with_chain_id(
+            node,
+            Address::zero(),
+            0,
+            self.fee,
+            nonce,
+            Vec::new(),
+            self.chain_id,
+            crate::core::transaction::TransactionType::Bud(duty),
+        )
+    }
 }
 
 impl Blockchain {
@@ -11259,6 +11286,7 @@ impl Blockchain {
             chain_id: self.chain_id,
             nonce: self.state.get_nonce(node),
             duty_signer: self.active_duty_validators().contains(node),
+            fee: self.state.base_fee,
             plan,
             repairs,
         }

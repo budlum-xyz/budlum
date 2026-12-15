@@ -23,7 +23,7 @@ use crate::chain::chain_actor::ChainHandle;
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::metrics::Metrics;
-use crate::core::transaction::{Transaction, TransactionType};
+use crate::core::transaction::Transaction;
 use crate::crypto::primitives::KeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest, BudSymbolsRequest};
 use crate::network::node::NodeClient;
@@ -298,7 +298,7 @@ pub async fn run(
     tracing::info!("custody duty worker active for {node}");
     loop {
         tick.tick().await;
-        let view = match chain.bud_duty_view(node).await {
+        let mut view = match chain.bud_duty_view(node).await {
             Ok(view) => view,
             Err(e) => {
                 metrics.bud_duty_last_error.set(unix_now());
@@ -310,7 +310,7 @@ pub async fn run(
         metrics
             .bud_duty_pending
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
-        for (job, own) in view.repairs {
+        for (job, own) in std::mem::take(&mut view.repairs) {
             if !repairs.due(&job, view.height) {
                 continue;
             }
@@ -341,8 +341,8 @@ pub async fn run(
         if !view.duty_signer {
             metrics.bud_duty_last_error.set(unix_now());
             tracing::warn!(
-                "custody duty: {node} is not an active validator, so its duty transactions are \
-                 not free; nothing sent"
+                "custody duty: {node} is not an active validator, so the duty lane does not \
+                 admit its transactions; nothing sent"
             );
             continue;
         }
@@ -352,16 +352,7 @@ pub async fn run(
             .iter()
             .find(|t| t.transaction().as_ref() == Some(&*tx))
             .map_or((0, 0), counted);
-        let mut signed = Transaction::new_with_chain_id(
-            node,
-            Address::zero(),
-            0,
-            0,
-            nonce,
-            Vec::new(),
-            view.chain_id,
-            TransactionType::Bud(tx),
-        );
+        let mut signed = view.transaction(node, tx, nonce);
         if let Err(e) = key.sign(&mut signed) {
             metrics.bud_duty_last_error.set(unix_now());
             tracing::error!("custody duty: the duty key cannot sign: {e}");
@@ -446,9 +437,11 @@ mod tests {
             0,
             Vec::new(),
             Network::Testnet.chain_id().value(),
-            TransactionType::Bud(Box::new(crate::bud::tx::BudTx::CustodyAckBatch {
-                objects: vec![[1; 32]],
-            })),
+            crate::core::transaction::TransactionType::Bud(Box::new(
+                crate::bud::tx::BudTx::CustodyAckBatch {
+                    objects: vec![[1; 32]],
+                },
+            )),
         );
         signer.sign(&mut tx).expect("signs");
         assert!(tx.verify());
