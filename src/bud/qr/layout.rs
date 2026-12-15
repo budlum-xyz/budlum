@@ -522,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn three_planes_read_back_through_the_detector() {
+    fn the_three_planes_read_back_through_the_detector() {
         let layout = OpticalLayout {
             planes: 3,
             tiles_x: 1,

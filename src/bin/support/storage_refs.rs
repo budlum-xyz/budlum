@@ -487,7 +487,9 @@ fn map_way_fee(s: &mut Session, job: &RefJob<'_>, laid: &RefLaid) -> Result<u64,
         "sealed": job.sealed,
     });
     let (field, value) = job.how.lifetime.request_field();
-    request[field] = json!(value);
+    if let Some(map) = request.as_object_mut() {
+        map.insert(field.to_string(), json!(value));
+    }
     let answer = s.call("bud_storagePlan", request)?;
     let item = |name: &str| {
         answer

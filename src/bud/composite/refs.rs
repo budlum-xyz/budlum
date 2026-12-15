@@ -187,7 +187,7 @@ struct Anchor {
 fn chunk_digest(bytes: &[u8]) -> u64 {
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let mut head = [0u8; 8];
-    head.copy_from_slice(&digest[..8]);
+    head.iter_mut().zip(digest).for_each(|(h, d)| *h = d);
     u64::from_le_bytes(head)
 }
 
@@ -248,7 +248,7 @@ fn grow_forward(
     let mut done = 0u64;
     while done < limit {
         let step = usize::try_from((limit - done).min(GROW_STEP as u64)).unwrap_or(GROW_STEP);
-        let (xs, ys) = (&mut x[..step], &mut y[..step]);
+        let (xs, ys) = window(&mut x, &mut y, step)?;
         a.read_at(pa + done, xs)?;
         b.read_at(pb + done, ys)?;
         match xs.iter().zip(ys.iter()).position(|(p, q)| p != q) {
@@ -257,6 +257,22 @@ fn grow_forward(
         }
     }
     Ok(done)
+}
+
+/// The first `n` bytes of both buffers. The run growers never ask for more
+/// than the buffers hold; a larger window is an error, not a panic.
+fn window<'a>(
+    x: &'a mut [u8],
+    y: &'a mut [u8],
+    n: usize,
+) -> io::Result<(&'a mut [u8], &'a mut [u8])> {
+    match (x.get_mut(..n), y.get_mut(..n)) {
+        (Some(xs), Some(ys)) => Ok((xs, ys)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a comparison window past its buffer",
+        )),
+    }
 }
 
 /// How far two runs stay equal going back from `pa` and `pb` (exclusive),
@@ -274,7 +290,7 @@ fn grow_backward(
     while done < limit {
         let step = (limit - done).min(GROW_STEP as u64);
         let n = usize::try_from(step).unwrap_or(GROW_STEP);
-        let (xs, ys) = (&mut x[..n], &mut y[..n]);
+        let (xs, ys) = window(&mut x, &mut y, n)?;
         a.read_at(pa - done - step, xs)?;
         b.read_at(pb - done - step, ys)?;
         match xs
@@ -463,9 +479,10 @@ fn grow_forward_self(c: &mut dyn RandomRead, pa: u64, pb: u64, limit: u64) -> io
     let mut done = 0u64;
     while done < limit {
         let step = usize::try_from((limit - done).min(GROW_STEP as u64)).unwrap_or(GROW_STEP);
-        c.read_at(pa + done, &mut x[..step])?;
-        c.read_at(pb + done, &mut y[..step])?;
-        match x[..step].iter().zip(&y[..step]).position(|(p, q)| p != q) {
+        let (xs, ys) = window(&mut x, &mut y, step)?;
+        c.read_at(pa + done, xs)?;
+        c.read_at(pb + done, ys)?;
+        match xs.iter().zip(ys.iter()).position(|(p, q)| p != q) {
             Some(i) => return Ok(done + i as u64),
             None => done += step as u64,
         }
@@ -480,12 +497,13 @@ fn grow_backward_self(c: &mut dyn RandomRead, pa: u64, pb: u64, limit: u64) -> i
     while done < limit {
         let step = (limit - done).min(GROW_STEP as u64);
         let n = usize::try_from(step).unwrap_or(GROW_STEP);
-        c.read_at(pa - done - step, &mut x[..n])?;
-        c.read_at(pb - done - step, &mut y[..n])?;
-        match x[..n]
+        let (xs, ys) = window(&mut x, &mut y, n)?;
+        c.read_at(pa - done - step, xs)?;
+        c.read_at(pb - done - step, ys)?;
+        match xs
             .iter()
             .rev()
-            .zip(y[..n].iter().rev())
+            .zip(ys.iter().rev())
             .position(|(p, q)| p != q)
         {
             Some(i) => return Ok(done + i as u64),

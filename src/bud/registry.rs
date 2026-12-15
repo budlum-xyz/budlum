@@ -784,11 +784,9 @@ impl From<GrantBudError> for RegistryError {
     }
 }
 
-#[path = "registry_maps.rs"]
 mod maps;
 pub use maps::{MapEntry, MapFees};
 
-#[path = "registry_party.rs"]
 mod party_records;
 pub use party_records::{party_record_key, PartyClaim, PartyRecord};
 

@@ -742,7 +742,8 @@ impl PartyService {
     /// An archive that does not parse, names another session, makes other
     /// heads, or holds a link that does not open.
     pub fn check_archive(&self, id: &[u8; 32], bytes: &[u8]) -> Result<Value, String> {
-        let archive = PartyArchive::read_from(&mut &bytes[..]).map_err(store_err)?;
+        let mut reader = bytes;
+        let archive = PartyArchive::read_from(&mut reader).map_err(store_err)?;
         if archive.session_id != *id {
             return Err(String::from("the archive names another session"));
         }

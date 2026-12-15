@@ -67,7 +67,9 @@ impl Session {
     ) -> Result<(Plan, Option<CompositeQuote>), String> {
         let mut request = json!({ "object_len": 1, "content_len": content_len, "sealed": sealed });
         let (field, value) = lifetime.request_field();
-        request[field] = json!(value);
+        if let Some(map) = request.as_object_mut() {
+            map.insert(field.to_string(), json!(value));
+        }
         let answer = self.call("bud_storagePlan", request)?;
         let (plan, limits) = parse_plan(&answer)?;
         let _ = self.limits.set(limits);
@@ -355,7 +357,10 @@ fn group_ids(
                 *seen += step as u64;
                 if *seen == *width {
                     let done = std::mem::replace(hasher, PublicHasher::new());
-                    levels[l + 1].push(done.finish());
+                    levels
+                        .get_mut(l + 1)
+                        .ok_or("a map level past the composite's depth")?
+                        .push(done.finish());
                     *seen = 0;
                 }
             }
@@ -364,7 +369,10 @@ fn group_ids(
     }
     for (l, (hasher, seen)) in hashers.into_iter().enumerate() {
         if seen > 0 {
-            levels[l + 1].push(hasher.finish());
+            levels
+                .get_mut(l + 1)
+                .ok_or("a map level past the composite's depth")?
+                .push(hasher.finish());
         }
     }
     Ok((whole.finish(), levels))

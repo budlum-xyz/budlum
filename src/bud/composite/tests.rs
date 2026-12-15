@@ -53,7 +53,7 @@ impl Viewer {
     }
 
     fn object_bytes(&self, key: &ObjectKey) -> Vec<u8> {
-        let p = &self.objects[key];
+        let p = self.objects.get(key).expect("a registered object");
         let symbols = p.segments.iter().flatten().cloned().collect::<Vec<_>>();
         let verified = verify_object_symbols(&p.record, symbols).unwrap();
         decode_object(&p.record, verified).unwrap()
@@ -93,7 +93,9 @@ fn public_composite(viewer: &mut Viewer, data: &[u8]) -> (Vec<ObjectRecord>, Map
     let mut children = Vec::new();
     let mut records = Vec::new();
     for (offset, len) in part_ranges(data.len() as u64, span) {
-        let piece = &data[offset as usize..(offset + len) as usize];
+        let piece = data
+            .get(offset as usize..(offset + len) as usize)
+            .expect("a part lies inside the content");
         let record =
             viewer.add(prepare_public_upload(piece, &Profile::P0, &limits(), sps()).unwrap());
         children.push(MapChild {
@@ -207,7 +209,9 @@ fn one_grant_opens_every_part_of_a_sealed_composite() {
     let mut viewer = Viewer::default();
     let mut children = Vec::new();
     for (i, (offset, len)) in part_ranges(data.len() as u64, span).enumerate() {
-        let piece = &data[offset as usize..(offset + len) as usize];
+        let piece = data
+            .get(offset as usize..(offset + len) as usize)
+            .expect("a part lies inside the content");
         let key = leaf_key(&top, &shape, i as u64);
         assert_eq!(key.0, part_key(&top, i as u64).0);
         let prepared = prepare_sealed_upload(
@@ -376,7 +380,7 @@ fn a_range_of_a_raw_base_is_read_from_its_source_symbols() {
     };
     let mut buf = vec![0u8; 500];
     assert!(read_public_range(&mut at, 40_000, 0, &mut buf).unwrap());
-    assert_eq!(buf, &data[40_000..40_500]);
+    assert_eq!(buf, data.get(40_000..40_500).expect("the range is inside"));
     // The header and the range: nothing else of the object is read.
     assert!(at.read <= 512 + 500, "read {} bytes", at.read);
     // A range past the content is the caller's to refuse.
@@ -406,7 +410,11 @@ fn a_range_of_a_framed_base_is_read_through_its_hint() {
     };
     let mut buf = vec![0u8; 100];
     assert!(read_public_range(&mut at, 2 * block as u64 + 7, hints[2], &mut buf).unwrap());
-    assert_eq!(buf, &data[2 * block + 7..2 * block + 107]);
+    assert_eq!(
+        buf,
+        data.get(2 * block + 7..2 * block + 107)
+            .expect("the range is inside")
+    );
     assert!(
         at.read < 512 + 6 + 6 + block as u64 + 100,
         "one block is read"

@@ -436,7 +436,7 @@ gates = [
     "frames_in_any_order_rebuild_the_object",
     "no_more_than_four_segments_decode_at_once",
     "forty_eight_symbols_in_one_picture_read_back_by_direct_sampling",
-    "three_planes_read_back_through_the_detector",
+    "the_three_planes_read_back_through_the_detector",
     "a_layout_wider_than_the_png_ceiling_is_refused",
     "a_blank_slot_is_no_frame",
     "the_detector_never_sees_a_tiled_picture",

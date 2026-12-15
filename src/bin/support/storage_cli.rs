@@ -1492,7 +1492,9 @@ fn price(rpc_url: &str, len: u64, sealed: bool, lifetime: Lifetime) -> Result<()
     };
     let mut request = json!({ "object_len": object_len, "content_len": len, "sealed": sealed });
     let (field, value) = lifetime.request_field();
-    request[field] = json!(value);
+    if let Some(map) = request.as_object_mut() {
+        map.insert(field.to_string(), json!(value));
+    }
     let answer = rpc_call(rpc_url, "bud_storagePlan", json!([request]))?;
     let (plan, limits) = parse_plan(&answer)?;
     let capacity = answer
@@ -1719,7 +1721,9 @@ impl Session {
     fn plan(&self, object_len: u64, lifetime: Lifetime) -> Result<Plan, String> {
         let mut request = json!({ "object_len": object_len.max(1) });
         let (field, value) = lifetime.request_field();
-        request[field] = json!(value);
+        if let Some(map) = request.as_object_mut() {
+            map.insert(field.to_string(), json!(value));
+        }
         let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
         let _ = self.limits.set(limits);
         Ok(plan)

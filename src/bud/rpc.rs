@@ -321,7 +321,9 @@ impl BudRpcService {
                     .enqueue(done, now_sec)
                     .map_err(|_| String::from("the delivery queue is full: nothing was kept"))?;
                 let mut answer = base;
-                answer["delivery"] = json!("pending");
+                if let Some(map) = answer.as_object_mut() {
+                    map.insert("delivery".to_string(), json!("pending"));
+                }
                 Ok(answer)
             }
             "bud_storageUploadStatus" => {

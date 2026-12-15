@@ -209,9 +209,18 @@ fn print(v: &serde_json::Value) {
     );
 }
 
+/// The field `key` of a JSON answer, or `null` when the answer has none.
+fn at<'a>(value: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    value.get(key).unwrap_or(&serde_json::Value::Null)
+}
+
 fn content_of(v: &serde_json::Value) -> Result<Vec<u8>, String> {
-    hex::decode(v["content_hex"].as_str().unwrap_or_default())
-        .map_err(|e| format!("the node answered content that is not hex: {e}"))
+    hex::decode(
+        v.get("content_hex")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    )
+    .map_err(|e| format!("the node answered content that is not hex: {e}"))
 }
 
 pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
@@ -249,8 +258,8 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                     "bud_partySend",
                     serde_json::json!([session, hex::encode(chunk), more]),
                 )?;
-                first.get_or_insert_with(|| r["first_seq"].clone());
-                last = r["last_seq"].clone();
+                first.get_or_insert_with(|| at(&r, "first_seq").clone());
+                last = at(&r, "last_seq").clone();
             }
             print(&serde_json::json!({
                 "session": session,
@@ -320,7 +329,7 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                 serde_json::json!([session, sealed]),
             )?;
             let bytes = if sealed {
-                hex::decode(r["archive_hex"].as_str().unwrap_or_default())
+                hex::decode(at(&r, "archive_hex").as_str().unwrap_or_default())
                     .map_err(|e| format!("the node answered an archive that is not hex: {e}"))?
             } else {
                 serde_json::to_vec_pretty(&r).map_err(|e| format!("export: {e}"))?
@@ -360,7 +369,7 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             let key = hex32(&record, "the record")?;
             let found = party_records(rpc_url, serde_json::json!({ "record": record }))?;
             let row = found.first().ok_or("no such record on chain")?;
-            let session = row["session"].as_str().unwrap_or_default();
+            let session = at(row, "session").as_str().unwrap_or_default();
             let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([session]))?;
             check_heads(row, &status)?;
             party_step(rpc_url, &signer, PartyStep::Confirm(key))?;
@@ -407,7 +416,7 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                 "bud_partyExport",
                 serde_json::json!([session, true]),
             )?;
-            let archive = hex::decode(r["archive_hex"].as_str().unwrap_or_default())
+            let archive = hex::decode(at(&r, "archive_hex").as_str().unwrap_or_default())
                 .map_err(|e| format!("the node answered an archive that is not hex: {e}"))?;
             let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([session]))?;
             let others = other_parties(&status)?;
@@ -463,7 +472,10 @@ fn party_records(
         "bud_storageGetPartyRecords",
         serde_json::json!([query]),
     )?;
-    Ok(answer["records"].as_array().cloned().unwrap_or_default())
+    Ok(at(&answer, "records")
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
 }
 
 /// The record `arg` names: a record key on chain, or else a session id this
@@ -474,12 +486,12 @@ fn record_or_session(rpc_url: &str, arg: &str) -> Result<[u8; 32], String> {
         return Ok(key);
     }
     let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([arg]))?;
-    let me = status["parties"]
+    let me = at(&status, "parties")
         .as_array()
         .into_iter()
         .flatten()
-        .find(|row| row["me"].as_bool().unwrap_or(false))
-        .and_then(|row| row["address"].as_str())
+        .find(|row| at(row, "me").as_bool().unwrap_or(false))
+        .and_then(|row| at(row, "address").as_str())
         .ok_or("the node names no party of its own in this session")?
         .to_owned();
     let records = party_records(rpc_url, serde_json::json!({ "address": me }))?;
@@ -490,10 +502,10 @@ fn record_or_session(rpc_url: &str, arg: &str) -> Result<[u8; 32], String> {
 fn latest_confirmed(records: &[serde_json::Value], session: &str) -> Result<[u8; 32], String> {
     records
         .iter()
-        .filter(|r| r["session"].as_str() == Some(session))
-        .filter(|r| r["fully_confirmed"].as_bool().unwrap_or(false))
-        .max_by_key(|r| r["registered_at"].as_u64().unwrap_or(0))
-        .and_then(|r| r["record"].as_str())
+        .filter(|r| at(r, "session").as_str() == Some(session))
+        .filter(|r| at(r, "fully_confirmed").as_bool().unwrap_or(false))
+        .max_by_key(|r| at(r, "registered_at").as_u64().unwrap_or(0))
+        .and_then(|r| at(r, "record").as_str())
         .ok_or_else(|| String::from("no record of this session that every party confirmed"))
         .and_then(|text| hex32(text, "the record"))
 }
@@ -502,7 +514,7 @@ fn latest_confirmed(records: &[serde_json::Value], session: &str) -> Result<[u8;
 fn check_heads(record: &serde_json::Value, status: &serde_json::Value) -> Result<(), String> {
     let (parties, heads) = parties_and_heads(status)?;
     let named: Vec<String> = parties.iter().map(hex::encode).collect();
-    let on_chain_parties: Vec<String> = record["parties"]
+    let on_chain_parties: Vec<String> = at(record, "parties")
         .as_array()
         .into_iter()
         .flatten()
@@ -513,14 +525,14 @@ fn check_heads(record: &serde_json::Value, status: &serde_json::Value) -> Result
             "the record names other parties than this session",
         ));
     }
-    let rows = record["heads"]
+    let rows = at(record, "heads")
         .as_array()
         .ok_or("the record has no heads")?;
     let same = rows.len() == heads.len()
         && rows.iter().zip(&heads).all(|(row, head)| {
-            row["head"].as_str() == Some(hex::encode(head.head).as_str())
-                && row["objects"].as_u64() == Some(head.objects)
-                && row["bytes"].as_u64() == Some(head.bytes)
+            at(row, "head").as_str() == Some(hex::encode(head.head).as_str())
+                && at(row, "objects").as_u64() == Some(head.objects)
+                && at(row, "bytes").as_u64() == Some(head.bytes)
         });
     if same {
         Ok(())
@@ -534,12 +546,12 @@ fn check_heads(record: &serde_json::Value, status: &serde_json::Value) -> Result
 /// The parties of a `bud_partyStatus` answer other than this node, in
 /// party order.
 fn other_parties(status: &serde_json::Value) -> Result<Vec<[u8; 32]>, String> {
-    status["parties"]
+    at(status, "parties")
         .as_array()
         .ok_or("the node answered no parties")?
         .iter()
-        .filter(|row| !row["me"].as_bool().unwrap_or(false))
-        .map(|row| hex32(row["address"].as_str().unwrap_or_default(), "a party"))
+        .filter(|row| !at(row, "me").as_bool().unwrap_or(false))
+        .map(|row| hex32(at(row, "address").as_str().unwrap_or_default(), "a party"))
         .collect()
 }
 
@@ -576,22 +588,22 @@ fn parties_and_heads(
     ),
     String,
 > {
-    let rows = status["parties"]
+    let rows = at(status, "parties")
         .as_array()
         .ok_or("the node answered no parties")?;
     let mut parties = Vec::with_capacity(rows.len());
     let mut heads = Vec::with_capacity(rows.len());
     for row in rows {
         parties.push(hex32(
-            row["address"].as_str().unwrap_or_default(),
+            at(row, "address").as_str().unwrap_or_default(),
             "a party",
         )?);
         heads.push(budlum_core::bud::party::chain::PartyHead {
-            head: hex32(row["head"].as_str().unwrap_or_default(), "a head")?,
-            objects: row["objects"]
+            head: hex32(at(row, "head").as_str().unwrap_or_default(), "a head")?,
+            objects: at(row, "objects")
                 .as_u64()
                 .ok_or("a head without its link count")?,
-            bytes: row["bytes"]
+            bytes: at(row, "bytes")
                 .as_u64()
                 .ok_or("a head without its byte count")?,
         });
@@ -606,17 +618,17 @@ fn write_message(
     m: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let content = content_of(m)?;
-    let sender = m["sender"]
+    let sender = at(m, "sender")
         .as_str()
         .unwrap_or_default()
         .trim_start_matches("0x");
-    let name = format!("{sender}-{}", m["first_seq"]);
+    let name = format!("{sender}-{}", at(m, "first_seq"));
     let path = dir.join(&name);
     std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(serde_json::json!({
-        "sender": m["sender"],
-        "first_seq": m["first_seq"],
-        "last_seq": m["last_seq"],
+        "sender": at(m, "sender"),
+        "first_seq": at(m, "first_seq"),
+        "last_seq": at(m, "last_seq"),
         "bytes": content.len(),
         "out": path.display().to_string(),
     }))
@@ -710,7 +722,7 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
             "bud_partyCallNext",
             serde_json::json!([session, null]),
         )?;
-        let segments = r["segments"].as_array().cloned().unwrap_or_default();
+        let segments = at(&r, "segments").as_array().cloned().unwrap_or_default();
         for s in &segments {
             // Already records: written as they came.
             stdout

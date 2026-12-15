@@ -61,7 +61,10 @@ fn deliver(
     for share in r.holder_shares(&key, &node) {
         let segment = share.segment;
         let seg = usize::try_from(segment).unwrap();
-        let leaves: Vec<(u32, [u8; 32])> = up.segments[seg]
+        let leaves: Vec<(u32, [u8; 32])> = up
+            .segments
+            .get(seg)
+            .expect("the upload codes this segment")
             .iter()
             .map(|s| (s.esi, symbol_leaf(&s.data)))
             .collect();
@@ -79,7 +82,7 @@ fn deliver(
                 },
                 &leaves,
                 &path,
-                &up.segments[seg],
+                up.segments.get(seg).expect("the upload codes this segment"),
             )
             .unwrap()
             .items;
