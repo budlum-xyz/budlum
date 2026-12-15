@@ -436,6 +436,25 @@ impl View<'_> {
         shares
     }
 
+    /// Whether `holder` may keep symbol `esi` of `segment`: a live share
+    /// covers it, or a renewal assigned to `holder` and not yet acknowledged
+    /// does. A new holder stores the rebuilt symbols before it acknowledges,
+    /// so its share must admit them while the replaced one still stands.
+    #[must_use]
+    pub fn admits_symbol(&self, holder: &Address, segment: u64, esi: u32) -> bool {
+        let covers = |share: &Share| {
+            share.validator == *holder
+                && esi >= share.first_esi
+                && u64::from(esi) < u64::from(share.first_esi) + u64::from(share.symbols)
+        };
+        self.live_shares(segment).iter().any(|s| covers(&s.share))
+            || self
+                .custody
+                .renewals
+                .iter()
+                .any(|r| r.segment == segment && !r.acked && covers(&r.share))
+    }
+
     /// This function is exposed for `BudRegistry::holder_shares` in `src/bud/registry.rs`
     /// (both files define the name, so the idle scan cannot attribute the call)
     /// and for the tests in `src/bud/symbol_protocol.rs`.

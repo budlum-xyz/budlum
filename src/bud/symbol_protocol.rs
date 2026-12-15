@@ -325,7 +325,8 @@ pub fn verify_symbol_range_response(
 const MAX_CACHED_SYMBOL_ITEMS: usize = 65_536;
 
 /// Verify one [`VerifiedSymbolItem`] a holder serves for `segment` of a
-/// registered object: `holder` holds a live share covering the item's ESI,
+/// registered object: `holder` holds a live share, or an unacknowledged
+/// renewal, covering the item's ESI ([`View::admits_symbol`]),
 /// and the item checks under the root the object's roots resolve
 /// ([`verify_item`]).
 ///
@@ -339,13 +340,7 @@ pub fn verify_item_against_entry(
     segment: u64,
     item: &VerifiedSymbolItem,
 ) -> Result<SymbolRoot, SymbolProtocolError> {
-    let esi = item.symbol.esi;
-    let owns = view.live_shares(segment).iter().any(|s| {
-        s.share.validator == *holder
-            && esi >= s.share.first_esi
-            && u64::from(esi) < u64::from(s.share.first_esi) + u64::from(s.share.symbols)
-    });
-    if !owns {
+    if !view.admits_symbol(holder, segment, item.symbol.esi) {
         return Err(SymbolProtocolError::BadMerkleProof);
     }
     verify_item(
