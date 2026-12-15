@@ -2,17 +2,14 @@
 
 # Budlum
 
-**Budlum is the consensus of consensuses.** Every consensus joins Budlum as a
-domain: PoW, PoS, PoA, BFT, ZK, DAG, PoH and proof-of-space networks, and
-external chains such as EVM, Bitcoin-like and Cosmos chains, keep their own
-rules and their own validators. Budlum does not replace their consensus. It
+**Budlum is the consensus of consensuses.** It unites different consensus
+systems in one structure: every network, whether it runs proof of work, proof
+of stake, BFT or proof of authority, joins Budlum as a domain and keeps its
+own rules and its own validators. Budlum does not replace their consensus. It
 verifies each domain's finality proof, records what every domain finalized in
 one `GlobalBlockHeader`, and lets value and data move between domains without
-relayers. At the hub, two local consensus lanes check each other: a
-checkpoint becomes final only when both lanes have signed it, and the domains
-echo that checkpoint back under their own finality as extra, independent
-confirmation. Every Web3 ecosystem meets in one common structure: everything
-is provable and all data is shareable.
+relayers. Every Web3 ecosystem meets in one common structure: everything is
+provable and all data is shareable.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
@@ -25,6 +22,20 @@ is provable and all data is shareable.
 > had an independent audit. Testnet state can be reset. Nothing here is
 > financial advice or a promise of future value.
 
+## Contents
+
+- [How every consensus joins as a domain](#how-every-consensus-joins-as-a-domain)
+- [What makes it different](#what-makes-it-different)
+- [How a block becomes final](#how-a-block-becomes-final)
+- [Architecture](#architecture)
+- [Broad Universal Database](#broad-universal-database)
+- [Getting started](#getting-started)
+- [Roles](#roles)
+- [JSON-RPC](#json-rpc)
+- [Engineering standards](#engineering-standards)
+- [Security](#security)
+- [License](#license)
+
 ## How every consensus joins as a domain
 
 This is the first thing Budlum does: it unites consensuses by turning each of
@@ -36,11 +47,8 @@ flowchart LR
   subgraph Domains["Domains, each under its own consensus"]
     POW["PoW"]
     POS["PoS"]
-    POA["PoA"]
     BFT["BFT"]
-    ZK["ZK"]
-    MORE["DAG · PoH · PoSpace"]
-    EXT["External chains<br/>EVM · Bitcoin-like · Cosmos"]
+    POA["PoA"]
   end
   ADP["Finality adapter per domain<br/>verifies the proof"]
   REG["Commitment registry<br/>one GlobalBlockHeader"]
@@ -54,15 +62,15 @@ flowchart LR
 1. **Register.** A domain is registered on chain with its consensus kind and
    the finality adapter that will judge it (`SettlementTx::RegisterDomain`).
    External networks use their own door (`TransactionType::ExternalDomain`)
-   and an `ExternalFinalityAdapter`. See `docs/DOMAIN_ADAPTER_GUIDE.md`.
+   and an `ExternalFinalityAdapter`. See the
+   [domain adapter guide](docs/DOMAIN_ADAPTER_GUIDE.md).
 2. **Finalize under its own rules.** The domain produces and finalizes its
-   blocks the way its consensus says: work, stake, authority, a BFT quorum or
-   a zero-knowledge proof. Its producer turns a finalized block into a
+   blocks the way its consensus says: work, stake, a BFT quorum or authority. Its producer turns a finalized block into a
    `DomainCommitment`: height, state root and the finality proof.
 3. **Carry.** The commitment reaches a hub block as
    `SettlementTx::SubmitCommitment`. The block proposer gathers it, any user
    may carry it, and no bond is needed: the proof decides.
-4. **Verify.** The hub runs that domain's adapter (`src/domain/finality_adapter.rs`)
+4. **Verify.** The hub runs that domain's adapter ([`src/domain/finality_adapter.rs`](src/domain/finality_adapter.rs))
    and refuses anything it cannot prove. Only a verified commitment enters the
    commitment registry, whose root every `GlobalBlockHeader` commits.
 5. **Echo.** The domain writes the hub checkpoint and its LDF certificate
@@ -70,27 +78,21 @@ flowchart LR
    rules. Each echo raises the checkpoint's finality grade.
 6. **Bind.** What a domain finalized becomes a fact. A binding proof ties the
    fact to its domain's finality, so any other domain can use it: a bridge
-   mint, a delivered message, a content record. See `docs/SETTLEMENT.md`.
+   mint, a delivered message, a content record. See
+   [docs/SETTLEMENT.md](docs/SETTLEMENT.md).
 
 | Consensus | What its adapter checks |
 |---|---|
-| PoW | header chain, accumulated work and confirmation depth; Bitcoin-like chains through SPV |
+| PoW | header chain, accumulated work and confirmation depth |
 | PoS | BLS certificate over the registered stake set |
-| PoA | signatures of the registered authority set |
 | BFT | BLS commit certificate over the validator set |
-| ZK | a proof from the registered program |
-| DAG, PoH, PoSpace | quorum certificate plus the kind's own binding (DAG tips, PoH parent links, plot challenge) |
-| External (EVM, Bitcoin-like, Cosmos) | evidence through an `ExternalFinalityAdapter` |
+| PoA | signatures of the registered authority set |
+
+Other kinds (ZK, DAG, PoH, proof of space) and external chains connect the
+same way, each through its own adapter.
 
 ## What makes it different
 
-- **Locked Dual Finality (LDF).** The hub runs two local lanes. Lane A is
-  proof of stake: it proposes blocks and votes on checkpoints. Lane B is a
-  proof-of-history work lane: it runs a sequential delay ladder, locks every
-  block and attests every checkpoint. No block can be built on until lane B
-  has locked it, and no checkpoint is final until two thirds of each lane have
-  signed it. To revert a final checkpoint, an attacker must make at least a
-  third of *both* lanes double-sign.
 - **Echoes, not dependencies.** In-tree PoW, BFT and PoA domains, and any
   external chain that wants to, write the hub checkpoint into their own blocks
   and finalize it under their own rules. Each echo raises the checkpoint's
@@ -100,18 +102,26 @@ flowchart LR
   chains verify the hub themselves. A bonded relayer is an optional service,
   never a requirement. A bridge mint re-derives
   `bridge_payload_hash(asset_id, amount)` before it credits anything.
+- **Locked Dual Finality (LDF).** The hub runs two local lanes. Lane A is
+  proof of stake: it proposes blocks and votes on checkpoints. Lane B is a
+  proof-of-history work lane: it runs a sequential delay ladder, locks every
+  block and attests every checkpoint. No block can be built on until lane B
+  has locked it, and no checkpoint is final until two thirds of each lane have
+  signed it. To revert a final checkpoint, an attacker must make at least a
+  third of *both* lanes double-sign.
 - **Broad Universal Database (B.U.D.).** Any data becomes a self-describing
   object, the object becomes plain text, the text becomes a QR video, and the
   QR video becomes the original content again. Content is sealed on your
   device by default and opens only for the people you choose.
 - **No custody.** Budlum never holds assets in a vault. Value is bound by
   verifiable locks, atomic swaps or remote accounts.
-- **Hash signatures in finality.** Lane A signs with BPQS-2, a stateful hash
-  signature over SHAKE-256, and lane B with LMS over SHA-256, so finality
+- **Hash signatures in finality.** Lane A signs with BUDL, Budlum's stateful
+  hash signature over SHAKE-256 (implemented as BPQS-2 in
+  [`crates/bpqs`](crates/bpqs)), and lane B with LMS over SHA-256, so finality
   stands on two separate hash families; the BLS aggregate is an additional
   component, and finality carries no lattice signature. <!-- claim:L-FINALITY-01 -->
   Accounts sign with Ed25519 *and* ML-DSA-87 *and* a per-device hash
-  signature. <!-- claim:L-WALLET-01 --> See `docs/pq/`.
+  signature. <!-- claim:L-WALLET-01 --> See [docs/pq](docs/pq/README.md).
 
 ## How a block becomes final
 
@@ -174,18 +184,19 @@ flowchart TB
 
 | Layer | Code |
 |---|---|
-| Consensus core | `src/consensus/`, `src/chain/`, `src/core/`, `src/registry/`, `crates/bpqs/` |
-| Binding | `src/domain/`, `src/cross_domain/`, `src/object_layer/`, `src/unification/`, `src/settlement/` |
-| Execution | `src/execution/`, `budzero/` |
-| Data | `src/bud/`, `crates/bud-codec/` |
-| Applications | `src/bns/`, `src/socialfi/`, `src/data_market/`, `src/ai/`, `src/ai_inference/` |
-| Access | `src/rpc/`, `src/bin/`, `crates/wallet-core/` |
+| Consensus core | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/bpqs/`](crates/bpqs) |
+| Binding | [`src/domain/`](src/domain), [`src/cross_domain/`](src/cross_domain), [`src/object_layer/`](src/object_layer), [`src/unification/`](src/unification), [`src/settlement/`](src/settlement) |
+| Execution | [`src/execution/`](src/execution), [`budzero/`](budzero) |
+| Data | [`src/bud/`](src/bud), [`crates/bud-codec/`](crates/bud-codec) |
+| Applications | [`src/bns/`](src/bns), [`src/socialfi/`](src/socialfi), [`src/data_market/`](src/data_market), [`src/ai/`](src/ai), [`src/ai_inference/`](src/ai_inference) |
+| Access | [`src/rpc/`](src/rpc), [`src/bin/`](src/bin), [`crates/wallet-core/`](crates/wallet-core) |
 
 Every block carries one `GlobalBlockHeader` (V12) whose module root commits
 to every module's state. Validator keys can live behind a PKCS#11 signer.
 
 On-chain AI inference is not verified end to end: what the AI layer checks
-today, and what it refuses to claim, is in `docs/AI_VERIFICATION_STATUS.md`.
+today, and what it refuses to claim, is in
+[docs/AI_VERIFICATION_STATUS.md](docs/AI_VERIFICATION_STATUS.md).
 
 ## Broad Universal Database
 
@@ -207,7 +218,7 @@ content ⇄ object (BOF-1) ⇄ text ⇄ frames ⇄ QR video ⇄ content
 
 ## Getting started
 
-Prerequisites: Rust (pinned in `rust-toolchain.toml`), `protoc`.
+Prerequisites: Rust (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)), `protoc`.
 
 ```bash
 git clone https://github.com/budlum-xyz/budlum.git
@@ -279,7 +290,8 @@ bud storage delete $K <commitment>
 | Relayer | Optional convenience service for users and intents | bonded |
 
 One address serves one lane; it can switch lanes only at an epoch boundary.
-See `docs/TESTNET.md`, `docs/VALIDATOR_GUIDE.md` and `docs/BUD.md`.
+See [docs/TESTNET.md](docs/TESTNET.md),
+[docs/VALIDATOR_GUIDE.md](docs/VALIDATOR_GUIDE.md) and [docs/BUD.md](docs/BUD.md).
 
 ## JSON-RPC
 
@@ -290,15 +302,15 @@ curl -s -X POST http://127.0.0.1:18545 \
 ```
 
 Method families and their Ethereum, Solana and Aptos counterparts are in
-`docs/RPC_COMPAT.md`. A transaction receipt (`bud_getTransactionReceipt`)
+[docs/RPC_COMPAT.md](docs/RPC_COMPAT.md). A transaction receipt (`bud_getTransactionReceipt`)
 reports `finality` as `in_block` (with `provisional` set when lane B has not
 locked the block) or `final`, and a `grade` once final. The machine-readable
-interface is `docs/openrpc.json` (OpenRPC, generated from the method
+interface is [docs/openrpc.json](docs/openrpc.json) (OpenRPC, generated from the method
 declarations); a node answers `rpc.discover` with the same document.
 
 ## Engineering standards
 
-Every claim in this file is backed by a gate in `xtask/gates/` and a CI run.
+Every claim in this file is backed by a gate in [`xtask/gates/`](xtask/gates) and a CI run.
 A sentence about a capability enters this README only when its gate is green.
 Run the local checks before pushing:
 
@@ -308,7 +320,7 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push
 
 ## Security
 
-Report vulnerabilities privately as described in `docs/SECURITY.md`.
+Report vulnerabilities privately as described in [docs/SECURITY.md](docs/SECURITY.md).
 Budlum has not launched a mainnet and has not been audited.
 No external audit has been performed. There is no public testnet or mainnet
 evidence yet, and Locked Dual Finality is new and unaudited. Words this project does not use:
@@ -317,4 +329,4 @@ without a named layer.
 
 ## License
 
-PolyForm Shield License 1.0.0. See `LICENSE.md`.
+PolyForm Shield License 1.0.0. See [LICENSE.md](LICENSE.md).

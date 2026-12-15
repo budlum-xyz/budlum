@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: fdf2b636e40a3bebe749a5dd05bab82bb64c47c025afe8d81ae3e9fe49e0316d
+digest: 1e57b825fc735dd063fb9268fb607328be1c82e9e9b39f2f1e9418947ecae072
 files: 190
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -138,7 +138,7 @@ src/gates/proof_deps_are_exactly_pinned.rs	ff0ae294f7a15c0ed690f646a9a0e79b37a39
 src/gates/proof_hash_width.rs	6ea6dc6505c8555608b469fae44437e827ec3879df302ef9224f5f1b57663a26
 src/gates/quantum_account.rs	729d49b4b147b90205ddfa9edf08efda6d9f8c8f15f4de8d657da46fce14d5fd
 src/gates/readme_claims_are_wired.rs	98d02bd5c8968fe9db2bd20873e0ca62317d1503c41e2d75d741cdba8869da74
-src/gates/readme_definition_block_is_verbatim.rs	33f3749a488168cc637cccd9427c93e8fdf55d66885f5b57f4ed09ace64fdf92
+src/gates/readme_definition_block_is_verbatim.rs	4b9d9197f4d35b0dad449d9a69b4624a8042cc7aac84633857eac777cdbb3a54
 src/gates/readme_has_no_placeholders.rs	ce97298af4cabe05146f3ebe99832d5c71d38bb49cae17aace0a992e398457cb
 src/gates/reduction_claims.rs	abe62f1d06d7da6e33624552861e8f7d1e687a8579bdd037c6e0d3bf19050d8e
 src/gates/refusals_no_mutate.rs	5161021fd9e77612263af6544ee59317b38a705b5cc30689660fc5266b8a0b13
