@@ -5915,24 +5915,6 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     let folders = budlum_core::socialfi::nft_folders::NftFolderRegistry::new();
     let _ = (nft_id, folders.folder(0));
 
-    let mut pdedup = budlum_core::bud::private_dedup::threshold::PrivateDedupEngine::new(true, 0);
-    let _ = (pdedup.public_epoch_ref_total(), pdedup.flush_epoch_batch());
-
-    let live_gw = budlum_core::bud::live_broadcast::LiveGateway::testnet();
-    if let Ok(stream) = budlum_core::bud::LiveStream::begin(
-        [0u8; 32],
-        [0u8; 32],
-        budlum_core::bud::LiveContext {
-            height: 0,
-            activation: budlum_core::bud::LiveActivation { height: Some(0) },
-        },
-    ) {
-        let _ = live_gw.admit_viewer(&stream, 0, 0);
-    }
-    if let Ok(probe_obj) = budlum_core::bud::bof1::Object::public_coded(0, Vec::new(), b"") {
-        let _ = live_gw.admit_live_object(&probe_obj, 0);
-    }
-
     // Verify G5 optical upload and view equivalence through the production CLI helpers.
     let optical_profile = budlum_core::bud::limits::Profile {
         id: 0,

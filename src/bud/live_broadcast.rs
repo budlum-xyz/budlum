@@ -7,11 +7,13 @@
 //! objects on the testnet chain id, and the activation-height check that opens
 //! the feature after launch (M7). This module delivers all three.
 //!
-//! A live segment is open from the first block: the public-testnet gateway
-//! admits bit1 objects at every height, and a chain with no activation height
-//! (or one it has not reached) still refuses them.
-//! `live_stream_is_open_on_testnet` proves the admission at the object door,
-//! the viewer door and the stream state machine.
+//! Neither is wired: no RPC method, network protocol or command serves a
+//! one-to-many broadcast, and `live_stream_is_closed_on_testnet` reads the
+//! tree to keep it so. A party call carries the same sealed live chain
+//! between its parties instead (`crate::network::party`).
+//! `a_live_gateway_admits_live_objects_once_active` pins the door's own
+//! rule: a chain with no activation height, or one it has not reached,
+//! refuses bit1 objects.
 //!
 //! Supplies [`LiveGateway`] and [`BroadcastDriver`]. The segments themselves
 //! enter the chain through the ordinary object path, which admits bit1 with
@@ -441,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn live_stream_is_open_on_testnet() {
+    fn a_live_gateway_admits_live_objects_once_active() {
         let gateway = LiveGateway::testnet();
         let segments = two_segments();
         assert_eq!(gateway.admit_object(&segments[0].object, 0), Ok(()));

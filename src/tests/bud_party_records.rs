@@ -547,3 +547,51 @@ fn a_promoted_nft_moves_from_the_record_to_the_object() {
     // Bound to an object, it transfers like any NFT.
     transfer(&mut state, 1, id, 5).unwrap();
 }
+
+/// Party custody is open on the testnet chain: every party transaction
+/// passes the launch boundary, the chain's party parameters are the
+/// launch ones, and the node serves the party protocol.
+#[test]
+fn party_custody_is_open_on_testnet() {
+    use crate::core::chain_config::Network;
+    use crate::execution::executor::check_transaction_features;
+    let testnet = Network::Testnet.chain_id().value();
+    for tx in [
+        BudTx::RegisterPartyRecord {
+            session_id: [1; 32],
+            parties: vec![addr(1), addr(2)],
+            heads: heads(2),
+            lifetime_epochs: 10,
+        },
+        BudTx::ConfirmPartyRecord { record: [2; 32] },
+        BudTx::BindPartyNft {
+            nft: [3; 32],
+            record: [2; 32],
+        },
+        BudTx::UnbindPartyNft { nft: [3; 32] },
+        BudTx::RenewPartyRecord {
+            record: [2; 32],
+            extra_epochs: 10,
+        },
+        BudTx::LeavePartyRecord { record: [2; 32] },
+    ] {
+        let kind = TransactionType::Bud(Box::new(tx));
+        assert!(
+            check_transaction_features(testnet, &kind).is_ok(),
+            "{kind:?}"
+        );
+    }
+    let genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../config/testnet-genesis.json")).unwrap();
+    let party = &genesis["bud"]["party"];
+    assert_eq!(party["max_parties"], 8);
+    assert_eq!(party["max_records_per_account"], 4_096);
+    assert_eq!(party["pending_secs"], 86_400);
+    assert_eq!(
+        crate::bud::party::wire::PARTY_PROTOCOL,
+        "/budlum/bud/party/1"
+    );
+    assert!(crate::network::party::PartyConfig::default()
+        .validate()
+        .is_ok());
+}

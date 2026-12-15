@@ -274,8 +274,14 @@ id = "bud_live"
 state = "open"
 evidence = "bud_live_is_open_on_testnet"
 gates = [
-    "bud_live_stream_segments_chain_in_order",
-    "a_live_segment_is_admitted_with_its_link",
+    "a_session_id_binds_its_parties_and_nonce",
+    "a_party_chain_links_every_object_to_the_one_before",
+    "a_sealed_live_object_opens_only_with_its_sender_key",
+    "an_archive_verifies_against_the_heads_it_was_made_from",
+    "a_reordered_or_dropped_link_breaks_the_chain",
+    "a_call_streams_both_ways_and_both_heads_agree",
+    "a_slow_receiver_coalesces_and_loses_nothing",
+    "a_three_party_call_delivers_every_link_to_every_other_party",
 ]
 
 [[feature]]
@@ -310,12 +316,8 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "open"
-evidence = "live_stream_is_open_on_testnet"
-gates = [
-    "bud_live_viewer_join_goes_through_the_gateway",
-    "bud_live_broadcast_emits_sources_before_repairs",
-]
+state = "closed"
+evidence = "live_stream_is_closed_on_testnet"
 
 [[feature]]
 id = "move_sui"
@@ -449,3 +451,55 @@ gates = [
 id = "optical_camera"
 state = "closed"
 evidence = "optical_camera_is_closed_on_testnet"
+
+[[feature]]
+id = "party_custody"
+state = "open"
+evidence = "party_custody_is_open_on_testnet"
+gates = [
+    "a_voice_message_reaches_the_other_party_and_only_it",
+    "a_push_from_a_peer_that_is_not_the_named_validator_is_refused",
+    "an_offline_party_receives_its_messages_when_it_returns",
+    "a_lost_store_is_refilled_from_the_other_party",
+    "a_full_store_refuses_and_says_so",
+    "no_third_node_ever_holds_a_party_object",
+    "a_call_streams_both_ways_and_both_heads_agree",
+    "a_slow_receiver_coalesces_and_loses_nothing",
+    "a_three_party_call_delivers_every_link_to_every_other_party",
+    "a_party_record_is_confirmed_only_by_every_party",
+    "a_record_naming_a_non_validator_is_refused",
+    "an_unconfirmed_record_expires",
+    "each_party_binds_one_nft_to_a_confirmed_record",
+    "a_party_bound_nft_does_not_transfer",
+    "a_record_past_its_lifetime_drops_with_its_bindings",
+    "a_promoted_session_reads_back_from_the_network_and_matches_its_heads",
+    "a_promoted_nft_moves_from_the_record_to_the_object",
+]
+
+# Opens when libp2p relay, dcutr and autonat are in (behind the dependency
+# gates), a Full validator offering a relay serves a bounded relay, a party
+# node dials through one, and the rehearsal stack shows two nodes whose
+# listen addresses are not reachable completing a session through a relay.
+# The relay carries the encrypted stream only and keeps no link.
+[[feature]]
+id = "party_relay"
+state = "closed"
+evidence = "party_relay_is_closed_on_testnet"
+
+# Opens when the mobile core has a peer-to-peer connection and a store, and
+# `mobile/ffi` exposes open, send, call_push, call_next and close; and two
+# phone emulators complete a voice message through a relay.
+[[feature]]
+id = "party_mobile"
+state = "closed"
+evidence = "party_mobile_is_closed_on_testnet"
+
+[[feature]]
+id = "storage_mirror"
+state = "closed"
+evidence = "storage_mirror_is_closed_on_testnet"
+
+[[feature]]
+id = "small_object_volumes"
+state = "closed"
+evidence = "small_object_volumes_is_closed_on_testnet"

@@ -1336,14 +1336,23 @@ site can stand there (`a_site_name_cannot_shadow_the_object_host`).
 
 ### Live content
 
-A live broadcast (`src/bud/live.rs`, `src/bud/live_broadcast.rs`) is a chain
-of ordinary objects: each 2-second segment is an object with the live flag
-(bit1) and a `prev_object` link to the segment before it, the first linking
-to the stream id. Segments are uploaded, held and repaired like any other
-object, and the broadcast's last commitment is bound to an NFT when it ends.
-A viewer joins at the newest complete segment within two segment durations.
-Live content is open from the first block (`bud_live_is_open_on_testnet`,
-`live_stream_is_open_on_testnet`).
+Live content (`src/bud/live.rs`) is a chain of objects: each segment is an
+object with the live flag (bit1) and a `prev_object` link to the segment
+before it, the first linking to the stream id. On testnet the chain carries
+between the parties of a session: a party call is a sealed live chain, kept
+by its parties alone (below; `bud_live_is_open_on_testnet`, gated by the
+party chain and call tests).
+
+One-to-many open broadcast is closed. `src/bud/live_broadcast.rs` holds a
+broadcast driver and a gateway door, and no RPC method, network protocol or
+command serves them (`live_stream_is_closed_on_testnet`).
+
+Two more rows are closed for the same reason: the storage mirror attestation
+of `src/bud/app_bundle.rs` is accepted by no door
+(`storage_mirror_is_closed_on_testnet`), and the aggregation volumes of
+`src/bud/volume.rs`, which would share one placed segment among small
+objects, are built by no upload path or transaction; a small object is
+placed on its own (`small_object_volumes_is_closed_on_testnet`).
 
 ### Party custody: messages and calls between validators
 
@@ -1421,6 +1430,18 @@ The commands use the operator RPC (`bud_partyOpen`, `bud_partySend`,
 `bud_partyDelete`, `bud_partyExport`, `bud_partyRefill`,
 `bud_partyCallPush`, `bud_partyCallNext`, `bud_partyCheckArchive`); the public
 listener refuses them.
+
+Two nodes that reach each other directly run every part of party custody
+(`party_custody_is_open_on_testnet`). Two parts are closed. Nodes behind NAT
+(`party_relay_is_closed_on_testnet`): the network layer has no relay, hole
+punching or reachability probe; the row opens with libp2p `relay`, `dcutr`
+and `autonat`, a bounded relay server on Full validators that offer one, a
+relay client on party nodes, and a rehearsal in which two unreachable nodes
+complete a session through a relay that carries only the encrypted stream.
+Phones (`party_mobile_is_closed_on_testnet`): the mobile core has no
+peer-to-peer layer; the row opens with a connection and a store there,
+`open`, `send`, `call_push`, `call_next` and `close` in `mobile/ffi`, and two
+phone emulators completing a voice message through a relay.
 
 #### Party records on chain
 
