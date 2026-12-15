@@ -479,19 +479,19 @@ listing, a sale in flight or an object's listing and lock.
 ### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)
 
 All decoders run through pure-Rust `ruzstd` (`bud_codec::decode(ZSTD,...)`) with
-strict `content_len` bounds and zero `unsafe`:
+strict `content_len` bounds and zero `unsafe`.
 
 - **Codec 3 (`encode_small_with_context` / `decode_small_with_context`)**:
  `< 16 KiB` small objects compressed against an immutable `CompressionContext`
- dictionary window.
-- **Codec 15 (`encode_timeseries_delta_xor` / `decode_timeseries_delta_xor`)**:
- `(u64 timestamp, u64 value_bits)` planar timestamp-delta + value-XOR + `zstd`.
-- **Codec 18 (`encode_page_xor_delta` / `decode_page_xor_delta`)**:
- equal-size page XOR delta + `zstd`.
-- **Codec 19 (`encode_fp32_exponent_split` / `decode_fp32_exponent_split`)**:
- planar IEEE-754 FP32 exponent stream (`1 B/weight`) + sign/mantissa stream
- (`3 B/weight`) + `zstd`.
+ dictionary window. Open on testnet.
 
+The register reserves 15 (time series), 18 (page XOR delta) and 19 (float
+exponent split): an id in the `Reserved` state is refused by every decoder
+and never selected. The file carries transforms written for them
+(`encode_timeseries_delta_xor`, `encode_page_xor_delta`,
+`encode_fp32_exponent_split` and their decoders), but no object may name
+those ids until the register opens them under the gates the "Codec register"
+section below lists.
 
 ### Shared `CompressionContext` Lifecycle
 
@@ -920,14 +920,16 @@ the exceptions.
 and their current states; the table under "Codec Openness and Gate Status"
 below lists them. Open on testnet: raw (0), zstd (1), dictionary zstd (3),
 line columnar (4), JPEG (5), the two derivations (10, 11), the shared
-dictionary (12), the block frame (27) and the reference map (28). The register describes speed classes, not measured performance.
+dictionary (12), the block frame (27) and the reference map (28). PCM sample
+delta (7) and the order-1 range coder (8) are open in the register and kept
+off the testnet chain (`bud_codec::is_open_on_testnet`). Closed: preflate (6)
+and the context machine (13). Every other id is reserved. The register describes speed classes, not measured performance.
 Opening another codec requires its actual decoder, bounded decoding,
 reproducible round-trip tests, and the applicable measurement and review
 gates.
 
 `bud_codec::select` verifies candidate decoding before choosing a smaller
-representation. `src/bud/replace.rs` contains a separate candidate
-selection policy.
+representation; it is the only selection policy in the tree.
 
 ### Physical-byte pricing
 
@@ -967,8 +969,6 @@ codec on chain `45261`).
 
 #### Codec Openness and Gate Status on Testnet (`45261`)
 
-| Codec ID | Name | Testnet `45261` Launch State | Gate / Prerequisite |
-| --- | --- | --- | --- |
 A codec id's name describes its bit stream. An id whose algorithm was not
 implemented is reserved rather than approximated, and opens later only with the
 algorithm its name says and vectors from an independent implementation.
@@ -1008,7 +1008,8 @@ above a 0.97 ratio under fast zstd.
 | `ContextManifest` digest | `32` bytes (`SHA-256`) | Tagged with `BDLM_BUD_CONTEXT_MANIFEST_V2` |
 | Codec 12 payload | `1` tag byte + one zstd frame naming the dictionary id | The base is the dictionary object |
 | Largest shared dictionary | `1_048_576` bytes (`1 MiB`) | `MAX_CONTEXT_DICTIONARY_BYTES` = `SHARED_DICTIONARY_MAX_BYTES` |
-| Minimum sealed Padme bucket | `256` bytes | `MIN_SEALED_BUCKET_BYTES`; hides exact short plaintext lengths |
+| Minimum private-dedup Padme bucket | `256` bytes | `MIN_DEDUP_BUCKET_BYTES` (`src/bud/private_dedup/committee.rs`); hides exact short plaintext lengths |
+| Minimum sealed object bucket | `64` bytes | `MIN_SEALED_BUCKET_BYTES` (`src/bud/seal.rs`); the floor every sealed upload pads to |
 | `PublicSealedNftView` | `48` bytes (`32` blinded commitment + `8` Padme bucket + `8` uniform fee) | Identical layout on cross-owner hit and miss |
 | `OwnershipProof` | `104` bytes (`32` SHA-256 + `8` len + `32` challenge nonce + `32` sampled window MAC) | Tagged with `BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1` |
 

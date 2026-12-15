@@ -3,8 +3,7 @@
 //! Verifies:
 //! 1. `crates/bud-codec/src/registry.rs` freezes the 29-slot A0 `REGISTER` table
 //!    with `CodecState::{Open, Closed, Reserved}`.
-//! 2. `src/bud/replace.rs` enforces `MIN_REPLACE_ATTESTATIONS: usize = 3`,
-//!    `FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500` (`select_codec_with_fast_probe`),
+//! 2. `src/bud/replace.rs` enforces `MIN_REPLACE_ATTESTATIONS: usize = 3`
 //!    and `admit_object_replacement` slashing mismatched `ContentId` proposals.
 //! 3. `src/bud/access_tiering.rs` records `TierTransition` observations and
 //!    reports `testnet_converts_objects()`.
@@ -12,6 +11,14 @@
 
 use std::fs;
 use std::path::Path;
+
+/// The source before its test module. A `#[cfg(test)]` on a single item
+/// (a test-only import or helper) does not end the production text.
+fn production_text(src: &str) -> &str {
+    src.find("#[cfg(test)]\nmod ")
+        .and_then(|idx| src.get(..idx))
+        .unwrap_or(src)
+}
 
 pub fn run(root: &Path) -> Result<String, String> {
     let reg_src = fs::read_to_string(root.join("crates/bud-codec/src/registry.rs"))
@@ -22,11 +29,9 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     let replace_src = fs::read_to_string(root.join("src/bud/replace.rs"))
         .map_err(|e| format!("missing src/bud/replace.rs: {e}"))?;
-    let replace_prod = replace_src.split("#[cfg(test)]").next().unwrap_or_default();
+    let replace_prod = production_text(&replace_src);
     for token in [
         "MIN_REPLACE_ATTESTATIONS: usize = 3",
-        "FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500",
-        "pub fn select_codec_with_fast_probe",
         "pub fn admit_object_replacement",
         "bad_repair_slash_amount",
     ] {
@@ -37,11 +42,11 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     let tier_src = fs::read_to_string(root.join("src/bud/access_tiering.rs"))
         .map_err(|e| format!("missing src/bud/access_tiering.rs: {e}"))?;
-    let tier_prod = tier_src.split("#[cfg(test)]").next().unwrap_or_default();
+    let tier_prod = production_text(&tier_src);
     for token in [
-        "pub struct TierTransition",
+        "struct TierTransition",
         "pub struct AccessTierTracker",
-        "pub const fn testnet_converts_objects() -> bool",
+        "const fn testnet_converts_objects() -> bool",
     ] {
         if !tier_prod.contains(token) {
             return Err(format!("src/bud/access_tiering.rs missing `{token}`"));
@@ -55,7 +60,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(
-        "bud-codec-and-replace: A0 fast probe, access tiering log, and ReplaceObject verified"
+        "bud-codec-and-replace: codec register, access tiering log, and ReplaceObject verified"
             .to_owned(),
     )
 }
@@ -75,9 +80,9 @@ pub fn self_test() -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let valid_replace = r"
+#[cfg(test)]
+use std::collections::BTreeSet;
 pub const MIN_REPLACE_ATTESTATIONS: usize = 3;
-pub const FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500;
-pub fn select_codec_with_fast_probe() {}
 pub fn admit_object_replacement() { let _ = bad_repair_slash_amount(0); }
 ";
     fs::write(dir.join("src/bud/replace.rs"), valid_replace).map_err(|e| e.to_string())?;

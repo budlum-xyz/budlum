@@ -43,7 +43,7 @@ const PRIVATE_DEDUP_RECORD_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_RECORD_V1";
 #[cfg(test)]
 const DEFAULT_OPRF_RATE_LIMIT_PER_EPOCH: u32 = 8;
 /// Minimum Padme bucket size for sealed envelopes (bytes).
-pub const MIN_SEALED_BUCKET_BYTES: u64 = 256;
+const MIN_DEDUP_BUCKET_BYTES: u64 = 256;
 
 /// Activation gate for private cross-owner deduplication on chain `45261`.
 ///
@@ -96,11 +96,11 @@ enum PrivateDedupError {
 }
 
 /// Padme padded byte bucket, floored at
-/// [`MIN_SEALED_BUCKET_BYTES`].
+/// [`MIN_DEDUP_BUCKET_BYTES`].
 #[must_use]
 pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
-    if raw_len <= MIN_SEALED_BUCKET_BYTES {
-        return MIN_SEALED_BUCKET_BYTES;
+    if raw_len <= MIN_DEDUP_BUCKET_BYTES {
+        return MIN_DEDUP_BUCKET_BYTES;
     }
     let exp = 63u32.saturating_sub(raw_len.leading_zeros());
     let exp_bits = 32u32.saturating_sub(exp.leading_zeros());

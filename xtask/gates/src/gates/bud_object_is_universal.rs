@@ -2,14 +2,17 @@
 //!
 //! Enforces that:
 //! 1. `src/bud/bof1.rs` implements the canonical binary BOF-1
-//!    representation and refuses testnet-closed flags (`Flags::LIVE`,
-//!    `Flags::HAS_CONTEXT`), `src/bud/text.rs` implements the canonical
-//!    text (`encode_text`, `decode_text`), and 0-byte content is admitted
-//!    (`max_object_bytes` only caps the upper bound, never rejecting
-//!    `len == 0`).
-//! 2. `src/bud/two_path.rs` implements Y10-Y12 (`verify_upload_two_path_and_round_trip`)
-//!    so every content class round-trips identically through the encoder and
-//!    optical QR paths.
+//!    representation and holds each flag to its testnet state in
+//!    `validate_testnet`: a live object (`Flags::LIVE`, open on testnet)
+//!    must name the object before it, and the shared-context flag
+//!    (`Flags::HAS_CONTEXT`) is refused. `src/bud/text.rs` implements the
+//!    canonical text (`encode_text`, `decode_text`), and 0-byte content is
+//!    admitted (`max_object_bytes` only caps the upper bound, never
+//!    rejecting `len == 0`).
+//! 2. `src/bud/two_path.rs` keeps the Y10-Y12 pixel round trip
+//!    (`verify_upload_two_path_and_round_trip`) its tests run over every
+//!    content class. An upload renders no pixels, so the round trip is
+//!    built for tests only.
 //! 3. No `src/bud/` file carries legacy pre-BOF-1 object types.
 
 use std::fmt::Write as _;

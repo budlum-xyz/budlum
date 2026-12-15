@@ -1,24 +1,25 @@
-//! the live broadcast driver and the gateway door.
+//! One-to-many live broadcast: a driver and a gateway door, built for tests.
 //!
-//! delivers the time-segment state machine, the
-//! `prev_object` chain and the ratioless frame order. It deliberately leaves
-//! three things owed: a driver that turns that order into actual RFC 6330
-//! symbols and fans them out to viewers, a gateway door that refuses bit1
-//! objects on the testnet chain id, and the activation-height check that opens
-//! the feature after launch (M7). This module delivers all three.
+//! `src/bud/live.rs` holds the time-segment state machine, the
+//! `prev_object` chain and the ratioless frame order. This module adds what
+//! a broadcast would need on top: a driver that turns that order into
+//! RFC 6330 symbols and fans them out to viewers, a gateway door that
+//! refuses live objects on a chain that has not opened them, and the
+//! activation-height check.
 //!
 //! Neither is wired: no RPC method, network protocol or command serves a
 //! one-to-many broadcast, and `live_stream_is_closed_on_testnet` reads the
 //! tree to keep it so. A party call carries the same sealed live chain
-//! between its parties instead (`crate::network::party`).
+//! between its parties instead (`src/network/party.rs`).
 //! `a_live_gateway_admits_live_objects_once_active` pins the door's own
 //! rule: a chain with no activation height, or one it has not reached,
-//! refuses bit1 objects.
+//! refuses live objects.
 //!
-//! Supplies [`LiveGateway`] and [`BroadcastDriver`]. The segments themselves
-//! enter the chain through the ordinary object path, which admits bit1 with
-//! its `prev_object` link. No float or wall clock is used. Subscriber count and each subscriber queue have named bounds; the
-//! driver still snapshots every supplied segment and is not a bounded,
+//! Supplies [`LiveGateway`] and [`BroadcastDriver`]. The segments
+//! themselves enter the chain through the ordinary object path, which
+//! admits a live object with its `prev_object` link. No float or wall clock
+//! is used. Subscriber count and each subscriber queue have named bounds;
+//! the driver still snapshots every supplied segment and is not a bounded,
 //! persistent, incremental broadcast lifecycle.
 
 use std::collections::{BTreeMap, VecDeque};

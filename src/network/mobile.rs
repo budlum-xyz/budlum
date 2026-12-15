@@ -1,7 +1,7 @@
-//! Mobile Self - the mobile node profile, and hosting your own B.U.D.
+//! The mobile node profile of the Mobile validator class.
 //!
-//! Mobile Self lets people run a Budlum node on their own phone. This module
-//! defines the working profile that fits what a mobile device actually has:
+//! A Mobile validator runs a Budlum node on a phone. This module defines the
+//! working profile that fits what a mobile device actually has:
 //! battery, bandwidth, and storage are all limited.
 //!
 //! # What it provides

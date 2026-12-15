@@ -9,7 +9,7 @@
 //!
 //! | Field | Type | Present | Notes |
 //! |---|---|---|---|
-//! | `magic` | `[2]` | always | `B3` |
+//! | `magic` | `[2]` | always | `BD` |
 //! | `version` | `u8` | always | `1` |
 //! | `flags` | `u8` | always | bit0 sealed, bit1 live segment, bit2 has base, bit3 has context; other bits 0 |
 //! | `profile` | varint (2) | always | registered profile id, P0 = 0 |
@@ -33,7 +33,7 @@ use super::limits::{Profile, ProfileId};
 use super::meter::{Meter, MeterError};
 use super::varint::{self, VarintError};
 
-/// `B3`.
+/// `BD`: the two bytes every object begins with.
 pub const MAGIC: [u8; 2] = *b"BD";
 /// The only version.
 pub const VERSION: u8 = 1;
@@ -104,7 +104,7 @@ impl Flags {
 /// Why an object was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bof1Error {
-    /// Not `B3`.
+    /// Not `BD`.
     BadMagic,
     /// Not version 1.
     BadVersion(u8),

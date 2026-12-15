@@ -9,7 +9,7 @@
 pub mod committee;
 pub mod threshold;
 
-pub use committee::{padme_bucket_bytes, ACTIVATION, MIN_SEALED_BUCKET_BYTES};
+pub use committee::{padme_bucket_bytes, ACTIVATION};
 pub use threshold::TESTNET_PRIVATE_DEDUP_ENABLED;
 
 #[cfg(test)]

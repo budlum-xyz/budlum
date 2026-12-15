@@ -2956,7 +2956,6 @@ impl BudRegistry {
         }
     }
 
-    /// Forget one live object: its public-index row, its references and its
     /// Stand a custody-complete object as a candidate for its public
     /// digest. First-writer-wins is gone: a full row evicts its weakest
     /// candidate by the deterministic quality order - an unconfirmed
@@ -2990,6 +2989,7 @@ impl BudRegistry {
         }
     }
 
+    /// Forget one live object: its public-index row, its references and its
     /// shares. The replacement record, if any, is the caller's business.
     fn drop_object(&mut self, key: &ObjectKey, epoch: u64, kind: TombstoneKind) {
         self.retiring.remove(key);
