@@ -59,6 +59,9 @@ const CORPUS_DIRS: &[&str] = &[
 const CORPUS_EXT: &[&str] = &["rs", "toml", "yml", "md", "sh", "py", "json"];
 const EXEMPT_TOKENS: &[&str] = &["WIRING:", "Convenience:", "exposed for"];
 const LOOKBACK: usize = 14;
+/// Where a note must be the item's own doc line and name a file the tree
+/// holds: a header sentence above the first item settles nothing there.
+const STRICT_EXEMPT_PREFIX: &str = "src/bud/";
 const MAX_REPORTED: usize = 40;
 
 /// The name a line declares, if it declares one this gate cares about.
@@ -237,11 +240,38 @@ fn scan(root: &Path) -> Surface {
     surface
 }
 
+/// Whether `line` names a file that exists under `root`, backticks allowed.
+fn names_existing_file(root: &Path, line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | '(' | ')' | ';' | ':'))
+        .map(|w| w.trim_end_matches('.'))
+        .filter(|w| w.contains('/') && w.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty()))
+        .any(|w| root.join(w).is_file())
+}
+
+/// The note that starts at `lines[0]`: that doc line and the doc lines
+/// after it up to an empty doc line or the first line that is not a doc
+/// comment, so a sentence wrapped over two lines still names its file.
+fn note_paragraph(lines: &[String]) -> String {
+    let mut out = String::new();
+    for (k, line) in lines.iter().enumerate() {
+        let Some(body) = line.trim_start().strip_prefix("///") else {
+            break;
+        };
+        if k > 0 && body.trim().is_empty() {
+            break;
+        }
+        out.push_str(body);
+        out.push(' ');
+    }
+    out
+}
+
 /// The `path:name` keys of every candidate nothing outside its own declaration
 /// reaches, after the doc-comment exemption.
-fn dead_entries(surface: &Surface) -> BTreeSet<String> {
+fn dead_entries(surface: &Surface, root: &Path) -> BTreeSet<String> {
     let mut findings: BTreeSet<String> = BTreeSet::new();
     for (rel, body) in &surface.bodies {
+        let strict = rel.starts_with(STRICT_EXEMPT_PREFIX);
         let empty = BTreeMap::new();
         let own = surface.declarations.get(rel).unwrap_or(&empty);
         for (index, line) in body.iter().enumerate() {
@@ -254,9 +284,13 @@ fn dead_entries(surface: &Surface) -> BTreeSet<String> {
                 continue;
             }
             let start = index.saturating_sub(LOOKBACK);
-            let exempt = body[start..index]
-                .iter()
-                .any(|doc| EXEMPT_TOKENS.iter().any(|token| doc.contains(token)));
+            let exempt = (start..index).any(|at| {
+                let doc = &body[at];
+                EXEMPT_TOKENS.iter().any(|token| doc.contains(token))
+                    && (!strict
+                        || (doc.trim_start().starts_with("///")
+                            && names_existing_file(root, &note_paragraph(&body[at..index]))))
+            });
             if exempt {
                 continue;
             }
@@ -304,7 +338,7 @@ pub fn run(root: &Path) -> Result<String, String> {
              and a green run from here would mean nothing",
         ));
     }
-    let findings = dead_entries(&scan(root));
+    let findings = dead_entries(&scan(root), root);
     let baseline = read_baseline(root)?;
     let new: Vec<&String> = findings
         .iter()
@@ -461,9 +495,52 @@ pub fn self_test() -> Result<String, String> {
             "canary: a test-module caller was treated as a production call",
         ));
     }
+    // Under the storage layer a header sentence settles nothing, and an item
+    // note has to name a file the tree holds.
+    write_fixture(baseline.clone(), "")?;
+    write_fixture(dir.join("src/lib.rs"), "fn quiet() {}\n")?;
+    if std::fs::create_dir_all(dir.join("src/bud")).is_err() {
+        return Err(fail("canary: no scratch directory for the storage fixture"));
+    }
+    let strict_cases = [
+        (
+            "//! Convenience: exposed for every caller there is.\n\npub fn blanket_item() -> u8 {\n    1\n}\n",
+            false,
+            "canary: a module header note settled a dead function under src/bud",
+        ),
+        (
+            "/// Convenience: called from `src/bud/no_such_door.rs`.\npub fn ghost_door() -> u8 {\n    1\n}\n",
+            false,
+            "canary: a note naming a missing file settled a dead function under src/bud",
+        ),
+        (
+            "/// Convenience: called from `src/lib.rs`.\npub fn real_door() -> u8 {\n    1\n}\n",
+            true,
+            "canary: a note naming a file the tree holds was refused under src/bud",
+        ),
+        (
+            "/// Convenience: what the door returns, which\n/// `src/lib.rs` reads.\npub fn wrapped_door() -> u8 {\n    1\n}\n",
+            true,
+            "canary: a note wrapped onto a second doc line was refused under src/bud",
+        ),
+        (
+            "/// Convenience: exposed for callers.\n///\n/// See `src/lib.rs`.\npub fn detached_door() -> u8 {\n    1\n}\n",
+            false,
+            "canary: a file named in a later paragraph settled a dead function under src/bud",
+        ),
+    ];
+    for (body, passes, why) in strict_cases {
+        write_fixture(dir.join("src/bud/noted.rs"), body)?;
+        if run(&dir).is_ok() != passes {
+            return Err(fail(why));
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("src/bud/noted.rs"));
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(String::from(
         "dead-pub-api canary OK: growth fails, a stale baseline nags, a call site clears an \
-         entry, a doc token exempts at the declaration, and a test-only caller does not count.",
+         entry, a doc token exempts at the declaration, a test-only caller does not count, and \
+         under src/bud only a note whose own paragraph names a file the tree holds exempts.",
     ))
 }

@@ -54,31 +54,26 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Domain of a super-feature.
-pub const SKETCH_TAG: &[u8] = b"bud/sketch/v1";
+const SKETCH_TAG: &[u8] = b"bud/sketch/v1";
 /// Domain of a successor draw.
-pub const SUCCESSOR_TAG: &[u8] = b"bud/successor/v1";
+const SUCCESSOR_TAG: &[u8] = b"bud/successor/v1";
 /// A sketch's length: three 8-byte super-features.
-pub const SKETCH_LEN: usize = 24;
+const SKETCH_LEN: usize = 24;
 /// Feature functions per sketch.
-pub const FEATURES: usize = 12;
+const FEATURES: usize = 12;
 /// Features hashed into one super-feature.
-pub const FEATURES_PER_SUPER: usize = 4;
-/// The average chunk length the cut rule aims at.
-pub const CHUNK_AVG: usize = 16 * 1024;
+const FEATURES_PER_SUPER: usize = 4;
 /// No chunk is cut shorter than this, except the last.
-pub const CHUNK_MIN: usize = 4 * 1024;
+const CHUNK_MIN: usize = 4 * 1024;
 /// A chunk is cut at this length whatever the content.
 pub const CHUNK_MAX: usize = 64 * 1024;
 /// The most derivatives one base takes.
 pub const MAX_DEPENDENTS: usize = 1024;
-/// The time a retirement aims to finish in. Past it the task is put first;
-/// the base stays `Retiring`, since data others stand on is never deleted.
-pub const RETIRE_DEADLINE_SECS: u64 = 86_400;
 /// The most candidates `bud_storageFindBase` answers.
 pub const FIND_BASE_LIMIT: usize = 16;
 /// The segment slot a retirement's worker is ranked under, apart from every
 /// real segment's repair.
-pub const RETIRE_TASK_SLOT: u64 = u64::MAX;
+const RETIRE_TASK_SLOT: u64 = u64::MAX;
 
 /// A cut falls where the top 14 bits of the rolling hash are zero: once in
 /// 16 KiB on average.
@@ -125,7 +120,7 @@ pub struct Sketch(pub [u8; SKETCH_LEN]);
 impl Sketch {
     /// The three super-features.
     #[must_use]
-    pub fn super_features(&self) -> [[u8; 8]; 3] {
+    fn super_features(&self) -> [[u8; 8]; 3] {
         let mut out = [[0u8; 8]; 3];
         for (slot, chunk) in out.iter_mut().zip(self.0.chunks_exact(8)) {
             slot.copy_from_slice(chunk);

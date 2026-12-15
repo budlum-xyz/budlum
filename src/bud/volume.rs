@@ -40,10 +40,14 @@ const VOLUME_TAG: &[u8] = b"BDLM_BUD_VOLUME_V1";
 /// Testnet volume length: 4 MiB.
 pub const DEFAULT_VOLUME_BYTES: u64 = 4 * 1024 * 1024;
 /// A public volume with a freed slot is recoded within seven days.
+#[cfg(test)]
 const RECODE_DEADLINE_SECS: u64 = 7 * 24 * 60 * 60;
-/// The most members one volume may carry. The proof walk is bounded by it.
-pub const MAX_MEMBERS: usize = 1 << 16;
+test_visible! {
+    /// The most members one volume may carry. The proof walk is bounded by it.
+    const MAX_MEMBERS: usize = 1 << 16;
+}
 /// The longest Merkle path a proof may carry.
+#[cfg(test)]
 const MAX_PATH: usize = 32;
 
 /// One step of a member path: the sibling, or `None` where the node had no
@@ -86,6 +90,9 @@ impl Visibility {
 }
 
 /// One small object inside a volume.
+///
+/// Convenience: what `AggregationVolume::members` lists; volumes stay unwired by decision
+/// (`.quality/testnet-feature-matrix.toml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeMember {
     /// The content id of the member. Its kind must match the volume.
@@ -205,6 +212,9 @@ pub enum VolumeError {
 }
 
 /// A placed aggregation volume.
+///
+/// Convenience: volumes stay unwired by decision (`.quality/testnet-feature-matrix.toml` lists
+/// `small_object_volumes` closed); `tests/rehearsal/main.rs` packs one.
 #[derive(Debug, Clone)]
 pub struct AggregationVolume {
     visibility: Visibility,
@@ -290,6 +300,7 @@ impl AggregationVolume {
 
     /// The volume id.
     #[must_use]
+    #[cfg(test)]
     pub const fn volume_id(&self) -> [u8; 32] {
         self.volume_id
     }
@@ -317,66 +328,68 @@ impl AggregationVolume {
         self.push_owned(content_id, None, commitment, bytes, symbol_size)
     }
 
-    /// Join one object with its registry-verified owner. Public objects require
-    /// `None`; sealed objects require exactly the owner of this volume.
-    ///
-    /// # Errors
-    ///
-    /// [`VolumeError`] for a large object, a full volume, a repeated content
-    /// id, a visibility/owner mismatch or an offset that does not fit.
-    pub fn push_owned(
-        &mut self,
-        content_id: &ContentId,
-        owner: Option<Address>,
-        commitment: [u8; 32],
-        bytes: &[u8],
-        symbol_size: u32,
-    ) -> Result<VolumeMember, VolumeError> {
-        if bytes.is_empty() {
-            return Err(VolumeError::LengthMismatch { want: 1, got: 0 });
-        }
-        let len = bytes.len() as u64;
-        let symbol_size = u64::from(symbol_size);
-        if symbol_size == 0 || len >= symbol_size {
-            return Err(VolumeError::NotSmall { len, symbol_size });
-        }
-        if self.members.len() >= MAX_MEMBERS {
-            return Err(VolumeError::TooManyMembers {
-                count: self.members.len(),
-                max: MAX_MEMBERS,
-            });
-        }
-        if self.member(content_id).is_some() {
-            return Err(VolumeError::DuplicateMember);
-        }
-        let visible = match self.visibility {
-            Visibility::Public => content_id.kind == ContentIdKind::Public && owner.is_none(),
-            Visibility::Sealed(expected) => {
-                content_id.kind == ContentIdKind::Sealed && owner == Some(expected)
+    test_visible! {
+        /// Join one object with its registry-verified owner. Public objects require
+        /// `None`; sealed objects require exactly the owner of this volume.
+        ///
+        /// # Errors
+        ///
+        /// [`VolumeError`] for a large object, a full volume, a repeated content
+        /// id, a visibility/owner mismatch or an offset that does not fit.
+        fn push_owned(
+            &mut self,
+            content_id: &ContentId,
+            owner: Option<Address>,
+            commitment: [u8; 32],
+            bytes: &[u8],
+            symbol_size: u32,
+        ) -> Result<VolumeMember, VolumeError> {
+            if bytes.is_empty() {
+                return Err(VolumeError::LengthMismatch { want: 1, got: 0 });
             }
-        };
-        if !visible {
-            return Err(VolumeError::MixedVisibility);
-        }
-        let offset = self.len();
-        let end = offset.checked_add(len).ok_or(VolumeError::OffsetOverflow)?;
-        if end > self.capacity {
-            return Err(VolumeError::Capacity {
+            let len = bytes.len() as u64;
+            let symbol_size = u64::from(symbol_size);
+            if symbol_size == 0 || len >= symbol_size {
+                return Err(VolumeError::NotSmall { len, symbol_size });
+            }
+            if self.members.len() >= MAX_MEMBERS {
+                return Err(VolumeError::TooManyMembers {
+                    count: self.members.len(),
+                    max: MAX_MEMBERS,
+                });
+            }
+            if self.member(content_id).is_some() {
+                return Err(VolumeError::DuplicateMember);
+            }
+            let visible = match self.visibility {
+                Visibility::Public => content_id.kind == ContentIdKind::Public && owner.is_none(),
+                Visibility::Sealed(expected) => {
+                    content_id.kind == ContentIdKind::Sealed && owner == Some(expected)
+                }
+            };
+            if !visible {
+                return Err(VolumeError::MixedVisibility);
+            }
+            let offset = self.len();
+            let end = offset.checked_add(len).ok_or(VolumeError::OffsetOverflow)?;
+            if end > self.capacity {
+                return Err(VolumeError::Capacity {
+                    len,
+                    free: self.free(),
+                    capacity: self.capacity,
+                });
+            }
+            self.bytes.extend_from_slice(bytes);
+            let member = VolumeMember {
+                content_id: *content_id,
+                offset,
                 len,
-                free: self.free(),
-                capacity: self.capacity,
-            });
+                commitment,
+            };
+            self.members.push(member);
+            self.rehash();
+            Ok(member)
         }
-        self.bytes.extend_from_slice(bytes);
-        let member = VolumeMember {
-            content_id: *content_id,
-            offset,
-            len,
-            commitment,
-        };
-        self.members.push(member);
-        self.rehash();
-        Ok(member)
     }
 
     /// The Merkle path of one member, if it is a member.
@@ -384,7 +397,8 @@ impl AggregationVolume {
     /// WIRING: the reveal path hands this path to a viewer with the
     /// member, so the viewer checks the member against the root it holds.
     #[must_use]
-    pub fn member_proof(&self, content_id: &ContentId) -> Option<Vec<PathStep>> {
+    #[cfg(test)]
+    fn member_proof(&self, content_id: &ContentId) -> Option<Vec<PathStep>> {
         let index = self
             .members
             .iter()
@@ -436,7 +450,8 @@ impl AggregationVolume {
     /// WIRING: the maintenance pass calls this before it recodes a
     /// volume, and the delete door records the deadline beside it.
     #[must_use]
-    pub fn needs_recode(&self, now: u64) -> bool {
+    #[cfg(test)]
+    fn needs_recode(&self, now: u64) -> bool {
         self.freed
             .iter()
             .any(|f| !f.sealed && now.saturating_sub(f.at) >= RECODE_DEADLINE_SECS)
@@ -487,6 +502,9 @@ fn root_hash(root: &[u8; 32], count: u64) -> [u8; 32] {
 }
 
 /// The root of a member table. An empty table has its own root.
+///
+/// Convenience: the members root `tests/rehearsal/main.rs` checks; volumes stay unwired by
+/// decision (`.quality/testnet-feature-matrix.toml`).
 #[must_use]
 pub fn root_of(members: &[VolumeMember]) -> [u8; 32] {
     if members.is_empty() {
@@ -520,18 +538,20 @@ pub fn root_of(members: &[VolumeMember]) -> [u8; 32] {
     root_hash(level.first().unwrap_or(&[0u8; 32]), members.len() as u64)
 }
 
-/// The id of a volume with these bytes and this visibility.
-#[must_use]
-pub fn volume_id_of(visibility: &Visibility, bytes: &[u8]) -> [u8; 32] {
-    let (tag, owner) = visibility.tag();
-    hash_fields_bytes(&[
-        VOLUME_TAG,
-        &[0x03],
-        tag,
-        &owner,
-        &(bytes.len() as u64).to_le_bytes(),
-        bytes,
-    ])
+test_visible! {
+    /// The id of a volume with these bytes and this visibility.
+    #[must_use]
+    fn volume_id_of(visibility: &Visibility, bytes: &[u8]) -> [u8; 32] {
+        let (tag, owner) = visibility.tag();
+        hash_fields_bytes(&[
+            VOLUME_TAG,
+            &[0x03],
+            tag,
+            &owner,
+            &(bytes.len() as u64).to_le_bytes(),
+            bytes,
+        ])
+    }
 }
 
 /// The Merkle path of the member at `index`.
@@ -579,6 +599,7 @@ pub fn proof_for(members: &[VolumeMember], index: usize) -> Vec<PathStep> {
 
 /// Check a member path against a recorded root and member count.
 #[must_use]
+#[cfg(test)]
 pub fn verify_member(
     root: &[u8; 32],
     count: u64,

@@ -221,7 +221,8 @@ impl BudLimits {
     /// # Errors
     ///
     /// [`LimitError::QuotaOutOfRange`].
-    pub const fn admit_mobile_quota(&self, bytes: u64) -> Result<(), LimitError> {
+    #[cfg(test)]
+    const fn admit_mobile_quota(&self, bytes: u64) -> Result<(), LimitError> {
         if bytes < self.mobile_quota_min_bytes || bytes > self.mobile_quota_max_bytes {
             return Err(LimitError::QuotaOutOfRange { bytes });
         }

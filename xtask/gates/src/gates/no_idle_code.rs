@@ -126,6 +126,41 @@ const MAX_REPORTED: usize = 40;
 /// finding.
 const EXEMPT_TOKENS: &[&str] = &["WIRING:", "Convenience:", "exposed for"];
 
+/// The tree where an exemption has to earn its place: a module header note
+/// settles nothing here, and an item note counts only when it is the item's
+/// own doc line and names a file the tree holds. The storage layer once
+/// carried the same blanket sentence at the top of thirteen files, and every
+/// unwired item under it passed.
+const STRICT_EXEMPT_PREFIX: &str = "src/bud/";
+
+/// Whether `line` names a file that exists under `root`: a path-shaped word
+/// such as `src/bin/support/storage_qr.rs`, backticks allowed around it.
+fn names_existing_file(root: &Path, line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | '(' | ')' | ';' | ':'))
+        .map(|w| w.trim_end_matches('.'))
+        .filter(|w| w.contains('/') && w.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty()))
+        .any(|w| root.join(w).is_file())
+}
+
+/// The note that starts at `lines[0]`: that doc line and the doc lines
+/// after it up to an empty doc line or the first line that is not a doc
+/// comment. A sentence wrapped over two lines still names its file.
+fn note_paragraph(lines: &[&str]) -> String {
+    let mut out = String::new();
+    for (k, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let Some(body) = t.strip_prefix("///") else {
+            break;
+        };
+        if k > 0 && body.trim().is_empty() {
+            break;
+        }
+        out.push_str(body);
+        out.push(' ');
+    }
+    out
+}
+
 /// How far above a declaration an exemption note is read as belonging to it.
 /// Fourteen because that is what the audit used, and a reviewer has to read
 /// the sentence next to the item, not a paragraph pages away.
@@ -790,13 +825,14 @@ fn has_reasoned_token(line: &str) -> bool {
 /// found here are matched against the scan's own declaration names, so an
 /// approximation in this reader can only exempt an item the scan itself
 /// reported.
-fn exemptions_in(text: &str) -> Exempt {
+fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
+    let strict = rel.starts_with(STRICT_EXEMPT_PREFIX);
     let lines: Vec<&str> = text.lines().collect();
     let mut module = false;
     for line in &lines {
         let t = line.trim_start();
         if t.is_empty() || t.starts_with("//!") || t.starts_with("#![") {
-            if has_reasoned_token(t) {
+            if has_reasoned_token(t) && !strict {
                 module = true;
             }
             continue;
@@ -851,14 +887,19 @@ fn exemptions_in(text: &str) -> Exempt {
         let from = i.saturating_sub(EXEMPT_LOOKBACK);
         // The note belongs to the nearest declaration below it: another `pub`
         // line between the note and this item ends its reach.
-        let noted = lines[from..i]
-            .iter()
+        let noted = (from..i)
             .rev()
-            .take_while(|l| {
-                let lt = l.trim_start();
+            .take_while(|&j| {
+                let lt = lines[j].trim_start();
                 !(lt.starts_with("pub ") || lt.starts_with("pub("))
             })
-            .any(|l| has_reasoned_token(l));
+            .any(|j| {
+                let l = lines[j];
+                has_reasoned_token(l)
+                    && (!strict
+                        || (l.trim_start().starts_with("///")
+                            && names_existing_file(root, &note_paragraph(&lines[j..i]))))
+            });
         if noted {
             names.insert(ident);
         }
@@ -961,7 +1002,7 @@ fn scan(root: &Path) -> Scan {
         let prose_free = strip_comments_and_strings(&strip_cfg_test(&text));
         let s = strip_use_statements(&prose_free);
         imports.insert(rel.clone(), imports_in(&prose_free));
-        exemptions.insert(rel.clone(), exemptions_in(&text));
+        exemptions.insert(rel.clone(), exemptions_in(&text, &rel, root));
         scrubbed.insert(rel, s);
     }
 
@@ -1792,6 +1833,105 @@ fn wiring_exemption_canaries(clean: &Path, tmp: &Path) -> Result<(), String> {
         let _ = fs::remove_dir_all(tmp);
         return Err(String::from(
             "canary: a module header in one file exempted an item in another",
+        ));
+    }
+
+    // Under the storage layer a module header settles nothing.
+    if accepts_with(
+        clean,
+        tmp,
+        "strict_header",
+        &[(
+            "src/bud/blanket_note.rs",
+            "//! Convenience: exposed for every caller there is.\n\npub fn blanket_item() -> u32 { 4 }\n",
+        )],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: a module header note settled an item under src/bud",
+        ));
+    }
+
+    // There an item note has to name a file the tree holds.
+    if accepts_with(
+        clean,
+        tmp,
+        "strict_missing_file",
+        &[(
+            "src/bud/ghost_note.rs",
+            "/// Convenience: called from `src/bud/no_such_door.rs`.\npub fn ghost_door() -> u32 { 5 }\n",
+        )],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: an item note naming a missing file settled an item under src/bud",
+        ));
+    }
+    if accepts_with(
+        clean,
+        tmp,
+        "strict_no_file",
+        &[(
+            "src/bud/vague_note.rs",
+            "/// Convenience: exposed for RPC and wallet callers.\npub fn vague_door() -> u32 { 6 }\n",
+        )],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: an item note naming no file settled an item under src/bud",
+        ));
+    }
+    if !accepts_with(
+        clean,
+        tmp,
+        "strict_real_file",
+        &[
+            (
+                "src/bud/real_note.rs",
+                "/// Convenience: called from `src/bud/real_caller.rs`.\npub fn real_door() -> u32 { 7 }\n",
+            ),
+            ("src/bud/real_caller.rs", "fn calls_nothing_public() -> u32 { 8 }\n"),
+        ],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: an item note naming a file the tree holds was refused under src/bud",
+        ));
+    }
+    // A note wrapped over two doc lines names its file on the second one;
+    // a file named only after an empty doc line is another paragraph.
+    if !accepts_with(
+        clean,
+        tmp,
+        "strict_wrapped_note",
+        &[
+            (
+                "src/bud/wrapped_note.rs",
+                "/// Convenience: what the door returns, which\n/// `src/bud/wrapped_caller.rs` reads.\npub fn wrapped_door() -> u32 { 9 }\n",
+            ),
+            ("src/bud/wrapped_caller.rs", "fn reads_nothing_public() -> u32 { 10 }\n"),
+        ],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: an item note wrapped onto a second doc line was refused under src/bud",
+        ));
+    }
+    if accepts_with(
+        clean,
+        tmp,
+        "strict_detached_file",
+        &[
+            (
+                "src/bud/detached_note.rs",
+                "/// Convenience: exposed for callers.\n///\n/// See `src/bud/detached_caller.rs`.\npub fn detached_door() -> u32 { 11 }\n",
+            ),
+            ("src/bud/detached_caller.rs", "fn names_nothing_public() -> u32 { 12 }\n"),
+        ],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: a file named in a later paragraph settled an item note under src/bud",
         ));
     }
 

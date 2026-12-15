@@ -11,13 +11,17 @@
 //! holder checks every symbol against the segment root it can prove against
 //! the record ([`verify_renewal_symbol`]) and acknowledges.
 //!
-//! A random 1% of repairs are audited against the rebuilt segment
-//! ([`should_audit_repair_batch`], [`verify_repaired_symbol`]); a mismatch
-//! proves a bad repair and slashes 1% of the repairer's stake.
+//! A repaired symbol is checked against the rebuilt segment
+//! ([`verify_repaired_symbol`]); a mismatch proves a bad repair and slashes
+//! 1% of the repairer's stake.
 //!
 //! WIRING: library - verify_renewal_symbol: the check a new holder runs on a renewal symbol before it acknowledges; holders run it, the chain only records the acknowledgement.
 
-use super::custody::{prove_symbol_root_path, symbol_leaf, verify_symbol_root_path, PathStep};
+#[cfg(test)]
+use super::custody::verify_symbol_root_path;
+#[cfg(test)]
+use super::custody::{prove_symbol_root_path, symbol_leaf, PathStep};
+#[cfg(test)]
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::limits::Profile;
@@ -25,16 +29,13 @@ use super::registry::{Address, ObjectKey};
 use crate::core::hash::hash_fields_bytes;
 
 /// Domain tag for rendezvous repairer assignment and the repair-audit draw.
-pub const REPAIR_TAG: &[u8] = b"BDLM_BUD_REPAIR_V1";
+const REPAIR_TAG: &[u8] = b"BDLM_BUD_REPAIR_V1";
 
 /// Blocks an assigned repairer has before the duty hands over to the next.
 pub const REPAIR_HANDOVER_BLOCKS: u64 = 20;
 
-/// Per-epoch probability in parts per million that a repair batch is audited against source symbols (1%).
-pub const REPAIR_AUDIT_PPM: u32 = 10_000;
-
 /// Proven bad-repair slash in basis points of validator stake (1% = 100 bps).
-pub const BAD_REPAIR_SLASH_BPS: u64 = 100;
+const BAD_REPAIR_SLASH_BPS: u64 = 100;
 
 /// Errors building or checking a segment repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,7 @@ impl From<FountainError> for RepairError {
 /// What a repairer sends a new holder: the fresh symbols of its share, each
 /// with its path to the committed segment root.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct RenewalPackage {
     /// Segment index.
     pub segment: u64,
@@ -73,7 +75,7 @@ pub struct RenewalPackage {
 
 /// Deterministic rendezvous key for assigning a segment repair task.
 #[must_use]
-pub fn repair_task_key(object: &ObjectKey, segment: u64) -> [u8; 32] {
+fn repair_task_key(object: &ObjectKey, segment: u64) -> [u8; 32] {
     hash_fields_bytes(&[REPAIR_TAG, object, &segment.to_le_bytes()])
 }
 
@@ -108,6 +110,7 @@ pub fn assign_repairer(
 ///
 /// [`RepairError`] when the segment does not rebuild, the range is outside
 /// the space, or the rebuilt space does not match the committed root.
+#[cfg(test)]
 pub fn build_segment_repair<I>(
     segment: u64,
     segment_len: u64,
@@ -177,6 +180,7 @@ where
 /// Whether a symbol a new holder received is the committed symbol at its
 /// ESI: its path leads to `segment_root` over a space of `space` symbols.
 #[must_use]
+#[cfg(test)]
 pub fn verify_renewal_symbol(
     segment_root: &[u8; 32],
     space: u32,
@@ -192,19 +196,6 @@ pub fn verify_renewal_symbol(
             symbol_leaf(&symbol.data),
             path,
         )
-}
-
-/// Deterministic 1%-per-epoch draw deciding whether a repair batch is audited
-/// against reconstructed source symbols.
-#[must_use]
-pub fn should_audit_repair_batch(epoch_seed: &[u8; 32], object: &ObjectKey, segment: u64) -> bool {
-    let h = hash_fields_bytes(&[REPAIR_TAG, epoch_seed, object, &segment.to_le_bytes()]);
-    let mut b = [0u8; 4];
-    if let Some(prefix) = h.get(..4) {
-        b.copy_from_slice(prefix);
-    }
-    let roll = u32::from_le_bytes(b) % 1_000_000;
-    roll < REPAIR_AUDIT_PPM
 }
 
 /// Verify a claimed repaired symbol (`claimed`) by regenerating its exact ESI

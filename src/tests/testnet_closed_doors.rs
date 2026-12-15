@@ -62,7 +62,7 @@ fn live_stream_is_closed_on_testnet() {
     for needle in ["BroadcastDriver", "LiveGateway"] {
         assert_eq!(
             files_naming(&roots, needle),
-            vec!["src/bud/live_broadcast.rs", "src/bud/mod.rs"],
+            vec!["src/bud/live_broadcast.rs"],
             "{needle} is served somewhere"
         );
     }

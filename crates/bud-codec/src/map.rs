@@ -388,8 +388,8 @@ pub fn walk_map<R: Read, F: FnMut(&MapEntry)>(
                 }
                 let mut left = coded_len;
                 while left > 0 {
-                    let step = usize::try_from(left.min(COPY_CHUNK as u64))
-                        .map_err(|_| bad("literal"))?;
+                    let step =
+                        usize::try_from(left.min(COPY_CHUNK as u64)).map_err(|_| bad("literal"))?;
                     src.fill(skip.get_mut(..step).ok_or_else(|| bad("literal"))?)?;
                     left -= step as u64;
                 }
@@ -602,12 +602,7 @@ impl MapWriter {
     ///
     /// [`CodecError::Encode`] for a codec a literal may not carry, a length
     /// outside `1..=8 MiB` or coded bytes that do not decode to it.
-    fn literal_coded(
-        &mut self,
-        codec: CodecId,
-        coded: &[u8],
-        len: u64,
-    ) -> Result<(), CodecError> {
+    fn literal_coded(&mut self, codec: CodecId, coded: &[u8], len: u64) -> Result<(), CodecError> {
         if !literal_codec_allowed(codec)
             || len == 0
             || len > MAX_BLOCK_BYTES

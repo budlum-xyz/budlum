@@ -49,6 +49,9 @@ use serde_json::Value;
 /// This type is exposed for callers of `cut_share`, `grant`, `open_view_derived`, which name it in their signatures.
 ///
 /// Why a client step failed.
+///
+/// Convenience: the error of `prepare_upload_stream` and the other client steps, which
+/// `src/bin/support/storage_cli.rs` runs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
     /// Coding, checking or decoding failed.

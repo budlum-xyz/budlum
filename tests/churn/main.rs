@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload_two_path};
 use budlum_core::bud::placement::{Class as StorageClass, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
 use budlum_core::bud::repair::{assign_repairer, REPAIR_HANDOVER_BLOCKS};
@@ -356,8 +356,9 @@ fn custody_assignment_handover_after_the_ack_deadline() {
 
     let payload = b"bud custody handover test payload".repeat(16);
     let space = committed_symbols(&TEST_PROFILE, registry.params()).unwrap();
-    let upload =
-        prepare_public_upload(&payload, &TEST_PROFILE, &BudLimits::default(), space).unwrap();
+    let (upload, _) =
+        prepare_public_upload_two_path(&payload, &TEST_PROFILE, &BudLimits::default(), space)
+            .unwrap();
     let key = upload.record.commitment;
     registry
         .register_object(owner, upload.record, 10, 100)
@@ -397,7 +398,9 @@ fn custody_assignment_handover_after_the_ack_deadline() {
         handover_custody_assignments(&mut registry, placed + deadline),
         holders.len() - 1
     );
-    let shares = registry.shares_of(&key);
+    let shares: Vec<_> = (0..5u8)
+        .flat_map(|i| registry.holder_shares(&key, &[0xA1 + i; 32]))
+        .collect();
     assert!(shares
         .iter()
         .any(|s| s.share.validator == holders[0] && s.acked && s.renewal.is_none()));

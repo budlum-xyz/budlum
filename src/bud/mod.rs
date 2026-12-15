@@ -21,8 +21,8 @@
 //! | `repair` | Segment repair scheduling and Instant Duty Handover |
 //! | `pipeline` | Upload (content to record and symbols) and view (symbols to checked content) |
 //! | `fountain` | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
-//! | `live` | Live stream T-Expansion: time segments, the `prev_object` chain, the ratioless send order |
-//! | `live_broadcast` | Post-launch live gateway and bounded-subscriber RFC 6330 broadcast driver |
+//! | `live` | One-to-many live stream segments and their send order; built for tests only, as one-to-many streams are closed on this chain |
+//! | `live_broadcast` | Live gateway and bounded-subscriber broadcast driver; built for tests only, for the same reason |
 //! | `compression_context` | Shared dictionaries: a class dictionary trained from a public corpus, coded against with codec 12 |
 //! | `private_dedup` | Post-launch threshold-OPRF private cross-owner deduplication |
 //! | `upload` | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
@@ -34,6 +34,20 @@
 //! Object replacement keeps the canonical attested transaction encoding. The
 //! registry moves references at proposal, retains old shares until every new
 //! share is acknowledged, and then keeps the old commitment as a redirect.
+
+/// Define an item that is private to its module in a production build and
+/// public in the test build, for an item that production code reaches only
+/// from inside its own module while tests elsewhere in the crate inspect it.
+macro_rules! test_visible {
+    ($(#[$meta:meta])* $kw:ident $($rest:tt)*) => {
+        $(#[$meta])*
+        #[cfg(not(test))]
+        $kw $($rest)*
+        $(#[$meta])*
+        #[cfg(test)]
+        pub $kw $($rest)*
+    };
+}
 
 pub mod access_tiering;
 pub mod app_bundle;
@@ -60,6 +74,7 @@ pub mod key_release;
 pub mod keys;
 pub mod limits;
 pub mod lineage;
+#[cfg(test)]
 pub mod live;
 #[cfg(test)]
 pub mod live_broadcast;
@@ -93,111 +108,73 @@ pub mod visibility;
 pub mod volume;
 pub mod wallet_data;
 
-pub use access_tiering::{
-    AccessTier, AccessTierTracker, TierTransition, COLD_DWELL_FOR_ARCHIVE_SECS, COLD_MAX_ACCESSES,
-    COLD_WINDOW_SECS, HOT_MIN_ACCESSES, HOT_WINDOW_SECS,
-};
+pub use access_tiering::AccessTierTracker;
 pub use bof1::{Bof1Error, Flags, Header, Object};
-pub use content_gateway::{BudContentGateway, GatewaySymbolBundle};
+pub use content_gateway::BudContentGateway;
 pub use content_id::{ContentId, ContentIdKind, ContentKey};
 pub use content_ref::{ContentRef, ContentRefError};
 pub use custody::{prove_symbol_root_path, verify_symbol_root_path};
-pub use delete::{
-    check_same_owner_dependency, requires_rehydration_before_transfer, DeletionSet, GrantShredAuth,
-    ShredOutcome,
-};
+pub use delete::{check_same_owner_dependency, DeletionSet, GrantShredAuth, ShredOutcome};
 pub use fees::{
     custody_endowment_account, distribute_object_endowment_epoch, renewal_fee_epochs,
-    replace_object_refund, same_owner_sealed_dedup_fee, shared_public_reference_fee_epochs,
-    split_storage_fee, storage_fee_for_days, storage_fee_for_epochs, EpochCustodySettlement,
-    FeeError, FeeParams, FeeRecord, FeeSplit, ObjectEndowment, ShareRewardInput,
+    shared_public_reference_fee_epochs, split_storage_fee, storage_fee_for_epochs, FeeError,
+    FeeParams, FeeRecord, ObjectEndowment, ShareRewardInput,
 };
 pub use fountain::verify::{
-    verify_object_bytes, verify_object_segments, verify_proven, verify_segment, CandidateSegment,
-    ObjectCheckError,
+    verify_object_bytes, verify_object_segments, verify_segment, CandidateSegment, ObjectCheckError,
 };
 pub use fountain::{
     FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind, VerifiedSymbol,
 };
 pub use frame::{frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN};
 pub use grants::{
-    build_grant, capsule_commitment, check_capsule, compute_grant_tag, link_receive_key,
-    revoke_lock, BoardShare, Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
-    GRANT_ROW_BYTES,
+    build_grant, capsule_commitment, check_capsule, compute_grant_tag, revoke_lock, BoardShare,
+    Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
 };
 pub use keys::{
-    content_key_from_random, derive_grant_revoke_secret, derive_object_content_key,
-    open_key_package, seal_key_package, ClientSealedDedupIndex, KeyPkgBudError,
-    KEYPKG_PLAINTEXT_LEN,
+    derive_grant_revoke_secret, open_key_package, seal_key_package, KEYPKG_PLAINTEXT_LEN,
 };
 pub use limits::{BudLimits, OpticalProfile, Profile, ProfileId};
-pub use live::{
-    verify_chain, LiveActivation, LiveContext, LiveError, LiveFrame, LiveSegment, LiveStream,
-    RatiolessPlan, StreamEnd, ViewerTicket, ACTIVATION, LIVE_SEGMENT_MS, MAX_JOIN_LATENCY_MS,
-};
 pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk};
 pub use meter::{Meter, MeterError};
 pub use params::{BudParams, PlacementParams, BUD_GOVERNANCE_KEYS};
 pub use pipeline::{
-    decode_object, prepare_public_upload, prepare_public_upload_two_path, prepare_sealed_upload,
-    prepare_volume_upload, verify_object_symbols, verify_volume_symbols, view_public,
-    view_public_optical, view_sealed, view_volume_bytes, view_volume_member, ObjectRecord,
-    PipelineError, PreparedUpload, PreparedVolume, SmallObject, VolumeRecord,
+    decode_object, prepare_public_upload_two_path, prepare_sealed_upload, verify_object_symbols,
+    view_public, view_public_optical, view_sealed, ObjectRecord, PipelineError, PreparedUpload,
 };
 pub use placement::{
     fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory, Holder,
     PlacementError, Rule, SegmentPlacement, Share,
 };
-pub use qr::{
-    frame_to_matrix, frame_to_png, png_to_frame, render_optical_seconds, render_p1_optical_seconds,
-    BudQrError, OpticalSecond,
-};
+pub use qr::{png_to_frame, render_optical_seconds, BudQrError, OpticalSecond};
 pub use repair::{
-    assign_repairer, bad_repair_slash_amount, build_segment_repair, repair_task_key,
-    should_audit_repair_batch, verify_renewal_symbol, verify_repaired_symbol, RenewalPackage,
-    RepairError, BAD_REPAIR_SLASH_BPS, REPAIR_AUDIT_PPM, REPAIR_HANDOVER_BLOCKS,
+    assign_repairer, bad_repair_slash_amount, verify_repaired_symbol, RepairError,
+    REPAIR_HANDOVER_BLOCKS,
 };
-pub use replace::{
-    admit_object_replacement, select_codec_with_fast_probe, PendingReplacementBarrier,
-    ReplaceAttestation, ReplaceError, VerifiedCodecCandidate, FAST_PROBE_MIN_SAVINGS_BPS,
-    MIN_REPLACE_ATTESTATIONS,
-};
+pub use replace::{admit_object_replacement, ReplaceAttestation, ReplaceError};
 pub use rpc::{BudRpcService, BudRpcView, BUD_LOCAL_METHODS, BUD_RPC_METHODS};
 pub use seal::{
-    open_sealed_chunk, open_sealed_object, open_sealed_object_with_profile,
-    owner_consent_public_key, padme_padded_len, seal_object, seal_object_with_profile,
-    seal_proof_witness, sealed_chunk, sealed_chunk_count, sealed_content_id, sealed_key_commitment,
-    sealed_owner_commitment, sealed_plaintext_root, CipherProfile, ConsentProof, ObjectVisibility,
+    open_sealed_chunk, open_sealed_object, padme_padded_len, seal_object, ConsentProof,
     SealBudError, SealedObjectManifest, MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_CHUNK_LEN,
-    SEAL_MANIFEST_VERSION, SEAL_NONCE_PREFIX_LEN, SEAL_SALT_LEN,
+    SEAL_SALT_LEN,
 };
 pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 pub use symbol_protocol::{
-    build_symbol_range_response, build_symbol_range_response_with_path, verify_item,
-    verify_item_against_entry, verify_item_symbol, verify_symbol_range_response, BudSymbolStore,
-    CustodyPushMessage, LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError,
-    SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem, CUSTODY_PROTOCOL_ID,
-    MAX_CUSTODY_STREAMS_PER_PEER, MAX_STREAMS_PER_SHARE, MAX_SYMBOLS_PER_REQUEST,
-    MAX_SYMBOL_REQUESTS_PER_SEC, SYMBOLS_PROTOCOL_ID,
+    build_symbol_range_response_with_path, verify_item, verify_item_against_entry,
+    verify_symbol_range_response, BudSymbolStore, LinkMetering, SymbolPeerLimiter,
+    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
+    CUSTODY_PROTOCOL_ID, MAX_SYMBOLS_PER_REQUEST, SYMBOLS_PROTOCOL_ID,
 };
 pub use two_path::{
-    decode_logical_path, decode_optical_path, extract_object_from_frames,
     extract_object_from_optical_seconds, verify_upload_two_path_and_round_trip, TwoPathError,
-    VerifiedOpticalObject,
 };
-pub use upload::{
-    admit_testnet_flags, deterministic_pixel_sample_indices, max_two_segment_memory_bytes,
-    FinishedUploadSession, UploadError, UploadSessionManager, CLOSED_FLAG_BIT3,
-    FULL_PIXEL_VERIFY_CEILING_BYTES, MAX_CONCURRENT_SESSIONS_PER_IP, MAX_UPLOAD_SESSION_BYTES,
-    UPLOAD_PROTOCOL_ID,
-};
+pub use upload::{FinishedUploadSession, UploadError, UploadSessionManager};
 pub use video::{video_commitment, video_commitment_from_frames};
 pub use view::{
-    collect_symbols_full_then_mobile, fallback_decode_public, view_from_network,
-    MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, ViewBudError,
-    MIN_PAID_VIEW_FEE_ATOMS,
+    collect_symbols_full_then_mobile, fallback_decode_public, NetworkSymbolSource, PaidViewReceipt,
+    ViewBudError, MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{
-    proof_for, root_of, verify_member, volume_id_of, AggregationVolume, PathStep, Visibility,
-    VolumeError, VolumeMember, DEFAULT_VOLUME_BYTES, MAX_MEMBERS,
+    proof_for, root_of, AggregationVolume, PathStep, Visibility, VolumeError, VolumeMember,
+    DEFAULT_VOLUME_BYTES,
 };

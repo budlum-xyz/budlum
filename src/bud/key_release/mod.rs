@@ -39,21 +39,39 @@
 
 pub mod shamir;
 
+#[cfg(test)]
 use super::content_id::ContentKey;
-use super::grants::{BoardShare, Capsule, BOARD_WRAPPED_KEY_BYTES};
+use super::grants::Capsule;
+#[cfg(test)]
+use super::grants::{BoardShare, BOARD_WRAPPED_KEY_BYTES};
+#[cfg(test)]
 use super::keys::KEYPKG_PLAINTEXT_LEN;
-use super::registry::{Address, ObjectKey};
+use super::registry::Address;
+#[cfg(test)]
+use super::registry::ObjectKey;
 use crate::consensus::ldf::sig::Lane;
 use crate::core::hash::hash_fields_bytes;
-use crate::crypto::hpke::{HpkeEnvelope, HpkeKeyPair, HPKE_PUBLIC_KEY_LEN};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+#[cfg(test)]
+use crate::crypto::hpke::HpkeKeyPair;
+#[cfg(test)]
+use crate::crypto::hpke::{HpkeEnvelope, HPKE_PUBLIC_KEY_LEN};
+#[cfg(test)]
+use chacha20poly1305::aead::Aead;
+#[cfg(test)]
+use chacha20poly1305::aead::KeyInit;
+#[cfg(test)]
+use chacha20poly1305::aead::Payload;
+#[cfg(test)]
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use zeroize::Zeroize;
 
-/// Members one capsule names.
-pub const BOARD_MEMBERS: usize = 7;
+test_visible! {
+    /// Members one capsule names.
+    const BOARD_MEMBERS: usize = 7;
+}
 
 /// Members whose shares rebuild the mask.
 pub const BOARD_THRESHOLD: u8 = 5;
@@ -62,15 +80,18 @@ pub const BOARD_THRESHOLD: u8 = 5;
 pub const MAX_BOARD_CAPSULE_DAYS: u64 = 90;
 
 /// Domain of a member's rank for one capsule.
-pub const BOARD_RANK_TAG: &[u8] = b"bud/board-rank/v1";
+const BOARD_RANK_TAG: &[u8] = b"bud/board-rank/v1";
 /// Domain of the key that wraps a capsule's key package under its mask.
-pub const BOARD_WRAP_TAG: &[u8] = b"bud/board-wrap/v1";
+#[cfg(test)]
+const BOARD_WRAP_TAG: &[u8] = b"bud/board-wrap/v1";
 /// HPKE `info` of a share sealed to a member.
-pub const BOARD_SHARE_INFO: &[u8] = b"bud/board-share/v1";
+#[cfg(test)]
+const BOARD_SHARE_INFO: &[u8] = b"bud/board-share/v1";
 /// HPKE `info` of a share released to a requester.
-pub const BOARD_RELEASE_INFO: &[u8] = b"bud/board-release/v1";
+#[cfg(test)]
+const BOARD_RELEASE_INFO: &[u8] = b"bud/board-release/v1";
 /// Domain of a grant's fee escrow account.
-pub const BOARD_ESCROW_TAG: &[u8] = b"bud/board-escrow/v1";
+const BOARD_ESCROW_TAG: &[u8] = b"bud/board-escrow/v1";
 
 /// A seated board key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +193,7 @@ impl From<shamir::ShamirError> for KeyReleaseError {
 /// Seats a lane takes in one capsule: enough that the other lane alone
 /// stays below the threshold, few enough that this lane alone does too.
 #[must_use]
-pub fn lane_seats() -> (usize, usize) {
+fn lane_seats() -> (usize, usize) {
     let t = usize::from(BOARD_THRESHOLD);
     (BOARD_MEMBERS + 1 - t, t - 1)
 }
@@ -238,6 +259,7 @@ pub fn select_members(
     Ok(members)
 }
 
+#[cfg(test)]
 fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32]) -> ChaCha20Poly1305 {
     let mut key = hash_fields_bytes(&[BOARD_WRAP_TAG, mask, grant_tag]);
     let cipher = ChaCha20Poly1305::new(&key.into());
@@ -245,6 +267,7 @@ fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32]) -> ChaCha20Poly1305 {
     cipher
 }
 
+#[cfg(test)]
 fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEXT_LEN] {
     let mut pt = [0u8; KEYPKG_PLAINTEXT_LEN];
     pt.iter_mut()
@@ -267,6 +290,7 @@ fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEX
 /// [`KeyReleaseError::BadKey`] for a receive key that is not X-Wing,
 /// [`KeyReleaseError::WrongMembers`] for a member list that is not
 /// [`BOARD_MEMBERS`] ascending addresses.
+#[cfg(test)]
 pub fn seal_board_capsule(
     members: &[(Address, Vec<u8>)],
     grant_tag: &[u8; 32],
@@ -317,6 +341,7 @@ pub fn seal_board_capsule(
     })
 }
 
+#[cfg(test)]
 fn share_aad(grant_tag: &[u8; 32], member: &Address) -> Vec<u8> {
     let mut aad = Vec::with_capacity(64);
     aad.extend_from_slice(grant_tag);
@@ -353,6 +378,7 @@ pub fn check_board_capsule(capsule: &Capsule, selected: &[Address]) -> Result<()
 /// request; [`KeyReleaseError::Open`] when the capsule holds no share for
 /// `member` or it does not open; [`KeyReleaseError::BadKey`] for an
 /// ephemeral key that is not X-Wing.
+#[cfg(test)]
 pub fn release_share(
     capsule: &Capsule,
     (member, member_key): (&Address, &HpkeKeyPair),
@@ -398,6 +424,7 @@ pub fn release_share(
 ///
 /// [`KeyReleaseError::Open`] for fewer than the threshold of good shares, a
 /// share that does not open, or a wrapped key the mask does not open.
+#[cfg(test)]
 pub fn open_released(
     capsule: &Capsule,
     ephemeral: &HpkeKeyPair,

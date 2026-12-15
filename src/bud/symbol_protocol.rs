@@ -16,6 +16,7 @@
 use super::custody::{
     prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
 };
+#[cfg(test)]
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::Symbol;
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots, SymbolRoot, View};
@@ -30,17 +31,16 @@ pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/1";
 /// Maximum symbols a peer may request in one `/budlum/bud/symbols/1` message.
 pub const MAX_SYMBOLS_PER_REQUEST: u32 = 64;
 
-/// Maximum `/budlum/bud/symbols/1` requests permitted per peer per second.
-pub const MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16;
-
-/// Maximum concurrent `/budlum/bud/custody/1` streams per share.
-pub const MAX_STREAMS_PER_SHARE: u32 = 1;
+test_visible! {
+    /// Maximum `/budlum/bud/symbols/1` requests permitted per peer per second.
+    const MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16;
+}
 
 /// Maximum concurrent `/budlum/bud/custody/1` streams per peer.
-pub const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
+const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
 
 /// Maximum distinct peer identifiers tracked concurrently in [`SymbolPeerLimiter`].
-pub const MAX_TRACKED_SYMBOL_PEERS: usize = 4_096;
+const MAX_TRACKED_SYMBOL_PEERS: usize = 4_096;
 
 /// Network link metering classification for Mobile symbol serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +53,7 @@ pub enum LinkMetering {
 
 /// Mobile validator serving policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub struct MobileServePolicy {
     /// Optional user-configured daily cellular serving cap in bytes (`0` = Wi-Fi only).
     pub daily_cellular_cap_bytes: u64,
@@ -60,9 +61,11 @@ pub struct MobileServePolicy {
     pub served_cellular_today_bytes: u64,
 }
 
+#[cfg(test)]
 impl MobileServePolicy {
     /// Check and account `bytes_to_serve` on `link`. Unmetered Wi-Fi always
     /// passes; cellular passes only when `daily_cellular_cap_bytes` covers it.
+    #[cfg(test)]
     pub fn admit_serve(&mut self, link: LinkMetering, bytes_to_serve: u64) -> bool {
         match link {
             LinkMetering::Unmetered => true,
@@ -108,19 +111,6 @@ pub struct VerifiedSymbolItem {
 pub struct SymbolRangeResponse {
     /// Returned symbols and Merkle proofs.
     pub items: Vec<VerifiedSymbolItem>,
-}
-
-/// Push payload on `/budlum/bud/custody/1`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CustodyPushMessage {
-    /// Target object commitment.
-    pub object: ObjectKey,
-    /// Segment index.
-    pub segment: u64,
-    /// First ESI of the pushed share.
-    pub first_esi: u32,
-    /// Contiguous symbols of the share.
-    pub symbols: Vec<Symbol>,
 }
 
 /// Protocol limit or verification failure on `/budlum/bud/{symbols,custody}/1`.
@@ -218,6 +208,7 @@ impl SymbolPeerLimiter {
 /// # Errors
 ///
 /// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
+#[cfg(test)]
 pub fn build_symbol_range_response(
     req: &SymbolRangeRequest,
     placed_leaves: &[(u32, [u8; 32])],
@@ -417,6 +408,7 @@ pub fn verify_item(
 /// # Errors
 ///
 /// [`SymbolProtocolError::BadMerkleProof`] if any check fails.
+#[cfg(test)]
 pub fn verify_item_symbol(
     roots: &ObjectRoots,
     symbol_size: u16,

@@ -62,7 +62,7 @@ use crate::data_market::sale::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of bound NFT references tracked on a single B.U.D. object.
-pub const MAX_OBJECT_REFERENCES: usize = 4096;
+const MAX_OBJECT_REFERENCES: usize = 4096;
 /// Maximum concurrent unpruned paid-view receipts across the entire registry.
 const MAX_PAID_VIEWS: usize = 65_536;
 /// Maximum concurrent unpruned paid-view receipts tracked for one object.
@@ -75,13 +75,13 @@ const AUDIT_SEGMENT_TRIES: u64 = 8;
 const MAX_ESI: u64 = 1 << 24;
 
 /// The state-root tag. V2 commits every serialized field and exact index.
-pub const REGISTRY_TAG: &[u8] = b"BDLM_BUD_REGISTRY_V1";
+const REGISTRY_TAG: &[u8] = b"BDLM_BUD_REGISTRY_V1";
 
 /// The domain of the Key Release Board digest (`key_release_v1`).
 const KEY_RELEASE_TAG: &[u8] = b"bud/key-release-root/v1";
 
 /// Domain tag of the keyed tree the registry root is.
-pub const BUD_ROOT_TREE_DOMAIN: &[u8] = b"BDLM_BUD_ROOT_TREE_V1";
+const BUD_ROOT_TREE_DOMAIN: &[u8] = b"BDLM_BUD_ROOT_TREE_V1";
 
 fn object_leaf_key(key: &ObjectKey) -> Vec<u8> {
     let mut k = b"obj/".to_vec();
@@ -93,7 +93,7 @@ fn object_leaf_key(key: &ObjectKey) -> Vec<u8> {
 /// commitment, profile, codec, segments root and paid-through epoch. A light
 /// client recomputes it from the record it was handed.
 #[must_use]
-pub fn object_record_digest(
+fn object_record_digest(
     key: &ObjectKey,
     owner: &Address,
     record: &ObjectRecord,
@@ -326,6 +326,9 @@ fn object_leaf(key: &ObjectKey, o: &ObjectEntry) -> [u8; 32] {
 
 /// An object record proven against a `bud_root`
 /// ([`BudRegistry::prove_object`]).
+///
+/// Convenience: the type of the inclusion proofs in a `LineageEvidence`, which `src/bud/tx.rs`
+/// carries in `CompleteRetire`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BudObjectInclusion {
     pub key: ObjectKey,
@@ -407,6 +410,9 @@ pub struct Tombstone {
 }
 
 /// One priced layout of a storage plan.
+///
+/// Convenience: the type of a `StoragePlan` quote; `src/bud/rpc.rs` answers plan requests with
+/// `storage_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanQuote {
     /// The object bytes stored.
@@ -422,6 +428,8 @@ pub struct PlanQuote {
 }
 
 /// What [`BudRegistry::storage_plan`] answers.
+///
+/// Convenience: what `storage_plan` returns; `src/bud/rpc.rs` answers plan requests with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoragePlan {
     /// Stored on its own.
@@ -512,23 +520,25 @@ impl ObjectEntry {
     }
 }
 
-/// Where a wallet's catalog stands: the catalog tag, derived from the
-/// wallet's data root, to its owner and the latest catalog object. A new
-/// device holding only the seed derives the tag and reads the pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CatalogPointer {
-    /// The account that set the pointer first; only it moves the pointer.
-    pub owner: Address,
-    /// The latest catalog object, a sealed object the owner registered.
-    pub object: ObjectKey,
-    /// The epoch the pointer last moved.
-    pub epoch: u64,
+test_visible! {
+    /// Where a wallet's catalog stands: the catalog tag, derived from the
+    /// wallet's data root, to its owner and the latest catalog object. A new
+    /// device holding only the seed derives the tag and reads the pointer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct CatalogPointer {
+        /// The account that set the pointer first; only it moves the pointer.
+        pub owner: Address,
+        /// The latest catalog object, a sealed object the owner registered.
+        pub object: ObjectKey,
+        /// The epoch the pointer last moved.
+        pub epoch: u64,
+    }
 }
 
 /// On-chain record of a paid G8 fallback decode authorization.
 /// exposed for paid fallback-view ledger queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PaidViewRecord {
+struct PaidViewRecord {
     /// Payer who funded the view.
     pub payer: Address,
     /// Target public object commitment.
@@ -549,6 +559,8 @@ pub struct PaidViewRecord {
 /// carries the content: the references move at the proposal, the old shares
 /// stay until every new share is confirmed, and the old commitment redirects
 /// to the new one.
+///
+/// Convenience: what `replacement` returns; `src/execution/executor.rs` checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Replacement {
     /// The object that carries the content now.
@@ -583,6 +595,8 @@ pub struct Rebase {
 
 /// A base on its way out ([`super::reference`]): `Retiring` until every
 /// dependent stands on a successor, then deleted by `CompleteRetire`.
+///
+/// Convenience: what `retirement` returns; `src/bud/rpc.rs` serves it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Retirement {
     /// `OwnerDeleted` for a burn or a delete, `Takedown` for governance.
@@ -617,7 +631,7 @@ pub struct HandedOver {
 
 /// What removing an object, or its owner's last NFT on it, does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Removal {
+enum Removal {
     /// Nothing stands on it: it is deleted.
     Delete,
     /// Others stand on it: ownership passes to one of them at the draw.
@@ -651,6 +665,8 @@ pub struct LineageEvidence {
 
 /// An NFT a retirement moves from a dependent's old object to its new one:
 /// a succession for the successor's NFTs, a rebind for the rest.
+///
+/// Convenience: what `retire_moves` lists; `src/bud/rpc.rs` serves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetireMove {
     /// The NFT.
@@ -1384,7 +1400,8 @@ impl BudRegistry {
 
     /// Live object bytes: the sum of `object_len` over live objects.
     #[must_use]
-    pub const fn stored_object_bytes(&self) -> u128 {
+    #[cfg(test)]
+    const fn stored_object_bytes(&self) -> u128 {
         self.local.stored_object_bytes
     }
 
@@ -1395,15 +1412,17 @@ impl BudRegistry {
         directory_capacity(&self.directory, self.params.placement.max_full_holders)
     }
 
-    /// Object bytes the network still admits: the filled share of the
-    /// capacity minus the live object bytes, zero when full.
-    #[must_use]
-    pub fn capacity_left(&self) -> u64 {
-        let fillable = self
-            .capacity_bytes()
-            .saturating_mul(u128::from(self.params.placement.capacity_fill_ppm))
-            / 1_000_000;
-        u64::try_from(fillable.saturating_sub(self.local.stored_object_bytes)).unwrap_or(u64::MAX)
+    test_visible! {
+        /// Object bytes the network still admits: the filled share of the
+        /// capacity minus the live object bytes, zero when full.
+        #[must_use]
+        fn capacity_left(&self) -> u64 {
+            let fillable = self
+                .capacity_bytes()
+                .saturating_mul(u128::from(self.params.placement.capacity_fill_ppm))
+                / 1_000_000;
+            u64::try_from(fillable.saturating_sub(self.local.stored_object_bytes)).unwrap_or(u64::MAX)
+        }
     }
 
     /// The rules a public network adds at its storage door, checked before
@@ -1507,6 +1526,7 @@ impl BudRegistry {
 
     /// Whether `key` was taken down and waits for its dependents to go.
     #[must_use]
+    #[cfg(test)]
     pub fn is_retiring(&self, key: &ObjectKey) -> bool {
         self.retiring.contains(key)
     }
@@ -2282,30 +2302,32 @@ impl BudRegistry {
         })
     }
 
-    /// Every live share of `key` by segment, and the renewals still waiting
-    /// for their new holder: what an uploader or a repairer sends where.
-    #[must_use]
-    pub fn shares_of(&self, key: &ObjectKey) -> Vec<LiveShare> {
-        let Some(obj) = self.objects.get(key) else {
-            return Vec::new();
-        };
-        let Some(view) = self.view(obj) else {
-            return Vec::new();
-        };
-        let mut out: Vec<LiveShare> = (0..view.segments())
-            .flat_map(|segment| view.live_shares(segment))
-            .collect();
-        for (i, r) in obj.custody.renewals.iter().enumerate() {
-            if !r.acked {
-                out.push(LiveShare {
-                    segment: r.segment,
-                    share: r.share,
-                    renewal: Some(i),
-                    acked: false,
-                });
+    test_visible! {
+        /// Every live share of `key` by segment, and the renewals still waiting
+        /// for their new holder: what an uploader or a repairer sends where.
+        #[must_use]
+        fn shares_of(&self, key: &ObjectKey) -> Vec<LiveShare> {
+            let Some(obj) = self.objects.get(key) else {
+                return Vec::new();
+            };
+            let Some(view) = self.view(obj) else {
+                return Vec::new();
+            };
+            let mut out: Vec<LiveShare> = (0..view.segments())
+                .flat_map(|segment| view.live_shares(segment))
+                .collect();
+            for (i, r) in obj.custody.renewals.iter().enumerate() {
+                if !r.acked {
+                    out.push(LiveShare {
+                        segment: r.segment,
+                        share: r.share,
+                        renewal: Some(i),
+                        acked: false,
+                    });
+                }
             }
+            out
         }
-        out
     }
 
     /// The live shares `holder` keeps of `key`, and the renewals assigned to it.
@@ -2458,6 +2480,7 @@ impl BudRegistry {
 
     /// The catalog pointer of `tag`.
     #[must_use]
+    #[cfg(test)]
     pub fn catalog(&self, tag: &[u8; 32]) -> Option<&CatalogPointer> {
         self.catalogs.get(tag)
     }
@@ -2559,7 +2582,7 @@ impl BudRegistry {
 
     /// Verify that `receipt` corresponds to a live, unconsumed on-chain [`PaidViewRecord`].
     #[must_use]
-    pub fn verify_paid_view(&self, receipt: &PaidViewReceipt) -> bool {
+    fn verify_paid_view(&self, receipt: &PaidViewReceipt) -> bool {
         receipt.fee_paid_atoms >= MIN_PAID_VIEW_FEE_ATOMS
             && self.paid_views.get(&receipt.receipt_id).is_some_and(|rec| {
                 !rec.consumed
@@ -2596,7 +2619,8 @@ impl BudRegistry {
     /// re-registered before expiry.
     ///
     /// exposed for stateful single-use paid fallback-view redemption.
-    pub fn consume_paid_view_at(&mut self, receipt: &PaidViewReceipt, current_epoch: u64) -> bool {
+    #[cfg(test)]
+    fn consume_paid_view_at(&mut self, receipt: &PaidViewReceipt, current_epoch: u64) -> bool {
         if !self.verify_paid_view_at(receipt, current_epoch) {
             return false;
         }
@@ -2611,7 +2635,8 @@ impl BudRegistry {
     ///
     /// exposed for paid fallback-view ledger queries.
     #[must_use]
-    pub fn is_paid_view_consumed(&self, receipt_id: &[u8; 32]) -> bool {
+    #[cfg(test)]
+    fn is_paid_view_consumed(&self, receipt_id: &[u8; 32]) -> bool {
         self.paid_views
             .get(receipt_id)
             .is_some_and(|rec| rec.consumed)
@@ -2846,6 +2871,7 @@ impl BudRegistry {
 
     /// The reference count of an object (bound NFTs plus same-owner dependent objects).
     #[must_use]
+    #[cfg(test)]
     pub fn refcount(&self, key: &ObjectKey) -> u64 {
         let nft_refs = self
             .objects
@@ -3042,7 +3068,7 @@ impl BudRegistry {
     /// A sealed object and a `no_base` object have no one standing on them:
     /// a foreign NFT on a `no_base` object never stops its deletion.
     #[must_use]
-    pub fn standing(&self, key: &ObjectKey) -> BTreeSet<Address> {
+    fn standing(&self, key: &ObjectKey) -> BTreeSet<Address> {
         let mut out = BTreeSet::new();
         let Some(obj) = self.objects.get(key) else {
             return out;
@@ -3089,7 +3115,7 @@ impl BudRegistry {
     /// dependents stand on retires by rebase; a foreign NFT hands over
     /// under either rule.
     #[must_use]
-    pub fn removal(&self, key: &ObjectKey) -> Removal {
+    fn removal(&self, key: &ObjectKey) -> Removal {
         let standing = self.standing(key);
         let has_deps = self.has_dependents(key);
         match self.params.reference.retire_mode {
@@ -4200,7 +4226,7 @@ impl BudRegistry {
     /// carries future custody/renewal lifetime across finalized and pending
     /// `ReplaceObject` hops.
     #[must_use]
-    pub fn resolve_renewal_target(&self, key: &ObjectKey) -> Option<(ObjectKey, &ObjectEntry)> {
+    fn resolve_renewal_target(&self, key: &ObjectKey) -> Option<(ObjectKey, &ObjectEntry)> {
         let (live_key, _) = self.resolve_live_object(key)?;
         let target_key = self.pending_replacement_leaf(&live_key);
         self.objects.get(&target_key).map(|obj| (target_key, obj))
@@ -4248,25 +4274,6 @@ impl BudRegistry {
             self.bond_base_lifetime(&base, new_expires);
         }
         Ok(new_expires)
-    }
-
-    /// Admit and record a Mobile validator's declared custody quota under `limits`.
-    /// Convenience: exposed for Mobile validator quota updates and RPC admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryError::BadQuota`] when the declared custody quota violates `limits`.
-    pub fn set_mobile_custody_quota(
-        &mut self,
-        validator: Address,
-        quota_bytes: u64,
-        limits: &super::limits::BudLimits,
-    ) -> Result<(), RegistryError> {
-        limits
-            .admit_mobile_quota(quota_bytes)
-            .map_err(RegistryError::BadQuota)?;
-        self.validator_quotas.insert(validator, quota_bytes);
-        Ok(())
     }
 
     /// `ReplaceObject`: propose a second representation of the
@@ -4629,6 +4636,7 @@ impl BudRegistry {
     }
 
     /// Convenience: set `validator`'s declared custody quota in bytes.
+    #[cfg(test)]
     pub fn set_validator_quota(&mut self, validator: Address, quota_bytes: u64) {
         self.validator_quotas.insert(validator, quota_bytes);
     }
@@ -4865,7 +4873,7 @@ impl BudRegistry {
     /// an unacknowledged first-placement share of a holder that is not lost,
     /// or an unacknowledged renewal assigned to it.
     #[must_use]
-    pub fn ack_would_confirm(&self, key: &ObjectKey, holder: &Address) -> bool {
+    fn ack_would_confirm(&self, key: &ObjectKey, holder: &Address) -> bool {
         let Some(obj) = self.objects.get(key) else {
             return false;
         };
@@ -4999,25 +5007,28 @@ impl BudRegistry {
         }
     }
 
-    /// The segments of `key` with a renewal waiting for its new holder.
-    #[must_use]
-    pub fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
-        let Some(obj) = self.objects.get(key) else {
-            return Vec::new();
-        };
-        obj.custody
-            .renewals
-            .iter()
-            .filter(|r| !r.acked)
-            .map(|r| r.segment)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+    test_visible! {
+        /// The segments of `key` with a renewal waiting for its new holder.
+        #[must_use]
+        fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
+            let Some(obj) = self.objects.get(key) else {
+                return Vec::new();
+            };
+            obj.custody
+                .renewals
+                .iter()
+                .filter(|r| !r.acked)
+                .map(|r| r.segment)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        }
     }
 
     /// The renewals assigned to `holder` and not acknowledged yet, with
     /// their objects: what the holder waits to receive.
     #[must_use]
+    #[cfg(test)]
     pub fn renewals_for(&self, holder: &Address) -> Vec<(ObjectKey, Renewal)> {
         let mut out = Vec::new();
         for (key, obj) in &self.objects {
@@ -5211,12 +5222,6 @@ impl BudRegistry {
         );
     }
 
-    /// The handover that gave `key` its current owner, if one did.
-    #[must_use]
-    pub fn handed_over(&self, key: &ObjectKey) -> Option<HandedOver> {
-        self.handovers.get(key).copied()
-    }
-
     /// Draw the placement of every record whose seed epoch has come. While
     /// the directory has fewer Full custodians than the fault base needs the
     /// record waits.
@@ -5313,72 +5318,74 @@ impl BudRegistry {
             .unwrap_or(Class::Full)
     }
 
-    /// Draw this epoch's audits: at most one per (object, holder), for every
-    /// acknowledged holder that is not lost and has no audit open. The audit
-    /// names a segment the holder holds, a symbol of its share there and a
-    /// sub-block. Returns the number opened.
-    pub fn open_audits(&mut self, epoch: u64) -> usize {
-        let seed = self.epoch_seed;
-        let audit = self.params.audit_epochs();
-        let mut opened: Vec<(ObjectKey, Address, OpenAudit)> = Vec::new();
-        for (key, obj) in &self.objects {
-            let Some(view) = self.view(obj) else {
-                continue;
-            };
-            let segments = view.segments();
-            if segments == 0 {
-                continue;
-            }
-            let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
-            for (holder, (class, _)) in view.holder_symbols() {
-                if obj
-                    .custody
-                    .flags
-                    .get(&holder)
-                    .is_some_and(|f| matches!(f, HolderFlag::Lost { .. }))
-                    || obj.custody.audits.contains_key(&holder)
-                    || view.health(&holder) == ShareHealth::Pending
-                {
-                    continue;
-                }
-                let (ppm, window) = match class {
-                    Class::Full => (audit.full_ppm, audit.full_window),
-                    Class::Mobile => (audit.mobile_ppm, audit.mobile_window),
-                };
-                let Some(draw) = holder_draw(&seed, key, &holder, ppm) else {
+    test_visible! {
+        /// Draw this epoch's audits: at most one per (object, holder), for every
+        /// acknowledged holder that is not lost and has no audit open. The audit
+        /// names a segment the holder holds, a symbol of its share there and a
+        /// sub-block. Returns the number opened.
+        fn open_audits(&mut self, epoch: u64) -> usize {
+            let seed = self.epoch_seed;
+            let audit = self.params.audit_epochs();
+            let mut opened: Vec<(ObjectKey, Address, OpenAudit)> = Vec::new();
+            for (key, obj) in &self.objects {
+                let Some(view) = self.view(obj) else {
                     continue;
                 };
-                for t in 0..AUDIT_SEGMENT_TRIES.min(segments) {
-                    let segment = draw.segment_pick.wrapping_add(t) % segments;
-                    let Some(share) = view
-                        .live_shares(segment)
-                        .into_iter()
-                        .find(|s| s.share.validator == holder && s.acked)
-                    else {
+                let segments = view.segments();
+                if segments == 0 {
+                    continue;
+                }
+                let subs = sub_block_count(usize::from(obj.record.profile.symbol_size));
+                for (holder, (class, _)) in view.holder_symbols() {
+                    if obj
+                        .custody
+                        .flags
+                        .get(&holder)
+                        .is_some_and(|f| matches!(f, HolderFlag::Lost { .. }))
+                        || obj.custody.audits.contains_key(&holder)
+                        || view.health(&holder) == ShareHealth::Pending
+                    {
+                        continue;
+                    }
+                    let (ppm, window) = match class {
+                        Class::Full => (audit.full_ppm, audit.full_window),
+                        Class::Mobile => (audit.mobile_ppm, audit.mobile_window),
+                    };
+                    let Some(draw) = holder_draw(&seed, key, &holder, ppm) else {
                         continue;
                     };
-                    let Some(a) = view.share_ref(&share).and_then(|r| draw.audit(&r, subs)) else {
-                        continue;
-                    };
-                    opened.push((
-                        *key,
-                        holder,
-                        OpenAudit {
-                            audit: a,
-                            deadline: epoch.saturating_add(window),
-                        },
-                    ));
-                    break;
+                    for t in 0..AUDIT_SEGMENT_TRIES.min(segments) {
+                        let segment = draw.segment_pick.wrapping_add(t) % segments;
+                        let Some(share) = view
+                            .live_shares(segment)
+                            .into_iter()
+                            .find(|s| s.share.validator == holder && s.acked)
+                        else {
+                            continue;
+                        };
+                        let Some(a) = view.share_ref(&share).and_then(|r| draw.audit(&r, subs)) else {
+                            continue;
+                        };
+                        opened.push((
+                            *key,
+                            holder,
+                            OpenAudit {
+                                audit: a,
+                                deadline: epoch.saturating_add(window),
+                            },
+                        ));
+                        break;
+                    }
                 }
             }
-        }
-        let n = opened.len();
-        for (key, holder, a) in opened {
-            if let Some(obj) = self.objects.get_mut(&key) {
-                obj.custody.audits.insert(holder, a);
+            let n = opened.len();
+            for (key, holder, a) in opened {
+                if let Some(obj) = self.objects.get_mut(&key) {
+                    obj.custody.audits.insert(holder, a);
+                }
             }
+            n
         }
-        n
     }
 
     /// Every open `(object, audit, deadline_epoch)` of `holder`.
@@ -5520,7 +5527,7 @@ impl BudRegistry {
     /// and makes its holder `Suspect`. Only staying unseen for the loss time
     /// makes a holder lost ([`Self::begin_epoch`]). Returns the number of
     /// misses.
-    pub fn close_windows(&mut self, epoch: u64) -> usize {
+    fn close_windows(&mut self, epoch: u64) -> usize {
         // A holder that misses is unseen since its audit opened: it had
         // nothing to answer before that, and the loss time counts from
         // there, not from the end of the answer window.
@@ -5992,22 +5999,18 @@ impl BudRegistry {
         }
     }
 
-    /// Convenience: record a validator's observed presence ratio in parts per
-    /// million (`0..=1_000_000`) for subsequent Custody Endowment ticks.
-    pub fn set_validator_presence_ppm(&mut self, validator: Address, ppm: u32) {
-        self.presence_ppm
-            .insert(validator, ppm.min(PRESENCE_PPM_SCALE));
-    }
-
-    /// Convenience: read cumulative Custody Endowment rewards earned by `validator`.
-    #[must_use]
-    pub fn validator_custody_credit(&self, validator: &Address) -> u64 {
-        self.custody_credits.get(validator).copied().unwrap_or(0)
+    test_visible! {
+        /// Convenience: read cumulative Custody Endowment rewards earned by `validator`.
+        #[must_use]
+        fn validator_custody_credit(&self, validator: &Address) -> u64 {
+            self.custody_credits.get(validator).copied().unwrap_or(0)
+        }
     }
 
     /// Convenience: read cumulative Custody Endowment amounts forfeited to the
     /// Network Security Pool by missed audits, declined shares, or early burns.
     #[must_use]
+    #[cfg(test)]
     pub const fn forfeited_security_pool_total(&self) -> u64 {
         self.forfeited_pool_total
     }
@@ -6016,6 +6019,7 @@ impl BudRegistry {
     /// holds marks it `Suspect` from then on (an existing flag keeps its
     /// start). Loss still waits for the class loss time. Returns how many
     /// objects changed.
+    #[cfg(test)]
     pub fn mark_unseen(&mut self, holder: &Address, epoch: u64) -> usize {
         let keys: Vec<ObjectKey> = self
             .objects
@@ -6569,6 +6573,7 @@ impl BudRegistry {
     /// An object record proven against the registry root, for a light
     /// client that holds a finalized global header's `bud_root`.
     #[must_use]
+    #[cfg(test)]
     pub fn prove_object(&self, key: &ObjectKey) -> Option<BudObjectInclusion> {
         let o = self.objects.get(key)?;
         let proof = self.root_tree().prove(&object_leaf_key(key))?;

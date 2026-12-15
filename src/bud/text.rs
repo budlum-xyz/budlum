@@ -27,6 +27,7 @@ impl Object {
     /// # Errors
     ///
     /// Returns [`Bof1Error`] if the header profile cannot segment the object.
+    #[cfg(test)]
     pub fn encode_text(&self) -> Result<String, Bof1Error> {
         use std::fmt::Write as _;
         let profile = self
@@ -106,7 +107,8 @@ impl Object {
     ///
     /// Returns [`Bof1Error`] on syntax, bounds, header, root or commitment
     /// mismatch, or a text that is not canonical.
-    pub fn decode_text(text: &str, meter: &mut Meter) -> Result<Self, Bof1Error> {
+    #[cfg(test)]
+    fn decode_text(text: &str, meter: &mut Meter) -> Result<Self, Bof1Error> {
         if text.is_empty() || !text.ends_with('\n') {
             return Err(Bof1Error::TextFormat("missing trailing newline"));
         }
@@ -648,9 +650,11 @@ pub fn read_text_stream<R: BufRead>(
 
 /// One segment of a text, as its line names it: index, symbol count, root
 /// and where its bytes start.
+#[cfg(test)]
 type TextSegment = (u64, u64, [u8; 32], usize);
 
 /// Close the open segment of a text: its symbol count and root must hold.
+#[cfg(test)]
 fn close_segment(
     segment: &mut Option<TextSegment>,
     taken: u64,

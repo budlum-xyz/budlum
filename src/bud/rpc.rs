@@ -86,7 +86,7 @@ pub const BUD_LOCAL_METHODS: &[&str] = &["bud_storageFetchBundle", "bud_storageA
 
 /// The most lines one `bud_storageGetText` answer carries.
 /// WIRING: exposed for a client paging through a long text.
-pub const MAX_TEXT_LINES: u64 = 10_000;
+const MAX_TEXT_LINES: u64 = 10_000;
 
 /// What a request is answered against.
 #[derive(Clone, Copy)]

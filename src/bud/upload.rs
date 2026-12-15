@@ -20,11 +20,8 @@ use crate::core::hash::hash_fields_bytes;
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
-/// libp2p streaming upload protocol identifier.
-pub const UPLOAD_PROTOCOL_ID: &str = "/budlum/bud/upload/1";
-
 /// Maximum content bytes per upload session (16 GiB).
-pub const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// The gateway session holds its whole input in memory, so it takes small
 /// objects only and refuses larger ones rather than accepting the 16 GiB
@@ -35,16 +32,17 @@ pub const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
-pub const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
+const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
 
 /// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB).
-pub const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
+const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Minimum pixel-verified frames per segment above 64 MiB.
-pub const LARGE_OBJECT_MIN_SAMPLE_PER_SEGMENT: usize = 32;
+const LARGE_OBJECT_MIN_SAMPLE_PER_SEGMENT: usize = 32;
 
 /// Closed BOF-1 flag bit 3 refused on testnet (`bud_closed_features_refuse`, T41).
-pub const CLOSED_FLAG_BIT3: u8 = 0x08;
+#[cfg(test)]
+const CLOSED_FLAG_BIT3: u8 = 0x08;
 
 /// Errors refused by [`UploadSessionManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,23 +117,25 @@ impl From<BudQrError> for UploadError {
     }
 }
 
-/// Whether raw BOF-1 flag byte `raw_flags` is admitted on testnet.
-///
-/// `SEALED` bit0, `LIVE` bit1 (a live segment) and `HAS_BASE` bit2 are
-/// admitted. `HAS_CONTEXT` bit3 (a shared dictionary is a base, codec 12)
-/// and unknown high bits are refused.
-///
-/// # Errors
-///
-/// [`UploadError::ClosedFeatureFlag`] when `raw_flags` carries a closed or
-/// unknown bit.
-pub fn admit_testnet_flags(raw_flags: u8) -> Result<Flags, UploadError> {
-    let flags =
-        Flags::from_byte(raw_flags).map_err(|_| UploadError::ClosedFeatureFlag(raw_flags))?;
-    if flags.has(Flags::HAS_CONTEXT) {
-        return Err(UploadError::ClosedFeatureFlag(raw_flags));
+test_visible! {
+    /// Whether raw BOF-1 flag byte `raw_flags` is admitted on testnet.
+    ///
+    /// `SEALED` bit0, `LIVE` bit1 (a live segment) and `HAS_BASE` bit2 are
+    /// admitted. `HAS_CONTEXT` bit3 (a shared dictionary is a base, codec 12)
+    /// and unknown high bits are refused.
+    ///
+    /// # Errors
+    ///
+    /// [`UploadError::ClosedFeatureFlag`] when `raw_flags` carries a closed or
+    /// unknown bit.
+    fn admit_testnet_flags(raw_flags: u8) -> Result<Flags, UploadError> {
+        let flags =
+            Flags::from_byte(raw_flags).map_err(|_| UploadError::ClosedFeatureFlag(raw_flags))?;
+        if flags.has(Flags::HAS_CONTEXT) {
+            return Err(UploadError::ClosedFeatureFlag(raw_flags));
+        }
+        Ok(flags)
     }
-    Ok(flags)
 }
 
 /// Deterministically choose which frame indices of a segment must undergo pixel
@@ -144,7 +144,7 @@ pub fn admit_testnet_flags(raw_flags: u8) -> Result<Flags, UploadError> {
 /// - `payload_len > 64 MiB`: at least `32` frames per segment AND at least `1%`
 ///   of `frame_count`, derived deterministically from `(commitment, segment)`.
 #[must_use]
-pub fn deterministic_pixel_sample_indices(
+fn deterministic_pixel_sample_indices(
     payload_len: u64,
     commitment: &ObjectKey,
     segment: u64,
@@ -690,7 +690,8 @@ impl UploadSessionManager {
 
 /// Target ceiling for a future two-segment streaming pipeline (not this eager upload path).
 #[must_use]
-pub const fn max_two_segment_memory_bytes(profile: &Profile) -> u64 {
+#[cfg(test)]
+const fn max_two_segment_memory_bytes(profile: &Profile) -> u64 {
     profile.segment_bytes().saturating_mul(2)
 }
 

@@ -28,7 +28,11 @@ use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
 use super::segment::{commit_object, Segmentation};
-use super::volume::{self, AggregationVolume, Visibility, VolumeError, VolumeMember};
+#[cfg(test)]
+use super::volume;
+use super::volume::VolumeError;
+#[cfg(test)]
+use super::volume::{AggregationVolume, Visibility, VolumeMember};
 
 /// What the chain records for one object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -56,7 +60,8 @@ pub struct ObjectRecord {
 
 /// One object small enough to share a placed segment with other objects.
 #[derive(Debug, Clone)]
-pub struct SmallObject {
+#[cfg(test)]
+struct SmallObject {
     /// Registry-verified owner: `None` for public content, `Some(owner)` for
     /// sealed content. The aggregation volume checks this isolation boundary.
     pub owner: Option<super::registry::Address>,
@@ -71,7 +76,8 @@ pub struct SmallObject {
 
 /// What the chain records for one aggregation volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VolumeRecord {
+#[cfg(test)]
+struct VolumeRecord {
     /// The id of the volume bytes.
     pub volume_id: [u8; 32],
     /// The member root.
@@ -92,7 +98,8 @@ pub struct VolumeRecord {
 
 /// A volume ready for placement: the record, its symbols and the volume.
 #[derive(Debug, Clone)]
-pub struct PreparedVolume {
+#[cfg(test)]
+struct PreparedVolume {
     /// The record.
     pub record: VolumeRecord,
     /// Symbols of the volume, in ESI order.
@@ -229,6 +236,7 @@ impl From<Bof1Error> for PipelineError {
 ///
 /// [`PipelineError`] for a refused length, a too-small placement or a coding
 /// error.
+#[cfg(test)]
 pub fn prepare_public_upload(
     content: &[u8],
     profile: &Profile,
@@ -249,7 +257,7 @@ pub fn prepare_public_upload(
     )
 }
 
-/// [`prepare_public_upload`] with the codec already selected: selection
+/// Prepare public content with the codec already selected: selection
 /// runs once per upload, however many paths check the object.
 fn prepare_public_upload_selected(
     content: &[u8],
@@ -469,7 +477,8 @@ pub fn prepare_sealed_map(
 ///
 /// WIRING: the upload session calls this for a batch of sub-symbol
 /// objects once the `bud` door replaces the legacy storage path.
-pub fn prepare_volume_upload(
+#[cfg(test)]
+fn prepare_volume_upload(
     objects: &[SmallObject],
     visibility: Visibility,
     profile: &Profile,
@@ -810,7 +819,8 @@ fn derived_content_at(
 /// [`PipelineError::TooManySymbols`] for an overstated record, and
 /// [`PipelineError::Unverified`] when the candidates do not recover the
 /// volume the record commits to.
-pub fn verify_volume_symbols<I>(
+#[cfg(test)]
+fn verify_volume_symbols<I>(
     record: &VolumeRecord,
     symbols: I,
 ) -> Result<Vec<VerifiedSymbol>, PipelineError>
@@ -858,7 +868,8 @@ where
 ///
 /// WIRING: the reveal session calls this when the viewer has collected
 /// the symbols of a volume.
-pub fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
+#[cfg(test)]
+fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
@@ -952,7 +963,8 @@ where
 ///
 /// WIRING: the reveal session calls this for the one member the viewer
 /// asked for.
-pub fn view_volume_member<I>(
+#[cfg(test)]
+fn view_volume_member<I>(
     record: &VolumeRecord,
     symbols: I,
     content_id: &ContentId,
@@ -993,6 +1005,7 @@ where
 /// The member table must tile the volume bytes, match the volume visibility,
 /// name each content id once and hold only non-empty members smaller than a
 /// symbol. A slot freed by a deletion is zeroed, so a hole is all zero bytes.
+#[cfg(test)]
 fn check_volume_layout(
     visibility: &Visibility,
     symbol_size: u64,
@@ -1127,6 +1140,7 @@ pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
 /// # Errors
 ///
 /// [`PipelineError`] for a refused length, sealing failure, or coding error.
+#[cfg(test)]
 pub fn prepare_sealed_upload_csprng(
     content: &[u8],
     content_key: &super::content_id::ContentKey,

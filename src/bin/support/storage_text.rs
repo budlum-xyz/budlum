@@ -382,6 +382,21 @@ mod tests {
     use budlum_core::bud::segment::commit_object;
 
     /// A public object with the raw codec, built the way the chain checks it.
+    /// The canonical text of `object`, through the streaming writer.
+    fn text_of(object: &Object) -> Vec<u8> {
+        let bytes = object.encode().unwrap();
+        let mut out = Vec::new();
+        write_text_stream(&mut bytes.as_slice(), bytes.len() as u64, &mut out).unwrap();
+        out
+    }
+
+    /// The object a canonical text names, through the streaming reader.
+    fn object_of_text(text: &[u8]) -> Object {
+        let mut bytes = Vec::new();
+        read_text_stream(text, &mut bytes, &mut text_meter()).unwrap();
+        Object::decode(&bytes, &mut text_meter()).unwrap()
+    }
+
     fn raw_object(content: &[u8]) -> Object {
         Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, content.to_vec(), content)
             .expect("raw content")
@@ -455,12 +470,10 @@ mod tests {
         let object = raw_object(&text);
         let (_, path) = put_text(&dir, &object);
         let written = std::fs::read(&path).unwrap();
-        // The bytes are the whole encoder's, with no line end added after
-        // the last line, and the whole decoder reads them back.
-        assert_eq!(written, object.encode_text().unwrap().into_bytes());
-        let back =
-            Object::decode_text(std::str::from_utf8(&written).unwrap(), &mut text_meter()).unwrap();
-        assert_eq!(back, object);
+        // The bytes are the canonical text, with no line end added after
+        // the last line, and the reader takes them back to the object.
+        assert_eq!(written, text_of(&object));
+        assert_eq!(object_of_text(&written), object);
         assert!(is_text(&path));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -549,7 +562,7 @@ mod tests {
         let dir = temp_dir("one-base");
         let base = content(8, 300_000);
         let map = map_of(&dir, &[base]);
-        let text = map.encode_text().unwrap();
+        let text = text_of(&map);
         assert!(text.len() <= 1024, "{} bytes", text.len());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -603,7 +616,7 @@ mod tests {
             len: 1024 * (16u64 << 30),
         };
         let map = Object::public_map(plan.payload, id).unwrap();
-        let text = map.encode_text().unwrap();
+        let text = text_of(&map);
         assert!(text.len() <= 64 << 10, "{} bytes", text.len());
     }
 }

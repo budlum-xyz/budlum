@@ -23,19 +23,24 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use super::bof1::CodecId;
 use super::content_id::{ContentId, ContentIdKind};
 
 /// Codec id 12: zstd against a shared dictionary named as the base.
-pub const CODEC_LZ_CONTEXT: CodecId = bud_codec::codecs::SHARED_DICTIONARY;
+#[cfg(test)]
+const CODEC_LZ_CONTEXT: CodecId = bud_codec::codecs::SHARED_DICTIONARY;
 
 /// Domain tag committing a [`ContextManifest`].
-pub const CONTEXT_MANIFEST_TAG: &[u8] = b"BDLM_BUD_CONTEXT_MANIFEST_V2";
+const CONTEXT_MANIFEST_TAG: &[u8] = b"BDLM_BUD_CONTEXT_MANIFEST_V2";
 
 /// The largest dictionary a corpus trains: the most codec 12 codes against.
-pub const MAX_CONTEXT_DICTIONARY_BYTES: usize = bud_codec::codecs::SHARED_DICTIONARY_MAX_BYTES;
+const MAX_CONTEXT_DICTIONARY_BYTES: usize = bud_codec::codecs::SHARED_DICTIONARY_MAX_BYTES;
 
 /// Why a shared-dictionary operation failed.
+///
+/// Convenience: the error of `register_corpus_candidate` and `rotate_context`, which
+/// `src/bin/support/storage_cli.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextError {
     /// Sealed content never enters a corpus.
@@ -51,6 +56,9 @@ pub enum ContextError {
 }
 
 /// One public corpus object a class dictionary is trained from.
+///
+/// Convenience: the value of the public `corpus` map, which `register_corpus_candidate` fills
+/// from `src/bin/support/storage_cli.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorpusEntry {
     /// Public content id of the object.
@@ -65,6 +73,9 @@ pub struct CorpusEntry {
 
 /// One generation of a class dictionary: the corpus it was trained from and
 /// the trained bytes, which are published as a public object.
+///
+/// Convenience: what `rotate_context` returns; `src/bin/support/storage_cli.rs` rotates class
+/// dictionaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextManifest {
     /// Generation, from 1.

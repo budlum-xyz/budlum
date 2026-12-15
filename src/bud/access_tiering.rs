@@ -13,21 +13,24 @@ use std::collections::BTreeMap;
 use super::registry::ObjectKey;
 
 /// Seconds in 7 days (hot window: `>= 5` accesses in 7 days).
-pub const HOT_WINDOW_SECS: u64 = 7 * 86_400;
+const HOT_WINDOW_SECS: u64 = 7 * 86_400;
 
 /// Minimum accesses inside [`HOT_WINDOW_SECS`] to classify an object as [`AccessTier::Hot`].
-pub const HOT_MIN_ACCESSES: usize = 5;
+const HOT_MIN_ACCESSES: usize = 5;
 
 /// Seconds in 90 days (cold window: `<= 1` access in 90 days).
-pub const COLD_WINDOW_SECS: u64 = 90 * 86_400;
+const COLD_WINDOW_SECS: u64 = 90 * 86_400;
 
 /// Maximum accesses inside [`COLD_WINDOW_SECS`] to classify an object as [`AccessTier::Cold`].
-pub const COLD_MAX_ACCESSES: usize = 1;
+const COLD_MAX_ACCESSES: usize = 1;
 
 /// Additional seconds (`30` days) an object must remain [`AccessTier::Cold`] before archival eligibility.
-pub const COLD_DWELL_FOR_ARCHIVE_SECS: u64 = 30 * 86_400;
+const COLD_DWELL_FOR_ARCHIVE_SECS: u64 = 30 * 86_400;
 
 /// Observed access temperature tier.
+///
+/// Convenience: the tier `record_access` answers; `src/bud/rpc.rs` records every read through
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccessTier {
     Hot,
@@ -37,7 +40,7 @@ pub enum AccessTier {
 
 /// Logged tier transition observation (`TierTransition`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierTransition {
+struct TierTransition {
     pub object: ObjectKey,
     pub from: AccessTier,
     pub to: AccessTier,
@@ -70,14 +73,15 @@ impl AccessTierTracker {
     /// does not: a conversion is an object replacement, and replacement is
     /// closed on testnet. The tracker only observes.
     #[must_use]
-    pub const fn testnet_converts_objects() -> bool {
+    #[cfg(test)]
+    const fn testnet_converts_objects() -> bool {
         false
     }
 
     /// Track a newly observed object (`is_sealed` prevents validator-side tier conversion
     /// and latches monotonically so a sealed object is never downgraded to public).
     /// Convenience: exposed for upload and registration telemetry.
-    pub fn track_object(&mut self, object: ObjectKey, is_sealed: bool) {
+    fn track_object(&mut self, object: ObjectKey, is_sealed: bool) {
         if let Some(existing) = self.objects.get_mut(&object) {
             existing.is_sealed |= is_sealed;
             return;
@@ -122,7 +126,7 @@ impl AccessTierTracker {
     /// Evaluate the current [`AccessTier`] of `object` at `now_secs` and append a
     /// [`TierTransition`] if its tier changed.
     /// Convenience: exposed for periodic tier observation sweeps.
-    pub fn evaluate_tier(&mut self, object: ObjectKey, now_secs: u64) -> AccessTier {
+    fn evaluate_tier(&mut self, object: ObjectKey, now_secs: u64) -> AccessTier {
         let Some(entry) = self.objects.get_mut(&object) else {
             return AccessTier::Normal;
         };
@@ -180,7 +184,8 @@ impl AccessTierTracker {
     /// Recorded [`TierTransition`] observations.
     /// Convenience: exposed for RPC diagnostics and tests.
     #[must_use]
-    pub fn transitions(&self) -> &[TierTransition] {
+    #[cfg(test)]
+    fn transitions(&self) -> &[TierTransition] {
         &self.transitions
     }
 
@@ -192,7 +197,8 @@ impl AccessTierTracker {
     /// selects sealed objects (`is_sealed == true`).
     /// Convenience: exposed for expansion-tier archival re-encoding sweeps.
     #[must_use]
-    pub fn expansion_archival_candidates(
+    #[cfg(test)]
+    fn expansion_archival_candidates(
         &self,
         now_secs: u64,
         expansion_enabled: bool,

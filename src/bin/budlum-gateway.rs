@@ -2771,7 +2771,7 @@ mod tests {
         use budlum_core::bud::client::{cut_share, Share};
         use budlum_core::bud::content_ref::ContentRef;
         use budlum_core::bud::pipeline::{
-            committed_symbols, prepare_public_upload, PreparedUpload,
+            committed_symbols, prepare_public_upload_two_path, PreparedUpload,
         };
         use budlum_core::web_gateway::manifest::Route;
 
@@ -2780,7 +2780,9 @@ mod tests {
         let profile = budlum_core::bud::limits::Profile::P0;
         let sps = committed_symbols(&profile, &params).unwrap();
         let page = b"<!doctype html><h1>served from symbols</h1>".repeat(40);
-        let page_up = prepare_public_upload(&page, &profile, &params.limits, sps).unwrap();
+        let page_up = prepare_public_upload_two_path(&page, &profile, &params.limits, sps)
+            .unwrap()
+            .0;
         let page_ref =
             ContentRef::new(page_up.record.content_id, page_up.record.commitment, None).unwrap();
         let mut routes = std::collections::BTreeMap::new();
@@ -2798,7 +2800,9 @@ mod tests {
         };
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let manifest_up =
-            prepare_public_upload(&manifest_bytes, &profile, &params.limits, sps).unwrap();
+            prepare_public_upload_two_path(&manifest_bytes, &profile, &params.limits, sps)
+                .unwrap()
+                .0;
         let manifest_ref = ContentRef::new(
             manifest_up.record.content_id,
             manifest_up.record.commitment,
@@ -3010,7 +3014,7 @@ mod tests {
     /// An upload of `len` bytes no codec shrinks: the object is the
     /// content behind its header.
     fn noise_upload(len: usize, seed: u8) -> budlum_core::bud::pipeline::PreparedUpload {
-        use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+        use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload_two_path};
         let params = budlum_core::bud::params::BudParams::TESTNET;
         let profile = budlum_core::bud::limits::Profile::P0;
         let sps = committed_symbols(&profile, &params).unwrap();
@@ -3023,7 +3027,9 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect();
-        prepare_public_upload(&content, &profile, &params.limits, sps).unwrap()
+        prepare_public_upload_two_path(&content, &profile, &params.limits, sps)
+            .unwrap()
+            .0
     }
 
     /// Run a view's writer as the blocking thread of a served answer does.
@@ -3052,15 +3058,24 @@ mod tests {
         let (len, written, text) = served(body).await;
         written.unwrap();
         // The length was named before a byte was written, and the text is
-        // the canonical text: the whole decoder takes it and writes it back
+        // the canonical text: the stream reader takes it and the writer gives it back
         // byte for byte.
         assert_eq!(len, text.len() as u64);
-        let object = budlum_core::bud::bof1::Object::decode_text(
-            std::str::from_utf8(&text).unwrap(),
+        let mut object_bytes = Vec::new();
+        budlum_core::bud::text::read_text_stream(
+            text.as_slice(),
+            &mut object_bytes,
             &mut budlum_core::bud::meter::Meter::for_object(1 << 24),
         )
         .unwrap();
-        assert_eq!(object.encode_text().unwrap().into_bytes(), text);
+        let mut rewritten = Vec::new();
+        budlum_core::bud::text::write_text_stream(
+            &mut object_bytes.as_slice(),
+            object_bytes.len() as u64,
+            &mut rewritten,
+        )
+        .unwrap();
+        assert_eq!(rewritten, text);
 
         // The frame stream is its header and four bytes of length a frame.
         let body = BudRpcSource::object_view(&source, &commitment, ObjectView::Frames).unwrap();
@@ -3651,13 +3666,14 @@ mod tests {
         let profile = budlum_core::bud::limits::Profile::P0;
         let sps = budlum_core::bud::pipeline::committed_symbols(&profile, &params).unwrap();
         let manifest = br#"{"index":"/index.html","routes":{}}"#;
-        let record = budlum_core::bud::pipeline::prepare_public_upload(
+        let record = budlum_core::bud::pipeline::prepare_public_upload_two_path(
             manifest,
             &profile,
             &params.limits,
             sps,
         )
         .unwrap()
+        .0
         .record;
         let content = ContentRef::new(record.content_id, record.commitment, None).unwrap();
         // The name is bought, the manifest registered and bound, the policy

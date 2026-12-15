@@ -19,6 +19,9 @@ use crate::CodecId;
 pub mod shared_context;
 
 /// The state of a codec id in the register.
+///
+/// Convenience: the type of a [`CodecEntry`] field; `src/bud/registry.rs` reads
+/// entries through `entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecState {
     /// The decoder is in this crate and tested.
@@ -30,6 +33,9 @@ pub enum CodecState {
 }
 
 /// The speed class a codec must reach on one core of the reference client.
+///
+/// Convenience: the type of a [`CodecEntry`] field; `src/bud/registry.rs` reads
+/// entries through `entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speed {
     /// At least 50 MB/s.

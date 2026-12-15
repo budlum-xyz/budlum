@@ -79,6 +79,9 @@ pub enum Card {
 }
 
 /// Why a move was refused.
+///
+/// Convenience: the error of `step`, which `src/bud/registry.rs` takes for every visibility
+/// move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{from:?} does not take {step:?}")]
 pub struct VisibilityError {

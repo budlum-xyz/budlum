@@ -24,14 +24,14 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
 /// Domain tag of a lineage link.
-pub const LINEAGE_TAG: &[u8] = b"BDLM_NFT_LINEAGE_V1";
+const LINEAGE_TAG: &[u8] = b"BDLM_NFT_LINEAGE_V1";
 
 /// The head before the first link.
 pub const GENESIS_HEAD: [u8; 32] = [0u8; 32];
 
 /// The most links one NFT's chain may hold. A chain is short (tens of
 /// links); the bound keeps a proof's work and a record's history finite.
-pub const MAX_LINEAGE_LINKS: usize = 256;
+const MAX_LINEAGE_LINKS: usize = 256;
 
 /// What a link records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -125,12 +125,14 @@ pub fn next_head(prev: &[u8; 32], link: &Transition) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The head of a whole chain from [`GENESIS_HEAD`].
-#[must_use]
-pub fn head_of(links: &[Transition]) -> [u8; 32] {
-    links
-        .iter()
-        .fold(GENESIS_HEAD, |head, link| next_head(&head, link))
+test_visible! {
+    /// The head of a whole chain from [`GENESIS_HEAD`].
+    #[must_use]
+    fn head_of(links: &[Transition]) -> [u8; 32] {
+        links
+            .iter()
+            .fold(GENESIS_HEAD, |head, link| next_head(&head, link))
+    }
 }
 
 /// Why a chain does not prove what it claims.
@@ -173,7 +175,7 @@ pub enum LineageError {
 /// Whether `link` is the mint over a party record: a sealed content id with
 /// no length whose digest is the record key it names.
 #[must_use]
-pub fn is_party_record_link(link: &Transition) -> bool {
+fn is_party_record_link(link: &Transition) -> bool {
     link.kind == TransitionKind::Mint
         && link.content_id.kind == ContentIdKind::Sealed
         && link.content_id.len == 0

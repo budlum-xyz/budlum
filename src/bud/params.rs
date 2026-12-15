@@ -27,6 +27,9 @@ pub const TESTNET_EPOCH_SECS: u64 = 150;
 /// This type is exposed for readers of the `BudParams::audit` field.
 ///
 /// Audit windows and loss times, in seconds, and audit rates, in ppm.
+///
+/// Convenience: the type of `BudParams::audit`, which `audit_epochs` reads for
+/// `src/bud/registry.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditTimes {
     /// How long a Full holder has to answer an audit.
@@ -141,6 +144,9 @@ impl Default for PartyParams {
 /// This type is exposed for readers of the `BudParams::repair` field.
 ///
 /// The repair space.
+///
+/// Convenience: the type of `BudParams::repair`; `src/bud/pipeline.rs` reads its space
+/// multiplier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairParams {
     /// The uploader commits `space_multiplier * k` symbols of every segment
@@ -156,6 +162,9 @@ pub struct RepairParams {
 /// How long retired records stay in state, and how many a validator may
 /// hold. Each bounds a set that would otherwise grow with every event ever
 /// recorded.
+///
+/// Convenience: the type of `BudParams::retention`; `src/bud/registry.rs` reads its decline
+/// cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionParams {
     /// How long a paid view receipt is kept after payment. A receipt
@@ -221,6 +230,8 @@ pub struct BudParams {
 /// This type is exposed for callers of `audit_epochs`, which name it in their signatures.
 ///
 /// Audit windows and loss times converted to epochs.
+///
+/// Convenience: what `audit_epochs` returns; `src/bud/registry.rs` draws audits with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditEpochs {
     /// Full answer window.

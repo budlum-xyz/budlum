@@ -39,10 +39,12 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Instant;
 
+use budlum_core::bud::client;
 use budlum_core::bud::content_id::ContentId;
-use budlum_core::bud::embed::{embed_mark, read_mark, EmbeddedLink, MAX_MARK_SIDE, MIN_MARK_SIDE};
+use budlum_core::bud::embed::{embed_mark, read_mark, EmbeddedLink};
 use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::pipeline::committed_symbols;
+use budlum_core::bud::pipeline::ObjectRecord;
 use budlum_core::bud::placement::{Class, Directory, Holder};
 use budlum_core::bud::registry::{BudRegistry, Registered};
 use budlum_core::bud::BudParams;
@@ -251,19 +253,31 @@ fn upload_cost() {
     let digest_start = Instant::now();
     let id = ContentId::public(&content);
     let digest_ms = digest_start.elapsed().as_millis();
+    let spool = spool_dir("upload");
     let start = Instant::now();
-    let up = prepare_public_upload(&content, &profile, &BudLimits::default(), space)
+    let source: &[u8] = &content;
+    let up = client::prepare_upload_stream(&source, None, space, &BudLimits::default(), &spool)
         .unwrap_or_else(|e| fail(&format!("upload: {e:?}")));
+    let (mut segments, mut symbols) = (0usize, 0usize);
+    up.for_each_segment(|_, coded, _| {
+        segments += 1;
+        symbols += coded.len();
+        Ok(())
+    })
+    .unwrap_or_else(|e| fail(&format!("upload: {e:?}")));
     let total_ms = start.elapsed().as_millis();
-    if up.record.content_id != id {
+    let (record, _) = up
+        .record()
+        .unwrap_or_else(|e| fail(&format!("upload record: {e:?}")));
+    if record.content_id != id {
         fail("the upload names another content id");
     }
-    let symbols: usize = up.segments.iter().map(Vec::len).sum();
+    drop(up);
+    let _ = std::fs::remove_dir_all(&spool);
     println!("## Upload: digest and symbols");
     println!();
     println!(
-        "{mb} MiB of incompressible content, profile P0, {} segments, {symbols} symbols over the committed space ({space} per segment).",
-        up.segments.len()
+        "{mb} MiB of incompressible content, profile P0, {segments} segments, {symbols} symbols over the committed space ({space} per segment), through the streamed upload the CLI runs.",
     );
     println!();
     println!("| Step | Milliseconds on this host |");
@@ -271,6 +285,27 @@ fn upload_cost() {
     println!("| Content digest | {digest_ms} |");
     println!("| Codec selection, symbols of the whole space, roots | {total_ms} |");
     println!();
+}
+
+/// A fresh spool directory for one streamed upload.
+fn spool_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bud-measure-{label}-{}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        fail(&format!("cannot create {}", dir.display()));
+    }
+    dir
+}
+
+/// The record the streamed public upload of `content` registers.
+fn streamed_record(content: &[u8], space: u32, label: &str) -> ObjectRecord {
+    let spool = spool_dir("record");
+    let source: &[u8] = content;
+    let record = client::prepare_upload_stream(&source, None, space, &BudLimits::default(), &spool)
+        .and_then(|up| up.record().map_err(Into::into))
+        .map(|(record, _)| record)
+        .unwrap_or_else(|e| fail(&format!("upload {label}: {e:?}")));
+    let _ = std::fs::remove_dir_all(&spool);
+    record
 }
 
 /// A deterministic picture with light, edges and grain, as a photograph has.
@@ -408,7 +443,9 @@ fn covers(dir: Option<&Path>) -> Vec<(String, Vec<u8>, usize, usize)> {
                 .to_owned();
             if name.starts_with("cover-") && name.ends_with(".pgm") {
                 if let Some((luma, w, h)) = read_pgm(&path) {
-                    if w.min(h) >= MIN_MARK_SIDE && w.max(h) <= MAX_MARK_SIDE {
+                    // The library's own rule decides what is markable.
+                    let probe = EmbeddedLink::for_object(&[0u8; 32]);
+                    if embed_mark(&mut luma.clone(), w, h, &probe).is_ok() {
                         found.push((name, luma, w, h));
                     }
                 }
@@ -617,9 +654,8 @@ fn state_per_object() {
     let mut rows = Vec::new();
     for (label, len) in [("64 KiB", 64usize << 10), ("24 MiB", 24 << 20)] {
         let content = pseudo(len, label.as_bytes());
-        let up = prepare_public_upload(&content, &profile, &BudLimits::default(), space)
-            .unwrap_or_else(|e| fail(&format!("upload: {e:?}")));
-        let key = match r.register_object([7u8; 32], up.record, 0, 1_000) {
+        let record = streamed_record(&content, space, label);
+        let key = match r.register_object([7u8; 32], record, 0, 1_000) {
             Ok(Registered::New(key)) => key,
             other => fail(&format!("registration: {other:?}")),
         };

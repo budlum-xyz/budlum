@@ -15,11 +15,17 @@
 //!    `MIN_PAID_VIEW_FEE_ATOMS` and unconditionally refuses `ContentIdKind::Sealed`
 //!    (`ViewBudError::SealedFallbackForbidden`).
 
-use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{prove_segment_root, verify_segment_root, PathStep};
+use super::content_id::ContentIdKind;
+#[cfg(test)]
+use super::content_id::ContentKey;
+#[cfg(test)]
+use super::custody::prove_segment_root;
+use super::custody::{verify_segment_root, PathStep};
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::{FountainError, Symbol};
-use super::pipeline::{view_public, view_sealed, ObjectRecord, PipelineError};
+#[cfg(test)]
+use super::pipeline::view_sealed;
+use super::pipeline::{view_public, ObjectRecord, PipelineError};
 use super::placement::{Class, Share};
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots};
 use super::segment::Segmentation;
@@ -85,14 +91,17 @@ pub trait NetworkSymbolSource {
 
 /// In-memory network symbol map for tests and local custody pools.
 #[derive(Debug, Default, Clone)]
+#[cfg(test)]
 pub struct MemorySymbolNetwork {
     holders: BTreeMap<(Address, ObjectKey, u64), Vec<Symbol>>,
     paths: BTreeMap<(ObjectKey, u64), ([u8; 32], Vec<PathStep>)>,
 }
 
+#[cfg(test)]
 impl MemorySymbolNetwork {
     /// Push every live holder of `key` its share of `segments`, and the
     /// segment roots. Returns the number of shares pushed.
+    #[cfg(test)]
     pub fn push_object(
         &mut self,
         registry: &BudRegistry,
@@ -123,8 +132,10 @@ impl MemorySymbolNetwork {
     }
 }
 
+#[cfg(test)]
 impl MemorySymbolNetwork {
     /// Populate `holder`'s custody symbols for `(object, segment)`.
+    #[cfg(test)]
     pub fn store_holder_share(
         &mut self,
         holder: Address,
@@ -137,6 +148,7 @@ impl MemorySymbolNetwork {
 
     /// Record every segment root of `object` and its path to the segments
     /// root, as the holders keep them.
+    #[cfg(test)]
     pub fn store_segment_roots(&mut self, object: ObjectKey, segment_roots: &[[u8; 32]]) {
         for (i, root) in segment_roots.iter().enumerate() {
             if let Some(path) = prove_segment_root(segment_roots, i) {
@@ -152,8 +164,10 @@ impl MemorySymbolNetwork {
 /// read comes back empty, so a view through it fails with a missing-symbols
 /// error and never returns unverified bytes.
 #[derive(Debug, Default, Clone, Copy)]
+#[cfg(test)]
 pub struct NoSymbolsHeld;
 
+#[cfg(test)]
 impl NetworkSymbolSource for NoSymbolsHeld {
     fn fetch_holder_symbols(
         &self,
@@ -167,6 +181,7 @@ impl NetworkSymbolSource for NoSymbolsHeld {
     }
 }
 
+#[cfg(test)]
 impl NetworkSymbolSource for MemorySymbolNetwork {
     fn fetch_holder_symbols(
         &self,
@@ -497,6 +512,7 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
 /// # Errors
 ///
 /// [`ViewBudError`] if access is missing (`Sealed` without `grant_key`) or verification fails.
+#[cfg(test)]
 pub fn view_from_network<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     object: &ObjectKey,

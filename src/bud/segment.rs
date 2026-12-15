@@ -94,6 +94,7 @@ impl Segmentation {
     /// Byte range `offset..offset + len` of segment `index` in the object.
     /// Convenience: exposed for `.bof1` text rendering and optical frame slicing.
     #[must_use]
+    #[cfg(test)]
     pub const fn byte_range(&self, index: u64) -> Option<std::ops::Range<u64>> {
         let Some(start) = self.offset(index) else {
             return None;
@@ -216,6 +217,8 @@ pub fn commit_object(object: &[u8], profile: &Profile) -> Option<ObjectCommitmen
 /// Refusal reasons for [`SegmentStreamCommitter`].
 ///
 /// WIRING: streaming multi-GiB object ingestion path.
+///
+/// Convenience: the error of `SegmentStreamCommitter`, which `src/bud/stream.rs` drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCommitError {
     /// More bytes were pushed than declared in `expected_len`.
@@ -313,7 +316,8 @@ impl SegmentStreamCommitter {
     ///
     /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
-    pub const fn peak_buffered_bytes(&self) -> usize {
+    #[cfg(test)]
+    const fn peak_buffered_bytes(&self) -> usize {
         self.peak_buffered
     }
 

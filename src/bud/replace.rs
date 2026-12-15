@@ -11,27 +11,25 @@ use super::registry::{Address, ObjectKey};
 use super::repair::bad_repair_slash_amount;
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::ctx::STORAGE_V2;
+#[cfg(test)]
 use crate::crypto::pq::PqError;
+#[cfg(test)]
 use crate::crypto::service_key::ServiceKey;
 
 /// Domain tag binding Full-validator replacement attestations to
 /// `(old_key, new_record)`. The new object is placed by rule, like any
 /// registration, so no placement is signed.
-pub const REPLACE_ATTEST_DOMAIN: &[u8] = b"BDLM_BUD_REPLACE_ATTEST_V1";
+const REPLACE_ATTEST_DOMAIN: &[u8] = b"BDLM_BUD_REPLACE_ATTEST_V1";
 
 /// Minimum independent Full validators from the placement group required to
 /// verify `decode(new_object)` produces the exact same `ContentId`.
-pub const MIN_REPLACE_ATTESTATIONS: usize = 3;
-
-/// Minimum fast-probe savings in basis points (`5% = 500 bps`) required before
-/// running `MediumO` generic candidates.
-pub const FAST_PROBE_MIN_SAVINGS_BPS: u32 = 500;
+const MIN_REPLACE_ATTESTATIONS: usize = 3;
 
 /// The height `ReplaceObject` opens at on each network. No software in the
 /// node produces replacement attestations, so the public networks keep the
 /// door shut: a base others stand on is handed over instead of re-encoded.
 #[must_use]
-pub const fn replace_object_activation(chain_id: u64) -> Option<u64> {
+const fn replace_object_activation(chain_id: u64) -> Option<u64> {
     match crate::core::chain_config::Network::from_chain_id(chain_id) {
         Some(n) if n.is_public_network() => None,
         _ => Some(0),
@@ -59,7 +57,7 @@ pub struct ReplaceAttestation {
 /// Canonical domain-separated digest signed by each placement-group Full
 /// validator over `(chain_id, old_key, new_record)`.
 #[must_use]
-pub fn replace_attestation_digest(
+fn replace_attestation_digest(
     chain_id: u64,
     old_key: &ObjectKey,
     new_record: &ObjectRecord,
@@ -111,7 +109,8 @@ pub fn replace_attestation_digest(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn sign_replace_attestation_with_chain_id(
+#[cfg(test)]
+fn sign_replace_attestation_with_chain_id(
     chain_id: u64,
     validator: Address,
     operator_secret: &[u8; 32],
@@ -136,6 +135,7 @@ pub fn sign_replace_attestation_with_chain_id(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
+#[cfg(test)]
 pub fn sign_replace_attestation(
     validator: Address,
     operator_secret: &[u8; 32],
@@ -149,78 +149,6 @@ pub fn sign_replace_attestation(
         old_key,
         new_record,
     )
-}
-
-/// Verified candidate produced during stage A0 codec selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedCodecCandidate {
-    pub codec_id: CodecId,
-    pub encoded_len: usize,
-    pub roundtrip_verified: bool,
-}
-
-/// Select the winning open A0 codec:
-/// - Consults the single-source [`bud_codec::registry::REGISTER`] table (one definition per primitive).
-/// - Rejects any candidate that is closed on testnet or not round-trip verified.
-/// - Applies the sampled trial (three 64 KiB samples under fast zstd above a 0.97
-///   ratio -> codec `0`, [`bud_codec::sampled_incompressible`]) and the **fast probe
-///   rule** (`<= 5%` probe savings on generic input skips `Speed::Medium` candidates).
-///
-/// Convenience: exposed for A0 encoder selection and CLI measurement tools.
-#[must_use]
-pub fn select_codec_with_fast_probe(
-    raw_input: &[u8],
-    has_format_specific: bool,
-    fast_probe_encoded_len: usize,
-    candidates: &[VerifiedCodecCandidate],
-) -> (CodecId, bool) {
-    let raw_len = raw_input.len();
-    if !has_format_specific && bud_codec::sampled_incompressible(raw_input) {
-        return (bud_codec::RAW, true);
-    }
-
-    let skipped_medium = if !has_format_specific && raw_len > 0 {
-        let saved = raw_len.saturating_sub(fast_probe_encoded_len);
-        let saved_u64 = u64::try_from(saved).unwrap_or(u64::MAX);
-        let raw_u64 = u64::try_from(raw_len).unwrap_or(u64::MAX);
-        let savings_bps = u128::from(saved_u64).saturating_mul(10_000) / u128::from(raw_u64);
-        savings_bps <= u128::from(FAST_PROBE_MIN_SAVINGS_BPS)
-    } else {
-        false
-    };
-
-    let mut best_id: CodecId = bud_codec::RAW;
-    let mut best_len = raw_len;
-
-    for cand in candidates {
-        if !cand.roundtrip_verified {
-            continue;
-        }
-        let Some(row) = bud_codec::registry::entry(cand.codec_id) else {
-            continue;
-        };
-        if row.state != bud_codec::registry::CodecState::Open
-            || !codec_is_open_on_testnet(cand.codec_id)
-        {
-            continue;
-        }
-        let Some(speed) = row.speed else {
-            continue;
-        };
-        if speed == bud_codec::registry::Speed::Slow {
-            continue;
-        }
-        if skipped_medium && speed == bud_codec::registry::Speed::Medium {
-            continue;
-        }
-        if cand.encoded_len < best_len || (cand.encoded_len == best_len && cand.codec_id < best_id)
-        {
-            best_len = cand.encoded_len;
-            best_id = cand.codec_id;
-        }
-    }
-
-    (best_id, skipped_medium)
 }
 
 /// Outcome when a proposed replacement fails validation.
@@ -380,18 +308,21 @@ pub fn admit_object_replacement(
 /// Tracks pending share-retirement barriers so old object shares are NEVER deleted
 /// before all replacement shares are acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingReplacementBarrier {
+#[cfg(test)]
+struct PendingReplacementBarrier {
     pub old_object: ObjectKey,
     pub new_object: ObjectKey,
     pub required_acks: usize,
     pub observed_acks: usize,
 }
 
+#[cfg(test)]
 impl PendingReplacementBarrier {
     /// True once a non-zero replacement custody barrier has been fully acknowledged.
     /// Convenience: exposed for registry share retirement sweep.
     #[must_use]
-    pub const fn can_retire_old_shares(&self) -> bool {
+    #[cfg(test)]
+    const fn can_retire_old_shares(&self) -> bool {
         self.required_acks > 0 && self.observed_acks >= self.required_acks
     }
 }
@@ -461,20 +392,6 @@ mod tests {
                 Err(ReplaceError::CodecNotOpen(closed))
             );
         }
-    }
-
-    #[test]
-    fn bud_fast_probe_skips_slow_candidates() {
-        let input = vec![0x41u8; 4_096];
-        let candidates = [VerifiedCodecCandidate {
-            codec_id: 1,
-            encoded_len: 3_980,
-            roundtrip_verified: true,
-        }];
-        let (chosen, skipped_medium) =
-            select_codec_with_fast_probe(&input, false, 3_980, &candidates);
-        assert!(skipped_medium);
-        assert_eq!(chosen, 1);
     }
 
     #[test]

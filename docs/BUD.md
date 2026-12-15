@@ -608,8 +608,8 @@ and draws again if it leaves before its move. The worker for each dependent
 is the repair ranking over its Full holders, handed over every 20 blocks.
 The successor is replaced by a standalone copy and every other dependent by
 a delta on the successor, through `ReplaceObject`, paid from the retiring
-base's unspent endowment. Past a day (`RETIRE_DEADLINE_SECS`) the work is
-overdue, and the base still stays: data others stand on is never deleted.
+base's unspent endowment. The moves carry no deadline: until they finish
+the base stays, because data others stand on is never deleted.
 
 **Completion.** `CompleteRetire` deletes the base and only then burns its
 NFT, once no dependent stands on it, every move is final behind a later

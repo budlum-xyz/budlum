@@ -339,7 +339,7 @@ pub(crate) fn zstd_encode(
 /// `true` when they compress to more than [`SAMPLE_RAW_PERCENT`] percent:
 /// the general compressors are not worth running.
 #[must_use]
-pub fn sampled_incompressible(content: &[u8]) -> bool {
+fn sampled_incompressible(content: &[u8]) -> bool {
     if content.is_empty() {
         return true;
     }

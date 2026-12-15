@@ -6857,7 +6857,7 @@ mod rpc_auth_tests {
     #[test]
     fn a_published_site_manifest_executes_in_consensus_and_its_proof_verifies() {
         use budlum_core::bud::content_ref::ContentRef;
-        use budlum_core::bud::pipeline::prepare_public_upload;
+        use budlum_core::bud::pipeline::prepare_public_upload_two_path;
         use budlum_core::core::account::AccountState;
         use budlum_core::execution::executor::Executor;
         use budlum_core::web_gateway::manifest::{Route, SiteManifest};
@@ -6867,7 +6867,9 @@ mod rpc_auth_tests {
         let profile = budlum_core::bud::limits::Profile::P0;
         let sps = budlum_core::bud::pipeline::committed_symbols(&profile, &params).unwrap();
         let page = b"<!doctype html><html><body><h1>Hello ayaz.bud</h1></body></html>";
-        let page_upload = prepare_public_upload(page, &profile, &params.limits, sps).unwrap();
+        let page_upload = prepare_public_upload_two_path(page, &profile, &params.limits, sps)
+            .unwrap()
+            .0;
         let page_ref = ContentRef::new(
             page_upload.record.content_id,
             page_upload.record.commitment,
@@ -6891,7 +6893,9 @@ mod rpc_auth_tests {
         let served = SiteManifest::from_json_bytes(&manifest_bytes).unwrap();
         assert_eq!(served.resolve("/").unwrap().content, page_ref);
         let manifest_upload =
-            prepare_public_upload(&manifest_bytes, &profile, &params.limits, sps).unwrap();
+            prepare_public_upload_two_path(&manifest_bytes, &profile, &params.limits, sps)
+                .unwrap()
+                .0;
         let cref = ContentRef::new(
             manifest_upload.record.content_id,
             manifest_upload.record.commitment,

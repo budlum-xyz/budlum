@@ -33,32 +33,35 @@ use crate::core::hash::hash_fields_bytes;
 use crate::crypto::hpke::{HpkeEnvelope, HpkeKeyPair};
 
 /// Domain tag for unlinkable grant tags: `H(BDLM_BUD_GRANT_V1 ‖ nft_id ‖ grant_nonce)`.
-pub const GRANT_TAG_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_V1";
+const GRANT_TAG_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_V1";
 
 /// Domain tag for the revocation lock `H(domain ‖ grant_tag ‖ revoke_secret)`.
-pub const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
+const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
 
 /// Domain tag deriving the X-Wing key a link secret opens.
-pub const GRANT_LINK_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_LINK_V1";
+#[cfg(test)]
+const GRANT_LINK_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_LINK_V1";
 
-/// The exact size of a grant row on chain.
-pub const GRANT_ROW_BYTES: usize = 112;
+test_visible! {
+    /// The exact size of a grant row on chain.
+    const GRANT_ROW_BYTES: usize = 112;
+}
 
 /// Magic prefix of an encoded capsule.
-pub const CAPSULE_MAGIC: [u8; 4] = *b"BGC1";
+const CAPSULE_MAGIC: [u8; 4] = *b"BGC1";
 
 /// Upper bound on an encoded capsule carried by `IssueViewGrant` (32 KiB).
-pub const MAX_CAPSULE_BYTES: usize = 32 * 1024;
+const MAX_CAPSULE_BYTES: usize = 32 * 1024;
 
 /// Most key release board members one capsule can name.
-pub const MAX_BOARD_MEMBERS: usize = 16;
+const MAX_BOARD_MEMBERS: usize = 16;
 
 /// Upper bound on one sealed board share.
-pub const MAX_BOARD_SHARE_BYTES: usize = 4096;
+const MAX_BOARD_SHARE_BYTES: usize = 4096;
 
 /// Exact wire length of a direct key package: the 6-byte suite header, the
 /// 1,120-byte X-Wing encapsulation, the 64-byte plaintext and the 16-byte tag.
-pub const DIRECT_KEY_PACKAGE_BYTES: usize =
+const DIRECT_KEY_PACKAGE_BYTES: usize =
     6 + crate::crypto::hpke::HPKE_ENCAPPED_KEY_LEN + super::keys::KEYPKG_PLAINTEXT_LEN + 16;
 
 /// Length of the key package a board capsule wraps under its mask: the
@@ -87,7 +90,8 @@ pub fn revoke_lock(grant_tag: &[u8; 32], revoke_secret: &[u8; 32]) -> [u8; 32] {
 /// # Errors
 ///
 /// Returns [`GrantBudError::InvalidKeyPackage`] if key derivation fails.
-pub fn link_receive_key(link_secret: &[u8; 32]) -> Result<HpkeKeyPair, GrantBudError> {
+#[cfg(test)]
+fn link_receive_key(link_secret: &[u8; 32]) -> Result<HpkeKeyPair, GrantBudError> {
     let seed = hash_fields_bytes(&[GRANT_LINK_DOMAIN, link_secret]);
     HpkeKeyPair::from_seed(&seed).map_err(|_| GrantBudError::InvalidKeyPackage)
 }
@@ -118,7 +122,7 @@ impl GrantPolicy {
     /// The grant settles a sale.
     pub const SALE: Self = Self(1 << 2);
     /// The board releases the capsule only after a time condition.
-    pub const TIMELOCK: Self = Self(1 << 3);
+    const TIMELOCK: Self = Self(1 << 3);
 
     const KNOWN: u32 = 0b1111;
 

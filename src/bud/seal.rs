@@ -37,39 +37,50 @@ use super::meter::{Meter, MeterError};
 use super::varint;
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::ctx::STORAGE_V2;
-use bud_vm::{field_add_goldilocks, field_sub_goldilocks, poseidon4_hash4, GOLDILOCKS_P};
+#[cfg(test)]
+use bud_vm::field_sub_goldilocks;
+#[cfg(test)]
+use bud_vm::poseidon4_hash4;
+#[cfg(test)]
+use bud_vm::{field_add_goldilocks, GOLDILOCKS_P};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroize;
 
 /// Domain tag for deriving the per-object XChaCha20-Poly1305 key.
-pub const SEAL_KEY_TAG: &[u8] = b"BDLM_BUD_SEAL_KEY_V1";
+const SEAL_KEY_TAG: &[u8] = b"BDLM_BUD_SEAL_KEY_V1";
 
 /// Domain tag for deriving the per-object 19-byte nonce prefix.
-pub const SEAL_NONCE_TAG: &[u8] = b"BDLM_BUD_SEAL_NONCE_V1";
+const SEAL_NONCE_TAG: &[u8] = b"BDLM_BUD_SEAL_NONCE_V1";
 
 /// Domain tag binding the sealed BOF-1 `content_digest` into AEAD associated data.
-pub const SEAL_AAD_TAG: &[u8] = b"BDLM_BUD_SEAL_AAD_V1";
+const SEAL_AAD_TAG: &[u8] = b"BDLM_BUD_SEAL_AAD_V1";
 
 /// Domain tag for deriving the per-object key of the sealed content id.
-pub const SEAL_ID_TAG: &[u8] = b"BDLM_BUD_SEAL_ID_V1";
+const SEAL_ID_TAG: &[u8] = b"BDLM_BUD_SEAL_ID_V1";
 
 /// Domain tag for field-native Poseidon/Goldilocks keystream expansion.
+#[cfg(test)]
 const FIELD_KEY_STREAM_TAG: &[u8] = b"BDLM_BUD_FIELD_KEY_STREAM_V1";
 
 /// Domain tag for field-native ciphertext MAC binding.
+#[cfg(test)]
 const FIELD_MAC_TAG: &[u8] = b"BDLM_BUD_FIELD_MAC_V1";
 
 /// Domain tag for field-native nonce mixing.
+#[cfg(test)]
 const FIELD_NONCE_TAG: &[u8] = b"BDLM_BUD_FIELD_NONCE_V1";
 
 /// Domain tag for sealed manifest ciphertext roots.
+#[cfg(test)]
 const FIELD_CIPHER_ROOT_TAG: &[u8] = b"BDLM_BUD_FIELD_CIPHER_ROOT_V1";
 
 /// Domain tag for sealed manifest key commitments.
+#[cfg(test)]
 const FIELD_KEY_COMMIT_TAG: &[u8] = b"BDLM_BUD_FIELD_KEY_COMMIT_V1";
 
 /// Domain tag for sealed manifest plaintext roots.
+#[cfg(test)]
 const PLAINTEXT_ROOT_TAG: &[u8] = b"BDLM_BUD_PLAINTEXT_ROOT_V1";
 
 /// Domain tag for sealed manifest owner commitments.
@@ -82,6 +93,9 @@ const OWNER_CONSENT_KEY_TAG: &[u8] = b"BDLM_BUD_OWNER_CONSENT_KEY_V1";
 const CONSENT_BIND_TAG: &[u8] = b"BDLM_BUD_CONSENT_BIND_V2";
 
 /// Encryption profile for B.U.D. sealed objects.
+///
+/// Convenience: the type of a `SealedObjectManifest` field; `src/ai/execution/blind_compute.rs`
+/// carries the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum CipherProfile {
@@ -94,6 +108,9 @@ pub enum CipherProfile {
 }
 
 /// Object disclosure visibility level on chain.
+///
+/// Convenience: the type of a `SealedObjectManifest` field; `src/ai/execution/blind_compute.rs`
+/// carries the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum ObjectVisibility {
@@ -143,7 +160,8 @@ pub struct SealedObjectManifest {
 }
 
 /// The manifest format this module writes and reads.
-pub const SEAL_MANIFEST_VERSION: u16 = 2;
+#[cfg(test)]
+const SEAL_MANIFEST_VERSION: u16 = 2;
 
 /// Owner consent over one sealed object, for one grantee and one scope.
 ///
@@ -189,7 +207,7 @@ pub const SEAL_CHUNK_LEN: usize = 64 * 1024;
 
 /// Nonce prefix length: the 24-byte `XNonce` is the prefix, a 4-byte chunk
 /// counter and a 1-byte last-chunk flag.
-pub const SEAL_NONCE_PREFIX_LEN: usize = 19;
+const SEAL_NONCE_PREFIX_LEN: usize = 19;
 
 /// Minimum Padme bucket floor in bytes so tiny plaintexts share one bucket.
 pub const MIN_SEALED_BUCKET_BYTES: u64 = 64;
@@ -311,7 +329,8 @@ fn sealed_aad(content_digest: &[u8; 32]) -> [u8; 32] {
 /// `salt`: a keyed digest whose key changes with every salt, so the same file
 /// sealed twice gets two unrelated ids.
 #[must_use]
-pub fn sealed_content_id(
+#[cfg(test)]
+fn sealed_content_id(
     content_key: &ContentKey,
     salt: &[u8; SEAL_SALT_LEN],
     content: &[u8],
@@ -364,7 +383,7 @@ fn chunk_span(body_len: usize, index: usize) -> Option<(std::ops::Range<usize>, 
 
 /// The number of chunks in a sealed payload of `payload_len` bytes.
 #[must_use]
-pub fn sealed_chunk_count(payload_len: usize) -> usize {
+fn sealed_chunk_count(payload_len: usize) -> usize {
     payload_len
         .saturating_sub(SEAL_SALT_LEN)
         .div_ceil(SEAL_CHUNK_LEN + SEAL_AUTH_TAG_LEN)
@@ -374,7 +393,7 @@ pub fn sealed_chunk_count(payload_len: usize) -> usize {
 /// it is the last chunk. A reader that fetched only these bytes and the salt
 /// opens them with [`open_sealed_chunk`].
 #[must_use]
-pub fn sealed_chunk(payload: &[u8], index: usize) -> Option<(&[u8], bool)> {
+fn sealed_chunk(payload: &[u8], index: usize) -> Option<(&[u8], bool)> {
     let body = payload.get(SEAL_SALT_LEN..)?;
     let (span, last) = chunk_span(body.len(), index)?;
     Some((body.get(span)?, last))
@@ -695,12 +714,14 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         == 0
 }
 
+#[cfg(test)]
 fn le_u64_from_chunk(chunk: &[u8]) -> u64 {
     chunk.iter().enumerate().fold(0u64, |acc, (idx, &byte)| {
         acc | (u64::from(byte) << (idx * 8))
     })
 }
 
+#[cfg(test)]
 fn field_limbs_from_digest(digest: &[u8; 32]) -> (u64, u64) {
     let mut lo = [0u8; 8];
     let mut hi = [0u8; 8];
@@ -716,6 +737,7 @@ fn field_limbs_from_digest(digest: &[u8; 32]) -> (u64, u64) {
     )
 }
 
+#[cfg(test)]
 fn derive_field_keystream_word(
     content_key: &ContentKey,
     salt: &[u8; SEAL_SALT_LEN],
@@ -730,6 +752,7 @@ fn derive_field_keystream_word(
     poseidon4_hash4(k0, k1, n0, n1) % GOLDILOCKS_P
 }
 
+#[cfg(test)]
 fn compute_field_mac(
     content_key: &ContentKey,
     salt: &[u8; SEAL_SALT_LEN],
@@ -749,7 +772,8 @@ fn compute_field_mac(
 /// with its salt, so only a key holder can recompute it and the same file
 /// sealed twice gets two unrelated roots.
 #[must_use]
-pub fn sealed_plaintext_root(
+#[cfg(test)]
+fn sealed_plaintext_root(
     content_key: &ContentKey,
     salt: &[u8; SEAL_SALT_LEN],
     content: &[u8],
@@ -759,7 +783,8 @@ pub fn sealed_plaintext_root(
 
 /// The salted commitment over a symmetric `ContentKey`.
 #[must_use]
-pub fn sealed_key_commitment(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> [u8; 32] {
+#[cfg(test)]
+fn sealed_key_commitment(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> [u8; 32] {
     hash_fields_bytes(&[FIELD_KEY_COMMIT_TAG, salt, &content_key.0])
 }
 
@@ -778,13 +803,13 @@ fn owner_consent_key(
 /// # Errors
 ///
 /// [`SealBudError::ConsentDenied`] if the key cannot be derived.
-pub fn owner_consent_public_key(owner_secret: &[u8; 32]) -> Result<Vec<u8>, SealBudError> {
+fn owner_consent_public_key(owner_secret: &[u8; 32]) -> Result<Vec<u8>, SealBudError> {
     owner_consent_key(owner_secret).map(|k| k.public_key().to_vec())
 }
 
 /// The salted commitment over the owner's consent verification key.
 #[must_use]
-pub fn sealed_owner_commitment(owner_public_key: &[u8], salt: &[u8; SEAL_SALT_LEN]) -> [u8; 32] {
+fn sealed_owner_commitment(owner_public_key: &[u8], salt: &[u8; SEAL_SALT_LEN]) -> [u8; 32] {
     hash_fields_bytes(&[OWNER_COMMIT_TAG, salt, owner_public_key])
 }
 
@@ -872,6 +897,7 @@ fn decode_inner_padme(
     Ok(plaintext)
 }
 
+#[cfg(test)]
 fn seal_object_field_native(
     content: &[u8],
     content_key: &ContentKey,
@@ -931,6 +957,7 @@ fn seal_object_field_native(
     })
 }
 
+#[cfg(test)]
 fn open_sealed_object_field_native(
     object: &Object,
     content_key: &ContentKey,
@@ -1051,6 +1078,7 @@ fn open_sealed_object_field_native(
     out
 }
 
+#[cfg(test)]
 fn build_manifest(
     object: &Object,
     content: &[u8],
@@ -1090,7 +1118,8 @@ fn build_manifest(
 /// Returns [`SealBudError::ProfileRestricted`] for
 /// [`CipherProfile::FieldNative`], [`SealBudError::ManifestMismatch`] if
 /// `visibility` claims `Public`, or a sealing error.
-pub fn seal_object_with_profile(
+#[cfg(test)]
+fn seal_object_with_profile(
     content: &[u8],
     content_key: &ContentKey,
     owner_secret: &[u8; 32],
@@ -1126,6 +1155,7 @@ pub fn seal_object_with_profile(
 ///
 /// Returns [`SealBudError::ManifestMismatch`] if `visibility` claims
 /// `Public`, or a sealing error.
+#[cfg(test)]
 pub fn seal_proof_witness(
     witness: &[u8],
     content_key: &ContentKey,
@@ -1155,7 +1185,8 @@ pub fn seal_proof_witness(
 ///
 /// Returns [`SealBudError`] if manifest roots/commitments mismatch, AEAD or
 /// field-native MAC authentication fails, or the sealed content id fails.
-pub fn open_sealed_object_with_profile(
+#[cfg(test)]
+fn open_sealed_object_with_profile(
     object: &Object,
     manifest: &SealedObjectManifest,
     content_key: &ContentKey,

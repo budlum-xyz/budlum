@@ -28,6 +28,8 @@ const SINGLE_FRAME_MAX_BYTES: usize = 2861;
 /// This type is exposed for callers of `base45_decode`, `object_from_single_frame_png`, `single_frame_png`, which name it in their signatures.
 ///
 /// Why an object has no Single Frame, or a symbol is not one.
+///
+/// Convenience: the error of `single_frame_png`, which `src/bin/support/storage_cli.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SingleFrameError {
     /// The object is larger than one symbol carries.

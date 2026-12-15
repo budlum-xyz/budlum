@@ -26,9 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
-use crate::bud::custody::{
-    segments_root, symbol_leaf, symbol_root, verify_symbol_root_path, PathStep,
-};
+use crate::bud::custody::{segments_root, symbol_leaf, symbol_root};
+#[cfg(test)]
+use crate::bud::custody::{verify_symbol_root_path, PathStep};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
 use crate::bud::segment::{commit_object, ObjectCommitment, Segmentation};
@@ -106,6 +106,7 @@ impl VerifiedSymbol {
 /// The caller proves `root` itself against the record (a segment root under
 /// the segments root, or a later space the chain stores).
 #[must_use]
+#[cfg(test)]
 pub fn verify_proven(
     symbol: Symbol,
     root: &[u8; 32],
@@ -132,6 +133,9 @@ pub type RootCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
 ///
 /// A segment recovered from candidate symbols whose committed symbol space
 /// codes to an accepted root.
+///
+/// Convenience: what `verify_segment` returns; `src/bud/duty/repair.rs` rebuilds a segment with
+/// it.
 #[derive(Debug, Clone)]
 pub struct VerifiedSegment {
     segment: u64,

@@ -61,10 +61,8 @@ impl ContentRef {
     /// # Errors
     ///
     /// [`ContentRefError::ZeroObjectCommitment`] if `new_commitment` is zero.
-    pub fn with_replaced_commitment(
-        self,
-        new_commitment: ObjectKey,
-    ) -> Result<Self, ContentRefError> {
+    #[cfg(test)]
+    fn with_replaced_commitment(self, new_commitment: ObjectKey) -> Result<Self, ContentRefError> {
         if new_commitment == [0u8; 32] {
             return Err(ContentRefError::ZeroObjectCommitment);
         }

@@ -12,7 +12,9 @@
 
 use super::bof1::Object;
 use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
-use super::limits::{OpticalProfile, Profile};
+#[cfg(test)]
+use super::limits::OpticalProfile;
+use super::limits::Profile;
 use super::meter::Meter;
 pub mod container;
 pub mod encode;
@@ -21,7 +23,7 @@ pub mod matrix;
 pub mod optical;
 pub mod png;
 
-use matrix::{QrMatrix, QrMatrixError, BUD_QR_EC};
+use matrix::QrMatrixError;
 use optical::{png_to_optical_frame, OpticalError};
 use png::{frame_to_qr_png, QrPngError};
 
@@ -81,25 +83,16 @@ impl From<OpticalError> for BudQrError {
     }
 }
 
-/// Convenience: build the deterministic ISO QR matrix (byte mode, ECC L,
-/// deterministic mask `0..=7`) for one [`BudFrame`].
-///
-/// # Errors
-///
-/// Returns [`BudQrError`] if the encoded frame wire exceeds QR v40 ECC-L capacity.
-pub fn frame_to_matrix(frame: &BudFrame) -> Result<QrMatrix, BudQrError> {
-    let wire = frame.encode_wire();
-    Ok(QrMatrix::encode_at(&wire, BUD_QR_EC)?)
-}
-
-/// Render one [`BudFrame`] into a deterministic grayscale PNG image.
-///
-/// # Errors
-///
-/// Returns [`BudQrError`] if QR encoding or PNG rasterization fails.
-pub fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
-    let wire = frame.encode_wire();
-    Ok(frame_to_qr_png(&wire)?)
+test_visible! {
+    /// Render one [`BudFrame`] into a deterministic grayscale PNG image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudQrError`] if QR encoding or PNG rasterization fails.
+    fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
+        let wire = frame.encode_wire();
+        Ok(frame_to_qr_png(&wire)?)
+    }
 }
 
 /// Decode a PNG image optically (greyscale raster -> QR finder/grid detection ->
@@ -147,6 +140,7 @@ pub fn render_optical_seconds(
 /// # Errors
 ///
 /// Returns [`BudQrError::InvalidOpticalProfile`] if `optical` is outside P1 bounds.
+#[cfg(test)]
 pub fn render_p1_optical_seconds(
     object: &Object,
     optical: &OpticalProfile,

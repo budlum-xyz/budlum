@@ -16,9 +16,12 @@ use super::content_ref::ContentRef;
 use super::fountain::VerifiedSymbol;
 use super::pipeline::{view_public, view_sealed, ObjectRecord};
 use super::registry::BudRegistry;
+#[cfg(test)]
+use super::symbol_protocol::verify_symbol_range_response;
+#[cfg(test)]
 use super::symbol_protocol::{
-    verify_symbol_range_response, LinkMetering, MobileServePolicy, SymbolPeerLimiter,
-    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse,
+    LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest,
+    SymbolRangeResponse,
 };
 use super::view::{
     collect_symbols_full_then_mobile, fallback_decode_public, NetworkSymbolSource, PaidViewReceipt,
@@ -34,6 +37,9 @@ pub type ContentGatewayError = ViewBudError;
 
 /// Bundle of `>= k + 2` symbols per segment returned by [`BudContentGateway`]
 /// for client-side verification and decoding.
+///
+/// Convenience: what `fetch_symbol_bundle` returns; `src/bud/rpc.rs` fetches and decodes
+/// bundles.
 #[derive(Debug, Clone)]
 pub struct GatewaySymbolBundle {
     /// On-chain record binding `content_id`, `commitment`, and `symbol_roots`.
@@ -141,7 +147,8 @@ impl BudContentGateway {
     /// # Errors
     ///
     /// Returns `SymbolExchangeError` if rate limits, link policy, or Merkle verification fail.
-    pub fn serve_verified_symbol_exchange(
+    #[cfg(test)]
+    fn serve_verified_symbol_exchange(
         limiter: &mut SymbolPeerLimiter,
         mobile_policy: &mut MobileServePolicy,
         peer_link: (&[u8; 32], LinkMetering, u64),

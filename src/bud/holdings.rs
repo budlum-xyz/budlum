@@ -525,7 +525,7 @@ impl View<'_> {
     /// (proven against the record's segments root), or a space the chain
     /// opened later. With the first ESI and the symbol count of that root.
     #[must_use]
-    pub fn root_of(&self, segment: u64, esi: u32) -> Option<(Option<[u8; 32]>, u32, u32)> {
+    fn root_of(&self, segment: u64, esi: u32) -> Option<(Option<[u8; 32]>, u32, u32)> {
         if esi < self.record.symbols_per_segment {
             return Some((None, 0, self.record.symbols_per_segment));
         }

@@ -7,17 +7,27 @@
 //! transcript-share helper is not a threshold OPRF. Keep the feature closed
 //! until a real OPRF and witness-bound proof are independently reviewed.
 
-use bud_proof::predicates::{
-    prove_predicate, verify_predicate, PredicateKind, PredicateProof, PredicateStatement,
-};
+#[cfg(test)]
+use bud_proof::predicates::prove_predicate;
+#[cfg(test)]
+use bud_proof::predicates::verify_predicate;
+#[cfg(test)]
+use bud_proof::predicates::{PredicateKind, PredicateProof, PredicateStatement};
+#[cfg(test)]
 use bud_vm::GOLDILOCKS_P;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 use crate::core::address::Address;
+#[cfg(test)]
 use crate::core::chain_config::Network;
+#[cfg(test)]
 use crate::core::hash::hash_fields_bytes;
 
+#[cfg(test)]
 use super::super::seal::padme_padded_len;
 
 /// Cross-owner private dedup stays closed on testnet.
@@ -29,21 +39,19 @@ pub const TESTNET_PRIVATE_DEDUP_ENABLED: bool = false;
 
 /// Maximum private deduplication OPRF queries per account per epoch.
 /// Convenience: exposed for rate-limiter inspection and tests.
-pub const MAX_PRIVATE_DEDUP_QUERIES_PER_EPOCH: u32 = 16;
+#[cfg(test)]
+const MAX_PRIVATE_DEDUP_QUERIES_PER_EPOCH: u32 = 16;
 
-/// Minimum threshold OPRF committee shares required to finalize a dedup tag.
-/// Convenience: exposed for committee setup.
-pub const DEFAULT_OPRF_THRESHOLD: usize = 3;
-
-const OPRF_SHARE_DOMAIN: &[u8] = b"budlum/bud/private-dedup/oprf-share/v1";
-const OPRF_FINAL_DOMAIN: &[u8] = b"budlum/bud/private-dedup/oprf-final/v1";
+#[cfg(test)]
 const OWNERSHIP_PROOF_DOMAIN: &[u8] = b"budlum/bud/private-dedup/budzero-ownership/v1";
+#[cfg(test)]
 const BLINDED_NFT_DOMAIN: &[u8] = b"budlum/bud/private-dedup/blinded-nft/v1";
 
 /// Errors raised by private cross-owner sealed deduplication.
 /// Convenience: exposed for upload gateway and RPC callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrivateDedupError {
+#[cfg(test)]
+enum PrivateDedupError {
     /// Subsystem disabled in current network epoch.
     Disabled,
     /// Per-account per-epoch query quota exceeded.
@@ -52,81 +60,15 @@ pub enum PrivateDedupError {
         epoch: u64,
         limit: u32,
     },
-    /// Insufficient or duplicate threshold OPRF shares.
-    InsufficientOprfShares { got: usize, threshold: usize },
     /// Missing or invalid `BudZero` ownership proof.
     InvalidOwnershipProof(&'static str),
-}
-
-/// Experimental transcript share, not a threshold OPRF evaluation.
-/// Convenience: exposed for threshold OPRF committee messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThresholdOprfShare {
-    pub member_index: u16,
-    pub partial_tag: [u8; 32],
-}
-
-impl ThresholdOprfShare {
-    /// Produce a deterministic transcript hash; this is not an OPRF.
-    /// Convenience: exposed for committee signer nodes.
-    #[must_use]
-    pub fn evaluate(
-        member_index: u16,
-        member_secret_share: &[u8; 32],
-        blinded_input: &[u8; 32],
-    ) -> Self {
-        let partial_tag = hash_fields_bytes(&[
-            OPRF_SHARE_DOMAIN,
-            &member_index.to_le_bytes(),
-            member_secret_share,
-            blinded_input,
-        ]);
-        Self {
-            member_index,
-            partial_tag,
-        }
-    }
-}
-
-/// Combine distinct transcript shares. This is not a threshold OPRF.
-/// Convenience: exposed for threshold OPRF aggregation.
-///
-/// # Errors
-///
-/// Returns [`PrivateDedupError::InsufficientOprfShares`] when fewer than `threshold`
-/// distinct committee members contributed.
-pub fn combine_threshold_oprf_shares(
-    blinded_input: &[u8; 32],
-    shares: &[ThresholdOprfShare],
-    threshold: usize,
-) -> Result<[u8; 32], PrivateDedupError> {
-    let required = threshold.max(1);
-    let mut by_member: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
-    for s in shares {
-        by_member.entry(s.member_index).or_insert(s.partial_tag);
-    }
-    if by_member.len() < required {
-        return Err(PrivateDedupError::InsufficientOprfShares {
-            got: by_member.len(),
-            threshold: required,
-        });
-    }
-    let mut folded = Vec::with_capacity(required.saturating_mul(34));
-    for (idx, tag) in by_member.into_iter().take(required) {
-        folded.extend_from_slice(&idx.to_le_bytes());
-        folded.extend_from_slice(&tag);
-    }
-    Ok(hash_fields_bytes(&[
-        OPRF_FINAL_DOMAIN,
-        blinded_input,
-        &folded,
-    ]))
 }
 
 /// `BudZero` Plonky3 STARK-backed ownership proof bundle.
 /// Convenience: exposed for upload prover and verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnershipProofBundle {
+#[cfg(test)]
+struct OwnershipProofBundle {
     pub claimant: Address,
     pub epoch: u64,
     pub oprf_tag: [u8; 32],
@@ -135,6 +77,7 @@ pub struct OwnershipProofBundle {
     pub stark_proof_bytes: Vec<u8>,
 }
 
+#[cfg(test)]
 fn ownership_predicate_statement(
     claimant: &Address,
     epoch: u64,
@@ -164,6 +107,7 @@ fn ownership_predicate_statement(
     }
 }
 
+#[cfg(test)]
 impl OwnershipProofBundle {
     /// Attempt a `BudZero` ownership proof.
     ///
@@ -176,7 +120,8 @@ impl OwnershipProofBundle {
     ///
     /// Returns [`PrivateDedupError::InvalidOwnershipProof`] if proving is
     /// unavailable or the proof cannot be serialized within the size bound.
-    pub fn prove_plaintext_ownership(
+    #[cfg(test)]
+    fn prove_plaintext_ownership(
         claimant: Address,
         epoch: u64,
         oprf_tag: [u8; 32],
@@ -220,6 +165,7 @@ impl OwnershipProofBundle {
         })
     }
 
+    #[cfg(test)]
     fn verify_statement(
         &self,
         expected_claimant: &Address,
@@ -290,7 +236,8 @@ impl OwnershipProofBundle {
 ///
 /// Convenience: exposed for Deed/NFT minting records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlindedDedupRecord {
+#[cfg(test)]
+struct BlindedDedupRecord {
     pub blinded_nft_slot: [u8; 32],
     pub padme_bucket_bytes: u64,
     pub charged_fee_atoms: u64,
@@ -299,7 +246,8 @@ pub struct BlindedDedupRecord {
 /// Request parameters for [`PrivateDedupEngine::submit_sealed_upload`].
 /// Convenience: exposed for upload validator admission.
 #[derive(Debug, Clone)]
-pub struct SealedDedupSubmission {
+#[cfg(test)]
+struct SealedDedupSubmission {
     pub caller: Address,
     pub epoch: u64,
     pub oprf_tag: [u8; 32],
@@ -311,20 +259,24 @@ pub struct SealedDedupSubmission {
 /// Private cross-owner deduplication coordinator.
 /// Convenience: exposed for upload validators and expansion storage state.
 #[derive(Debug, Clone)]
-pub struct PrivateDedupEngine {
+#[cfg(test)]
+struct PrivateDedupEngine {
     pub enabled: bool,
     pub max_queries_per_epoch: u32,
     pub sealed_pool_average_fee_atoms: u64,
     rate_counters: BTreeMap<(u64, Address), u32>,
     known_tags: BTreeSet<[u8; 32]>,
+    #[cfg(test)]
     committed_ref_counts: BTreeMap<[u8; 32], u64>,
     pending_epoch_deltas: BTreeMap<[u8; 32], u64>,
 }
 
+#[cfg(test)]
 impl PrivateDedupEngine {
     /// Create a new [`PrivateDedupEngine`].
     /// Convenience: exposed for storage state initialization.
     #[must_use]
+    #[cfg(test)]
     pub const fn new(enabled: bool, sealed_pool_average_fee_atoms: u64) -> Self {
         Self {
             enabled,
@@ -332,6 +284,7 @@ impl PrivateDedupEngine {
             sealed_pool_average_fee_atoms,
             rate_counters: BTreeMap::new(),
             known_tags: BTreeSet::new(),
+            #[cfg(test)]
             committed_ref_counts: BTreeMap::new(),
             pending_epoch_deltas: BTreeMap::new(),
         }
@@ -340,7 +293,8 @@ impl PrivateDedupEngine {
     /// Publicly observable reference count snapshot (updated ONLY at epoch flush boundaries).
     /// Convenience: exposed for epoch audit inspection.
     #[must_use]
-    pub fn public_epoch_ref_total(&self) -> u64 {
+    #[cfg(test)]
+    fn public_epoch_ref_total(&self) -> u64 {
         self.committed_ref_counts.values().copied().sum()
     }
 
@@ -353,7 +307,8 @@ impl PrivateDedupEngine {
     /// # Errors
     ///
     /// Returns [`PrivateDedupError`] if disabled, rate-limited, or missing a valid ownership proof.
-    pub fn submit_sealed_upload(
+    #[cfg(test)]
+    fn submit_sealed_upload(
         &mut self,
         req: SealedDedupSubmission,
     ) -> Result<BlindedDedupRecord, PrivateDedupError> {
@@ -411,7 +366,8 @@ impl PrivateDedupEngine {
 
     /// Flush batched reference counts at epoch boundary.
     /// Convenience: exposed for end-of-epoch storage settlement.
-    pub fn flush_epoch_batch(&mut self) -> usize {
+    #[cfg(test)]
+    fn flush_epoch_batch(&mut self) -> usize {
         let touched = self.pending_epoch_deltas.len();
         let drained: Vec<([u8; 32], u64)> = self
             .pending_epoch_deltas

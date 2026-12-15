@@ -344,7 +344,8 @@ impl AppIsolationPolicy {
     /// A policy entry is a prefix, so `bud_storage` allows
     /// `bud_storageGetGrant` and `bud_storageGetObject`.
     #[must_use]
-    pub fn allows_method(&self, method: &str) -> bool {
+    #[cfg(test)]
+    fn allows_method(&self, method: &str) -> bool {
         self.rpc_methods
             .iter()
             .any(|allowed| method.starts_with(allowed.as_str()))
