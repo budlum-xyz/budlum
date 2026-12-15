@@ -460,6 +460,48 @@ mod tests {
         );
     }
 
+    /// Golden bytes of the dense formats: the 1 bit grey picture of one
+    /// plane and the 4 bit palette picture of three, under the compressor
+    /// `Cargo.lock` pins. The pictures are committed bytes like the screen
+    /// frame's (`png::tests::png_bytes_match_the_golden_digest`); a change
+    /// here changes them and needs a recorded decision, not a new constant.
+    #[test]
+    fn dense_pictures_match_their_golden_digests() {
+        use sha2::{Digest, Sha256};
+        let hex = |png: &[u8]| -> String {
+            Sha256::digest(png)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let grey = OpticalLayout {
+            planes: 1,
+            tiles_x: 2,
+            tiles_y: 1,
+            module_px: 2,
+            qr_version: 10,
+        };
+        let symbols: Vec<Vec<u8>> = (0..2).map(|i| payload(100 + i, 200)).collect();
+        let one_bit = render_png(&grey, RasterKind::Dense, &symbols).unwrap();
+        let colour = OpticalLayout { planes: 3, ..grey };
+        let symbols: Vec<Vec<u8>> = (0..6).map(|i| payload(200 + i, 200)).collect();
+        let four_bit = render_png(&colour, RasterKind::Dense, &symbols).unwrap();
+        // IHDR bit depth and colour type: 1 bit grey, 4 bit palette.
+        assert_eq!((one_bit.get(24), one_bit.get(25)), (Some(&1), Some(&0)));
+        assert_eq!((four_bit.get(24), four_bit.get(25)), (Some(&4), Some(&3)));
+        assert_eq!(
+            [hex(&one_bit), hex(&four_bit)],
+            [GOLDEN_DENSE_1BIT_SHA256, GOLDEN_DENSE_4BIT_SHA256],
+            "dense PNG bytes drifted from their golden digests"
+        );
+    }
+
+    /// `flate2` 1.1.9 with `miniz_oxide` 0.8.9, `Compression::best()`.
+    const GOLDEN_DENSE_1BIT_SHA256: &str =
+        "f0c4efcd874a8f0c50677c99ad256823b3356342ec2cf2273c58ee8a61b4358c";
+    const GOLDEN_DENSE_4BIT_SHA256: &str =
+        "22e87206c166ba0244f697447acc6b811df991095c9c63316ea24a8693d2c615";
+
     #[test]
     fn one_dense_symbol_is_within_its_size_bound() {
         let layout = OpticalLayout {
