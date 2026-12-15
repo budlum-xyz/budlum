@@ -42,6 +42,8 @@ pub mod bridge_negatives;
 #[cfg(test)]
 pub mod bud_custody_acceptance;
 #[cfg(test)]
+pub mod bud_party_records;
+#[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]
 pub mod chain_id_registry_locks;

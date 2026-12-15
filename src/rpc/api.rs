@@ -1663,6 +1663,15 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Party records: `{"record"}` answers that record, `{"address"}` every
+    /// record the address is a party to, each with its parties, heads,
+    /// confirmations, epochs and bound NFTs.
+    #[method(name = "bud_storageGetPartyRecords")]
+    async fn storage_get_party_records(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The grant row of `grant_tag` and its status (`active`, `expired`,
     /// `revoked`) at the live epoch, or null.
     #[method(name = "bud_storageGetGrant")]

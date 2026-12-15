@@ -1061,6 +1061,139 @@ impl Lifetime {
     }
 }
 
+/// One on-chain step of `bud party`: each a transaction this wallet signs,
+/// waited for until it is in a block.
+pub(super) enum PartyStep {
+    /// Register the record of a session's heads, paid for `days`.
+    Register {
+        /// The session.
+        session: [u8; 32],
+        /// The parties, sorted.
+        parties: Vec<[u8; 32]>,
+        /// One head a party, in party order.
+        heads: Vec<budlum_core::bud::party::chain::PartyHead>,
+        /// Paid lifetime in days.
+        days: u64,
+    },
+    /// Confirm a record.
+    Confirm([u8; 32]),
+    /// Mint an NFT over a confirmed record and bind it.
+    Mint([u8; 32]),
+    /// Take this wallet's confirmation and NFT off a record.
+    Leave([u8; 32]),
+    /// Extend a record by `days`.
+    Renew {
+        /// The record.
+        record: [u8; 32],
+        /// Days added.
+        days: u64,
+    },
+    /// Take this wallet's NFT off a record.
+    Unbind([u8; 32]),
+}
+
+/// Run one on-chain `bud party` step signed by `signer`.
+pub(super) fn party_step(rpc_url: &str, signer: &V5Signer, step: PartyStep) -> Result<(), String> {
+    let mut s = Session::open(rpc_url, signer, 0)?;
+    match step {
+        PartyStep::Register {
+            session,
+            parties,
+            heads,
+            days,
+        } => {
+            let lifetime_epochs = s.plan(1, Lifetime::Days(days))?.lifetime_epochs;
+            let key = budlum_core::bud::registry::party_record_key(&session, &parties, &heads);
+            let hash = s.send_bud(BudTx::RegisterPartyRecord {
+                session_id: session,
+                parties,
+                heads,
+                lifetime_epochs,
+            })?;
+            s.wait_included(&[hash])?;
+            println!(
+                "record {} registered; every other party confirms it",
+                hex::encode(key)
+            );
+        }
+        PartyStep::Confirm(record) => {
+            let hash = s.send_bud(BudTx::ConfirmPartyRecord { record })?;
+            s.wait_included(&[hash])?;
+            println!("record {} confirmed", hex::encode(record));
+        }
+        PartyStep::Mint(record) => {
+            // The record key is the sealed metadata commitment: the record
+            // names heads, not one content.
+            let data = bincode::serialize(&NftMintData {
+                object: record,
+                meta: NftMeta::Sealed {
+                    meta_commitment: record,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+            let before = s.nfts_over(&record)?;
+            let hash = s.send(TransactionType::NftMint, data)?;
+            s.wait_included(&[hash])?;
+            let id = s
+                .nfts_over(&record)?
+                .into_iter()
+                .find(|id| !before.contains(id))
+                .ok_or("the mint left no NFT over the record")?;
+            let hash = s.send_bud(BudTx::BindPartyNft {
+                nft: derive_bud_nft_id(id),
+                record,
+            })?;
+            s.wait_included(&[hash])?;
+            println!("minted NFT {id} over record {}", hex::encode(record));
+        }
+        PartyStep::Leave(record) => {
+            let hash = s.send_bud(BudTx::LeavePartyRecord { record })?;
+            s.wait_included(&[hash])?;
+            println!("left record {}", hex::encode(record));
+        }
+        PartyStep::Renew { record, days } => {
+            let extra_epochs = s.plan(1, Lifetime::Days(days))?.lifetime_epochs;
+            let hash = s.send_bud(BudTx::RenewPartyRecord {
+                record,
+                extra_epochs,
+            })?;
+            s.wait_included(&[hash])?;
+            println!(
+                "record {} renewed by {extra_epochs} epochs",
+                hex::encode(record)
+            );
+        }
+        PartyStep::Unbind(record) => {
+            let me = s.address_hex();
+            let answer = s.call(
+                "bud_storageGetPartyRecords",
+                json!({ "record": hex::encode(record) }),
+            )?;
+            let nft = answer
+                .get("records")
+                .and_then(Value::as_array)
+                .and_then(|records| records.first())
+                .and_then(|r| r.get("nfts"))
+                .and_then(Value::as_array)
+                .and_then(|nfts| {
+                    nfts.iter()
+                        .find(|n| n.get("holder").and_then(Value::as_str) == Some(me.as_str()))
+                })
+                .and_then(|n| n.get("nft_id").and_then(Value::as_str))
+                .ok_or("this wallet bound no NFT to the record")?;
+            let nft = super::hex32(nft, "the bound NFT id")?;
+            let hash = s.send_bud(BudTx::UnbindPartyNft { nft })?;
+            s.wait_included(&[hash])?;
+            println!(
+                "NFT {} unbound from record {}",
+                hex::encode(nft),
+                hex::encode(record)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `bud bns publish-site`: the site at `root` as public objects and a
 /// manifest the name points at.
 pub(super) fn publish_site(

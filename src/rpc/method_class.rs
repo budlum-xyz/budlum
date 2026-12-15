@@ -301,6 +301,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageGetSale", Public, Read),
     row("bud_storageResolveLink", Public, Read),
     row("bud_storageGetNftObject", Public, Read),
+    row("bud_storageGetPartyRecords", Public, Read),
     row("bud_storageGetGrant", Public, Read),
     row("bud_storagePutSymbols", Public, LocalAdmin),
     row("bud_storageUploadOpen", Public, LocalAdmin),

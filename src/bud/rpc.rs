@@ -10,7 +10,9 @@
 //!   `bud_storageGetCustody`, `bud_storageGetGrant` (the 112-byte row and its
 //!   status), `bud_storageGetLineage` (an NFT's lineage chain, checked),
 //!   `bud_storageGetNftObject` (the record an NFT names),
-//!   `bud_storageGetCatalog` (where a wallet's catalog stands).
+//!   `bud_storageGetCatalog` (where a wallet's catalog stands),
+//!   `bud_storageGetPartyRecords` (a party record, or every record an
+//!   address is a party to).
 //! * Planning: `bud_storagePlan` (the canonical layout, fault base,
 //!   placement epoch and fee for a length, standalone and as a delta).
 //! * Symbols and paid public decode: `bud_storageGetSymbols`,
@@ -59,6 +61,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetGrant",
     "bud_storageGetLineage",
     "bud_storageGetNftObject",
+    "bud_storageGetPartyRecords",
     "bud_storageGetCatalog",
     "bud_storageGetBoard",
     "bud_storageFindBase",
@@ -581,6 +584,7 @@ impl BudRpcService {
                 }))
             }
             "bud_storageGetNftObject" => Self::nft_object(params, view),
+            "bud_storageGetPartyRecords" => Self::party_records(params, view),
             "bud_storageGetCatalog" => {
                 let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
                 Ok(registry.query_json(&BudQuery::Catalog(tag)))
@@ -868,6 +872,58 @@ impl BudRpcService {
     /// The record an NFT names. `nft` is the `SocialFi` id (a number, or its
     /// decimal string) or the 32-byte B.U.D. NFT id in hex; for a `SocialFi`
     /// id the answer adds the NFT itself.
+    /// `{"record"}`: that party record; `{"address"}`: every record the
+    /// address is a party to. Each with its parties, heads, confirmations,
+    /// epochs and the NFTs bound to it.
+    fn party_records(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
+        let registry = view.registry;
+        let keys: Vec<[u8; 32]> = if let Some(record) = params.get("record") {
+            vec![parse_hex32(Some(record), "record")?]
+        } else {
+            let address: Address = parse_hex32(params.get("address"), "address")?;
+            registry.party_records_of(&address)
+        };
+        let records: Vec<Value> = keys
+            .iter()
+            .filter_map(|key| {
+                registry.party_record(key).map(|r| {
+                    let heads: Vec<Value> = r
+                        .heads
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "head": hex::encode(h.head),
+                                "objects": h.objects,
+                                "bytes": h.bytes,
+                            })
+                        })
+                        .collect();
+                    let nfts: Vec<Value> = registry
+                        .party_nfts_of(key)
+                        .into_iter()
+                        .map(|(nft, holder)| {
+                            json!({ "nft_id": hex::encode(nft), "holder": hex::encode(holder) })
+                        })
+                        .collect();
+                    json!({
+                        "record": hex::encode(key),
+                        "session": hex::encode(r.session_id),
+                        "parties": r.parties.iter().map(hex::encode).collect::<Vec<_>>(),
+                        "heads": heads,
+                        "registrar": hex::encode(r.registrar),
+                        "confirmed": r.confirmed.iter().map(hex::encode).collect::<Vec<_>>(),
+                        "fully_confirmed": r.is_confirmed(),
+                        "registered_at": r.registered_at,
+                        "pending_until": r.pending_until,
+                        "expires_at": r.expires_at,
+                        "nfts": nfts,
+                    })
+                })
+            })
+            .collect();
+        Ok(json!({ "epoch": registry.epoch(), "records": records }))
+    }
+
     fn nft_object(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
         // With `owner` and `object`, the NFTs that owner holds over the
         // object and whether each is bound to it: what a client reads back
@@ -887,6 +943,10 @@ impl BudRpcService {
                         "socialfi_id": id,
                         "nft_id": hex::encode(bud_nft),
                         "bound": view.registry.nft_object(&bud_nft) == Some(object),
+                        "party_bound": view
+                            .registry
+                            .party_nft(&bud_nft)
+                            .is_some_and(|(record, _)| record == object),
                     })
                 })
                 .collect();

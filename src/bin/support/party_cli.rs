@@ -9,7 +9,13 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::rpc_call;
+use super::storage_cli::{party_step, PartyStep};
+use super::{hex32, rpc_call, V5Signer};
+
+/// What `bud party record` says before it puts a record on chain.
+const PUBLIC_WARNING: &str = "A party record is public: anyone reads the session id, \
+which validators were its parties, and how many links and bytes each sent. \
+The content stays sealed with the parties.";
 
 /// The most content one `bud_partySend` carries, so its hex stays well
 /// inside the RPC body bound.
@@ -103,6 +109,67 @@ pub(super) enum PartyAction {
         /// window travel as one link.
         #[arg(long, default_value_t = DEFAULT_SEGMENT_MS)]
         segment_ms: u64,
+    },
+    /// Put the session's heads on chain as a party record, paid for `--days`
+    /// (the minimum fee for every started year). The record is public:
+    /// anyone reads which validators talked and how many links each sent.
+    /// Every other party confirms it with `bud party confirm`.
+    Record {
+        /// The session id.
+        session: String,
+        /// Paid lifetime in days.
+        #[arg(long)]
+        days: u64,
+        /// Consent to the record being public without being asked.
+        #[arg(long)]
+        yes_public: bool,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Confirm a party record another party registered.
+    Confirm {
+        /// The record key.
+        record: String,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Mint an NFT over a record every party confirmed and bind it: one a
+    /// party, and it does not transfer while bound.
+    Mint {
+        /// The record key.
+        record: String,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Take your NFT off a record, so it transfers again.
+    Unbind {
+        /// The record key.
+        record: String,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Extend a record by `--days`, at the registration rate.
+    Renew {
+        /// The record key.
+        record: String,
+        /// Days added.
+        #[arg(long)]
+        days: u64,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// Leave a record: your confirmation and your NFT binding go; a record
+    /// no party confirms any more is deleted.
+    Leave {
+        /// The record key.
+        record: String,
+        #[command(flatten)]
+        signer: V5Signer,
+    },
+    /// The party records an address is a party to.
+    Records {
+        /// The address, 32 bytes of hex.
+        address: String,
     },
 }
 
@@ -237,8 +304,123 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             session,
             segment_ms,
         } => call(rpc_url, &session, segment_ms)?,
+        PartyAction::Record {
+            session,
+            days,
+            yes_public,
+            signer,
+        } => {
+            eprintln!("{PUBLIC_WARNING}");
+            if !yes_public && !consents(&mut std::io::stdin().lock())? {
+                return Err(String::from("no record: the consent was not given"));
+            }
+            let status = rpc_call(rpc_url, "bud_partyStatus", serde_json::json!([session]))?;
+            let (parties, heads) = parties_and_heads(&status)?;
+            party_step(
+                rpc_url,
+                &signer,
+                PartyStep::Register {
+                    session: hex32(&session, "the session id")?,
+                    parties,
+                    heads,
+                    days,
+                },
+            )?;
+        }
+        PartyAction::Confirm { record, signer } => {
+            party_step(
+                rpc_url,
+                &signer,
+                PartyStep::Confirm(hex32(&record, "the record")?),
+            )?;
+        }
+        PartyAction::Mint { record, signer } => {
+            party_step(
+                rpc_url,
+                &signer,
+                PartyStep::Mint(hex32(&record, "the record")?),
+            )?;
+        }
+        PartyAction::Unbind { record, signer } => {
+            party_step(
+                rpc_url,
+                &signer,
+                PartyStep::Unbind(hex32(&record, "the record")?),
+            )?;
+        }
+        PartyAction::Renew {
+            record,
+            days,
+            signer,
+        } => party_step(
+            rpc_url,
+            &signer,
+            PartyStep::Renew {
+                record: hex32(&record, "the record")?,
+                days,
+            },
+        )?,
+        PartyAction::Leave { record, signer } => {
+            party_step(
+                rpc_url,
+                &signer,
+                PartyStep::Leave(hex32(&record, "the record")?),
+            )?;
+        }
+        PartyAction::Records { address } => {
+            hex32(&address, "the address")?;
+            print(&rpc_call(
+                rpc_url,
+                "bud_storageGetPartyRecords",
+                serde_json::json!([{ "address": address }]),
+            )?);
+        }
     }
     Ok(())
+}
+
+/// Ask for consent on `input`: only `yes` gives it.
+fn consents(input: &mut dyn std::io::BufRead) -> Result<bool, String> {
+    eprint!("Type yes to put this record on chain: ");
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the answer: {e}"))?;
+    Ok(line.trim() == "yes")
+}
+
+/// The parties and their heads of a `bud_partyStatus` answer, in party
+/// order.
+fn parties_and_heads(
+    status: &serde_json::Value,
+) -> Result<
+    (
+        Vec<[u8; 32]>,
+        Vec<budlum_core::bud::party::chain::PartyHead>,
+    ),
+    String,
+> {
+    let rows = status["parties"]
+        .as_array()
+        .ok_or("the node answered no parties")?;
+    let mut parties = Vec::with_capacity(rows.len());
+    let mut heads = Vec::with_capacity(rows.len());
+    for row in rows {
+        parties.push(hex32(
+            row["address"].as_str().unwrap_or_default(),
+            "a party",
+        )?);
+        heads.push(budlum_core::bud::party::chain::PartyHead {
+            head: hex32(row["head"].as_str().unwrap_or_default(), "a head")?,
+            objects: row["objects"]
+                .as_u64()
+                .ok_or("a head without its link count")?,
+            bytes: row["bytes"]
+                .as_u64()
+                .ok_or("a head without its byte count")?,
+        });
+    }
+    Ok((parties, heads))
 }
 
 /// Write one message into `dir` as `<sender>-<first seq>`: what was
@@ -382,6 +564,25 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_party_record_needs_consent_and_reads_its_heads_in_party_order() {
+        assert!(consents(&mut "yes\n".as_bytes()).unwrap());
+        assert!(!consents(&mut "y\n".as_bytes()).unwrap());
+        assert!(!consents(&mut "".as_bytes()).unwrap());
+        let status = serde_json::json!({
+            "parties": [
+                { "address": hex::encode([1u8; 32]), "head": hex::encode([5u8; 32]), "objects": 2, "bytes": 30 },
+                { "address": hex::encode([2u8; 32]), "head": hex::encode([6u8; 32]), "objects": 3, "bytes": 40 },
+            ]
+        });
+        let (parties, heads) = parties_and_heads(&status).unwrap();
+        assert_eq!(parties, vec![[1u8; 32], [2u8; 32]]);
+        assert_eq!(heads[1].head, [6u8; 32]);
+        assert_eq!((heads[1].objects, heads[1].bytes), (3, 40));
+        let broken = serde_json::json!({ "parties": [{ "address": "00" }] });
+        assert!(parties_and_heads(&broken).is_err());
+    }
 
     #[test]
     fn call_records_round_trip_and_an_oversized_one_is_refused() {

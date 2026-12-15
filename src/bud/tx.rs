@@ -283,6 +283,52 @@ pub enum BudTx {
         /// The gateway that served the upload, as its receipt names it.
         gateway: Option<Address>,
     },
+    /// Record the heads a party session's parties agreed on. Signed by one
+    /// of the parties, who pays the minimum fee for every started year of
+    /// `lifetime_epochs` and confirms it; every other party confirms with
+    /// its own [`BudTx::ConfirmPartyRecord`]. Every party must be in the
+    /// validator directory.
+    RegisterPartyRecord {
+        /// The session.
+        session_id: [u8; 32],
+        /// The parties, sorted and distinct, the signer among them.
+        parties: Vec<Address>,
+        /// One head a party, in party order.
+        heads: Vec<crate::bud::party::chain::PartyHead>,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+    },
+    /// Confirm a party record. Signed by a party that has not confirmed it.
+    ConfirmPartyRecord {
+        /// The record key.
+        record: [u8; 32],
+    },
+    /// Bind an NFT the signer owns to a record every party confirmed: one
+    /// NFT a party. A bound NFT does not transfer. Signed by the party.
+    BindPartyNft {
+        /// The NFT.
+        nft: NftId,
+        /// The record key.
+        record: [u8; 32],
+    },
+    /// Take the signer's NFT off the party record it is bound to.
+    UnbindPartyNft {
+        /// The NFT.
+        nft: NftId,
+    },
+    /// Extend a party record at the registration rate. Signed by a party.
+    RenewPartyRecord {
+        /// The record key.
+        record: [u8; 32],
+        /// Epochs added to its end.
+        extra_epochs: u64,
+    },
+    /// Leave a party record: the signer's confirmation and NFT binding go,
+    /// and a record no party confirms any more is deleted.
+    LeavePartyRecord {
+        /// The record key.
+        record: [u8; 32],
+    },
 }
 
 /// What an applied transaction did.
@@ -335,6 +381,11 @@ pub enum Applied {
     RetireCompleted(Option<(NftId, Address)>),
     /// A Polen sale step; the atoms it moves through the sale escrow.
     SaleMoved(crate::data_market::sale::SaleFlow),
+    /// A party record was registered or renewed; the fee it paid.
+    PartyPaid(u64),
+    /// A party record was confirmed or left, or a party NFT bound or
+    /// unbound.
+    PartyMoved,
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -613,6 +664,44 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => registry
             .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
             .map(Applied::Registered),
+        BudTx::RegisterPartyRecord {
+            session_id,
+            parties,
+            heads,
+            lifetime_epochs,
+        } => {
+            let validators: std::collections::BTreeSet<Address> =
+                validator_keys.keys().copied().collect();
+            registry
+                .register_party_record(
+                    signer,
+                    session_id,
+                    parties,
+                    heads,
+                    lifetime_epochs,
+                    &validators,
+                    epoch,
+                )
+                .map(Applied::PartyPaid)
+        }
+        BudTx::ConfirmPartyRecord { record } => registry
+            .confirm_party_record(&signer, &record, epoch)
+            .map(|()| Applied::PartyMoved),
+        BudTx::BindPartyNft { nft, record } => registry
+            .bind_party_nft(signer, verified_nft_owner, nft, &record)
+            .map(|()| Applied::PartyMoved),
+        BudTx::UnbindPartyNft { nft } => registry
+            .unbind_party_nft(&signer, &nft)
+            .map(|()| Applied::PartyMoved),
+        BudTx::RenewPartyRecord {
+            record,
+            extra_epochs,
+        } => registry
+            .renew_party_record(&signer, &record, extra_epochs)
+            .map(Applied::PartyPaid),
+        BudTx::LeavePartyRecord { record } => registry
+            .leave_party_record(&signer, &record)
+            .map(|()| Applied::PartyMoved),
     }
 }
 

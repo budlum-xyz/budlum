@@ -773,7 +773,7 @@ enum WorkAction {
 }
 
 /// Where a V5 command finds its key and its password.
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone, Debug)]
 struct V5Signer {
     /// The wallet key file (`bud wallet create` or `import`).
     #[arg(long, required = true)]

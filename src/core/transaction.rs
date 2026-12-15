@@ -4579,6 +4579,51 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u64(out, *lifetime_epochs);
             put_option_fixed32(out, *gateway);
         }
+        BudTx::RegisterPartyRecord {
+            session_id,
+            parties,
+            heads,
+            lifetime_epochs,
+        } => {
+            put_u8(out, 31);
+            put_fixed(out, session_id);
+            put_u64(out, parties.len() as u64);
+            for party in parties {
+                put_fixed(out, party);
+            }
+            put_u64(out, heads.len() as u64);
+            for head in heads {
+                put_fixed(out, &head.head);
+                put_u64(out, head.objects);
+                put_u64(out, head.bytes);
+            }
+            put_u64(out, *lifetime_epochs);
+        }
+        BudTx::ConfirmPartyRecord { record } => {
+            put_u8(out, 32);
+            put_fixed(out, record);
+        }
+        BudTx::BindPartyNft { nft, record } => {
+            put_u8(out, 33);
+            put_fixed(out, nft);
+            put_fixed(out, record);
+        }
+        BudTx::UnbindPartyNft { nft } => {
+            put_u8(out, 34);
+            put_fixed(out, nft);
+        }
+        BudTx::RenewPartyRecord {
+            record,
+            extra_epochs,
+        } => {
+            put_u8(out, 35);
+            put_fixed(out, record);
+            put_u64(out, *extra_epochs);
+        }
+        BudTx::LeavePartyRecord { record } => {
+            put_u8(out, 36);
+            put_fixed(out, record);
+        }
     }
 }
 

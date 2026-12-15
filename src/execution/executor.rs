@@ -2013,10 +2013,29 @@ impl Executor {
                 // id that object's record holds: the sender supplies only
                 // the object and the metadata, never a content id of their
                 // own. A replaced object is followed to its successor.
+                // A party NFT names a party record every party confirmed:
+                // only a party mints it, and it is sealed with no length,
+                // since the record names heads, not one content.
+                let party_record = state
+                    .bud
+                    .party_record(&data.object)
+                    .filter(|r| r.is_confirmed() && r.is_party(&tx.from.0))
+                    .map(|_| {
+                        (
+                            data.object,
+                            crate::bud::content_id::ContentId {
+                                kind: crate::bud::ContentIdKind::Sealed,
+                                digest: data.object,
+                                len: 0,
+                            },
+                            tx.from.0,
+                        )
+                    });
                 let (object, content_id, object_owner) = state
                     .bud
                     .resolve_live_object(&data.object)
                     .map(|(key, entry)| (key, entry.record.content_id, entry.owner))
+                    .or(party_record)
                     .ok_or_else(|| {
                         BudlumError::validation(
                             "nft_unknown_object",
@@ -4546,6 +4565,41 @@ impl Executor {
                     BudTx::BurnReference { nft } => state.bud.nft_object(nft).map_or(0, |key| {
                         state.bud.handover_fee(&key, tx.from.as_bytes(), Some(nft))
                     }),
+                    // A party record pays the minimum fee for every started
+                    // year, all of it to the custody endowment account; a
+                    // record the registry would refuse is refused here,
+                    // before any fee.
+                    BudTx::RegisterPartyRecord {
+                        session_id,
+                        parties,
+                        heads,
+                        lifetime_epochs,
+                    } => {
+                        let validators: std::collections::BTreeSet<[u8; 32]> = parties
+                            .iter()
+                            .filter(|p| state.validator_directory.get(&Address::from(**p)).is_some())
+                            .copied()
+                            .collect();
+                        state
+                            .bud
+                            .check_party_record(
+                                tx.from.as_bytes(),
+                                session_id,
+                                parties,
+                                heads,
+                                *lifetime_epochs,
+                                &validators,
+                                state.epoch_index,
+                            )
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
+                    }
+                    BudTx::RenewPartyRecord {
+                        record,
+                        extra_epochs,
+                    } => state
+                        .bud
+                        .check_party_renewal(tx.from.as_bytes(), record, *extra_epochs)
+                        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?,
                     // The release fee is escrowed for the board members.
                     BudTx::ConsumeGrant { fee_atoms, .. } => *fee_atoms,
                     // A listing's bond and a purchase's price go to the
@@ -4622,6 +4676,15 @@ impl Executor {
                                 .marketplace
                                 .check_content_may_be_public(&record.content_id)
                                 .map_err(|e| BudlumError::validation("bud_refused", e))?;
+                        }
+                    }
+                    // The parties the validator directory holds; the
+                    // registry refuses a record naming anyone else.
+                    BudTx::RegisterPartyRecord { parties, .. } => {
+                        for party in parties {
+                            if let Some(r) = state.validator_directory.get(&Address::from(*party)) {
+                                validator_keys.insert(*party, r.operator_key.clone());
+                            }
                         }
                     }
                     BudTx::ReplaceObject { attestations, .. } => {
@@ -4726,6 +4789,12 @@ impl Executor {
                         .nft_registry
                         .signer_owns_bud_nft_id(&tx.from, nft)
                         .then_some(*tx.from.as_bytes()),
+                    // A party NFT is owned by the signer and names the
+                    // record it binds to.
+                    BudTx::BindPartyNft { nft, record } => state
+                        .nft_registry
+                        .signer_owns_bud_nft_id_over(&tx.from, nft, record)
+                        .then_some(*tx.from.as_bytes()),
                     _ => None,
                 };
                 // A retirement moves NFTs too: each move is planned on the NFT
@@ -4812,7 +4881,7 @@ impl Executor {
                     | Applied::Replaced(_)
                     | Applied::Renewed(_)
                     | Applied::PaidFallbackView => pre_storage_fee,
-                    Applied::Bound(fee) | Applied::HandedOver(fee) => fee,
+                    Applied::Bound(fee) | Applied::HandedOver(fee) | Applied::PartyPaid(fee) => fee,
                     _ => 0,
                 };
                 // A board grant's release fee sits in that grant's own

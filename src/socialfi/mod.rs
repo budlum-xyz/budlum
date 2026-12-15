@@ -488,6 +488,25 @@ impl NftRegistry {
             })
         })
     }
+
+    /// Whether `signer` owns the NFT behind `bud_nft_id` and that NFT names
+    /// `object`: a party NFT names its party record.
+    pub(crate) fn signer_owns_bud_nft_id_over(
+        &self,
+        signer: &Address,
+        bud_nft_id: &crate::bud::registry::NftId,
+        object: &[u8; 32],
+    ) -> bool {
+        self.ownership.get(signer).is_some_and(|ids| {
+            ids.iter().any(|id| {
+                self.nfts.get(id).is_some_and(|nft| {
+                    nft.owner == *signer
+                        && nft.object == *object
+                        && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                })
+            })
+        })
+    }
 }
 
 impl NftRegistry {

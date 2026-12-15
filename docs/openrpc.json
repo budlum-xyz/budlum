@@ -5214,6 +5214,25 @@
       "x-listener": "public"
     },
     {
+      "description": "Party records: `{\"record\"}` answers that record, `{\"address\"}` every\nrecord the address is a party to, each with its parties, heads,\nconfirmations, epochs and bound NFTs.",
+      "name": "bud_storageGetPartyRecords",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Party records: `{\"record\"}` answers that record, `{\"address\"}` every record the address is a party to, each with its parties, heads, confirmations, epochs and bound NFTs.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The grant row of `grant_tag` and its status (`active`, `expired`,\n`revoked`) at the live epoch, or null.",
       "name": "bud_storageGetGrant",
       "paramStructure": "by-position",

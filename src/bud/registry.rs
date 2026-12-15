@@ -756,6 +756,10 @@ pub enum RegistryError {
         /// The entry.
         object: ObjectKey,
     },
+    /// A party record step was refused, naming the rule.
+    Party(&'static str),
+    /// The NFT is bound to a party record and does not move.
+    PartyBound,
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -767,6 +771,10 @@ impl From<GrantBudError> for RegistryError {
 #[path = "registry_maps.rs"]
 mod maps;
 pub use maps::{MapEntry, MapFees, CASCADE_PER_EPOCH, MAX_MAP_BASES, MAX_MAP_DEPTH};
+
+#[path = "registry_party.rs"]
+mod party_records;
+pub use party_records::{party_record_key, PartyRecord, PARTY_RECORD_TAG};
 
 /// An RPC read of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -870,6 +878,12 @@ pub struct BudRegistry {
     /// Parts deleted maps left, with the owner each was queued for, in
     /// order; the epoch step deletes them ([`CASCADE_PER_EPOCH`] at a time).
     cascade: Vec<(ObjectKey, Address)>,
+    /// Party records, by record key.
+    #[serde(with = "crate::core::map_keys")]
+    party_records: BTreeMap<[u8; 32], PartyRecord>,
+    /// NFTs bound to party records: the record and the party that bound it.
+    #[serde(with = "crate::core::map_keys")]
+    party_nfts: BTreeMap<NftId, ([u8; 32], Address)>,
     /// The registry root at the start of each epoch while a retirement is
     /// open: the checkpoint roots a lineage's record inclusions are checked
     /// against.
@@ -1045,6 +1059,10 @@ struct FlatRegistry {
     #[serde(default)]
     cascade: Vec<(ObjectKey, Address)>,
     #[serde(default)]
+    party_records: Vec<([u8; 32], PartyRecord)>,
+    #[serde(default)]
+    party_nfts: Vec<(NftId, ([u8; 32], Address))>,
+    #[serde(default)]
     epoch_roots: Vec<(u64, [u8; 32])>,
     #[serde(default)]
     params: BudParams,
@@ -1094,6 +1112,8 @@ impl From<BudRegistry> for FlatRegistry {
             maps: r.maps.into_iter().collect(),
             part_of: r.part_of.into_iter().collect(),
             cascade: r.cascade,
+            party_records: r.party_records.into_iter().collect(),
+            party_nfts: r.party_nfts.into_iter().collect(),
             epoch_roots: r.epoch_roots.into_iter().collect(),
             params: r.params,
             directory: r.directory,
@@ -1140,6 +1160,8 @@ impl From<FlatRegistry> for BudRegistry {
             maps: f.maps.into_iter().collect(),
             part_of: f.part_of.into_iter().collect(),
             cascade: f.cascade,
+            party_records: f.party_records.into_iter().collect(),
+            party_nfts: f.party_nfts.into_iter().collect(),
             epoch_roots: f.epoch_roots.into_iter().collect(),
             sketch_index,
             params: f.params,
@@ -2708,6 +2730,9 @@ impl BudRegistry {
         if nft_owner != Some(holder) {
             return Err(RegistryError::NotAuthorized);
         }
+        if self.party_nfts.contains_key(&nft) {
+            return Err(RegistryError::PartyBound);
+        }
         if self.nfts.contains_key(&nft) {
             return Err(RegistryError::NftAlreadyBound);
         }
@@ -3358,6 +3383,9 @@ impl BudRegistry {
         from: &Address,
         to: &Address,
     ) -> Result<bool, RegistryError> {
+        if self.party_nfts.contains_key(nft) {
+            return Err(RegistryError::PartyBound);
+        }
         let Some((key, holder)) = self.nfts.get(nft).copied() else {
             return Ok(false);
         };
@@ -5063,6 +5091,7 @@ impl BudRegistry {
         self.open_audits(epoch);
         self.advance_retirements(epoch, opening_root);
         self.drain_cascade(epoch);
+        self.expire_party_records(epoch);
         self.prune_snapshots();
     }
 
@@ -6520,6 +6549,8 @@ impl BudRegistry {
             && self.replacements.is_empty()
             && self.paid_views.is_empty()
             && self.retirements.is_empty()
+            && self.party_records.is_empty()
+            && self.party_nfts.is_empty()
             && self.epoch_roots.is_empty()
             && self.params == BudParams::default()
             && self.directory.holders().is_empty()
@@ -6730,6 +6761,7 @@ impl BudRegistry {
         for (i, (part, owner)) in self.cascade.iter().enumerate() {
             fold(&[b"cascade", &(i as u64).to_le_bytes(), part, owner]);
         }
+        self.fold_party(&mut fold);
         for (epoch, root) in &self.epoch_roots {
             fold(&[b"epoch_root", &epoch.to_le_bytes(), root]);
         }
