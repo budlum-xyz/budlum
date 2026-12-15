@@ -955,8 +955,22 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
         .register_dependency(delta_key, alice_base)
         .unwrap();
     assert_eq!(state.bud.refcount(&alice_base), 2);
-    // The last reference of a base with a live dependent retires it: the
-    // base stays, the NFT is `Burning`, and it burns only once.
+    // Under the testnet handover rule, an owner whose base carries only its
+    // own dependents is refused: there is nobody to hand it to.
+    assert!(
+        apply(
+            &mut state,
+            &storage_tx(alice, 6, 1, 0, BudTx::BurnReference { nft: base_nft }),
+        )
+        .is_err(),
+        "a base carrying only its owner's dependents is not handed over"
+    );
+    assert!(!state.bud.is_burning(&base_nft));
+    // Under rebasing, the last reference of a base with a live dependent
+    // retires it: the base stays, the NFT is `Burning`, and it burns once.
+    let mut rebase = state.bud.params().clone();
+    rebase.reference.retire_mode = crate::bud::params::RetireMode::Rebase;
+    state.bud.set_params(rebase);
     apply(
         &mut state,
         &storage_tx(alice, 6, 1, 0, BudTx::BurnReference { nft: base_nft }),
