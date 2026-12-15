@@ -17,16 +17,16 @@ use crate::crypto::hpke::{HpkeEnvelope, HpkeKeyPair};
 use zeroize::Zeroizing;
 
 /// The session id tag.
-pub const PARTY_SESSION_TAG: &[u8] = b"BDLM_BUD_PARTY_SESSION_V1";
+const PARTY_SESSION_TAG: &[u8] = b"BDLM_BUD_PARTY_SESSION_V1";
 
 /// The sender key tag.
-pub const PARTY_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_KEY_V1";
+const PARTY_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_KEY_V1";
 
 /// The link content key tag.
-pub const PARTY_LINK_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_LINK_KEY_V1";
+const PARTY_LINK_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_LINK_KEY_V1";
 
 /// The capsule's HPKE `info`.
-pub const PARTY_CAPSULE_TAG: &[u8] = b"BDLM_BUD_PARTY_CAPSULE_V1";
+const PARTY_CAPSULE_TAG: &[u8] = b"BDLM_BUD_PARTY_CAPSULE_V1";
 
 /// What a session carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

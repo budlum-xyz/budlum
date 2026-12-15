@@ -22,7 +22,7 @@ use crate::bud::content_ref::ContentRef;
 /// something the browser treats as executable under a type the policy did not
 /// consider. `text/html` is here because a site is HTML; nothing that requires
 /// a plugin is.
-pub const ALLOWED_MIME_TYPES: &[&str] = &[
+const ALLOWED_MIME_TYPES: &[&str] = &[
     "text/html",
     "text/css",
     "text/plain",

@@ -61,6 +61,7 @@ pub mod keys;
 pub mod limits;
 pub mod lineage;
 pub mod live;
+#[cfg(test)]
 pub mod live_broadcast;
 pub mod maintenance;
 pub mod meter;
@@ -116,12 +117,9 @@ pub use fountain::verify::{
     ObjectCheckError,
 };
 pub use fountain::{
-    encode_stream, FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind,
-    VerifiedSymbol,
+    FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind, VerifiedSymbol,
 };
-pub use frame::{
-    frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN, BUD_FRAME_MAGIC,
-};
+pub use frame::{frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN};
 pub use grants::{
     build_grant, capsule_commitment, check_capsule, compute_grant_tag, link_receive_key,
     revoke_lock, BoardShare, Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
@@ -136,10 +134,6 @@ pub use limits::{BudLimits, OpticalProfile, Profile, ProfileId};
 pub use live::{
     verify_chain, LiveActivation, LiveContext, LiveError, LiveFrame, LiveSegment, LiveStream,
     RatiolessPlan, StreamEnd, ViewerTicket, ACTIVATION, LIVE_SEGMENT_MS, MAX_JOIN_LATENCY_MS,
-};
-pub use live_broadcast::{
-    BroadcastDriver, BroadcastError, LiveGateway, LiveGatewayRefusal, MAX_LIVE_PENDING_SYMBOLS,
-    MAX_LIVE_SUBSCRIBERS,
 };
 pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk};
 pub use meter::{Meter, MeterError};
@@ -197,16 +191,13 @@ pub use upload::{
     FULL_PIXEL_VERIFY_CEILING_BYTES, MAX_CONCURRENT_SESSIONS_PER_IP, MAX_UPLOAD_SESSION_BYTES,
     UPLOAD_PROTOCOL_ID,
 };
-pub use video::{
-    chain_segment_video_digests, fold_frame_digests, video_commitment, video_commitment_from_frames,
-};
+pub use video::{video_commitment, video_commitment_from_frames};
 pub use view::{
     collect_symbols_full_then_mobile, fallback_decode_public, view_from_network,
     MemorySymbolNetwork, NetworkSymbolSource, PaidViewReceipt, ViewBudError,
     MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{
-    proof_for, root_of, verify_member, volume_id_of, AggregationVolume, Freed, PathStep, Removal,
-    Visibility, VolumeError, VolumeMember, DEFAULT_VOLUME_BYTES, MAX_MEMBERS, MAX_PATH,
-    RECODE_DEADLINE_SECS, VOLUME_TAG,
+    proof_for, root_of, verify_member, volume_id_of, AggregationVolume, PathStep, Visibility,
+    VolumeError, VolumeMember, DEFAULT_VOLUME_BYTES, MAX_MEMBERS,
 };

@@ -770,11 +770,11 @@ impl From<GrantBudError> for RegistryError {
 
 #[path = "registry_maps.rs"]
 mod maps;
-pub use maps::{MapEntry, MapFees, CASCADE_PER_EPOCH, MAX_MAP_BASES, MAX_MAP_DEPTH};
+pub use maps::{MapEntry, MapFees};
 
 #[path = "registry_party.rs"]
 mod party_records;
-pub use party_records::{party_record_key, PartyRecord, PARTY_RECORD_TAG};
+pub use party_records::{party_record_key, PartyRecord};
 
 /// An RPC read of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,7 +876,7 @@ pub struct BudRegistry {
     #[serde(with = "crate::core::map_keys")]
     part_of: BTreeMap<ObjectKey, ObjectKey>,
     /// Parts deleted maps left, with the owner each was queued for, in
-    /// order; the epoch step deletes them ([`CASCADE_PER_EPOCH`] at a time).
+    /// order; the epoch step deletes them (a bounded number at a time).
     cascade: Vec<(ObjectKey, Address)>,
     /// Party records, by record key.
     #[serde(with = "crate::core::map_keys")]
@@ -4999,19 +4999,6 @@ impl BudRegistry {
         }
     }
 
-    /// Every `(object, segment)` with a renewal waiting for its new holder:
-    /// the open repair duties.
-    #[must_use]
-    pub fn all_repairs_due(&self) -> Vec<(ObjectKey, u64)> {
-        let mut out = Vec::new();
-        for key in self.objects.keys() {
-            for seg in self.repairs_due(key) {
-                out.push((*key, seg));
-            }
-        }
-        out
-    }
-
     /// The segments of `key` with a renewal waiting for its new holder.
     #[must_use]
     pub fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
@@ -5045,7 +5032,7 @@ impl BudRegistry {
 
     /// Every renewal not acknowledged yet, with its object, in object key
     /// order: what some repairer still owes. The repairer at a height is
-    /// [`crate::bud::duty::repairer_at`], which moves past the one the
+    /// the duty planner's `repairer_for`, which moves past the one the
     /// renewal names every 20 blocks.
     #[must_use]
     pub fn open_renewals(&self) -> Vec<(ObjectKey, Renewal)> {

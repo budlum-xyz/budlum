@@ -30,14 +30,14 @@ use crate::bud::meter::Meter;
 use std::io::{Read, Write};
 
 /// The first bytes of a frame stream file.
-pub const FRAME_STREAM_MAGIC: [u8; 8] = *b"BUDFRMS1";
+const FRAME_STREAM_MAGIC: [u8; 8] = *b"BUDFRMS1";
 
 /// The frame stream header length: magic, profile, symbol size, frame count
 /// and commitment.
-pub const FRAME_STREAM_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 32;
+const FRAME_STREAM_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 32;
 
 /// The PNG signature, which an APNG shares.
-pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// The largest chunk an APNG reader takes: a picture at the side ceiling
 /// in RGB with its filter bytes, deflated no worse than stored.
@@ -67,6 +67,8 @@ impl ContainerKind {
 }
 
 /// Why a container was refused.
+///
+/// Convenience: the refusal of the frame stream and APNG readers and writers, which `src/bin/support/storage_qr.rs` drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerError {
     /// The first bytes are no container this module reads.
@@ -536,7 +538,7 @@ impl<R: Read> ApngReader<R> {
     ///
     /// [`ContainerError::Malformed`] for a picture with no data, and the
     /// reader's error.
-    pub fn next_picture(&mut self) -> Result<Option<Vec<u8>>, ContainerError> {
+    fn next_picture(&mut self) -> Result<Option<Vec<u8>>, ContainerError> {
         if self.done >= self.pictures {
             return Ok(None);
         }

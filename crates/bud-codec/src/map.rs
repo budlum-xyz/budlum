@@ -28,14 +28,14 @@ use std::io::{Read, Write};
 pub const REFERENCE_MAP: CodecId = 28;
 
 /// The map format's version byte.
-pub const MAP_VERSION: u8 = 1;
+const MAP_VERSION: u8 = 1;
 
 /// The most bases one map names.
 pub const MAX_MAP_BASES: u64 = 1_024;
 
 /// The most coded bytes one literal carries: a literal decodes to at most
 /// one block, and no open codec doubles a block.
-pub const MAX_LITERAL_CODED: u64 = 2 * MAX_BLOCK_BYTES;
+const MAX_LITERAL_CODED: u64 = 2 * MAX_BLOCK_BYTES;
 
 /// Bytes passed from a base reader to the writer at a time.
 const COPY_CHUNK: usize = 64 << 10;
@@ -139,7 +139,7 @@ impl<R: Read> Counted<R> {
 /// Whether a literal may carry `codec`: an open codec that needs no base,
 /// neither a frame nor a map.
 #[must_use]
-pub const fn literal_codec_allowed(codec: CodecId) -> bool {
+const fn literal_codec_allowed(codec: CodecId) -> bool {
     crate::is_open(codec)
         && !matches!(
             codec,
@@ -186,6 +186,8 @@ fn read_bases<R: Read>(src: &mut Counted<R>) -> Result<Vec<[u8; 32]>, CodecError
 }
 
 /// What [`decode_map`] read.
+///
+/// Convenience: re-exported for the fuzz target `fuzz/fuzz_targets/bud_codec_map_decode.rs` and the readers of a map's header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapSummary {
     /// The digests of the bases the map names.
@@ -476,6 +478,8 @@ pub fn map_content_len<R: Read>(payload: R) -> Result<u64, CodecError> {
 /// # Errors
 ///
 /// As [`decode_map`], and a base that is not as long as a copy needs.
+///
+/// Convenience: public for the fuzz target `fuzz/fuzz_targets/bud_codec_map_decode.rs`.
 pub fn decode_map_in_memory(
     payload: &[u8],
     bases: &[&[u8]],
@@ -598,7 +602,7 @@ impl MapWriter {
     ///
     /// [`CodecError::Encode`] for a codec a literal may not carry, a length
     /// outside `1..=8 MiB` or coded bytes that do not decode to it.
-    pub fn literal_coded(
+    fn literal_coded(
         &mut self,
         codec: CodecId,
         coded: &[u8],

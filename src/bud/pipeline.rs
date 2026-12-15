@@ -17,7 +17,6 @@
 //! The codec register sits between content and payload: the upload path
 //! selects the codec and stores its payload, the view path decodes it back.
 //! Nothing after the object changes with the codec.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 //!
 //! WIRING: library - verify_volume_symbols: the reader-side check a client runs on the symbols it collected for a placed volume; the node stores and serves symbols and does not recover volumes.
 

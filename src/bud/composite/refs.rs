@@ -16,13 +16,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 /// One chunk in this many is an anchor, chosen by its digest.
-pub const ANCHOR_EVERY: u64 = 16;
+const ANCHOR_EVERY: u64 = 16;
 
 /// The most anchors the table holds.
-pub const MAX_ANCHORS: usize = 4 << 20;
+const MAX_ANCHORS: usize = 4 << 20;
 
 /// The shortest verified run that becomes a copy.
-pub const MIN_RUN: u64 = 64 << 10;
+const MIN_RUN: u64 = 64 << 10;
 
 /// Bytes compared at a time while a run grows.
 const GROW_STEP: usize = 64 << 10;
@@ -107,6 +107,8 @@ pub enum Piece {
 }
 
 /// What a content repeats, as pieces in order.
+///
+/// Convenience: the answer of `find_runs` and `layout_map`, which `src/bin/support/storage_refs.rs` calls.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefLayout {
     /// The pieces, covering the content exactly once.
@@ -130,7 +132,7 @@ impl RefLayout {
 
     /// The bytes copied from each named base, by its place.
     #[must_use]
-    pub fn copied_from_bases(&self) -> BTreeMap<usize, u64> {
+    fn copied_from_bases(&self) -> BTreeMap<usize, u64> {
         let mut out = BTreeMap::new();
         for p in &self.pieces {
             if let Piece::Copy {

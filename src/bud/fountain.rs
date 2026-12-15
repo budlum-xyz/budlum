@@ -28,15 +28,16 @@
 //! 24-bit ESI with no degree counter, so independence does not saturate, and
 //! every length and offset is `u64`, so the only object ceiling is the genesis
 //! parameter `BudLimits::max_object_bytes`.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::limits::Profile;
 use super::meter::{Meter, MeterError};
+#[cfg(test)]
 use super::segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 use raptorq::{
     extended_source_block_symbols, EncodingPacket, ObjectTransmissionInformation, PayloadId,
     SourceBlockDecoder, SourceBlockEncoder,
 };
+#[cfg(test)]
 use std::io::Read;
 
 pub mod verify;
@@ -176,6 +177,7 @@ impl SegmentEncoder {
     /// The inclusive largest ESI this encoder can produce after accounting
     /// for RFC 6330 source-block padding.
     #[must_use]
+    #[cfg(test)]
     pub fn max_esi(&self) -> u32 {
         max_esi(self.k)
     }
@@ -355,10 +357,8 @@ impl SegmentDecoder {
 ///
 /// [`FountainError::ObjectTooLarge`] when `object_len` is above
 /// `max_object_bytes`.
-pub const fn check_object_ceiling(
-    object_len: u64,
-    max_object_bytes: u64,
-) -> Result<(), FountainError> {
+#[cfg(test)]
+const fn check_object_ceiling(object_len: u64, max_object_bytes: u64) -> Result<(), FountainError> {
     if object_len > max_object_bytes {
         return Err(FountainError::ObjectTooLarge {
             len: object_len,
@@ -380,7 +380,8 @@ pub const fn check_object_ceiling(
 /// [`FountainError::ObjectTooLarge`] when `object_len` is above
 /// `max_object_bytes`, [`FountainError::Io`] when the reader fails or ends
 /// before `object_len` bytes, a coding error, or the error `sink` returns.
-pub fn encode_stream<R, F>(
+#[cfg(test)]
+fn encode_stream<R, F>(
     mut reader: R,
     object_len: u64,
     profile: &Profile,

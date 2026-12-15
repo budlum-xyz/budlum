@@ -206,7 +206,7 @@ pub fn write_chunk(out: &mut Vec<u8>, ty: [u8; 4], data: &[u8]) {
 /// # Errors
 ///
 /// [`QrPngError::Compress`].
-pub fn zlib_deflate(data: &[u8]) -> Result<Vec<u8>, QrPngError> {
+fn zlib_deflate(data: &[u8]) -> Result<Vec<u8>, QrPngError> {
     let mut out = Vec::new();
     zlib_deflate_via(data, &mut out)?;
     Ok(out)

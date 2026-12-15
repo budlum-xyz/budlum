@@ -9,13 +9,12 @@
 //!
 //! A content id never changes. The object that carries the content may change
 //! (a better codec, a new dictionary); the content id does not.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The tag that derives the sealed-id MAC key from the content key.
-pub const SEALED_ID_TAG: &[u8] = b"BDLM_BUD_CID_SEALED_V1";
+const SEALED_ID_TAG: &[u8] = b"BDLM_BUD_CID_SEALED_V1";
 
 /// Which rule produced a [`ContentId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

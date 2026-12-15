@@ -15,7 +15,7 @@ use super::*;
 use crate::bud::party::chain::PartyHead;
 
 /// The party record key tag.
-pub const PARTY_RECORD_TAG: &[u8] = b"BDLM_BUD_PARTY_RECORD_V1";
+const PARTY_RECORD_TAG: &[u8] = b"BDLM_BUD_PARTY_RECORD_V1";
 
 /// A record of the heads a session's parties agreed on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,12 +131,6 @@ impl BudRegistry {
             .collect()
     }
 
-    /// Whether `nft` is bound to a party record.
-    #[must_use]
-    pub fn is_party_bound(&self, nft: &NftId) -> bool {
-        self.party_nfts.contains_key(nft)
-    }
-
     /// The fee for `epochs` of a record's life: the minimum fee for every
     /// started year.
     ///
@@ -144,7 +138,7 @@ impl BudRegistry {
     ///
     /// [`RegistryError::BadLifetime`] for zero epochs and
     /// [`RegistryError::FeeOverflow`] when the fee does not fit.
-    pub fn party_fee(&self, epochs: u64) -> Result<u64, RegistryError> {
+    fn party_fee(&self, epochs: u64) -> Result<u64, RegistryError> {
         if epochs == 0 {
             return Err(RegistryError::BadLifetime);
         }

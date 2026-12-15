@@ -22,18 +22,20 @@ use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
 /// The most objects the queue holds at once.
-pub const MAX_QUEUED_OBJECTS: usize = 32;
+const MAX_QUEUED_OBJECTS: usize = 32;
 
 /// The most symbol bytes the queue holds at once.
-pub const MAX_QUEUED_BYTES: u64 = 512 << 20;
+const MAX_QUEUED_BYTES: u64 = 512 << 20;
 
 /// How long an object waits for its registration before it is dropped.
-pub const REGISTRATION_WAIT_SECS: u64 = 3_600;
+const REGISTRATION_WAIT_SECS: u64 = 3_600;
 
 /// How long a delivered object's status is kept.
-pub const STATUS_KEEP_SECS: u64 = 3_600;
+const STATUS_KEEP_SECS: u64 = 3_600;
 
 /// Why the queue refused an object.
+///
+/// Convenience: the refusal of `DeliveryQueue::enqueue`, which `src/bud/rpc.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryError {
     /// The queue is full: try again later or upload through another gateway.

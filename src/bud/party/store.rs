@@ -21,7 +21,11 @@ use crate::core::hash::hash_fields_bytes;
 pub const PARTY_STORE_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_STORE_KEY_V1";
 
 /// The prefix of every party key in the node's database.
-pub const PARTY_PREFIX: &[u8] = b"BUD_PARTY:";
+const KEY_PREFIX: &[u8] = b"BUD_PARTY:";
+
+/// [`KEY_PREFIX`], for the tests that read the node's database.
+#[cfg(test)]
+pub const PARTY_PREFIX: &[u8] = KEY_PREFIX;
 
 /// The default store bound, in bytes (64 GiB).
 pub const DEFAULT_STORE_MAX_BYTES: u64 = 64 << 30;
@@ -61,11 +65,12 @@ impl<T: PartyKv + ?Sized> PartyKv for Box<T> {
     }
 }
 
-/// An in-memory key-value space: tests and a phone core before it has a
-/// database.
+/// An in-memory key-value space for the tests.
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub struct MemoryKv(pub std::collections::BTreeMap<Vec<u8>, Vec<u8>>);
 
+#[cfg(test)]
 impl PartyKv for MemoryKv {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.0.get(key).cloned()
@@ -99,6 +104,8 @@ pub enum SessionState {
 }
 
 /// A stored session.
+///
+/// Convenience: the answer of `PartyStore::session`, which `src/network/party.rs` reads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredSession {
     /// The parties, sorted.
@@ -134,7 +141,7 @@ fn xor(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 }
 
 fn key(parts: &[&[u8]]) -> Vec<u8> {
-    let mut k = PARTY_PREFIX.to_vec();
+    let mut k = KEY_PREFIX.to_vec();
     for p in parts {
         k.extend_from_slice(p);
     }
@@ -263,7 +270,7 @@ impl<K: PartyKv> PartyStore<K> {
         self.kv
             .keys(&key(&[b"s"]))
             .iter()
-            .filter_map(|k| k.get(PARTY_PREFIX.len() + 1..)?.try_into().ok())
+            .filter_map(|k| k.get(KEY_PREFIX.len() + 1..)?.try_into().ok())
             .collect()
     }
 
@@ -279,7 +286,7 @@ impl<K: PartyKv> PartyStore<K> {
 
     /// This node's sender key in session `id`.
     #[must_use]
-    pub fn my_key(&self, id: &[u8; 32]) -> Option<SenderKey> {
+    fn my_key(&self, id: &[u8; 32]) -> Option<SenderKey> {
         Some(self.secret(id)?.sender_key(id, &self.me))
     }
 
@@ -529,7 +536,7 @@ impl<K: PartyKv> PartyStore<K> {
             .keys(&key(&[b"d", to]))
             .iter()
             .filter_map(|k| {
-                let rest = k.get(PARTY_PREFIX.len() + 1 + 32..)?;
+                let rest = k.get(KEY_PREFIX.len() + 1 + 32..)?;
                 let id: [u8; 32] = rest.get(..32)?.try_into().ok()?;
                 let seq = u64::from_be_bytes(rest.get(32..40)?.try_into().ok()?);
                 Some((id, seq))
@@ -621,7 +628,7 @@ impl<K: PartyKv> PartyStore<K> {
             .keys(&key(&[b"k"]))
             .iter()
             .filter_map(|k| {
-                let rest = k.get(PARTY_PREFIX.len() + 1..)?;
+                let rest = k.get(KEY_PREFIX.len() + 1..)?;
                 Some((
                     rest.get(..32)?.try_into().ok()?,
                     rest.get(32..64)?.try_into().ok()?,

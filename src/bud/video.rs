@@ -14,14 +14,14 @@ use crate::core::hash::hash_fields_bytes;
 use std::io::Read;
 
 /// Domain-separation tag for per-segment logical frame folding.
-pub const BUD_VIDEO_SEG_TAG: &[u8] = b"BDLM_BUD_VIDEO_SEG_V1";
+const BUD_VIDEO_SEG_TAG: &[u8] = b"BDLM_BUD_VIDEO_SEG_V1";
 
 /// Domain-separation tag for chaining segment video digests into the stream commitment.
-pub const BUD_VIDEO_TAG: &[u8] = b"BDLM_BUD_VIDEO_V1";
+const BUD_VIDEO_TAG: &[u8] = b"BDLM_BUD_VIDEO_V1";
 
 /// Fold the ordered logical frame digests of `segment` into one segment digest.
 #[must_use]
-pub fn fold_frame_digests(segment: u64, frame_digests: &[[u8; 32]]) -> [u8; 32] {
+fn fold_frame_digests(segment: u64, frame_digests: &[[u8; 32]]) -> [u8; 32] {
     let mut acc = hash_fields_bytes(&[
         BUD_VIDEO_SEG_TAG,
         b"init",
@@ -36,7 +36,7 @@ pub fn fold_frame_digests(segment: u64, frame_digests: &[[u8; 32]]) -> [u8; 32] 
 
 /// Chain ordered per-segment folded digests into one 32-byte video commitment.
 #[must_use]
-pub fn chain_segment_video_digests(segment_digests: &[[u8; 32]]) -> [u8; 32] {
+fn chain_segment_video_digests(segment_digests: &[[u8; 32]]) -> [u8; 32] {
     let mut acc = hash_fields_bytes(&[
         BUD_VIDEO_TAG,
         b"init",
@@ -55,7 +55,7 @@ pub fn chain_segment_video_digests(segment_digests: &[[u8; 32]]) -> [u8; 32] {
 /// [`fold_frame_digests`] and [`chain_segment_video_digests`] over the same
 /// frames, independent of layout and container.
 #[derive(Debug, Clone, Default)]
-pub struct VideoFolder {
+struct VideoFolder {
     current: Option<u64>,
     frames: Vec<[u8; 32]>,
     segments: Vec<[u8; 32]>,
@@ -121,7 +121,7 @@ pub fn video_commitment_from_frames(frames: &[BudFrame]) -> Result<[u8; 32], Fra
 /// # Errors
 ///
 /// As [`stream_object_frames`].
-pub fn video_commitment_of_reader(
+fn video_commitment_of_reader(
     reader: &mut dyn Read,
     object_len: u64,
     profile: &Profile,

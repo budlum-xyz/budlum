@@ -546,6 +546,8 @@ pub mod wasm_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::app_bundle::verify_app_bundle`].
+    ///
+    /// Convenience: a `#[wasm_bindgen]` export a browser page calls.
     #[wasm_bindgen]
     pub fn verify_app_bundle(
         name: &str,

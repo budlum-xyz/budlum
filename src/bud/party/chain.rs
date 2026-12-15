@@ -21,11 +21,11 @@ use crate::bud::segment::commit_object;
 use crate::core::hash::hash_fields_bytes;
 
 /// The chain origin tag.
-pub const PARTY_CHAIN_TAG: &[u8] = b"BDLM_BUD_PARTY_CHAIN_V1";
+const PARTY_CHAIN_TAG: &[u8] = b"BDLM_BUD_PARTY_CHAIN_V1";
 
 /// What the first link of `sender`'s chain in `session_id` follows.
 #[must_use]
-pub fn chain_origin(session_id: &[u8; 32], sender: &Address) -> [u8; 32] {
+fn chain_origin(session_id: &[u8; 32], sender: &Address) -> [u8; 32] {
     hash_fields_bytes(&[PARTY_CHAIN_TAG, session_id, sender])
 }
 
@@ -125,7 +125,7 @@ pub fn seal_link(
 ///
 /// [`PartyError::BadLink`] for an object that is not one, and
 /// [`PartyError::BrokenChain`] for one that follows another head.
-pub fn check_link(link: &[u8], prev: &[u8; 32]) -> Result<[u8; 32], PartyError> {
+fn check_link(link: &[u8], prev: &[u8; 32]) -> Result<[u8; 32], PartyError> {
     let object = decode_link(link)?;
     if object.header.prev_object != Some(*prev) {
         return Err(PartyError::BrokenChain { expected: *prev });

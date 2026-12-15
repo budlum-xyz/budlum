@@ -15,10 +15,14 @@ use crate::core::hash::hash_fields_bytes;
 use std::io::Read;
 
 /// Domain-separation tag for logical frame digests.
-pub const BUD_FRAME_TAG: &[u8] = b"BDLM_BUD_FRAME_V1";
+const BUD_FRAME_TAG: &[u8] = b"BDLM_BUD_FRAME_V1";
 
 /// Wire magic of a self-describing B.U.D. frame.
-pub const BUD_FRAME_MAGIC: [u8; 4] = *b"BUDF";
+const FRAME_MAGIC: [u8; 4] = *b"BUDF";
+
+/// [`FRAME_MAGIC`], for the tests that build frames by hand.
+#[cfg(test)]
+pub const BUD_FRAME_MAGIC: [u8; 4] = FRAME_MAGIC;
 
 /// Fixed header length in bytes (`4 + 1 + 1 + 8 + 4 + 4 + 4 = 26`).
 pub const BUD_FRAME_HEADER_LEN: usize = 26;
@@ -121,7 +125,7 @@ impl BudFrame {
     #[must_use]
     pub fn encode_wire(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(BUD_FRAME_HEADER_LEN.saturating_add(self.data.len()));
-        out.extend_from_slice(&BUD_FRAME_MAGIC);
+        out.extend_from_slice(&FRAME_MAGIC);
         let kind_tag = match self.kind {
             SymbolKind::Source => KIND_SOURCE,
             SymbolKind::Repair => KIND_REPAIR,
@@ -152,7 +156,7 @@ impl BudFrame {
         if payload.is_empty() {
             return Err(FrameWireError::Truncated);
         }
-        if header.get(..4) != Some(BUD_FRAME_MAGIC.as_slice()) {
+        if header.get(..4) != Some(FRAME_MAGIC.as_slice()) {
             return Err(FrameWireError::BadMagic);
         }
         let kind_tag = header.get(4).copied().ok_or(FrameWireError::Truncated)?;

@@ -25,9 +25,10 @@
 //!
 //! The parser never panics, never allocates from an untrusted length before
 //! it has checked the bytes are there, and charges a [`Meter`] for the copy.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use super::content_id::{ContentId, ContentIdKind, PublicHasher};
+#[cfg(test)]
+use super::content_id::PublicHasher;
+use super::content_id::{ContentId, ContentIdKind};
 use super::limits::{Profile, ProfileId};
 use super::meter::{Meter, MeterError};
 use super::varint::{self, VarintError};
@@ -149,7 +150,7 @@ impl From<MeterError> for Bof1Error {
 /// The registered dictionary indices. Only 0 (no dictionary) until the
 /// dictionary registry opens.
 #[must_use]
-pub const fn dictionary_is_registered(index: u32) -> bool {
+const fn dictionary_is_registered(index: u32) -> bool {
     index == 0
 }
 
@@ -349,9 +350,15 @@ impl<'a> Reader<'a> {
 }
 
 impl Object {
-    /// A public object with the raw codec: the payload is the content.
+    /// A public object with the raw codec, for the tests.
+    #[cfg(test)]
     #[must_use]
     pub fn raw_public(content: &[u8]) -> Self {
+        Self::raw(content)
+    }
+
+    /// A public object with the raw codec: the payload is the content.
+    fn raw(content: &[u8]) -> Self {
         let id = ContentId::public(content);
         Self {
             header: Header {
@@ -388,7 +395,7 @@ impl Object {
             if payload != content {
                 return Err(Bof1Error::ContentMismatch);
             }
-            return Ok(Self::raw_public(content));
+            return Ok(Self::raw(content));
         }
         let decoded =
             bud_codec::decode(codec, &payload, id.len).map_err(|_| Bof1Error::ContentMismatch)?;
@@ -487,6 +494,7 @@ impl Object {
     ///
     /// [`Bof1Error::ContentMismatch`] for a sealed object, an object without
     /// a base, another base, or a payload that does not rebuild the content.
+    #[cfg(test)]
     pub fn public_content_with_base(&self, base: &[u8]) -> Result<Vec<u8>, Bof1Error> {
         let mut at = base;
         self.public_content_with_base_at(&mut at, ContentId::public(base).digest)
@@ -541,7 +549,7 @@ impl Object {
     /// # Errors
     ///
     /// [`Bof1Error::Inconsistent`] naming the first field that disagrees.
-    pub fn check_consistent(&self) -> Result<(), Bof1Error> {
+    fn check_consistent(&self) -> Result<(), Bof1Error> {
         let h = &self.header;
         if h.flags.has(Flags::HAS_BASE) != h.base.is_some() {
             return Err(Bof1Error::Inconsistent("base"));
@@ -607,6 +615,8 @@ impl Object {
     ///
     /// [`Bof1Error::ContentMismatch`] when the object is sealed, uses another
     /// codec, or its payload does not match the content length and digest.
+    ///
+    /// Convenience: public for the fuzz target `fuzz/fuzz_targets/bud_bof1_decode.rs`.
     pub fn raw_public_content(&self) -> Result<&[u8], Bof1Error> {
         let h = &self.header;
         if h.is_sealed() || h.codec != CODEC_RAW {
@@ -666,7 +676,8 @@ impl Object {
     /// [`Bof1Error::ContentMismatch`] for a sealed object, another codec, a
     /// map that does not decode, or content whose length or digest is not
     /// the header's.
-    pub fn map_content<B: bud_codec::BaseReader, W: std::io::Write>(
+    #[cfg(test)]
+    fn map_content<B: bud_codec::BaseReader, W: std::io::Write>(
         &self,
         bases: &mut B,
         out: &mut W,

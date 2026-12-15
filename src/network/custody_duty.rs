@@ -44,6 +44,8 @@ pub struct CustodySettings {
 }
 
 /// The key a duty transaction is signed with.
+///
+/// Convenience: held by `DutySetup::On`, which `src/main.rs` matches to start the worker.
 pub enum DutySigner {
     /// The validator's account key (`--validator-key-file`).
     Validator(Box<KeyPair>),
@@ -150,7 +152,7 @@ fn unix_now() -> i64 {
 
 /// Why a repair sent nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RepairFailure {
+enum RepairFailure {
     /// The checked symbols gathered did not decode to the committed root.
     Undecodable(RepairError),
     /// The new holder has no known peer to push to.
@@ -174,7 +176,7 @@ impl std::fmt::Display for RepairFailure {
 /// again only after [`REPAIR_HANDOVER_BLOCKS`] blocks without its
 /// acknowledgement.
 #[derive(Debug, Default)]
-pub struct RepairLog(BTreeMap<(ObjectKey, u64, u32), u64>);
+struct RepairLog(BTreeMap<(ObjectKey, u64, u32), u64>);
 
 impl RepairLog {
     /// Whether `job` is due at `height`.
@@ -206,7 +208,7 @@ async fn peer_of(chain: &ChainHandle, holder: [u8; 32]) -> Option<libp2p::PeerId
 /// # Errors
 ///
 /// [`RepairFailure`]: nothing was sent.
-pub async fn repair(
+async fn repair(
     chain: &ChainHandle,
     client: &NodeClient,
     job: &RepairJob,

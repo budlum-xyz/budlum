@@ -20,7 +20,6 @@
 //! its `prev_object` link. No float or wall clock is used. Subscriber count and each subscriber queue have named bounds; the
 //! driver still snapshots every supplied segment and is not a bounded,
 //! persistent, incremental broadcast lifecycle.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -28,17 +27,18 @@ use super::bof1::{Flags, Object};
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::limits::Profile;
 use super::live::{
-    LiveActivation, LiveContext, LiveError, LiveFrame, LiveSegment, LiveStream, RatiolessPlan,
-    ViewerTicket, ACTIVATION,
+    LiveActivation, LiveContext, LiveError, LiveFrame, LiveSegment, RatiolessPlan, ACTIVATION,
 };
+#[cfg(test)]
+use super::live::{LiveStream, ViewerTicket};
 use crate::core::chain_config::{ChainId, Network};
 
 /// Testnet starting value: the largest number of simultaneous viewers of one stream.
-pub const MAX_LIVE_SUBSCRIBERS: usize = 1024;
+const MAX_LIVE_SUBSCRIBERS: usize = 1024;
 
 /// Testnet starting value: the largest pending-symbol queue of one viewer. A slow
 /// viewer loses the oldest symbol; it never grows the sender's memory.
-pub const MAX_LIVE_PENDING_SYMBOLS: usize = 4096;
+const MAX_LIVE_PENDING_SYMBOLS: usize = 4096;
 
 /// Why a live call was refused at the gateway or in the driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +76,7 @@ impl From<LiveError> for LiveGatewayRefusal {
 
 /// The one door every live object and every viewer request passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveGateway {
+struct LiveGateway {
     chain_id: ChainId,
     activation: LiveActivation,
 }
@@ -96,12 +96,6 @@ impl LiveGateway {
     #[must_use]
     pub fn testnet() -> Self {
         Self::for_chain(Network::Testnet.chain_id(), ACTIVATION)
-    }
-
-    /// The activation schedule this gateway enforces.
-    #[must_use]
-    pub const fn activation(&self) -> LiveActivation {
-        self.activation
     }
 
     /// The context a stream is created with at `height`.
@@ -153,11 +147,8 @@ impl LiveGateway {
     /// [`LiveGatewayRefusal::NotLive`] when bit1 is absent, or the activation
     /// refusals of [`Self::admit_object`]. The later broadcast service must
     /// call this door explicitly; this module does not claim that wiring.
-    pub fn admit_live_object(
-        &self,
-        object: &Object,
-        height: u64,
-    ) -> Result<(), LiveGatewayRefusal> {
+    #[cfg(test)]
+    fn admit_live_object(&self, object: &Object, height: u64) -> Result<(), LiveGatewayRefusal> {
         if !object.header.flags.has(Flags::LIVE) {
             return Err(LiveGatewayRefusal::NotLive);
         }
@@ -171,7 +162,8 @@ impl LiveGateway {
     ///
     /// The activation refusals, or [`LiveGatewayRefusal::Stream`] when the
     /// stream has no head or its head is stale.
-    pub fn admit_viewer(
+    #[cfg(test)]
+    fn admit_viewer(
         &self,
         stream: &LiveStream,
         now_ms: u64,
@@ -222,7 +214,7 @@ impl From<LiveError> for BroadcastError {
 /// subscriber holds a bounded queue and a slow subscriber drops its oldest
 /// symbol. The subscriber cap bounds queue count, but this is not a global
 /// byte-budget proof: every queue owns cloned symbol payloads.
-pub struct BroadcastDriver {
+struct BroadcastDriver {
     sources: Vec<Vec<Symbol>>,
     encoders: Vec<SegmentEncoder>,
     plan: RatiolessPlan,
@@ -316,7 +308,7 @@ impl BroadcastDriver {
     /// # Errors
     /// [`BroadcastError::BadEsi`], [`BroadcastError::UnknownSegment`],
     /// [`BroadcastError::Encode`] or [`BroadcastError::EmissionOverflow`].
-    pub fn next_symbol(&mut self) -> Result<Option<Symbol>, BroadcastError> {
+    fn next_symbol(&mut self) -> Result<Option<Symbol>, BroadcastError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -360,7 +352,7 @@ impl BroadcastDriver {
     }
 
     /// Deliver one symbol to every viewer. Returns the number of viewers.
-    pub fn fan_out(&mut self, symbol: &Symbol) -> usize {
+    fn fan_out(&mut self, symbol: &Symbol) -> usize {
         let count = self.subscribers.len();
         for (id, queue) in &mut self.subscribers {
             if queue.len() >= MAX_LIVE_PENDING_SYMBOLS {

@@ -21,10 +21,10 @@ use crate::bud::qr::encode::level_l_tables_js;
 use crate::bud::registry::ObjectKey;
 
 /// The label of the object host.
-pub const OBJECT_HOST_LABEL: &str = "bud";
+const OBJECT_HOST_LABEL: &str = "bud";
 
 /// Where an object's views start: `/o/<commitment>/<view>`.
-pub const OBJECT_VIEW_PREFIX: &str = "/o/";
+const OBJECT_VIEW_PREFIX: &str = "/o/";
 
 /// The canvas page's script, the same for every object.
 pub const QR_SCRIPT_PATH: &str = "/qr.js";
@@ -59,7 +59,7 @@ pub fn route_host(host: &str, suffix: &str) -> Option<HostRoute> {
 
 /// Whether `host` is `bud.<suffix>`, in any case and with any port.
 #[must_use]
-pub fn is_object_host(host: &str, suffix: &str) -> bool {
+fn is_object_host(host: &str, suffix: &str) -> bool {
     let Some(host) = strip_port(host.trim()) else {
         return false;
     };

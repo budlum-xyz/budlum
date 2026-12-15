@@ -85,6 +85,8 @@ pub enum RetireMode {
 }
 
 /// The reference rules: how a base retires and how many may stand on it.
+///
+/// Convenience: read as `BudParams::reference` by `src/bud/registry_maps.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceParams {
     /// How a base others stand on retires.
@@ -109,6 +111,8 @@ impl Default for ReferenceParams {
 
 /// The rules of party-held records: sessions whose bytes live only on the
 /// parties' own nodes.
+///
+/// Convenience: read as `BudParams::party` by `src/bud/registry_party.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyParams {
     /// Most parties one session or record names.

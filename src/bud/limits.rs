@@ -4,7 +4,6 @@
 //! [`BudLimits::TESTNET`] are starting points: governance changes
 //! them once measurements arrive. The segment ceiling is not a parameter: it
 //! follows from the profile (`k_max` x `symbol_size`).
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
 

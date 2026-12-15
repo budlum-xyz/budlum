@@ -13,13 +13,10 @@ use super::*;
 use crate::bud::reference::{map_bases_root, MapRef};
 
 /// Most parts the cascade deletes at one epoch step.
-pub const CASCADE_PER_EPOCH: usize = 4_096;
+const CASCADE_PER_EPOCH: usize = 4_096;
 
 /// Deepest a map stands on maps: a map over plain bases is depth 1.
-pub const MAX_MAP_DEPTH: u8 = 3;
-
-/// Most bases one map names.
-pub const MAX_MAP_BASES: usize = 1_024;
+const MAX_MAP_DEPTH: u8 = 3;
 
 /// A map's edges, as the registry keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -82,6 +79,7 @@ impl BudRegistry {
 
     /// The map `part` is a part of.
     #[must_use]
+    #[cfg(test)]
     pub fn map_of_part(&self, part: &ObjectKey) -> Option<ObjectKey> {
         self.part_of.get(part).copied()
     }
@@ -151,7 +149,7 @@ impl BudRegistry {
             .map
             .ok_or(RegistryError::BadBase("a map names its bases"))?;
         if bases.is_empty()
-            || bases.len() > MAX_MAP_BASES
+            || u64::try_from(bases.len()).map_or(true, |n| n > bud_codec::map::MAX_MAP_BASES)
             || usize::from(map.base_count) != bases.len()
             || map.bases_root != map_bases_root(bases)
             || !strictly_ascending(bases)
@@ -551,6 +549,7 @@ impl BudRegistry {
     /// The edge tables agree: every map's bases carry it, every part names
     /// a map that lists it, and no edge names a map that is gone.
     #[must_use]
+    #[cfg(test)]
     pub fn map_edges_agree(&self) -> bool {
         let maps_ok = self.maps.iter().all(|(key, entry)| {
             self.objects.contains_key(key)

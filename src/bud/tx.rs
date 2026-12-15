@@ -266,7 +266,7 @@ pub enum BudTx {
     },
     /// Register a reference map: an object (codec 28 public, codec 0
     /// sealed) that copies byte ranges of up to
-    /// [`super::registry::MAX_MAP_BASES`] bases. Its record's map field binds
+    /// [`bud_codec::map::MAX_MAP_BASES`] bases. Its record's map field binds
     /// `bases`; `parts` names, as places in `bases`, the signer's own bases
     /// that are parts of this map and go when it goes. Signed by the
     /// uploader, who pays its storage, the extension of its bases to its

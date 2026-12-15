@@ -340,6 +340,7 @@ impl LiveStream {
     /// [`LiveError::EmptyStream`] before the first segment,
     /// [`LiveError::HeadStale`] when the head is older than
     /// [`MAX_JOIN_LATENCY_MS`].
+    #[cfg(test)]
     pub fn viewer_join(&self, now_ms: u64) -> Result<ViewerTicket, LiveError> {
         let head = self.segments.last().ok_or(LiveError::EmptyStream)?;
         let latency_ms = now_ms.saturating_sub(head.end_ms);

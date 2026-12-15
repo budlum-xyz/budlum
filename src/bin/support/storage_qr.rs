@@ -456,8 +456,10 @@ fn open_spool(path: &Path) -> Result<File, String> {
 }
 
 /// What a play read.
+///
+/// Convenience: the answer of `play_offline`, which `src/bin/support/storage_cli.rs` reports.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Played {
+pub struct Played {
     pub(super) frames: u64,
     pub(super) object_len: u64,
 }
@@ -1037,6 +1039,12 @@ mod tests {
     use budlum_core::bud::composite::{map_over, MapChild};
     use budlum_core::bud::segment::commit_object;
 
+    /// A public object with the raw codec, built the way the chain checks it.
+    fn raw_object(content: &[u8]) -> Object {
+        Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, content.to_vec(), content)
+            .expect("raw content")
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "bud-qr-{name}-{}-{}",
@@ -1087,7 +1095,7 @@ mod tests {
     fn offline_play_checks_the_expected_commitment() {
         let dir = temp_dir("offline");
         let text = content(1, 9_000);
-        let object = Object::raw_public(&text);
+        let object = raw_object(&text);
         let commitment = put(&dir, &object, &FRAMES);
         let path = container_path(&dir, &commitment, ContainerKind::Frames);
         // The frame stream is its header and four bytes of length a frame.
@@ -1124,7 +1132,7 @@ mod tests {
             tiles: (2, 2),
             ..FRAMES
         };
-        put(&dir, &Object::raw_public(&base), &FRAMES);
+        put(&dir, &raw_object(&base), &FRAMES);
         let main = put(&dir, &derivative, &apng);
         let out = dir.join("piece.bin");
         play_offline(
@@ -1151,8 +1159,8 @@ mod tests {
             tiles: (2, 1),
             ..FRAMES
         };
-        let a = put(&dir, &Object::raw_public(&first), &dense);
-        let b = put(&dir, &Object::raw_public(&second), &FRAMES);
+        let a = put(&dir, &raw_object(&first), &dense);
+        let b = put(&dir, &raw_object(&second), &FRAMES);
         let plan = map_over(&[
             MapChild {
                 key: a,

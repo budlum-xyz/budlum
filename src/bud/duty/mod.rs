@@ -14,18 +14,24 @@
 pub mod plan;
 pub mod repair;
 
-pub use plan::{plan, repairer_at, DutyAt, DutyPlan, DutyTask, ShareStore};
-pub use repair::{rebuild_renewal, repair_job, RepairJob, SourceShare};
+#[cfg(test)]
+pub use plan::repairer_at;
+pub use plan::{plan, DutyAt, DutyPlan, DutyTask, ShareStore};
+pub use repair::{rebuild_renewal, repair_job, RepairJob};
 
 use super::tx::BudTx;
 
+/// Bytes kept free in the lane's share for the signature and the account
+/// policy witness a signed transaction carries beyond its unsigned form.
+const SIGNATURE_ROOM_BYTES: usize = 64 * 1024;
+
 /// Blocks a sent duty transaction may stay out of the chain before the
 /// worker stops waiting for it and plans again at the chain's nonce.
-pub const PENDING_TIMEOUT_BLOCKS: u64 = 20;
+const PENDING_TIMEOUT_BLOCKS: u64 = 20;
 
 /// A duty transaction sent and not seen in a block yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingDuty {
+struct PendingDuty {
     /// The nonce it was signed at.
     pub nonce: u64,
     /// The height it was sent at.
@@ -66,8 +72,9 @@ impl DutyWorker {
     }
 
     /// The duty transaction in flight, if any.
+    #[cfg(test)]
     #[must_use]
-    pub const fn pending(&self) -> Option<PendingDuty> {
+    const fn pending(&self) -> Option<PendingDuty> {
         self.pending
     }
 

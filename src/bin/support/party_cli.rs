@@ -623,7 +623,7 @@ fn write_message(
 }
 
 /// Read one length-prefixed record: `None` at the end of the input.
-pub(super) fn read_record(input: &mut dyn Read) -> Result<Option<Vec<u8>>, String> {
+fn read_record(input: &mut dyn Read) -> Result<Option<Vec<u8>>, String> {
     let mut len = [0u8; 4];
     match input.read_exact(&mut len) {
         Ok(()) => {}
@@ -642,7 +642,7 @@ pub(super) fn read_record(input: &mut dyn Read) -> Result<Option<Vec<u8>>, Strin
 }
 
 /// Write one length-prefixed record.
-pub(super) fn write_record(out: &mut dyn Write, record: &[u8]) -> Result<(), String> {
+fn write_record(out: &mut dyn Write, record: &[u8]) -> Result<(), String> {
     let len = u32::try_from(record.len()).map_err(|_| String::from("a segment over 4 GiB"))?;
     out.write_all(&len.to_le_bytes())
         .and_then(|()| out.write_all(record))

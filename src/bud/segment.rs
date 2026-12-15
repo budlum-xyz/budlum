@@ -17,15 +17,14 @@
 //!   commitment.
 //!
 //! Segment digests are not written in the object: they are computed from it.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::limits::Profile;
 use crate::core::hash::hash_fields_bytes;
 
 /// The segment digest tag.
-pub const SEGMENT_TAG: &[u8] = b"BDLM_BUD_SEGMENT_V1";
+const SEGMENT_TAG: &[u8] = b"BDLM_BUD_SEGMENT_V1";
 /// The object commitment tag.
-pub const OBJECT_TAG: &[u8] = b"BDLM_BUD_OBJECT_V1";
+const OBJECT_TAG: &[u8] = b"BDLM_BUD_OBJECT_V1";
 
 /// The 32-byte object commitment.
 pub type ObjectCommitment = [u8; 32];

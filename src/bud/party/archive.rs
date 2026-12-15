@@ -18,7 +18,7 @@ use crate::bud::registry::Address;
 use std::io::{Read, Write};
 
 /// The archive's magic.
-pub const ARCHIVE_MAGIC: &[u8; 9] = b"BUDPARTY1";
+const ARCHIVE_MAGIC: &[u8; 9] = b"BUDPARTY1";
 
 /// What an archive holds: the session, its parties and every sender's
 /// links in order.

@@ -24,7 +24,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Room left under the object ceiling for a part's header and coding.
-pub const PART_HEADROOM: u64 = 1 << 20;
+const PART_HEADROOM: u64 = 1 << 20;
 
 /// Children under one map.
 pub const MAP_FANOUT: u64 = 1_024;
@@ -166,7 +166,7 @@ impl CompositeShape {
 
     /// The maps of each level, the lowest first: the last level is one map.
     #[must_use]
-    pub fn maps_per_level(&self) -> Vec<u64> {
+    fn maps_per_level(&self) -> Vec<u64> {
         let mut out = Vec::new();
         let mut children = self.parts;
         for _ in 0..self.levels {
@@ -449,7 +449,7 @@ impl ObjectAt for &[u8] {
 /// # Errors
 ///
 /// A read that fails or a header that does not decode.
-pub fn object_header<O: ObjectAt + ?Sized>(
+fn object_header<O: ObjectAt + ?Sized>(
     object: &mut O,
 ) -> Result<(super::bof1::Header, u64), String> {
     let mut head = vec![0u8; usize::try_from(object.object_len().min(512)).unwrap_or(512)];
@@ -839,6 +839,8 @@ pub struct ResumeJournal {
 }
 
 /// One registered part.
+///
+/// Convenience: an entry of `ResumeJournal`, which `src/bin/support/storage_composite.rs` keeps.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JournalPart {
     /// The part's place in content order.
@@ -899,7 +901,7 @@ impl ResumeJournal {
 
     /// The index a map of `level` at place `index` is journaled under.
     #[must_use]
-    pub const fn map_index(level: u8, index: u64) -> u64 {
+    const fn map_index(level: u8, index: u64) -> u64 {
         ((level as u64) << 48) | (index & ((1 << 48) - 1))
     }
 

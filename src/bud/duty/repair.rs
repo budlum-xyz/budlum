@@ -18,6 +18,8 @@ use super::super::segment::Segmentation;
 use super::super::symbol_protocol::{verify_item, VerifiedSymbolItem};
 
 /// A live share the repairer can read symbols from.
+///
+/// Convenience: an entry of `RepairJob::sources`, which `src/network/custody_duty.rs` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceShare {
     /// The holder.

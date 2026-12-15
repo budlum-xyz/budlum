@@ -537,6 +537,8 @@ pub struct FileConfig {
 }
 
 /// `[custody]`: the custody duty worker.
+///
+/// Convenience: the `[custody]` table of the node config file, read into `FileConfig::custody`.
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct CustodySection {

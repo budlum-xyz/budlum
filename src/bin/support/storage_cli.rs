@@ -3640,14 +3640,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod lifetime_tests {
     use super::*;
     use budlum_core::bud::params::BudParams;
-    use budlum_core::bud::rpc::requested_lifetime_epochs;
 
-    /// The epochs the chain charges for what the flags name.
+    /// The epochs the chain charges for what the flags name: whole epochs as
+    /// given, days and seconds rounded up by the chain's own `epochs_for`.
     fn epochs(args: &LifetimeArgs, now: u64) -> u64 {
         let (field, value) = args.resolve(now).expect("a lifetime").request_field();
-        let mut request = json!({ "object_len": 1 });
-        request[field] = json!(value);
-        requested_lifetime_epochs(&request, &BudParams::TESTNET).expect("one lifetime")
+        let bud = BudParams::TESTNET;
+        match field {
+            "lifetime_epochs" => value,
+            "lifetime_days" => bud.epochs_for(value.saturating_mul(86_400)),
+            "lifetime_secs" => bud.epochs_for(value),
+            other => panic!("no lifetime field {other}"),
+        }
     }
 
     #[test]
@@ -3719,21 +3723,6 @@ mod lifetime_tests {
             assert_eq!(format_moment(parse_moment(text).expect("parses")), text);
         }
         assert_eq!(parse_moment("1970-01-02").expect("a date"), 86_400);
-    }
-
-    #[test]
-    fn a_plan_request_names_exactly_one_lifetime() {
-        let bud = BudParams::TESTNET;
-        assert!(requested_lifetime_epochs(&json!({ "object_len": 1 }), &bud).is_err());
-        assert!(requested_lifetime_epochs(
-            &json!({ "object_len": 1, "lifetime_days": 1, "lifetime_epochs": 3 }),
-            &bud
-        )
-        .is_err());
-        assert_eq!(
-            requested_lifetime_epochs(&json!({ "lifetime_secs": 3_601 }), &bud),
-            Ok(25)
-        );
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub enum InteropError {
 }
 
 /// A CAIP-2 chain id.
+///
+/// Convenience: the chain half of `AccountId`, which `src/registry/account_binding.rs` uses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChainId {
     /// `[-a-z0-9]{3,8}`.

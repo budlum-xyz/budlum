@@ -20,26 +20,25 @@
 //!
 //! The Merkle trees here hash an odd node up unchanged and bind the leaf count
 //! into the root, the same rule as the object commitment.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::hash::hash_fields_bytes;
 
 /// Sub-block size in bytes.
 pub const SUB_BLOCK: usize = 64;
 /// Symbol leaf tag.
-pub const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
+const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
 /// Symbol root tag.
-pub const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
+const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
 /// Segments tree tag.
-pub const SEGMENTS_TAG: &[u8] = b"BDLM_BUD_SEGMENTS_V1";
+const SEGMENTS_TAG: &[u8] = b"BDLM_BUD_SEGMENTS_V1";
 /// Audit draw tag.
-pub const AUDIT_TAG: &[u8] = b"BDLM_BUD_AUDIT_V1";
+const AUDIT_TAG: &[u8] = b"BDLM_BUD_AUDIT_V1";
 
 /// Parts per million.
 pub const PPM: u32 = 1_000_000;
 
 /// The longest Merkle path a proof may carry (2^32 leaves).
-pub const MAX_PATH: usize = 32;
+const MAX_PATH: usize = 32;
 
 fn leaf_hash(tag: &[u8], index: u64, bytes: &[u8]) -> [u8; 32] {
     hash_fields_bytes(&[tag, &[0x00], &index.to_le_bytes(), bytes])
@@ -439,7 +438,7 @@ impl CustodyProof {
     /// # Errors
     ///
     /// [`ProofError::BadPath`] when it does not hash to the root.
-    pub fn verify_symbol(&self, ctx: &ProofContext) -> Result<(), ProofError> {
+    fn verify_symbol(&self, ctx: &ProofContext) -> Result<(), ProofError> {
         let leaf = leaf_hash(SYMBOL_TAG, self.sub_block, &self.bytes);
         let symbol = fold(
             SYMBOL_TAG,
@@ -502,6 +501,8 @@ fn draw_u64(fields: &[&[u8]]) -> u64 {
 /// The draws of one (object, holder) audit this epoch, if the holder is
 /// drawn: which segment to try first, which symbol of the share and which
 /// sub-block.
+///
+/// Convenience: the answer of `holder_draw`, which `src/bud/registry.rs` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HolderDraw {
     /// Picks the segment: `segment_pick % segments` is tried first.
@@ -548,7 +549,7 @@ pub fn holder_draw(
 }
 
 /// How many symbols a reclaim must prove, spread over the holder's shares.
-pub const RECLAIM_CHALLENGES: usize = 16;
+const RECLAIM_CHALLENGES: usize = 16;
 
 /// The challenges a holder answers to take a lost share back: for each of
 /// [`RECLAIM_CHALLENGES`] draws, one share (by index into `shares`), one

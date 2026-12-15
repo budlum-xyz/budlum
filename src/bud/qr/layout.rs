@@ -24,7 +24,7 @@ use crate::bud::frame::BudFrame;
 use crate::bud::meter::Meter;
 
 /// The version byte of the layout chunk.
-pub const LAYOUT_CHUNK_VERSION: u8 = 1;
+const LAYOUT_CHUNK_VERSION: u8 = 1;
 
 /// How a picture is rastered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +103,7 @@ pub struct OpticalLayout {
 
 impl OpticalLayout {
     /// One grey symbol of version 40 at 4 pixels a module: the screen frame.
+    #[cfg(test)]
     pub const SCREEN: Self = Self {
         planes: 1,
         tiles_x: 1,
@@ -141,13 +142,13 @@ impl OpticalLayout {
 
     /// Modules a symbol side has.
     #[must_use]
-    pub const fn modules(&self) -> u32 {
+    const fn modules(&self) -> u32 {
         17 + 4 * self.qr_version as u32
     }
 
     /// Pixels a tile side has, quiet zone included.
     #[must_use]
-    pub const fn tile_px(&self) -> u32 {
+    const fn tile_px(&self) -> u32 {
         (self.modules() + 2 * QUIET_ZONE) * self.module_px as u32
     }
 
@@ -193,6 +194,8 @@ impl OpticalLayout {
     }
 
     /// The six bytes of the `buDl` chunk.
+    ///
+    /// Convenience: public for the fuzz target `fuzz/fuzz_targets/bud_qr_layout_read.rs`.
     #[must_use]
     pub const fn to_chunk(&self) -> [u8; 6] {
         [
@@ -211,6 +214,8 @@ impl OpticalLayout {
     ///
     /// [`LayoutError::Picture`] for another chunk version, and the layout's
     /// range errors.
+    ///
+    /// Convenience: public for the fuzz target `fuzz/fuzz_targets/bud_qr_layout_read.rs`.
     pub fn from_chunk(chunk: [u8; 6]) -> Result<Self, LayoutError> {
         let [version, planes, tiles_x, tiles_y, module_px, qr_version] = chunk;
         if version != LAYOUT_CHUNK_VERSION {
@@ -343,6 +348,8 @@ pub fn render_png(
 /// What one picture holds: its layout, when it names one, and the bytes of
 /// each slot, `None` for a slot that does not decode (a blank slot is no
 /// frame).
+///
+/// Convenience: the answer of `read_png`, which `src/bin/support/storage_qr.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureRead {
     /// The layout the picture names.

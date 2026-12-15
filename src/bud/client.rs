@@ -137,10 +137,10 @@ pub fn record_from_answer(answer: &Value) -> Result<ObjectRecord, ClientError> {
 
 /// Symbols fetched beyond a segment's source count before decoding: the
 /// fountain decodes from `k` with a small overhead.
-pub const FETCH_SLACK: u64 = 4;
+const FETCH_SLACK: u64 = 4;
 
 /// Retries of one symbol read the node's rate limit refused.
-pub const RATE_LIMIT_RETRIES: u32 = 20;
+const RATE_LIMIT_RETRIES: u32 = 20;
 
 /// Enough symbols of one segment of `object` to decode it, Full holders
 /// first, and the roots the holders claim for it, read through `call` (a
@@ -216,7 +216,7 @@ pub fn fetch_segment_via(
 /// The symbols of a `bud_storageGetSymbols` answer. They are checked later,
 /// against the record, by `open_view`.
 #[must_use]
-pub fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
+fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
     answer
         .get("symbols")
         .and_then(Value::as_array)
@@ -240,7 +240,7 @@ pub fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
 /// roots under the items' custody proofs, once each. Claims only: a reader
 /// proves every root against the record before a symbol under it counts.
 #[must_use]
-pub fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
+fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
     /// The part of a custody proof that names its segment root.
     #[derive(serde::Deserialize)]
     struct RootClaim {
@@ -312,7 +312,7 @@ fn prepare_upload(
 /// The longest base a viewer holds in memory to rebuild a derivative; a
 /// longer one is spooled to a file and read by position
 /// ([`open_view_derived_at`]), so its length costs no memory.
-pub const MAX_DERIVATIVE_BASE_BYTES: u64 = 2 * bud_codec::MAX_BLOCK_BYTES;
+const MAX_DERIVATIVE_BASE_BYTES: u64 = 2 * bud_codec::MAX_BLOCK_BYTES;
 
 /// Whether a derivative's base of `base_len` content bytes is held in
 /// memory; otherwise it is read from a file by position.

@@ -34,7 +34,7 @@ use crate::network::node::NodeCommand;
 
 /// The most content one link carries: the rest of [`MAX_LINK_BYTES`] is the
 /// object's framing and the seal.
-pub const MAX_LINK_CONTENT: usize = 3 << 20;
+const MAX_LINK_CONTENT: usize = 3 << 20;
 
 /// The first byte of a link's content when a message goes on in the next
 /// link.
@@ -47,7 +47,7 @@ const PART_LAST: u8 = 1;
 const HELLOS_PER_MINUTE: u32 = 30;
 
 /// The open sessions one opener may hold at this node.
-pub const MAX_SESSIONS_PER_OPENER: usize = 256;
+const MAX_SESSIONS_PER_OPENER: usize = 256;
 
 /// The longest wait before a party that is away is tried again.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -60,7 +60,7 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 pub const DEFAULT_CALL_BATCH: u32 = 64;
 
 /// How often the delivery loop runs.
-pub const DELIVERY_INTERVAL: Duration = Duration::from_millis(500);
+const DELIVERY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The `[party]` section of the node's configuration.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -643,6 +643,7 @@ impl PartyService {
     /// # Errors
     ///
     /// A write that fails.
+    #[cfg(test)]
     pub fn forget_links(&self, id: &[u8; 32]) -> Result<(), String> {
         self.lock().store.forget_links(id).map_err(store_err)
     }

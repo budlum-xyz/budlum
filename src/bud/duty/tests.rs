@@ -233,7 +233,7 @@ fn an_ack_batch_is_cut_to_the_duty_lane_share() {
         deliver(&r, &mut store, up, NODE, None);
     }
     let narrow = DutyAt {
-        lane_bytes: plan::SIGNATURE_ROOM_BYTES + 2_000,
+        lane_bytes: SIGNATURE_ROOM_BYTES + 2_000,
         ..at(150)
     };
     let plan = plan(&r, &store, &narrow);

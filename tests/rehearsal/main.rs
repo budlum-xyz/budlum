@@ -157,7 +157,8 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     let mut vol = AggregationVolume::new(Visibility::Public, 1 << 20).unwrap();
     for idx in 0..32u16 {
         let small = idx.to_le_bytes();
-        let obj = Object::raw_public(&small);
+        let obj = Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, small.to_vec(), &small)
+            .unwrap();
         let cid = ContentId::public(&small);
         vol.push(
             &cid,

@@ -1115,7 +1115,7 @@ const LIFETIME_FIELDS: [&str; 3] = ["lifetime_epochs", "lifetime_days", "lifetim
 /// # Errors
 ///
 /// No lifetime field, more than one, or one that is not a whole number.
-pub fn requested_lifetime_epochs(
+fn requested_lifetime_epochs(
     params: &Value,
     bud: &super::params::BudParams,
 ) -> Result<u64, String> {
@@ -1150,6 +1150,32 @@ pub fn requested_lifetime_epochs(
         "lifetime_secs" => bud.epochs_for(value),
         _ => value,
     })
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::requested_lifetime_epochs;
+    use crate::bud::params::BudParams;
+    use serde_json::json;
+
+    #[test]
+    fn a_plan_request_names_exactly_one_lifetime() {
+        let bud = BudParams::TESTNET;
+        assert!(requested_lifetime_epochs(&json!({ "object_len": 1 }), &bud).is_err());
+        assert!(requested_lifetime_epochs(
+            &json!({ "object_len": 1, "lifetime_days": 1, "lifetime_epochs": 3 }),
+            &bud
+        )
+        .is_err());
+        assert_eq!(
+            requested_lifetime_epochs(&json!({ "lifetime_secs": 3_601 }), &bud),
+            Ok(25)
+        );
+        assert_eq!(
+            requested_lifetime_epochs(&json!({ "lifetime_days": 1 }), &bud),
+            Ok(bud.epochs_for(86_400))
+        );
+    }
 }
 
 #[cfg(test)]

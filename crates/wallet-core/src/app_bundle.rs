@@ -24,7 +24,7 @@ const APP_BUNDLE_VERSION: u16 = 1;
 /// The longest window a bundle may be valid for, in epochs.
 const MAX_LIFETIME_EPOCHS: u64 = 1_000_000;
 /// The record a name binds its isolation policy with.
-pub const POLICY_RECORD: &str = "app.policy";
+const POLICY_RECORD: &str = "app.policy";
 
 const BUNDLE_TAG: &[u8] = b"BDLM_BUD_APP_BUNDLE_V1";
 const POLICY_TAG: &[u8] = b"BDLM_BUD_APP_POLICY_V1";
@@ -41,6 +41,8 @@ fn hash_fields(fields: &[&[u8]]) -> [u8; 32] {
 }
 
 /// A content reference as the bundle carries it.
+///
+/// Convenience: named by the signature of `content_binding`, which `verify_app_bundle` calls for `crates/wallet-core/src/lib.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundleContent {
     /// Whether the content is public.
@@ -57,7 +59,7 @@ pub struct BundleContent {
 
 /// The fields of the manifest object's record the digest commits to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BundleRecord {
+struct BundleRecord {
     pub commitment: [u8; 32],
     pub content_digest: [u8; 32],
     pub content_len: u64,
@@ -68,6 +70,8 @@ pub struct BundleRecord {
 }
 
 /// An isolation policy.
+///
+/// Convenience: a field of `VerifiedAppBundle`, which `crates/wallet-core/src/lib.rs` returns to the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundlePolicy {
     pub allowed_origins: Vec<String>,
@@ -81,7 +85,7 @@ pub struct BundlePolicy {
 impl BundlePolicy {
     /// The policy of a name that binds none.
     #[must_use]
-    pub fn site_default() -> Self {
+    fn site_default() -> Self {
         Self {
             allowed_origins: vec!["self".to_owned()],
             storage_quota_bytes: 1 << 30,
@@ -163,7 +167,7 @@ pub fn content_binding(name: &str, owner: &[u8; 32], content: &BundleContent) ->
 
 /// The fields a bundle digest commits to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BundleFields {
+struct BundleFields {
     pub name: String,
     pub owner: [u8; 32],
     pub content: BundleContent,
@@ -201,6 +205,8 @@ impl BundleFields {
 }
 
 /// What a verified bundle says.
+///
+/// Convenience: the answer of `verify_app_bundle`, which `crates/wallet-core/src/lib.rs` returns to the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAppBundle {
     /// The bundle's digest, as a gateway names it.
@@ -279,7 +285,7 @@ fn content_id_of(
 /// # Errors
 ///
 /// A field that is missing or malformed.
-pub fn bundle_fields(bundle_json: &str) -> Result<BundleFields, String> {
+fn bundle_fields(bundle_json: &str) -> Result<BundleFields, String> {
     let answer: serde_json::Value =
         serde_json::from_str(bundle_json).map_err(|e| format!("bundle is not JSON: {e}"))?;
     let b = match answer.get("result") {
@@ -356,6 +362,8 @@ pub fn bundle_fields(bundle_json: &str) -> Result<BundleFields, String> {
 /// owner, height or content than the proof binds, a manifest record of
 /// other content, a policy other than the one the name binds, or a window
 /// that does not hold at the header's epoch.
+///
+/// Convenience: called by the `#[wasm_bindgen]` export `verify_app_bundle` in `crates/wallet-core/src/lib.rs`.
 pub fn verify_app_bundle<S: HeaderSource + ?Sized>(
     name: &str,
     bundle_json: &str,

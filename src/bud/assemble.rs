@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// The most segments decoding at once.
-pub const MAX_OPEN_SEGMENTS: usize = 4;
+const MAX_OPEN_SEGMENTS: usize = 4;
 
 /// What became of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,8 @@ pub enum Taken {
 }
 
 /// Why the object was not rebuilt.
+///
+/// Convenience: the refusal of `FrameAssembler`, which `src/bin/support/storage_qr.rs` drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssembleError {
     /// The framing profile cannot code.

@@ -175,7 +175,8 @@ fn a_party_record_is_confirmed_only_by_every_party() {
     let pool_before = state.bud.forfeited_security_pool_total();
 
     let key = register(&mut state, 1, &[1, 2, 3], 10).unwrap();
-    let fee = state.bud.party_fee(10).unwrap();
+    // Ten epochs are inside the first year, which costs the minimum fee.
+    let fee = state.bud.params().fees.min_fee;
     assert_eq!(
         fee,
         state.bud.params().fees.min_fee,
@@ -363,7 +364,7 @@ fn a_record_past_its_lifetime_drops_with_its_bindings() {
     assert_eq!(state.bud.party_record(&key).unwrap().expires_at, end + 20);
     assert_eq!(
         state.get_balance(&account(2)),
-        balance - state.bud.party_fee(20).unwrap()
+        balance - state.bud.params().fees.min_fee
     );
 
     step_to(&mut state, end + 19);

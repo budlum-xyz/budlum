@@ -33,7 +33,7 @@ const INDEX_ROUTE: &str = "/index.html";
 
 /// One file of a site, as the walker found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SiteFile {
+struct SiteFile {
     /// The request path, with its leading slash.
     pub(super) route: String,
     /// The type the gateway serves it with.
@@ -45,7 +45,7 @@ pub(super) struct SiteFile {
 /// The type a site file is served with, from its extension: only the types
 /// the gateway's manifest admits, so a publish never builds a manifest the
 /// gateway refuses to serve.
-pub(super) fn mime_of(path: &Path) -> Result<&'static str, String> {
+fn mime_of(path: &Path) -> Result<&'static str, String> {
     let ext = path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -74,7 +74,7 @@ pub(super) fn mime_of(path: &Path) -> Result<&'static str, String> {
 /// The files of a site: a directory with an `index.html`, or one file,
 /// which is then the site's index. Routes are sorted; symbolic links are
 /// refused, so a site cannot publish a file outside its directory.
-pub(super) fn walk(root: &Path) -> Result<(String, Vec<SiteFile>), String> {
+fn walk(root: &Path) -> Result<(String, Vec<SiteFile>), String> {
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| format!("cannot stat {}: {e}", root.display()))?;
     if meta.file_type().is_symlink() {
@@ -158,7 +158,7 @@ pub(super) enum Held {
 
 /// What a name holds before the publish.
 #[derive(Debug, Clone, Default)]
-pub(super) struct NameState {
+struct NameState {
     /// The reference the name points at.
     pub(super) content: Option<ContentRef>,
     /// That reference read as a site manifest, when it is one.
@@ -166,7 +166,7 @@ pub(super) struct NameState {
 }
 
 /// The chain and the network, as a publish uses them.
-pub(super) trait SiteBackend {
+trait SiteBackend {
     /// The longest object the chain admits in one piece.
     fn max_object_bytes(&mut self) -> Result<u64, String>;
     /// The length of the file at `path`.
@@ -191,7 +191,7 @@ pub(super) trait SiteBackend {
 
 /// What a publish did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Published {
+struct Published {
     /// The manifest the name now points at.
     pub(super) manifest: ContentRef,
     /// The routes whose objects were registered by this publish.
@@ -209,7 +209,7 @@ pub(super) struct Published {
 /// A bad name, a file the gateway cannot serve in one object, a manifest
 /// the gateway would refuse, or any refusal of the chain or a holder. The
 /// name is not moved unless every object was registered and delivered.
-pub(super) fn publish<B: SiteBackend>(
+fn publish<B: SiteBackend>(
     b: &mut B,
     name: &str,
     index: &str,
@@ -359,7 +359,7 @@ pub(super) fn publish<B: SiteBackend>(
 }
 
 /// The objects a site's manifest stands on, the manifest first.
-pub(super) fn site_objects(manifest_ref: &ContentRef, manifest: &SiteManifest) -> Vec<ObjectKey> {
+fn site_objects(manifest_ref: &ContentRef, manifest: &SiteManifest) -> Vec<ObjectKey> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for object in std::iter::once(manifest_ref.object_commitment).chain(
@@ -377,7 +377,7 @@ pub(super) fn site_objects(manifest_ref: &ContentRef, manifest: &SiteManifest) -
 
 /// A publish run against the node: the wallet session and the lifetime it
 /// pays for.
-pub(super) struct SessionSite<'a> {
+struct SessionSite<'a> {
     s: &'a mut Session,
     lifetime: Lifetime,
     coded: BTreeMap<PathBuf, (ObjectRecord, Vec<[u8; 32]>)>,

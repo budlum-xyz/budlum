@@ -68,7 +68,7 @@ impl Write for Counted<'_> {
 
 /// Write the canonical text of the object `object` yields, which must make
 /// `commitment`. Returns the text's length in bytes.
-pub(super) fn write_text(
+fn write_text(
     object: &mut dyn Read,
     object_len: u64,
     commitment: &ObjectKey,
@@ -273,7 +273,7 @@ pub(crate) fn text_from_frames(
 /// Print a map's entries the way a person reads them: which base, which
 /// range, how many bytes ride in the map itself. A presentation, not the
 /// canonical text.
-pub(super) fn explain_payload(payload: &mut dyn Read, out: &mut dyn Write) -> Result<(), String> {
+fn explain_payload(payload: &mut dyn Read, out: &mut dyn Write) -> Result<(), String> {
     let mut lines = Vec::new();
     let mut copied = 0u64;
     let mut literal = 0u64;
@@ -381,6 +381,12 @@ mod tests {
     use budlum_core::bud::qr::container::ContainerKind;
     use budlum_core::bud::segment::commit_object;
 
+    /// A public object with the raw codec, built the way the chain checks it.
+    fn raw_object(content: &[u8]) -> Object {
+        Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, content.to_vec(), content)
+            .expect("raw content")
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "bud-text-{name}-{}-{}",
@@ -446,7 +452,7 @@ mod tests {
     fn the_cli_text_form_is_the_canonical_text_byte_for_byte() {
         let dir = temp_dir("canonical");
         let text = content(5, 3 * 2911 + 17);
-        let object = Object::raw_public(&text);
+        let object = raw_object(&text);
         let (_, path) = put_text(&dir, &object);
         let written = std::fs::read(&path).unwrap();
         // The bytes are the whole encoder's, with no line end added after
@@ -463,7 +469,7 @@ mod tests {
     fn text_imports_back_to_the_content_it_came_from() {
         let dir = temp_dir("import");
         let text = content(6, 70_000);
-        let (commitment, path) = put_text(&dir, &Object::raw_public(&text));
+        let (commitment, path) = put_text(&dir, &raw_object(&text));
         let out = dir.join("content.bin");
         let len = import_offline(&dir, &path, &commitment, &out).unwrap();
         assert_eq!(len, text.len() as u64);
@@ -491,7 +497,7 @@ mod tests {
     fn text_and_frames_convert_both_ways_without_the_chain() {
         let dir = temp_dir("convert");
         let text = content(7, 12_000);
-        let (commitment, path) = put_text(&dir, &Object::raw_public(&text));
+        let (commitment, path) = put_text(&dir, &raw_object(&text));
 
         // Text to frames: the frame stream plays back to the content.
         let stream = container_path(&dir, &commitment, ContainerKind::Frames);
@@ -524,7 +530,7 @@ mod tests {
         let children: Vec<MapChild> = parts
             .iter()
             .map(|part| {
-                let (key, _) = put_text(dir, &Object::raw_public(part));
+                let (key, _) = put_text(dir, &raw_object(part));
                 MapChild {
                     key,
                     digest: ContentId::public(part).digest,

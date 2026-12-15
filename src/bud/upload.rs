@@ -284,12 +284,6 @@ impl UploadSessionManager {
         }
     }
 
-    /// Follow the chain's limits: the gateway admits what the current
-    /// parameters admit, not what a built-in set did.
-    pub fn set_limits(&mut self, limits: BudLimits) {
-        self.limits = limits;
-    }
-
     /// Follow the chain's whole parameter set: its limits and its lifetime
     /// floor.
     pub fn set_params(&mut self, params: &super::params::BudParams) {

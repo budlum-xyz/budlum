@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::content_id::ContentIdKind;
 use super::content_ref::{ContentRef, ContentRefError};
+#[cfg(test)]
 use super::custody::{Audit, CustodyProof, ProofContext, ProofError};
 use super::pipeline::ObjectRecord;
 use crate::bns::bud::BudNameBinding;
@@ -40,26 +41,29 @@ pub const BUNDLE_TAG: &[u8] = b"BDLM_BUD_APP_BUNDLE_V1";
 /// Domain tag of the isolation policy digest.
 pub const POLICY_TAG: &[u8] = b"BDLM_BUD_APP_POLICY_V1";
 /// Domain tag of a storage mirror attestation.
-pub const MIRROR_TAG: &[u8] = b"BDLM_STORAGE_MIRROR_V1";
+#[cfg(test)]
+const MIRROR_TAG: &[u8] = b"BDLM_STORAGE_MIRROR_V1";
 
 /// The most frame ancestors a policy may allow.
-pub const MAX_ORIGINS: usize = 16;
+const MAX_ORIGINS: usize = 16;
 /// The longest allowed origin string.
-pub const MAX_ORIGIN_LEN: usize = 128;
+const MAX_ORIGIN_LEN: usize = 128;
 /// The largest `storage_quota_bytes` a policy may ask for (1 TiB).
-pub const MAX_QUOTA_BYTES: u64 = 1 << 40;
-/// The longest name a bundle may bind.
-pub const MAX_NAME_LEN: usize = 63;
+const MAX_QUOTA_BYTES: u64 = 1 << 40;
 /// The longest policy RPC allowlist.
-pub const MAX_POLICY_METHODS: usize = 64;
+const MAX_POLICY_METHODS: usize = 64;
 /// The longest validity window a bundle may ask for, in epochs.
 pub const MAX_LIFETIME_EPOCHS: u64 = 1_000_000;
 /// The largest symbol count a mirror attestation may claim (2^24).
-pub const MAX_MIRROR_SYMBOLS: u64 = 1 << 24;
+#[cfg(test)]
+const MAX_MIRROR_SYMBOLS: u64 = 1 << 24;
 /// The largest sub-block count a mirror attestation may claim.
-pub const MAX_MIRROR_SUB_BLOCKS: u64 = 4096;
+#[cfg(test)]
+const MAX_MIRROR_SUB_BLOCKS: u64 = 4096;
 
 /// Why a bundle or a mirror attestation was refused.
+///
+/// Convenience: the refusal of `AppBundle::verify`, which `src/rpc/server.rs` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleError {
     /// The bundle was written by another format version.
@@ -480,6 +484,7 @@ impl AppBundle {
 
 /// The outside store a mirror attestation is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
 pub enum MirrorKind {
     /// An IPFS `CIDv1` payload digest.
     Ipfs = 1,
@@ -487,6 +492,7 @@ pub enum MirrorKind {
     Arweave = 2,
 }
 
+#[cfg(test)]
 impl MirrorKind {
     /// The tag the locator digest binds.
     #[must_use]
@@ -496,20 +502,11 @@ impl MirrorKind {
             Self::Arweave => b"BDLM_MIRROR_ARWEAVE_V1",
         }
     }
-
-    /// Read a mirror kind from its byte, or `None`.
-    #[must_use]
-    pub fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            1 => Some(Self::Ipfs),
-            2 => Some(Self::Arweave),
-            _ => None,
-        }
-    }
 }
 
 /// Where a mirror says the object lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct MirrorLocator {
     /// Which outside store this is.
     pub kind: MirrorKind,
@@ -519,6 +516,7 @@ pub struct MirrorLocator {
 
 /// The draw a mirror answer is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct MirrorChallenge {
     /// Segment index the draw is taken from.
     pub segment: u64,
@@ -532,6 +530,7 @@ pub struct MirrorChallenge {
 
 /// A mirror's claim to hold an object, checked rather than believed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct StorageMirrorAttestation {
     /// Format version; must be [`APP_BUNDLE_VERSION`].
     pub version: u16,
@@ -555,6 +554,7 @@ pub struct StorageMirrorAttestation {
     pub expires_epoch: u64,
 }
 
+#[cfg(test)]
 impl StorageMirrorAttestation {
     /// The commitment a client compares across mirrors.
     #[must_use]

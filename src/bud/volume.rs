@@ -30,22 +30,21 @@
 //! counter call [`AggregationVolume::remove`],
 //! [`AggregationVolume::needs_recode`] and [`AggregationVolume::compact`] once
 //! that door lands.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::content_id::{ContentId, ContentIdKind};
 use super::registry::Address;
 use crate::core::hash::hash_fields_bytes;
 
 /// The domain tag of every volume hash.
-pub const VOLUME_TAG: &[u8] = b"BDLM_BUD_VOLUME_V1";
+const VOLUME_TAG: &[u8] = b"BDLM_BUD_VOLUME_V1";
 /// Testnet volume length: 4 MiB.
 pub const DEFAULT_VOLUME_BYTES: u64 = 4 * 1024 * 1024;
 /// A public volume with a freed slot is recoded within seven days.
-pub const RECODE_DEADLINE_SECS: u64 = 7 * 24 * 60 * 60;
+const RECODE_DEADLINE_SECS: u64 = 7 * 24 * 60 * 60;
 /// The most members one volume may carry. The proof walk is bounded by it.
 pub const MAX_MEMBERS: usize = 1 << 16;
 /// The longest Merkle path a proof may carry.
-pub const MAX_PATH: usize = 32;
+const MAX_PATH: usize = 32;
 
 /// One step of a member path: the sibling, or `None` where the node had no
 /// sibling and moved up unchanged.
@@ -124,7 +123,7 @@ impl VolumeMember {
 
 /// A slot freed by a deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Freed {
+struct Freed {
     /// Offset of the freed slot.
     pub offset: u64,
     /// Length of the freed slot.
@@ -138,6 +137,7 @@ pub struct Freed {
 }
 
 /// The result of taking a member out of a volume.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Removal {
     /// The member that left.
@@ -282,12 +282,6 @@ impl AggregationVolume {
         &self.members
     }
 
-    /// The freed slots.
-    #[must_use]
-    pub fn freed(&self) -> &[Freed] {
-        &self.freed
-    }
-
     /// The member root.
     #[must_use]
     pub const fn root(&self) -> [u8; 32] {
@@ -399,14 +393,13 @@ impl AggregationVolume {
     }
 
     /// Take a member out. Its slot is zeroed, the table is rebuilt and the
-    /// volume id follows the bytes.
-    ///
-    /// WIRING: the `SocialDelete` and reference-counter door calls
-    /// this when the last reference to a member is burned.
+    /// volume id follows the bytes. Nothing on the chain removes a volume
+    /// member yet, so only the tests take one out.
     ///
     /// # Errors
     ///
     /// [`VolumeError::UnknownMember`] when the content id is not a member.
+    #[cfg(test)]
     pub fn remove(&mut self, content_id: &ContentId, now: u64) -> Result<Removal, VolumeError> {
         let index = self
             .members

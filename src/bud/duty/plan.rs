@@ -30,12 +30,8 @@ use super::super::tx::BudTx;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::mempool::duty_lane;
 
-/// Bytes kept free in the lane's share for the signature and the account
-/// policy witness a signed transaction carries beyond its unsigned form.
-pub const SIGNATURE_ROOM_BYTES: usize = 64 * 1024;
-
 /// The most proofs one `CustodyProofBatch` carries.
-pub const MAX_PROOFS_PER_BATCH: usize = 256;
+const MAX_PROOFS_PER_BATCH: usize = 256;
 
 /// What the node keeps locally: verified symbols of the shares it holds.
 pub trait ShareStore {
@@ -136,7 +132,7 @@ fn unsigned_bytes(tx: &BudTx) -> usize {
 
 /// Whether `tx` fits the lane's share with room for its signature.
 fn fits(tx: &BudTx, lane_bytes: usize) -> bool {
-    unsigned_bytes(tx).saturating_add(SIGNATURE_ROOM_BYTES) <= lane_bytes
+    unsigned_bytes(tx).saturating_add(super::SIGNATURE_ROOM_BYTES) <= lane_bytes
 }
 
 /// The longest prefix of `items` whose transaction fits, by halving.
@@ -198,11 +194,23 @@ fn holds_whole(store: &dyn ShareStore, object: &ObjectKey, shares: &[LiveShare])
             .all(|s| store.holds_range(object, s.segment, s.share.first_esi, s.share.symbols))
 }
 
+/// [`repairer_for`], for the tests that follow a repair across blocks.
+#[cfg(test)]
+#[must_use]
+pub fn repairer_at(
+    registry: &BudRegistry,
+    object: &ObjectKey,
+    renewal: &Renewal,
+    at: &DutyAt,
+) -> Option<Address> {
+    repairer_for(registry, object, renewal, at)
+}
+
 /// The repairer of `renewal` at `at.height`: the chain names the first, and
 /// the duty moves on every [`super::super::repair::REPAIR_HANDOVER_BLOCKS`]
 /// blocks through the same rendezvous order.
 #[must_use]
-pub fn repairer_at(
+fn repairer_for(
     registry: &BudRegistry,
     object: &ObjectKey,
     renewal: &Renewal,
@@ -301,7 +309,7 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
     let mut repairs = Vec::new();
     for (object, renewal) in registry.open_renewals() {
         if renewal.share.validator == node
-            || repairer_at(registry, &object, &renewal, at) != Some(node)
+            || repairer_for(registry, &object, &renewal, at) != Some(node)
         {
             continue;
         }
