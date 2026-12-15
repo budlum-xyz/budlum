@@ -24,7 +24,7 @@ to the rung its evidence reaches.
 | `src/crypto/scheme.rs` | `SchemeId`, the status machine and `SchemeStatusRegistry`. A scheme is never inferred from a length. |
 | `src/crypto/ctx.rs` | FIPS 204 and FIPS 205 context strings. Mirrored in `domain_tags.rs`. |
 | `src/crypto/pq.rs` | The verification facade. ML-DSA is verified by two libraries and both must accept. SLH-DSA has one library and mandatory ACVP vectors. |
-| `src/crypto/auth_policy.rs` | The account policy: Ed25519, ML-DSA-87 and a device BPQS key over one message representative, all three required; the SLH-DSA-SHAKE-256s root key signs policy changes; Address V4. |
+| `src/crypto/auth_policy.rs` | The account policy: Ed25519, ML-DSA-87 and a device BUDL key over one message representative, all three required; the SLH-DSA-SHAKE-256s root key signs policy changes; Address V4. |
 | `src/crypto/authority.rs` | The `PoA` authority pair: Ed25519 and ML-DSA-87 over one message representative, both required. |
 
 `pq.rs`, `scheme.rs`, `ctx.rs`, `auth_policy.rs` and `key_derivation.rs` have no dependency on the rest of

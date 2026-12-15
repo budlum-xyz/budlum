@@ -17,7 +17,7 @@
 //! counter stops the signature. A node keeps the counter on disk and resumes
 //! the key from it, so a restart never signs a leaf twice.
 
-use budlum_bpqs::lms::{self, LmsHeight, LmsPublicKey, LmsSigner, PUBLIC_KEY_LEN};
+use budlum_budl::lms::{self, LmsHeight, LmsPublicKey, LmsSigner, PUBLIC_KEY_LEN};
 use zeroize::Zeroizing;
 
 use super::hash::h;

@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.1.0"
 dependencies = [
  "keccak",
@@ -24,7 +24,7 @@ dependencies = [
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
- "budlum-bpqs",
+ "budlum-budl",
  "hex",
  "serde",
  "serde_json",

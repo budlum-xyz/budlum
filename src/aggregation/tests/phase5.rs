@@ -13,7 +13,7 @@ use bud_proof::plonky3_prover::{
     chip_commitment_from_bytes, chip_commitment_to_bytes, extract_bud_envelope_pcs, Plonky3Adapter,
 };
 use bud_proof::ProverAdapter;
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use super::chain::{wallet, Wallet};

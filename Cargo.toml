@@ -16,8 +16,8 @@ license = "LicenseRef-PolyForm-Shield-1.0.0"
 default = []
 p2p-mdns = ["libp2p/mdns"]
 # F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
-# Budlum-BPQS reference implementation. Non-default on purpose: the anchor's
-# production `BudlumBpqsReserved` slot stays fail-closed until the four
+# Budlum-BUDL reference implementation. Non-default on purpose: the anchor's
+# production `BudlumBudlReserved` slot stays fail-closed until the four
 # promotion-bar items land; nothing in the default build links this crate.
 # Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
 # plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
@@ -191,7 +191,7 @@ bud-codec = { path = "crates/bud-codec" }
 # live below both and `core::address` re-exports them.
 budlum-types = { path = "crates/budlum-types" }
 # In-tree, feature-gated (2026-09-19 user decision: no separate repository).
-budlum-bpqs = { path = "crates/bpqs" }
+budlum-budl = { path = "crates/budl" }
 
 [build-dependencies]
 prost-build = "0.14.3"

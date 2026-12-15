@@ -4,7 +4,7 @@
 //! 3. `StarkBackend` recursive `MasterProof` (including 1,024 claims <= 262,144 B)
 //!    and negative forgery/replay/wrong-domain/wrong-program/bit-flip checks.
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use super::support::{numbered, Account};

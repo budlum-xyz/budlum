@@ -20,7 +20,7 @@ use budlum_core::chain::finality::checkpoint_signing_message;
 use budlum_core::consensus::global_block::LaneSetRoots;
 use budlum_core::consensus::ldf::certificate::CheckpointSubject;
 use budlum_core::consensus::ldf::lanes::{LaneMember, LaneSet};
-use budlum_core::consensus::ldf::sig::{BpqsRow, Lane, LaneKey};
+use budlum_core::consensus::ldf::sig::{BudlRow, Lane, LaneKey};
 use budlum_core::consensus::universal_finality::{
     compose, DomainFinalityEntry, DomainFinalityInclusionProof, FinalityBinds, FinalityBucket,
     FinalityGuarantee, FinalityPendingReason, FinalityReversibility, FinalityVerdict,
@@ -466,14 +466,14 @@ fn hex_str(v: &Value, field: &str) -> Result<String, String> {
 fn lane_a_member(v: &Value) -> Result<LaneMember, String> {
     let key = want(v, "key")?;
     let row = match num(key, "row")? {
-        0 => BpqsRow::L5,
-        1 => BpqsRow::TestFast,
+        0 => BudlRow::L5,
+        1 => BudlRow::TestFast,
         other => return Err(format!("unknown lane A row {other}")),
     };
     Ok(LaneMember {
         id: hex32(v, "id")?,
         weight: u128::from(num(v, "weight")?),
-        key: LaneKey::Bpqs {
+        key: LaneKey::Budl {
             row,
             root: hex32(key, "root")?,
             window: num(key, "window")?,

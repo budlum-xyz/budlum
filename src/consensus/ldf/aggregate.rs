@@ -2,7 +2,7 @@
 //!
 //! Every node that applied a checkpoint block derives the same checkpoint
 //! subject from it. Lane A members attest inside their precommit (BLS for the
-//! classical half, BPQS for the lane signature); lane B committee members
+//! classical half, BUDL for the lane signature); lane B committee members
 //! attest with an LMS signature in an [`LdfAttestation`] of their own. A node
 //! collects both into an [`LdfRound`] and builds the certificate the moment
 //! two thirds of lane A weight and two thirds of the committee have signed.

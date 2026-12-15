@@ -388,7 +388,7 @@ fn quorum_echo(
 }
 
 /// One BFT validator a producer signs for: its snapshot entry, its BLS key
-/// and, for the hash-signature half, its lane key (BPQS).
+/// and, for the hash-signature half, its lane key (BUDL).
 pub struct BftMember {
     pub entry: crate::chain::finality::ValidatorEntry,
     pub bls: crate::crypto::primitives::BlsKeypair,
@@ -1174,7 +1174,7 @@ mod tests {
                 seed[0] = i + 1;
                 let bls = crate::crypto::primitives::BlsKeypair::from_seed(&seed)
                     .expect("a non-zero test seed");
-                let lane = crate::consensus::ldf::sig::LaneSigner::bpqs_test([i + 1; 32], 1)
+                let lane = crate::consensus::ldf::sig::LaneSigner::budl_test([i + 1; 32], 1)
                     .expect("a test lane key");
                 let address = Address::from([i + 1; 32]);
                 let pop = crate::chain::finality::sign_bls_pop(

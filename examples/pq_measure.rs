@@ -9,9 +9,9 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use budlum_bpqs::lms::LmsHeight;
-use budlum_bpqs::sign::BpqsSignature;
-use budlum_bpqs::ParamsL5;
+use budlum_budl::lms::LmsHeight;
+use budlum_budl::sign::BudlSignature;
+use budlum_budl::ParamsL5;
 use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::consensus::ldf::wire::{ldf_certificate_max_bytes, LDF_CHUNK_BYTES};
 use budlum_core::crypto::auth_policy::{self, DeviceRow, PolicySigner};
@@ -106,11 +106,11 @@ fn signature_capacity_table(out: &mut String) {
 fn ldf_table(out: &mut String) {
     out.push_str("### LDF certificate size (read from `ldf_certificate_max_bytes`)\n\n");
     let seats = LdfParams::testnet().work_committee_seats as usize;
-    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_a = BudlSignature::<ParamsL5>::encoded_len();
     let lane_b = LmsHeight::H10.signature_len();
     let _ = writeln!(
         out,
-        "A certificate carries one attestation per lane A signer (BPQS L5, {lane_a} signature bytes) and per lane B committee seat (LMS H10, {lane_b} signature bytes, {seats} seats). The bound charges every attestation the longest lane signature the wire admits. The chunk size is {LDF_CHUNK_BYTES} bytes.\n"
+        "A certificate carries one attestation per lane A signer (BUDL L5, {lane_a} signature bytes) and per lane B committee seat (LMS H10, {lane_b} signature bytes, {seats} seats). The bound charges every attestation the longest lane signature the wire admits. The chunk size is {LDF_CHUNK_BYTES} bytes.\n"
     );
     out.push_str(
         "| Lane A signers | Signature bytes | Certificate bytes (bound) | Chunks |\n|---|---|---|---|\n",
@@ -133,12 +133,12 @@ fn daily_table(out: &mut String) {
     let blocks_per_day = 86_400 / params.slot_secs;
     let checkpoints = blocks_per_day / params.checkpoint_blocks;
     let deep_locks = blocks_per_day / params.deep_lock_interval;
-    let lane_a = BpqsSignature::<ParamsL5>::encoded_len();
+    let lane_a = BudlSignature::<ParamsL5>::encoded_len();
     let lane_b = LmsHeight::H10.signature_len();
     let seats = params.work_committee_seats as usize;
     let _ = writeln!(
         out,
-        "At the testnet slot ({} s) a day has {blocks_per_day} blocks. A checkpoint every {} blocks carries an LDF certificate; a deep lock every {} blocks repeats the certificate with the bridge signatures. Lane A signs with BPQS L5 (SHAKE-256), lane B with LMS H10 (SHA-256).\n",
+        "At the testnet slot ({} s) a day has {blocks_per_day} blocks. A checkpoint every {} blocks carries an LDF certificate; a deep lock every {} blocks repeats the certificate with the bridge signatures. Lane A signs with BUDL L5 (SHAKE-256), lane B with LMS H10 (SHA-256).\n",
         params.slot_secs, params.checkpoint_blocks, params.deep_lock_interval
     );
     out.push_str(
@@ -146,7 +146,7 @@ fn daily_table(out: &mut String) {
     );
     let _ = writeln!(
         out,
-        "| Lane A attestation (BPQS L5, per signer) | {checkpoints} | {lane_a} | {} |",
+        "| Lane A attestation (BUDL L5, per signer) | {checkpoints} | {lane_a} | {} |",
         checkpoints * lane_a as u64
     );
     let _ = writeln!(

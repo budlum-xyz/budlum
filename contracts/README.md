@@ -22,7 +22,7 @@ awarded origin account recorded by that permit.
 | Contract | Purpose | Budlum side |
 |---|---|---|
 | `external-domain/BudlumFinalityVerifier.sol` | The `evm-ldf` pull profile: verifies a Budlum LDF checkpoint with both lanes, lane A as a BLS12-381 aggregate over the EIP-2537 precompiles and the work-lane committee as LMS (RFC 8554, SHA-256) signatures, and follows committee rotations through the block hash preimage. No owner, no challenge window, no fallback to one lane | `src/light_client/export_profile.rs` (`bud_getLdfExportProof`, reference verifier) |
-| `lib/BudlumLms.sol`, `lib/BudlumLaneSet.sol` | LMS verification and the lane set, subject and rotation hashing the verifier uses | `budlum_bpqs::lms`, `budlum_types::ldf` |
+| `lib/BudlumLms.sol`, `lib/BudlumLaneSet.sol` | LMS verification and the lane set, subject and rotation hashing the verifier uses | `budlum_budl::lms`, `budlum_types::ldf` |
 | `app_binding/AppBindingExecutor.sol` | A solver makes an AppBinding intent's call through it; it emits the fulfilment message | `AppBindingTx::Fulfill`, `fulfilled_payload_hash` |
 | `app_binding/AppBindingExecutor.sol` (`BudlumAppBindingClaimer`) | What an origin application inherits to name its Budlum payout | `AppBindingTx::Claim`, `claim_payload_hash` |
 | `app_binding/BudlumPaymentReceiver.sol` | On-chain check of an AppBinding payment: finalized state root, global header, AppBinding root, payment window | `verify_app_binding_payment` |

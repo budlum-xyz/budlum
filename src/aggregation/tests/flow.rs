@@ -64,7 +64,7 @@ fn ctx(aggregator: u8) -> TickCtx {
     TickCtx::from_seed(
         DOMAIN,
         &zeroize::Zeroizing::new([aggregator; 32]),
-        budlum_bpqs::lms::LmsHeight::H5,
+        budlum_budl::lms::LmsHeight::H5,
     )
 }
 

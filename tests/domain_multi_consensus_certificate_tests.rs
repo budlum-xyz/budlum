@@ -155,7 +155,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let mut bft_members: Vec<BftMember> = (0..4u8)
         .map(|i| {
             let bls = BlsKeypair::from_seed(&[i + 0x10; 64]).unwrap();
-            let lane = LaneSigner::bpqs_test([i + 0x50; 32], 1).unwrap();
+            let lane = LaneSigner::budl_test([i + 0x50; 32], 1).unwrap();
             let address = Address::from([i + 0x80; 32]);
             let pop = sign_bls_pop(
                 &bls.secret_key,
@@ -570,7 +570,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let aggregator = budlum_core::aggregation::backend::TickCtx::from_seed(
         HUB_DOMAIN_ID,
         &zeroize::Zeroizing::new([0x77; 32]),
-        budlum_bpqs::lms::LmsHeight::H5,
+        budlum_budl::lms::LmsHeight::H5,
     );
     let registry = SchemeStatusRegistry::genesis();
 

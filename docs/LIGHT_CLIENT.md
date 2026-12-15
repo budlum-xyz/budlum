@@ -61,7 +61,7 @@ The post-quantum half is an `LdfCertificate`. Its subject names the chain, <!-- 
 the height, the block hash, the state root, the previous certificate and the
 lane set roots; the client checks that the subject names the same header and
 state root, that the lane sets it is given hash to the pinned roots, and that
-two thirds of lane A weight signed with BPQS over SHAKE-256 and two thirds of <!-- claim:L-FINALITY-01 -->
+two thirds of lane A weight signed with BUDL over SHAKE-256 and two thirds of <!-- claim:L-FINALITY-01 -->
 the lane B committee signed with LMS over SHA-256. Each lane verifies in its <!-- claim:L-FINALITY-01 -->
 own hash family, so breaking one family does not forge a certificate.
 
@@ -99,7 +99,7 @@ checkpoint that commits the certificate and checks what that commitment says.
 ## What it costs a phone
 
 The BLS half costs tens of bytes per checkpoint: one 48-byte G1 point and a
-seat bitmap. The LDF half carries one BPQS L5 signature per lane A signer and <!-- claim:L-FINALITY-01 -->
+seat bitmap. The LDF half carries one BUDL L5 signature per lane A signer and <!-- claim:L-FINALITY-01 -->
 one LMS H10 signature per committee seat; `docs/pq/MEASUREMENTS.md` prints
 the exact signature sizes, the certificate bound for 50 to 1000 lane A
 signers and the daily traffic, read from the node library. A phone verifies
@@ -141,7 +141,7 @@ height, the deep lock's link to the previous one and its bridge.
 
 - `verify_ldf_checkpoint(trust, proof)` accepts a checkpoint only when its
   chain and policy match, both member lists hash to the trusted roots, each
-  lane holds two thirds (BPQS over SHAKE-256 for lane A, LMS over SHA-256 for
+  lane holds two thirds (BUDL over SHAKE-256 for lane A, LMS over SHA-256 for
   lane B), and the height is at or above the anchor.
 - `follow_deep_lock(trust, proof)` moves the trust to a deep lock. The deep
   lock must sit at a multiple of the interval above the anchor and name the

@@ -190,7 +190,7 @@ pub struct Precommit {
     /// [`Prevote::auth_sig`].
     #[serde(default)]
     pub auth_sig: Vec<u8>,
-    /// The validator's lane A attestation of this checkpoint: a BPQS
+    /// The validator's lane A attestation of this checkpoint: a BUDL
     /// (SHAKE-256) signature over the checkpoint subject's lane A message
     /// ([`crate::consensus::ldf::certificate::CheckpointSubject::message`]).
     ///

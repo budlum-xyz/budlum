@@ -134,7 +134,7 @@ mod tests {
     use super::*;
     use crate::consensus::ldf::lanes::{LaneMember, LaneSet};
     use crate::consensus::ldf::sig::{Lane, LaneSigner};
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     fn with_ldf() -> AccountState {
         let mut state = AccountState::new();

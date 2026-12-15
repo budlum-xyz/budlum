@@ -70,7 +70,7 @@ pub(crate) fn quorum_returns_at(
 mod tests {
     use super::*;
     use crate::consensus::ldf::lanes::LaneMember;
-    use crate::consensus::ldf::sig::{BpqsRow, Lane, LaneKey};
+    use crate::consensus::ldf::sig::{BudlRow, Lane, LaneKey};
 
     fn set() -> LaneSet {
         let mut s = LaneSet::new(Lane::A);
@@ -78,8 +78,8 @@ mod tests {
             s.insert(LaneMember {
                 id: [i; 32],
                 weight: 64,
-                key: LaneKey::Bpqs {
-                    row: BpqsRow::TestFast,
+                key: LaneKey::Budl {
+                    row: BudlRow::TestFast,
                     root: [i; 32],
                     window: 5,
                     era_start: 0,

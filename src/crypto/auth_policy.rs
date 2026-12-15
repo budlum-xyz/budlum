@@ -1,7 +1,7 @@
 //! Account authorization policy keys, policy signatures and Address V4.
 //!
 //! Every account signs under one policy: an Ed25519 key, an ML-DSA-87 key and
-//! a BPQS hash key per device, all three required (the AND rule across the
+//! a BUDL hash key per device, all three required (the AND rule across the
 //! three domains). Within the hash domain any device key the policy lists is
 //! enough, and each device has its own leaf counter. A separate
 //! SLH-DSA-SHAKE-256s root key signs only policy changes and recovery.
@@ -21,7 +21,7 @@
 //!
 //! A signature signs one representative of `(ctx, payload)` in each domain:
 //! Ed25519 over it, ML-DSA-87 over it under the FIPS 204 context `ctx`, and
-//! the device's BPQS key over it at height `leaf` (one leaf per signature,
+//! the device's BUDL key over it at height `leaf` (one leaf per signature,
 //! the window is one). The representative is
 //! `SHA3-256(len "BDLM_AUTH_POLICY_MSG_V4" || len ctx || len payload)`.
 //!
@@ -31,9 +31,9 @@
 
 use super::pq::{self, PqError};
 use super::scheme::{SchemeId, SchemeStatusRegistry};
-use budlum_bpqs::params::ParamsTestFast;
-use budlum_bpqs::sign::{verify_at_height, BpqsPublicKey, BpqsSignature, BpqsSigner};
-use budlum_bpqs::{BpqsParams, CanonicalHash, EpochWindow, ParamsL5Device};
+use budlum_budl::params::ParamsTestFast;
+use budlum_budl::sign::{verify_at_height, BudlPublicKey, BudlSignature, BudlSigner};
+use budlum_budl::{BudlParams, CanonicalHash, EpochWindow, ParamsL5Device};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
@@ -69,7 +69,7 @@ pub const POLICY_KEYS_LEN: usize =
 /// The version byte of both encodings.
 const ENCODING_VERSION: u8 = 4;
 
-/// The BPQS parameter row of a device key.
+/// The BUDL parameter row of a device key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeviceRow {
     /// The production device row (`ParamsL5Device`): the level-5
@@ -104,8 +104,8 @@ impl DeviceRow {
     #[must_use]
     pub const fn scheme_id(self) -> SchemeId {
         match self {
-            Self::L5 => SchemeId::BPQS2_L5_DEVICE,
-            Self::TestFast => SchemeId::BPQS2_TEST,
+            Self::L5 => SchemeId::BUDL2_L5_DEVICE,
+            Self::TestFast => SchemeId::BUDL2_TEST,
         }
     }
 
@@ -118,17 +118,17 @@ impl DeviceRow {
         }
     }
 
-    /// The encoded BPQS signature length of the row.
+    /// The encoded BUDL signature length of the row.
     #[must_use]
     pub const fn signature_len(self) -> usize {
         match self {
-            Self::L5 => BpqsSignature::<ParamsL5Device>::encoded_len(),
-            Self::TestFast => BpqsSignature::<ParamsTestFast>::encoded_len(),
+            Self::L5 => BudlSignature::<ParamsL5Device>::encoded_len(),
+            Self::TestFast => BudlSignature::<ParamsTestFast>::encoded_len(),
         }
     }
 }
 
-/// The BPQS public key of one device.
+/// The BUDL public key of one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceKey {
     /// The parameter row.
@@ -172,11 +172,11 @@ impl DeviceKey {
         Ok(Self { row, root })
     }
 
-    /// Verify a BPQS signature of this device at `leaf`.
+    /// Verify a BUDL signature of this device at `leaf`.
     ///
     /// # Errors
     ///
-    /// [`PolicyError::BpqsRejected`] or [`PolicyError::Malformed`].
+    /// [`PolicyError::BudlRejected`] or [`PolicyError::Malformed`].
     pub fn verify(&self, leaf: u32, message: &[u8], signature: &[u8]) -> Result<(), PolicyError> {
         if leaf >= self.row.leaves() {
             return Err(PolicyError::LeafOutOfRange);
@@ -185,26 +185,26 @@ impl DeviceKey {
         let height = u64::from(leaf);
         match self.row {
             DeviceRow::L5 => {
-                let pk = BpqsPublicKey::<ParamsL5Device>::from_parts(
+                let pk = BudlPublicKey::<ParamsL5Device>::from_parts(
                     self.root,
                     window,
                     ParamsL5Device::NAME,
                 );
-                let sig = BpqsSignature::<ParamsL5Device>::from_bytes(signature)
-                    .map_err(|_| PolicyError::Malformed("bpqs signature"))?;
+                let sig = BudlSignature::<ParamsL5Device>::from_bytes(signature)
+                    .map_err(|_| PolicyError::Malformed("budl signature"))?;
                 verify_at_height::<CanonicalHash, ParamsL5Device>(&pk, height, message, &sig)
-                    .map_err(|_| PolicyError::BpqsRejected)
+                    .map_err(|_| PolicyError::BudlRejected)
             }
             DeviceRow::TestFast => {
-                let pk = BpqsPublicKey::<ParamsTestFast>::from_parts(
+                let pk = BudlPublicKey::<ParamsTestFast>::from_parts(
                     self.root,
                     window,
                     ParamsTestFast::NAME,
                 );
-                let sig = BpqsSignature::<ParamsTestFast>::from_bytes(signature)
-                    .map_err(|_| PolicyError::Malformed("bpqs signature"))?;
+                let sig = BudlSignature::<ParamsTestFast>::from_bytes(signature)
+                    .map_err(|_| PolicyError::Malformed("budl signature"))?;
                 verify_at_height::<CanonicalHash, ParamsTestFast>(&pk, height, message, &sig)
-                    .map_err(|_| PolicyError::BpqsRejected)
+                    .map_err(|_| PolicyError::BudlRejected)
             }
         }
     }
@@ -225,12 +225,12 @@ pub enum PolicyError {
     Ed25519Rejected,
     /// The registry does not let Ed25519 verify.
     Ed25519NotVerifiable,
-    /// The registry does not let the device row's BPQS-2 scheme verify.
-    BpqsNotVerifiable,
+    /// The registry does not let the device row's BUDL-2 scheme verify.
+    BudlNotVerifiable,
     /// The ML-DSA-87 signature did not verify, or a length was wrong.
     MlDsa(PqError),
-    /// The BPQS signature did not verify.
-    BpqsRejected,
+    /// The BUDL signature did not verify.
+    BudlRejected,
     /// The leaf is past the device's tree.
     LeafOutOfRange,
     /// A key could not be derived or a signature made.
@@ -246,11 +246,11 @@ impl core::fmt::Display for PolicyError {
             Self::BadEd25519Key => write!(f, "bad Ed25519 key"),
             Self::Ed25519Rejected => write!(f, "Ed25519 signature rejected"),
             Self::Ed25519NotVerifiable => write!(f, "Ed25519 is not verifiable"),
-            Self::BpqsNotVerifiable => {
-                write!(f, "the device row's BPQS-2 scheme is not verifiable")
+            Self::BudlNotVerifiable => {
+                write!(f, "the device row's BUDL-2 scheme is not verifiable")
             }
             Self::MlDsa(e) => write!(f, "ML-DSA-87: {e}"),
-            Self::BpqsRejected => write!(f, "BPQS signature rejected"),
+            Self::BudlRejected => write!(f, "BUDL signature rejected"),
             Self::LeafOutOfRange => write!(f, "leaf out of range"),
             Self::Signing(e) => write!(f, "signing: {e}"),
         }
@@ -390,29 +390,29 @@ pub struct PolicySignature {
     pub ed25519: [u8; ED25519_SIGNATURE_LEN],
     /// The ML-DSA-87 signature.
     pub ml_dsa_87: Vec<u8>,
-    /// The device leaf the BPQS signature spends.
+    /// The device leaf the BUDL signature spends.
     pub leaf: u32,
-    /// The BPQS signature.
-    pub bpqs: Vec<u8>,
+    /// The BUDL signature.
+    pub budl: Vec<u8>,
 }
 
 impl PolicySignature {
     /// The encoding: version, Ed25519 signature, ML-DSA-87 signature, leaf
-    /// (`u32` big endian), BPQS signature.
+    /// (`u32` big endian), BUDL signature.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            1 + ED25519_SIGNATURE_LEN + ML_DSA_87_SIGNATURE_LEN + 4 + self.bpqs.len(),
+            1 + ED25519_SIGNATURE_LEN + ML_DSA_87_SIGNATURE_LEN + 4 + self.budl.len(),
         );
         out.push(ENCODING_VERSION);
         out.extend_from_slice(&self.ed25519);
         out.extend_from_slice(&self.ml_dsa_87);
         out.extend_from_slice(&self.leaf.to_be_bytes());
-        out.extend_from_slice(&self.bpqs);
+        out.extend_from_slice(&self.budl);
         out
     }
 
-    /// Decode a policy signature. The BPQS length is checked against the
+    /// Decode a policy signature. The BUDL length is checked against the
     /// device row at verification.
     ///
     /// # Errors
@@ -431,7 +431,7 @@ impl PolicySignature {
         }
         let (ed, rest) = rest.split_at(ED25519_SIGNATURE_LEN);
         let (ml, rest) = rest.split_at(ML_DSA_87_SIGNATURE_LEN);
-        let (leaf, bpqs) = rest.split_at(4);
+        let (leaf, budl) = rest.split_at(4);
         Ok(Self {
             ed25519: <[u8; 64]>::try_from(ed)
                 .map_err(|_| PolicyError::Malformed("ed25519 signature"))?,
@@ -439,7 +439,7 @@ impl PolicySignature {
             leaf: u32::from_be_bytes(
                 <[u8; 4]>::try_from(leaf).map_err(|_| PolicyError::Malformed("leaf"))?,
             ),
-            bpqs: bpqs.to_vec(),
+            budl: budl.to_vec(),
         })
     }
 }
@@ -459,7 +459,7 @@ fn check_context(ctx: &[u8]) -> Result<(), PolicyError> {
 ///
 /// # Errors
 ///
-/// The first refusal in domain order: Ed25519, ML-DSA-87, BPQS.
+/// The first refusal in domain order: Ed25519, ML-DSA-87, BUDL.
 pub fn verify_in(
     registry: &SchemeStatusRegistry,
     keys: &PolicyKeys,
@@ -483,12 +483,12 @@ pub fn verify_in(
     )
     .map_err(PolicyError::MlDsa);
     let hash = if !registry.scheme_verifies(keys.device.row.scheme_id()) {
-        Err(PolicyError::BpqsNotVerifiable)
-    } else if signature.bpqs.len() == keys.device.row.signature_len() {
+        Err(PolicyError::BudlNotVerifiable)
+    } else if signature.budl.len() == keys.device.row.signature_len() {
         keys.device
-            .verify(signature.leaf, &message, &signature.bpqs)
+            .verify(signature.leaf, &message, &signature.budl)
     } else {
-        Err(PolicyError::Malformed("bpqs signature length"))
+        Err(PolicyError::Malformed("budl signature length"))
     };
     ed?;
     ml?;
@@ -530,12 +530,12 @@ fn verify_ed25519(
 }
 
 enum DeviceSigner {
-    L5(Box<BpqsSigner<ParamsL5Device, CanonicalHash>>),
-    TestFast(Box<BpqsSigner<ParamsTestFast, CanonicalHash>>),
+    L5(Box<BudlSigner<ParamsL5Device, CanonicalHash>>),
+    TestFast(Box<BudlSigner<ParamsTestFast, CanonicalHash>>),
 }
 
 /// The signing half of one device of a policy: the Ed25519 and ML-DSA-87
-/// seeds the policy shares, and this device's BPQS key with its leaf state.
+/// seeds the policy shares, and this device's BUDL key with its leaf state.
 pub struct PolicySigner {
     ed_seed: Zeroizing<[u8; ED25519_SEED_LEN]>,
     ml_dsa_seed: Zeroizing<[u8; pq::ML_DSA_SEED_LEN]>,
@@ -600,18 +600,18 @@ impl PolicySigner {
         next_leaf: u32,
     ) -> Result<Self, PolicyError> {
         let window = EpochWindow(1);
-        let err = |e: budlum_bpqs::error::BpqsError| PolicyError::Signing(format!("{e:?}"));
+        let err = |e: budlum_budl::error::BudlError| PolicyError::Signing(format!("{e:?}"));
         // The signer refuses any epoch at or below the highest one it has
         // minted, so naming the last spent leaf is the whole resume state.
         let spent = next_leaf.checked_sub(1).map(|leaf| (leaf, 1u32));
         let (device, root) = match row {
             DeviceRow::L5 => {
                 let s = match spent {
-                    None => BpqsSigner::<ParamsL5Device, CanonicalHash>::fresh_device(
+                    None => BudlSigner::<ParamsL5Device, CanonicalHash>::fresh_device(
                         device_seed,
                         window,
                     ),
-                    Some(entry) => BpqsSigner::resume(device_seed, window, [entry]),
+                    Some(entry) => BudlSigner::resume(device_seed, window, [entry]),
                 }
                 .map_err(err)?;
                 let root = s.public().root;
@@ -619,11 +619,11 @@ impl PolicySigner {
             }
             DeviceRow::TestFast => {
                 let s = match spent {
-                    None => BpqsSigner::<ParamsTestFast, CanonicalHash>::fresh_device(
+                    None => BudlSigner::<ParamsTestFast, CanonicalHash>::fresh_device(
                         device_seed,
                         window,
                     ),
-                    Some(entry) => BpqsSigner::resume(device_seed, window, [entry]),
+                    Some(entry) => BudlSigner::resume(device_seed, window, [entry]),
                 }
                 .map_err(err)?;
                 let root = s.public().root;
@@ -674,7 +674,7 @@ impl PolicySigner {
         }
         let message = representative(ctx, payload);
         let height = u64::from(leaf);
-        let bpqs = match &mut self.device {
+        let budl = match &mut self.device {
             DeviceSigner::L5(s) => s.sign_at_height(height, &message).map(|sig| sig.to_bytes()),
             DeviceSigner::TestFast(s) => {
                 s.sign_at_height(height, &message).map(|sig| sig.to_bytes())
@@ -690,7 +690,7 @@ impl PolicySigner {
             ed25519,
             ml_dsa_87,
             leaf,
-            bpqs,
+            budl,
         })
     }
 }
@@ -775,13 +775,13 @@ mod tests {
         bad.leaf = 1;
         assert_eq!(
             verify(&keys, CTX, b"payload", &bad),
-            Err(PolicyError::BpqsRejected)
+            Err(PolicyError::BudlRejected)
         );
         let mut bad = sig;
-        bad.bpqs[40] ^= 1;
+        bad.budl[40] ^= 1;
         assert_eq!(
             verify(&keys, CTX, b"payload", &bad),
-            Err(PolicyError::BpqsRejected)
+            Err(PolicyError::BudlRejected)
         );
     }
 
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(verify(b.keys(), CTX, b"m", &sb), Ok(()));
         assert_eq!(
             verify(a.keys(), CTX, b"m", &sb),
-            Err(PolicyError::BpqsRejected)
+            Err(PolicyError::BudlRejected)
         );
     }
 

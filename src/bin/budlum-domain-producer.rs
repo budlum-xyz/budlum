@@ -241,7 +241,7 @@ struct PospaceJob {
 }
 
 /// The signing seeds, hex. For BFT, `bls_seeds` (64 bytes) and optional
-/// `lane_seeds` (32 bytes, the BPQS lane key seed) align with the job's
+/// `lane_seeds` (32 bytes, the BUDL lane key seed) align with the job's
 /// members. For `PoA`, `authorities` holds one `[ml_dsa_87_seed,
 /// ed25519_seed]` pair (32 bytes each) per signing authority.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -327,7 +327,7 @@ fn bft_members(
                 // registers; the seed must re-derive exactly that key.
                 use budlum_core::consensus::ldf::sig::{LaneKey, LaneSigner};
                 let lane_seed = seed::<32>(text, "a lane key seed")?;
-                let LaneKey::Bpqs { row, window, .. } = LaneKey::from_bytes(&entry.lane_key)
+                let LaneKey::Budl { row, window, .. } = LaneKey::from_bytes(&entry.lane_key)
                     .map_err(|e| format!("member {index} lane key: {e:?}"))?
                 else {
                     return Err(format!("member {index} registers no lane A key"));

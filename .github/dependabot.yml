@@ -122,7 +122,7 @@ updates:
       rust-minor-patch:
         update-types: ["minor", "patch"]
   - package-ecosystem: "cargo"
-    directory: "/crates/bpqs"
+    directory: "/crates/budl"
     schedule:
       interval: "weekly"
       day: "monday"

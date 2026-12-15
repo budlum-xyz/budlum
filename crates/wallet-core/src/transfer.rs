@@ -4,7 +4,7 @@ use crate::crypto::key_derivation::PolicyAccount;
 use sha3::{Digest, Sha3_256};
 
 /// The signature version of a transaction signed under the sender's account
-/// policy: Ed25519, ML-DSA-87 and a device BPQS key, all three.
+/// policy: Ed25519, ML-DSA-87 and a device BUDL key, all three.
 pub const SIGNATURE_VERSION_V9: u32 = 9;
 /// The node's type tag of `TransactionType::Transfer`.
 const TRANSFER_TAG: u8 = 0;

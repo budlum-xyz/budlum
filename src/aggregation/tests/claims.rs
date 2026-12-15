@@ -1,7 +1,7 @@
 //! Tests of the claim layer core. Known answers come from
 //! an independent Keccak-256 written in Python, not from this crate.
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use crate::aggregation::agg_key::{AggregatorKey, AGGREGATOR_PUBLIC_KEY_LEN};

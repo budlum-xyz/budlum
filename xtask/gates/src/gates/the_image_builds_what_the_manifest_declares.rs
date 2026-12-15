@@ -350,8 +350,8 @@ mod tests {
 
     #[test]
     fn a_destination_is_not_a_source() {
-        let copied = copied_dirs("COPY other/ ./crates/bpqs/\nCOPY a b ./dst/\n");
-        assert!(!is_covered("crates/bpqs", &copied));
+        let copied = copied_dirs("COPY other/ ./crates/budl/\nCOPY a b ./dst/\n");
+        assert!(!is_covered("crates/budl", &copied));
         assert!(is_covered("a", &copied) && is_covered("b", &copied));
     }
 

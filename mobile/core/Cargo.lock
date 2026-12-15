@@ -68,7 +68,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.1.0"
 dependencies = [
  "keccak 0.2.0",
@@ -80,7 +80,7 @@ dependencies = [
 name = "budlum-mobile-core"
 version = "0.1.0"
 dependencies = [
- "budlum-bpqs",
+ "budlum-budl",
  "budlum-types",
  "ed25519-dalek",
  "hex",
@@ -97,7 +97,7 @@ dependencies = [
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
- "budlum-bpqs",
+ "budlum-budl",
  "hex",
  "serde",
  "sha2",

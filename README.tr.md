@@ -1,10 +1,16 @@
+![Budlum](assets/budlum-konsensuslerin-konsensusu.png)
+
 # Budlum
 
-**Budlum, konsensüslerin konsensüsüdür.** Her blok birbirini denetleyen iki
-yerel konsensüs şeridiyle kurulur, her kontrol noktası ancak iki şerit de
-imzaladığında kesinleşir ve başka zincirlerin kesinliği bunun üstüne ek ve
-bağımsız onay olarak yankılanır. Bütün Web3 ekosistemleri tek bir ortak yapıda
-buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız taşınır.
+**Budlum, konsensüslerin konsensüsüdür.** Farklı konsensüs sistemlerini tek
+bir yapıda birleştirir: iş ispatı, pay ispatı, BFT ya da yetki ispatı, hangi
+konsensüsle çalışırsa çalışsın her ağ Budlum'a bir alan (domain) olarak
+katılır ve kendi kurallarını, kendi doğrulayıcılarını korur. Budlum onların
+konsensüsünün yerine geçmez. Her alanın kesinlik kanıtını doğrular, her alanın
+kesinleştirdiğini tek bir `GlobalBlockHeader` içinde kaydeder ve değerin ve
+verinin alanlar arasında aracısız taşınmasını sağlar. Bütün Web3
+ekosistemleri tek bir ortak yapıda buluşur: her şey kanıtlanır, bütün veri
+paylaşılabilir.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
@@ -17,16 +23,79 @@ buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız 
 > denetimden geçmemiştir. Testnet durumu sıfırlanabilir. Buradaki hiçbir şey
 > yatırım tavsiyesi veya gelecekteki bir değerin sözü değildir.
 
+## İçindekiler
+
+- [Her konsensüs nasıl alan olarak bağlanır](#her-konsensüs-nasıl-alan-olarak-bağlanır)
+- [Farkı ne](#farkı-ne)
+- [Bir blok nasıl kesinleşir](#bir-blok-nasıl-kesinleşir)
+- [Mimari](#mimari)
+- [Broad Universal Database](#broad-universal-database)
+- [Başlarken](#başlarken)
+- [Roller](#roller)
+- [JSON-RPC](#json-rpc)
+- [Mühendislik ölçütleri](#mühendislik-ölçütleri)
+- [Güvenlik](#güvenlik)
+- [Lisans](#lisans)
+
+## Her konsensüs nasıl alan olarak bağlanır
+
+Budlum'un ilk işi budur: konsensüsleri, her birini bir alana dönüştürerek
+birleştirir. Alan kendi konsensüsünü korur; Budlum bir olguyu hangi
+konsensüsün ürettiğini değil, o olgu için hangi kesinlik kanıtının geçerli
+olduğunu sorar.
+
+```mermaid
+flowchart LR
+  subgraph Domains["Alanlar, her biri kendi konsensüsüyle"]
+    POW["PoW"]
+    POS["PoS"]
+    BFT["BFT"]
+    POA["PoA"]
+  end
+  ADP["Her alan için kesinlik adaptörü<br/>kanıtı doğrular"]
+  REG["Taahhüt kaydı<br/>tek GlobalBlockHeader"]
+  HUB["Merkez kontrol noktası<br/>Kilitli Çift Finalite"]
+  FACT["Olgular ve bağlama kanıtları<br/>değer ve veri alanlar arasında taşınır"]
+  Domains -->|taahhüt + kesinlik kanıtı| ADP --> REG --> HUB
+  HUB -->|alanın kendi kesinliğiyle yankı| Domains
+  REG --> FACT
+```
+
+1. **Kayıt.** Alan, konsensüs türü ve onu yargılayacak kesinlik adaptörüyle
+   zincire kaydedilir (`SettlementTx::RegisterDomain`). Dış ağlar kendi
+   kapılarını (`TransactionType::ExternalDomain`) ve bir
+   `ExternalFinalityAdapter` kullanır. Bkz.
+   [alan adaptörü rehberi](docs/DOMAIN_ADAPTER_GUIDE.md).
+2. **Kendi kurallarıyla kesinleşme.** Alan bloklarını kendi konsensüsü nasıl
+   diyorsa öyle üretir ve kesinleştirir: iş, pay, BFT çoğunluğu ya da yetki. Üreticisi kesinleşmiş bloğu bir `DomainCommitment`
+   hâline getirir: yükseklik, durum kökü ve kesinlik kanıtı.
+3. **Taşıma.** Taahhüt merkez bloğuna `SettlementTx::SubmitCommitment` olarak
+   girer. Blok önericisi onu toplar, her kullanıcı taşıyabilir ve teminat
+   gerekmez: kararı kanıt verir.
+4. **Doğrulama.** Merkez o alanın adaptörünü ([`src/domain/finality_adapter.rs`](src/domain/finality_adapter.rs))
+   çalıştırır ve kanıtlayamadığı her şeyi reddeder. Yalnızca doğrulanmış
+   taahhüt, kökü her `GlobalBlockHeader` tarafından taahhüt edilen taahhüt
+   kaydına girer.
+5. **Yankı.** Alan, merkez kontrol noktasını ve LDF sertifikasının özetini
+   kendi bir sonraki bloğuna yazar (`HubEcho`) ve kendi kurallarıyla
+   kesinleştirir. Her yankı kontrol noktasının kesinlik derecesini yükseltir.
+6. **Bağlama.** Bir alanın kesinleştirdiği şey bir olguya dönüşür. Bağlama
+   kanıtı olguyu alanının kesinliğine bağlar; böylece başka her alan onu
+   kullanabilir: köprü basımı, teslim edilen mesaj, içerik kaydı. Bkz.
+   [docs/SETTLEMENT.md](docs/SETTLEMENT.md).
+
+| Konsensüs | Adaptörünün denetlediği |
+|---|---|
+| PoW | başlık zinciri, birikmiş iş ve onay derinliği |
+| PoS | kayıtlı pay kümesi üzerinde BLS sertifikası |
+| BFT | doğrulayıcı kümesi üzerinde BLS onay sertifikası |
+| PoA | kayıtlı yetki kümesinin imzaları |
+
+Diğer türler (ZK, DAG, PoH, alan ispatı) ve dış zincirler de aynı yolla,
+her biri kendi adaptörüyle bağlanır.
+
 ## Farkı ne
 
-- **Kilitli Çift Finalite (LDF).** Merkez iki yerel şeritle çalışır. A şeridi
-  pay ispatıdır: blok önerir, kontrol noktasına oy verir. B şeridi zaman
-  ispatı tabanlı iş şerididir: sıralı bir gecikme merdiveni yürütür, her
-  bloğu kilitler, her kontrol noktasını tasdik eder. B şeridi kilitlemeden
-  hiçbir bloğun üstüne blok kurulamaz; iki şeridin ayrı ayrı üçte ikisi
-  imzalamadan hiçbir kontrol noktası kesinleşmez. Kesin bir kontrol noktasını
-  geri almak için saldırganın **iki şeritte de** en az üçte birlik kesimi çift
-  imzaya sürüklemesi gerekir.
 - **Bağımlılık değil, yankı.** Ağaç içi PoW, BFT ve PoA alanları ve isteyen
   her dış zincir, merkez kontrol noktasını kendi bloğuna yazar ve kendi
   kurallarıyla kesinleştirir. Her yankı kontrol noktasının kesinlik derecesini
@@ -36,18 +105,26 @@ buluşur: her şey kanıtlanır, bütün veri paylaşılabilir, veri aracısız 
   doğrular. Teminatlı aktarıcı isteğe bağlı bir hizmettir, zorunluluk değildir.
   Köprü basımı bir şey yatırmadan önce `bridge_payload_hash(asset_id, amount)`
   özetini yeniden türetir.
+- **Kilitli Çift Finalite (LDF).** Merkez iki yerel şeritle çalışır. A şeridi
+  pay ispatıdır: blok önerir, kontrol noktasına oy verir. B şeridi zaman
+  ispatı tabanlı iş şerididir: sıralı bir gecikme merdiveni yürütür, her
+  bloğu kilitler, her kontrol noktasını tasdik eder. B şeridi kilitlemeden
+  hiçbir bloğun üstüne blok kurulamaz; iki şeridin ayrı ayrı üçte ikisi
+  imzalamadan hiçbir kontrol noktası kesinleşmez. Kesin bir kontrol noktasını
+  geri almak için saldırganın **iki şeritte de** en az üçte birlik kesimi çift
+  imzaya sürüklemesi gerekir.
 - **Broad Universal Database (B.U.D.).** Her veri kendi kendini tanımlayan bir
   nesneye, nesne düz metne, metin QR videoya, QR video yeniden özgün içeriğe
   dönüşür. İçerik varsayılan olarak cihazınızda mühürlenir ve yalnızca sizin
   seçtiğiniz kişilere açılır.
 - **Emanet yok.** Budlum hiçbir varlığı kasada tutmaz. Değer; doğrulanabilir
   kilit, atomik takas veya uzak hesapla bağlanır.
-- **Kesinlikte hash imzaları.** A şeridi SHAKE-256 üzerinde durumlu bir hash
-  imzası olan BPQS-2 ile, B şeridi SHA-256 üzerinde LMS ile imzalar; kesinlik
-  iki ayrı hash ailesine dayanır. BLS toplamı ek bileşendir; kesinlikte kafes
+- **Kesinlikte hash imzaları.** A şeridi Budlum'un SHAKE-256 üzerindeki durumlu
+  hash imzası BUDL ile ([`crates/budl`](crates/budl)), B şeridi SHA-256
+  üzerinde LMS ile imzalar; kesinlik iki ayrı hash ailesine dayanır. BLS toplamı ek bileşendir; kesinlikte kafes
   imzası yoktur. <!-- claim:L-FINALITY-01 --> Hesaplar Ed25519 **ve**
   ML-DSA-87 **ve** cihaz başına bir hash imzasıyla imzalar. <!-- claim:L-WALLET-01 -->
-  Bkz. `docs/pq/`.
+  Bkz. [docs/pq](docs/pq/README.md).
 
 ## Bir blok nasıl kesinleşir
 
@@ -77,16 +154,16 @@ kesinlik veremez ya da geçmişi yeniden yazamaz. <!-- claim:L-FINALITY-01 -->
 
 | Katman | İşi | Kod |
 |---|---|---|
-| Konsensüs Çekirdeği | İki şerit, kilitli blok, LDF sertifikası, derin kilit | `src/consensus/`, `src/chain/`, `src/core/`, `src/registry/`, `crates/bpqs/` |
-| Bağlama | Alanlar, kesinlik uyarlayıcıları, yankı, olgular, taşıma | `src/domain/`, `src/cross_domain/`, `src/object_layer/`, `src/unification/`, `src/settlement/` |
-| Yürütme | UEL, BudZero zkVM | `src/execution/`, `budzero/` |
-| Veri | Broad Universal Database | `src/bud/`, `crates/bud-codec/` |
-| Uygulama | BNS, SocialFi, Polen, yapay zekâ | `src/bns/`, `src/socialfi/`, `src/data_market/`, `src/ai/`, `src/ai_inference/` |
-| Erişim | RPC, geçit, CLI, SDK, cüzdan | `src/rpc/`, `src/bin/`, `crates/wallet-core/` |
+| Konsensüs Çekirdeği | İki şerit, kilitli blok, LDF sertifikası, derin kilit | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/budl/`](crates/budl) |
+| Bağlama | Alanlar, kesinlik uyarlayıcıları, yankı, olgular, taşıma | [`src/domain/`](src/domain), [`src/cross_domain/`](src/cross_domain), [`src/object_layer/`](src/object_layer), [`src/unification/`](src/unification), [`src/settlement/`](src/settlement) |
+| Yürütme | UEL, BudZero zkVM | [`src/execution/`](src/execution), [`budzero/`](budzero) |
+| Veri | Broad Universal Database | [`src/bud/`](src/bud), [`crates/bud-codec/`](crates/bud-codec) |
+| Uygulama | BNS, SocialFi, Polen, yapay zekâ | [`src/bns/`](src/bns), [`src/socialfi/`](src/socialfi), [`src/data_market/`](src/data_market), [`src/ai/`](src/ai), [`src/ai_inference/`](src/ai_inference) |
+| Erişim | RPC, geçit, CLI, SDK, cüzdan | [`src/rpc/`](src/rpc), [`src/bin/`](src/bin), [`crates/wallet-core/`](crates/wallet-core) |
 
 Her blok, modül kökü bütün modüllerin durumunu bağlayan tek bir
 `GlobalBlockHeader` (V12) taşır. Doğrulayıcı anahtarları bir PKCS#11
-imzalayıcısının arkasında durabilir. Şema için İngilizce README'ye bakın.
+imzalayıcısının arkasında durabilir. Şema için [İngilizce README](README.md#architecture)'ye bakın.
 
 ## Broad Universal Database
 
@@ -109,7 +186,7 @@ içerik ⇄ nesne (BOF-1) ⇄ metin ⇄ kareler ⇄ QR video ⇄ içerik
 
 ## Başlarken
 
-Önkoşullar: Rust (`rust-toolchain.toml` içinde sabit), `protoc`.
+Önkoşullar: Rust ([`rust-toolchain.toml`](rust-toolchain.toml) içinde sabit), `protoc`.
 
 ```bash
 git clone https://github.com/budlum-xyz/budlum.git
@@ -180,7 +257,8 @@ bud storage delete $K <taahhüt>
 | Aktarıcı | Kullanıcılar ve niyetler için isteğe bağlı kolaylık hizmeti | teminatlı |
 
 Bir adres tek şeritte çalışır; şeridini yalnız dönem sınırında değiştirir.
-Bkz. `docs/TESTNET.md`, `docs/VALIDATOR_GUIDE.md`, `docs/BUD.md`.
+Bkz. [docs/TESTNET.md](docs/TESTNET.md), [docs/VALIDATOR_GUIDE.md](docs/VALIDATOR_GUIDE.md),
+[docs/BUD.md](docs/BUD.md).
 
 ## JSON-RPC
 
@@ -190,16 +268,16 @@ curl -s -X POST http://127.0.0.1:18545 \
   -d '{"jsonrpc":"2.0","id":1,"method":"bud_getStatus","params":[]}'
 ```
 
-Yöntem aileleri ve Ethereum, Solana, Aptos karşılıkları `docs/RPC_COMPAT.md`
-içindedir. İşlem makbuzu (`bud_getTransactionReceipt`) `finality` alanında
+Yöntem aileleri ve Ethereum, Solana, Aptos karşılıkları
+[docs/RPC_COMPAT.md](docs/RPC_COMPAT.md) içindedir. İşlem makbuzu (`bud_getTransactionReceipt`) `finality` alanında
 `in_block` (B şeridi bloğu henüz kilitlemediyse `provisional` ile) ya da
 `final` bildirir; kesinleşince `grade` alanı dolar. Makinece okunur arayüz
-`docs/openrpc.json` dosyasıdır (OpenRPC, yöntem bildirimlerinden üretilir);
+[docs/openrpc.json](docs/openrpc.json) dosyasıdır (OpenRPC, yöntem bildirimlerinden üretilir);
 düğüm `rpc.discover` çağrısına aynı belgeyle yanıt verir.
 
 ## Mühendislik ölçütleri
 
-Bu dosyadaki her iddianın arkasında `xtask/gates/` içinde bir geçit ve bir CI
+Bu dosyadaki her iddianın arkasında [`xtask/gates/`](xtask/gates) içinde bir geçit ve bir CI
 koşusu vardır. Bir yetenek cümlesi, geçidi yeşil olmadan bu dosyaya girmez.
 
 ```bash
@@ -208,7 +286,7 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push
 
 ## Güvenlik
 
-Açıkları `docs/SECURITY.md` içinde anlatıldığı gibi özel olarak bildirin.
+Açıkları [docs/SECURITY.md](docs/SECURITY.md) içinde anlatıldığı gibi özel olarak bildirin.
 Henüz kamuya açık testnet ya da ana ağ kanıtı ve dış denetim yoktur; Kilitli
 Çift Finalite yenidir ve denetlenmemiştir. Bu projenin kullanmadığı sözcükler:
 `kırılamaz`, `kuantum geçirmez`, `yüzde yüz kuantum güvenli` ve katman adı
@@ -216,4 +294,4 @@ verilmeden `kuantuma dayanıklı`.
 
 ## Lisans
 
-PolyForm Shield License 1.0.0. Bkz. `LICENSE.md`.
+PolyForm Shield License 1.0.0. Bkz. [LICENSE.md](LICENSE.md).

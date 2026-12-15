@@ -1,6 +1,6 @@
 //! The wire and storage encoding of an LDF certificate.
 //!
-//! A certificate of a large lane A set is a few hundred kilobytes (one BPQS L5
+//! A certificate of a large lane A set is a few hundred kilobytes (one BUDL L5
 //! signature per lane A signer, one LMS signature per committee seat), so it
 //! travels between peers as numbered chunks of [`LDF_CHUNK_BYTES`] and is
 //! stored under one key per checkpoint height. Every decode is bounded before
@@ -15,7 +15,7 @@ use super::certificate::LdfCertificate;
 const LDF_WIRE_VERSION: u8 = 1;
 /// Bytes of one transfer chunk.
 pub const LDF_CHUNK_BYTES: usize = 256 * 1024;
-/// The largest lane signature either lane can carry: BPQS L5 (2,676 bytes)
+/// The largest lane signature either lane can carry: BUDL L5 (2,676 bytes)
 /// and LMS H15 (2,668 bytes), rounded up.
 pub const MAX_LANE_SIGNATURE_BYTES: usize = 4_096;
 /// Bytes of a certificate besides its attestations: the subject and the

@@ -18,8 +18,8 @@
 //! still holds. That is the forward security; the verifier never sees a link.
 
 use crate::domains;
-use crate::error::BpqsError;
-use crate::hash::BpqsHash;
+use crate::error::BudlError;
+use crate::hash::BudlHash;
 
 /// One device's position on the seed chain. The link is wiped on drop and on
 /// every step.
@@ -40,7 +40,7 @@ impl core::fmt::Debug for SeedChain {
 impl SeedChain {
     /// The chain of `root_seed`, at position 0.
     #[must_use]
-    pub fn start<H: BpqsHash>(root_seed: &[u8; 32]) -> Self {
+    pub fn start<H: BudlHash>(root_seed: &[u8; 32]) -> Self {
         Self {
             link: H::digest32(domains::SEED_CHAIN_START, &[root_seed]),
             position: 0,
@@ -86,11 +86,11 @@ impl SeedChain {
     ///
     /// # Errors
     ///
-    /// [`BpqsError::Malformed`] for a position below the current one: the
+    /// [`BudlError::Malformed`] for a position below the current one: the
     /// chain never walks back, and the links below are gone.
-    pub fn advance_to<H: BpqsHash>(&mut self, position: u64) -> Result<(), BpqsError> {
+    pub fn advance_to<H: BudlHash>(&mut self, position: u64) -> Result<(), BudlError> {
         if position < self.position {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "the seed chain cannot move back to an earlier position",
             ));
         }
@@ -104,14 +104,14 @@ impl SeedChain {
             self.position = self
                 .position
                 .checked_add(1)
-                .ok_or(BpqsError::Malformed("seed chain position overflow"))?;
+                .ok_or(BudlError::Malformed("seed chain position overflow"))?;
         }
         Ok(())
     }
 
     /// The secret seed of the current position. The caller wipes it after use.
     #[must_use]
-    pub fn epoch_seed<H: BpqsHash>(&self) -> [u8; 32] {
+    pub fn epoch_seed<H: BudlHash>(&self) -> [u8; 32] {
         H::digest32(
             domains::EPOCH_SEED,
             &[&self.link, &self.position.to_le_bytes()],

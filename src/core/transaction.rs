@@ -44,7 +44,7 @@ pub const SIGNATURE_VERSION_V6: u32 = 6;
 /// The account policy form (`crate::crypto::auth_policy`).
 ///
 /// `signer_public_key` carries the policy keys the signature reveals (the
-/// Ed25519 key, the ML-DSA-87 key, the signing device's BPQS key and the root
+/// Ed25519 key, the ML-DSA-87 key, the signing device's BUDL key and the root
 /// key digest) and `signature` carries one signature in each of the three
 /// domains with the device leaf it spends. The signature is checked here on
 /// its own; the account state holds the keys to the sender's policy and the
@@ -457,7 +457,7 @@ pub struct ConsensusKeyRegistration {
     pub bls_public_key: Vec<u8>,
     pub pop_signature: Vec<u8>,
     /// The validator's lane A key ([`crate::consensus::ldf::sig::LaneKey`],
-    /// a BPQS SHAKE-256 epoch-tree root), in its canonical encoding.
+    /// a BUDL SHAKE-256 epoch-tree root), in its canonical encoding.
     pub lane_key: Vec<u8>,
     /// The head of the validator's lane A HCLE chain: the commitment its
     /// first reveal must open. It elects the validator for slots and feeds
@@ -502,7 +502,7 @@ impl ConsensusKeyRegistration {
         let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&self.lane_key)
             .map_err(|e| format!("lane key does not decode: {e:?}"))?;
         if key.lane() != crate::consensus::ldf::sig::Lane::A {
-            return Err("a validator registers a lane A (BPQS) key".into());
+            return Err("a validator registers a lane A (BUDL) key".into());
         }
         let production_network = chain_id
             == crate::core::chain_config::Network::Mainnet
@@ -513,7 +513,7 @@ impl ConsensusKeyRegistration {
                     .chain_id()
                     .value();
         if production_network && !key.is_production() {
-            return Err("testnet and mainnet accept only the production BPQS row".into());
+            return Err("testnet and mainnet accept only the production BUDL row".into());
         }
         Ok(())
     }

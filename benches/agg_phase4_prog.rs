@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use bud_proof::chips::fib::prove_fibonacci;
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};

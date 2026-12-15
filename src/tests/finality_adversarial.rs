@@ -1583,7 +1583,7 @@ fn stale_epoch_cert_is_refused_for_later_checkpoint() {
     assert_eq!(bc.finalized_height, 0);
 }
 
-/// Real BLS keys and lane A (BPQS) keys for the precommit ingress
+/// Real BLS keys and lane A (BUDL) keys for the precommit ingress
 /// regressions. Every validator sits in lane A; `committee` holds the lane B
 /// (LMS) signers when the harness was built with a committee.
 struct PqPrecommitHarness {
@@ -1647,7 +1647,7 @@ impl PqPrecommitHarness {
             for seat in 0..4u8 {
                 let id = [0xB0 | seat; 32];
                 let signer = LaneSigner::lms(
-                    budlum_bpqs::lms::LmsHeight::H5,
+                    budlum_budl::lms::LmsHeight::H5,
                     [0x50 | seat; 32],
                     [seat; 16],
                 );

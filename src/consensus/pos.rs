@@ -112,17 +112,17 @@ enum LaneAWant {
 }
 
 impl LaneAWant {
-    /// The BPQS row the derivation builds.
-    fn row(&self) -> crate::consensus::ldf::sig::BpqsRow {
+    /// The BUDL row the derivation builds.
+    fn row(&self) -> crate::consensus::ldf::sig::BudlRow {
         use crate::consensus::ldf::params::LdfParams;
         match self {
             Self::Canonical(chain_id) | Self::Era { chain_id, .. } => {
                 LdfParams::lane_a_row(*chain_id)
             }
             Self::Registered(key, _) => match key {
-                crate::consensus::ldf::sig::LaneKey::Bpqs { row, .. } => *row,
+                crate::consensus::ldf::sig::LaneKey::Budl { row, .. } => *row,
                 crate::consensus::ldf::sig::LaneKey::Lms { .. } => {
-                    crate::consensus::ldf::sig::BpqsRow::TestFast
+                    crate::consensus::ldf::sig::BudlRow::TestFast
                 }
             },
         }
@@ -225,7 +225,7 @@ pub struct PoSEngine {
     /// This node's HCLE Chain, when it produces with one.
     hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
     round_prices: RoundPriceBook,
-    /// The lane A signer (BPQS), built from the validator keys' lane seed:
+    /// The lane A signer (BUDL), built from the validator keys' lane seed:
     /// at start-up by the node ([`PoSEngine::with_lane_a_signer`]), else on
     /// first use. The key generation is the expensive step.
     lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
@@ -352,7 +352,7 @@ impl PoSEngine {
             .validator_keys
             .as_ref()
             .ok_or("no validator keys on this node")?;
-        if want.row() == crate::consensus::ldf::sig::BpqsRow::TestFast {
+        if want.row() == crate::consensus::ldf::sig::BudlRow::TestFast {
             return want.build(keys);
         }
         let keys = keys.clone();
@@ -2531,22 +2531,22 @@ mod tests {
     /// derived in place, so a devnet signs at its first checkpoint.
     #[test]
     fn the_production_lane_a_row_is_derived_off_the_event_loop() {
-        use crate::consensus::ldf::sig::BpqsRow;
+        use crate::consensus::ldf::sig::BudlRow;
         use crate::core::chain_config::Network;
         for network in [Network::Testnet, Network::Mainnet] {
             let chain_id = network.chain_id().value();
-            assert_eq!(LaneAWant::Canonical(chain_id).row(), BpqsRow::L5);
+            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5);
             assert_eq!(
                 LaneAWant::Era {
                     chain_id,
                     era_start: 1 << 16
                 }
                 .row(),
-                BpqsRow::L5
+                BudlRow::L5
             );
         }
         let devnet = Network::Devnet.chain_id().value();
-        assert_eq!(LaneAWant::Canonical(devnet).row(), BpqsRow::TestFast);
+        assert_eq!(LaneAWant::Canonical(devnet).row(), BudlRow::TestFast);
     }
 
     /// A testnet validator pointing its signer at the key the chain holds
@@ -2557,13 +2557,13 @@ mod tests {
     /// it to run out.
     #[test]
     fn a_testnet_lane_a_signer_is_never_derived_on_the_caller() {
-        use crate::consensus::ldf::sig::{BpqsRow, LaneKey};
+        use crate::consensus::ldf::sig::{BudlRow, LaneKey};
         let engine = PoSEngine::new(
             PoSConfig::default(),
             Some(ValidatorKeys::generate().unwrap()),
         );
-        let registered = LaneKey::Bpqs {
-            row: BpqsRow::L5,
+        let registered = LaneKey::Budl {
+            row: BudlRow::L5,
             root: [3; 32],
             window: 5,
             era_start: 0,

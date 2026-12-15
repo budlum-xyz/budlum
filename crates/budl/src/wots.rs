@@ -20,10 +20,10 @@
 use alloc::vec::Vec;
 
 use crate::domains;
-use crate::hash::BpqsHash;
-use crate::params::BpqsParams;
+use crate::hash::BudlHash;
+use crate::params::BudlParams;
 
-fn lane<P: BpqsParams>(x: &[u8; 32]) -> [u8; 32] {
+fn lane<P: BudlParams>(x: &[u8; 32]) -> [u8; 32] {
     // Canonicalize to the meaningful `P::N`-byte prefix without panicking in
     // debug builds when untrusted or fuzzed segments carry non-zero tail bytes.
     // `sign::verify_at_height` rejects non-canonical padding up
@@ -35,7 +35,7 @@ fn lane<P: BpqsParams>(x: &[u8; 32]) -> [u8; 32] {
 
 /// Expand the per-epoch seed into the `P::LEN` secret chain roots (the epoch
 /// secret key material).
-pub fn epoch_secret_chains<H: BpqsHash, P: BpqsParams>(epoch_seed: &[u8; 32]) -> [[u8; 32]; 256] {
+pub fn epoch_secret_chains<H: BudlHash, P: BudlParams>(epoch_seed: &[u8; 32]) -> [[u8; 32]; 256] {
     // Production parameter rows have LEN <= 96 (L5 67, L3 51); the flat
     // buffer is indexed so the function is panic-free.
     let mut out = [[0u8; 32]; 256];
@@ -56,7 +56,7 @@ pub fn epoch_secret_chains<H: BpqsHash, P: BpqsParams>(epoch_seed: &[u8; 32]) ->
 /// The step index is bound so a digest computed for position `k` can never
 /// be replayed as position `j`: the chain is a position-indexed sequence,
 /// not a repeated application of one unlabelled compression.
-pub fn chain_step<H: BpqsHash, P: BpqsParams>(x: &[u8; 32], chain: u32, step: u32) -> [u8; 32] {
+pub fn chain_step<H: BudlHash, P: BudlParams>(x: &[u8; 32], chain: u32, step: u32) -> [u8; 32] {
     let lane = lane::<P>(x);
     let wide = H::digest32(
         domains::WOTS_CHAIN_STEP,
@@ -67,7 +67,7 @@ pub fn chain_step<H: BpqsHash, P: BpqsParams>(x: &[u8; 32], chain: u32, step: u3
     out
 }
 
-fn chain_repeat<H: BpqsHash, P: BpqsParams>(
+fn chain_repeat<H: BudlHash, P: BudlParams>(
     x: &[u8; 32],
     steps: usize,
     chain: u32,
@@ -80,7 +80,7 @@ fn chain_repeat<H: BpqsHash, P: BpqsParams>(
     cur
 }
 
-fn chain_walk<H: BpqsHash, P: BpqsParams>(
+fn chain_walk<H: BudlHash, P: BudlParams>(
     x: &[u8; 32],
     steps: usize,
     chain: u32,
@@ -90,7 +90,7 @@ fn chain_walk<H: BpqsHash, P: BpqsParams>(
 }
 
 /// Message digest -> digits (message nibbles + checksum nibbles).
-pub fn digits_of<P: BpqsParams>(msg: &[u8; 32]) -> [u8; 256] {
+pub fn digits_of<P: BudlParams>(msg: &[u8; 32]) -> [u8; 256] {
     let mut digits = [0u8; 256];
     let mut cursor = 0usize;
     for byte in msg[..P::N].iter().take(P::N) {
@@ -112,7 +112,7 @@ pub fn digits_of<P: BpqsParams>(msg: &[u8; 32]) -> [u8; 256] {
 
 /// Compress chain heads into the single epoch verification digest (the Merkle
 /// leaf's committed value).
-pub fn vk_compress<H: BpqsHash, P: BpqsParams>(heads: &[[u8; 32]; 256]) -> [u8; 32] {
+pub fn vk_compress<H: BudlHash, P: BudlParams>(heads: &[[u8; 32]; 256]) -> [u8; 32] {
     let mut concat = Vec::with_capacity(P::LEN * P::N);
     for h in heads.iter().take(P::LEN) {
         concat.extend_from_slice(&h[..P::N]);
@@ -124,7 +124,7 @@ pub fn vk_compress<H: BpqsHash, P: BpqsParams>(heads: &[[u8; 32]; 256]) -> [u8; 
 }
 
 /// The verification digest of the epoch key: every chain walked to its end.
-pub fn vk_of_chains<H: BpqsHash, P: BpqsParams>(chains: &[[u8; 32]; 256]) -> [u8; 32] {
+pub fn vk_of_chains<H: BudlHash, P: BudlParams>(chains: &[[u8; 32]; 256]) -> [u8; 32] {
     let mut heads = [[0u8; 32]; 256];
     for (i, head) in heads.iter_mut().take(P::LEN).enumerate() {
         *head = chain_walk::<H, P>(&chains[i], P::WIN as usize - 1, i as u32, 0);
@@ -134,7 +134,7 @@ pub fn vk_of_chains<H: BpqsHash, P: BpqsParams>(chains: &[[u8; 32]; 256]) -> [u8
 
 /// Sign the bound message with the epoch chains: the signature segment of
 /// chain `i` starts at digit `d_i`.
-pub fn sign_chains<H: BpqsHash, P: BpqsParams>(
+pub fn sign_chains<H: BudlHash, P: BudlParams>(
     chains: &[[u8; 32]; 256],
     msg_digest: &[u8; 32],
 ) -> [[u8; 32]; 256] {
@@ -151,7 +151,7 @@ pub fn sign_chains<H: BpqsHash, P: BpqsParams>(
 /// Refusal class: the rebuilt digest not matching the Merkle leaf's
 /// committed value becomes `BadAuthPath` at the caller (chain verification
 /// shows up as a leaf mismatch upstream).
-pub fn verify_chains<H: BpqsHash, P: BpqsParams>(
+pub fn verify_chains<H: BudlHash, P: BudlParams>(
     sig_chains: &[[u8; 32]; 256],
     msg_digest: &[u8; 32],
 ) -> [u8; 32] {

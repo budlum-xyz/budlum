@@ -10,11 +10,11 @@
 //! seed_ed(a, i)    = SHAKE256("BDLM_KDF_ED25519_V1"    || E || u32 a || u32 i, 32)
 //! seed_slh(a, i)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || E || u32 a || u32 i, 96)
 //! seed_xwing(a, i) = SHAKE256("BDLM_KDF_XWING_V1"      || E || u32 a || u32 i, 32)
-//! seed_dev(a, i, d) = SHAKE256("BDLM_KDF_BPQS_DEVICE_V1" || E || u32 a || u32 i || u32 d, 32)
+//! seed_dev(a, i, d) = SHAKE256("BDLM_KDF_BUDL_DEVICE_V1" || E || u32 a || u32 i || u32 d, 32)
 //! ```
 //!
 //! An account signs under its policy (`super::auth_policy`): the Ed25519 and
-//! ML-DSA-87 keys of `(a, i)`, the BPQS key of device `d`, and the SLH-DSA
+//! ML-DSA-87 keys of `(a, i)`, the BUDL key of device `d`, and the SLH-DSA
 //! root key of `(a, i)`. Every device has its own hash key; the address
 //! commits to device 0, the device the policy was opened with.
 //!
@@ -65,8 +65,8 @@ pub const SLHDSA256S_TAG: &[u8] = b"BDLM_KDF_SLHDSA256S_V1";
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 
-/// The tag of a device's BPQS seed.
-const BPQS_DEVICE_TAG: &[u8] = b"BDLM_KDF_BPQS_DEVICE_V1";
+/// The tag of a device's BUDL seed.
+const BUDL_DEVICE_TAG: &[u8] = b"BDLM_KDF_BUDL_DEVICE_V1";
 
 /// The longest passphrase [`RootSecret::derive`] accepts, in bytes.
 const MAX_PASSPHRASE_BYTES: usize = 1_024;
@@ -195,11 +195,11 @@ impl RootSecret {
         self.branch::<32>(XWING_TAG, account, index)
     }
 
-    /// The BPQS seed of device `device` of `(account, index)`.
+    /// The BUDL seed of device `device` of `(account, index)`.
     #[must_use]
-    fn seed_bpqs_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
+    fn seed_budl_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
         shake::<32>(&[
-            BPQS_DEVICE_TAG,
+            BUDL_DEVICE_TAG,
             self.0.as_slice(),
             &account.to_be_bytes(),
             &index.to_be_bytes(),
@@ -233,7 +233,7 @@ impl RootSecret {
         let signer = PolicySigner::resume(
             &ed_seed,
             &ml_dsa_seed,
-            *self.seed_bpqs_device(account, index, device),
+            *self.seed_budl_device(account, index, device),
             row,
             root_digest,
             next_leaf,
@@ -244,7 +244,7 @@ impl RootSecret {
             PolicySigner::fresh(
                 &ed_seed,
                 &ml_dsa_seed,
-                *self.seed_bpqs_device(account, index, 0),
+                *self.seed_budl_device(account, index, 0),
                 row,
                 root_digest,
             )?
@@ -280,7 +280,7 @@ pub struct PolicyAccount {
     /// The device number `d`.
     pub device: u32,
     /// The device's signer: the shared Ed25519 and ML-DSA-87 keys and the
-    /// device's own BPQS key.
+    /// device's own BUDL key.
     pub signer: PolicySigner,
     /// The SLH-DSA-SHAKE-256s root seed. Kept apart: it signs only policy
     /// changes and recovery.

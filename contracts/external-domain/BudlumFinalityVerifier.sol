@@ -28,7 +28,7 @@ import {BudlumHash} from "../lib/BudlumHash.sol";
 import {BudlumLaneSet} from "../lib/BudlumLaneSet.sol";
 import {BudlumLms} from "../lib/BudlumLms.sol";
 
-/// @notice A lane A member as the target reads it: the BPQS lane key enters by
+/// @notice A lane A member as the target reads it: the BUDL lane key enters by
 ///         its digest, the BLS12-381 key (96-byte compressed G2) in full.
 struct LaneAMember {
     bytes32 id;
