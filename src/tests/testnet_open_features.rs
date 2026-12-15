@@ -195,6 +195,9 @@ fn reference_map_is_open_on_testnet() {
     let mut map = record(b"the map over that base");
     map.codec = bud_codec::map::REFERENCE_MAP;
     map.content_id.len = 4_096;
+    // A map names its bases in its own field only: the sketch a public
+    // upload computes for its content does not belong on it.
+    map.reference = Default::default();
     map.reference.map = BudRegistry::map_ref(&bases);
     let tx = BudTx::RegisterMap {
         record: map.clone(),
@@ -206,7 +209,7 @@ fn reference_map_is_open_on_testnet() {
     admitted(vec![tx]);
     let epoch = registry.epoch();
     let registered = registry.register_map([2; 32], map, &bases, &[], epoch, 50);
-    assert!(matches!(registered, Ok(Registered::New(_))));
+    assert!(matches!(registered, Ok(Registered::New(_))), "{registered:?}");
     assert!(registry.map_edges_agree());
 }
 

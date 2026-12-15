@@ -394,7 +394,8 @@ fn custody_assignment_handover_after_the_ack_deadline() {
         handover_custody_assignments(&mut registry, placed + deadline),
         holders.len() - 1
     );
-    let shares: Vec<_> = (0..5u8)
+    // A renewal belongs to the custodian it moved to, so read every holder.
+    let shares: Vec<_> = (0..10u8)
         .flat_map(|i| registry.holder_shares(&key, &[0xA1 + i; 32]))
         .collect();
     assert!(shares

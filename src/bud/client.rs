@@ -282,7 +282,10 @@ fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
             .get("proof")
             .cloned()
             .and_then(|p| serde_json::from_value::<RootClaim>(p).ok());
-        if let Some(claim) = claim.filter(|c| !c.segment_path.is_empty()) {
+        // An empty path is a claim too: a one-segment object's root is the
+        // record's segments root. A claim that does not prove is dropped by
+        // the reader, so none is filtered here.
+        if let Some(claim) = claim {
             add(claim.segment_root, claim.segment_path);
         }
     }
@@ -696,6 +699,18 @@ mod tests {
 
     fn space() -> u32 {
         committed_symbols(&Profile::P0, &BudParams::default()).unwrap()
+    }
+
+    #[test]
+    fn a_one_segment_objects_root_is_claimed_with_an_empty_path() {
+        // The one segment's root is the record's segments root, so its path
+        // has no step; a holder that names it only in its items' proofs
+        // still names a root the reader can prove.
+        let root = [7u8; 32];
+        let answer = serde_json::json!({
+            "items": [{ "proof": { "segment_root": root, "segment_path": [] } }],
+        });
+        assert_eq!(roots_from_answer(&answer), vec![(root, Vec::new())]);
     }
 
     #[test]
