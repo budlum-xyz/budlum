@@ -420,6 +420,25 @@ impl Drop for LocalStack {
     }
 }
 
+/// The RPC node's bootnodes: every seat. Uploads enter there and it relays
+/// each holder's share to that holder's node, so a seat it is not connected
+/// to never receives its share. On one machine every seat listens on the
+/// wildcard address and is announced at `127.0.0.1`, and a node keeps at most
+/// four peers in one /24 (the testnet eclipse bound): each seat is dialled at
+/// `127.0.<seat>.1` instead, which reaches the same listener and puts each
+/// seat in a /24 of its own. An address of any other form is kept as given.
+#[must_use]
+fn storage_door_bootnodes(all_bootnodes: &[String]) -> Vec<String> {
+    all_bootnodes
+        .iter()
+        .zip(1u16..)
+        .map(|(boot, seat)| match boot.strip_prefix("/ip4/127.0.0.1/") {
+            Some(rest) if seat < 255 => format!("/ip4/127.0.{seat}.1/{rest}"),
+            _ => boot.clone(),
+        })
+        .collect()
+}
+
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
 /// connects to at most 3 validator peers (`<= max_peers_per_subnet = 4`).
 #[must_use]
@@ -946,10 +965,8 @@ impl LocalStack {
         let rpc_dir = self.work_dir.join("rpc");
         fs::create_dir_all(&rpc_dir)
             .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
-        let rpc_peers: Vec<String> = self
-            .bootnodes
+        let rpc_peers: Vec<String> = storage_door_bootnodes(&self.bootnodes)
             .iter()
-            .take(4)
             .map(|b| format!("\"{b}\""))
             .collect();
         let rpc_toml = rpc_dir.join("node.toml");
@@ -2848,6 +2865,36 @@ mod tests {
         assert_eq!(local.bin_dir, Some(PathBuf::from("target/debug")));
         assert!(Options::parse(&["--compose", "--local"]).is_err());
         assert!(Options::parse(&["--compose", "--report"]).is_err());
+    }
+
+    #[test]
+    fn the_storage_door_reaches_every_seat_each_in_its_own_subnet() {
+        let eight: Vec<String> = (1..=8)
+            .map(|i| format!("/ip4/127.0.0.1/tcp/{}/p2p/peer{i}", 30_000 + i))
+            .collect();
+        let door = storage_door_bootnodes(&eight);
+        assert_eq!(
+            door.len(),
+            8,
+            "a seat the door is not connected to gets no share"
+        );
+        let mut subnets = std::collections::BTreeSet::new();
+        for (i, boot) in door.iter().enumerate() {
+            let seat = i + 1;
+            assert_eq!(
+                boot,
+                &format!("/ip4/127.0.{seat}.1/tcp/{}/p2p/peer{seat}", 30_000 + seat)
+            );
+            let octets: Vec<&str> = boot.split('/').nth(2).unwrap().split('.').collect();
+            subnets.insert(octets[..3].join("."));
+        }
+        assert_eq!(
+            subnets.len(),
+            8,
+            "four peers in one /24 is the eclipse bound"
+        );
+        let named = vec!["/dns4/seed.example/tcp/1/p2p/x".to_string()];
+        assert_eq!(storage_door_bootnodes(&named), named);
     }
 
     #[test]
