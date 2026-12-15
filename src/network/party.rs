@@ -1381,6 +1381,10 @@ pub(crate) mod tests {
         pub task: tokio::task::JoinHandle<()>,
         pub party: Arc<PartyService>,
         pub multiaddr: String,
+        /// The node's chain, for an RPC server over it.
+        pub chain: ChainHandle,
+        /// The node's client, which carries its party service.
+        pub client: crate::network::node::NodeClient,
     }
 
     impl Drop for Up {
@@ -1393,9 +1397,10 @@ pub(crate) mod tests {
     pub(crate) fn up(i: u8, ids: &[u8], kv: &SharedKv, config: &PartyConfig, dial: &[&str]) -> Up {
         let chain = chain_with(ids);
         let kp = libp2p::identity::Keypair::ed25519_from_bytes(seed(i)).unwrap();
-        let mut node = Node::with_key(chain, kp, false, false).unwrap();
+        let mut node = Node::with_key(chain.clone(), kp, false, false).unwrap();
         node.enable_party(Box::new(kv.clone()), addr(i), &[i; 32], config)
             .unwrap();
+        let client = node.get_client();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -1413,6 +1418,8 @@ pub(crate) mod tests {
             task,
             party,
             multiaddr,
+            chain,
+            client,
         }
     }
 
