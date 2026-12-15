@@ -250,23 +250,23 @@ impl LdfParams {
         }
     }
 
-    /// The BPQS row lane A keys use on the network with `chain_id`: the
+    /// The BUDL row lane A keys use on the network with `chain_id`: the
     /// production row on testnet and mainnet, the test row on every other
     /// (devnet and test chains, where a key must be generated in
     /// milliseconds).
     #[must_use]
-    pub fn lane_a_row(chain_id: u64) -> crate::consensus::ldf::sig::BpqsRow {
+    pub fn lane_a_row(chain_id: u64) -> crate::consensus::ldf::sig::BudlRow {
         use crate::core::chain_config::Network;
         if chain_id == Network::Mainnet.chain_id().value()
             || chain_id == Network::Testnet.chain_id().value()
         {
-            crate::consensus::ldf::sig::BpqsRow::L5
+            crate::consensus::ldf::sig::BudlRow::L5
         } else {
-            crate::consensus::ldf::sig::BpqsRow::TestFast
+            crate::consensus::ldf::sig::BudlRow::TestFast
         }
     }
 
-    /// Blocks per lane A BPQS epoch: one checkpoint, so each checkpoint
+    /// Blocks per lane A BUDL epoch: one checkpoint, so each checkpoint
     /// height has its own one-time key.
     #[must_use]
     pub const fn lane_a_window(&self) -> u64 {

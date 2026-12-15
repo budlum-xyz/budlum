@@ -1,5 +1,5 @@
 use bud_proof::chips::fib::prove_fibonacci;
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use budlum_core::aggregation::air_registry::AirRegistry;
 use budlum_core::aggregation::backend::{AggBackend, TickCtx};
 use budlum_core::aggregation::chain::{

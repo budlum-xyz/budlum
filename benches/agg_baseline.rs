@@ -174,14 +174,14 @@ fn hash_row(scheme: SchemeId) -> SchemeRow {
 
 #[derive(Clone, Copy)]
 enum TxForm {
-    /// The account policy: Ed25519, ML-DSA-87 and a device BPQS key.
+    /// The account policy: Ed25519, ML-DSA-87 and a device BUDL key.
     V9,
 }
 
 impl TxForm {
     const fn label(self) -> &'static str {
         match self {
-            Self::V9 => "v9 policy ed+mldsa+bpqs",
+            Self::V9 => "v9 policy ed+mldsa+budl",
         }
     }
 

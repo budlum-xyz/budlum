@@ -17,7 +17,7 @@ use crate::chain::blockchain::Blockchain;
 use crate::core::address::Address;
 use crate::core::transaction::Transaction;
 use crate::network::protocol::{NetworkMessage, MAX_AGG_OBJECT_BYTES};
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 /// A chain with the layer on, `funded` holding a balance, and the

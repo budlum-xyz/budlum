@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use super::agg_key::AggregatorKey;

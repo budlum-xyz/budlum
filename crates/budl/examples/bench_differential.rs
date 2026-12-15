@@ -1,4 +1,4 @@
-//! Differential bench (research bar item 2, pre-registration SS7.6): BPQS
+//! Differential bench (research bar item 2, pre-registration SS7.6): BUDL
 //! under both hash backends against a stateless-hash baseline:
 //!
 //! - `slh-dsa` 0.1.0 (SLH-DSA-Sha2-128s) - the conservative stateless-hash
@@ -6,7 +6,7 @@
 //!
 //! Honesty notes, printed into the table on purpose:
 //!
-//! 1. BPQS timings run on a FAST parameter lane (T_LOG2 = 6) so the bench
+//! 1. BUDL timings run on a FAST parameter lane (T_LOG2 = 6) so the bench
 //!    finishes in seconds. The per-signature work is dominated by chain and
 //!    path hashes whose counts are depth-independent, so verify timings
 //!    carry over to the canonical row within a small additive term (ten
@@ -18,13 +18,13 @@
 //! 3. This is a research instrument behind dev-dependencies; it never links
 //!    into the library, the production tree, or CI's benchmark job.
 //!
-//! Run: `cargo run --release --example bench_differential` (inside crates/bpqs).
+//! Run: `cargo run --release --example bench_differential` (inside crates/budl).
 
 use std::time::Instant;
 
-use budlum_bpqs::sign::BpqsSigner;
-use budlum_bpqs::{
-    keygen_root, verify_at_height, BpqsParams, EpochWindow, Sha3_256Hash, Shake256Hash,
+use budlum_budl::sign::BudlSigner;
+use budlum_budl::{
+    keygen_root, verify_at_height, BudlParams, EpochWindow, Sha3_256Hash, Shake256Hash,
 };
 use sha3::{Digest, Sha3_256};
 use slh_dsa::signature::Verifier as SlhVerifier;
@@ -34,14 +34,14 @@ use slh_dsa::{Sha2_128s, SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyi
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct BenchFast;
 
-impl BpqsParams for BenchFast {
+impl BudlParams for BenchFast {
     const N: usize = 32;
     const WIN: u32 = 16;
     const LEN1: usize = 64;
     const LEN2: usize = 3;
     const LEN: usize = 67;
     const T_LOG2: usize = 6;
-    const NAME: &'static str = "bpqs-bench-fast-lane";
+    const NAME: &'static str = "budl-bench-fast-lane";
 }
 
 /// Deterministic RNG for SLH-DSA keygen (research instrument: wall-clock
@@ -112,9 +112,9 @@ fn row(label: &str, keygen_us: f64, sign_us: f64, verify_us: f64, sig_bytes: usi
     );
 }
 
-fn bench_bpqs_row<H: budlum_bpqs::BpqsHash>(label: &str) {
+fn bench_budl_row<H: budlum_budl::BudlHash>(label: &str) {
     let t0 = Instant::now();
-    let mut signer = BpqsSigner::<BenchFast, H>::fresh_device([7u8; 32], EpochWindow(3))
+    let mut signer = BudlSigner::<BenchFast, H>::fresh_device([7u8; 32], EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let keygen_us = t0.elapsed().as_micros() as f64;
 
@@ -183,7 +183,7 @@ fn bench_slh_dsa() {
 
 fn main() {
     println!(
-        "BPQS differential bench (research line F2, M2; fast lane timings, canonical wire sizes)"
+        "BUDL differential bench (research line F2, M2; fast lane timings, canonical wire sizes)"
     );
     println!();
     println!(
@@ -194,13 +194,13 @@ fn main() {
         "|{:-<44}|{:-<12}|{:-<12}|{:-<12}|{:-<8}|",
         "", "", "", "", ""
     );
-    bench_bpqs_row::<Shake256Hash>("bpqs-l5 canonical backend: SHAKE-256");
-    bench_bpqs_row::<Sha3_256Hash>("bpqs-l5 cross-check: SHA3-256");
+    bench_budl_row::<Shake256Hash>("budl-l5 canonical backend: SHAKE-256");
+    bench_budl_row::<Sha3_256Hash>("budl-l5 cross-check: SHA3-256");
     bench_slh_dsa();
     println!();
-    println!("BPQS keygen cell is the T_LOG2=6 fast lane; the canonical 2^16 ceremony");
+    println!("BUDL keygen cell is the T_LOG2=6 fast lane; the canonical 2^16 ceremony");
     println!("is the machine-lane measurement (ignored test), by design offline.");
-    println!("BPQS verify work is chain-hash dominated and depth-independent to a");
+    println!("BUDL verify work is chain-hash dominated and depth-independent to a");
     println!("small additive term; see the module header honesty notes.");
 
     // Guard: the two backends must derive different roots; fail loudly if

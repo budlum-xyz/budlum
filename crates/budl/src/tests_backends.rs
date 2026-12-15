@@ -5,15 +5,15 @@
 //! hash function (digests), it must differ across them.
 //!
 //! Frozen known-answer section: the KAT digests below are pinned against
-//! `kat/bpqs-kat-v1.txt`; regeneration is a deliberate, reviewable edit,
+//! `kat/budl-kat-v1.txt`; regeneration is a deliberate, reviewable edit,
 //! never a background recompute.
 
 use crate::epoch::EpochWindow;
-use crate::error::BpqsError;
-use crate::hash::{BpqsHash, Sha3_256Hash};
-use crate::params::{BpqsParams, ParamsTestFast};
+use crate::error::BudlError;
+use crate::hash::{BudlHash, Sha3_256Hash};
+use crate::params::{BudlParams, ParamsTestFast};
 use crate::shake256::Shake256Hash;
-use crate::sign::{keygen_root, verify_at_height, BpqsSignature, BpqsSigner};
+use crate::sign::{keygen_root, verify_at_height, BudlSignature, BudlSigner};
 
 extern crate std;
 use sha3::{Digest, Sha3_256};
@@ -24,21 +24,21 @@ use sha3::{Digest, Sha3_256};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ParamsBattL3;
 
-impl BpqsParams for ParamsBattL3 {
+impl BudlParams for ParamsBattL3 {
     const N: usize = 24;
     const WIN: u32 = 16;
     const LEN1: usize = 48;
     const LEN2: usize = 3;
     const LEN: usize = 51;
     const T_LOG2: usize = 4;
-    const NAME: &'static str = "bpqs-batt-l3-test-only";
+    const NAME: &'static str = "budl-batt-l3-test-only";
 }
 
 const SEED: [u8; 32] = [0xA5; 32];
-const MSG: &[u8] = b"bpqs-backend-differential-payload";
+const MSG: &[u8] = b"budl-backend-differential-payload";
 
-fn roundtrip<H: BpqsHash, P: BpqsParams>() {
-    let mut signer = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+fn roundtrip<H: BudlHash, P: BudlParams>() {
+    let mut signer = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen {}: {e}", P::NAME));
     let sig = signer
         .sign_at_height(1, MSG)
@@ -47,8 +47,8 @@ fn roundtrip<H: BpqsHash, P: BpqsParams>() {
         .unwrap_or_else(|e| panic!("verify {}: {e}", P::NAME));
 }
 
-fn tamper_refuses<H: BpqsHash, P: BpqsParams>() {
-    let mut signer = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+fn tamper_refuses<H: BudlHash, P: BudlParams>() {
+    let mut signer = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let sig = signer
         .sign_at_height(2, MSG)
@@ -88,13 +88,13 @@ fn tamper_refuses<H: BpqsHash, P: BpqsParams>() {
 /// PRF-derived r. The tuple's count slot is the signer's own, so
 /// determinism is pinned across independent signers minting their first
 /// signature of the epoch.
-fn randomizer_bound_and_deterministic<H: BpqsHash, P: BpqsParams>() {
-    let mut signer = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+fn randomizer_bound_and_deterministic<H: BudlHash, P: BudlParams>() {
+    let mut signer = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let a = signer
         .sign_at_height(1, MSG)
         .unwrap_or_else(|e| panic!("a: {e}"));
-    let mut twin = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+    let mut twin = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let a2 = twin
         .sign_at_height(1, MSG)
@@ -105,10 +105,10 @@ fn randomizer_bound_and_deterministic<H: BpqsHash, P: BpqsParams>() {
         "{}: identical tuple must sign byte-identically",
         P::NAME
     );
-    let mut other = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+    let mut other = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let b = other
-        .sign_at_height(1, b"bpqs-backend-differential-payload-2")
+        .sign_at_height(1, b"budl-backend-differential-payload-2")
         .unwrap_or_else(|e| panic!("b: {e}"));
     assert_ne!(
         a.randomizer,
@@ -119,14 +119,14 @@ fn randomizer_bound_and_deterministic<H: BpqsHash, P: BpqsParams>() {
     verify_at_height::<H, P>(
         signer.public(),
         1,
-        b"bpqs-backend-differential-payload-2",
+        b"budl-backend-differential-payload-2",
         &b,
     )
     .unwrap_or_else(|e| panic!("b verify: {e}"));
 }
 
-fn epoch_replay_refuses<H: BpqsHash, P: BpqsParams>() {
-    let mut signer = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+fn epoch_replay_refuses<H: BudlHash, P: BudlParams>() {
+    let mut signer = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     // Epoch window is 3, so heights 0..2 are epoch 0 and height 3 is epoch
     // 1: verifying the epoch-0 signature at height 3 must refuse.
@@ -140,8 +140,8 @@ fn epoch_replay_refuses<H: BpqsHash, P: BpqsParams>() {
     );
 }
 
-fn quota_refuses<H: BpqsHash, P: BpqsParams>() {
-    let mut signer = BpqsSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
+fn quota_refuses<H: BudlHash, P: BudlParams>() {
+    let mut signer = BudlSigner::<P, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     for count in 0..P::Q_MAX {
         signer
@@ -151,7 +151,7 @@ fn quota_refuses<H: BpqsHash, P: BpqsParams>() {
     assert!(
         matches!(
             signer.sign_at_height(0, MSG),
-            Err(BpqsError::QuotaExceeded { .. })
+            Err(BudlError::QuotaExceeded { .. })
         ),
         "{}: mint q_max + 1 in one epoch must refuse",
         P::NAME
@@ -236,7 +236,7 @@ fn backends_are_two_distinct_functions() {
 
 /// Canonical wire sketch (shared with `tests.rs`'s size contract): epoch,
 /// then the `LEN` meaningful chains, then the `T_LOG2` path nodes.
-fn wire_bytes<P: BpqsParams>(sig: &BpqsSignature<P>) -> alloc::vec::Vec<u8> {
+fn wire_bytes<P: BudlParams>(sig: &BudlSignature<P>) -> alloc::vec::Vec<u8> {
     let mut wire = alloc::vec::Vec::with_capacity(4 + P::LEN * 32 + P::T_LOG2 * 32);
     wire.extend_from_slice(&sig.epoch.to_le_bytes());
     wire.extend_from_slice(&sig.randomizer);
@@ -249,7 +249,7 @@ fn wire_bytes<P: BpqsParams>(sig: &BpqsSignature<P>) -> alloc::vec::Vec<u8> {
     wire
 }
 
-/// Frozen known-answer rows (pinned to kat/bpqs-kat-v1.txt). Digest =
+/// Frozen known-answer rows (pinned to kat/budl-kat-v1.txt). Digest =
 /// SHA3-256 over the wire bytes of the signature produced with the pinned
 /// seed/message/height. `root` = the Merkle root of the epoch tree
 /// (the public key anchor).
@@ -276,20 +276,20 @@ fn to_hex(bytes: &[u8]) -> alloc::string::String {
 const KAT_ROWS: [KatRow; 2] = [
     KatRow {
         backend: "sha3-256",
-        root_hex: "4c8d13c5a4898ba985ac46befeb7fced4a92dfca9125209fb7eba4a4503da763",
-        sig_digest_hex: "5d7401700ab4ffdbf2ed2795ef33e3e8e80663360aa43549ed362b281753cb96",
+        root_hex: "2c3015ec4c18e809b17231a06c5c350c562b9a789625823998f405957e68b87e",
+        sig_digest_hex: "991631ebbdb87e8034605e8074a59a5af287ea3d854428db376e2ea6d1604b8a",
     },
     KatRow {
         backend: "shake256",
-        root_hex: "edefec721f91617ab509bedb9028e704a15bae85f1ae3393f5a682a70a6099d6",
-        sig_digest_hex: "ed85aae3bc8d201821a6a2b63ad5c13bd7c5b999dd8fc3955da3aef67c670353",
+        root_hex: "20c1b00ac01794453d8005fff912919896ae58a3f5a610b449605a79279aa139",
+        sig_digest_hex: "1c444b66f207fba1f17cee3c61e24c65eb02e114524c32b55e1a2edd186a1445",
     },
 ];
 
-fn kat_compute<H: BpqsHash>() -> ([u8; 32], [u8; 32]) {
+fn kat_compute<H: BudlHash>() -> ([u8; 32], [u8; 32]) {
     let public = keygen_root::<H, ParamsTestFast>(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("kat keygen_root: {e}"));
-    let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device(SEED, EpochWindow(3))
+    let mut signer = BudlSigner::<ParamsTestFast, H>::fresh_device(SEED, EpochWindow(3))
         .unwrap_or_else(|e| panic!("kat keygen: {e}"));
     let sig = signer
         .sign_at_height(3, MSG)
@@ -305,36 +305,37 @@ fn kat_rows_are_frozen() {
         assert_eq!(
             hx32(row.root_hex),
             *root,
-            "{} Merkle root drifted vs kat/bpqs-kat-v1.txt",
+            "{} Merkle root drifted vs kat/budl-kat-v1.txt",
             row.backend
         );
         assert_eq!(
             hx32(row.sig_digest_hex),
             *sig_digest,
-            "{} signature wire digest drifted vs kat/bpqs-kat-v1.txt",
+            "{} signature wire digest drifted vs kat/budl-kat-v1.txt",
             row.backend
         );
     }
 }
 
-/// Writes the kat/bpqs-kat-v1.txt body (freshly computed) to stdout; the
+/// Writes the kat/budl-kat-v1.txt body (freshly computed) to stdout; the
 /// matching verifier is the plain `kat_file_matches_computation` test.
 /// Run as:
-/// `cargo test kat_file_writer -- --ignored --nocapture > kat/bpqs-kat-v1.txt`
+/// `cargo test kat_file_writer -- --ignored --nocapture > kat/budl-kat-v1.txt`
 #[test]
 #[ignore = "KAT writer: runs on demand, not in the battery"]
 fn kat_file_writer() {
     let rows: [([u8; 32], [u8; 32]); 2] =
         [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
-    std::println!("# Budlum-BPQS known-answer vectors v1 (milestone M2, 2026-09-22;");
-    std::println!("#       regenerated 2026-12-06 for the BPQS-2 forward-secure seed chain)");
+    std::println!("# Budlum-BUDL known-answer vectors v1 (milestone M2, 2026-09-22;");
+    std::println!("#       regenerated 2026-12-06 for the BUDL-2 forward-secure seed chain,");
+    std::println!("#       regenerated 2026-12-15 when every domain tag was renamed to BUDL)");
     std::println!("# construction: epoch-chained Winternitz (one-time per epoch, q_max=1,");
     std::println!("#       PRF-derived 16B randomizer keyed by the absolute position,");
     std::println!("#       MESSAGE_BIND_V1, chain steps bound to their absolute position,");
     std::println!("#       leaf seeds drawn from the forward-secure seed chain)");
     std::println!("# row: ParamsTestFast lane (N=32, LEN=67, T_LOG2=4) - identical hash");
     std::println!("#      discipline to the canonical L5/L3 rows, ceremony depth pruned.");
-    std::println!("# pins: root_seed=0xA5*32, window=3, msg='bpqs-backend-differential-payload',");
+    std::println!("# pins: root_seed=0xA5*32, window=3, msg='budl-backend-differential-payload',");
     std::println!("#       signed at height 3 (epoch 1), quota counter 0.");
     std::println!(
         "# sig_digest is SHA3-256 over the wire sketch (epoch_le || randomizer || LEN chains || path)."
@@ -351,7 +352,7 @@ fn kat_file_writer() {
 
 #[test]
 fn kat_file_matches_computation() {
-    let body = include_str!("../kat/bpqs-kat-v1.txt");
+    let body = include_str!("../kat/budl-kat-v1.txt");
     let rows: [([u8; 32], [u8; 32]); 2] =
         [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     let mut found = 0usize;

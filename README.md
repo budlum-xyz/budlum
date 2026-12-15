@@ -116,8 +116,7 @@ same way, each through its own adapter.
 - **No custody.** Budlum never holds assets in a vault. Value is bound by
   verifiable locks, atomic swaps or remote accounts.
 - **Hash signatures in finality.** Lane A signs with BUDL, Budlum's stateful
-  hash signature over SHAKE-256 (implemented as BPQS-2 in
-  [`crates/bpqs`](crates/bpqs)), and lane B with LMS over SHA-256, so finality
+  hash signature over SHAKE-256 ([`crates/budl`](crates/budl)), and lane B with LMS over SHA-256, so finality
   stands on two separate hash families; the BLS aggregate is an additional
   component, and finality carries no lattice signature. <!-- claim:L-FINALITY-01 -->
   Accounts sign with Ed25519 *and* ML-DSA-87 *and* a per-device hash
@@ -184,7 +183,7 @@ flowchart TB
 
 | Layer | Code |
 |---|---|
-| Consensus core | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/bpqs/`](crates/bpqs) |
+| Consensus core | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/budl/`](crates/budl) |
 | Binding | [`src/domain/`](src/domain), [`src/cross_domain/`](src/cross_domain), [`src/object_layer/`](src/object_layer), [`src/unification/`](src/unification), [`src/settlement/`](src/settlement) |
 | Execution | [`src/execution/`](src/execution), [`budzero/`](budzero) |
 | Data | [`src/bud/`](src/bud), [`crates/bud-codec/`](crates/bud-codec) |

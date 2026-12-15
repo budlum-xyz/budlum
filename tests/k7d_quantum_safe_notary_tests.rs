@@ -1,10 +1,10 @@
 //! The offline notary proof, end to end: a document digest proves into a
 //! batch root, the batch root into the on-chain notary registry, the registry
 //! into the Module Root Tree, the tree into the state root, and the state root
-//! into an LDF deep lock signed by both lanes (BPQS over SHAKE-256 and LMS
+//! into an LDF deep lock signed by both lanes (BUDL over SHAKE-256 and LMS
 //! over SHA-256). Nothing in the chain is a lattice signature.
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use budlum_core::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
 use budlum_core::consensus::ldf::certificate::{
     CheckpointSubject, LaneAttestation, LdfCertificate,
@@ -40,7 +40,7 @@ fn lanes(n: u8) -> Lanes {
     let mut sa = Vec::new();
     let mut sb = Vec::new();
     for i in 1..=n {
-        let s = must(LaneSigner::bpqs_test([i; 32], 5), "bpqs test key");
+        let s = must(LaneSigner::budl_test([i; 32], 5), "budl test key");
         must(
             a.insert(LaneMember {
                 id: [i; 32],

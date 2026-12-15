@@ -7,7 +7,7 @@
 //! checks here binds both sides to one implementation.
 //!
 //! Each validator entry carries its lane key: the canonical encoding of the
-//! BPQS (SHAKE-256) key the validator signs LDF attestations with. There is no
+//! BUDL (SHAKE-256) key the validator signs LDF attestations with. There is no
 //! lattice signature on the finality path.
 
 use crate::Address;
@@ -47,7 +47,7 @@ pub struct ValidatorEntry {
     pub bls_public_key: Vec<u8>,
     #[serde(default)]
     pub pop_signature: Vec<u8>,
-    /// The canonical encoding of the validator's lane A key (BPQS).
+    /// The canonical encoding of the validator's lane A key (BUDL).
     #[serde(default)]
     pub lane_key: Vec<u8>,
 }

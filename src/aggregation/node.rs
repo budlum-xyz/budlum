@@ -595,7 +595,7 @@ mod tests {
     mod pending_store {
         use super::super::*;
         use crate::aggregation::tests::support::{reference_digest, reference_envelope};
-        use budlum_bpqs::lms::LmsHeight;
+        use budlum_budl::lms::LmsHeight;
         use zeroize::Zeroizing;
 
         const CHAIN: u64 = 45_262;

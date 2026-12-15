@@ -11,7 +11,7 @@
 //! downloading or replaying transaction bodies.
 //!
 //! A checkpoint advances the client only with its LDF certificate: two thirds
-//! of lane A weight signing with BPQS (SHAKE-256) and two thirds of the
+//! of lane A weight signing with BUDL (SHAKE-256) and two thirds of the
 //! work-lane committee signing with LMS (SHA-256), over the subject the
 //! checkpoint header names, against the lane sets whose roots the client
 //! pinned (`LightClient::verify_checkpoint`). The BLS aggregate certificate
@@ -2252,7 +2252,7 @@ mod tests {
         let agg_ctx = crate::aggregation::backend::TickCtx::from_seed(
             hub_chain_id,
             &zeroize::Zeroizing::new([0x42u8; 32]),
-            budlum_bpqs::lms::LmsHeight::H5,
+            budlum_budl::lms::LmsHeight::H5,
         );
 
         // Anchor checkpoint + finalized GlobalBlockHeader on a real LightClient.

@@ -120,9 +120,8 @@ her biri kendi adaptörüyle bağlanır.
 - **Emanet yok.** Budlum hiçbir varlığı kasada tutmaz. Değer; doğrulanabilir
   kilit, atomik takas veya uzak hesapla bağlanır.
 - **Kesinlikte hash imzaları.** A şeridi Budlum'un SHAKE-256 üzerindeki durumlu
-  hash imzası BUDL ile ([`crates/bpqs`](crates/bpqs) içinde BPQS-2 olarak
-  uygulanır), B şeridi SHA-256 üzerinde LMS ile imzalar; kesinlik
-  iki ayrı hash ailesine dayanır. BLS toplamı ek bileşendir; kesinlikte kafes
+  hash imzası BUDL ile ([`crates/budl`](crates/budl)), B şeridi SHA-256
+  üzerinde LMS ile imzalar; kesinlik iki ayrı hash ailesine dayanır. BLS toplamı ek bileşendir; kesinlikte kafes
   imzası yoktur. <!-- claim:L-FINALITY-01 --> Hesaplar Ed25519 **ve**
   ML-DSA-87 **ve** cihaz başına bir hash imzasıyla imzalar. <!-- claim:L-WALLET-01 -->
   Bkz. [docs/pq](docs/pq/README.md).
@@ -155,7 +154,7 @@ kesinlik veremez ya da geçmişi yeniden yazamaz. <!-- claim:L-FINALITY-01 -->
 
 | Katman | İşi | Kod |
 |---|---|---|
-| Konsensüs Çekirdeği | İki şerit, kilitli blok, LDF sertifikası, derin kilit | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/bpqs/`](crates/bpqs) |
+| Konsensüs Çekirdeği | İki şerit, kilitli blok, LDF sertifikası, derin kilit | [`src/consensus/`](src/consensus), [`src/chain/`](src/chain), [`src/core/`](src/core), [`src/registry/`](src/registry), [`crates/budl/`](crates/budl) |
 | Bağlama | Alanlar, kesinlik uyarlayıcıları, yankı, olgular, taşıma | [`src/domain/`](src/domain), [`src/cross_domain/`](src/cross_domain), [`src/object_layer/`](src/object_layer), [`src/unification/`](src/unification), [`src/settlement/`](src/settlement) |
 | Yürütme | UEL, BudZero zkVM | [`src/execution/`](src/execution), [`budzero/`](budzero) |
 | Veri | Broad Universal Database | [`src/bud/`](src/bud), [`crates/bud-codec/`](crates/bud-codec) |

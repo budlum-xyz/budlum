@@ -208,8 +208,8 @@ mod name_tests {
 
     #[test]
     fn path_crates_are_first_party() {
-        let row = "0/0  0/0  0/0  0/0  0/0   ?  budlum-bpqs 0.1.0";
-        assert_eq!(first_party_name(row), Some("budlum-bpqs"));
+        let row = "0/0  0/0  0/0  0/0  0/0   ?  budlum-budl 0.1.0";
+        assert_eq!(first_party_name(row), Some("budlum-budl"));
         assert_eq!(
             first_party_name("0/0 0/0 0/0 0/0 0/0 ? budlum-explorer 0.1.0"),
             Some("budlum-explorer")

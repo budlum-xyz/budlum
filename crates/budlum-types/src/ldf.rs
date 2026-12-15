@@ -2,7 +2,7 @@
 //!
 //! A phone, a wallet or a light node follows the chain with the hub's own
 //! finality rule: a checkpoint is final when two thirds of lane A's weight
-//! (BPQS over SHAKE-256) **and** two thirds of the work-lane committee's
+//! (BUDL over SHAKE-256) **and** two thirds of the work-lane committee's
 //! seats (LMS over SHA-256) signed the same checkpoint subject. There is no
 //! BLS-only and no lattice path: a client trusts exactly what a full node
 //! trusts.
@@ -390,7 +390,7 @@ impl VerifiedLdfCheckpoint {
 
 /// A decoded lane key.
 enum LaneKeyWire {
-    Bpqs {
+    Budl {
         test_row: bool,
         root: [u8; 32],
         window: u64,
@@ -432,7 +432,7 @@ impl LaneKeyWire {
                 at += 32;
                 let window = read_u64(bytes, &mut at)?;
                 let era_start = read_u64(bytes, &mut at)?;
-                Self::Bpqs {
+                Self::Budl {
                     test_row,
                     root,
                     window,
@@ -452,14 +452,14 @@ impl LaneKeyWire {
 
     const fn lane_tag(&self) -> u8 {
         match self {
-            Self::Bpqs { .. } => LANE_A_TAG,
+            Self::Budl { .. } => LANE_A_TAG,
             Self::Lms { .. } => LANE_B_TAG,
         }
     }
 
     fn digest(&self) -> [u8; 32] {
         match self {
-            Self::Bpqs {
+            Self::Budl {
                 test_row,
                 root,
                 window,
@@ -478,12 +478,12 @@ impl LaneKeyWire {
     }
 
     fn verify(&self, height: u64, message: &[u8], signature: &[u8]) -> bool {
-        use budlum_bpqs::lms::{self, LmsPublicKey};
-        use budlum_bpqs::params::ParamsTestFast;
-        use budlum_bpqs::sign::{verify_at_height, BpqsPublicKey, BpqsSignature};
-        use budlum_bpqs::{BpqsParams, CanonicalHash, EpochWindow, ParamsL5};
+        use budlum_budl::lms::{self, LmsPublicKey};
+        use budlum_budl::params::ParamsTestFast;
+        use budlum_budl::sign::{verify_at_height, BudlPublicKey, BudlSignature};
+        use budlum_budl::{BudlParams, CanonicalHash, EpochWindow, ParamsL5};
         match self {
-            Self::Bpqs {
+            Self::Budl {
                 test_row,
                 root,
                 window,
@@ -491,26 +491,26 @@ impl LaneKeyWire {
             } => {
                 let window = EpochWindow(*window);
                 if *test_row {
-                    let pk = BpqsPublicKey::<ParamsTestFast>::from_parts_in_era(
+                    let pk = BudlPublicKey::<ParamsTestFast>::from_parts_in_era(
                         *root,
                         window,
-                        <ParamsTestFast as BpqsParams>::NAME,
+                        <ParamsTestFast as BudlParams>::NAME,
                         *era_start,
                     );
-                    BpqsSignature::<ParamsTestFast>::from_bytes(signature).is_ok_and(|sig| {
+                    BudlSignature::<ParamsTestFast>::from_bytes(signature).is_ok_and(|sig| {
                         verify_at_height::<CanonicalHash, ParamsTestFast>(
                             &pk, height, message, &sig,
                         )
                         .is_ok()
                     })
                 } else {
-                    let pk = BpqsPublicKey::<ParamsL5>::from_parts_in_era(
+                    let pk = BudlPublicKey::<ParamsL5>::from_parts_in_era(
                         *root,
                         window,
-                        <ParamsL5 as BpqsParams>::NAME,
+                        <ParamsL5 as BudlParams>::NAME,
                         *era_start,
                     );
-                    BpqsSignature::<ParamsL5>::from_bytes(signature).is_ok_and(|sig| {
+                    BudlSignature::<ParamsL5>::from_bytes(signature).is_ok_and(|sig| {
                         verify_at_height::<CanonicalHash, ParamsL5>(&pk, height, message, &sig)
                             .is_ok()
                     })
@@ -829,18 +829,18 @@ mod tests {
         let mut trailing = lms.clone();
         trailing.push(0);
         assert!(LaneKeyWire::decode(&trailing).is_none());
-        let mut bpqs = 0u32.to_le_bytes().to_vec();
-        bpqs.extend_from_slice(&1u32.to_le_bytes());
-        bpqs.extend_from_slice(&[5u8; 32]);
-        bpqs.extend_from_slice(&40u64.to_le_bytes());
+        let mut budl = 0u32.to_le_bytes().to_vec();
+        budl.extend_from_slice(&1u32.to_le_bytes());
+        budl.extend_from_slice(&[5u8; 32]);
+        budl.extend_from_slice(&40u64.to_le_bytes());
         assert!(
-            LaneKeyWire::decode(&bpqs).is_none(),
+            LaneKeyWire::decode(&budl).is_none(),
             "a lane A key names its era"
         );
-        bpqs.extend_from_slice(&7u64.to_le_bytes());
+        budl.extend_from_slice(&7u64.to_le_bytes());
         assert!(matches!(
-            LaneKeyWire::decode(&bpqs),
-            Some(LaneKeyWire::Bpqs {
+            LaneKeyWire::decode(&budl),
+            Some(LaneKeyWire::Budl {
                 test_row: true,
                 window: 40,
                 era_start: 7,

@@ -507,7 +507,7 @@ enum NotaryAction {
     },
     /// Verify a notary timestamp proof offline: the hash path from the entry
     /// to the state root a deep lock certifies, and the deep lock's LDF
-    /// certificate (BPQS over SHAKE-256 and LMS over SHA-256).
+    /// certificate (BUDL over SHAKE-256 and LMS over SHA-256).
     Verify {
         /// Path to the JSON `NotaryTimestampProof` bundle.
         proof: std::path::PathBuf,
@@ -3250,8 +3250,8 @@ fn run_work_init(
     };
     use rand::Rng;
     let lms_height = match height {
-        20 => budlum_bpqs::lms::LmsHeight::H20,
-        5 => budlum_bpqs::lms::LmsHeight::H5,
+        20 => budlum_budl::lms::LmsHeight::H20,
+        5 => budlum_budl::lms::LmsHeight::H5,
         other => {
             return Err(format!(
                 "LMS height {other} is neither the network height 20 nor the test height 5"

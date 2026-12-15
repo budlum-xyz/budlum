@@ -45,21 +45,21 @@ impl SchemeId {
     /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
     /// signature of LDF, and the only SHA-2 family hash signature.
     pub const LMS_SHA256: Self = Self(0x0210);
-    /// BPQS-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
+    /// BUDL-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
     /// signature of LDF. Leaf `i` signs chain epoch `era_start + i`, the
     /// epoch seeds are links of a forward-secure chain, and a spent tree
     /// hands over to the next era's key.
-    pub const BPQS2_L5: Self = Self(0x0411);
-    /// BPQS-2 level 5 on the 1024-leaf device tree: the per-device hash key
+    pub const BUDL2_L5: Self = Self(0x0411);
+    /// BUDL-2 level 5 on the 1024-leaf device tree: the per-device hash key
     /// of the account policy.
-    pub const BPQS2_L5_DEVICE: Self = Self(0x0412);
-    /// BPQS-2 level 3 (`N = 24`) on the 2^16-leaf tree: the carried budget,
+    pub const BUDL2_L5_DEVICE: Self = Self(0x0412);
+    /// BUDL-2 level 3 (`N = 24`) on the 2^16-leaf tree: the carried budget,
     /// defined and not in use.
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const BPQS2_L3: Self = Self(0x0413);
-    /// BPQS-2 on the 16-leaf test tree. No network genesis carries a key of
+    pub const BUDL2_L3: Self = Self(0x0413);
+    /// BUDL-2 on the 16-leaf test tree. No network genesis carries a key of
     /// it; devnet and the test battery do.
-    pub const BPQS2_TEST: Self = Self(0x0414);
+    pub const BUDL2_TEST: Self = Self(0x0414);
     /// The LDF pair seal: the finality domain of the chain, one A-lane
     /// signer and one B-lane locker per block. It has no key of its own; it
     /// names the rule. It can never be disabled.
@@ -297,9 +297,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: None,
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5,
-        canonical: "budlum-bpqs2-l5-shake256-v1",
-        short: "bpqs2-l5",
+        id: SchemeId::BUDL2_L5,
+        canonical: "budlum-budl2-l5-shake256-v1",
+        short: "budl2-l5",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -307,9 +307,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2676),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L5_DEVICE,
-        canonical: "budlum-bpqs2-l5-device-shake256-v1",
-        short: "bpqs2-l5-device",
+        id: SchemeId::BUDL2_L5_DEVICE,
+        canonical: "budlum-budl2-l5-device-shake256-v1",
+        short: "budl2-l5-device",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
@@ -317,9 +317,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2484),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_L3,
-        canonical: "budlum-bpqs2-l3-shake256-v1",
-        short: "bpqs2-l3",
+        id: SchemeId::BUDL2_L3,
+        canonical: "budlum-budl2-l3-shake256-v1",
+        short: "budl2-l3",
         family: SchemeFamily::Hash,
         nist_category: Some(3),
         genesis_status: SchemeStatus::Reserved,
@@ -327,9 +327,9 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(1628),
     },
     SchemeInfo {
-        id: SchemeId::BPQS2_TEST,
-        canonical: "budlum-bpqs2-test-shake256-v1",
-        short: "bpqs2-test",
+        id: SchemeId::BUDL2_TEST,
+        canonical: "budlum-budl2-test-shake256-v1",
+        short: "budl2-test",
         family: SchemeFamily::Hash,
         nist_category: None,
         genesis_status: SchemeStatus::Active,
@@ -858,14 +858,14 @@ mod tests {
             Some(SchemeStatus::Burned)
         );
         for id in [
-            SchemeId::BPQS2_L5,
-            SchemeId::BPQS2_L5_DEVICE,
-            SchemeId::BPQS2_TEST,
+            SchemeId::BUDL2_L5,
+            SchemeId::BUDL2_L5_DEVICE,
+            SchemeId::BUDL2_TEST,
         ] {
             assert!(reg.scheme_signs(id), "{id:?} signs from genesis");
         }
         assert_eq!(
-            reg.scheme_status(SchemeId::BPQS2_L3),
+            reg.scheme_status(SchemeId::BUDL2_L3),
             Some(SchemeStatus::Reserved)
         );
     }

@@ -10,11 +10,11 @@
 
 use crate::domains;
 use crate::epoch::{epoch_of, EpochWindow};
-use crate::error::BpqsError;
-use crate::hash::{BpqsHash, Sha3_256Hash};
-use crate::params::{BpqsParams, ParamsL3, ParamsL5, ParamsTestFast};
+use crate::error::BudlError;
+use crate::hash::{BudlHash, Sha3_256Hash};
+use crate::params::{BudlParams, ParamsL3, ParamsL5, ParamsTestFast};
 use crate::seed_chain::SeedChain;
-use crate::sign::{keygen_root, verify_at_height, BpqsSigner, BpqsVerifierLog};
+use crate::sign::{keygen_root, verify_at_height, BudlSigner, BudlVerifierLog};
 use crate::wots;
 use sha3::{Digest, Sha3_256};
 
@@ -26,19 +26,19 @@ type H = Sha3_256Hash;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ParamsFastL3;
 
-impl BpqsParams for ParamsFastL3 {
+impl BudlParams for ParamsFastL3 {
     const N: usize = 24;
     const WIN: u32 = 16;
     const LEN1: usize = 48;
     const LEN2: usize = 3;
     const LEN: usize = 51;
     const T_LOG2: usize = 4;
-    const NAME: &'static str = "bpqs-fast-l3-test-only";
+    const NAME: &'static str = "budl-fast-l3-test-only";
 }
 
 #[test]
 fn l3_code_path_roundtrips() {
-    let mut signer = BpqsSigner::<ParamsFastL3, H>::fresh_device([7u8; 32], EpochWindow(4))
+    let mut signer = BudlSigner::<ParamsFastL3, H>::fresh_device([7u8; 32], EpochWindow(4))
         .unwrap_or_else(|e| panic!("l3 keygen: {e}"));
     let sig = signer
         .sign_at_height(9, b"anchor")
@@ -62,7 +62,7 @@ fn signature_wire_size_matches_the_cost_model() {
 
 #[test]
 fn quota_violation_is_epoch_scoped_not_window_scoped() {
-    let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device([1u8; 32], EpochWindow(2))
+    let mut signer = BudlSigner::<ParamsTestFast, H>::fresh_device([1u8; 32], EpochWindow(2))
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     // One mint inside epoch 1 (heights 2,3 share it), then refusal there,
     // then epoch 2 (height 4) signs again: the quota binds the epoch,
@@ -72,7 +72,7 @@ fn quota_violation_is_epoch_scoped_not_window_scoped() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(
         signer.sign_at_height(3, b"x"),
-        Err(BpqsError::QuotaExceeded { epoch: 1, .. })
+        Err(BudlError::QuotaExceeded { epoch: 1, .. })
     ));
     signer
         .sign_at_height(4, b"x")
@@ -83,7 +83,7 @@ fn quota_violation_is_epoch_scoped_not_window_scoped() {
 fn keygen_root_wrapper_equals_full_signer_public() {
     let a = keygen_root::<H, ParamsTestFast>([5u8; 32], EpochWindow(2))
         .unwrap_or_else(|e| panic!("wrapper keygen: {e}"));
-    let b = BpqsSigner::<ParamsTestFast, H>::fresh_device([5u8; 32], EpochWindow(2))
+    let b = BudlSigner::<ParamsTestFast, H>::fresh_device([5u8; 32], EpochWindow(2))
         .unwrap_or_else(|e| panic!("signer keygen: {e}"));
     assert_eq!(a, b.public().clone());
 }
@@ -108,11 +108,11 @@ fn epoch_chain_derivation_is_message_independent() {
 
 /// Machine-lane test: the canonical L5 ceremony (65536 epoch keys, ~minutes
 /// in a debug profile). Not part of `cargo test`; run explicitly with
-/// `cargo test -p budlum-bpqs --release -- --ignored full_size_ceremony_l5`.
+/// `cargo test -p budlum-budl --release -- --ignored full_size_ceremony_l5`.
 #[test]
 #[ignore = "ceremony-scale keygen; run in release on a machine lane"]
 fn full_size_ceremony_l5() {
-    let mut signer = BpqsSigner::<ParamsL5, H>::fresh_device([0xA5u8; 32], EpochWindow(4096))
+    let mut signer = BudlSigner::<ParamsL5, H>::fresh_device([0xA5u8; 32], EpochWindow(4096))
         .unwrap_or_else(|e| panic!("l5 ceremony: {e}"));
     let sig = signer
         .sign_at_height(1_000_000, b"anchor")
@@ -134,7 +134,7 @@ fn kat_freeze_digest_is_stable() {
         (0x04, 4, 12, b"delta"),
     ] {
         let seed = [seed_byte; 32];
-        let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device(seed, EpochWindow(window))
+        let mut signer = BudlSigner::<ParamsTestFast, H>::fresh_device(seed, EpochWindow(window))
             .unwrap_or_else(|e| panic!("kat keygen: {e}"));
         let sig = signer
             .sign_at_height(height, msg)
@@ -152,7 +152,7 @@ fn kat_freeze_digest_is_stable() {
         kat_hasher.update(signer.public().root);
         kat_hasher.update([window as u8, height as u8]);
     }
-    let mut l3 = BpqsSigner::<ParamsFastL3, H>::fresh_device([9u8; 32], EpochWindow(4))
+    let mut l3 = BudlSigner::<ParamsFastL3, H>::fresh_device([9u8; 32], EpochWindow(4))
         .unwrap_or_else(|e| panic!("kat l3 keygen: {e}"));
     let sig3 = l3
         .sign_at_height(10, b"omega")
@@ -171,8 +171,8 @@ fn kat_freeze_digest_is_stable() {
 }
 
 #[test]
-fn bpqs_l3_noncanonical_lane_never_panics_and_verify_refuses() {
-    let mut signer = BpqsSigner::<ParamsFastL3, H>::fresh_device([0x31; 32], EpochWindow(4))
+fn budl_l3_noncanonical_lane_never_panics_and_verify_refuses() {
+    let mut signer = BudlSigner::<ParamsFastL3, H>::fresh_device([0x31; 32], EpochWindow(4))
         .unwrap_or_else(|e| panic!("l3 keygen: {e}"));
     let mut sig = signer
         .sign_at_height(8, b"one-time-signing-l3")
@@ -192,17 +192,17 @@ fn bpqs_l3_noncanonical_lane_never_panics_and_verify_refuses() {
         .expect_err("non-zero L3 lane padding must be refused");
     assert_eq!(
         err,
-        BpqsError::Malformed("non-zero padding in a signature lane")
+        BudlError::Malformed("non-zero padding in a signature lane")
     );
 }
 
 #[test]
-fn bpqs_stateful_verifier_refuses_second_signature_in_same_epoch() {
-    let mut signer_a = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
+fn budl_stateful_verifier_refuses_second_signature_in_same_epoch() {
+    let mut signer_a = BudlSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
         .unwrap_or_else(|e| panic!("keygen a: {e}"));
     // Simulate a compromised or rolled-back cold device producing a second
     // valid one-time signature in epoch 0 from the same root seed.
-    let mut signer_b = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
+    let mut signer_b = BudlSigner::<ParamsTestFast, H>::fresh_device([0x44; 32], EpochWindow(8))
         .unwrap_or_else(|e| panic!("keygen b: {e}"));
     let sig1 = signer_a
         .sign_at_height(1, b"anchor-msg-1")
@@ -211,7 +211,7 @@ fn bpqs_stateful_verifier_refuses_second_signature_in_same_epoch() {
         .sign_at_height(2, b"anchor-msg-2")
         .unwrap_or_else(|e| panic!("sign 2: {e}"));
 
-    let mut log = BpqsVerifierLog::new_allow_test_params();
+    let mut log = BudlVerifierLog::new_allow_test_params();
     log.accept_at_height::<H, ParamsTestFast>(signer_a.public(), 1, b"anchor-msg-1", &sig1)
         .expect("first signature in epoch 0 must verify and record");
     let err = log
@@ -219,7 +219,7 @@ fn bpqs_stateful_verifier_refuses_second_signature_in_same_epoch() {
         .expect_err("second signature in epoch 0 for the same key must fail closed");
     assert_eq!(
         err,
-        BpqsError::QuotaExceeded {
+        BudlError::QuotaExceeded {
             epoch: 0,
             attempted: 2,
         }
@@ -227,12 +227,12 @@ fn bpqs_stateful_verifier_refuses_second_signature_in_same_epoch() {
 }
 
 #[test]
-fn bpqs_epoch_overflow_and_test_params_refused_in_production() {
+fn budl_epoch_overflow_and_test_params_refused_in_production() {
     let window = EpochWindow(8);
     let overflow_height = (u64::from(u32::MAX) + 1) * window.0;
     assert_eq!(
         epoch_of(overflow_height, window),
-        Err(BpqsError::Malformed(
+        Err(BudlError::Malformed(
             "epoch does not fit the tree's u32 headroom"
         ))
     );
@@ -243,23 +243,23 @@ fn bpqs_epoch_overflow_and_test_params_refused_in_production() {
         assert!(!ParamsFastL3::IS_PRODUCTION);
     }
 
-    let mut test_signer = BpqsSigner::<ParamsTestFast, H>::fresh_device([0x52; 32], window)
+    let mut test_signer = BudlSigner::<ParamsTestFast, H>::fresh_device([0x52; 32], window)
         .unwrap_or_else(|e| panic!("keygen: {e}"));
     let sig = test_signer
         .sign_at_height(0, b"test-row")
         .unwrap_or_else(|e| panic!("sign: {e}"));
-    let mut prod_log = BpqsVerifierLog::new_production();
+    let mut prod_log = BudlVerifierLog::new_production();
     let err = prod_log
         .accept_at_height::<H, ParamsTestFast>(test_signer.public(), 0, b"test-row", &sig)
         .expect_err("production verifier log must refuse ParamsTestFast");
     assert_eq!(
         err,
-        BpqsError::Malformed("non-production BPQS parameter row refused by production verifier")
+        BudlError::Malformed("non-production BUDL parameter row refused by production verifier")
     );
 }
 
 #[test]
-fn bpqs_wire_size_includes_randomizer_at_l5_and_l3() {
+fn budl_wire_size_includes_randomizer_at_l5_and_l3() {
     let l5_bytes = 4 + 16 + ParamsL5::LEN * 32 + ParamsL5::T_LOG2 * 32;
     let l3_bytes = 4 + 16 + ParamsL3::LEN * 32 + ParamsL3::T_LOG2 * 32;
     assert_eq!(l5_bytes, 2676);
@@ -270,18 +270,22 @@ fn bpqs_wire_size_includes_randomizer_at_l5_and_l3() {
 /// the M1 battery green; an editor who changes it must say why in the commit
 /// message (the test prints the live value, so forgery is visible in CI).
 const EXPECTED_KAT_DIGEST: [u8; 32] = [
-    136, 95, 128, 244, 27, 239, 75, 115, 157, 250, 193, 246, 68, 5, 249, 202, 135, 49, 8, 59, 138,
-    190, 57, 180, 17, 125, 173, 155, 100, 5, 135, 124,
+    212, 116, 44, 197, 33, 28, 45, 225, 100, 70, 105, 188, 151, 48, 216, 52, 192, 25, 20, 193, 78,
+    186, 190, 245, 80, 74, 239, 46, 213, 125, 248, 235,
 ];
 // Re-frozen 2026-09-22 for the bar-1 wire change (randomizer field +
 // MESSAGE_BIND_V1): the migration is justified in the commit message of the
 // implementation; the hasher now also absorbs sig.randomizer.
 // Re-frozen 2026-10-19 for: every WOTS chain step now binds its
 // absolute step index into the preimage (see `wots::chain_step`), so every
-// chain digest, public root and signature moved; kat/bpqs-kat-v1.txt and
+// chain digest, public root and signature moved; kat/budl-kat-v1.txt and
 // KAT_ROWS were regenerated in the same change.
-// Re-frozen 2026-12-06 for BPQS-2: every leaf seed is now drawn from the
+// Re-frozen 2026-12-06 for BUDL-2: every leaf seed is now drawn from the
 // forward-secure seed chain (`seed_chain`) at its absolute position, and the
 // randomizer is keyed by that position, so every public root and signature
-// moved; kat/bpqs-kat-v1.txt and KAT_ROWS were regenerated in the same
+// moved; kat/budl-kat-v1.txt and KAT_ROWS were regenerated in the same
 // change.
+// Re-frozen 2026-12-15: the scheme was renamed BUDL and every domain
+// separation tag, scheme name and test payload now carries that name, so
+// every public root and signature moved; kat/budl-kat-v1.txt and KAT_ROWS
+// were regenerated in the same change.

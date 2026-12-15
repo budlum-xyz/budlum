@@ -47,7 +47,7 @@ pub(super) fn aggregator_seed() -> zeroize::Zeroizing<[u8; 32]> {
 }
 
 pub(super) fn aggregator_key() -> AggregatorKey {
-    AggregatorKey::new(&aggregator_seed(), budlum_bpqs::lms::LmsHeight::H5)
+    AggregatorKey::new(&aggregator_seed(), budlum_budl::lms::LmsHeight::H5)
 }
 
 pub(super) fn aggregator() -> Address {

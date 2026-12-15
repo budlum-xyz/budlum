@@ -1,5 +1,5 @@
 //! Parameter sets. The 2026-09-19 user decision is "dual-budget": the
-//! construction is written once against [`BpqsParams`], with one canonical
+//! construction is written once against [`BudlParams`], with one canonical
 //! parameter row shipped per security level. Everything here is a constant;
 //! nothing is config at runtime.
 //!
@@ -11,7 +11,7 @@
 //! lives in this module's tests.
 
 /// Everything a parameter row fixes.
-pub trait BpqsParams:
+pub trait BudlParams:
     'static + Sized + Clone + Copy + core::fmt::Debug + PartialEq + Eq + core::hash::Hash
 {
     /// Digest length in bytes (same for message, chain elements, node values).
@@ -46,46 +46,46 @@ pub trait BpqsParams:
     const NAME: &'static str;
 }
 
-/// Runtime check of structural Winternitz invariants on any `BpqsParams` row.
-pub(crate) fn ensure_valid_params<P: BpqsParams>() -> Result<(), crate::error::BpqsError> {
+/// Runtime check of structural Winternitz invariants on any `BudlParams` row.
+pub(crate) fn ensure_valid_params<P: BudlParams>() -> Result<(), crate::error::BudlError> {
     if P::N < 16 || P::N > 32 {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS lane width N must lie in 16..=32 bytes",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL lane width N must lie in 16..=32 bytes",
         ));
     }
     if P::WIN != 16 {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS Winternitz base WIN must equal 16",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL Winternitz base WIN must equal 16",
         ));
     }
     if P::LEN1 != 2 * P::N {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS LEN1 must equal 2 * N",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL LEN1 must equal 2 * N",
         ));
     }
     if P::LEN2 == 0 || P::LEN != P::LEN1 + P::LEN2 || P::LEN > 256 {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS LEN / LEN2 checksum geometry is out of bounds",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL LEN / LEN2 checksum geometry is out of bounds",
         ));
     }
     if P::T_LOG2 == 0 || P::T_LOG2 > 16 {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS tree height T_LOG2 must lie in 1..=16",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL tree height T_LOG2 must lie in 1..=16",
         ));
     }
     if P::Q_MAX != 1 {
-        return Err(crate::error::BpqsError::Malformed(
-            "BPQS one-time quota requires Q_MAX == 1",
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL one-time quota requires Q_MAX == 1",
         ));
     }
     if P::IS_PRODUCTION && !P::IS_DEVICE && P::T_LOG2 < 16 {
-        return Err(crate::error::BpqsError::Malformed(
-            "production BPQS parameter rows require T_LOG2 == 16",
+        return Err(crate::error::BudlError::Malformed(
+            "production BUDL parameter rows require T_LOG2 == 16",
         ));
     }
     if P::IS_DEVICE && (!P::IS_PRODUCTION || P::T_LOG2 < DEVICE_T_LOG2) {
-        return Err(crate::error::BpqsError::Malformed(
-            "the device BPQS row is a production row with T_LOG2 >= 10",
+        return Err(crate::error::BudlError::Malformed(
+            "the device BUDL row is a production row with T_LOG2 >= 10",
         ));
     }
     Ok(())
@@ -102,7 +102,7 @@ pub(crate) fn ensure_valid_params<P: BpqsParams>() -> Result<(), crate::error::B
 /// parameter math is pinned by this module's tests and the KAT rows.
 pub struct ParamsL5;
 
-impl BpqsParams for ParamsL5 {
+impl BudlParams for ParamsL5 {
     const N: usize = 32;
     const WIN: u32 = 16;
     const LEN1: usize = 64;
@@ -110,7 +110,7 @@ impl BpqsParams for ParamsL5 {
     const LEN: usize = 67;
     const T_LOG2: usize = 16;
     const IS_PRODUCTION: bool = true;
-    const NAME: &'static str = "bpqs-l5-research";
+    const NAME: &'static str = "budl-l5-research";
 }
 
 /// The smallest tree a device row may carry: 1024 leaves.
@@ -124,7 +124,7 @@ const DEVICE_T_LOG2: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParamsL5Device;
 
-impl BpqsParams for ParamsL5Device {
+impl BudlParams for ParamsL5Device {
     const N: usize = 32;
     const WIN: u32 = 16;
     const LEN1: usize = 64;
@@ -133,7 +133,7 @@ impl BpqsParams for ParamsL5Device {
     const T_LOG2: usize = DEVICE_T_LOG2;
     const IS_PRODUCTION: bool = true;
     const IS_DEVICE: bool = true;
-    const NAME: &'static str = "bpqs-l5-device";
+    const NAME: &'static str = "budl-l5-device";
 }
 
 /// Carried set: NIST level-3 budget (2026-09-19 "dual-budget" decision:
@@ -147,7 +147,7 @@ impl BpqsParams for ParamsL5Device {
 /// parameter math is pinned by this module's tests and the KAT rows.
 pub struct ParamsL3;
 
-impl BpqsParams for ParamsL3 {
+impl BudlParams for ParamsL3 {
     const N: usize = 24;
     const WIN: u32 = 16;
     const LEN1: usize = 48;
@@ -155,7 +155,7 @@ impl BpqsParams for ParamsL3 {
     const LEN: usize = 51;
     const T_LOG2: usize = 16;
     const IS_PRODUCTION: bool = true;
-    const NAME: &'static str = "bpqs-l3-research";
+    const NAME: &'static str = "budl-l3-research";
 }
 
 /// Small-tree set for the test battery: identical Winternitz shape, same
@@ -171,25 +171,25 @@ impl BpqsParams for ParamsL3 {
 /// as the note above records.
 pub struct ParamsTestFast;
 
-impl BpqsParams for ParamsTestFast {
+impl BudlParams for ParamsTestFast {
     const N: usize = 32;
     const WIN: u32 = 16;
     const LEN1: usize = 64;
     const LEN2: usize = 3;
     const LEN: usize = 67;
     const T_LOG2: usize = 4;
-    const NAME: &'static str = "bpqs-fast-test-only";
+    const NAME: &'static str = "budl-fast-test-only";
 }
 
 #[cfg(test)]
 mod params_tests {
     use super::*;
 
-    fn formula_len1<P: BpqsParams>() -> usize {
+    fn formula_len1<P: BudlParams>() -> usize {
         2 * P::N
     }
 
-    fn formula_len2<P: BpqsParams>() -> usize {
+    fn formula_len2<P: BudlParams>() -> usize {
         let mut value = formula_len1::<P>() as u64 * (P::WIN as u64 - 1);
         let mut digits = 1usize;
         while value >= P::WIN as u64 {
@@ -230,7 +230,7 @@ mod params_tests {
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         struct ShortCommittee;
-        impl BpqsParams for ShortCommittee {
+        impl BudlParams for ShortCommittee {
             const N: usize = 32;
             const WIN: u32 = 16;
             const LEN1: usize = 64;
@@ -244,7 +244,7 @@ mod params_tests {
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         struct TinyDevice;
-        impl BpqsParams for TinyDevice {
+        impl BudlParams for TinyDevice {
             const N: usize = 32;
             const WIN: u32 = 16;
             const LEN1: usize = 64;

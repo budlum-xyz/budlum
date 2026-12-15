@@ -1,7 +1,7 @@
 //! Lane keys and lane signatures.
 //!
-//! Lane A (the stake lane) signs with BPQS-2 over SHAKE-256 and lane B (the
-//! work lane) signs with LMS over SHA-256 (`budlum_bpqs`). A lane A key
+//! Lane A (the stake lane) signs with BUDL-2 over SHAKE-256 and lane B (the
+//! work lane) signs with LMS over SHA-256 (`budlum_budl`). A lane A key
 //! covers one era of chain epochs (`era_start ..` one tree of leaves on): its
 //! leaf map is fixed by the key, the chain keeps the highest epoch it
 //! accepted from each member, and a member hands over to its next era's key
@@ -10,10 +10,10 @@
 //! needs a break of both SHAKE-256 and SHA-256 (the two independent
 //! assumptions principle). There is no lattice signature on this path.
 
-use budlum_bpqs::lms::{self, LmsHeight, LmsPublicKey, LmsSigner};
-use budlum_bpqs::params::ParamsTestFast;
-use budlum_bpqs::sign::{verify_at_height, BpqsPublicKey, BpqsSignature, BpqsSigner};
-use budlum_bpqs::{CanonicalHash, EpochWindow, LeafMap, ParamsL5};
+use budlum_budl::lms::{self, LmsHeight, LmsPublicKey, LmsSigner};
+use budlum_budl::params::ParamsTestFast;
+use budlum_budl::sign::{verify_at_height, BudlPublicKey, BudlSignature, BudlSigner};
+use budlum_budl::{CanonicalHash, EpochWindow, LeafMap, ParamsL5};
 use serde::{Deserialize, Serialize};
 
 use crate::core::hash::hash_fields_bytes;
@@ -39,9 +39,9 @@ impl Lane {
     }
 }
 
-/// The BPQS parameter row of a lane A key.
+/// The BUDL parameter row of a lane A key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum BpqsRow {
+pub enum BudlRow {
     /// The production row (`N = 32`, 2^16 epochs).
     L5,
     /// The 16-epoch test row. Refused by every network genesis.
@@ -51,14 +51,14 @@ pub enum BpqsRow {
 /// The public key of one lane member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LaneKey {
-    /// Lane A: a BPQS-2 (SHAKE-256) tree root, its epoch window in blocks
+    /// Lane A: a BUDL-2 (SHAKE-256) tree root, its epoch window in blocks
     /// and the chain epoch its leaf 0 signs.
-    Bpqs {
+    Budl {
         /// The parameter row.
-        row: BpqsRow,
+        row: BudlRow,
         /// The epoch-tree root.
         root: [u8; 32],
-        /// Blocks per BPQS epoch.
+        /// Blocks per BUDL epoch.
         window: u64,
         /// The chain epoch (`height / window`) leaf 0 signs: the start of
         /// the key's era.
@@ -87,13 +87,13 @@ pub enum LaneSigError {
 /// The largest encoded lane key: an LMS public key with its prefixes.
 const MAX_LANE_KEY_BYTES: usize = 128;
 
-impl BpqsRow {
+impl BudlRow {
     /// The leaves of one tree of the row: the chain epochs one era covers.
     #[must_use]
     pub const fn leaves(self) -> u64 {
         match self {
-            Self::L5 => 1u64 << <ParamsL5 as budlum_bpqs::BpqsParams>::T_LOG2,
-            Self::TestFast => 1u64 << <ParamsTestFast as budlum_bpqs::BpqsParams>::T_LOG2,
+            Self::L5 => 1u64 << <ParamsL5 as budlum_budl::BudlParams>::T_LOG2,
+            Self::TestFast => 1u64 << <ParamsTestFast as budlum_budl::BudlParams>::T_LOG2,
         }
     }
 
@@ -101,8 +101,8 @@ impl BpqsRow {
     #[must_use]
     pub const fn scheme_id(self) -> SchemeId {
         match self {
-            Self::L5 => SchemeId::BPQS2_L5,
-            Self::TestFast => SchemeId::BPQS2_TEST,
+            Self::L5 => SchemeId::BUDL2_L5,
+            Self::TestFast => SchemeId::BUDL2_TEST,
         }
     }
 }
@@ -135,7 +135,7 @@ impl LaneKey {
             .map_err(|_| LaneSigError::Malformed("lane key"))
     }
 
-    /// Whether `bytes` decode to one lane A (BPQS) key, the key a
+    /// Whether `bytes` decode to one lane A (BUDL) key, the key a
     /// validator registers.
     #[must_use]
     pub fn is_lane_a(bytes: &[u8]) -> bool {
@@ -146,7 +146,7 @@ impl LaneKey {
     #[must_use]
     pub const fn scheme_id(&self) -> SchemeId {
         match self {
-            Self::Bpqs { row, .. } => row.scheme_id(),
+            Self::Budl { row, .. } => row.scheme_id(),
             Self::Lms { .. } => SchemeId::LMS_SHA256,
         }
     }
@@ -156,7 +156,7 @@ impl LaneKey {
     #[must_use]
     pub const fn leaf_map(&self) -> Option<LeafMap> {
         match self {
-            Self::Bpqs {
+            Self::Budl {
                 row,
                 window,
                 era_start,
@@ -181,7 +181,7 @@ impl LaneKey {
     #[must_use]
     pub const fn lane(&self) -> Lane {
         match self {
-            Self::Bpqs { .. } => Lane::A,
+            Self::Budl { .. } => Lane::A,
             Self::Lms { .. } => Lane::B,
         }
     }
@@ -190,7 +190,7 @@ impl LaneKey {
     #[must_use]
     pub fn is_production(&self) -> bool {
         match self {
-            Self::Bpqs { row, .. } => *row == BpqsRow::L5,
+            Self::Budl { row, .. } => *row == BudlRow::L5,
             Self::Lms { public_key } => {
                 LmsPublicKey::from_bytes(public_key).is_ok_and(|pk| pk.height != LmsHeight::H5)
             }
@@ -201,7 +201,7 @@ impl LaneKey {
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         match self {
-            Self::Bpqs {
+            Self::Budl {
                 row,
                 root,
                 window,
@@ -236,7 +236,7 @@ impl LaneKey {
         signature: &[u8],
     ) -> Result<Option<u32>, LaneSigError> {
         match self {
-            Self::Bpqs {
+            Self::Budl {
                 row,
                 root,
                 window,
@@ -244,27 +244,27 @@ impl LaneKey {
             } => {
                 let window = EpochWindow(*window);
                 match row {
-                    BpqsRow::L5 => {
-                        let pk = BpqsPublicKey::<ParamsL5>::from_parts_in_era(
+                    BudlRow::L5 => {
+                        let pk = BudlPublicKey::<ParamsL5>::from_parts_in_era(
                             *root,
                             window,
-                            <ParamsL5 as budlum_bpqs::BpqsParams>::NAME,
+                            <ParamsL5 as budlum_budl::BudlParams>::NAME,
                             *era_start,
                         );
-                        let sig = BpqsSignature::<ParamsL5>::from_bytes(signature)
-                            .map_err(|_| LaneSigError::Malformed("bpqs signature"))?;
+                        let sig = BudlSignature::<ParamsL5>::from_bytes(signature)
+                            .map_err(|_| LaneSigError::Malformed("budl signature"))?;
                         verify_at_height::<CanonicalHash, ParamsL5>(&pk, height, message, &sig)
                             .map_err(|_| LaneSigError::Rejected)?;
                     }
-                    BpqsRow::TestFast => {
-                        let pk = BpqsPublicKey::<ParamsTestFast>::from_parts_in_era(
+                    BudlRow::TestFast => {
+                        let pk = BudlPublicKey::<ParamsTestFast>::from_parts_in_era(
                             *root,
                             window,
-                            <ParamsTestFast as budlum_bpqs::BpqsParams>::NAME,
+                            <ParamsTestFast as budlum_budl::BudlParams>::NAME,
                             *era_start,
                         );
-                        let sig = BpqsSignature::<ParamsTestFast>::from_bytes(signature)
-                            .map_err(|_| LaneSigError::Malformed("bpqs signature"))?;
+                        let sig = BudlSignature::<ParamsTestFast>::from_bytes(signature)
+                            .map_err(|_| LaneSigError::Malformed("budl signature"))?;
                         verify_at_height::<CanonicalHash, ParamsTestFast>(
                             &pk, height, message, &sig,
                         )
@@ -290,9 +290,9 @@ impl LaneKey {
 /// A lane member's signing key.
 pub enum LaneSigner {
     /// Lane A, production row.
-    BpqsL5(Box<BpqsSigner<ParamsL5, CanonicalHash>>),
+    BudlL5(Box<BudlSigner<ParamsL5, CanonicalHash>>),
     /// Lane A, test row.
-    BpqsTestFast(Box<BpqsSigner<ParamsTestFast, CanonicalHash>>),
+    BudlTestFast(Box<BudlSigner<ParamsTestFast, CanonicalHash>>),
     /// Lane B.
     Lms(Box<LmsSigner>),
 }
@@ -313,10 +313,10 @@ impl LaneSigner {
     ///
     /// # Errors
     ///
-    /// The BPQS key generation error, as text.
-    pub fn bpqs_test(seed: [u8; 32], window: u64) -> Result<Self, String> {
-        BpqsSigner::<ParamsTestFast, CanonicalHash>::fresh_device(seed, EpochWindow(window))
-            .map(|s| Self::BpqsTestFast(Box::new(s)))
+    /// The BUDL key generation error, as text.
+    pub fn budl_test(seed: [u8; 32], window: u64) -> Result<Self, String> {
+        BudlSigner::<ParamsTestFast, CanonicalHash>::fresh_device(seed, EpochWindow(window))
+            .map(|s| Self::BudlTestFast(Box::new(s)))
             .map_err(|e| format!("{e:?}"))
     }
 
@@ -324,23 +324,23 @@ impl LaneSigner {
     ///
     /// # Errors
     ///
-    /// The BPQS key generation error, as text.
-    fn bpqs_l5(seed: [u8; 32], window: u64) -> Result<Self, String> {
-        BpqsSigner::<ParamsL5, CanonicalHash>::fresh_device(seed, EpochWindow(window))
-            .map(|s| Self::BpqsL5(Box::new(s)))
+    /// The BUDL key generation error, as text.
+    fn budl_l5(seed: [u8; 32], window: u64) -> Result<Self, String> {
+        BudlSigner::<ParamsL5, CanonicalHash>::fresh_device(seed, EpochWindow(window))
+            .map(|s| Self::BudlL5(Box::new(s)))
             .map_err(|e| format!("{e:?}"))
     }
 
     /// The lane A signer of `row` derived from `seed`. Production keys come
-    /// from [`BpqsRow::L5`]; the test row exists for tests only.
+    /// from [`BudlRow::L5`]; the test row exists for tests only.
     ///
     /// # Errors
     ///
-    /// The BPQS key generation error, as text.
-    pub fn lane_a(row: BpqsRow, seed: [u8; 32], window: u64) -> Result<Self, String> {
+    /// The BUDL key generation error, as text.
+    pub fn lane_a(row: BudlRow, seed: [u8; 32], window: u64) -> Result<Self, String> {
         match row {
-            BpqsRow::L5 => Self::bpqs_l5(seed, window),
-            BpqsRow::TestFast => Self::bpqs_test(seed, window),
+            BudlRow::L5 => Self::budl_l5(seed, window),
+            BudlRow::TestFast => Self::budl_test(seed, window),
         }
     }
 
@@ -350,9 +350,9 @@ impl LaneSigner {
     ///
     /// # Errors
     ///
-    /// The BPQS key generation error, as text.
+    /// The BUDL key generation error, as text.
     pub fn lane_a_from_chain(
-        row: BpqsRow,
+        row: BudlRow,
         seed: [u8; 32],
         window: u64,
         era_start: u64,
@@ -360,20 +360,20 @@ impl LaneSigner {
     ) -> Result<Self, String> {
         let window = EpochWindow(window);
         match row {
-            BpqsRow::L5 => BpqsSigner::<ParamsL5, CanonicalHash>::from_chain_log(
+            BudlRow::L5 => BudlSigner::<ParamsL5, CanonicalHash>::from_chain_log(
                 seed,
                 window,
                 era_start,
                 spent_through,
             )
-            .map(|s| Self::BpqsL5(Box::new(s))),
-            BpqsRow::TestFast => BpqsSigner::<ParamsTestFast, CanonicalHash>::from_chain_log(
+            .map(|s| Self::BudlL5(Box::new(s))),
+            BudlRow::TestFast => BudlSigner::<ParamsTestFast, CanonicalHash>::from_chain_log(
                 seed,
                 window,
                 era_start,
                 spent_through,
             )
-            .map(|s| Self::BpqsTestFast(Box::new(s))),
+            .map(|s| Self::BudlTestFast(Box::new(s))),
         }
         .map_err(|e| format!("{e:?}"))
     }
@@ -411,14 +411,14 @@ impl LaneSigner {
     #[must_use]
     pub fn key(&self) -> LaneKey {
         match self {
-            Self::BpqsL5(s) => LaneKey::Bpqs {
-                row: BpqsRow::L5,
+            Self::BudlL5(s) => LaneKey::Budl {
+                row: BudlRow::L5,
                 root: s.public().root,
                 window: s.public().window.0,
                 era_start: s.public().era_start,
             },
-            Self::BpqsTestFast(s) => LaneKey::Bpqs {
-                row: BpqsRow::TestFast,
+            Self::BudlTestFast(s) => LaneKey::Budl {
+                row: BudlRow::TestFast,
                 root: s.public().root,
                 window: s.public().window.0,
                 era_start: s.public().era_start,
@@ -436,11 +436,11 @@ impl LaneSigner {
     /// The signer's refusal (spent epoch or spent tree), as text.
     pub fn sign(&mut self, height: u64, message: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Self::BpqsL5(s) => s
+            Self::BudlL5(s) => s
                 .sign_at_height(height, message)
                 .map(|sig| sig.to_bytes())
                 .map_err(|e| format!("{e:?}")),
-            Self::BpqsTestFast(s) => s
+            Self::BudlTestFast(s) => s
                 .sign_at_height(height, message)
                 .map(|sig| sig.to_bytes())
                 .map_err(|e| format!("{e:?}")),
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn each_lane_verifies_its_own_family_only() {
-        let mut a = LaneSigner::bpqs_test([1; 32], 5).unwrap();
+        let mut a = LaneSigner::budl_test([1; 32], 5).unwrap();
         let mut b = LaneSigner::lms(LmsHeight::H5, [2; 32], [3; 16]);
         let (ka, kb) = (a.key(), b.key());
         assert_eq!(ka.lane(), Lane::A);
@@ -475,16 +475,16 @@ mod tests {
         assert_eq!(LaneKey::from_bytes(&kb.to_bytes()), Ok(kb.clone()));
         assert!(LaneKey::from_bytes(&[]).is_err());
         assert!(LaneKey::from_bytes(&[9; 40]).is_err());
-        assert_eq!(ka.scheme_id(), SchemeId::BPQS2_TEST);
+        assert_eq!(ka.scheme_id(), SchemeId::BUDL2_TEST);
         assert_eq!(kb.scheme_id(), SchemeId::LMS_SHA256);
     }
 
     #[test]
     fn a_lane_a_key_hands_over_to_its_next_era() {
-        let leaves = BpqsRow::TestFast.leaves();
-        let mut era0 = LaneSigner::bpqs_test([1; 32], 5).unwrap();
+        let leaves = BudlRow::TestFast.leaves();
+        let mut era0 = LaneSigner::budl_test([1; 32], 5).unwrap();
         let mut era1 =
-            LaneSigner::lane_a_from_chain(BpqsRow::TestFast, [1; 32], 5, leaves, None).unwrap();
+            LaneSigner::lane_a_from_chain(BudlRow::TestFast, [1; 32], 5, leaves, None).unwrap();
         let (k0, k1) = (era0.key(), era1.key());
         assert_eq!(k0.leaf_map().unwrap().era_end(), leaves);
         assert_eq!(k1.leaf_map().unwrap().era_start, leaves);
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(k1.chain_epoch(first), Some(leaves));
         // A restart resumes from the chain's leaf map above the leaf it holds.
         let mut restarted =
-            LaneSigner::lane_a_from_chain(BpqsRow::TestFast, [1; 32], 5, leaves, Some(0)).unwrap();
+            LaneSigner::lane_a_from_chain(BudlRow::TestFast, [1; 32], 5, leaves, Some(0)).unwrap();
         assert_eq!(restarted.key(), k1);
         assert!(restarted.sign(first, b"other").is_err());
         assert!(restarted.sign(first + 5, b"next").is_ok());
@@ -512,9 +512,9 @@ mod tests {
         // Era 0 covers chain epochs 0..16, the handover key 10..26: both hold
         // the seed of epoch 12. One subject there signs the same Winternitz
         // digest under either key, so the overlap spends no one-time key twice.
-        let mut old = LaneSigner::bpqs_test([4; 32], 5).unwrap();
+        let mut old = LaneSigner::budl_test([4; 32], 5).unwrap();
         let mut new =
-            LaneSigner::lane_a_from_chain(BpqsRow::TestFast, [4; 32], 5, 10, None).unwrap();
+            LaneSigner::lane_a_from_chain(BudlRow::TestFast, [4; 32], 5, 10, None).unwrap();
         let a = old.sign(60, b"subject").unwrap();
         let b = new.sign(60, b"subject").unwrap();
         // Bytes 4..20 are the randomizer, then the Winternitz segments; only

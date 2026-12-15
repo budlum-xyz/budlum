@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 
 use super::lanes::WorkHcleChain;
 use super::sig::LaneSigner;

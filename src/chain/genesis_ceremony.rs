@@ -274,7 +274,7 @@ pub mod fixtures {
                         let seed = [0xC0 + i; 32];
                         let address = Address::from([0xE0 + i; 32]);
                         let key = LaneSigner::lms(
-                            budlum_bpqs::lms::LmsHeight::H10,
+                            budlum_budl::lms::LmsHeight::H10,
                             seed,
                             lms_identifier(&seed),
                         )
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// Eight operator records of fresh key sets, generated once per test
-    /// process and in parallel: a testnet lane A key is a full BPQS L5 tree,
+    /// process and in parallel: a testnet lane A key is a full BUDL L5 tree,
     /// and every test here draws from the same eight.
     fn eight_records() -> &'static [OperatorRecord] {
         static RECORDS: std::sync::OnceLock<Vec<OperatorRecord>> = std::sync::OnceLock::new();
