@@ -683,6 +683,9 @@ mod tests {
         let mut record = public(seed);
         record.codec = bud_codec::map::REFERENCE_MAP;
         record.content_id.len = content_len;
+        // A map names its bases in its own field only: the sketch a public
+        // upload computes for its content does not belong on it.
+        record.reference = Default::default();
         record.reference.map = BudRegistry::map_ref(bases);
         record
     }
@@ -763,6 +766,8 @@ mod tests {
         let mut private = public(6);
         private.content_id.kind = ContentIdKind::Sealed;
         private.codec = 0;
+        // Sealed content carries no sketch of its plaintext.
+        private.reference.sketch = None;
         let mut r2 = BudRegistry::with_full_custodians(4);
         let pkey = match r2.register_placed(addr(2), private, 0, 50).unwrap() {
             Registered::New(k) => k,
@@ -990,4 +995,3 @@ mod tests {
         assert!(r.object(&b).is_some() && r.object(&c).is_some());
     }
 }
-

@@ -384,10 +384,13 @@ pub fn find_runs(
             if verified {
                 let (lo, hi) = anchor.bounds;
                 let back_limit = (at - covered).min(origin_at - lo);
-                // An own run's origin ends before the run starts.
-                let fwd_limit = (total - at - len)
-                    .min(hi.saturating_sub(origin_at + len))
-                    .min(at.saturating_sub(origin_at + len));
+                // An own run's origin ends before the run starts; a base's
+                // run grows to the end of the base.
+                let fwd_limit = (total - at - len).min(hi.saturating_sub(origin_at + len));
+                let fwd_limit = match ref_index {
+                    None => fwd_limit.min(at.saturating_sub(origin_at + len)),
+                    Some(_) => fwd_limit,
+                };
                 let (back, fwd) = match ref_index {
                     None => {
                         // Both sides of an own run read the content: a

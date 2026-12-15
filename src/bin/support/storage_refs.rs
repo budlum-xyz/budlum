@@ -407,7 +407,11 @@ fn store_as_map(
         "as a map: {total} atoms ({} parts); alone: {} atoms: {}",
         laid.parts.len(),
         job.alone,
-        if pays { "stored as a map" } else { "the map does not pay, stored alone" }
+        if pays {
+            "stored as a map"
+        } else {
+            "the map does not pay, stored alone"
+        }
     );
     if !pays {
         return Ok(false);

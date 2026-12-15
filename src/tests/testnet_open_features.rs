@@ -209,7 +209,10 @@ fn reference_map_is_open_on_testnet() {
     admitted(vec![tx]);
     let epoch = registry.epoch();
     let registered = registry.register_map([2; 32], map, &bases, &[], epoch, 50);
-    assert!(matches!(registered, Ok(Registered::New(_))), "{registered:?}");
+    assert!(
+        matches!(registered, Ok(Registered::New(_))),
+        "{registered:?}"
+    );
     assert!(registry.map_edges_agree());
 }
 

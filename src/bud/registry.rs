@@ -10706,7 +10706,10 @@ mod tests {
         .unwrap();
         assert!(expected > 0);
         assert_eq!(r.reference_fee(&bob, &x, 5), Ok(expected));
-        assert_eq!(bind(&mut r, bob, [0xB1; 32]), Ok(Applied::BoundPaying(expected)));
+        assert_eq!(
+            bind(&mut r, bob, [0xB1; 32]),
+            Ok(Applied::BoundPaying(expected))
+        );
         let after = r.object(&x).unwrap().endowment;
         assert_eq!(
             after.total_deposited - obj.endowment.total_deposited,

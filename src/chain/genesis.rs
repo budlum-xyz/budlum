@@ -2142,7 +2142,7 @@ mod tests {
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "315ee808cb3deaf32f50010ec99aa2df83605cc6f4ced18ffe6dc59e887e4dd2",
+            block.hash, "cdd5756fa689ebfb38c4e4112d3032e8681cb3133e4af3e7a87385c52655fb86",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

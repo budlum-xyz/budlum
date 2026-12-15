@@ -605,6 +605,9 @@ impl PartyService {
             "opener": h(&stored.opener),
             "has_secret": stored.secret.is_some(),
             "parties": parties,
+            // Call segments waiting for the unacked window to open: not a
+            // link yet, so no party's `pending` counts them.
+            "unsent_bytes": st.call_buffer.get(id).map_or(0, Vec::len),
             "used_bytes": st.store.used_bytes(),
         }))
     }
@@ -1437,10 +1440,11 @@ pub(crate) mod tests {
 
     fn taken_by_all(s: &PartyService, id: &[u8; 32]) -> bool {
         s.status(id).is_ok_and(|v| {
-            v["parties"].as_array().is_some_and(|ps| {
-                ps.iter()
-                    .all(|p| p["hello_pending"] == false && p["pending"] == 0)
-            })
+            v["unsent_bytes"] == 0
+                && v["parties"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .all(|p| p["hello_pending"] == false && p["pending"] == 0)
+                })
         })
     }
 
@@ -1757,6 +1761,8 @@ pub(crate) mod tests {
         let c = up(3, &ids, &kc, &cfg, &[&a.multiaddr, &b.multiaddr]);
         let id = a.party.open(&[addr(2)], PartyKind::Message).await.unwrap();
         a.party.send(&id, b"only for B").await.unwrap();
+        // B learns of the session from A's hello before it can answer in it.
+        eventually("B knows the session", || b.party.status(&id).is_ok()).await;
         b.party.send(&id, b"only for A").await.unwrap();
         eventually("both deliver", || {
             taken_by_all(&a.party, &id) && taken_by_all(&b.party, &id)
@@ -1856,8 +1862,19 @@ pub(crate) mod tests {
         // B reads late and asks for at most four records.
         let got = b.party.next_segments(&id, 4).unwrap();
         assert!(got.len() <= 4, "{} records", got.len());
+        // Sequence numbers count links: segments pushed while the window
+        // was full share one, so the last is A's last link, not segment 99.
+        let status = a.party.status(&id).unwrap();
+        let links = status["parties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["me"] == true)
+            .and_then(|p| p["objects"].as_u64())
+            .unwrap();
+        assert!(links <= 100);
         assert_eq!(got.first().map(|m| m.first_seq), Some(0));
-        assert_eq!(got.last().map(|m| m.last_seq), Some(99));
+        assert_eq!(got.last().map(|m| m.last_seq), Some(links - 1));
         let joined: Vec<u8> = got.iter().flat_map(|m| m.content.clone()).collect();
         assert_eq!(joined, said.concat());
         assert!(b.party.next_segments(&id, 4).unwrap().is_empty());

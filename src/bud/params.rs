@@ -201,7 +201,7 @@ pub struct BudParams {
     pub limits: BudLimits,
     /// The storage fee schedule. Its `epochs_per_day` is not read: the
     /// effective schedule ([`BudParams::fee_schedule`]) derives it from the
-    /// epoch length.
+    /// epoch length, and [`BudParams::with_epoch_secs`] stores the same.
     pub fees: FeeParams,
     /// Audit windows and loss times.
     pub audit: AuditTimes,
@@ -313,6 +313,7 @@ impl BudParams {
     #[must_use]
     pub const fn with_epoch_secs(mut self, epoch_secs: u64) -> Self {
         self.epoch_secs = epoch_secs;
+        self.fees.epochs_per_day = self.epochs_per_day();
         self
     }
 
@@ -574,6 +575,10 @@ mod tests {
             testnet.with_epoch_secs(3600).fee_schedule().epochs_per_day,
             24
         );
+        // The stored schedule says the same as the effective one: a genesis
+        // file serializes it, and its hash commits to what it says.
+        assert_eq!(testnet.with_epoch_secs(3600).fees.epochs_per_day, 24);
+        assert_eq!(testnet.with_epoch_secs(10).fees.epochs_per_day, 8_640);
         assert_eq!(testnet.epochs_for(0), 1);
         assert_eq!(testnet.epochs_for(151), 2);
     }

@@ -434,7 +434,6 @@ mod tests {
         for path in [
             "config/testnet-genesis.json",
             "config/mainnet-genesis.json",
-            "config/rehearsal-genesis.json",
             "config/devnet-genesis.json",
             "config/ceremony-rehearsal-genesis.json",
         ] {

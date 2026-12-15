@@ -473,8 +473,7 @@ fn lay_parts(
         let (key, salt) = match journaled {
             Some((key, salt)) if is_live(s, &key)? => (key, salt),
             _ => {
-                let range =
-                    FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
+                let range = FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
                 let salt = part_key.as_ref().map(|_| fresh_sealed_salt());
                 let stream = code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?;
                 let (record, _) = stream

@@ -643,15 +643,14 @@ fn session_upload(
 ) -> Result<budlum_core::bud::pipeline::PreparedUpload, budlum_core::bud::upload::UploadError> {
     let params = *registry.params();
     let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
-    let sid = sessions
-        .open_session_for_days(
-            ([0x5A; 32], [0; 16]),
-            content.len() as u64,
-            0,
-            30,
-            false,
-            (1, &params),
-        )?;
+    let sid = sessions.open_session_for_days(
+        ([0x5A; 32], [0; 16]),
+        content.len() as u64,
+        0,
+        30,
+        false,
+        (1, &params),
+    )?;
     sessions.append_chunk(sid, content, 1)?;
     let done = sessions.finish_session(sid, profile, registry, 1)?;
     Ok(budlum_core::bud::pipeline::PreparedUpload {
