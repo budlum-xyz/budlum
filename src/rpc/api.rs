@@ -759,6 +759,81 @@ pub trait BudlumApi {
     #[method(name = "bud_adminSentryStatus")]
     async fn admin_sentry_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Operator-only: open a party session of this validator with the
+    /// validators `with` (hex addresses); `kind` is `message` (default) or
+    /// `call`. The other parties take the session and its secret as soon as
+    /// they answer.
+    #[method(name = "bud_partyOpen")]
+    async fn party_open(
+        &self,
+        with: Vec<String>,
+        kind: Option<String>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: send `content_hex` in a party session, cut into
+    /// sealed live links. With `more` true the message goes on in the next
+    /// send.
+    #[method(name = "bud_partySend")]
+    async fn party_send(
+        &self,
+        session: String,
+        content_hex: String,
+        more: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the next message of a party session this node has not
+    /// read, opened, or null.
+    #[method(name = "bud_partyNext")]
+    async fn party_next(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: where a party session stands: every party's head, what
+    /// is still to be delivered and what was refused.
+    #[method(name = "bud_partyStatus")]
+    async fn party_status(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: close a party session with every other party, comparing
+    /// heads.
+    #[method(name = "bud_partyClose")]
+    async fn party_close(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: every party session this node keeps.
+    #[method(name = "bud_partyList")]
+    async fn party_list(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: remove this node's copy of a party session; the other
+    /// parties keep theirs.
+    #[method(name = "bud_partyDelete")]
+    async fn party_delete(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the archive of a party session, every link byte for
+    /// byte, as hex.
+    #[method(name = "bud_partyExport")]
+    async fn party_export(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: fetch back from the other parties every link of a party
+    /// session this node lost.
+    #[method(name = "bud_partyRefill")]
+    async fn party_refill(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: push one call segment (`segment_hex`) as the next link
+    /// of a call session.
+    #[method(name = "bud_partyCallPush")]
+    async fn party_call_push(
+        &self,
+        session: String,
+        segment_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the next call segments this node has not played, up to
+    /// `max` of them, oldest first; when more are waiting than `max`, the
+    /// oldest are coalesced into the first.
+    #[method(name = "bud_partyCallNext")]
+    async fn party_call_next(
+        &self,
+        session: String,
+        max: Option<u32>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     // --- B.U.D. Name Service (BNS) ---
 
     /// Resolve a human-readable name to an address.

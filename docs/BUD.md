@@ -1344,6 +1344,71 @@ A viewer joins at the newest complete segment within two segment durations.
 Live content is open from the first block (`bud_live_is_open_on_testnet`,
 `live_stream_is_open_on_testnet`).
 
+### Party custody: messages and calls between validators
+
+A party session (`src/bud/party/`) is 2 to 8 validators that keep their
+messages, voice messages and calls themselves. The network stores none of
+it: no placement is drawn, no storage fee is charged, and a node that is not
+a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`).
+
+- **Session.** `session_id = H("BDLM_BUD_PARTY_SESSION_V1", count, parties,
+  nonce)`. The opener draws a 32-byte secret and sends it to each party in
+  an X-Wing capsule sealed to that party's receive key, bound to the session
+  id. A sender's key is `H("BDLM_BUD_PARTY_KEY_V1", secret, session, sender)`
+  and link `seq` is sealed under `H("BDLM_BUD_PARTY_LINK_KEY_V1", sender key,
+  seq)`. There is no forward secrecy: the parties keep the history, so they
+  keep the secret.
+- **Chains.** Each sender's links are sealed live objects (flags SEALED and
+  LIVE) whose `prev_object` is the link before, the first naming
+  `H("BDLM_BUD_PARTY_CHAIN_V1", session, sender)`. A head is the last
+  commitment with the link count and bytes; a reordered or dropped link
+  breaks the chain (`a_reordered_or_dropped_link_breaks_the_chain`).
+- **Wire.** `/budlum/bud/party/1` carries `Hello`, `Key`, `Push`, `Fetch`
+  and `Close` in a canonical bounded encoding (`src/bud/party/wire.rs`,
+  fuzzed by `bud_party_wire_decode`). A peer is a party only as the
+  validator whose registered transport key is its libp2p identity; a push
+  from any other peer is refused before the store reads it
+  (`a_push_from_a_peer_that_is_not_the_named_validator_is_refused`).
+- **Store and delivery.** The node keeps sessions in its database under
+  `BUD_PARTY:` (`src/network/party.rs`); session secrets are masked under a
+  key only the node's identity derives. A link waits until every other party
+  takes it, retried with a doubling backoff and at once when a peer
+  connects (`an_offline_party_receives_its_messages_when_it_returns`). A
+  full store refuses with `StoreFull` and the sender's status says so
+  (`a_full_store_refuses_and_says_so`). A node whose disk lost its links
+  fetches them back from another party (`a_lost_store_is_refilled_from_the_other_party`).
+- **Calls.** A call session pushes each segment as one raw link at once.
+  `bud_partyCallNext` hands out what waits, and a slow reader gets the oldest
+  segments joined so it catches up and loses nothing
+  (`a_slow_receiver_coalesces_and_loses_nothing`). Push-to-receipt time is
+  `budlum_bud_party_latency_ms`.
+- **Close and archive.** `Close` compares every party's heads: `Closed` when
+  they agree, `Mismatch` when one does not. `bud party export` writes every
+  link byte for byte with the session's nonce; the archive verifies against
+  the heads it was made from.
+
+Configuration (`[party]` in the node file): `store_max_bytes` (default
+64 GiB), `max_kbps` (the push rate one peer may use, default 8192),
+`allow` and `deny` (validator addresses whose sessions the node takes or
+refuses) and `max_parties`.
+
+| Command | What it does |
+|---|---|
+| `bud party open --with <validator> [--with ...] [--call]` | Open a session; prints its id |
+| `bud party send <session> --file <f>` / `--text <t>` | Send a file (a voice message is one) or a text |
+| `bud party recv <session> [--out <f>] [--wait <s>]` | Take the next message |
+| `bud party call <session> [--segment-ms 60]` | Stream u32-length-prefixed segments from stdin; the others' come out on stdout |
+| `bud party ls` / `status <session>` | Sessions, heads, what waits and what was refused |
+| `bud party close <session>` | Compare heads with every party |
+| `bud party export <session> --out <f>` | The session's archive |
+| `bud party refill <session>` | Fetch back lost links from the other parties |
+| `bud party delete <session>` | Remove this node's copy; the others keep theirs |
+
+The commands use the operator RPC (`bud_partyOpen`, `bud_partySend`,
+`bud_partyNext`, `bud_partyStatus`, `bud_partyClose`, `bud_partyList`,
+`bud_partyDelete`, `bud_partyExport`, `bud_partyRefill`,
+`bud_partyCallPush`, `bud_partyCallNext`); the public listener refuses them.
+
 ### Client SDK and the wallet's data
 
 `src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and

@@ -127,6 +127,11 @@ pub struct NodeConfig {
     #[arg(long)]
     pub custody_enabled: Option<bool>,
 
+    /// `[party]`: the party store bound, the push rate and the validators
+    /// whose sessions this node takes or refuses. Read from the file only.
+    #[arg(skip)]
+    pub party: crate::network::party::PartyConfig,
+
     #[arg(long)]
     pub gen_key: Option<String>,
 
@@ -428,6 +433,7 @@ impl Default for NodeConfig {
             custody_duty_key_file: None,
             custody_duty_password_file: None,
             custody_enabled: None,
+            party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
             rpc_port: 8545,
@@ -527,6 +533,7 @@ pub struct FileConfig {
     pub consensus: Option<ConsensusSection>, // for integration of other sections
     pub compat: Option<CompatSection>,
     pub custody: Option<CustodySection>,
+    pub party: Option<crate::network::party::PartyConfig>,
 }
 
 /// `[custody]`: the custody duty worker.
@@ -1084,6 +1091,9 @@ impl NodeConfig {
             }
         }
 
+        if let Some(party) = fc.party {
+            self.party = party;
+        }
         if let Some(custody) = fc.custody {
             if self.custody_duty_key_file.is_none() {
                 self.custody_duty_key_file = custody.duty_key_file;

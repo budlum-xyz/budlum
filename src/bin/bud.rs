@@ -16,6 +16,8 @@
 
 #[path = "support/faucet_client.rs"]
 mod faucet_client;
+#[path = "support/party_cli.rs"]
+mod party_cli;
 #[path = "support/storage_cli.rs"]
 mod storage_cli;
 
@@ -142,6 +144,12 @@ enum Command {
     Storage {
         #[command(subcommand)]
         action: storage_cli::StorageAction,
+    },
+    /// Party custody: messages, voice messages and calls between validators,
+    /// kept by their parties alone.
+    Party {
+        #[command(subcommand)]
+        action: party_cli::PartyAction,
     },
     /// Request testnet BUD after solving the faucet's work challenge.
     Faucet {
@@ -5271,6 +5279,7 @@ fn main() {
         },
         Command::Faucet { action } => run_faucet(action),
         Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),
+        Command::Party { action } => party_cli::run(&cli.rpc_url, action),
         Command::Alias { address } => run_cli_alias(address),
         Command::Conformance { samples } => run_cli_conformance(*samples),
         Command::Stake { signer, amount_bud } => open_wallet(signer).and_then(|key| {

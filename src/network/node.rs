@@ -129,6 +129,11 @@ struct PendingBudSymbolRequest {
     sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
+struct PendingPartyRequest {
+    peer_id: PeerId,
+    sender: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
+}
+
 struct PendingBudCustodyRequest {
     peer_id: PeerId,
     request: crate::network::bud_protocol::BudCustodyRequest,
@@ -723,6 +728,8 @@ pub struct BudlumBehaviour {
     bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
     /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
+    /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
+    bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -797,6 +804,12 @@ pub enum NodeCommand {
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// Send one party request over `/budlum/bud/party/1`.
+    PartyRequest {
+        peer_id: PeerId,
+        request: crate::bud::party::wire::PartyRequest,
+        response: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
+    },
 }
 #[derive(Clone)]
 pub struct NodeClient {
@@ -804,8 +817,15 @@ pub struct NodeClient {
     pub peer_id: PeerId,
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
+    party: Option<Arc<crate::network::party::PartyService>>,
 }
 impl NodeClient {
+    /// The node's party service, when this node is a validator that keeps
+    /// party sessions.
+    #[must_use]
+    pub fn party(&self) -> Option<Arc<crate::network::party::PartyService>> {
+        self.party.clone()
+    }
     pub async fn subscribe(&self, topic: String) {
         let _ = self.sender.send(NodeCommand::Subscribe(topic)).await;
     }
@@ -1452,6 +1472,10 @@ pub struct Node {
     bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
     /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
     bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
+    /// Party requests in flight on `/budlum/bud/party/1`.
+    bud_party_requests: HashMap<request_response::OutboundRequestId, PendingPartyRequest>,
+    /// The party service of a validator that keeps party sessions.
+    pub party: Option<Arc<crate::network::party::PartyService>>,
     /// Per-peer rate and custody stream limits for B.U.D. protocols.
     bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter,
     /// Single-flight guard ensuring peer-supplied fork batches can keep at
@@ -3179,6 +3203,13 @@ impl Node {
                 StreamProtocol::new(crate::bud::symbol_protocol::CUSTODY_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
+            req_cfg.clone(),
+        );
+        let bud_party = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(crate::bud::party::wire::PARTY_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
             req_cfg,
         );
 
@@ -3197,6 +3228,7 @@ impl Node {
             witness,
             bud_symbols,
             bud_custody,
+            bud_party,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3428,6 +3460,8 @@ impl Node {
             witness_requests: HashMap::new(),
             bud_symbol_requests: HashMap::new(),
             bud_custody_requests: HashMap::new(),
+            bud_party_requests: HashMap::new(),
+            party: None,
             bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reorg_last_completed_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3607,6 +3641,34 @@ impl Node {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+
+    /// Keep party sessions as the validator `me`, in `kv`, with session
+    /// secrets under the store key of `data_root`. Set before
+    /// [`Self::get_client`], so the clients reach the service.
+    ///
+    /// # Errors
+    ///
+    /// A `[party]` section that does not parse, or a receive key that does
+    /// not derive.
+    pub fn enable_party(
+        &mut self,
+        kv: Box<dyn crate::bud::party::store::PartyKv + Send>,
+        me: crate::bud::registry::Address,
+        data_root: &[u8; 32],
+        config: &crate::network::party::PartyConfig,
+    ) -> Result<(), String> {
+        let service = crate::network::party::PartyService::new(
+            kv,
+            me,
+            data_root,
+            config,
+            self.chain.clone(),
+            self.command_tx.clone(),
+        )?
+        .with_metrics(self.metrics.clone());
+        self.party = Some(Arc::new(service));
+        Ok(())
     }
 
     /// Configures the sentry-node architecture policy (shielded validator or
@@ -3791,6 +3853,7 @@ impl Node {
             peer_id: self.peer_id,
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
+            party: self.party.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -4191,6 +4254,9 @@ impl Node {
 
     pub async fn run(&mut self) {
         info!("Node running...");
+        if let Some(party) = self.party.clone() {
+            tokio::spawn(party.run_delivery());
+        }
 
         // Load durable banned peers
         self.load_banned_peers_from_db();
@@ -5065,6 +5131,38 @@ impl Node {
                                     );
                                 }
                             }
+                            NodeCommand::PartyRequest {
+                                peer_id,
+                                request,
+                                response,
+                            } => {
+                                self.bud_party_requests
+                                    .retain(|_, pending| !pending.sender.is_closed());
+                                if self.peer_manager_lock().is_banned(&peer_id) {
+                                    let _ = response.send(Err(format!(
+                                        "refused a party request to banned peer {peer_id}"
+                                    )));
+                                } else if self.bud_party_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
+                                {
+                                    let _ = response.send(Err(String::from(
+                                        "party request limit reached",
+                                    )));
+                                } else {
+                                    let req_id = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_party
+                                        .send_request(&peer_id, request);
+                                    self.bud_party_requests.insert(
+                                        req_id,
+                                        PendingPartyRequest {
+                                            peer_id,
+                                            sender: response,
+                                        },
+                                    );
+                                }
+                            }
                             NodeCommand::BudPushCustody {
                                 peer_id,
                                 request,
@@ -5125,6 +5223,11 @@ impl Node {
                             );
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            // A party that comes back is tried at once, not
+                            // after its backoff.
+                            if let Some(party) = &self.party {
+                                party.peer_connected();
+                            }
                             let remote = endpoint.get_remote_address();
                             let subnet = subnet_bucket(remote);
                             // Sentry architecture firewall: a shielded validator
@@ -7968,6 +8071,74 @@ impl Node {
                                     {
                                         let _ = sender.send(Err(format!(
                                             "B.U.D. symbol request to {peer} failed: {error:?}"
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudParty(event)) => {
+                            match event {
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Request {
+                                            request, channel, ..
+                                        },
+                                    ..
+                                } => {
+                                    if self.peer_manager_lock().is_banned(&peer) {
+                                        continue;
+                                    }
+                                    // A node that keeps no party sessions
+                                    // stores no byte of one.
+                                    let reply = match self.party.clone() {
+                                        Some(party) => party.answer(peer, request).await,
+                                        None => crate::bud::party::wire::PartyResponse::Reject {
+                                            reason:
+                                                crate::bud::party::wire::RejectReason::UnknownSession,
+                                        },
+                                    };
+                                    let _ = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_party
+                                        .send_response(channel, reply);
+                                }
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Response {
+                                            request_id,
+                                            response,
+                                        },
+                                    ..
+                                } => {
+                                    let Some(PendingPartyRequest { peer_id, sender }) =
+                                        self.bud_party_requests.remove(&request_id)
+                                    else {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        continue;
+                                    };
+                                    if peer_id != peer {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        let _ = sender
+                                            .send(Err(String::from("party answer peer mismatch")));
+                                        continue;
+                                    }
+                                    let _ = sender.send(Ok(response));
+                                }
+                                request_response::Event::OutboundFailure {
+                                    peer,
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(PendingPartyRequest { sender, .. }) =
+                                        self.bud_party_requests.remove(&request_id)
+                                    {
+                                        let _ = sender.send(Err(format!(
+                                            "party request to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }

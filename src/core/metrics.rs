@@ -341,6 +341,9 @@ pub struct Metrics {
     /// by a high quantile against the window length, not by the age of the
     /// oldest audit.
     pub bud_audit_latency_seconds: Histogram,
+    /// Milliseconds from a party link's push to the other party's receipt:
+    /// what a call's mouth-to-ear delay adds on the network.
+    pub bud_party_latency_ms: Histogram,
     /// Live custody bytes per validator class (`class="full"` and
     /// `class="mobile"`).
     ///
@@ -927,6 +930,15 @@ impl Metrics {
             "budlum_bud_audit_latency_seconds",
             "Age of a currently open B.U.D. custody audit in seconds",
         ))?;
+        let bud_party_latency_ms = Histogram::with_opts(
+            HistogramOpts::new(
+                "budlum_bud_party_latency_ms",
+                "Milliseconds from a party link's push to the other party's receipt",
+            )
+            .buckets(vec![
+                5.0, 10.0, 25.0, 50.0, 100.0, 150.0, 250.0, 400.0, 1_000.0, 5_000.0,
+            ]),
+        )?;
         let bud_custody_bytes = IntGaugeVec::new(
             prometheus::Opts::new(
                 "budlum_bud_custody_bytes",
@@ -1082,6 +1094,7 @@ impl Metrics {
         registry.register(Box::new(bud_segments_at_risk.clone()))?;
         registry.register(Box::new(bud_repair_backlog.clone()))?;
         registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
+        registry.register(Box::new(bud_party_latency_ms.clone()))?;
         registry.register(Box::new(bud_custody_bytes.clone()))?;
         registry.register(Box::new(bud_duty_acks_total.clone()))?;
         registry.register(Box::new(bud_duty_proofs_total.clone()))?;
@@ -1240,6 +1253,7 @@ impl Metrics {
             bud_repair_symbols_pushed_total,
             bud_repair_undecodable_total,
             bud_audit_latency_seconds,
+            bud_party_latency_ms,
             bud_custody_bytes,
         })
     }

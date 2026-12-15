@@ -379,6 +379,75 @@ impl request_response::Codec for BudCustodyCodec {
     }
 }
 
+/// `/budlum/bud/party/1`: party requests and answers in their canonical
+/// encoding, each bounded before it is read.
+#[derive(Debug, Clone, Default)]
+pub struct BudPartyCodec;
+
+fn party_wire(e: crate::bud::party::PartyError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+impl request_response::Codec for BudPartyCodec {
+    type Protocol = StreamProtocol;
+    type Request = crate::bud::party::wire::PartyRequest;
+    type Response = crate::bud::party::wire::PartyResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_REQUEST_BYTES).await?;
+        crate::bud::party::wire::PartyRequest::decode(&bytes).map_err(party_wire)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_RESPONSE_BYTES).await?;
+        crate::bud::party::wire::PartyResponse::decode(&bytes).map_err(party_wire)
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&req.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        resp: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&resp.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures::io::Cursor;

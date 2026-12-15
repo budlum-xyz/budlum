@@ -280,7 +280,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --bin bud 2>&1 | tee /tmp/bud-tests.log
-          for name in a_published_site_manifest_executes_in_consensus_and_its_proof_verifies publish_site_delivers_every_share_before_it_returns a_second_publish_uploads_only_changed_files offline_play_checks_the_expected_commitment a_derivative_plays_back_to_its_content_through_its_base a_self_contained_directory_plays_without_the_network the_cli_text_form_is_the_canonical_text_byte_for_byte text_imports_back_to_the_content_it_came_from text_and_frames_convert_both_ways_without_the_chain the_text_of_a_fully_referenced_content_fits_in_one_kibibyte a_map_text_imports_to_the_whole_content; do
+          for name in a_published_site_manifest_executes_in_consensus_and_its_proof_verifies publish_site_delivers_every_share_before_it_returns a_second_publish_uploads_only_changed_files offline_play_checks_the_expected_commitment a_derivative_plays_back_to_its_content_through_its_base a_self_contained_directory_plays_without_the_network the_cli_text_form_is_the_canonical_text_byte_for_byte text_imports_back_to_the_content_it_came_from text_and_frames_convert_both_ways_without_the_chain the_text_of_a_fully_referenced_content_fits_in_one_kibibyte a_map_text_imports_to_the_whole_content call_records_round_trip_and_an_oversized_one_is_refused; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-tests.log || {
               echo "::error::CLI regression $name did not pass"
               exit 1

@@ -1284,6 +1284,7 @@ async fn async_main() {
             config.backup_retention_count,
         )
     });
+    let party_kv = storage_instance.clone();
     let storage = Some(storage_instance);
 
     if config.network == budlum_core::core::chain_config::Network::Mainnet
@@ -1632,6 +1633,11 @@ async fn async_main() {
             .mdns_enabled
             .unwrap_or(network.security_config().mdns_enabled);
 
+    // The party store keeps session secrets under a key only this node's
+    // identity derives.
+    let party_root = budlum_core::core::hash::calculate_hash_bytes(
+        &identity_key.to_protobuf_encoding().unwrap_or_default(),
+    );
     let mut node = Node::with_key(
         chain.clone(),
         identity_key,
@@ -1768,6 +1774,26 @@ async fn async_main() {
             eprintln!("Error: could not dial {addr}: {e}");
             std::process::exit(1);
         }
+    }
+    // Party custody: a validator keeps the sessions it is a party to, in
+    // its own database, and no byte of anyone else's.
+    if let Err(e) = config.party.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    if let Some(me) = chain.get_validator_address().await {
+        if let Err(e) = node.enable_party(
+            Box::new(party_kv),
+            *me.as_bytes(),
+            &party_root,
+            &config.party,
+        ) {
+            eprintln!("Error: could not keep party sessions: {e}");
+            std::process::exit(1);
+        }
+    } else {
+        drop(party_kv);
+        tracing::info!("party custody is off: this node runs as no validator");
     }
     let client = node.get_client();
     let peer_id = node.peer_id.to_string();

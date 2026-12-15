@@ -713,6 +713,30 @@ fn pollen_guard_ids(resolved: &crate::bns::types::BnsResolved) -> Vec<crate::bud
     ids
 }
 
+fn party_err(e: String) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32000, e, None::<()>)
+}
+
+fn party_bytes(s: &str, field: &str) -> Result<Vec<u8>, ErrorObjectOwned> {
+    hex::decode(s.trim_start_matches("0x"))
+        .map_err(|_| ErrorObjectOwned::owned(-32602, format!("{field} is not hex"), None::<()>))
+}
+
+fn party_hex32(s: &str, field: &str) -> Result<[u8; 32], ErrorObjectOwned> {
+    party_bytes(s, field)?.try_into().map_err(|_| {
+        ErrorObjectOwned::owned(-32602, format!("{field} is not 32 bytes"), None::<()>)
+    })
+}
+
+fn party_message_json(m: &crate::network::party::PartyMessage) -> serde_json::Value {
+    serde_json::json!({
+        "sender": format!("0x{}", hex::encode(m.sender)),
+        "first_seq": m.first_seq,
+        "last_seq": m.last_seq,
+        "content_hex": hex::encode(&m.content),
+    })
+}
+
 pub struct RpcServer {
     chain: ChainHandle,
     node: NodeClient,
@@ -1372,6 +1396,16 @@ impl RpcServer {
         }
 
         Ok(())
+    }
+
+    fn party_service(&self) -> Result<Arc<crate::network::party::PartyService>, ErrorObjectOwned> {
+        self.node.party().ok_or_else(|| {
+            ErrorObjectOwned::owned(
+                -32000,
+                "this node keeps no party sessions: it runs as no validator",
+                None::<()>,
+            )
+        })
     }
 
     fn require_operator(&self, method: &str) -> Result<(), ErrorObjectOwned> {
@@ -5046,6 +5080,141 @@ impl BudlumApiServer for RpcServer {
         serde_json::to_value(status).map_err(|e| {
             ErrorObjectOwned::owned(-32000, format!("serialize status: {e}"), None::<()>)
         })
+    }
+
+    async fn party_open(
+        &self,
+        with: Vec<String>,
+        kind: Option<String>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyOpen")?;
+        let party = self.party_service()?;
+        let with = with
+            .iter()
+            .map(|a| party_hex32(a, "with"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kind = match kind.as_deref() {
+            None | Some("message") => crate::bud::party::session::PartyKind::Message,
+            Some("call") => crate::bud::party::session::PartyKind::Call,
+            Some(other) => {
+                return Err(ErrorObjectOwned::owned(
+                    -32602,
+                    format!("kind `{other}` is not `message` or `call`"),
+                    None::<()>,
+                ))
+            }
+        };
+        let id = party.open(&with, kind).await.map_err(party_err)?;
+        Ok(serde_json::json!({ "session": format!("0x{}", hex::encode(id)) }))
+    }
+
+    async fn party_send(
+        &self,
+        session: String,
+        content_hex: String,
+        more: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partySend")?;
+        let party = self.party_service()?;
+        let id = party_hex32(&session, "session")?;
+        let content = party_bytes(&content_hex, "content_hex")?;
+        let (first, last) = party
+            .send_part(&id, &content, !more.unwrap_or(false))
+            .await
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "first_seq": first, "last_seq": last }))
+    }
+
+    async fn party_next(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyNext")?;
+        let party = self.party_service()?;
+        let id = party_hex32(&session, "session")?;
+        Ok(party
+            .next(&id)
+            .map_err(party_err)?
+            .map_or(serde_json::Value::Null, |m| party_message_json(&m)))
+    }
+
+    async fn party_status(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyStatus")?;
+        let party = self.party_service()?;
+        party
+            .status(&party_hex32(&session, "session")?)
+            .map_err(party_err)
+    }
+
+    async fn party_close(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyClose")?;
+        let party = self.party_service()?;
+        party
+            .close(&party_hex32(&session, "session")?)
+            .await
+            .map_err(party_err)
+    }
+
+    async fn party_list(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyList")?;
+        Ok(self.party_service()?.list())
+    }
+
+    async fn party_delete(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyDelete")?;
+        let party = self.party_service()?;
+        party
+            .delete(&party_hex32(&session, "session")?)
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "deleted": session }))
+    }
+
+    async fn party_export(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyExport")?;
+        let party = self.party_service()?;
+        let archive = party
+            .export(&party_hex32(&session, "session")?)
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "archive_hex": hex::encode(archive) }))
+    }
+
+    async fn party_refill(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyRefill")?;
+        let party = self.party_service()?;
+        let taken = party
+            .refill(&party_hex32(&session, "session")?)
+            .await
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "taken": taken }))
+    }
+
+    async fn party_call_push(
+        &self,
+        session: String,
+        segment_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyCallPush")?;
+        let party = self.party_service()?;
+        let id = party_hex32(&session, "session")?;
+        let segment = party_bytes(&segment_hex, "segment_hex")?;
+        let seq = party.push_segment(&id, &segment).await.map_err(party_err)?;
+        Ok(serde_json::json!({ "seq": seq }))
+    }
+
+    async fn party_call_next(
+        &self,
+        session: String,
+        max: Option<u32>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_partyCallNext")?;
+        let party = self.party_service()?;
+        let id = party_hex32(&session, "session")?;
+        let segments = party
+            .next_segments(
+                &id,
+                max.unwrap_or(crate::network::party::DEFAULT_CALL_BATCH),
+            )
+            .map_err(party_err)?;
+        Ok(serde_json::json!({
+            "segments": segments.iter().map(party_message_json).collect::<Vec<_>>(),
+        }))
     }
 
     // === B.U.D. Storage RPC implementations ====================

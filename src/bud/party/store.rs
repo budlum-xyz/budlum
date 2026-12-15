@@ -46,6 +46,21 @@ pub trait PartyKv {
     fn keys(&self, prefix: &[u8]) -> Vec<Vec<u8>>;
 }
 
+impl<T: PartyKv + ?Sized> PartyKv for Box<T> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        (**self).get(key)
+    }
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), PartyError> {
+        (**self).put(key, value)
+    }
+    fn delete(&mut self, key: &[u8]) -> Result<(), PartyError> {
+        (**self).delete(key)
+    }
+    fn keys(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        (**self).keys(prefix)
+    }
+}
+
 /// An in-memory key-value space: tests and a phone core before it has a
 /// database.
 #[derive(Debug, Default, Clone)]
@@ -531,6 +546,16 @@ impl<K: PartyKv> PartyStore<K> {
         self.kv.delete(&key(&[b"d", to, id, &seq.to_be_bytes()]))
     }
 
+    /// Queue link `seq` of this node's chain in `id` for `to` again: `to`
+    /// lost it.
+    ///
+    /// # Errors
+    ///
+    /// A write that fails.
+    pub fn requeue(&mut self, to: &Address, id: &[u8; 32], seq: u64) -> Result<(), PartyError> {
+        self.kv.put(&key(&[b"d", to, id, &seq.to_be_bytes()]), &[])
+    }
+
     /// Close session `id` against another party's heads: `Closed` when they
     /// are this node's, `Mismatch` otherwise. Returns this node's heads.
     ///
@@ -568,6 +593,8 @@ impl<K: PartyKv> PartyStore<K> {
         self.forget_links(id)?;
         for p in &session.parties {
             self.kv.delete(&key(&[b"h", id, p]))?;
+            self.kv.delete(&key(&[b"k", id, p]))?;
+            self.kv.delete(&key(&[b"r", id, p]))?;
             for (sid, seq) in self.pending(p) {
                 if sid == *id {
                     self.delivered(p, id, seq)?;
@@ -575,6 +602,70 @@ impl<K: PartyKv> PartyStore<K> {
             }
         }
         self.kv.delete(&key(&[b"s", id]))
+    }
+
+    /// Queue the hello and the key of session `id` for `to`: the opener's
+    /// work until `to` has taken both.
+    ///
+    /// # Errors
+    ///
+    /// A write that fails.
+    pub fn queue_hello(&mut self, id: &[u8; 32], to: &Address) -> Result<(), PartyError> {
+        self.kv.put(&key(&[b"k", id, to]), &[])
+    }
+
+    /// The hellos still to be taken: session and party, in order.
+    #[must_use]
+    pub fn hellos(&self) -> Vec<([u8; 32], Address)> {
+        self.kv
+            .keys(&key(&[b"k"]))
+            .iter()
+            .filter_map(|k| {
+                let rest = k.get(PARTY_PREFIX.len() + 1..)?;
+                Some((
+                    rest.get(..32)?.try_into().ok()?,
+                    rest.get(32..64)?.try_into().ok()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether `to` has still to take the hello of session `id`.
+    #[must_use]
+    pub fn hello_pending(&self, id: &[u8; 32], to: &Address) -> bool {
+        self.kv.get(&key(&[b"k", id, to])).is_some()
+    }
+
+    /// `to` took the hello and the key of session `id`.
+    ///
+    /// # Errors
+    ///
+    /// A write that fails.
+    pub fn hello_done(&mut self, id: &[u8; 32], to: &Address) -> Result<(), PartyError> {
+        self.kv.delete(&key(&[b"k", id, to]))
+    }
+
+    /// The first link of `sender`'s chain in `id` this node has not read.
+    #[must_use]
+    pub fn cursor(&self, id: &[u8; 32], sender: &Address) -> u64 {
+        self.kv
+            .get(&key(&[b"r", id, sender]))
+            .and_then(|v| v.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    /// Move the read cursor of `sender`'s chain in `id` to `seq`.
+    ///
+    /// # Errors
+    ///
+    /// A write that fails.
+    pub fn set_cursor(
+        &mut self,
+        id: &[u8; 32],
+        sender: &Address,
+        seq: u64,
+    ) -> Result<(), PartyError> {
+        self.kv.put(&key(&[b"r", id, sender]), &seq.to_le_bytes())
     }
 
     /// Whether this node holds any byte of session `id`.
