@@ -2329,9 +2329,7 @@ fn run_validator_init(
     }
     let peer_key = identity_file
         .map(|path| {
-            let path = path
-                .to_str()
-                .ok_or("the identity file path is not UTF-8")?;
+            let path = path.to_str().ok_or("the identity file path is not UTF-8")?;
             let keypair = budlum_core::network::node::load_or_generate_identity_key(Some(path));
             budlum_core::network::bud_protocol::identity_peer_key(&keypair)
                 .ok_or_else(|| format!("{path} holds no Ed25519 node identity"))

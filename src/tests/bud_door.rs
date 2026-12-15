@@ -968,7 +968,7 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     assert!(!state.bud.is_burning(&base_nft));
     // Under rebasing, the last reference of a base with a live dependent
     // retires it: the base stays, the NFT is `Burning`, and it burns once.
-    let mut rebase = state.bud.params().clone();
+    let mut rebase = *state.bud.params();
     rebase.reference.retire_mode = crate::bud::params::RetireMode::Rebase;
     state.bud.set_params(rebase);
     apply(
