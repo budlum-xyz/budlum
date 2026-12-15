@@ -280,3 +280,9 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "bud_party_wire_decode"
+path = "fuzz_targets/bud_party_wire_decode.rs"
+test = false
+doc = false
+bench = false

@@ -65,6 +65,7 @@ pub mod live_broadcast;
 pub mod maintenance;
 pub mod meter;
 pub mod params;
+pub mod party;
 pub mod pipeline;
 pub mod placement;
 pub mod private_dedup;

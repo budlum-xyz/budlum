@@ -581,6 +581,48 @@ pub fn seal_object(
     })
 }
 
+/// [`seal_object`] with the raw codec inside and no codec choice: for
+/// content already coded (a live call's media), where a choice only adds
+/// latency. It opens with [`open_sealed_object`] like any sealed object.
+///
+/// # Errors
+///
+/// As [`seal_object`].
+pub fn seal_object_raw(
+    content: &[u8],
+    content_key: &ContentKey,
+    object_salt: [u8; SEAL_SALT_LEN],
+) -> Result<Object, SealBudError> {
+    let keys = object_keys(content_key, &object_salt);
+    let cid = ContentId::sealed(&keys.id_key, content);
+    let raw = bud_codec::Selected {
+        codec: CODEC_RAW,
+        payload: content.to_vec(),
+    };
+    let mut inner = encode_inner_padme_selected(&raw, &cid)?;
+    let sealed = encrypt_chunks(&keys, &sealed_aad(&cid.digest), &inner);
+    inner.zeroize();
+    let ciphertext = sealed?;
+    let mut payload = Vec::with_capacity(SEAL_SALT_LEN.saturating_add(ciphertext.len()));
+    payload.extend_from_slice(&object_salt);
+    payload.extend_from_slice(&ciphertext);
+    Ok(Object {
+        header: Header {
+            flags: Flags::from_byte(Flags::SEALED)?,
+            profile: Profile::P0.id,
+            codec: CODEC_RAW,
+            dictionary: 0,
+            base: None,
+            content_len: 0,
+            content_digest: cid.digest,
+            payload_len: payload.len() as u64,
+            prev_object: None,
+            context_manifest: None,
+        },
+        payload,
+    })
+}
+
 fn sealed_salt(object: &Object) -> Result<[u8; SEAL_SALT_LEN], SealBudError> {
     let mut salt = [0u8; SEAL_SALT_LEN];
     salt.copy_from_slice(
@@ -747,7 +789,13 @@ pub fn sealed_owner_commitment(owner_public_key: &[u8], salt: &[u8; SEAL_SALT_LE
 }
 
 fn encode_inner_padme(content: &[u8], cid: &ContentId) -> Result<Vec<u8>, SealBudError> {
-    let selected = bud_codec::select(content);
+    encode_inner_padme_selected(&bud_codec::select(content), cid)
+}
+
+fn encode_inner_padme_selected(
+    selected: &bud_codec::Selected,
+    cid: &ContentId,
+) -> Result<Vec<u8>, SealBudError> {
     let mut inner = Vec::with_capacity(selected.payload.len().saturating_add(32));
     varint::write(&mut inner, cid.len);
     varint::write(&mut inner, u64::from(selected.codec));
