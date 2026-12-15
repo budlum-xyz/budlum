@@ -147,7 +147,7 @@ impl CompositeShape {
     ///
     /// [`CompositeError::TooLong`] for no content, a zero span or more
     /// parts than three levels hold.
-    pub fn of(content_len: u64, span: u64) -> Result<Self, CompositeError> {
+    pub const fn of(content_len: u64, span: u64) -> Result<Self, CompositeError> {
         if content_len == 0 || span == 0 {
             return Err(CompositeError::TooLong);
         }

@@ -105,7 +105,7 @@ impl DutyWorker {
 
     /// Record that the transaction of the last [`DutyStep::Send`] entered
     /// the pool at `nonce`.
-    pub fn sent(&mut self, nonce: u64, height: u64) {
+    pub const fn sent(&mut self, nonce: u64, height: u64) {
         self.pending = Some(PendingDuty {
             nonce,
             sent_height: height,

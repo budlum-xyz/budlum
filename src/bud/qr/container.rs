@@ -324,7 +324,7 @@ impl<R: Read> FrameStreamReader<R> {
 
 /// The pictures `frames` frames take under `layout`.
 #[must_use]
-pub fn pictures_for(frames: u64, layout: &OpticalLayout) -> u64 {
+pub const fn pictures_for(frames: u64, layout: &OpticalLayout) -> u64 {
     frames.div_ceil(layout.symbols() as u64)
 }
 

@@ -300,7 +300,7 @@ impl Custody {
     ///
     /// Bytes of the fixed part and the bitmap: what a healthy object costs.
     #[must_use]
-    pub fn base_bytes(&self) -> usize {
+    pub const fn base_bytes(&self) -> usize {
         // due epoch, placement (epoch, seed, directory), bitmap.
         8 + 8 + 32 + 32 + self.acks.len()
     }
@@ -334,7 +334,7 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    fn seg(&self) -> Option<Segmentation> {
+    const fn seg(&self) -> Option<Segmentation> {
         Segmentation::new(self.record.object_len, &self.record.profile)
     }
 
@@ -581,25 +581,22 @@ impl View<'_> {
         if u64::from(proof.esi - first) != proof.position {
             return false;
         }
-        let root = match space_root {
-            Some(root) => {
-                if root != proof.segment_root || !proof.segment_path.is_empty() {
-                    return false;
-                }
-                root
+        let root = if let Some(root) = space_root {
+            if root != proof.segment_root || !proof.segment_path.is_empty() {
+                return false;
             }
-            None => {
-                if !verify_segment_root(
-                    &self.record.segments_root,
-                    self.segments(),
-                    proof.segment,
-                    &proof.segment_root,
-                    &proof.segment_path,
-                ) {
-                    return false;
-                }
-                proof.segment_root
+            root
+        } else {
+            if !verify_segment_root(
+                &self.record.segments_root,
+                self.segments(),
+                proof.segment,
+                &proof.segment_root,
+                &proof.segment_path,
+            ) {
+                return false;
             }
+            proof.segment_root
         };
         let ctx = ProofContext {
             symbol_root: root,

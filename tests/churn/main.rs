@@ -113,7 +113,7 @@ impl ChurnSimulator {
         u32::try_from(x >> 32).unwrap_or(0)
     }
 
-    fn current_epoch(&self) -> u64 {
+    const fn current_epoch(&self) -> u64 {
         if self.cfg.epoch_blocks == 0 {
             return 0;
         }

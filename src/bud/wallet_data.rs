@@ -519,7 +519,7 @@ pub struct CatalogView {
 impl Catalog {
     /// An empty catalog.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             version: CATALOG_VERSION,
             logs: BTreeMap::new(),

@@ -290,7 +290,7 @@ impl AppIsolationPolicy {
             o.len() > MAX_ORIGIN_LEN
                 || o.is_empty()
                 || o.chars().any(|c| c.is_whitespace() || c.is_control())
-                || o.chars().any(|c| c.is_uppercase())
+                || o.chars().any(char::is_uppercase)
         }) {
             return Err(BundleError::Policy(
                 "origin is not lowercase without spaces",

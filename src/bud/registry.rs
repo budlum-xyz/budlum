@@ -144,14 +144,14 @@ fn object_record_digest(
     hash_fields_bytes(&fields)
 }
 
-fn class_name(class: Class) -> &'static str {
+const fn class_name(class: Class) -> &'static str {
     match class {
         Class::Full => "Full",
         Class::Mobile => "Mobile",
     }
 }
 
-fn health_name(health: ShareHealth) -> &'static str {
+const fn health_name(health: ShareHealth) -> &'static str {
     match health {
         ShareHealth::Pending => "pending",
         ShareHealth::Healthy => "healthy",
@@ -226,7 +226,7 @@ fn renewal_json(r: &Renewal) -> serde_json::Value {
     })
 }
 
-fn class_tag(class: Class) -> u8 {
+const fn class_tag(class: Class) -> u8 {
     match class {
         Class::Full => 0,
         Class::Mobile => 1,
@@ -265,7 +265,7 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
     for (h, flag) in &c.flags {
         match flag {
             HolderFlag::Suspect { since, misses } => {
-                fold(&[b"suspect", h, &since.to_le_bytes(), &misses.to_le_bytes()])
+                fold(&[b"suspect", h, &since.to_le_bytes(), &misses.to_le_bytes()]);
             }
             HolderFlag::Lost { since } => fold(&[b"lost", h, &since.to_le_bytes()]),
             HolderFlag::Gone { since } => fold(&[b"gone", h, &since.to_le_bytes()]),
@@ -2253,7 +2253,7 @@ impl BudRegistry {
     }
 
     /// Install the chain's B.U.D. parameters (genesis, or a passed proposal).
-    pub fn set_params(&mut self, params: BudParams) {
+    pub const fn set_params(&mut self, params: BudParams) {
         self.params = params;
     }
 
@@ -3876,7 +3876,7 @@ impl BudRegistry {
 
     /// The Polen sale book.
     #[must_use]
-    pub fn sales(&self) -> &SaleBook {
+    pub const fn sales(&self) -> &SaleBook {
         &self.sales
     }
 

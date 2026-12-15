@@ -359,7 +359,7 @@ impl SeatHandoverTracker {
 
     /// Convenience: strict BFT finality seat quorum (`floor(2 * S / 3) + 1`).
     #[must_use]
-    pub fn quorum_threshold(&self) -> usize {
+    pub const fn quorum_threshold(&self) -> usize {
         let s = self.active_seats.len();
         if s == 0 {
             return 0;
@@ -490,7 +490,7 @@ impl RecoveryTracker {
     }
 
     /// Observe a block using the running chain's checkpoint interval.
-    pub fn observe_block_at_interval(
+    pub const fn observe_block_at_interval(
         &mut self,
         head_height: u64,
         current_epoch: u64,
@@ -597,7 +597,7 @@ impl RecoveryTracker {
         }
     }
 
-    fn clear(&mut self) {
+    const fn clear(&mut self) {
         self.stalled = false;
         self.entered_height = None;
         self.entered_epoch = None;

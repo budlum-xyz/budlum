@@ -282,7 +282,7 @@ impl AggregationVolume {
 
     /// Free bytes before the capacity.
     #[must_use]
-    pub fn free(&self) -> u64 {
+    pub const fn free(&self) -> u64 {
         self.capacity.saturating_sub(self.len())
     }
 

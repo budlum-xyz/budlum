@@ -187,7 +187,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], PartyError> {
+    const fn take(&mut self, n: usize) -> Result<&'a [u8], PartyError> {
         if self.input.len() < n {
             return Err(PartyError::Wire("truncated"));
         }
@@ -246,7 +246,7 @@ impl<'a> Reader<'a> {
             })
             .collect()
     }
-    fn end(&self) -> Result<(), PartyError> {
+    const fn end(&self) -> Result<(), PartyError> {
         if self.input.is_empty() {
             Ok(())
         } else {
@@ -264,7 +264,7 @@ const fn decline_byte(r: DeclineReason) -> u8 {
     }
 }
 
-fn decline_of(b: u8) -> Result<DeclineReason, PartyError> {
+const fn decline_of(b: u8) -> Result<DeclineReason, PartyError> {
     Ok(match b {
         0 => DeclineReason::BadSession,
         1 => DeclineReason::NotParty,
@@ -284,7 +284,7 @@ const fn reject_byte(r: RejectReason) -> u8 {
     }
 }
 
-fn reject_of(b: u8) -> Result<RejectReason, PartyError> {
+const fn reject_of(b: u8) -> Result<RejectReason, PartyError> {
     Ok(match b {
         0 => RejectReason::UnknownSession,
         1 => RejectReason::NotParty,

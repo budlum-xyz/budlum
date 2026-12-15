@@ -108,7 +108,7 @@ pub fn party_record_key(
     hash_fields_bytes(&[PARTY_RECORD_TAG, session_id, &joined, &heads_bytes(heads)])
 }
 
-fn party_err(why: &'static str) -> RegistryError {
+const fn party_err(why: &'static str) -> RegistryError {
     RegistryError::Party(why)
 }
 

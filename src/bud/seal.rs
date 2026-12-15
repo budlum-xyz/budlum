@@ -384,7 +384,7 @@ fn chunk_span(body_len: usize, index: usize) -> Option<(std::ops::Range<usize>, 
 
 /// The number of chunks in a sealed payload of `payload_len` bytes.
 #[must_use]
-fn sealed_chunk_count(payload_len: usize) -> usize {
+const fn sealed_chunk_count(payload_len: usize) -> usize {
     payload_len
         .saturating_sub(SEAL_SALT_LEN)
         .div_ceil(SEAL_CHUNK_LEN + SEAL_AUTH_TAG_LEN)

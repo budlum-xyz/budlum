@@ -220,19 +220,19 @@ fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
 
-fn default_cache_bytes() -> usize {
+const fn default_cache_bytes() -> usize {
     10_000_000_000
 }
 
-fn default_rate() -> u32 {
+const fn default_rate() -> u32 {
     120
 }
 
-fn default_resolve_ttl() -> u64 {
+const fn default_resolve_ttl() -> u64 {
     10
 }
 
-fn default_fill_rate() -> u32 {
+const fn default_fill_rate() -> u32 {
     30
 }
 
@@ -649,7 +649,7 @@ struct FollowedCheckpoints {
 }
 
 impl FollowedCheckpoints {
-    fn new(path: PathBuf) -> Self {
+    const fn new(path: PathBuf) -> Self {
         Self {
             path,
             seen: std::sync::Mutex::new((None, RootTable::new())),
@@ -830,7 +830,7 @@ impl BudRpcSource {
 
     /// Time-to-live after which stale cached objects may be reclaimed when the
     /// on-disk verified cache hits `cache_max_bytes`.
-    const DISK_CACHE_ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const DISK_CACHE_ENTRY_TTL: std::time::Duration = std::time::Duration::from_hours(24);
 
     fn is_tmp_cache_entry(path: &std::path::Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()) == Some("tmp")
@@ -1869,7 +1869,7 @@ fn answer_bud_path(
     let tag = content_etag(commitment);
     let gzip = accepts_gzip(header(hyper::header::ACCEPT_ENCODING).as_deref());
     let held = header(hyper::header::IF_NONE_MATCH);
-    let held_tag = [tag.clone(), gzip_etag(commitment)]
+    let held_tag = [tag, gzip_etag(commitment)]
         .into_iter()
         .find(|t| not_modified(held.as_deref(), t));
     if let Some(tag) = held_tag {
@@ -2229,7 +2229,7 @@ async fn main() -> Result<(), String> {
     );
     let counted = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut tick = tokio::time::interval(std::time::Duration::from_mins(1));
         loop {
             tick.tick().await;
             counted.counters.log();
@@ -3546,8 +3546,7 @@ mod tests {
 
         // Age the first entry beyond DISK_CACHE_ENTRY_TTL (25h); a subsequent
         // 40-byte entry must reclaim the stale entry instead of freezing cache.
-        let expired_mtime =
-            std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        let expired_mtime = std::time::SystemTime::now() - std::time::Duration::from_hours(25);
         std::fs::File::options()
             .write(true)
             .open(&first_path)

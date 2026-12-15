@@ -15,9 +15,9 @@ async fn send(chain: &ChainHandle, client: &NodeClient, push: &Push) -> Result<u
     let bytes = chain
         .validator_peer_id(push.holder)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(std::string::ToString::to_string)?
         .ok_or_else(|| format!("holder {} names no peer", hex::encode(push.holder)))?;
-    let peer = ed25519_key_to_peer_id(&bytes).map_err(|e| e.to_string())?;
+    let peer = ed25519_key_to_peer_id(&bytes)?;
     if peer == client.peer_id {
         return chain
             .bud_store_verified_symbols(
@@ -28,7 +28,7 @@ async fn send(chain: &ChainHandle, client: &NodeClient, push: &Push) -> Result<u
                 true,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(std::string::ToString::to_string)?;
     }
     client
         .bud_push_custody(

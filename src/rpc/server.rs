@@ -202,7 +202,7 @@ impl RpcSecurityLayer {
         }
     }
 
-    fn for_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
+    const fn for_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
         self.remote_addr = Some(remote_addr);
         self
     }
@@ -359,7 +359,7 @@ const MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 16;
 /// suffixes within one standard allocation share a single quota. The faucet
 /// and the indexer key their per-client limits on the same value.
 #[must_use]
-pub fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
+pub const fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -471,7 +471,7 @@ impl<IO> WsFrameGateStream<IO> {
         }
     }
 
-    fn expected_header_len(&self) -> usize {
+    const fn expected_header_len(&self) -> usize {
         if self.hdr_len < 2 {
             return 2;
         }
@@ -542,7 +542,7 @@ impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WsFrameGateStrea
         // At a frame boundary: pace and cap frame admission BEFORE delivering
         // the frame header to soketto/jsonrpsee.
         let now = Instant::now();
-        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let cutoff = now.checked_sub(Duration::from_mins(1)).unwrap_or(now);
         while this.window.front().is_some_and(|t| *t < cutoff) {
             this.window.pop_front();
         }
@@ -2370,7 +2370,7 @@ fn is_per_ip_rate_limited(
     };
 
     let now = Instant::now();
-    let cutoff = now - Duration::from_secs(60);
+    let cutoff = now - Duration::from_mins(1);
     let mut rates = match per_ip_rates.lock() {
         Ok(rates) => rates,
         Err(_) => return false,
@@ -4997,7 +4997,7 @@ impl BudlumApiServer for RpcServer {
         let chain_id = self.chain.get_chain_id().await;
         let height = self.chain.get_height().await;
         let validator_set_hash = self.chain.get_validator_set_hash().await;
-        let sync_state = if self.node.is_syncing() { 1u64 } else { 0u64 };
+        let sync_state = u64::from(self.node.is_syncing());
         let peer_count = self
             .node
             .peer_count

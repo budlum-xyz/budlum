@@ -212,19 +212,16 @@ fn for_each_chunk(
         }
         let mut data = buf.get(..n).unwrap_or_default();
         while !data.is_empty() {
-            match cutter.next_cut(data) {
-                Some(cut) => {
-                    let (head, rest) = data.split_at(cut);
-                    chunk.extend_from_slice(head);
-                    visit(at, &chunk)?;
-                    at += chunk.len() as u64;
-                    chunk.clear();
-                    data = rest;
-                }
-                None => {
-                    chunk.extend_from_slice(data);
-                    data = &[];
-                }
+            if let Some(cut) = cutter.next_cut(data) {
+                let (head, rest) = data.split_at(cut);
+                chunk.extend_from_slice(head);
+                visit(at, &chunk)?;
+                at += chunk.len() as u64;
+                chunk.clear();
+                data = rest;
+            } else {
+                chunk.extend_from_slice(data);
+                data = &[];
             }
         }
     }

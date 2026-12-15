@@ -1199,7 +1199,7 @@ impl Transaction {
     #[must_use]
     pub fn new_vote(from: Address, proposal_id: u64, vote_for: bool, nonce: u64) -> Self {
         let mut data = Vec::new();
-        data.push(if vote_for { 1 } else { 0 });
+        data.push(u8::from(vote_for));
         data.extend_from_slice(&proposal_id.to_le_bytes());
 
         Self::new_with_chain_id(
@@ -3480,7 +3480,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 }
                 None => put_u8(out, 0),
             }
-            put_u8(out, if payment.require_proof { 1 } else { 0 });
+            put_u8(out, u8::from(payment.require_proof));
             put_u64(out, payment.submitted_at_block);
             put_u64(out, payment.expiry_block);
         }

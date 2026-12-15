@@ -1006,7 +1006,12 @@ struct ContentSink {
 const MAX_SINGLE_STREAM_PAYLOAD: u64 = bud_codec::MAX_BLOCK_BYTES * 2;
 
 impl ContentSink {
-    fn new(codec: CodecId, content_len: u64, payload_len: u64, hasher: ContentHasher) -> Self {
+    const fn new(
+        codec: CodecId,
+        content_len: u64,
+        payload_len: u64,
+        hasher: ContentHasher,
+    ) -> Self {
         Self {
             codec,
             content_len,
@@ -1229,7 +1234,7 @@ struct ObjectParser<'k> {
 const MAX_HEADER_BYTES: usize = 4096;
 
 impl<'k> ObjectParser<'k> {
-    fn new(record: &ObjectRecord, key: Option<&'k ContentKey>) -> Self {
+    const fn new(record: &ObjectRecord, key: Option<&'k ContentKey>) -> Self {
         Self {
             record_id: record.content_id,
             object_len: record.object_len,

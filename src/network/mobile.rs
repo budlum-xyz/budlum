@@ -412,7 +412,7 @@ impl ChallengePolicy {
     /// consistent with `validate`, which refuses a policy that disagrees
     /// with the battery mode.
     #[must_use]
-    pub fn default_policy() -> Self {
+    pub const fn default_policy() -> Self {
         Self::from_power_mode(BatteryStatus::full().power_mode())
     }
 }

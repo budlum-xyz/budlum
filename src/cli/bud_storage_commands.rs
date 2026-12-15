@@ -52,7 +52,7 @@ impl std::error::Error for CliBudError {}
 /// # Errors
 ///
 /// Returns [`CliBudError`] if `signing_chain_id == 0` or the fee is zero.
-pub fn resolve_cli_fee_default(
+pub const fn resolve_cli_fee_default(
     signing_chain_id: u64,
     explicit_fee: Option<u64>,
     network_base_fee: Option<u64>,

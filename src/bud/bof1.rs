@@ -549,7 +549,7 @@ impl Object {
     /// # Errors
     ///
     /// [`Bof1Error::Inconsistent`] naming the first field that disagrees.
-    fn check_consistent(&self) -> Result<(), Bof1Error> {
+    const fn check_consistent(&self) -> Result<(), Bof1Error> {
         let h = &self.header;
         if h.flags.has(Flags::HAS_BASE) != h.base.is_some() {
             return Err(Bof1Error::Inconsistent("base"));
@@ -648,7 +648,7 @@ impl Object {
             return Err(Bof1Error::ContentMismatch);
         }
         if h.codec == CODEC_RAW {
-            return self.raw_public_content().map(|bytes| bytes.to_vec());
+            return self.raw_public_content().map(<[u8]>::to_vec);
         }
         if h.codec == bud_codec::REFERENCE_MAP {
             return Err(Bof1Error::NeedsBases);

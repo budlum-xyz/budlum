@@ -315,7 +315,7 @@ impl Blockchain {
     /// This is a consensus parameter and must be set identically on every
     /// node of the chain before the activation height.
     #[must_use]
-    pub fn with_sharding(mut self, sharding: crate::sharding::ShardingConfig) -> Self {
+    pub const fn with_sharding(mut self, sharding: crate::sharding::ShardingConfig) -> Self {
         self.sharding = sharding;
         self
     }
@@ -895,27 +895,7 @@ impl Blockchain {
         // gate, as the live path did when it applied them.
         state.execution_domain = consensus.domain_kind();
 
-        if !loaded_chain {
-            let genesis = resolved_genesis_config.build_genesis_block();
-            if let Some(ref store) = storage {
-                let mut accounts_to_save = Vec::new();
-                for (pubkey, account) in &state.accounts {
-                    accounts_to_save.push((*pubkey, account.clone()));
-                }
-                let batch = crate::persistence::traits::DurableCommitBatch {
-                    block: genesis.clone(),
-                    state_root: genesis.state_root.clone(),
-                    finality_cert: None,
-                    global_headers: Vec::new(),
-                    bridge_state: Some(state.bridge_state.clone()),
-                    accounts: accounts_to_save,
-                };
-                if let Err(e) = store.commit_durable_batch(&batch) {
-                    error!("Failed to persist genesis block to storage: {:?}", e);
-                }
-            }
-            chain_vec.push(genesis);
-        } else {
+        if loaded_chain {
             // VERIFICATION CHAIN:
             // Check that the existing genesis block in DB matches resolved_genesis_config / network config!
             let db_genesis = &chain_vec[0];
@@ -958,6 +938,26 @@ impl Blockchain {
                 #[cfg(test)]
                 panic!("Startup Network Magic mismatch!");
             }
+        } else {
+            let genesis = resolved_genesis_config.build_genesis_block();
+            if let Some(ref store) = storage {
+                let mut accounts_to_save = Vec::new();
+                for (pubkey, account) in &state.accounts {
+                    accounts_to_save.push((*pubkey, account.clone()));
+                }
+                let batch = crate::persistence::traits::DurableCommitBatch {
+                    block: genesis.clone(),
+                    state_root: genesis.state_root.clone(),
+                    finality_cert: None,
+                    global_headers: Vec::new(),
+                    bridge_state: Some(state.bridge_state.clone()),
+                    accounts: accounts_to_save,
+                };
+                if let Err(e) = store.commit_durable_batch(&batch) {
+                    error!("Failed to persist genesis block to storage: {:?}", e);
+                }
+            }
+            chain_vec.push(genesis);
         }
 
         let mut snapshot_height = 0;
@@ -4044,18 +4044,19 @@ impl Blockchain {
         let notice = epoch_checkpoints.saturating_mul(LANE_A_HANDOVER_NOTICE_EPOCHS);
         if map.leaves_left(epoch) <= notice && !ldf.lane_a_next.contains_key(&member) {
             let era_start = epoch.saturating_add(1);
-            match self.consensus.lane_a_handover_key(self.chain_id, era_start) {
-                Some(next) => warn!(
+            if let Some(next) = self.consensus.lane_a_handover_key(self.chain_id, era_start) {
+                warn!(
                     height,
                     era_end = map.era_end(),
                     next_key = %hex::encode(next.to_bytes()),
                     "the lane A era ends soon: run `bud validator handover --era-start {era_start}`"
-                ),
-                None => warn!(
+                );
+            } else {
+                warn!(
                     height,
                     era_end = map.era_end(),
                     "the lane A era ends soon and no next-era key is registered"
-                ),
+                );
             }
         }
         true
@@ -5893,8 +5894,10 @@ impl Blockchain {
             return;
         }
         for _ in 0..ROUNDS {
-            let Some((frame, transactions)) =
-                self.agg_node.as_ref().and_then(|node| node.block_input())
+            let Some((frame, transactions)) = self
+                .agg_node
+                .as_ref()
+                .and_then(super::super::aggregation::node::AggNode::block_input)
             else {
                 return;
             };
@@ -7483,7 +7486,7 @@ impl Blockchain {
     ///
     /// Mirrors `mainnet_requires_signed_remote_snapshot`, which is the
     /// established way this file asks the question.
-    fn mainnet_chain_id(&self) -> bool {
+    const fn mainnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
                 .chain_id()
@@ -7492,7 +7495,7 @@ impl Blockchain {
 
     /// True when this chain is devnet, by chain id. The development credit
     /// paths run here and nowhere else.
-    fn devnet_chain_id(&self) -> bool {
+    const fn devnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Devnet
                 .chain_id()
@@ -8870,7 +8873,7 @@ impl Blockchain {
         Ok(Some(snapshot))
     }
 
-    fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
+    const fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
                 .chain_id()
@@ -9355,7 +9358,7 @@ impl Blockchain {
     /// is non-zero, fits the sample ceiling, and is met by both the report's
     /// declared threshold and its sample count. Every other proof kind is
     /// priced by what it carries, not by governance, so it always qualifies.
-    fn report_satisfies_live_threshold(
+    const fn report_satisfies_live_threshold(
         report: &crate::registry::evidence::SlashingReport,
         live_threshold: u64,
     ) -> bool {
@@ -9828,11 +9831,11 @@ impl Blockchain {
             Some(agg) => agg.checkpoint_height != vote.checkpoint_height,
         };
         if off_round {
-            if !self
+            if self
                 .state
                 .validators
                 .get(&vote.voter_id)
-                .is_some_and(|v| !v.bls_public_key.is_empty())
+                .is_none_or(|v| v.bls_public_key.is_empty())
             {
                 return Err(
                     "Rejecting early prevote: voter is not a registered validator with a BLS key"
@@ -9876,7 +9879,7 @@ impl Blockchain {
             // quorum is in, and it is published once.
             self.replay_early_precommits();
         }
-        result.map_err(|e| e.clone())
+        result
     }
 
     pub fn handle_precommit(&mut self, vote: Precommit) -> Result<Option<FinalityCert>, String> {
@@ -9998,11 +10001,11 @@ impl Blockchain {
                 .as_ref()
                 .is_some_and(|agg| !agg.prevote_quorum_reached)
         {
-            if !self
+            if self
                 .state
                 .validators
                 .get(&vote.voter_id)
-                .is_some_and(|v| !v.bls_public_key.is_empty())
+                .is_none_or(|v| v.bls_public_key.is_empty())
             {
                 return Err(
                     "Rejecting early precommit: voter is not a registered validator with a BLS key"
@@ -10045,7 +10048,7 @@ impl Blockchain {
         for report in reports {
             self.enqueue_pending_slashing_report(report);
         }
-        result.map_err(|e| e.clone())?;
+        result?;
 
         if !quorum_reached {
             return Ok(None);
@@ -10892,7 +10895,7 @@ impl Blockchain {
             let intent_registry = &self.state.settlement.relayer_policy;
             m.relayer_intent_rows
                 .set(i64::try_from(intent_registry.intents.len()).unwrap_or(i64::MAX));
-            let bid_count: usize = intent_registry.bids.values().map(|bids| bids.len()).sum();
+            let bid_count: usize = intent_registry.bids.values().map(std::vec::Vec::len).sum();
             m.relayer_bid_rows
                 .set(i64::try_from(bid_count).unwrap_or(i64::MAX));
             let escrowed_atoms: u128 = intent_registry
@@ -10933,7 +10936,7 @@ impl Blockchain {
                 .state
                 .poa_admitted
                 .values()
-                .map(|members| members.len())
+                .map(std::collections::BTreeSet::len)
                 .sum();
             m.poa_admitted_authorities
                 .set(i64::try_from(admitted_authorities).unwrap_or(i64::MAX));

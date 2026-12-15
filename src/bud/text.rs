@@ -686,7 +686,7 @@ fn b64url_char(six_bits: u8) -> char {
         .map_or('A', char::from)
 }
 
-fn b64url_val(b: u8) -> Option<u8> {
+const fn b64url_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),

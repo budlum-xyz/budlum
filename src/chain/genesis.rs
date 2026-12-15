@@ -355,7 +355,7 @@ pub struct GenesisConfig {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero_u64(value: &u64) -> bool {
+const fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
@@ -433,7 +433,7 @@ impl GenesisConfig {
 
     /// Enable $BUD tokenomics with explicit parameters.
     #[must_use]
-    pub fn with_bud_tokenomics_params(
+    pub const fn with_bud_tokenomics_params(
         mut self,
         params: crate::tokenomics::TokenomicsParams,
     ) -> Self {
@@ -508,7 +508,7 @@ impl GenesisConfig {
                     {
                         self.poa_authorities
                             .iter()
-                            .map(|address| address.to_hex())
+                            .map(budlum_types::Address::to_hex)
                             .collect()
                     } else {
                         cfg.poa_authorities.clone()
@@ -1562,7 +1562,7 @@ pub fn mainnet_genesis() -> GenesisConfig {
 /// burns, the team schedule and the reward settings on the mainnet calendar.
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+pub const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     use crate::core::chain_config::FIXED_POINT_SCALE;
     use crate::tokenomics::bud;
 
@@ -1685,7 +1685,7 @@ pub fn testnet_genesis() -> GenesisConfig {
 /// TESTNET-DEFAULT: every economic value equals the mainnet template's.
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     const EPOCHS_PER_YEAR: u64 = 210_240;
     let mut params = mainnet_tokenomics();
     params.epochs_per_year = EPOCHS_PER_YEAR;

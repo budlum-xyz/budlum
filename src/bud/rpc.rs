@@ -344,21 +344,20 @@ impl BudRpcService {
                 // With `segment`, the shares of that segment: each holder's
                 // first ESI and count, and the object's roots, which is what
                 // an uploader cuts shares by and a reader fetches by.
-                let mut val = match params.get("segment").and_then(Value::as_u64) {
-                    Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
-                    None => {
-                        // The whole placement also names the segments whose
-                        // shares are owed a repair: the read a repairer and
-                        // an owner both watch.
-                        let mut whole = registry.query_json(&BudQuery::Placement(live_key));
-                        if let Some(map) = whole.as_object_mut() {
-                            map.insert(
-                                "repairs_due".to_owned(),
-                                json!(registry.repairs_due(&live_key)),
-                            );
-                        }
-                        whole
+                let mut val = if let Some(segment) = params.get("segment").and_then(Value::as_u64) {
+                    registry.query_json(&BudQuery::Segment(live_key, segment))
+                } else {
+                    // The whole placement also names the segments whose
+                    // shares are owed a repair: the read a repairer and
+                    // an owner both watch.
+                    let mut whole = registry.query_json(&BudQuery::Placement(live_key));
+                    if let Some(map) = whole.as_object_mut() {
+                        map.insert(
+                            "repairs_due".to_owned(),
+                            json!(registry.repairs_due(&live_key)),
+                        );
                     }
+                    whole
                 };
                 // Asked for a replaced commitment, the read says so: the
                 // status is the asked commitment's, and the placement shown

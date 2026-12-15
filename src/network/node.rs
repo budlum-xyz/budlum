@@ -150,7 +150,7 @@ const MAX_LDF_SERVES_PER_PEER: usize = 2;
 const MAX_PENDING_LDF_REQUESTS: usize = 128;
 const LDF_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How long a partly received LDF certificate is kept.
-const LDF_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
+const LDF_ASSEMBLY_TTL: Duration = Duration::from_mins(2);
 /// Most attestations (both lanes) an LDF certificate may carry on the wire.
 /// The lane check at import is the exact bound; this one only limits what is
 /// buffered before it.
@@ -569,7 +569,7 @@ fn log_prefix(s: &str, max_chars: usize) -> String {
 /// peer in the same bucket the dial path computes here.
 pub(crate) fn subnet_bucket(addr: &Multiaddr) -> Option<crate::network::peer_manager::SubnetKey> {
     use libp2p::multiaddr::Protocol;
-    for proto in addr.iter() {
+    for proto in addr {
         match proto {
             Protocol::Ip4(ip) => {
                 if ip.is_loopback() {
@@ -638,7 +638,7 @@ fn advertised_address_is_allowed(addr: &Multiaddr, private_ok: bool) -> bool {
     if private_ok {
         return true;
     }
-    for proto in addr.iter() {
+    for proto in addr {
         let ip = match proto {
             Protocol::Ip4(ip) => std::net::IpAddr::V4(ip),
             Protocol::Ip6(ip) => std::net::IpAddr::V6(ip),
@@ -689,21 +689,22 @@ fn is_globally_routable(ip: std::net::IpAddr) -> bool {
                 // can dial it either.
                 || (o[0] == 100 && (64..128).contains(&o[1])))
         }
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_globally_routable(std::net::IpAddr::V4(v4)),
-            None => {
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                is_globally_routable(std::net::IpAddr::V4(v4))
+            } else {
                 let o = v6.octets();
                 !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    // fc00::/7: unique local.
-                    || (o[0] & 0xfe) == 0xfc
-                    // fe80::/10: unicast link local.
-                    || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
-                    // 2001:db8::/32: documentation, never a public peer.
-                    || (o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8))
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7: unique local.
+                || (o[0] & 0xfe) == 0xfc
+                // fe80::/10: unicast link local.
+                || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
+                // 2001:db8::/32: documentation, never a public peer.
+                || (o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8))
             }
-        },
+        }
     }
 }
 
@@ -1069,7 +1070,7 @@ fn handshake_requires_rfc9380_bls_scheme() {
 }
 
 pub const MAX_PEERS: usize = 50;
-pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(300);
+pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
 /// so it is never readable by other users, not even briefly, and the write is
@@ -2729,7 +2730,7 @@ impl Node {
                 // so genuine fork recovery is never punished.
                 peer_manager
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .report_sync_success(&peer);
                 info!("Reorg to the chain of {peer} done");
             }
@@ -4288,9 +4289,9 @@ impl Node {
             }
         }
 
-        let mut gc_interval = tokio::time::interval(Duration::from_secs(60));
+        let mut gc_interval = tokio::time::interval(Duration::from_mins(1));
         let mut sentry_reconnect_interval = tokio::time::interval(Duration::from_secs(5));
-        let mut discovery_interval = tokio::time::interval(Duration::from_secs(300));
+        let mut discovery_interval = tokio::time::interval(Duration::from_mins(5));
         discovery_interval.reset();
         // The vote beat. A checkpoint is `finality_checkpoint_interval` blocks
         // away (two on the devnet, about 2.4 s) and an aggregator holds one
@@ -4306,8 +4307,8 @@ impl Node {
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
-        let mut banning_interval = tokio::time::interval(Duration::from_secs(60));
-        let mut ban_persist_interval = tokio::time::interval(Duration::from_secs(300));
+        let mut banning_interval = tokio::time::interval(Duration::from_mins(1));
+        let mut ban_persist_interval = tokio::time::interval(Duration::from_mins(5));
         if let Some(ref profile) = self.mobile_profile {
             info!(
                 summary = %profile.summary(),
@@ -5630,7 +5631,7 @@ impl Node {
                                 );
                                 self.gossip_dedup
                                     .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .forget(&message.data);
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
@@ -5655,7 +5656,7 @@ impl Node {
                                         // be ignored rather than graylisting the peer.
                                         self.gossip_dedup
                                             .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                                             .forget(&message.data);
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
@@ -6077,22 +6078,7 @@ impl Node {
                                             let start_idx = blocks[0].index;
                                             let our_block_at_start = self.chain.get_block(start_idx).await;
                                             if let Some(our_b) = our_block_at_start {
-                                                if our_b.hash != blocks[0].hash {
-                                                    // An unsolicited batch on a fork does NOT
-                                                    // start a reconstruction. Adopting a fork
-                                                    // means rebuilding the whole chain from
-                                                    // genesis inside the chain actor, and
-                                                    // anybody who completes the handshake can
-                                                    // publish a batch - so the work has to be
-                                                    // self-initiated to be worth paying for.
-                                                    // A node that is genuinely behind asks for
-                                                    // the blocks it lacks (`/sync`, `GetBlocksRange`)
-                                                    // and the answer to that request is the only
-                                                    // peer-driven path into a reconstruction.
-                                                    warn!("Ignoring gossip block batch from {peer_id}: fork at {} (reorgs follow our own /sync)", blocks[0].index);
-                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                                    continue;
-                                                } else {
+                                                if our_b.hash == blocks[0].hash {
                                                     for block in blocks {
                                                         let h = self.chain.get_height().await;
                                                         if block.index == h + 1 {
@@ -6108,6 +6094,21 @@ impl Node {
                                                             }
                                                         }
                                                     }
+                                                } else {
+                                                    // An unsolicited batch on a fork does NOT
+                                                    // start a reconstruction. Adopting a fork
+                                                    // means rebuilding the whole chain from
+                                                    // genesis inside the chain actor, and
+                                                    // anybody who completes the handshake can
+                                                    // publish a batch - so the work has to be
+                                                    // self-initiated to be worth paying for.
+                                                    // A node that is genuinely behind asks for
+                                                    // the blocks it lacks (`/sync`, `GetBlocksRange`)
+                                                    // and the answer to that request is the only
+                                                    // peer-driven path into a reconstruction.
+                                                    warn!("Ignoring gossip block batch from {peer_id}: fork at {} (reorgs follow our own /sync)", blocks[0].index);
+                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                    continue;
                                                 }
                                             } else {
                                                 for block in blocks {
@@ -6366,11 +6367,11 @@ impl Node {
                                                         )
                                                         .await;
                                                     if !authentic {
-                                                        if !e.contains("Voter not in validator set") {
+                                                        if e.contains("Voter not in validator set") {
+                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                        } else {
                                                             self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        } else {
-                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                         }
                                                         continue;
                                                     }
@@ -6394,7 +6395,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6451,7 +6452,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6555,11 +6556,11 @@ impl Node {
                                                         )
                                                         .await;
                                                     if !authentic {
-                                                        if !e.contains("Voter not in validator set") {
+                                                        if e.contains("Voter not in validator set") {
+                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                        } else {
                                                             self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        } else {
-                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                         }
                                                         continue;
                                                     }
@@ -6586,7 +6587,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6639,7 +6640,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6980,7 +6981,7 @@ impl Node {
                                 {
                                     self.gossip_dedup
                                         .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .record_valid(&peer_id, now.as_millis() as u64);
                                 }
                                 }
@@ -7245,16 +7246,16 @@ impl Node {
                                             if let Some((expected_peer, expected_height)) =
                                                 self.cert_fetches.remove(&request_id)
                                             {
-                                                if peer != expected_peer {
-                                                    self.peer_manager_lock()
-                                                        .report_bad_behavior(&peer);
-                                                } else {
+                                                if peer == expected_peer {
                                                     self.handle_finality_cert_response(
                                                         peer,
                                                         expected_height,
                                                         &response,
                                                     )
                                                     .await;
+                                                } else {
+                                                    self.peer_manager_lock()
+                                                        .report_bad_behavior(&peer);
                                                 }
                                                 continue;
                                             }
@@ -7751,18 +7752,18 @@ impl Node {
                                                                 .duration_since(UNIX_EPOCH)
                                                                 .unwrap_or_default()
                                                                 .as_secs();
-                                                            if !self.fork_rewalk.may_walk(now) {
-                                                                info!(
-                                                                    peer = %peer,
-                                                                    backoff_secs = self.fork_rewalk.backoff_secs(),
-                                                                    "fork re-sync deferred: the locator was walked too recently"
-                                                                );
-                                                            } else {
+                                                            if self.fork_rewalk.may_walk(now) {
                                                                 self.fork_rewalk.record_walk(now);
                                                                 let locator = self.chain.get_locator().await;
                                                                 if !self.request_headers_from_peer(None, locator, 500) {
                                                                     info!(peer = %peer, "fork re-sync deferred: a sync round is already open");
                                                                 }
+                                                            } else {
+                                                                info!(
+                                                                    peer = %peer,
+                                                                    backoff_secs = self.fork_rewalk.backoff_secs(),
+                                                                    "fork re-sync deferred: the locator was walked too recently"
+                                                                );
                                                             }
                                                         } else {
                                                             if joined > 0 {
@@ -10338,7 +10339,7 @@ fn drain_expired_unhandshaked_peers(
     // of a connection. A handshaked peer is therefore still reaped once it has
     // been silent for `HANDSHAKED_IDLE_DEADLINE`, measured from the last
     // activity its score record shows rather than from the moment it connected.
-    const HANDSHAKED_IDLE_DEADLINE: Duration = Duration::from_secs(600);
+    const HANDSHAKED_IDLE_DEADLINE: Duration = Duration::from_mins(10);
     let mut expired = Vec::new();
     let mut spent = Vec::new();
     for (peer, admitted) in connected_at.iter() {

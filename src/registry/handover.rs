@@ -91,7 +91,7 @@ impl Default for HandoverCoordinator {
 
 impl HandoverCoordinator {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             finalized_height: 0,
             latest_height: 0,

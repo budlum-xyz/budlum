@@ -126,7 +126,8 @@ pub fn supply_audit(genesis: &GenesisConfig) -> Result<SupplyAudit, String> {
     let network = Network::from_chain_id(genesis.chain_id)
         .ok_or_else(|| format!("unknown chain id {}", genesis.chain_id))?;
     let params = genesis.bud_tokenomics.as_ref();
-    let categories = u128::from(params.map_or(0, |p| p.total()));
+    let categories =
+        u128::from(params.map_or(0, super::super::tokenomics::TokenomicsParams::total));
     let extra_allocations: u128 = genesis
         .allocations
         .iter()

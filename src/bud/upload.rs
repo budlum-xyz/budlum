@@ -274,7 +274,7 @@ pub struct UploadSessionManager {
 impl UploadSessionManager {
     /// Create a session manager with explicit `limits`.
     #[must_use]
-    pub fn new(limits: BudLimits) -> Self {
+    pub const fn new(limits: BudLimits) -> Self {
         Self {
             next_id: 1,
             limits,
@@ -289,7 +289,7 @@ impl UploadSessionManager {
 
     /// Follow the chain's whole parameter set: its limits and its lifetime
     /// floor.
-    pub fn set_params(&mut self, params: &super::params::BudParams) {
+    pub const fn set_params(&mut self, params: &super::params::BudParams) {
         self.limits = params.limits;
         self.min_lifetime_epochs = params.min_lifetime_epochs();
     }

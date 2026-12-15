@@ -189,7 +189,7 @@ const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(3
 /// The daemon block-production loop runs for every engine that produces from this process.
 /// `PoA` is included: the engine signs only when this node is the elected leader, and
 /// `produce_block` returns `None` for the other slots.
-fn daemon_producer_loop_runs(consensus_type: ConsensusType) -> bool {
+const fn daemon_producer_loop_runs(consensus_type: ConsensusType) -> bool {
     matches!(
         consensus_type,
         ConsensusType::PoS | ConsensusType::PoW | ConsensusType::PoA
@@ -1555,10 +1555,10 @@ async fn async_main() {
     });
 
     if consensus_type == ConsensusType::PoA {
-        if !poa_validators.is_empty() {
-            println!("Initializing PoA validators: {poa_validators:?}");
-        } else {
+        if poa_validators.is_empty() {
             println!("No validators configured!");
+        } else {
+            println!("Initializing PoA validators: {poa_validators:?}");
         }
     }
 
@@ -1990,7 +1990,7 @@ async fn async_main() {
                 std::process::exit(1);
             }
         };
-        let pub_addr = public_addr.clone();
+        let pub_addr = public_addr;
         tokio::spawn(async move {
             if let Err(e) = pub_server.run(pub_addr.clone()).await {
                 eprintln!("Public RPC Server Error on {pub_addr}: {e}");
@@ -2055,7 +2055,7 @@ async fn async_main() {
                 RpcMode::Operator,
             )
             .with_metrics(metrics.clone());
-            let op_addr = operator_addr.clone();
+            let op_addr = operator_addr;
             tokio::spawn(async move {
                 if let Err(e) = op_server.run(op_addr.clone()).await {
                     eprintln!("Operator RPC Server Error on {op_addr}: {e}");

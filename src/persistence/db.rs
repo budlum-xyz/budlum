@@ -1797,7 +1797,7 @@ impl Storage {
             // leaves the node with no checkpoints and no seen blocks, which
             // turns off checkpoint enforcement and double-sign detection.
             let parsed: Result<_, String> = (|| {
-                let producer = Address::from_hex(parts[0]).map_err(|e| e.clone())?;
+                let producer = Address::from_hex(parts[0])?;
                 let index: u64 = parts[1].parse().map_err(|e| format!("bad height: {e}"))?;
                 let data: (crate::core::block::BlockHeader, Vec<u8>) =
                     decode(&val).map_err(|e| e.to_string())?;
@@ -1996,7 +1996,7 @@ impl Storage {
         Ok(bytes)
     }
 
-    fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
+    const fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
         let mut prefix = [0u8; BUD_SYMBOL_OBJECT_END];
         let (tag, rest) = prefix.split_at_mut(BUD_SYMBOL_PREFIX.len());
         tag.copy_from_slice(BUD_SYMBOL_PREFIX);

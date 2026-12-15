@@ -50,7 +50,7 @@ const HELLOS_PER_MINUTE: u32 = 30;
 const MAX_SESSIONS_PER_OPENER: usize = 256;
 
 /// The longest wait before a party that is away is tried again.
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const MAX_BACKOFF: Duration = Duration::from_mins(5);
 
 /// The first wait before a party that is away is tried again.
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);

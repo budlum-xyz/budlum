@@ -773,19 +773,18 @@ impl NodeConfig {
                 }
                 Err(e) => {
                     // Try to parse as legacy config to see if it is valid legacy format
-                    match toml::from_str::<LegacyFileConfig>(&content) {
-                        Ok(legacy) => {
-                            eprintln!("WARNING: Config parsed as legacy format, please migrate to Strict Config V2!");
-                            self.apply_legacy_config(legacy);
-                        }
-                        Err(_) => {
-                            eprintln!(
-                                "CRITICAL CONFIGURATION ERROR: Failed to parse TOML configuration."
-                            );
-                            eprintln!("Details: {e}");
-                            eprintln!("Ensure there are no unknown/invalid fields or wrong section blocks.");
-                            std::process::exit(1);
-                        }
+                    if let Ok(legacy) = toml::from_str::<LegacyFileConfig>(&content) {
+                        eprintln!("WARNING: Config parsed as legacy format, please migrate to Strict Config V2!");
+                        self.apply_legacy_config(legacy);
+                    } else {
+                        eprintln!(
+                            "CRITICAL CONFIGURATION ERROR: Failed to parse TOML configuration."
+                        );
+                        eprintln!("Details: {e}");
+                        eprintln!(
+                            "Ensure there are no unknown/invalid fields or wrong section blocks."
+                        );
+                        std::process::exit(1);
                     }
                 }
             }
@@ -1053,7 +1052,7 @@ impl NodeConfig {
                             std::process::exit(1);
                         }
                     } else {
-                        self.raw_signer_backend = Some(backend.clone());
+                        self.raw_signer_backend = Some(backend);
                         self.signer_backend = Some(canonical);
                     }
                 }

@@ -74,7 +74,7 @@ impl DutySigner {
                 tx.sign(key);
                 Ok(())
             }
-            Self::Wallet(key) => key.sign(tx).map_err(|e| e.to_string()),
+            Self::Wallet(key) => key.sign(tx),
         }
     }
 }

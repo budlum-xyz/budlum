@@ -110,7 +110,7 @@ fn no_proof_bundle_refusal() -> BudlumError {
 /// Whether the on-chain AI inference layer may execute on this chain.
 /// Public networks remain closed until the lottery and commit-reveal
 /// mechanisms are wired to execution. Devnet remains available.
-fn ai_layer_enabled(chain_id: u64) -> bool {
+const fn ai_layer_enabled(chain_id: u64) -> bool {
     chain_id
         == crate::core::chain_config::Network::Devnet
             .chain_id()
@@ -121,7 +121,7 @@ fn ai_layer_enabled(chain_id: u64) -> bool {
 ///
 /// The Data Market (`AiOfferData` and `AiPurchaseData`) is an open application
 /// surface with its own grant, replay and payment rules; it is not gated here.
-fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
+const fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
     match tx_type {
         TransactionType::AiModelRegister(_)
         | TransactionType::AiInferenceRequest(_)
@@ -166,7 +166,7 @@ fn is_ai_layer_transaction(tx_type: &TransactionType) -> bool {
 /// exemption only removes the chain-id refusal. New value cannot enter,
 /// because `AiOperatorBond`, `AiInferenceRequest` and `AiAgentPayment` stay
 /// closed. `a_bond_taken_before_the_closure_can_still_leave_testnet` is proof.
-fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
+const fn is_ai_layer_exit(tx_type: &TransactionType) -> bool {
     match tx_type {
         TransactionType::AiOperatorUnbond
         | TransactionType::AiOperatorWithdraw
@@ -1348,30 +1348,27 @@ impl Executor {
                     // - On success: deduct max_fee from sender balance (escrow)
                     // - On failure: don't deduct max_fee, but the contract call
                     //   Fee was already consumed by the ZKVM execution
-                    match state.ai_registry.submit_request(req, current_block) {
-                        Ok(_) => {
-                            if let Some(grant_id) = pollen_grant {
-                                state
-                                    .marketplace
-                                    .consume_ai_read_grant(&grant_id, &tx.from, current_block)
-                                    .map_err(|e| {
-                                        BudlumError::validation("ai_data_access_denied", e)
-                                    })?;
-                            }
-                            // Deduct max_fee from sender (escrow for verifiers)
-                            let sender = state.get_or_create(&tx.from);
-                            sender.balance =
-                                sender.balance.checked_sub(max_fee).ok_or_else(|| {
-                                    BudlumError::validation(
-                                        "balance_underflow",
-                                        "balance underflow",
-                                    )
+                    if state.ai_registry.submit_request(req, current_block).is_ok() {
+                        if let Some(grant_id) = pollen_grant {
+                            state
+                                .marketplace
+                                .consume_ai_read_grant(&grant_id, &tx.from, current_block)
+                                .map_err(|e| {
+                                    BudlumError::validation("ai_data_access_denied", e)
                                 })?;
                         }
-                        Err(_) => {
-                            // Request rejected (deadline, max_fee=0, etc.)
-                            // Max_fee NOT deducted - no fee leak
-                        }
+                        // Deduct max_fee from sender (escrow for verifiers)
+                        let sender = state.get_or_create(&tx.from);
+                        sender.balance =
+                            sender.balance.checked_sub(max_fee).ok_or_else(|| {
+                                BudlumError::validation(
+                                    "balance_underflow",
+                                    "balance underflow",
+                                )
+                            })?;
+                    } else {
+                        // Request rejected (deadline, max_fee=0, etc.)
+                        // Max_fee NOT deducted - no fee leak
                     }
                 }
 
@@ -1399,7 +1396,7 @@ impl Executor {
                     ));
                 }
                 let req: crate::bns::CreateNameOffer = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 match req.kind {
                     crate::bns::OfferKind::Primary => {
@@ -1468,7 +1465,7 @@ impl Executor {
                     ));
                 }
                 let offer_id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .marketplace
@@ -1489,7 +1486,7 @@ impl Executor {
                     ));
                 }
                 let offer_id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 let offer = state
                     .marketplace
@@ -1621,7 +1618,7 @@ impl Executor {
             }
             TransactionType::BnsRenew => {
                 let (name, duration): (String, u64) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 let cost = state.bns_registry.calculate_cost(&name, duration);
                 if tx.amount == 0 || tx.to != Address::zero() {
@@ -1675,7 +1672,7 @@ impl Executor {
             }
             TransactionType::BnsTransfer => {
                 let (name, new_owner): (String, Address) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
                 if tx.amount != 0 || tx.to != Address::zero() {
                     return Err(BudlumError::validation(
                         "bns_invalid_transfer",
@@ -1724,7 +1721,7 @@ impl Executor {
                 }
                 let (name, target, domain_id): (String, Option<Address>, Option<u32>) =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                        .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                        .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .bns_registry
@@ -1757,7 +1754,7 @@ impl Executor {
                     ));
                 }
                 let primary: Option<String> = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .bns_registry
@@ -1793,7 +1790,7 @@ impl Executor {
                     String,
                     std::collections::BTreeMap<String, Option<String>>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .bns_registry
@@ -1829,7 +1826,7 @@ impl Executor {
                     String,
                     Option<crate::bud::content_ref::ContentRef>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 // The record may only point at a B.U.D. object the chain
                 // holds, under the content id the object carries. Clearing
@@ -1868,7 +1865,7 @@ impl Executor {
                 }
                 let (parent, label, sub_owner): (String, String, Address) =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                        .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                        .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .bns_registry
@@ -1899,7 +1896,7 @@ impl Executor {
                     ));
                 }
                 let (parent, label): (String, String) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 state
                     .bns_registry
@@ -1936,7 +1933,7 @@ impl Executor {
                     String,
                     Option<crate::bud::content_ref::ContentRef>,
                 ) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 // Same rule as `BnsSetContent`: a record points only at a
                 // B.U.D. object the chain holds.
@@ -1978,7 +1975,7 @@ impl Executor {
                     ));
                 }
                 let (name, root, dom_id): (String, [u8; 32], u32) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("bns_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("bns_invalid_data", e))?;
 
                 // A name may point only at a root this chain holds for the
                 // named domain: the one its last finalized commitment
@@ -2007,7 +2004,7 @@ impl Executor {
             TransactionType::NftMint => {
                 let data: crate::socialfi::NftMintData =
                     crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                        .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
+                        .map_err(|e| BudlumError::validation("nft_invalid_data", e))?;
 
                 // An NFT names a live B.U.D. object and carries the content
                 // id that object's record holds: the sender supplies only
@@ -2075,7 +2072,7 @@ impl Executor {
             }
             TransactionType::NftTransfer => {
                 let (id, to): (u64, Address) = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("nft_invalid_data", e))?;
 
                 // Folder-lock rule: a membership is the token owner's claim
                 // about their own asset, and a transfer would turn it into
@@ -2129,7 +2126,7 @@ impl Executor {
             }
             TransactionType::NftBurn => {
                 let id: u64 = crate::network::bounded_bincode::decode_bounded_bincode(&tx.data, crate::network::protocol::MAX_TX_SIZE)
-                    .map_err(|e| BudlumError::validation("nft_invalid_data", e.to_string()))?;
+                    .map_err(|e| BudlumError::validation("nft_invalid_data", e))?;
 
                 // The same lock burns enforce as transfers, for the same
                 // reason seen from the other side: a burned token listed in
@@ -4514,15 +4511,15 @@ impl Executor {
                                 && crate::bud::bof1::codec_is_open_on_testnet(
                                     new_record.codec,
                                 );
-                        if !codec_ok {
-                            0
-                        } else {
+                        if codec_ok {
                             state
                                 .bud
                                 .replacement_fee(old_object, new_record, state.epoch_index)
                                 .map_err(|e| {
                                     BudlumError::validation("bud_refused", format!("{e:?}"))
                                 })?
+                        } else {
+                            0
                         }
                     }
                     BudTx::RenewObject {
@@ -5098,7 +5095,7 @@ impl Executor {
                     state, message,
                 )
                 .map_err(|e| {
-                    BudlumError::validation("cross_domain_message_failed", e.to_string())
+                    BudlumError::validation("cross_domain_message_failed", e)
                 })?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {

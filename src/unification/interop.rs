@@ -251,7 +251,7 @@ pub fn chain_type(namespace: &str) -> Option<u16> {
     }
 }
 
-fn namespace_of(chain_type: u16) -> Option<&'static str> {
+const fn namespace_of(chain_type: u16) -> Option<&'static str> {
     match chain_type {
         0x0000 => Some("eip155"),
         0x0002 => Some("solana"),
