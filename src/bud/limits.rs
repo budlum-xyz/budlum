@@ -105,7 +105,7 @@ impl OpticalProfile {
             && self.k_max <= RFC6330_MAX_SOURCE_SYMBOLS
     }
 
-    /// Convenience: project P1 into an ephemeral coding `Profile` for optical framing.
+    /// Project P1 into an ephemeral coding `Profile` for optical framing.
     #[must_use]
     pub const fn as_ephemeral_profile(&self) -> Profile {
         Profile {

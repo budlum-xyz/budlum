@@ -1,7 +1,7 @@
 //! Per-object key derivation, client-side same-owner sealed deduplication, and
 //! HPKE X-Wing (`0x647a`) key packages for B.U.D. view grants.
 //!
-//! exposed for wallet SDK key derivation and X-Wing grant capsule sealing.
+//! `src/bud/grants.rs` seals and opens grant key packages through it.
 //!
 //! Key rules:
 //! * Content keys are derived deterministically per object from the wallet seed
@@ -208,7 +208,7 @@ impl ClientSealedDedupIndex {
         self.entries.insert(self.content_tag(content), object);
     }
 
-    /// Convenience: export an encrypted BOF-1 sealed backup object of this client index
+    /// Export an encrypted BOF-1 sealed backup object of this client index
     /// using a fresh 24-byte salt drawn from the OS CSPRNG.
     ///
     /// # Errors
@@ -230,7 +230,7 @@ impl ClientSealedDedupIndex {
         Ok(sealed?)
     }
 
-    /// Convenience: restore entries from an encrypted BOF-1 sealed backup object.
+    /// Restore entries from an encrypted BOF-1 sealed backup object.
     ///
     /// # Errors
     ///

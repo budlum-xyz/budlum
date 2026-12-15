@@ -46,7 +46,8 @@ use super::tx::BudTx;
 use super::wallet_data::DataRoot;
 use serde_json::Value;
 
-/// This type is exposed for callers of `cut_share`, `grant`, `open_view_derived`, which name it in their signatures.
+/// Convenience: the type `cut_share`, `grant` and `open_view_derived` take;
+/// `src/bin/support/storage_cli.rs` calls them.
 ///
 /// Why a client step failed.
 ///

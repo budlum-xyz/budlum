@@ -2,7 +2,8 @@
 //! `content_len = 0` header, and chunked `XChaCha20-Poly1305` bound to a
 //! salted, keyed [`ContentId`].
 //!
-//! exposed for client-side sealed upload/view and SDK grant decryption.
+//! `src/bud/wallet_data.rs` seals catalogs through it, and `src/bud/upload.rs`
+//! sizes sealed uploads by its bucket rule.
 //!
 //! 1. Plaintext is compressed first (`bud_codec::select`, the A0 stage), then
 //!    framed as

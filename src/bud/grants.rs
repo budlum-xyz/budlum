@@ -1,6 +1,6 @@
 //! The one B.U.D. grant system: a 112-byte row on chain and a capsule beside it.
-//! exposed for `BudRegistry` (`IssueViewGrant`, `RevokeViewGrant`,
-//! `SocialDelete`), the Data Market sale flow and the CLI grant builder.
+//! `src/bud/registry.rs` keeps the rows, `src/bud/client.rs` builds grants for
+//! the CLI.
 //!
 //! A [`GrantRow`] is the only grant state the chain keeps. It never names the
 //! content, the issuer or the grantee, and it is exactly [`GRANT_ROW_BYTES`]
@@ -529,7 +529,6 @@ pub struct GrantTerms<'a> {
 
 /// Build and check a row for `(nft_id, grant_nonce)` at `current_epoch`, with
 /// the capsule bytes the issuing transaction carries.
-/// Convenience: exposed for Data Market sale settlement and CLI grant issuance.
 ///
 /// # Errors
 ///

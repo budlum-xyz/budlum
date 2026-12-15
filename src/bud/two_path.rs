@@ -1,5 +1,5 @@
 //! Upload two-path verification (Y10, Y11, Y12) and view equivalence (G4, G5).
-//! exposed for upload optical round-trip gate and viewer equivalence checks.
+//! `src/bud/pipeline.rs` checks every public upload through it.
 //!
 //! * **Y10 (`extract_object_from_optical_seconds`)**: reads QR-PNG frames
 //!   second-by-second from pixels, runs RFC 6330 segment decoding, and parses
@@ -280,7 +280,7 @@ pub fn verify_upload_two_path_and_round_trip(
     })
 }
 
-/// Convenience: G4 (Logical view path) reconstructs public content directly
+/// G4 (Logical view path) reconstructs public content directly
 /// from logical frames without generating or reading any pixels.
 ///
 /// # Errors

@@ -24,12 +24,12 @@
 //!   holds `height: Some(0)`). A chain with no activation height, or one not
 //!   reached yet, refuses bit1 objects with [`LiveError::Closed`].
 //!
-//! WIRING: a segment is an ordinary BOF-1 object with its `prev_object`
-//! link, so the upload door (`upload::admit_testnet_flags`), the object
-//! check (`Object::validate_testnet`) and `BudTx::RegisterObject` admit it
-//! like any other object; the final NFT binding is written through
-//! `BudTx::BindNft`. The broadcast driver and the gateway door are in
-//! `live_broadcast`.
+//! A segment is an ordinary BOF-1 object with its `prev_object` link, so the
+//! upload door, the object check and `BudTx::RegisterObject` admit it like any
+//! other object. Nothing on this chain builds one-to-many streams
+//! (`live_stream` is closed in `.quality/testnet-feature-matrix.toml`), so this
+//! module and `live_broadcast` are built for tests only; two-party live
+//! sessions run through `src/network/party.rs`.
 
 use super::bof1::{Bof1Error, Flags, Object};
 #[cfg(test)]
@@ -288,7 +288,6 @@ impl LiveStream {
     /// index cannot be represented,
     /// [`LiveError::NonContiguous`] when `start_ms` does not continue the
     /// timeline.
-    /// Convenience: exposed for B.U.D. live stream segment publisher.
     #[cfg(test)]
     pub fn push_segment(
         &mut self,

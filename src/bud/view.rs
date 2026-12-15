@@ -1,9 +1,9 @@
 //! B.U.D. view flow and paid fallback decoding.
 //!
-//! A viewer collects symbols from the network and decodes on its own device
-//! (`view_from_network`); the node assembles nothing for it. The paid public
-//! fallback (`bud_storageGetContent`) is the one server-side decode.
-//! exposed for `BudRpcService`, `BudContentGateway`, and BNS/SocialFi viewers.
+//! A viewer collects symbols from the network and decodes on its own device;
+//! the node assembles nothing for it. The paid public fallback
+//! (`bud_storageGetContent`) is the one server-side decode, served from
+//! `src/bud/rpc.rs`.
 //!
 //! Security invariants enforced here:
 //! 1. **Network closure**: a view never accepts caller-supplied content
@@ -160,7 +160,7 @@ impl MemorySymbolNetwork {
 
 /// Symbol source of a node that holds no symbols and has no symbol transport.
 ///
-/// Convenience: exposed for empty-network test callers and fixture views. Every
+/// For empty-network test views. Every
 /// read comes back empty, so a view through it fails with a missing-symbols
 /// error and never returns unverified bytes.
 #[derive(Debug, Default, Clone, Copy)]

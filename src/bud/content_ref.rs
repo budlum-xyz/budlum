@@ -1,6 +1,7 @@
 //! Permanent B.U.D. content reference (`ContentRef`).
 //!
-//! exposed for BNS, `SocialFi`, `DataMarket`, `EducationDomain`, and gateway callers.
+//! `src/bud/rpc.rs`, `src/bud/app_bundle.rs` and `src/education_domain/mod.rs`
+//! name content through it.
 //!
 //! Replaces transitional pre-B.U.D.-3.0 content pointers without any
 //! `BudNotReady` rejection: every dependent domain (BNS, `SocialFi`, Data Market,
@@ -55,7 +56,7 @@ impl ContentRef {
         })
     }
 
-    /// Convenience: atomically update the underlying object commitment on
+    /// Atomically update the underlying object commitment on
     /// `ReplaceObject` while preserving `content_id` and `nft_id` unchanged.
     ///
     /// # Errors

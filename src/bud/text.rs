@@ -6,8 +6,8 @@
 //! `single_frame`). Nothing a reader can derive is written, and an object
 //! has exactly one text.
 //!
-//! Convenience: [`TEXT_MAGIC`] is exposed for callers that sniff a text
-//! before they parse it.
+//! `src/bin/support/storage_text.rs` sniffs a text by [`TEXT_MAGIC`] before it
+//! parses it.
 
 use super::bof1::{Bof1Error, Flags, Header, Object};
 use super::limits::Profile;

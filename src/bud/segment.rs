@@ -92,7 +92,6 @@ impl Segmentation {
     }
 
     /// Byte range `offset..offset + len` of segment `index` in the object.
-    /// Convenience: exposed for `.bof1` text rendering and optical frame slicing.
     #[must_use]
     #[cfg(test)]
     pub const fn byte_range(&self, index: u64) -> Option<std::ops::Range<u64>> {
@@ -216,7 +215,6 @@ pub fn commit_object(object: &[u8], profile: &Profile) -> Option<ObjectCommitmen
 
 /// Refusal reasons for [`SegmentStreamCommitter`].
 ///
-/// WIRING: streaming multi-GiB object ingestion path.
 ///
 /// Convenience: the error of `SegmentStreamCommitter`, which `src/bud/stream.rs` drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +239,6 @@ pub enum StreamCommitError {
 /// buffer in memory (`<= profile.segment_bytes()`, well below the two-segment
 /// ceiling).
 ///
-/// WIRING: streaming multi-GiB object ingestion path.
 #[derive(Debug, Clone)]
 pub struct SegmentStreamCommitter {
     layout: Segmentation,
@@ -256,7 +253,6 @@ pub struct SegmentStreamCommitter {
 impl SegmentStreamCommitter {
     /// Create a streaming committer for an object of `expected_len` bytes.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
     pub fn new(expected_len: u64, profile: &Profile) -> Option<Self> {
         let layout = Segmentation::new(expected_len, profile)?;
@@ -281,7 +277,6 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::LengthExceeded`] if `chunk` pushes total
     /// bytes past the declared `expected_len`.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), StreamCommitError> {
         let attempted = self.received.saturating_add(chunk.len() as u64);
         if attempted > self.layout.object_len() {
@@ -314,7 +309,6 @@ impl SegmentStreamCommitter {
 
     /// Peak bytes held in the segment buffer across the lifetime of this stream.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
     #[cfg(test)]
     const fn peak_buffered_bytes(&self) -> usize {
@@ -329,7 +323,6 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::IncompleteObject`] if fewer than
     /// `expected_len` bytes were pushed.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn finish(mut self) -> Result<ObjectCommitment, StreamCommitError> {
         if self.received != self.layout.object_len() {
             return Err(StreamCommitError::IncompleteObject {

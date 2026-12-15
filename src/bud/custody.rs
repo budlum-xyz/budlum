@@ -319,7 +319,7 @@ pub fn prove_stored(symbol: &[u8], stored: &CustodyProof, sub_block: u64) -> Opt
     })
 }
 
-/// Convenience: build a Merkle inclusion path from a symbol leaf at `position`
+/// Build a Merkle inclusion path from a symbol leaf at `position`
 /// up to the segment root (`SYMBOLS_TAG`) over `placed`.
 #[must_use]
 pub fn prove_symbol_root_path(

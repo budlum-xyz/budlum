@@ -33,7 +33,7 @@
 //! not its own frame (a screenshot cut by hand, a little inside or outside
 //! the edges), looks for the frame around the edges before it gives up.
 //!
-//! WIRING: `bud storage link --mark` puts the link into a preview with
+//! `bud storage link --mark` (`src/bin/support/storage_cli.rs`) puts the link into a preview with
 //! `embed_mark`, and `bud storage link --scan` reads it back with
 //! `read_mark` and resolves it, while [`MARK_OPEN`] is set. It opened once
 //! the read rate under re-encoding, half-size downscaling and screenshots

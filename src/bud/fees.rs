@@ -1,5 +1,5 @@
 //! Storage fees, the Custody Endowment, and per-epoch custody rewards.
-//! exposed for `BudRegistry`, `BudRpcService`, and fee estimation tools.
+//! `src/bud/registry.rs` charges and settles through it.
 //!
 //! Every stored object is priced strictly from its placed physical bytes
 //! (`object_bytes * redundancy`), never from a zero-held-bytes
@@ -12,9 +12,8 @@
 //! that window's payout to the Network Security Pool without slashing stake and
 //! without minting new supply.
 //!
-//! Convenience: pure quote helpers (`storage_fee_for_days`,
-//! `shared_public_reference_fee_epochs`, `same_owner_sealed_dedup_fee`,
-//! `replace_object_refund`) are also exposed for RPC and wallet callers.
+//! The reference share quote (`shared_public_reference_fee_epochs`) is what
+//! `src/bud/registry.rs` charges a binding to another owner's public object.
 
 use super::pipeline::ObjectRecord;
 use crate::core::address::Address as ChainAddress;
@@ -55,7 +54,6 @@ const _: () = assert!(MIN_STORAGE_FEE_BUD == 1_000);
 
 /// Deterministic keyless account holding the Custody Endowment.
 ///
-/// Convenience: exposed for RPC inspection and settlement verification.
 #[must_use]
 pub fn custody_endowment_account() -> ChainAddress {
     ChainAddress::from(hash_fields_bytes(&[CUSTODY_ENDOWMENT_TAG]))
@@ -222,7 +220,7 @@ pub const fn split_storage_fee(total_fee: u64) -> FeeSplit {
     }
 }
 
-/// Convenience: compute the storage fee for `user_physical_bytes` over `lifetime_days`:
+/// Compute the storage fee for `user_physical_bytes` over `lifetime_days`:
 /// `max(min_fee, ceil(user_physical_bytes * lifetime_days * P_s / (2^30 * 365)))`.
 ///
 /// # Errors
@@ -284,7 +282,7 @@ pub fn storage_fee_for_epochs(
     Ok(raw.max(params.min_fee))
 }
 
-/// Convenience: compute a new NFT reference's share of a shared public object's
+/// Compute a new NFT reference's share of a shared public object's
 /// physical bytes (`ceil(user_physical_bytes / total_references_after_bind)`).
 /// Earlier NFT holders receive no refund.
 ///
@@ -307,7 +305,7 @@ pub fn shared_public_reference_fee_epochs(
     storage_fee_for_epochs(share_bytes, remaining_epochs, params)
 }
 
-/// Convenience: second and subsequent bindings by the same owner to the same
+/// Second and subsequent bindings by the same owner to the same
 /// sealed content incur zero additional storage fee.
 #[must_use]
 #[cfg(test)]
@@ -329,7 +327,7 @@ pub fn renewal_fee_epochs(
     storage_fee_for_epochs(user_physical_bytes, extra_epochs, params)
 }
 
-/// Convenience: replacing or burning an object never refunds prior storage fees;
+/// Replacing or burning an object never refunds prior storage fees;
 /// any unspent difference stays with the Custody Endowment / Network Security Pool.
 #[must_use]
 #[cfg(test)]

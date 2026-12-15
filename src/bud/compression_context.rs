@@ -15,7 +15,7 @@
 //! Sealed content never enters a corpus and never codes against a
 //! dictionary.
 //!
-//! WIRING: `bud storage dictionary` trains a class dictionary from files
+//! `bud storage dictionary` (`src/bin/support/storage_cli.rs`) trains a class dictionary from files
 //! through [`ContextState`]; `bud storage put --dictionary` codes an upload
 //! against a published one through the derived upload path.
 

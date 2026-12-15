@@ -1,5 +1,5 @@
 //! B.U.D. content gateway (`bud::content_gateway`).
-//! exposed for HTTP/RPC content gateway endpoints and symbol exchange handlers.
+//! `src/bud/rpc.rs` and `src/bns/bud.rs` serve content through it.
 //!
 //! Replaces legacy gateway serving with B.U.D.'s two-mode delivery:
 //! 1. **Default client-decoded delivery (G3/G4)**: collects `>= k + 2` verified
@@ -142,7 +142,6 @@ impl BudContentGateway {
 
     /// Enforce peer symbol-request rate limits, Mobile Wi-Fi/cellular link policy,
     /// and Merkle range verification on `/budlum/bud/symbols/1`.
-    /// Convenience: exposed for symbol request-response handler and RPC symbol serving.
     ///
     /// # Errors
     ///

@@ -1,7 +1,7 @@
 //! Reference dependencies, cryptographic shredding (`SocialDelete`), and DAO
 //! public content deletion.
 //!
-//! exposed for `BudRegistry`, `BudTx::SocialDelete`, and governance takedown.
+//! `src/bud/registry.rs` and `src/bud/tx.rs` apply it.
 //!
 //! * Same-owner base dependencies (delta codec 11 / crop derivation codec 10):
 //!   a dependent object may only reference a base object owned by the same
@@ -37,8 +37,7 @@ pub struct DeletionSet {
 }
 
 impl DeletionSet {
-    /// WIRING: exposed to consent and compute verifiers that build revocation
-    /// snapshots. Record an unlinkable grant tag as cryptographically erased.
+    /// Record an unlinkable grant tag as cryptographically erased.
     #[cfg(test)]
     pub fn tombstone_grant(&mut self, grant_tag: [u8; 32]) {
         self.revoked_grants.insert(grant_tag);
@@ -82,8 +81,7 @@ impl DeletionSet {
         self.revoked_grants.is_empty() && self.deleted_objects.is_empty()
     }
 
-    /// WIRING: exposed to transaction builders and indexers that commit the
-    /// canonical domain-separated root of the sorted tombstone sets.
+    /// The canonical domain-separated root of the sorted tombstone sets.
     #[must_use]
     #[cfg(test)]
     fn deletion_root(&self) -> [u8; 32] {

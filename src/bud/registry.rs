@@ -27,7 +27,8 @@
 //!   space; the lost holder can take it back with a reclaim until the renewal
 //!   is acknowledged. A miss withholds the window's reward; it never slashes.
 //!
-//! exposed for `Executor::apply_transaction`, `BudRpcService`, and maintenance sweeps.
+//! `src/execution/executor.rs` applies transactions to it and `src/bud/rpc.rs`
+//! reads it.
 
 use super::content_id::{ContentId, ContentIdKind};
 use super::custody::{holder_draw, reclaim_challenges, sub_block_count, CustodyProof};
@@ -536,7 +537,6 @@ test_visible! {
 }
 
 /// On-chain record of a paid G8 fallback decode authorization.
-/// exposed for paid fallback-view ledger queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PaidViewRecord {
     /// Payer who funded the view.
@@ -2617,8 +2617,6 @@ impl BudRegistry {
     /// the spent entry across snapshot round-trips until its retention window
     /// expires so the same `receipt_id` can neither be redeemed twice nor
     /// re-registered before expiry.
-    ///
-    /// exposed for stateful single-use paid fallback-view redemption.
     #[cfg(test)]
     fn consume_paid_view_at(&mut self, receipt: &PaidViewReceipt, current_epoch: u64) -> bool {
         if !self.verify_paid_view_at(receipt, current_epoch) {
@@ -2632,8 +2630,6 @@ impl BudRegistry {
     }
 
     /// Return whether `receipt_id` has been redeemed while still retained.
-    ///
-    /// exposed for paid fallback-view ledger queries.
     #[must_use]
     #[cfg(test)]
     fn is_paid_view_consumed(&self, receipt_id: &[u8; 32]) -> bool {
@@ -4635,13 +4631,13 @@ impl BudRegistry {
         Ok(())
     }
 
-    /// Convenience: set `validator`'s declared custody quota in bytes.
+    /// Set `validator`'s declared custody quota in bytes.
     #[cfg(test)]
     pub fn set_validator_quota(&mut self, validator: Address, quota_bytes: u64) {
         self.validator_quotas.insert(validator, quota_bytes);
     }
 
-    /// Convenience: read `validator`'s declared custody quota in bytes.
+    /// Read `validator`'s declared custody quota in bytes.
     #[must_use]
     pub fn validator_quota(&self, validator: &Address) -> u64 {
         self.validator_quotas.get(validator).copied().unwrap_or(0)
@@ -4652,7 +4648,6 @@ impl BudRegistry {
     /// candidate at all. A caller that must bind to exact bytes verifies
     /// the commitment itself over [`Self::public_candidates`] - the index
     /// never judges bytes it cannot see.
-    /// Convenience: exposed for upload-session deduplication and RPC lookup.
     #[must_use]
     pub fn public_object(&self, public_digest: &[u8; 32]) -> Option<ObjectKey> {
         let row = self.public_candidates(public_digest);
@@ -4737,7 +4732,6 @@ impl BudRegistry {
     }
 
     /// Whether `key` has been deleted and recorded in the tombstone map.
-    /// Convenience: exposed for deletion verification and RPC inspection.
     #[must_use]
     pub fn is_tombstoned(&self, key: &ObjectKey) -> bool {
         self.tombstones.contains_key(key)
@@ -6000,14 +5994,14 @@ impl BudRegistry {
     }
 
     test_visible! {
-        /// Convenience: read cumulative Custody Endowment rewards earned by `validator`.
+        /// Read cumulative Custody Endowment rewards earned by `validator`.
         #[must_use]
         fn validator_custody_credit(&self, validator: &Address) -> u64 {
             self.custody_credits.get(validator).copied().unwrap_or(0)
         }
     }
 
-    /// Convenience: read cumulative Custody Endowment amounts forfeited to the
+    /// Read cumulative Custody Endowment amounts forfeited to the
     /// Network Security Pool by missed audits, declined shares, or early burns.
     #[must_use]
     #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Atomic object replacement (`BudTx::ReplaceObject`).
-//! exposed for `apply_storage_tx_v3` and placement-group replacement verifiers.
+//! `src/bud/registry.rs` admits a replacement through it; the door is closed on
+//! testnet (`object_replacement` in `.quality/testnet-feature-matrix.toml`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,7 +131,6 @@ fn sign_replace_attestation_with_chain_id(
 
 /// Sign a [`ReplaceAttestation`] on [`crate::core::transaction::DEFAULT_CHAIN_ID`].
 ///
-/// Convenience: exposed for validator custody daemons and replacement tests.
 ///
 /// # Errors
 ///
@@ -319,7 +319,6 @@ struct PendingReplacementBarrier {
 #[cfg(test)]
 impl PendingReplacementBarrier {
     /// True once a non-zero replacement custody barrier has been fully acknowledged.
-    /// Convenience: exposed for registry share retirement sweep.
     #[must_use]
     #[cfg(test)]
     const fn can_retire_old_shares(&self) -> bool {

@@ -17,8 +17,6 @@
 //! The codec register sits between content and payload: the upload path
 //! selects the codec and stores its payload, the view path decodes it back.
 //! Nothing after the object changes with the codec.
-//!
-//! WIRING: library - verify_volume_symbols: the reader-side check a client runs on the symbols it collected for a placed volume; the node stores and serves symbols and does not recover volumes.
 
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
@@ -475,8 +473,6 @@ pub fn prepare_sealed_map(
 /// [`PipelineError`] for an empty batch, an object the limits or the volume
 /// refuse, a too-small placement or a coding error.
 ///
-/// WIRING: the upload session calls this for a batch of sub-symbol
-/// objects once the `bud` door replaces the legacy storage path.
 #[cfg(test)]
 fn prepare_volume_upload(
     objects: &[SmallObject],
@@ -866,8 +862,6 @@ where
 /// [`PipelineError`] when the symbols do not decode, the length differs, the
 /// bytes are not the recorded bytes, or the member table does not tile them.
 ///
-/// WIRING: the reveal session calls this when the viewer has collected
-/// the symbols of a volume.
 #[cfg(test)]
 fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
 where
@@ -961,8 +955,6 @@ where
 /// member, the proof fails, or the member bytes do not match the recorded
 /// commitment.
 ///
-/// WIRING: the reveal session calls this for the one member the viewer
-/// asked for.
 #[cfg(test)]
 fn view_volume_member<I>(
     record: &VolumeRecord,
@@ -1057,7 +1049,7 @@ fn check_volume_layout(
     Ok(())
 }
 
-/// Convenience: prepare public content through the full optical two-path and
+/// Prepare public content through the full optical two-path and
 /// round-trip gates (Y10, Y11, Y12), ensuring the registered `ObjectRecord`
 /// comes from the QR-extracted object bytes.
 ///
@@ -1083,7 +1075,7 @@ pub fn prepare_public_upload_two_path(
     Ok((up, verified.video_commitment))
 }
 
-/// Convenience: G5 optical view path verified against the full on-chain
+/// G5 optical view path verified against the full on-chain
 /// [`ObjectRecord`] (`object_len`, `commitment`, `codec`, and `content_id`).
 ///
 /// # Errors
@@ -1125,7 +1117,7 @@ pub fn view_public_optical(
     Ok(content)
 }
 
-/// Convenience: generate a fresh 32-byte sealing salt from the OS CSPRNG.
+/// Generate a fresh 32-byte sealing salt from the OS CSPRNG.
 #[must_use]
 pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
     let mut salt = [0u8; super::seal::SEAL_SALT_LEN];
@@ -1133,7 +1125,7 @@ pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
     salt
 }
 
-/// Convenience: prepare sealed content (`Flags::SEALED`, Padme-padded
+/// Prepare sealed content (`Flags::SEALED`, Padme-padded
 /// chunked `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) using
 /// a fresh 32-byte salt drawn from the OS CSPRNG.
 ///

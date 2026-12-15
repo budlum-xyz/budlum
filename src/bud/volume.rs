@@ -394,7 +394,7 @@ impl AggregationVolume {
 
     /// The Merkle path of one member, if it is a member.
     ///
-    /// WIRING: the reveal path hands this path to a viewer with the
+    /// The reveal path would hand this path to a viewer with the
     /// member, so the viewer checks the member against the root it holds.
     #[must_use]
     #[cfg(test)]
@@ -447,7 +447,7 @@ impl AggregationVolume {
 
     /// Whether a freed public slot has waited out [`RECODE_DEADLINE_SECS`].
     ///
-    /// WIRING: the maintenance pass calls this before it recodes a
+    /// A maintenance pass would call this before it recodes a
     /// volume, and the delete door records the deadline beside it.
     #[must_use]
     #[cfg(test)]
@@ -459,7 +459,7 @@ impl AggregationVolume {
 
     /// Recode the volume: the members move together and the holes leave.
     ///
-    /// WIRING: the maintenance pass calls this when
+    /// A maintenance pass would call this when
     /// [`AggregationVolume::needs_recode`] says the deadline has passed.
     ///
     /// # Errors

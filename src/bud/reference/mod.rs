@@ -41,7 +41,7 @@
 //! final and each changed NFT's lineage is checked, `CompleteRetire` releases
 //! the base's shares and only then deletes its NFT.
 //!
-//! WIRING: `BudRegistry::register_object` checks [`ReferenceFields`] and
+//! `register_object` in `src/bud/registry.rs` checks [`ReferenceFields`] and
 //! writes the dependency edge, keeps a [`SketchIndex`] for
 //! `bud_storageFindBase`, and draws successors in `begin_epoch`;
 //! `bud storage put` sketches public content and stores a delta when one

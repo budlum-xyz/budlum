@@ -14,8 +14,6 @@
 //! A repaired symbol is checked against the rebuilt segment
 //! ([`verify_repaired_symbol`]); a mismatch proves a bad repair and slashes
 //! 1% of the repairer's stake.
-//!
-//! WIRING: library - verify_renewal_symbol: the check a new holder runs on a renewal symbol before it acknowledges; holders run it, the chain only records the acknowledgement.
 
 #[cfg(test)]
 use super::custody::verify_symbol_root_path;

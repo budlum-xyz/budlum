@@ -85,7 +85,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
 pub const BUD_LOCAL_METHODS: &[&str] = &["bud_storageFetchBundle", "bud_storageAuditRepairSymbol"];
 
 /// The most lines one `bud_storageGetText` answer carries.
-/// WIRING: exposed for a client paging through a long text.
+/// A client pages through a longer text.
 const MAX_TEXT_LINES: u64 = 10_000;
 
 /// What a request is answered against.

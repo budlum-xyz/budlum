@@ -1,5 +1,5 @@
 //! Ephemeral ISO QR optical presentation for B.U.D. frames.
-//! exposed for upload pixel round-trip verification and P1 optical transfer.
+//! `src/bud/two_path.rs` and `src/bud/upload.rs` render and read frames through it.
 //!
 //! Renders [`BudFrame`] wire payloads into deterministic ISO/IEC 18004 QR
 //! matrices (byte mode, error-correction level L, deterministic mask order
@@ -133,7 +133,7 @@ pub fn render_optical_seconds(
     Ok(seconds)
 }
 
-/// Convenience: render `object` on demand under a derived `P1` [`OpticalProfile`]
+/// Render `object` on demand under a derived `P1` [`OpticalProfile`]
 /// (`QR v25..=30`, `550..=900` byte symbols, `10..=30` fps) without mutating
 /// the canonical P0 BOF-1 object.
 ///

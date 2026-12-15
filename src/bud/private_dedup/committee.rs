@@ -10,7 +10,8 @@
 //!    pricing, and epoch-batched submission counters so public state never
 //!    reveals whether two owners hold the same sealed bytes.
 //!
-//! WIRING: closed - no production transaction consumes this experimental
+//! Closed (`private_dedup` in `.quality/testnet-feature-matrix.toml`): no
+//! production transaction consumes this experimental
 //! transcript model. Its hash-derived shares are not a threshold OPRF and the
 //! caller-supplied plaintext transcript is not a zero-knowledge ownership
 //! proof. The public request/upload methods stay closed on testnet until both
@@ -393,7 +394,6 @@ impl PrivateDedupEngine {
     /// # Errors
     ///
     /// Returns [`PrivateDedupError::ClosedOnNetwork`] under the testnet gate.
-    /// Convenience: exposed for B.U.D. threshold OPRF client request builder.
     #[cfg(test)]
     fn request_oprf_token(
         &mut self,
@@ -530,7 +530,6 @@ impl PrivateDedupEngine {
     /// Publicly visible epoch summary (batched counter only; zero hit/miss
     /// breakdown).
     #[must_use]
-    /// Convenience: exposed for B.U.D. private-dedup epoch summary reader.
     #[cfg(test)]
     fn public_epoch_summary(&self, epoch: u64) -> PublicEpochDedupSummary {
         self.epoch_summaries

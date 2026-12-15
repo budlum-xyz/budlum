@@ -478,7 +478,6 @@ pub enum CatalogOp {
     },
 }
 
-/// This type is exposed for callers of the `Catalog` methods, which return it.
 ///
 /// Why a catalog does not open or does not take an operation.
 ///

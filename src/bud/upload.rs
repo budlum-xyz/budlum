@@ -1,7 +1,7 @@
 //! B.U.D. upload sessions (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
 //! `bud_storageUploadFinish`), `/budlum/bud/upload/1` limits, pixel-verification
 //! sampling rule, and a fail-closed bound on the still-eager upload path (Sections 6.4 & 6.21.1).
-//! exposed for `/budlum/bud/upload/1` stream handlers and `BudRpcService`.
+//! `src/bud/rpc.rs` and `src/bud/delivery.rs` run sessions through it.
 
 use super::bof1::{Bof1Error, Flags, Object, CODEC_RAW};
 use super::content_id::{ContentId, PublicHasher};

@@ -33,7 +33,7 @@
 //! ([`MAX_BOARD_CAPSULE_DAYS`]) and the owner's choice (nothing goes to the
 //! board by itself) are the mitigations.
 //!
-//! WIRING: `BudRegistry` seats keys, checks board capsules at issue and
+//! `src/bud/registry.rs` seats keys, checks board capsules at issue and
 //! records consumption and reports; `bud_storageGetBoard` answers the
 //! selection a wallet seals to.
 
@@ -276,7 +276,7 @@ fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEX
     pt
 }
 
-/// WIRING: library - the board flow runs in clients, not in the node: the
+/// The board flow runs in clients, not in the node: the
 /// seller seals here, a member answers with `release_share`, the buyer opens
 /// with `open_released`.
 ///

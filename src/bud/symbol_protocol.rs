@@ -1,6 +1,6 @@
 //! B.U.D. request-response symbol protocols (`/budlum/bud/symbols/1` and
 //! `/budlum/bud/custody/1`) and Mobile Wi-Fi-by-default serving policy.
-//! exposed for libp2p symbol protocol handlers, `BudContentGateway`, and `BudRpcService`.
+//! `src/bud/rpc.rs`, `src/bud/delivery.rs` and `src/bud/duty/repair.rs` use it.
 //!
 //! Protocols and bounds:
 //! * `/budlum/bud/symbols/1`: client requests an ESI range from a segment
@@ -10,8 +10,6 @@
 //!   a new holder (`1` stream per share, at most `4` concurrent streams per peer).
 //! * Mobile validators serve symbols only on unmetered networks (Wi-Fi) by
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
-//!
-//! WIRING: library - verify_item_symbol: the reader-side check a client runs on one symbol it fetched; the node answers symbol requests and does not verify its own answers.
 
 use super::custody::{
     prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,

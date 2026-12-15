@@ -14,10 +14,10 @@
 //! inclusion of each object against the checkpoint `bud_root` is checked by
 //! the caller, which holds the roots.
 //!
-//! WIRING: `NftRegistry` extends a chain with [`next_head`] on every mint and
-//! move, `bud_storageGetLineage` answers it checked by [`verify_chain`]; the
-//! tag, the bound, [`head_of`] and [`LineageError`] are exposed for a light
-//! client checking a lineage proof.
+//! `src/socialfi/mod.rs` extends a chain with [`next_head`] on every mint and
+//! move, and `bud_storageGetLineage` in `src/bud/rpc.rs` answers it checked by
+//! [`verify_chain`]; `src/bud/registry.rs` checks a moved NFT's chain the same
+//! way.
 
 use super::content_id::{ContentId, ContentIdKind};
 use serde::{Deserialize, Serialize};

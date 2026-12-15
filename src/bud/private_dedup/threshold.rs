@@ -1,6 +1,7 @@
 //! Private cross-owner deduplication for sealed B.U.D. objects.
 //!
-//! exposed for expansion-tier sealed deduplication, threshold OPRF evaluation, and epoch-batched reference settlement.
+//! Unwired by decision: `.quality/testnet-feature-matrix.toml` lists
+//! `private_dedup` closed, and only tests build the engine.
 //!
 //! YK1 ownership predicates require the gated `VerifyInference` opcode; no
 //! private-dedup proof is accepted by the default testnet schedule. The
@@ -34,11 +35,9 @@ use super::super::seal::padme_padded_len;
 ///
 /// Its transcript shares are not a threshold OPRF, and YK1 cannot attest
 /// private ownership under the gated production proof schedule.
-/// Convenience: exposed for launch configuration gates.
 pub const TESTNET_PRIVATE_DEDUP_ENABLED: bool = false;
 
 /// Maximum private deduplication OPRF queries per account per epoch.
-/// Convenience: exposed for rate-limiter inspection and tests.
 #[cfg(test)]
 const MAX_PRIVATE_DEDUP_QUERIES_PER_EPOCH: u32 = 16;
 
@@ -48,7 +47,6 @@ const OWNERSHIP_PROOF_DOMAIN: &[u8] = b"budlum/bud/private-dedup/budzero-ownersh
 const BLINDED_NFT_DOMAIN: &[u8] = b"budlum/bud/private-dedup/blinded-nft/v1";
 
 /// Errors raised by private cross-owner sealed deduplication.
-/// Convenience: exposed for upload gateway and RPC callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(test)]
 enum PrivateDedupError {
@@ -65,7 +63,6 @@ enum PrivateDedupError {
 }
 
 /// `BudZero` Plonky3 STARK-backed ownership proof bundle.
-/// Convenience: exposed for upload prover and verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg(test)]
 struct OwnershipProofBundle {
@@ -114,7 +111,6 @@ impl OwnershipProofBundle {
     /// Production refuses while YK1's proof opening gate is closed; never return
     /// an invalid placeholder bundle that a caller could mistake for a
     /// successfully produced proof.
-    /// Convenience: exposed for client-side `BudZero` prover integration.
     ///
     /// # Errors
     ///
@@ -234,7 +230,6 @@ impl OwnershipProofBundle {
 /// - Uniform `charged_fee_atoms` drawn from the sealed pool average (`sealed_pool_average_fee_atoms`),
 /// - Reference counts are updated only inside [`PrivateDedupEngine::flush_epoch_batch`].
 ///
-/// Convenience: exposed for Deed/NFT minting records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg(test)]
 struct BlindedDedupRecord {
@@ -244,7 +239,6 @@ struct BlindedDedupRecord {
 }
 
 /// Request parameters for [`PrivateDedupEngine::submit_sealed_upload`].
-/// Convenience: exposed for upload validator admission.
 #[derive(Debug, Clone)]
 #[cfg(test)]
 struct SealedDedupSubmission {
@@ -257,7 +251,6 @@ struct SealedDedupSubmission {
 }
 
 /// Private cross-owner deduplication coordinator.
-/// Convenience: exposed for upload validators and expansion storage state.
 #[derive(Debug, Clone)]
 #[cfg(test)]
 struct PrivateDedupEngine {
@@ -274,7 +267,6 @@ struct PrivateDedupEngine {
 #[cfg(test)]
 impl PrivateDedupEngine {
     /// Create a new [`PrivateDedupEngine`].
-    /// Convenience: exposed for storage state initialization.
     #[must_use]
     #[cfg(test)]
     pub const fn new(enabled: bool, sealed_pool_average_fee_atoms: u64) -> Self {
@@ -291,7 +283,6 @@ impl PrivateDedupEngine {
     }
 
     /// Publicly observable reference count snapshot (updated ONLY at epoch flush boundaries).
-    /// Convenience: exposed for epoch audit inspection.
     #[must_use]
     #[cfg(test)]
     fn public_epoch_ref_total(&self) -> u64 {
@@ -302,7 +293,6 @@ impl PrivateDedupEngine {
     ///
     /// Verifies the attached `BudZero` STARK ownership proof via `bud_proof::predicates`
     /// and enforces per-epoch rate limits and reference-count batching.
-    /// Convenience: exposed for sealed upload pipeline.
     ///
     /// # Errors
     ///
@@ -365,7 +355,6 @@ impl PrivateDedupEngine {
     }
 
     /// Flush batched reference counts at epoch boundary.
-    /// Convenience: exposed for end-of-epoch storage settlement.
     #[cfg(test)]
     fn flush_epoch_batch(&mut self) -> usize {
         let touched = self.pending_epoch_deltas.len();

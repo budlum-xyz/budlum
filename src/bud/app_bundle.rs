@@ -339,7 +339,7 @@ impl AppIsolationPolicy {
         Ok(())
     }
 
-    /// Convenience: whether the policy lets the app call `method`.
+    /// Whether the policy lets the app call `method`.
     ///
     /// A policy entry is a prefix, so `bud_storage` allows
     /// `bud_storageGetGrant` and `bud_storageGetObject`.

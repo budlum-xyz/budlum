@@ -25,7 +25,6 @@ const SINGLE_FRAME_PREFIX: &str = "BUD:";
 /// bytes fill the 4 296 characters of a version-40 level-L symbol.
 const SINGLE_FRAME_MAX_BYTES: usize = 2861;
 
-/// This type is exposed for callers of `base45_decode`, `object_from_single_frame_png`, `single_frame_png`, which name it in their signatures.
 ///
 /// Why an object has no Single Frame, or a symbol is not one.
 ///

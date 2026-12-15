@@ -1,5 +1,5 @@
 //! Access tiering and temperature observation log.
-//! exposed for RPC access telemetry and archival tier monitoring.
+//! `src/bud/rpc.rs` records every read through it.
 //!
 //! [`AccessTierTracker`] records access observations, [`TierTransition`]
 //! events and archival candidates. It only observes: no network converts an
@@ -80,7 +80,6 @@ impl AccessTierTracker {
 
     /// Track a newly observed object (`is_sealed` prevents validator-side tier conversion
     /// and latches monotonically so a sealed object is never downgraded to public).
-    /// Convenience: exposed for upload and registration telemetry.
     fn track_object(&mut self, object: ObjectKey, is_sealed: bool) {
         if let Some(existing) = self.objects.get_mut(&object) {
             existing.is_sealed |= is_sealed;
@@ -103,7 +102,7 @@ impl AccessTierTracker {
     }
 
     /// Record a paid view or gateway read at `now_secs` and evaluate tier change.
-    /// Convenience: exposed for RPC paid-view telemetry.
+    /// Convenience: `src/bud/rpc.rs` records every read through it.
     pub fn record_access(
         &mut self,
         object: ObjectKey,
@@ -125,7 +124,6 @@ impl AccessTierTracker {
 
     /// Evaluate the current [`AccessTier`] of `object` at `now_secs` and append a
     /// [`TierTransition`] if its tier changed.
-    /// Convenience: exposed for periodic tier observation sweeps.
     fn evaluate_tier(&mut self, object: ObjectKey, now_secs: u64) -> AccessTier {
         let Some(entry) = self.objects.get_mut(&object) else {
             return AccessTier::Normal;
@@ -182,7 +180,6 @@ impl AccessTierTracker {
     }
 
     /// Recorded [`TierTransition`] observations.
-    /// Convenience: exposed for RPC diagnostics and tests.
     #[must_use]
     #[cfg(test)]
     fn transitions(&self) -> &[TierTransition] {
@@ -195,7 +192,6 @@ impl AccessTierTracker {
     /// Off on testnet (`AccessTierTracker::testnet_converts_objects() == false`);
     /// returns an empty list when `expansion_enabled == false` and never
     /// selects sealed objects (`is_sealed == true`).
-    /// Convenience: exposed for expansion-tier archival re-encoding sweeps.
     #[must_use]
     #[cfg(test)]
     fn expansion_archival_candidates(
