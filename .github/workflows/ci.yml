@@ -1896,6 +1896,20 @@ jobs:
           shared-key: fuzz
       - name: Install cargo-fuzz
         run: cargo +nightly-2026-10-09 install --locked cargo-fuzz
+      # The sanitized, coverage-instrumented budlum-core is one compiler
+      # process close to the runner's memory: main's build finishes in about
+      # 23 minutes, and a larger tree had the runner stopped ("received a
+      # shutdown signal") 22 to 25 minutes in, mid-build, three runs in a row.
+      # A swap file turns that cliff into a slower build.
+      - name: Swap for the instrumented build
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 8G /swapfile-fuzz
+          sudo chmod 600 /swapfile-fuzz
+          sudo mkswap /swapfile-fuzz
+          sudo swapon /swapfile-fuzz
+          free -m
+          df -h /
       # The corpus is carried across runs. Without this every run starts from
       # an empty corpus, so the same 60 seconds re-explores the same shallow
       # surface each time and the gate never gets deeper. `fuzz-nightly.yml`
