@@ -1,15 +1,10 @@
 ![Budlum](assets/budlum-consensus-of-consensuses.png)
 
-# Budlum
+Budlum, the Consensus of Consensuses.
 
-**Budlum is the consensus of consensuses.** It unites different consensus
-systems in one structure: every network, whether it runs proof of work, proof
-of stake, BFT or proof of authority, joins Budlum as a domain and keeps its
-own rules and its own validators. Budlum does not replace their consensus. It
-verifies each domain's finality proof, records what every domain finalized in
-one `GlobalBlockHeader`, and lets value and data move between domains without
-relayers. Every Web3 ecosystem meets in one common structure: everything is
-provable and all data is shareable.
+𝘖𝘯𝘦 𝘱𝘳𝘰𝘰𝘧. 𝘌𝘷𝘦𝘳𝘺 𝘯𝘦𝘵𝘸𝘰𝘳𝘬.
+
+From SWIFT to mBridge, from Bitcoin to Ethereum, from PoW to PoA, every financial system, every blockchain and every consensus meets in a single provable ground.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)

@@ -1,16 +1,10 @@
 ![Budlum](assets/budlum-konsensuslerin-konsensusu.png)
 
-# Budlum
+Budlum: Konsensüslerin Konsensüsü.
 
-**Budlum, konsensüslerin konsensüsüdür.** Farklı konsensüs sistemlerini tek
-bir yapıda birleştirir: iş ispatı, pay ispatı, BFT ya da yetki ispatı, hangi
-konsensüsle çalışırsa çalışsın her ağ Budlum'a bir alan (domain) olarak
-katılır ve kendi kurallarını, kendi doğrulayıcılarını korur. Budlum onların
-konsensüsünün yerine geçmez. Her alanın kesinlik kanıtını doğrular, her alanın
-kesinleştirdiğini tek bir `GlobalBlockHeader` içinde kaydeder ve değerin ve
-verinin alanlar arasında aracısız taşınmasını sağlar. Bütün Web3
-ekosistemleri tek bir ortak yapıda buluşur: her şey kanıtlanır, bütün veri
-paylaşılabilir.
+Tek kanıt. Tüm ağlar.
+
+SWIFT'ten mBridge'e, Bitcoin'den Ethereum'a, PoW'den PoA'ya kadar her finans sistemi, her blokzincir ve her konsensüs tek bir kanıtlanabilir zeminde buluşuyor.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
