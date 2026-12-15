@@ -115,7 +115,7 @@ fn load_aggregator_key(
     path: &str,
     network: budlum_core::core::chain_config::Network,
 ) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
     use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
     let seed = read_aggregator_seed(path)?;
     let height = if network == budlum_core::core::chain_config::Network::Devnet {
@@ -931,7 +931,7 @@ async fn async_main() {
                 std::process::exit(1);
             };
             // No PQ mechanism is asked for: the validator's post-quantum
-            // signature is its lane A (BPQS) attestation, which no token
+            // signature is its lane A (BUDL) attestation, which no token
             // mechanism serves.
             // Parse and floor-check, then ask the vendor policy.
             //

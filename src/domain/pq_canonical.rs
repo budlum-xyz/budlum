@@ -11,7 +11,7 @@
 //!
 //! A recovery stage is trusted through a seal, and a seal is trusted only
 //! when a post-quantum signature family stands behind it. Every seal here is
-//! signed by both local lanes with hash signatures of two families (BPQS
+//! signed by both local lanes with hash signatures of two families (BUDL
 //! over SHAKE-256 for lane A, LMS over SHA-256 for lane B):
 //!
 //! - **Polyp**: the latest deep lock (hourly). The commitment is the deep
@@ -41,7 +41,7 @@ pub const MAX_CERTIFICATE_ENTRIES: usize = 512;
 pub const MAX_FINALITY_ENTRIES: usize = 1_024;
 
 /// The schemes behind every LDF seal: both lanes' hash signatures.
-pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BPQS2_L5, SchemeId::LMS_SHA256];
+pub const LDF_SCHEMES: [SchemeId; 2] = [SchemeId::BUDL2_L5, SchemeId::LMS_SHA256];
 
 /// Which kind of seal stands behind a stage commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -375,7 +375,7 @@ mod tests {
             10,
             &[
                 SchemeId::LMS_SHA256,
-                SchemeId::BPQS2_L5,
+                SchemeId::BUDL2_L5,
                 SchemeId::LMS_SHA256,
             ],
         );

@@ -1,10 +1,10 @@
 [package]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
-description = "Budlum lane signatures: BPQS over SHAKE-256 (lane A) and LMS over SHA-256 (lane B)."
+description = "Budlum lane signatures: BUDL over SHAKE-256 (lane A) and LMS over SHA-256 (lane B)."
 
 # Deliberately minimal: the research acceptance bar wants a surface a
 # third-party auditor can read in one sitting. sha3 gives the SHA3-256
@@ -17,7 +17,7 @@ keccak = { version = "0.2", default-features = false }
 # SHA-256 for the LMS signature of the work lane (lane B).
 sha2 = { version = "0.11", default-features = false }
 
-# The research bench compares the BPQS fast lane with the stateless-hash
+# The research bench compares the BUDL fast lane with the stateless-hash
 # family baseline; no ML-DSA dependency is enabled in this crate.
 [dev-dependencies]
 slh-dsa = "=0.2.0"

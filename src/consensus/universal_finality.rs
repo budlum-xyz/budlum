@@ -141,7 +141,7 @@ pub struct FinalityGuarantee {
 
 impl FinalityGuarantee {
     /// Canonical guarantee of Budlum's hub: LDF finality, two local lanes
-    /// signing with hash signatures of two families (BPQS over SHAKE-256 and
+    /// signing with hash signatures of two families (BUDL over SHAKE-256 and
     /// LMS over SHA-256). There is no lattice signature in finality.
     #[must_use]
     pub const fn settlement_hub() -> Self {

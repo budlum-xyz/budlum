@@ -17,7 +17,7 @@ mod aggregation_network_tests {
 
     use tokio::time::sleep;
 
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
     use zeroize::Zeroizing;
 
     use crate::aggregation::agg_key::AggregatorKey;

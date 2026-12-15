@@ -2,15 +2,17 @@
 //!
 //! # What this protects
 //!
-//! `README.md` lines 1 to 8 are the project's definition: the title and the
-//! paragraph that says what the consensus of consensuses is (two lanes that
-//! check each other, finality only when both have signed, echoes on top, one
-//! common structure). `README.tr.md` lines 1 to 7 are the same block in
-//! Turkish. Their SHA-256 digests, over the LF line endings, are:
+//! `README.md` lines 1 to 12 are the project's definition: the banner, the
+//! title and the paragraph that says what the consensus of consensuses is
+//! (every consensus joins as a domain under its own rules, the hub verifies
+//! their finality proofs in one header and moves value and data between
+//! domains without relayers, one common structure). `README.tr.md` lines 1
+//! to 13 are the same block in Turkish. Their SHA-256 digests, over the LF
+//! line endings, are:
 //!
 //! ```text
-//! README.md      1..8  77c8206bdb47fcd434885874f5c6e997dc7bd4332234764269615914cb724047
-//! README.tr.md   1..7  c1fd1b459d1d6dcb532ba8e81aae1f8229706b91f3493c8471d10eb05fbff41b
+//! README.md      1..12 1a52f8ab55f01493af9bf16ffc5f8d433712f1951fef93aeeeca9bfed9e30d16
+//! README.tr.md   1..13 fddf422b5dc66c6e0a8ecc259b94a2c166e471ba1d935922c9c1d9bac053f4c6
 //! ```
 //!
 //! # Why a digest and not a reader
@@ -39,13 +41,13 @@ struct Block {
 const BLOCKS: &[Block] = &[
     Block {
         file: "README.md",
-        lines: 8,
-        sha256: "77c8206bdb47fcd434885874f5c6e997dc7bd4332234764269615914cb724047",
+        lines: 12,
+        sha256: "1a52f8ab55f01493af9bf16ffc5f8d433712f1951fef93aeeeca9bfed9e30d16",
     },
     Block {
         file: "README.tr.md",
-        lines: 7,
-        sha256: "c1fd1b459d1d6dcb532ba8e81aae1f8229706b91f3493c8471d10eb05fbff41b",
+        lines: 13,
+        sha256: "fddf422b5dc66c6e0a8ecc259b94a2c166e471ba1d935922c9c1d9bac053f4c6",
     },
 ];
 

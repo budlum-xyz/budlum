@@ -216,7 +216,7 @@ fn a_deleted_object_leaves_a_fact_and_notifies_its_mirrors() {
 fn run_ldf(state: &mut AccountState) {
     use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
     use crate::consensus::ldf::sig::{Lane, LaneSigner};
-    let signer = LaneSigner::lms(budlum_bpqs::lms::LmsHeight::H5, [7; 32], [7; 16]);
+    let signer = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [7; 32], [7; 16]);
     let mut committee = LaneSet::new(Lane::B);
     committee
         .insert(LaneMember {

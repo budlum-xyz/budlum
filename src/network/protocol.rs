@@ -112,7 +112,7 @@ pub enum NetworkMessage {
         voter_id: String,
         sig_bls: Vec<u8>,
         auth_sig: Vec<u8>,
-        /// The signer's lane A (BPQS) attestation of the same checkpoint;
+        /// The signer's lane A (BUDL) attestation of the same checkpoint;
         /// see [`crate::chain::finality::Precommit::lane_sig`].
         lane_sig: Vec<u8>,
     },

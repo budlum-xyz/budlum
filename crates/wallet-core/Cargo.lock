@@ -60,7 +60,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "budlum-bpqs"
+name = "budlum-budl"
 version = "0.1.0"
 dependencies = [
  "keccak",
@@ -76,7 +76,7 @@ version = "0.1.0"
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
- "budlum-bpqs",
+ "budlum-budl",
  "hex",
  "serde",
  "sha2",
@@ -87,7 +87,7 @@ dependencies = [
 name = "budlum-wallet-core"
 version = "0.1.0"
 dependencies = [
- "budlum-bpqs",
+ "budlum-budl",
  "budlum-note-packing",
  "budlum-types",
  "ed25519-dalek",

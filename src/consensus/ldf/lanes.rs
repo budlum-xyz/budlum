@@ -74,7 +74,7 @@ pub enum LaneError {
         got: u32,
     },
     /// A lane A signature at a chain epoch the leaf map already holds for
-    /// the member: a BPQS-2 leaf is spent once.
+    /// the member: a BUDL-2 leaf is spent once.
     EpochSpent {
         member: [u8; 32],
         last: u64,
@@ -735,7 +735,7 @@ mod tests {
         assert!(chain.reveal_for(&[0u8; 32]).is_none());
     }
     use crate::consensus::ldf::sig::LaneSigner;
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     fn lms_key(i: u8) -> LaneKey {
         LaneSigner::lms(LmsHeight::H5, [i; 32], [i; 16]).key()
@@ -754,9 +754,9 @@ mod tests {
         assert!(work_bond_floor(devnet) >= MIN_WORK_BOND);
     }
 
-    fn bpqs_key(i: u8) -> LaneKey {
-        LaneKey::Bpqs {
-            row: crate::consensus::ldf::sig::BpqsRow::TestFast,
+    fn budl_key(i: u8) -> LaneKey {
+        LaneKey::Budl {
+            row: crate::consensus::ldf::sig::BudlRow::TestFast,
             root: [i; 32],
             window: 5,
             era_start: 0,
@@ -770,7 +770,7 @@ mod tests {
             a.insert(LaneMember {
                 id: [i; 32],
                 weight: 10,
-                key: bpqs_key(i),
+                key: budl_key(i),
                 export_key: Vec::new(),
             })
             .unwrap();
@@ -801,7 +801,7 @@ mod tests {
             s.insert(LaneMember {
                 id: [i; 32],
                 weight: 10,
-                key: bpqs_key(i),
+                key: budl_key(i),
                 export_key: Vec::new(),
             })
             .unwrap();
@@ -827,7 +827,7 @@ mod tests {
         a.insert(LaneMember {
             id: [1; 32],
             weight: 10,
-            key: bpqs_key(1),
+            key: budl_key(1),
             export_key: Vec::new(),
         })
         .unwrap();

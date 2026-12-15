@@ -1,4 +1,4 @@
-//! Hash backend seam. The whole construction is written against `BpqsHash`;
+//! Hash backend seam. The whole construction is written against `BudlHash`;
 //! parameter rows never touch a concrete hash directly. Both backends are
 //! FIPS 202 members; no algebraic hash sits behind the seam.
 //!
@@ -35,7 +35,7 @@ use sha3::{Digest, Sha3_256};
 /// Anything the construction needs from a hash family: one deterministic,
 /// domain-separated 32-byte digest. Parameter rows with N < 32 truncate
 /// under their own domain (see crate doc).
-pub trait BpqsHash {
+pub trait BudlHash {
     /// Compute a 32-byte digest over `parts` bound to `domain`.
     fn digest32(domain: &[u8], parts: &[&[u8]]) -> [u8; 32];
 }
@@ -45,7 +45,7 @@ pub trait BpqsHash {
 /// bytes afterwards.
 pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     let Ok(dom_len) = u16::try_from(domain.len()) else {
-        panic!("BPQS domain tag exceeds u16::MAX");
+        panic!("BUDL domain tag exceeds u16::MAX");
     };
     let mut frame =
         Vec::with_capacity(2 + domain.len() + parts.iter().map(|p| 4 + p.len()).sum::<usize>());
@@ -53,7 +53,7 @@ pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     frame.extend_from_slice(domain);
     for part in parts {
         let Ok(part_len) = u32::try_from(part.len()) else {
-            panic!("BPQS hash part exceeds u32::MAX");
+            panic!("BUDL hash part exceeds u32::MAX");
         };
         frame.extend_from_slice(&part_len.to_le_bytes());
         frame.extend_from_slice(part);
@@ -68,7 +68,7 @@ pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 /// SHAKE-256 and this stays as its cross-check.
 pub struct Sha3_256Hash;
 
-impl BpqsHash for Sha3_256Hash {
+impl BudlHash for Sha3_256Hash {
     fn digest32(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         let mut hasher = Sha3_256::new();
         hasher.update(frame_bytes(domain, parts));
@@ -126,7 +126,7 @@ mod hash_tests {
     }
 
     #[test]
-    #[should_panic(expected = "BPQS domain tag exceeds u16::MAX")]
+    #[should_panic(expected = "BUDL domain tag exceeds u16::MAX")]
     fn frame_bytes_rejects_domain_length_u16_truncation() {
         let overlong = alloc::vec![b'A'; usize::from(u16::MAX) + 1];
         let _ = Sha3_256Hash::digest32(&overlong, &[b"x"]);

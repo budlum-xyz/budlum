@@ -6,7 +6,7 @@ pragma solidity 0.8.26;
 /// @title BudlumLms
 /// @notice RFC 8554 LMS signature verification, `LMOTS_SHA256_N32_W4` with
 ///         `LMS_SHA256_M32_H5`, `H10` or `H15`: the scheme the Budlum work
-///         lane (lane B) signs with, verified the way `budlum_bpqs::lms::verify`
+///         lane (lane B) signs with, verified the way `budlum_budl::lms::verify`
 ///         does. Every hash is one call to the SHA-256 precompile; the
 ///         Winternitz chains run over one reused scratch buffer, so the
 ///         memory a transaction expands stays flat however many signatures it

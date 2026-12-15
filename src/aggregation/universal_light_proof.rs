@@ -1743,7 +1743,7 @@ mod modern_domain_kind_tests {
         let ctx = TickCtx::from_seed(
             compiled.hub_chain_id,
             &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_bpqs::lms::LmsHeight::H5,
+            budlum_budl::lms::LmsHeight::H5,
         );
         let registry = SchemeStatusRegistry::genesis();
 
@@ -1874,7 +1874,7 @@ mod modern_domain_kind_tests {
         let ctx = TickCtx::from_seed(
             compiled.hub_chain_id,
             &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_bpqs::lms::LmsHeight::H5,
+            budlum_budl::lms::LmsHeight::H5,
         );
         let registry = SchemeStatusRegistry::genesis();
         let (bundle, sorted, _metrics) =
@@ -2177,7 +2177,7 @@ mod input_hash_binding_tests {
         let ctx = TickCtx::from_seed(
             compiled.hub_chain_id,
             &zeroize::Zeroizing::new([0xCD; 32]),
-            budlum_bpqs::lms::LmsHeight::H5,
+            budlum_budl::lms::LmsHeight::H5,
         );
         let registry = SchemeStatusRegistry::genesis();
         const CHECKPOINT_HEIGHT: u64 = 25;

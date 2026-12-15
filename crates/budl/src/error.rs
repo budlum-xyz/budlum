@@ -4,9 +4,9 @@
 
 use core::fmt;
 
-/// Every way a BPQS operation can refuse.
+/// Every way a BUDL operation can refuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BpqsError {
+pub enum BudlError {
     /// The caller asked for more than `q_max` signatures inside one epoch.
     /// Few-time relaxation has a hard ceiling; breaching it is a protocol
     /// fault, not a key compromise - the error is surfaced, never silently
@@ -42,33 +42,33 @@ pub enum BpqsError {
     Malformed(&'static str),
 }
 
-impl fmt::Display for BpqsError {
+impl fmt::Display for BudlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BpqsError::QuotaExceeded { epoch, attempted } => write!(
+            BudlError::QuotaExceeded { epoch, attempted } => write!(
                 f,
                 "epoch {epoch}: signature call #{attempted} exceeds the few-time ceiling"
             ),
-            BpqsError::EpochMismatch {
+            BudlError::EpochMismatch {
                 expected,
                 in_signature,
             } => write!(
                 f,
                 "self-timestamp refusal: verifier epoch {expected}, signature epoch {in_signature}"
             ),
-            BpqsError::BadEpochWindow => {
+            BudlError::BadEpochWindow => {
                 write!(f, "epoch window is zero; height derivation is undefined")
             }
-            BpqsError::BadAuthPath => write!(f, "merkle authentication path refused"),
-            BpqsError::BadChain => write!(f, "winternitz chain verification refused"),
-            BpqsError::QuotaStateUnknown => write!(
+            BudlError::BadAuthPath => write!(f, "merkle authentication path refused"),
+            BudlError::BadChain => write!(f, "winternitz chain verification refused"),
+            BudlError::QuotaStateUnknown => write!(
                 f,
                 "signing refused: the durable per-epoch quota state has not been supplied \
                  (use `resume` for a device that has minted, or `fresh_device` for one that has not)"
             ),
-            BpqsError::Malformed(what) => write!(f, "malformed input: {what}"),
+            BudlError::Malformed(what) => write!(f, "malformed input: {what}"),
         }
     }
 }
 
-impl core::error::Error for BpqsError {}
+impl core::error::Error for BudlError {}

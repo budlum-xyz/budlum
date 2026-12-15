@@ -3,7 +3,7 @@
 //! A new key file is version 3: its address is the Address V4 of the account
 //! policy of account 0, index 0 (`crate::crypto::auth_policy`), and it signs
 //! policy transactions (version 9) with the Ed25519 key, the ML-DSA-87 key
-//! and the BPQS key of the device the file names. Every device has its own
+//! and the BUDL key of the device the file names. Every device has its own
 //! key file and its own hash key; the root key that adds and removes devices
 //! is derived from the entropy only when a policy change is signed.
 //!
@@ -700,7 +700,7 @@ impl KeyFile {
     /// `prf_output` unlocks it ("Sign in with Budlum"). The passkey is a
     /// classical key held by the device authenticator; it signs nothing on
     /// the chain and only opens the file, whose entropy derives the account
-    /// policy (Ed25519, ML-DSA-87 and this device's BPQS-2 key).
+    /// policy (Ed25519, ML-DSA-87 and this device's BUDL-2 key).
     ///
     /// # Errors
     ///

@@ -1,7 +1,7 @@
 //! Account policies: the state behind every policy-signed transaction.
 //!
 //! An account's policy names its Ed25519 key, its ML-DSA-87 key, its
-//! SLH-DSA-SHAKE-256s root key and the BPQS key of every device it uses
+//! SLH-DSA-SHAKE-256s root key and the BUDL key of every device it uses
 //! (`crate::crypto::auth_policy`). A transaction signed under the policy
 //! (signature version 9) is accepted only when
 //!

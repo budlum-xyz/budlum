@@ -248,7 +248,7 @@ fn a_devnet_with_the_aggregation_layer_on_carries_policy_transfers() {
     let aggregator_seed = [0xA6; 32];
     let aggregator = AggregatorKey::new(
         &zeroize::Zeroizing::new(aggregator_seed),
-        budlum_bpqs::lms::LmsHeight::H10,
+        budlum_budl::lms::LmsHeight::H10,
     )
     .address();
     let recipient = Address::from([0x44; 32]);

@@ -124,7 +124,7 @@ pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
 /// A transaction signed under the sender's account policy (`TxV9`): Ed25519,
-/// ML-DSA-87 and a device BPQS key, all three.
+/// ML-DSA-87 and a device BUDL key, all three.
 pub const TX_V9: &[u8] = b"BDLM/TX/V9";
 /// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
 pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";

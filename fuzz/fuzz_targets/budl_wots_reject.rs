@@ -1,5 +1,5 @@
-//! Fuzz harness for the BPQS research line's Winternitz verify path
-//! (milestone M2 wiring: the crates/bpqs reference implementation reached
+//! Fuzz harness for the BUDL research line's Winternitz verify path
+//! (milestone M2 wiring: the crates/budl reference implementation reached
 //! the repo fuzz workspace, per the F2 pre-registration experiment plan).
 //!
 //! What the fuzzer explores: an honest signature chain-set built from a
@@ -25,9 +25,9 @@
 
 #![no_main]
 
-use budlum_bpqs::params::ParamsTestFast;
-use budlum_bpqs::wots::{epoch_secret_chains, sign_chains, verify_chains, vk_of_chains};
-use budlum_bpqs::Sha3_256Hash;
+use budlum_budl::params::ParamsTestFast;
+use budlum_budl::wots::{epoch_secret_chains, sign_chains, verify_chains, vk_of_chains};
+use budlum_budl::Sha3_256Hash;
 use libfuzzer_sys::fuzz_target;
 
 const LEN: usize = 67; // ParamsTestFast::LEN, pinned for the mutation walk
@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Property 1: honesty canary, checked BEFORE any mutation applies.
     let rebuilt = verify_chains::<Sha3_256Hash, ParamsTestFast>(&sig, &msg);
-    assert_eq!(rebuilt, vk, "honest BPQS signature must always verify");
+    assert_eq!(rebuilt, vk, "honest BUDL signature must always verify");
 
     // Property 2: apply fuzz-driven bit damage across the revealed segments
     // (including the zero tail beyond LEN, which the crate treats as padding

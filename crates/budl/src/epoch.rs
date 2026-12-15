@@ -8,7 +8,7 @@
 //! cannot be played forward, because the verifier re-derives the epoch from
 //! chain height instead of trusting any timestamp inside the signature.
 
-use crate::error::BpqsError;
+use crate::error::BudlError;
 
 /// Length of one epoch in blocks. Must be chosen once by the integration;
 /// `floor(height / W)` flips exactly once per window, and the anchor flow
@@ -23,14 +23,14 @@ pub struct EpochWindow(pub u64);
 ///
 /// Refusal class: a zero window is a configuration error and must be told
 /// loudly instead of dividing silently.
-pub fn epoch_of(height: u64, window: EpochWindow) -> Result<u32, BpqsError> {
+pub fn epoch_of(height: u64, window: EpochWindow) -> Result<u32, BudlError> {
     if window.0 == 0 {
-        return Err(BpqsError::BadEpochWindow);
+        return Err(BudlError::BadEpochWindow);
     }
     // The truncating cast wrapped heights at 2^32 back to small,
     // in-range epochs. A height the epoch arithmetic cannot hold is refused.
     u32::try_from(height / window.0)
-        .map_err(|_| BpqsError::Malformed("epoch does not fit the tree's u32 headroom"))
+        .map_err(|_| BudlError::Malformed("epoch does not fit the tree's u32 headroom"))
 }
 
 /// The leaf map of one key, synchronized with the chain: leaf `i` of the
@@ -57,10 +57,10 @@ impl LeafMap {
     ///
     /// # Errors
     ///
-    /// [`BpqsError::BadEpochWindow`] for a zero window.
-    pub const fn chain_epoch(&self, height: u64) -> Result<u64, BpqsError> {
+    /// [`BudlError::BadEpochWindow`] for a zero window.
+    pub const fn chain_epoch(&self, height: u64) -> Result<u64, BudlError> {
         if self.window.0 == 0 {
-            return Err(BpqsError::BadEpochWindow);
+            return Err(BudlError::BadEpochWindow);
         }
         Ok(height / self.window.0)
     }
@@ -69,19 +69,19 @@ impl LeafMap {
     ///
     /// # Errors
     ///
-    /// [`BpqsError::BadEpochWindow`] for a zero window, and
-    /// [`BpqsError::Malformed`] for a height before the era or past its end.
-    pub fn leaf_at(&self, height: u64) -> Result<u32, BpqsError> {
+    /// [`BudlError::BadEpochWindow`] for a zero window, and
+    /// [`BudlError::Malformed`] for a height before the era or past its end.
+    pub fn leaf_at(&self, height: u64) -> Result<u32, BudlError> {
         let epoch = self.chain_epoch(height)?;
         let leaf = epoch
             .checked_sub(self.era_start)
-            .ok_or(BpqsError::Malformed("height is before the key's era"))?;
+            .ok_or(BudlError::Malformed("height is before the key's era"))?;
         if leaf >= self.leaves {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "height is past the key's era; the next era's key signs it",
             ));
         }
-        u32::try_from(leaf).map_err(|_| BpqsError::Malformed("leaf does not fit u32"))
+        u32::try_from(leaf).map_err(|_| BudlError::Malformed("leaf does not fit u32"))
     }
 
     /// The first chain epoch past this era: where the next era's key starts.
@@ -120,7 +120,7 @@ mod epoch_tests {
 
     #[test]
     fn zero_window_is_a_loud_config_refusal() {
-        assert_eq!(epoch_of(12, EpochWindow(0)), Err(BpqsError::BadEpochWindow));
+        assert_eq!(epoch_of(12, EpochWindow(0)), Err(BudlError::BadEpochWindow));
     }
 
     #[test]
@@ -143,6 +143,6 @@ mod epoch_tests {
             window: EpochWindow(0),
             ..map
         };
-        assert_eq!(zero.leaf_at(5), Err(BpqsError::BadEpochWindow));
+        assert_eq!(zero.leaf_at(5), Err(BudlError::BadEpochWindow));
     }
 }

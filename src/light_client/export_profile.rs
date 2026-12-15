@@ -12,7 +12,7 @@
 //! the checkpoint with BLS, and two thirds of the work-lane committee signed
 //! its subject with LMS. Lane A's BLS keys are committed in the lane A set
 //! root (each member's `export_key`), so the target checks them against the
-//! root the certified subject names; the BPQS lane key enters only by its
+//! root the certified subject names; the BUDL lane key enters only by its
 //! digest. There is no BLS-only mode, no optimistic window, no fixed
 //! attesting key, no ML-DSA and no Ed25519 path, and a target contract has
 //! no admin key, no upgrade path and no pause switch. A target without a
@@ -199,7 +199,7 @@ pub fn g1_neg_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
 pub fn lms_public_key(member: &LaneMemberWire) -> Option<Vec<u8>> {
     match crate::consensus::ldf::sig::LaneKey::from_bytes(&member.key).ok()? {
         crate::consensus::ldf::sig::LaneKey::Lms { public_key } => Some(public_key),
-        crate::consensus::ldf::sig::LaneKey::Bpqs { .. } => None,
+        crate::consensus::ldf::sig::LaneKey::Budl { .. } => None,
     }
 }
 
@@ -211,7 +211,7 @@ pub(crate) mod tests {
     use crate::consensus::ldf::lanes::LaneMember;
     use crate::consensus::ldf::sig::{Lane, LaneSigner};
     use bls12_381::{G1Affine, G1Projective, G2Affine, Scalar};
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     /// A checkpoint signed by both lanes, with everything a target needs.
     pub(crate) struct Signed {
@@ -245,7 +245,7 @@ pub(crate) mod tests {
         for i in 1..=n {
             let sk = bls_secret(i);
             let pk = G2Affine::from(G2Affine::generator() * sk).to_compressed();
-            let lane_key = LaneSigner::bpqs_test([i; 32], 5).unwrap().key();
+            let lane_key = LaneSigner::budl_test([i; 32], 5).unwrap().key();
             a.insert(LaneMember {
                 id: [i; 32],
                 weight: 10,

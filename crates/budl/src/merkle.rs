@@ -13,16 +13,16 @@
 use alloc::vec::Vec;
 
 use crate::domains;
-use crate::error::BpqsError;
-use crate::hash::BpqsHash;
-use crate::params::BpqsParams;
+use crate::error::BudlError;
+use crate::hash::BudlHash;
+use crate::params::BudlParams;
 
 /// The materialized epoch tree: `levels[0]` is the leaf row,
 /// `levels[T_LOG2][0]` is the root.
 pub type Levels = alloc::vec::Vec<alloc::vec::Vec<[u8; 32]>>;
 
 /// One Merkle leaf: the committed form of an epoch's Winternitz digest.
-pub fn leaf<H: BpqsHash, P: BpqsParams>(vk_digest: &[u8; 32]) -> [u8; 32] {
+pub fn leaf<H: BudlHash, P: BudlParams>(vk_digest: &[u8; 32]) -> [u8; 32] {
     let wide = H::digest32(domains::MERKLE_LEAF, &[&vk_digest[..P::N]]);
     let mut out = [0u8; 32];
     out[..P::N].copy_from_slice(&wide[..P::N]);
@@ -30,7 +30,7 @@ pub fn leaf<H: BpqsHash, P: BpqsParams>(vk_digest: &[u8; 32]) -> [u8; 32] {
 }
 
 /// One parent node, left||right order committed through the domain.
-pub fn node<H: BpqsHash, P: BpqsParams>(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub fn node<H: BudlHash, P: BudlParams>(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let wide = H::digest32(domains::MERKLE_NODE, &[&left[..P::N], &right[..P::N]]);
     let mut out = [0u8; 32];
     out[..P::N].copy_from_slice(&wide[..P::N]);
@@ -42,12 +42,12 @@ pub fn node<H: BpqsHash, P: BpqsParams>(left: &[u8; 32], right: &[u8; 32]) -> [u
 /// materialized because the signer answers an auth path on every signature;
 /// cold-committee ceremonies pay this cost once per member key and hold it
 /// for its at-most-q_max signatures per epoch.
-pub fn build_tree<H: BpqsHash, P: BpqsParams>(
+pub fn build_tree<H: BudlHash, P: BudlParams>(
     vk_digests: &[[u8; 32]],
-) -> Result<([u8; 32], Levels), BpqsError> {
+) -> Result<([u8; 32], Levels), BudlError> {
     let leaf_count = 1usize << P::T_LOG2;
     if vk_digests.len() != leaf_count {
-        return Err(BpqsError::Malformed(
+        return Err(BudlError::Malformed(
             "tree leaves do not match the parameter row's epoch headroom",
         ));
     }
@@ -61,11 +61,11 @@ pub fn build_tree<H: BpqsHash, P: BpqsParams>(
 /// Fold a leaf row (already committed with [`leaf`]) into the tree: the
 /// rebuild a device runs from its stored row once the seeds below its chain
 /// link are gone.
-pub fn fold_leaves<H: BpqsHash, P: BpqsParams>(
+pub fn fold_leaves<H: BudlHash, P: BudlParams>(
     leaves: Vec<[u8; 32]>,
-) -> Result<([u8; 32], Levels), BpqsError> {
+) -> Result<([u8; 32], Levels), BudlError> {
     if leaves.len() != 1usize << P::T_LOG2 {
-        return Err(BpqsError::Malformed(
+        return Err(BudlError::Malformed(
             "tree leaves do not match the parameter row's epoch headroom",
         ));
     }
@@ -86,27 +86,27 @@ pub fn fold_leaves<H: BpqsHash, P: BpqsParams>(
 /// The auth path for leaf `index`, LSB-first (sibling at the leaf row first,
 /// sibling at the row below the root last). Entries past this row's
 /// `T_LOG2` stay zeroed.
-pub fn auth_path<P: BpqsParams>(
+pub fn auth_path<P: BudlParams>(
     levels: &[Vec<[u8; 32]>],
     index: usize,
-) -> Result<[[u8; 32]; 16], BpqsError> {
+) -> Result<[[u8; 32]; 16], BudlError> {
     if P::T_LOG2 > 16 {
-        return Err(BpqsError::Malformed("tree height exceeds the path budget"));
+        return Err(BudlError::Malformed("tree height exceeds the path budget"));
     }
     if levels.len() != P::T_LOG2 + 1 || levels[0].len() != (1usize << P::T_LOG2) {
-        return Err(BpqsError::Malformed(
+        return Err(BudlError::Malformed(
             "tree shape does not match the parameter row",
         ));
     }
     if index >= (1usize << P::T_LOG2) {
-        return Err(BpqsError::Malformed("leaf index out of epoch headroom"));
+        return Err(BudlError::Malformed("leaf index out of epoch headroom"));
     }
     let mut path = [[0u8; 32]; 16];
     let mut cursor = index;
     for h in 0..P::T_LOG2 {
         let sibling = cursor ^ 1;
         if sibling >= levels[h].len() {
-            return Err(BpqsError::Malformed("tree level shorter than expected"));
+            return Err(BudlError::Malformed("tree level shorter than expected"));
         }
         path[h] = levels[h][sibling];
         cursor /= 2;
@@ -115,14 +115,14 @@ pub fn auth_path<P: BpqsParams>(
 }
 
 /// Rebuild the walk from a leaf to the root and refuse on any mismatch.
-pub fn verify_path<H: BpqsHash, P: BpqsParams>(
+pub fn verify_path<H: BudlHash, P: BudlParams>(
     leaf_value: &[u8; 32],
     index: usize,
     path: &[[u8; 32]; 16],
     expected_root: &[u8; 32],
-) -> Result<(), BpqsError> {
+) -> Result<(), BudlError> {
     if P::T_LOG2 > 16 {
-        return Err(BpqsError::Malformed("tree height exceeds the path budget"));
+        return Err(BudlError::Malformed("tree height exceeds the path budget"));
     }
     let mut cur = leaf::<H, P>(leaf_value);
     let mut cursor = index;
@@ -137,7 +137,7 @@ pub fn verify_path<H: BpqsHash, P: BpqsParams>(
     if cur[..P::N] == expected_root[..P::N] {
         Ok(())
     } else {
-        Err(BpqsError::BadAuthPath)
+        Err(BudlError::BadAuthPath)
     }
 }
 
@@ -175,7 +175,7 @@ mod merkle_tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct TooTall;
 
-    impl BpqsParams for TooTall {
+    impl BudlParams for TooTall {
         const N: usize = 16;
         const WIN: u32 = 16;
         const LEN1: usize = 32;
@@ -190,7 +190,7 @@ mod merkle_tests {
         let path = [[0u8; 32]; 16];
         assert_eq!(
             verify_path::<Sha3_256Hash, TooTall>(&[0u8; 32], 0, &path, &[0u8; 32]),
-            Err(BpqsError::Malformed("tree height exceeds the path budget"))
+            Err(BudlError::Malformed("tree height exceeds the path budget"))
         );
     }
 
@@ -203,7 +203,7 @@ mod merkle_tests {
         path[0][0] ^= 0x80;
         assert_eq!(
             verify_path::<Sha3_256Hash, P>(&vks[3], 3, &path, &root),
-            Err(BpqsError::BadAuthPath)
+            Err(BudlError::BadAuthPath)
         );
     }
 
@@ -220,7 +220,7 @@ mod merkle_tests {
         let vks = fake_vks();
         assert_eq!(
             build_tree::<Sha3_256Hash, P>(&vks[..vks.len() - 1]),
-            Err(BpqsError::Malformed(
+            Err(BudlError::Malformed(
                 "tree leaves do not match the parameter row's epoch headroom"
             ))
         );

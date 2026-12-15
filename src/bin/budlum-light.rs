@@ -16,7 +16,7 @@
 //!   "headers": [<BlockHeader>, ...],
 //!   "certificates": [<FinalityCert>, ...],   // BLS half, one per checkpoint
 //!   "ldf_certificates": [<LdfCertificate>, ...], // both lanes, one per checkpoint
-//!   "lane_a": <LaneSet>,                     // the stake lane (BPQS keys)
+//!   "lane_a": <LaneSet>,                     // the stake lane (BUDL keys)
 //!   "committee": <LaneSet>,                  // the work lane committee (LMS keys)
 //!   "global_headers": [                      // optional,
 //!     { "header": <GlobalBlockHeader>, "state_root_body": "<64 hex>" }, ...

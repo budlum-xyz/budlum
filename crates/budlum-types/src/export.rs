@@ -12,7 +12,7 @@
 //! the checkpoint with BLS, and two thirds of the work-lane committee signed
 //! its subject with LMS. Lane A's BLS keys are committed in the lane A set
 //! root (each member's `export_key`), so the target checks them against the
-//! root the certified subject names; the BPQS lane key enters only by its
+//! root the certified subject names; the BUDL lane key enters only by its
 //! digest. There is no BLS-only mode, no optimistic window, no fixed
 //! attesting key, no ML-DSA and no Ed25519 path. A target without a BLS
 //! pairing keeps its verifier closed.
@@ -96,7 +96,7 @@ impl ExportProfile {
     }
 }
 
-/// A lane A member as a target reads it: the BPQS lane key enters only by
+/// A lane A member as a target reads it: the BUDL lane key enters only by
 /// its digest, the BLS key in full.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +107,7 @@ pub struct ExportLaneAMember {
     /// Its stake.
     #[serde(with = "dec_u128")]
     pub weight: u128,
-    /// The digest of its lane A (BPQS) key.
+    /// The digest of its lane A (BUDL) key.
     #[serde(with = "hex32")]
     pub key_digest: [u8; 32],
     /// Its BLS12-381 public key, 96-byte compressed G2 (empty: cannot sign).

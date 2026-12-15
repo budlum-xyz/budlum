@@ -1,7 +1,7 @@
 //! LMS over SHA-256: the hash signature of the work lane (lane B).
 //!
 //! Budlum's two local lanes sign with two different hash families, so a
-//! break of one family alone forges nothing: lane A signs with BPQS over
+//! break of one family alone forges nothing: lane A signs with BUDL over
 //! SHAKE-256 ([`crate::CanonicalHash`]) and lane B signs with this LMS
 //! construction over SHA-256. The byte layout follows RFC 8554 (Leighton-Micali
 //! hash-based signatures) with the parameter sets

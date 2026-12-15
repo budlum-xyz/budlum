@@ -2,7 +2,7 @@
 //!
 //! Lane A of the LDF certificate signs through this surface
 //! (`keygen_root`, `sign_at_height`, `verify_at_height`). Every call path
-//! returns [`BpqsError`] and never panics, under the production deny-lints.
+//! returns [`BudlError`] and never panics, under the production deny-lints.
 //!
 //! ## Ceremony cost, written down for the reviewer
 //!
@@ -17,10 +17,10 @@ use alloc::vec::Vec;
 
 use crate::domains;
 use crate::epoch::{EpochWindow, LeafMap};
-use crate::error::BpqsError;
-use crate::hash::BpqsHash;
+use crate::error::BudlError;
+use crate::hash::BudlHash;
 use crate::merkle;
-use crate::params::BpqsParams;
+use crate::params::BudlParams;
 use crate::seed_chain::SeedChain;
 use crate::wots;
 
@@ -28,7 +28,7 @@ use crate::wots;
 /// signatures are read against and the chain epoch of leaf 0. All three
 /// travel with the keybook entry; the verifier needs no other setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BpqsPublicKey<P: BpqsParams> {
+pub struct BudlPublicKey<P: BudlParams> {
     /// Merkle root over this member's per-epoch verification digests
     /// (meaningful prefix: `P::N` bytes).
     pub root: [u8; 32],
@@ -43,7 +43,7 @@ pub struct BpqsPublicKey<P: BpqsParams> {
     _private: core::marker::PhantomData<P>,
 }
 
-impl<P: BpqsParams> BpqsPublicKey<P> {
+impl<P: BudlParams> BudlPublicKey<P> {
     /// Construct from parts, in the era that starts with the chain.
     pub fn from_parts(root: [u8; 32], window: EpochWindow, params_name: &'static str) -> Self {
         Self::from_parts_in_era(root, window, params_name, 0)
@@ -57,7 +57,7 @@ impl<P: BpqsParams> BpqsPublicKey<P> {
         params_name: &'static str,
         era_start: u64,
     ) -> Self {
-        BpqsPublicKey {
+        BudlPublicKey {
             root,
             window,
             params_name,
@@ -77,13 +77,13 @@ impl<P: BpqsParams> BpqsPublicKey<P> {
     }
 }
 
-/// A BPQS signature. The epoch is carried explicitly (the verifier refuses
+/// A BUDL signature. The epoch is carried explicitly (the verifier refuses
 /// any discrepancy with its own derivation - see
-/// [`BpqsError::EpochMismatch`]), the Winternitz segments prove knowledge of
+/// [`BudlError::EpochMismatch`]), the Winternitz segments prove knowledge of
 /// the epoch secret chains, and the auth path binds the epoch to the
 /// committee member's long-term root.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BpqsSignature<P: BpqsParams> {
+pub struct BudlSignature<P: BudlParams> {
     /// The leaf the signature was minted with: the chain epoch of its height
     /// less the key's era start ([`LeafMap::leaf_at`]).
     pub epoch: u32,
@@ -103,7 +103,7 @@ pub struct BpqsSignature<P: BpqsParams> {
     _private: core::marker::PhantomData<P>,
 }
 
-impl<P: BpqsParams> BpqsSignature<P> {
+impl<P: BudlParams> BudlSignature<P> {
     /// Encoded length: `u32 epoch || randomizer(16) || LEN * N || T_LOG2 * N`.
     #[must_use]
     pub const fn encoded_len() -> usize {
@@ -125,14 +125,14 @@ impl<P: BpqsParams> BpqsSignature<P> {
         out
     }
 
-    /// Decode [`BpqsSignature::to_bytes`].
+    /// Decode [`BudlSignature::to_bytes`].
     ///
     /// # Errors
     ///
-    /// [`BpqsError::Malformed`] for a wrong length.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BpqsError> {
+    /// [`BudlError::Malformed`] for a wrong length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BudlError> {
         if bytes.len() != Self::encoded_len() {
-            return Err(BpqsError::Malformed("signature length"));
+            return Err(BudlError::Malformed("signature length"));
         }
         let mut epoch = [0u8; 4];
         epoch.copy_from_slice(&bytes[0..4]);
@@ -161,13 +161,13 @@ impl<P: BpqsParams> BpqsSignature<P> {
 
 /// The member's working key: its place on the seed chain plus the
 /// materialized tree of its era.
-pub struct BpqsSigner<P: BpqsParams, H: BpqsHash> {
+pub struct BudlSigner<P: BudlParams, H: BudlHash> {
     levels: merkle::Levels,
     /// The forward-secure seed chain, at the next position this device may
     /// sign. The root seed is not kept: every link below this position is
     /// gone, so a device taken now cannot sign an earlier leaf.
     chain: SeedChain,
-    public: BpqsPublicKey<P>,
+    public: BudlPublicKey<P>,
     /// Signatures minted per leaf. The WOTS one-time property per leaf is
     /// only safe if a leaf is never reused, and a caller-held count nothing
     /// persists could not promise that. The device keeps its own counters,
@@ -177,8 +177,8 @@ pub struct BpqsSigner<P: BpqsParams, H: BpqsHash> {
     /// process memory, so a device that restarts and is rebuilt from the root
     /// seed would start every leaf at zero and draw a one-time Winternitz key
     /// it has already published. The requirement is therefore *durable* quota
-    /// state: the device log ([`BpqsSigner::resume`]) or the chain's own leaf
-    /// map ([`BpqsSigner::from_chain_log`]) hands it back before the device
+    /// state: the device log ([`BudlSigner::resume`]) or the chain's own leaf
+    /// map ([`BudlSigner::from_chain_log`]) hands it back before the device
     /// mints again.
     ///
     /// `quota_known` is how the signer fails closed when that obligation is
@@ -195,7 +195,7 @@ pub struct BpqsSigner<P: BpqsParams, H: BpqsHash> {
     _hash: core::marker::PhantomData<H>,
 }
 
-impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
+impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// Build the tree of the era starting at chain epoch `era_start` from a
     /// chain at or below that position. The chain the signer keeps sits at
     /// `era_start`; the walk that derives the leaves uses its own copy and
@@ -204,11 +204,11 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         mut walker: SeedChain,
         window: EpochWindow,
         era_start: u64,
-    ) -> Result<Self, BpqsError> {
+    ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
         let era_end = era_start
             .checked_add(1u64 << P::T_LOG2)
-            .ok_or(BpqsError::Malformed(
+            .ok_or(BudlError::Malformed(
                 "the era is past the chain epoch range",
             ))?;
         walker.advance_to::<H>(era_start)?;
@@ -227,8 +227,8 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
             core::hint::black_box(&mut chains);
         }
         let (root, levels) = merkle::build_tree::<H, P>(&vks)?;
-        let public = BpqsPublicKey::from_parts_in_era(root, window, P::NAME, era_start);
-        Ok(BpqsSigner {
+        let public = BudlPublicKey::from_parts_in_era(root, window, P::NAME, era_start);
+        Ok(BudlSigner {
             levels,
             chain,
             public,
@@ -245,7 +245,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         mut root_seed: [u8; 32],
         window: EpochWindow,
         era_start: u64,
-    ) -> Result<Self, BpqsError> {
+    ) -> Result<Self, BudlError> {
         let walker = SeedChain::start::<H>(&root_seed);
         root_seed.fill(0);
         core::hint::black_box(&mut root_seed);
@@ -261,9 +261,9 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     /// says nothing about how many signatures this device has already spent -
     /// that is exactly what a restart loses - so the quota starts out
     /// *unknown* and `sign_at_height` refuses until the caller supplies it
-    /// through [`BpqsSigner::resume`] (or declares a never-minted device with
-    /// [`BpqsSigner::fresh_device`]).
-    fn ceremonial_keygen(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BpqsError> {
+    /// through [`BudlSigner::resume`] (or declares a never-minted device with
+    /// [`BudlSigner::fresh_device`]).
+    fn ceremonial_keygen(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BudlError> {
         Self::build_from_seed(root_seed, window, 0)
     }
 
@@ -272,10 +272,10 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     /// member under any leaf.
     ///
     /// This is the only honest way to start `per_epoch_counts` at zero. It is
-    /// separate from [`BpqsSigner::ceremonial_keygen`] on purpose, so the
+    /// separate from [`BudlSigner::ceremonial_keygen`] on purpose, so the
     /// assumption is written in the code that makes it and cannot be reached
     /// by accident from the seed alone.
-    pub fn fresh_device(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BpqsError> {
+    pub fn fresh_device(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BudlError> {
         let mut signer = Self::ceremonial_keygen(root_seed, window)?;
         signer.quota_known = true;
         Ok(signer)
@@ -293,14 +293,14 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     ///
     /// # Errors
     ///
-    /// The key generation error, or [`BpqsError::Malformed`] for a leaf
+    /// The key generation error, or [`BudlError::Malformed`] for a leaf
     /// beyond the tree.
     pub fn from_chain_log(
         root_seed: [u8; 32],
         window: EpochWindow,
         era_start: u64,
         spent_through: Option<u32>,
-    ) -> Result<Self, BpqsError> {
+    ) -> Result<Self, BudlError> {
         let mut signer = Self::build_from_seed(root_seed, window, era_start)?;
         signer.mark_spent_through(spent_through)?;
         Ok(signer)
@@ -311,14 +311,14 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     /// data). The leaves from the link's position on are derived again and
     /// must match the row, so a link and a row of two different keys are
     /// refused rather than mixed. `spent_through` is as in
-    /// [`BpqsSigner::from_chain_log`].
+    /// [`BudlSigner::from_chain_log`].
     ///
     /// exposed for: a device that keeps the link instead of the root seed
     /// (the forward-secure key file), and for the era handover test battery.
     ///
     /// # Errors
     ///
-    /// [`BpqsError::Malformed`] for a row of the wrong length, a link outside
+    /// [`BudlError::Malformed`] for a row of the wrong length, a link outside
     /// the era or a link that does not derive the row.
     pub fn resume_from_link(
         link: [u8; 32],
@@ -327,18 +327,18 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         window: EpochWindow,
         era_start: u64,
         spent_through: Option<u32>,
-    ) -> Result<Self, BpqsError> {
+    ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
         let era_end = era_start
             .checked_add(1u64 << P::T_LOG2)
-            .ok_or(BpqsError::Malformed(
+            .ok_or(BudlError::Malformed(
                 "the era is past the chain epoch range",
             ))?;
         if position < era_start || position > era_end {
-            return Err(BpqsError::Malformed("the link is outside the key's era"));
+            return Err(BudlError::Malformed("the link is outside the key's era"));
         }
         if leaf_row.len() != 1usize << P::T_LOG2 {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "the stored leaf row does not match the parameter row",
             ));
         }
@@ -359,16 +359,16 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
             }
             core::hint::black_box(&mut chains);
             if derived != *stored {
-                return Err(BpqsError::Malformed(
+                return Err(BudlError::Malformed(
                     "the stored link does not derive the stored leaf row",
                 ));
             }
         }
         let (root, levels) = merkle::fold_leaves::<H, P>(leaf_row)?;
-        let mut signer = BpqsSigner {
+        let mut signer = BudlSigner {
             levels,
             chain,
-            public: BpqsPublicKey::from_parts_in_era(root, window, P::NAME, era_start),
+            public: BudlPublicKey::from_parts_in_era(root, window, P::NAME, era_start),
             per_epoch_counts: alloc::collections::BTreeMap::new(),
             quota_known: false,
             highest_epoch_minted: None,
@@ -380,7 +380,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
             // seeds are gone.
             if let Some(below) = leaf.checked_sub(1) {
                 let below = u32::try_from(below)
-                    .map_err(|_| BpqsError::Malformed("leaf does not fit u32"))?;
+                    .map_err(|_| BudlError::Malformed("leaf does not fit u32"))?;
                 if signer.highest_epoch_minted.is_none_or(|h| h < below) {
                     signer.highest_epoch_minted = Some(below);
                 }
@@ -401,7 +401,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     /// # Errors
     ///
     /// The key generation error.
-    pub fn next_era(&self) -> Result<Self, BpqsError> {
+    pub fn next_era(&self) -> Result<Self, BudlError> {
         let next_start = self.public.leaf_map().era_end();
         let mut signer = Self::build_from_chain(self.chain.fork(), self.public.window, next_start)?;
         signer.quota_known = true;
@@ -409,7 +409,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     }
 
     /// The leaf row of the tree: public data a device persists beside its
-    /// link (see [`BpqsSigner::resume_from_link`]).
+    /// link (see [`BudlSigner::resume_from_link`]).
     ///
     /// exposed for: the forward-secure key file.
     #[must_use]
@@ -427,10 +427,10 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     }
 
     /// Mark every leaf up to `spent_through` spent and wipe their links.
-    fn mark_spent_through(&mut self, spent_through: Option<u32>) -> Result<(), BpqsError> {
+    fn mark_spent_through(&mut self, spent_through: Option<u32>) -> Result<(), BudlError> {
         if let Some(leaf) = spent_through {
             if u64::from(leaf) >= (1u64 << P::T_LOG2) {
-                return Err(BpqsError::Malformed(
+                return Err(BudlError::Malformed(
                     "the chain's leaf map names a leaf beyond the tree",
                 ));
             }
@@ -467,22 +467,22 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         root_seed: [u8; 32],
         window: EpochWindow,
         counts: impl IntoIterator<Item = (u32, u32)>,
-    ) -> Result<Self, BpqsError> {
+    ) -> Result<Self, BudlError> {
         let mut signer = Self::ceremonial_keygen(root_seed, window)?;
         let mut seen_epochs = alloc::collections::BTreeSet::new();
         for (epoch, used) in counts {
             if !seen_epochs.insert(epoch) {
-                return Err(BpqsError::Malformed(
+                return Err(BudlError::Malformed(
                     "duplicate epoch entry in resumed quota state",
                 ));
             }
             if epoch >= (1u32 << P::T_LOG2) {
-                return Err(BpqsError::Malformed(
+                return Err(BudlError::Malformed(
                     "resumed quota names an epoch beyond the tree's headroom",
                 ));
             }
             if used > P::Q_MAX {
-                return Err(BpqsError::Malformed(
+                return Err(BudlError::Malformed(
                     "resumed quota count is above the few-time ceiling",
                 ));
             }
@@ -502,7 +502,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         // `fresh_device`, which is a different statement from "I read the log
         // and it is empty".
         if signer.per_epoch_counts.is_empty() {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "resume needs the spent epochs; a device that has never minted uses `fresh_device`",
             ));
         }
@@ -532,12 +532,12 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         &mut self,
         height: u64,
         msg: &[u8],
-    ) -> Result<BpqsSignature<P>, BpqsError> {
+    ) -> Result<BudlSignature<P>, BudlError> {
         // Fail closed: a signer that was not told what the device has already
         // spent cannot promise the one-time property for this leaf, and a
         // zero count is exactly the wrong guess after a restart.
         if !self.quota_known {
-            return Err(BpqsError::QuotaStateUnknown);
+            return Err(BudlError::QuotaStateUnknown);
         }
         let epoch = self.public.leaf_map().leaf_at(height)?;
         // Monotonic guard (durable-quota regression): a resumed device that
@@ -548,13 +548,13 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
             .highest_epoch_minted
             .is_some_and(|highest| epoch < highest)
         {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "epoch is below the highest epoch already minted; the resumed quota state is stale",
             ));
         }
         let used = self.per_epoch_counts.get(&epoch).copied().unwrap_or(0);
         if used >= P::Q_MAX {
-            return Err(BpqsError::QuotaExceeded {
+            return Err(BudlError::QuotaExceeded {
                 epoch,
                 // Saturating: `used + 1` overflowed at u32::MAX and
                 // aborted a build that promised never to panic.
@@ -590,7 +590,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
         core::hint::black_box(&mut chains);
         r_wide.fill(0);
         core::hint::black_box(&mut r_wide);
-        let mut signature = BpqsSignature {
+        let mut signature = BudlSignature {
             epoch,
             randomizer,
             chains: signed_chains,
@@ -614,7 +614,7 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
     }
 
     /// Borrow the public half for the keybook entry.
-    pub fn public(&self) -> &BpqsPublicKey<P> {
+    pub fn public(&self) -> &BudlPublicKey<P> {
         &self.public
     }
 }
@@ -624,11 +624,11 @@ impl<P: BpqsParams, H: BpqsHash> BpqsSigner<P, H> {
 /// The root-key-only ceremony entry point: builds the signer, returns its
 /// public anchor, drops the tree. Callers that only need a keybook entry use
 /// this.
-pub fn keygen_root<H: BpqsHash, P: BpqsParams>(
+pub fn keygen_root<H: BudlHash, P: BudlParams>(
     root_seed: [u8; 32],
     window: EpochWindow,
-) -> Result<BpqsPublicKey<P>, BpqsError> {
-    let signer = BpqsSigner::<P, H>::ceremonial_keygen(root_seed, window)?;
+) -> Result<BudlPublicKey<P>, BudlError> {
+    let signer = BudlSigner::<P, H>::ceremonial_keygen(root_seed, window)?;
     Ok(signer.public().clone())
 }
 
@@ -637,19 +637,19 @@ pub fn keygen_root<H: BpqsHash, P: BpqsParams>(
 /// first `P::T_LOG2` path entries. Without this check, the other bytes could be
 /// changed with no effect on verification (malleability), and a non-zero lane
 /// tail would trip the debug assertion in `wots` instead of returning an error.
-fn check_canonical<P: BpqsParams>(sig: &BpqsSignature<P>) -> Result<(), BpqsError> {
+fn check_canonical<P: BudlParams>(sig: &BudlSignature<P>) -> Result<(), BudlError> {
     let used_chains = sig.chains.iter().take(P::LEN);
     let used_path = sig.path.iter().take(P::T_LOG2);
     for lane in used_chains.chain(used_path) {
         if lane.iter().skip(P::N).any(|b| *b != 0) {
-            return Err(BpqsError::Malformed("non-zero padding in a signature lane"));
+            return Err(BudlError::Malformed("non-zero padding in a signature lane"));
         }
     }
     let unused_chains = sig.chains.iter().skip(P::LEN);
     let unused_path = sig.path.iter().skip(P::T_LOG2);
     for lane in unused_chains.chain(unused_path) {
         if lane.iter().any(|b| *b != 0) {
-            return Err(BpqsError::Malformed(
+            return Err(BudlError::Malformed(
                 "non-zero bytes in an unused signature lane",
             ));
         }
@@ -662,33 +662,33 @@ fn check_canonical<P: BpqsParams>(sig: &BpqsSignature<P>) -> Result<(), BpqsErro
 /// segment to its head, and walks the auth path back to the member's root.
 /// Parameter-row misreads (`params_name` mismatch) are refused before any
 /// bytes are trusted.
-pub fn verify_at_height<H: BpqsHash, P: BpqsParams>(
-    public: &BpqsPublicKey<P>,
+pub fn verify_at_height<H: BudlHash, P: BudlParams>(
+    public: &BudlPublicKey<P>,
     height: u64,
     msg: &[u8],
-    sig: &BpqsSignature<P>,
-) -> Result<(), BpqsError> {
+    sig: &BudlSignature<P>,
+) -> Result<(), BudlError> {
     crate::params::ensure_valid_params::<P>()?;
     if public.params_name != P::NAME {
-        return Err(BpqsError::Malformed(
+        return Err(BudlError::Malformed(
             "keybook entry and signature are from different parameter rows",
         ));
     }
     if public.root.iter().skip(P::N).any(|b| *b != 0) {
-        return Err(BpqsError::Malformed("non-zero padding in public key root"));
+        return Err(BudlError::Malformed("non-zero padding in public key root"));
     }
     if public.root.iter().take(P::N).all(|b| *b == 0) {
-        return Err(BpqsError::Malformed("all-zero public key root"));
+        return Err(BudlError::Malformed("all-zero public key root"));
     }
     let expected_epoch = public.leaf_map().leaf_at(height)?;
     if sig.epoch != expected_epoch {
-        return Err(BpqsError::EpochMismatch {
+        return Err(BudlError::EpochMismatch {
             expected: expected_epoch,
             in_signature: sig.epoch,
         });
     }
     if sig.epoch >= (1u32 << P::T_LOG2) {
-        return Err(BpqsError::Malformed("epoch beyond tree headroom"));
+        return Err(BudlError::Malformed("epoch beyond tree headroom"));
     }
     check_canonical::<P>(sig)?;
     let bound = H::digest32(domains::MESSAGE_BIND_V1, &[&sig.randomizer, msg]);
@@ -702,12 +702,12 @@ pub fn verify_at_height<H: BpqsHash, P: BpqsParams>(
 ///
 /// WIRING: anchor family verifier log for research line F2.
 #[derive(Clone, Debug, Default)]
-pub struct BpqsVerifierLog {
+pub struct BudlVerifierLog {
     seen_epochs: alloc::collections::BTreeSet<([u8; 32], &'static str, u64, u32)>,
     allow_test_params: bool,
 }
 
-impl BpqsVerifierLog {
+impl BudlVerifierLog {
     /// Create a production verifier log that refuses non-production parameter
     /// rows (`ParamsTestFast`, benchmark rows) and records spent epochs.
     ///
@@ -737,16 +737,16 @@ impl BpqsVerifierLog {
     ///
     /// WIRING: stateful verifier entry point pairing `verify_at_height` with
     /// one-time epoch tracking.
-    pub fn accept_at_height<H: BpqsHash, P: BpqsParams>(
+    pub fn accept_at_height<H: BudlHash, P: BudlParams>(
         &mut self,
-        public: &BpqsPublicKey<P>,
+        public: &BudlPublicKey<P>,
         height: u64,
         msg: &[u8],
-        sig: &BpqsSignature<P>,
-    ) -> Result<(), BpqsError> {
+        sig: &BudlSignature<P>,
+    ) -> Result<(), BudlError> {
         if !self.allow_test_params && !P::IS_PRODUCTION {
-            return Err(BpqsError::Malformed(
-                "non-production BPQS parameter row refused by production verifier",
+            return Err(BudlError::Malformed(
+                "non-production BUDL parameter row refused by production verifier",
             ));
         }
         verify_at_height::<H, P>(public, height, msg, sig)?;
@@ -754,7 +754,7 @@ impl BpqsVerifierLog {
             .seen_epochs
             .insert((public.root, P::NAME, public.window.0, sig.epoch))
         {
-            return Err(BpqsError::QuotaExceeded {
+            return Err(BudlError::QuotaExceeded {
                 epoch: sig.epoch,
                 attempted: 2,
             });
@@ -772,8 +772,8 @@ mod sign_tests {
     type P = ParamsTestFast;
     type H = Sha3_256Hash;
 
-    fn committee() -> BpqsSigner<P, H> {
-        BpqsSigner::<P, H>::fresh_device([42u8; 32], EpochWindow(8))
+    fn committee() -> BudlSigner<P, H> {
+        BudlSigner::<P, H>::fresh_device([42u8; 32], EpochWindow(8))
             .unwrap_or_else(|e| panic!("keygen: {e}"))
     }
 
@@ -800,7 +800,7 @@ mod sign_tests {
         let out = verify_at_height::<H, P>(signer.public(), 8, b"m", &sig);
         assert_eq!(
             out,
-            Err(BpqsError::EpochMismatch {
+            Err(BudlError::EpochMismatch {
                 expected: 1,
                 in_signature: 0
             })
@@ -815,7 +815,7 @@ mod sign_tests {
             .unwrap_or_else(|e| panic!("first mint of the epoch must sign: {e}"));
         assert_eq!(
             signer.sign_at_height(3, b"m"),
-            Err(BpqsError::QuotaExceeded {
+            Err(BudlError::QuotaExceeded {
                 epoch: 0,
                 attempted: 2
             })
@@ -827,15 +827,15 @@ mod sign_tests {
     /// the assumption that reuses a one-time key.
     #[test]
     fn a_signer_built_from_the_seed_alone_refuses_to_mint() {
-        let mut from_seed = BpqsSigner::<P, H>::ceremonial_keygen([42u8; 32], EpochWindow(8))
+        let mut from_seed = BudlSigner::<P, H>::ceremonial_keygen([42u8; 32], EpochWindow(8))
             .unwrap_or_else(|e| panic!("keygen: {e}"));
         assert_eq!(
             from_seed.sign_at_height(3, b"m"),
-            Err(BpqsError::QuotaStateUnknown)
+            Err(BudlError::QuotaStateUnknown)
         );
 
         // The explicit never-minted declaration is what opens the door.
-        let mut declared = BpqsSigner::<P, H>::fresh_device([42u8; 32], EpochWindow(8))
+        let mut declared = BudlSigner::<P, H>::fresh_device([42u8; 32], EpochWindow(8))
             .unwrap_or_else(|e| panic!("keygen: {e}"));
         assert!(declared.sign_at_height(3, b"m").is_ok());
     }
@@ -857,11 +857,11 @@ mod sign_tests {
         // A fresh process rebuilt from the seed alone would draw epoch 0's
         // key a second time. Resumed with the counters for epoch 0 only, the
         // quota refuses the second mint in that epoch.
-        let mut partial = BpqsSigner::<P, H>::resume([42u8; 32], EpochWindow(8), [(0u32, 1u32)])
+        let mut partial = BudlSigner::<P, H>::resume([42u8; 32], EpochWindow(8), [(0u32, 1u32)])
             .unwrap_or_else(|e| panic!("resume: {e}"));
         assert_eq!(
             partial.sign_at_height(3, b"m"),
-            Err(BpqsError::QuotaExceeded {
+            Err(BudlError::QuotaExceeded {
                 epoch: 0,
                 attempted: 2
             })
@@ -870,15 +870,15 @@ mod sign_tests {
         // With every spent epoch restored, the monotonic guard refuses a walk
         // back below the highest epoch this device has minted for, and the
         // quota still refuses that epoch itself.
-        let mut resumed = BpqsSigner::<P, H>::resume([42u8; 32], EpochWindow(8), spent)
+        let mut resumed = BudlSigner::<P, H>::resume([42u8; 32], EpochWindow(8), spent)
             .unwrap_or_else(|e| panic!("resume: {e}"));
         assert!(matches!(
             resumed.sign_at_height(3, b"m"),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
         assert_eq!(
             resumed.sign_at_height(11, b"m"),
-            Err(BpqsError::QuotaExceeded {
+            Err(BudlError::QuotaExceeded {
                 epoch: 1,
                 attempted: 2
             })
@@ -893,8 +893,8 @@ mod sign_tests {
     #[test]
     fn resume_with_an_empty_list_is_refused() {
         assert!(matches!(
-            BpqsSigner::<P, H>::resume([42u8; 32], EpochWindow(8), []),
-            Err(BpqsError::Malformed(_))
+            BudlSigner::<P, H>::resume([42u8; 32], EpochWindow(8), []),
+            Err(BudlError::Malformed(_))
         ));
     }
 
@@ -910,7 +910,7 @@ mod sign_tests {
     #[test]
     fn wrong_public_key_refuses() {
         let mut signer = committee();
-        let other = BpqsSigner::<P, H>::fresh_device([43u8; 32], EpochWindow(8))
+        let other = BudlSigner::<P, H>::fresh_device([43u8; 32], EpochWindow(8))
             .unwrap_or_else(|e| panic!("keygen: {e}"));
         let sig = signer
             .sign_at_height(0, b"m")
@@ -928,7 +928,7 @@ mod sign_tests {
         public.params_name = "another-row";
         assert_eq!(
             verify_at_height::<H, P>(&public, 0, b"m", &sig),
-            Err(BpqsError::Malformed(
+            Err(BudlError::Malformed(
                 "keybook entry and signature are from different parameter rows"
             ))
         );
@@ -939,7 +939,7 @@ mod sign_tests {
         let mut signer = committee();
         let past = (1u64 << P::T_LOG2) * 8;
         let era_over =
-            BpqsError::Malformed("height is past the key's era; the next era's key signs it");
+            BudlError::Malformed("height is past the key's era; the next era's key signs it");
         assert_eq!(signer.sign_at_height(past, b"m"), Err(era_over.clone()));
         let sig = signer
             .sign_at_height(0, b"m")
@@ -970,7 +970,7 @@ mod sign_tests {
             .sign_at_height(24, b"m")
             .unwrap_or_else(|e| panic!("{e}"));
         let mut restarted =
-            BpqsSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), 0, Some(sig.epoch))
+            BudlSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), 0, Some(sig.epoch))
                 .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(restarted.public(), first.public());
         assert!(
@@ -983,7 +983,7 @@ mod sign_tests {
         verify_at_height::<H, P>(restarted.public(), 32, b"next", &next)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            BpqsSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), 0, Some(16)).is_err()
+            BudlSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), 0, Some(16)).is_err()
         );
     }
 
@@ -996,7 +996,7 @@ mod sign_tests {
         assert_ne!(era1.public().root, era0.public().root);
         // The same era from the root seed gives the same key: the handover is
         // a function of the chain, not of the device.
-        let again = BpqsSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), leaves, None)
+        let again = BudlSigner::<P, H>::from_chain_log([42u8; 32], EpochWindow(8), leaves, None)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(again.public(), era1.public());
         let last_of_era0 = (leaves - 1) * 8;
@@ -1024,7 +1024,7 @@ mod sign_tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let (position, link) = device.link_state();
         let row = device.leaf_row().to_vec();
-        let mut resumed = BpqsSigner::<P, H>::resume_from_link(
+        let mut resumed = BudlSigner::<P, H>::resume_from_link(
             link,
             position,
             row.clone(),
@@ -1042,10 +1042,10 @@ mod sign_tests {
             .sign_at_height(16, b"m")
             .unwrap_or_else(|e| panic!("{e}"));
         verify_at_height::<H, P>(device.public(), 16, b"m", &sig).unwrap_or_else(|e| panic!("{e}"));
-        let stranger = BpqsSigner::<P, H>::fresh_device([7u8; 32], EpochWindow(8))
+        let stranger = BudlSigner::<P, H>::fresh_device([7u8; 32], EpochWindow(8))
             .unwrap_or_else(|e| panic!("{e}"));
         let (_, other_link) = stranger.link_state();
-        assert!(BpqsSigner::<P, H>::resume_from_link(
+        assert!(BudlSigner::<P, H>::resume_from_link(
             other_link,
             position,
             row,
@@ -1071,7 +1071,7 @@ mod sign_tests {
         sig.path[0][0] ^= 0x01;
         assert_eq!(
             verify_at_height::<H, P>(signer.public(), 0, b"m", &sig),
-            Err(BpqsError::BadAuthPath)
+            Err(BudlError::BadAuthPath)
         );
     }
 
@@ -1094,7 +1094,7 @@ mod sign_tests {
         sig.chains[P::LEN][0] = 1;
         assert!(matches!(
             verify_at_height::<H, P>(signer.public(), 0, b"m", &sig),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 
@@ -1107,14 +1107,14 @@ mod sign_tests {
         sig.path[P::T_LOG2][5] = 1;
         assert!(matches!(
             verify_at_height::<H, P>(signer.public(), 0, b"m", &sig),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 
     #[test]
     fn non_zero_lane_tail_refuses_without_panic() {
         use crate::params::ParamsL3;
-        let mut sig = BpqsSignature::<ParamsL3> {
+        let mut sig = BudlSignature::<ParamsL3> {
             epoch: 0,
             randomizer: [0u8; 16],
             chains: [[0u8; 32]; 256],
@@ -1134,7 +1134,7 @@ mod sign_tests {
 mod tests {
     use super::*;
     use crate::hash::Sha3_256Hash;
-    use crate::params::{BpqsParams, ParamsL3, ParamsTestFast};
+    use crate::params::{BudlParams, ParamsL3, ParamsTestFast};
 
     // L3 lanes carry padding (N = 24 of 32); the test-fast row has short
     // auth paths (T_LOG2 = 4 of 16) but full lanes, so each refusal arm is
@@ -1150,8 +1150,8 @@ mod tests {
     // is built by hand on the same L3 row whose padding is under test. The
     // real signing path stays covered by `sign_tests` on the fast row and
     // by the ignored full-size ceremony test.
-    fn canonical_sig() -> BpqsSignature<T> {
-        BpqsSignature::<T> {
+    fn canonical_sig() -> BudlSignature<T> {
+        BudlSignature::<T> {
             epoch: 0,
             randomizer: [0u8; 16],
             chains: [[0u8; 32]; 256],
@@ -1160,9 +1160,9 @@ mod tests {
         }
     }
 
-    fn signed_fast() -> BpqsSignature<ParamsTestFast> {
+    fn signed_fast() -> BudlSignature<ParamsTestFast> {
         let window = EpochWindow(4);
-        let mut signer = BpqsSigner::<ParamsTestFast, H>::fresh_device([7u8; 32], window).unwrap();
+        let mut signer = BudlSigner::<ParamsTestFast, H>::fresh_device([7u8; 32], window).unwrap();
         signer.sign_at_height(0, b"canonical-check").unwrap()
     }
 
@@ -1179,7 +1179,7 @@ mod tests {
         sig.chains[0][T::N] = 1;
         assert!(matches!(
             check_canonical(&sig),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 
@@ -1189,7 +1189,7 @@ mod tests {
         sig.chains[T::LEN][0] = 1;
         assert!(matches!(
             check_canonical(&sig),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 
@@ -1199,7 +1199,7 @@ mod tests {
         sig.path[ParamsTestFast::T_LOG2][0] = 1;
         assert!(matches!(
             check_canonical(&sig),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 
@@ -1207,18 +1207,18 @@ mod tests {
     fn resume_refuses_duplicate_epoch_entries_and_verifier_refuses_zero_root() {
         let window = EpochWindow(4);
         assert!(matches!(
-            BpqsSigner::<ParamsTestFast, H>::resume([7u8; 32], window, [(2, 1), (2, 1)]),
-            Err(BpqsError::Malformed(_))
+            BudlSigner::<ParamsTestFast, H>::resume([7u8; 32], window, [(2, 1), (2, 1)]),
+            Err(BudlError::Malformed(_))
         ));
         assert!(matches!(
-            BpqsSigner::<ParamsTestFast, H>::resume([7u8; 32], window, [(2, 1), (2, 0)]),
-            Err(BpqsError::Malformed(_))
+            BudlSigner::<ParamsTestFast, H>::resume([7u8; 32], window, [(2, 1), (2, 0)]),
+            Err(BudlError::Malformed(_))
         ));
         let zero_pk =
-            BpqsPublicKey::<ParamsTestFast>::from_parts([0u8; 32], window, ParamsTestFast::NAME);
+            BudlPublicKey::<ParamsTestFast>::from_parts([0u8; 32], window, ParamsTestFast::NAME);
         assert!(matches!(
             verify_at_height::<H, ParamsTestFast>(&zero_pk, 0, b"m", &signed_fast()),
-            Err(BpqsError::Malformed(_))
+            Err(BudlError::Malformed(_))
         ));
     }
 }

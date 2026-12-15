@@ -562,7 +562,7 @@ fn run_load_test(chain_id: u64, air_registry: &AirRegistry) -> Result<(usize, f6
         let ctx = TickCtx::from_seed(
             domain,
             &Zeroizing::new([0x70 + agg_idx; 32]),
-            budlum_bpqs::lms::LmsHeight::H5,
+            budlum_budl::lms::LmsHeight::H5,
         );
         frames.push(
             backend

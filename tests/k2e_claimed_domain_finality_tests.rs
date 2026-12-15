@@ -163,7 +163,7 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
     let tick_ctx = TickCtx::from_seed(
         claim_domain,
         &Zeroizing::new([0xB1; 32]),
-        budlum_bpqs::lms::LmsHeight::H5,
+        budlum_budl::lms::LmsHeight::H5,
     );
     let frame = must(
         backend.prove_tick(

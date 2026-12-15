@@ -25,7 +25,7 @@ Scope:
   (RustCrypto `ml-dsa` and `libcrux-ml-dsa`, portable backend), the
   disagreement metric.
 - `src/crypto/auth_policy.rs`: the policy message representative, the
-  three-domain verification (Ed25519, ML-DSA-87, device BPQS), the root key
+  three-domain verification (Ed25519, ML-DSA-87, device BUDL), the root key
   and Address V4.
 - `src/crypto/authority.rs`: the `PoA` authority pair (Ed25519 and ML-DSA-87).
 - `src/crypto/ctx.rs`: FIPS 204/205 context strings.
@@ -72,7 +72,7 @@ alarm effect tests per level.
 Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the LDF dual-lane finality
 (`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
-lock, echo, leak), the LMS signer (`crates/bpqs/src/lms.rs`), and
+lock, echo, leak), the LMS signer (`crates/budl/src/lms.rs`), and
 regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
 `regen_mempool.rs`, `regeneration_stage.rs`).
 
