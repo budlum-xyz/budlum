@@ -44,7 +44,9 @@ gates = [
     "a_deleted_or_expired_object_can_be_uploaded_again_by_anyone",
     "retired_sets_return_to_their_size_after_retention",
     "the_same_file_sealed_twice_shares_no_field",
-    "the_local_rehearsal_runs_the_six_storage_steps",
+    "the_local_rehearsal_runs_the_seven_storage_steps",
+    "the_large_run_crosses_a_segment_by_one_byte_and_seals_four_gib",
+    "streamed_content_is_the_content_of_the_same_seed",
 ]
 
 [[feature]]

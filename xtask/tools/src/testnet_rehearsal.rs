@@ -39,6 +39,11 @@ const TESTNET_RPC_RATE_LIMIT_PER_MINUTE: u64 = 600;
 const RPC_OPERATOR_PORT: u16 = 28546;
 const FAUCET_PORT: u16 = 28600;
 const INDEXER_PORT: u16 = 28700;
+/// The `--local` name gateway: plain HTTP on loopback, the suffix it
+/// answers for, and the checkpoint file the storage steps keep for it.
+const GATEWAY_PORT: u16 = 28900;
+const GATEWAY_SUFFIX: &str = "budlum.test";
+const GATEWAY_CHECKPOINTS: &str = "gateway-checkpoints.toml";
 /// Base P2P port for `--local` validators (`25001..=25008`, RPC on `25009`).
 const LOCAL_P2P_BASE: u16 = 25000;
 /// Base validator RPC/metrics ports for `--local` seats (`28800+`, `29100+`).
@@ -66,6 +71,8 @@ enum Mode {
 struct Options {
     mode: Mode,
     keep_running: bool,
+    /// Add the large round trips after the storage steps (`--large`).
+    large: bool,
     bin_dir: Option<PathBuf>,
     report: Option<PathBuf>,
 }
@@ -75,6 +82,7 @@ impl Options {
         let mut options = Self {
             mode: Mode::Preflight,
             keep_running: false,
+            large: false,
             bin_dir: None,
             report: None,
         };
@@ -94,6 +102,7 @@ impl Options {
                     options.mode = Mode::Local;
                 }
                 "--keep" => options.keep_running = true,
+                "--large" => options.large = true,
                 "--bin-dir" => {
                     index += 1;
                     let path = args.get(index).ok_or("--bin-dir needs a path")?;
@@ -106,7 +115,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>]] [--keep] [--report <path>]"
+                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>] [--large]] [--keep] [--report <path>]"
                             .into(),
                     )
                 }
@@ -121,6 +130,9 @@ impl Options {
         }
         if options.bin_dir.is_some() && options.mode != Mode::Local {
             return Err("--bin-dir is only valid with --local".into());
+        }
+        if options.large && options.mode != Mode::Local {
+            return Err("--large is only valid with --local".into());
         }
         Ok(options)
     }
@@ -413,7 +425,13 @@ fn chordal_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<Stri
 
 impl LocalStack {
     fn start(root: &Path, bin_dir: PathBuf, keep_running: bool) -> Result<Self, String> {
-        for bin in ["budlum-core", "bud", "budlum-faucet", "budlum-indexer"] {
+        for bin in [
+            "budlum-core",
+            "bud",
+            "budlum-faucet",
+            "budlum-indexer",
+            "budlum-gateway",
+        ] {
             let path = bin_dir.join(bin);
             if !path.is_file() {
                 return Err(format!(
@@ -468,6 +486,7 @@ impl LocalStack {
         stack.wait_until_ready(&all)?;
         stack.spawn_rpc_node(root)?;
         stack.spawn_faucet_and_indexer(root)?;
+        stack.spawn_gateway(root)?;
         Ok(stack)
     }
 
@@ -491,6 +510,54 @@ impl LocalStack {
                 args.join(" "),
                 stdout,
                 String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }
+
+    /// [`Self::run_bin`], reading the process's resident high-water mark
+    /// (`VmHWM`) while it runs. Output goes to files so a long run cannot
+    /// fill a pipe.
+    fn run_bin_peak(&self, root: &Path, bin: &str, args: &[&str]) -> Result<(String, u64), String> {
+        let exe = self.bin_dir.join(bin);
+        let out_path = self.work_dir.join("logs/peak.out");
+        let err_path = self.work_dir.join("logs/peak.err");
+        let out =
+            fs::File::create(&out_path).map_err(|e| format!("cannot create peak.out: {e}"))?;
+        let err =
+            fs::File::create(&err_path).map_err(|e| format!("cannot create peak.err: {e}"))?;
+        let mut child = Command::new(&exe)
+            .args(args)
+            .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            .current_dir(root)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+        let status_path = format!("/proc/{}/status", child.id());
+        let mut peak_kib = 0u64;
+        let status = loop {
+            if let Some(kib) = fs::read_to_string(&status_path)
+                .ok()
+                .as_deref()
+                .and_then(high_water_kib)
+            {
+                peak_kib = peak_kib.max(kib);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(format!("cannot wait for {bin}: {e}")),
+            }
+        };
+        let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+        if status.success() {
+            Ok((stdout, peak_kib))
+        } else {
+            Err(format!(
+                "`{bin} {}` failed: {}{}",
+                args.join(" "),
+                stdout,
+                fs::read_to_string(&err_path).unwrap_or_default()
             ))
         }
     }
@@ -990,6 +1057,63 @@ impl LocalStack {
         Ok(())
     }
 
+    /// The name gateway, reading sites through the RPC node in `symbols`
+    /// mode. It trusts the headers the checkpoint file names; the storage
+    /// steps write that file from the RPC node, the one source a local
+    /// stack's operator has.
+    fn spawn_gateway(&mut self, root: &Path) -> Result<(), String> {
+        let config = self.work_dir.join("gateway.toml");
+        let checkpoints = self.work_dir.join(GATEWAY_CHECKPOINTS);
+        fs::write(&checkpoints, "checkpoints = []\n")
+            .map_err(|e| format!("cannot write {}: {e}", checkpoints.display()))?;
+        let cache = self.work_dir.join("gateway-cache");
+        fs::create_dir_all(&cache)
+            .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+        let zero = "00".repeat(32);
+        let text = format!(
+            "suffix = \"{GATEWAY_SUFFIX}\"\n\
+             listen = \"127.0.0.1:{GATEWAY_PORT}\"\n\
+             rpc = [\"http://127.0.0.1:{RPC_PORT}\"]\n\
+             cache_dir = \"{}\"\n\
+             allow_direct = true\n\
+             resolve_ttl_secs = 1\n\
+             checkpoints_file = \"{}\"\n\
+             \n\
+             [bud]\n\
+             mode = \"symbols\"\n\
+             payer = \"{zero}\"\n\
+             receipt_id = \"{zero}\"\n\
+             fee_paid_atoms = 1000\n",
+            cache.display(),
+            checkpoints.display()
+        );
+        fs::write(&config, text).map_err(|e| format!("cannot write {}: {e}", config.display()))?;
+        let log = fs::File::create(self.work_dir.join("logs/gateway.log"))
+            .map_err(|e| format!("cannot create gateway.log: {e}"))?;
+        let err = log
+            .try_clone()
+            .map_err(|e| format!("cannot clone gateway.log: {e}"))?;
+        let child = Command::new(self.bin_dir.join("budlum-gateway"))
+            .arg(&config)
+            .current_dir(root)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn budlum-gateway: {e}"))?;
+        self.services.push(child);
+        // Any answer means the listener is up: no site is published yet.
+        wait_for(20, || {
+            rpc::get_with_host(GATEWAY_PORT, GATEWAY_SUFFIX, "/", Duration::from_secs(3)).ok()
+        })
+        .ok_or_else(|| {
+            format!(
+                "local budlum-gateway did not answer within 40 s; gateway.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/gateway.log"), 20)
+            )
+        })?;
+        Ok(())
+    }
+
     fn stop_last_validator(&mut self) -> Result<usize, String> {
         let seat = self.seats;
         self.stop_seat(seat)?;
@@ -1070,6 +1194,19 @@ impl Backend<'_> {
                 stack.run_bin(root, "bud", &full)
             }
         }
+    }
+
+    /// `bud args` on the local stack, with the peak resident memory the
+    /// process reached, in KiB.
+    fn bud_peak(&self, args: &[&str]) -> Result<(String, u64), String> {
+        let Self::Local { root, stack } = self else {
+            return Err("peak memory is measured on the --local stack".into());
+        };
+        let rpc_url = format!("http://127.0.0.1:{RPC_PORT}");
+        let chain = CHAIN_ID.to_string();
+        let mut full = vec!["--rpc-url", &rpc_url, "--signing-chain-id", &chain];
+        full.extend_from_slice(args);
+        stack.run_bin_peak(root, "bud", &full)
     }
 
     fn request_faucet(&self, address_no_0x: &str) -> Result<(), String> {
@@ -1201,6 +1338,14 @@ fn balance(address: &str) -> u64 {
 }
 
 /// Poll `check` every two seconds for up to `tries` rounds.
+/// The `VmHWM` line of a `/proc/<pid>/status` text, in KiB.
+fn high_water_kib(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
 fn wait_for<T>(tries: u32, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..tries {
         if let Some(found) = check() {
@@ -1586,8 +1731,11 @@ fn scenario_delegation(backend: &Backend<'_>, wallets: &Wallets) -> Result<Strin
     ))
 }
 
+/// The `.bud` name the BNS step buys for bob and the site step publishes.
+const BNS_NAME: &str = "rehearsal.bud";
+
 fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
-    const NAME: &str = "rehearsal.bud";
+    const NAME: &str = BNS_NAME;
     const PRICE_ATOMS: &str = "1000";
     const DURATION: &str = "1000";
     // The offer has to outlive the whole scenario; the epoch ladder here is
@@ -2024,7 +2172,7 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     }
 }
 
-fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
+fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
@@ -2061,8 +2209,27 @@ fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
         && push("11. validator loss and rejoin", scenario_chaos(backend));
     if matches!(backend, Backend::Local { .. }) && verdicts.iter().all(|v| v.result.is_ok()) {
         run_storage(backend, &wallets, &mut verdicts);
+        if large && verdicts.iter().all(|v| v.result.is_ok()) {
+            run_large(backend, &wallets, &mut verdicts);
+        }
     }
     verdicts
+}
+
+/// The large round trips of a `--large` run, in order.
+fn run_large(backend: &Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
+    let public = storage::scenario_large(backend, wallets, &storage::LARGE_PUBLIC);
+    let ok = public.is_ok();
+    verdicts.push(Verdict {
+        name: storage::LARGE_STEPS[0],
+        result: public,
+    });
+    if ok {
+        verdicts.push(Verdict {
+            name: storage::LARGE_STEPS[1],
+            result: storage::scenario_large(backend, wallets, &storage::LARGE_SEALED),
+        });
+    }
 }
 
 /// The B.U.D. storage steps, in order; each stops the run when it fails.
@@ -2097,6 +2264,10 @@ fn run_storage(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<
         && push(
             storage::STORAGE_STEPS[5],
             storage::scenario_handover(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[6],
+            storage::scenario_site(backend, wallets),
         );
 }
 
@@ -2175,7 +2346,7 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
         root,
         eight_seat: is_eight_seat_repo(root),
     };
-    let out = run_scenarios(&mut backend);
+    let out = run_scenarios(&mut backend, false);
     if !options.keep_running {
         let _ = run_checked(
             "docker",
@@ -2203,6 +2374,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 
     let expected = match options.mode {
+        Mode::Local if options.large => {
+            SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len()
+        }
         Mode::Local => SCENARIOS + storage::STORAGE_SCENARIOS,
         Mode::Preflight | Mode::Compose => SCENARIOS,
     };
@@ -2216,7 +2390,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 .unwrap_or_else(|| root.join("target/release"));
             let stack = LocalStack::start(root, bin_dir, options.keep_running)?;
             let mut backend = Backend::Local { root, stack };
-            run_scenarios(&mut backend)
+            run_scenarios(&mut backend, options.large)
         }
     };
 
@@ -2508,6 +2682,20 @@ fn run_tee(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resident_peak_is_read_from_the_status_text() {
+        let status = "Name:\tbud\nVmPeak:\t  900 kB\nVmHWM:\t   12345 kB\nVmRSS:\t 100 kB\n";
+        assert_eq!(high_water_kib(status), Some(12_345));
+        assert_eq!(high_water_kib("Name:\tbud\n"), None);
+    }
+
+    #[test]
+    fn large_runs_only_on_the_local_stack() {
+        assert!(Options::parse(&["--local", "--large"]).unwrap().large);
+        assert!(Options::parse(&["--compose", "--large"]).is_err());
+        assert!(Options::parse(&["--large"]).is_err());
+    }
 
     #[test]
     fn preflight_requires_four_pos_validators() {

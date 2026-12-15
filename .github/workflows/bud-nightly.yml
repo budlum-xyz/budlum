@@ -2,9 +2,12 @@ name: B.U.D. Nightly
 
 # The real-size B.U.D. battery that is too heavy for every change: a 4 GiB and
 # a 16 GiB object streamed under the bounded segment buffer, and the
-# 10,000-trial RaptorQ acceptance suite under independent and burst loss. The
-# per-change real-size run (64 MiB + 1 byte through placement, loss, repair
-# and view, sealed and public) is the `bud-real-size` job in `ci.yml`.
+# 10,000-trial RaptorQ acceptance suite under independent and burst loss, and
+# the large round trips of the native rehearsal (`--large`): 64 MiB + 1 byte
+# public and 4 GiB sealed through `bud storage put` and `get` on a running
+# chain, each command held under 256 MB resident. The per-change real-size run
+# (64 MiB + 1 byte through placement, loss, repair and view, sealed and public)
+# is the `bud-real-size` job in `ci.yml`.
 
 on:
   schedule:
@@ -60,3 +63,41 @@ jobs:
             echo "::error::the ten-minute party call did not pass"
             exit 1
           }
+
+  bud-rehearsal-large:
+    name: B.U.D. large round trips on a running chain (64 MiB + 1, 4 GiB sealed)
+    runs-on: ubuntu-24.04
+    # The native rehearsal with its storage steps (about two hours on debug
+    # binaries, less on release), then 4 GiB written, coded, delivered to
+    # every holder and read back.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: python3 .github/scripts/install_protoc.py
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bud-rehearsal-large
+      - name: Build release binaries and tools
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
+          cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
+      - name: Native rehearsal with the large round trips
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --local --large --bin-dir target/release --report target/testnet-large-rehearsal.md
+      - name: Keep the large rehearsal report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-large-rehearsal-report
+          path: target/testnet-large-rehearsal.md
+          if-no-files-found: warn

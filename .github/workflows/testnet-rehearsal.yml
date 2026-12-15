@@ -4,7 +4,8 @@ name: Testnet Rehearsal
 # - `testnet-native-e2e` (`budlum-tools testnet-rehearsal --local`) boots the
 #   PoS validator ring, RPC listener, faucet, explorer indexer, and CLI module
 #   scenarios natively on Ubuntu, then the B.U.D. storage steps (upload and
-#   custody, read and grant, audit, loss and repair, deletion, handover).
+#   custody, read and grant, audit, loss and repair, deletion, handover, and
+#   a site published twice and read through the name gateway).
 # - `rehearsal` (`budlum-tools testnet-rehearsal --compose`) boots the full
 #   Docker Compose + Prometheus + Grafana stack from ops/testnet-local.yml.
 
@@ -76,7 +77,7 @@ jobs:
           CARGO_PROFILE_DEV_OPT_LEVEL: "1"
         run: |
           set -euo pipefail
-          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer
+          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Rehearsal tool canary
         run: ./xtask/tools/target/release/budlum-tools --self-test
