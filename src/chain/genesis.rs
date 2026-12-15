@@ -2136,12 +2136,13 @@ mod tests {
     /// `DEVNET_GENESIS_HASH` in `xtask/tools/src/docker_smoke.rs` in the same change. The pin
     /// moved when the devnet registry took its own 120-epoch unbonding window,
     /// and again when the state gained the tables the genesis state root
-    /// commits to (inline-spec pins among them).
+    /// commits to (inline-spec pins among them), and again when the storage
+    /// registry's parameters became part of the genesis state.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "c187da21c76c53ef2204872703da4fa3f901b3286e39f7694462f46b6cb6e76b",
+            block.hash, "315ee808cb3deaf32f50010ec99aa2df83605cc6f4ced18ffe6dc59e887e4dd2",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

@@ -312,7 +312,9 @@ pub(super) fn scenario_put(
         .map_err(|e| format!("cannot write sealed.bin: {e}"))?;
     fs::write(uploads.file("public.bin"), content(2, UPLOAD_BYTES))
         .map_err(|e| format!("cannot write public.bin: {e}"))?;
-    // The second wallet pays for its own upload in step 6.
+    // The second wallet pays for its own upload in step 6. A transfer pays
+    // a cut of its amount on top of the base fee, so the fee is the node's
+    // own estimate for this transfer rather than a fixed figure.
     let share = super::balance(&wallets.alice) / 4;
     if super::balance(&wallets.bob) < share {
         backend.bud(&[
@@ -324,8 +326,6 @@ pub(super) fn scenario_put(
             &wallets.bob,
             "--amount",
             &share.to_string(),
-            "--fee",
-            "1000",
         ])?;
     }
     let sealed = put(
