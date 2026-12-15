@@ -252,7 +252,7 @@ fn storage_fee_for_days(
 /// `max(min_fee, ceil(user_physical_bytes * lifetime_epochs * P_s / (2^30 * 365 * epochs_per_day)))`.
 ///
 /// When `lifetime_epochs == lifetime_days * epochs_per_day`, integer ceiling
-/// division makes this identical to [`storage_fee_for_days`].
+/// division makes this identical to `storage_fee_for_days`.
 ///
 /// # Errors
 ///

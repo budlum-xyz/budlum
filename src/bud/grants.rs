@@ -323,9 +323,9 @@ pub struct BoardShare {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capsule {
     /// The object commitment and content key sealed to one X-Wing key: the
-    /// grantee's receive key, a link key ([`link_receive_key`]) or a group key.
+    /// grantee's receive key, a link key (`link_receive_key`) or a group key.
     Direct {
-        /// Exactly [`DIRECT_KEY_PACKAGE_BYTES`] of X-Wing envelope.
+        /// Exactly `DIRECT_KEY_PACKAGE_BYTES` of X-Wing envelope.
         key_package: Vec<u8>,
     },
     /// Board escrow: a 32-byte mask split into shares, each sealed to one

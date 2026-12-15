@@ -7,9 +7,9 @@
 //! holders, handing over every [`REPAIR_HANDOVER_BLOCKS`] blocks) rebuilds the
 //! segment off chain from any `k + 2` live symbols, regenerates the fresh
 //! symbols and their Merkle paths to the committed segment root
-//! ([`build_segment_repair`]), and sends them to the new holder. The new
+//! (`build_segment_repair`), and sends them to the new holder. The new
 //! holder checks every symbol against the segment root it can prove against
-//! the record ([`verify_renewal_symbol`]) and acknowledges.
+//! the record (`verify_renewal_symbol`) and acknowledges.
 //!
 //! A repaired symbol is checked against the rebuilt segment
 //! ([`verify_repaired_symbol`]); a mismatch proves a bad repair and slashes

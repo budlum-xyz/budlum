@@ -1,7 +1,7 @@
 //! Access tiering and temperature observation log.
 //! `src/bud/rpc.rs` records every read through it.
 //!
-//! [`AccessTierTracker`] records access observations, [`TierTransition`]
+//! [`AccessTierTracker`] records access observations, `TierTransition`
 //! events and archival candidates. It only observes: no network converts an
 //! object (`testnet_converts_objects() == false`), since a conversion is a
 //! replacement and object replacement is closed on testnet. Sealed objects

@@ -2,7 +2,7 @@
 //!
 //! A shared dictionary is a public B.U.D. object whose content is a zstd
 //! dictionary. A small object of its kind codes against it with codec 12
-//! ([`CODEC_LZ_CONTEXT`]) and names it as its base, so the registry keeps the
+//! (`CODEC_LZ_CONTEXT`) and names it as its base, so the registry keeps the
 //! dictionary the way it keeps any base: it lives at least as long as its
 //! dependents, takes a bounded number of them and retires through a
 //! successor. A dictionary is the uploader's object and is paid like any
@@ -93,7 +93,7 @@ pub struct ContextManifest {
 impl ContextManifest {
     /// Train generation `generation` of `content_class` from the live
     /// entries of that class among `entries`, into at most `max_bytes`
-    /// (capped at [`MAX_CONTEXT_DICTIONARY_BYTES`]). The same corpus always
+    /// (capped at `MAX_CONTEXT_DICTIONARY_BYTES`). The same corpus always
     /// trains the same dictionary.
     ///
     /// # Errors

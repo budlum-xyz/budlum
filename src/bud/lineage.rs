@@ -141,7 +141,7 @@ pub enum LineageError {
     /// No links at all.
     #[error("the chain is empty")]
     Empty,
-    /// More links than [`MAX_LINEAGE_LINKS`].
+    /// More links than `MAX_LINEAGE_LINKS`.
     #[error("the chain has more links than a lineage may hold")]
     TooLong,
     /// The first link is not a mint, or a later link is.

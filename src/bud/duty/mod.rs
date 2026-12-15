@@ -1,13 +1,13 @@
 //! The custody duty of a node: what it owes the chain for the shares it
 //! holds, and the worker that pays it one transaction at a time.
 //!
-//! [`plan`] decides, from consensus state and the node's own store, which
+//! [`plan`](fn@plan) decides, from consensus state and the node's own store, which
 //! audits to answer, which lost shares to reclaim, which shares to
 //! acknowledge and which renewals to rebuild. [`DutyWorker`] turns the plan
 //! into transactions under the pool's rule for duty: one pending duty
 //! transaction per validator. It sends the first transaction of the plan,
 //! and sends nothing more until the chain's nonce shows that transaction in
-//! a block, or until [`PENDING_TIMEOUT_BLOCKS`] pass without it and the pool
+//! a block, or until `PENDING_TIMEOUT_BLOCKS` pass without it and the pool
 //! is taken to have dropped it. The node runs the worker once per new block
 //! (`crate::network::custody_duty`).
 

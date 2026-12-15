@@ -23,12 +23,12 @@
 //! zeroes its slot. For sealed content the owner/delete layer must also destroy the content key
 //! and distribute the changed volume; zeroing this local buffer alone does not
 //! erase remote replicas. For public content the volume is recoded within
-//! [`RECODE_DEADLINE_SECS`].
+//! `RECODE_DEADLINE_SECS`.
 //!
 //! [`super::pipeline`] builds and views a volume for the
 //! upload and view paths. The delete path of `bud::delete` and the reference
-//! counter call [`AggregationVolume::remove`],
-//! [`AggregationVolume::needs_recode`] and [`AggregationVolume::compact`] once
+//! counter call `AggregationVolume::remove`,
+//! `AggregationVolume::needs_recode` and [`AggregationVolume::compact`] once
 //! that door lands.
 
 use super::content_id::{ContentId, ContentIdKind};
@@ -311,7 +311,7 @@ impl AggregationVolume {
         self.members.iter().find(|m| m.content_id == *content_id)
     }
 
-    /// Join one public object. Sealed objects must use [`Self::push_owned`]
+    /// Join one public object. Sealed objects must use `Self::push_owned`
     /// so the volume owner is checked explicitly.
     ///
     /// # Errors
@@ -460,7 +460,7 @@ impl AggregationVolume {
     /// Recode the volume: the members move together and the holes leave.
     ///
     /// A maintenance pass would call this when
-    /// [`AggregationVolume::needs_recode`] says the deadline has passed.
+    /// `AggregationVolume::needs_recode` says the deadline has passed.
     ///
     /// # Errors
     ///

@@ -833,7 +833,7 @@ pub struct ResumeJournal {
     /// Registered parts: index, object key and, for a sealed part, its
     /// salt.
     pub parts: Vec<JournalPart>,
-    /// Registered maps, indexed by [`ResumeJournal::map_index`].
+    /// Registered maps, indexed by `ResumeJournal::map_index`.
     #[serde(default)]
     pub maps: Vec<JournalPart>,
 }

@@ -144,7 +144,7 @@ const MAX_PUBLIC_CANDIDATES: usize = 3;
 /// The public dedup index: content digest to the candidate objects claiming
 /// it, with the filter in front.
 ///
-/// A row holds up to [`MAX_PUBLIC_CANDIDATES`] object keys in canonical
+/// A row holds up to `MAX_PUBLIC_CANDIDATES` object keys in canonical
 /// (byte) order. The index itself never judges which candidate truly holds
 /// the bytes - consensus cannot see bytes - so a reader verifies candidates
 /// in order and takes the one whose commitment opens. First-writer-wins is

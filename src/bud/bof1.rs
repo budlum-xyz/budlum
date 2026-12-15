@@ -137,7 +137,7 @@ pub enum Bof1Error {
     /// A header flag and its field disagree; nothing was encoded.
     Inconsistent(&'static str),
     /// A reference map (codec 28) is rebuilt from its bases:
-    /// [`Object::map_content`].
+    /// `Object::map_content`.
     NeedsBases,
 }
 
@@ -460,7 +460,7 @@ impl Object {
     /// A public reference map (codec 28) for content `id`. The map names
     /// its bases itself; the header carries no base. Whether the map
     /// rebuilds `id` is checked when it is read
-    /// ([`Object::map_content`]), against bases the writer may not hold.
+    /// (`Object::map_content`), against bases the writer may not hold.
     ///
     /// # Errors
     ///
@@ -500,13 +500,13 @@ impl Object {
         self.public_content_with_base_at(&mut at, ContentId::public(base).digest)
     }
 
-    /// [`Self::public_content_with_base`] against a base read by position
+    /// `Self::public_content_with_base` against a base read by position
     /// whose content digest the caller verified to be `base_digest`: only
     /// the ranges the payload copies are read.
     ///
     /// # Errors
     ///
-    /// As [`Self::public_content_with_base`].
+    /// As `Self::public_content_with_base`.
     pub fn public_content_with_base_at(
         &self,
         base: &mut dyn bud_codec::BaseAt,

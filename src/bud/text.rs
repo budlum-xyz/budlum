@@ -296,7 +296,7 @@ fn put(out: &mut dyn Write, bytes: &[u8]) -> Result<(), Bof1Error> {
 }
 
 /// Write the canonical text of an object of `object_len` bytes read from
-/// `object`, segment by segment: the bytes [`Object::encode_text`] writes
+/// `object`, segment by segment: the bytes `Object::encode_text` writes
 /// for it, with one segment in memory whatever the object's length. Each
 /// segment's root is computed as its bytes are read; the commitment is
 /// written last. Returns the commitment.
@@ -433,12 +433,12 @@ fn line_str(line: &[u8]) -> Result<&str, Bof1Error> {
 
 /// Read a canonical text line by line and write the object's bytes to
 /// `out`, a segment once its root holds. The text must be the one
-/// [`Object::encode_text`] writes for the object, checked without
+/// `Object::encode_text` writes for the object, checked without
 /// encoding it again: the header lines are the header the first bytes
 /// carry, every symbol line is full but a segment's last, every segment
 /// but the last is full, unused base64 bits are zero and the segments make
 /// the commitment the last line names. It accepts exactly the texts
-/// [`Object::decode_text`] accepts. Bytes reach `out` before the end is
+/// `Object::decode_text` accepts. Bytes reach `out` before the end is
 /// checked: a caller writes to a temporary file.
 ///
 /// # Errors

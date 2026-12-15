@@ -585,7 +585,7 @@ impl<R: Read> ApngReader<R> {
     ///
     /// # Errors
     ///
-    /// As [`Self::next_picture`], and a picture that does not read.
+    /// As `Self::next_picture`, and a picture that does not read.
     pub fn next_frames(
         &mut self,
         meter: &mut Meter,

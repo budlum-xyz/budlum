@@ -63,7 +63,7 @@ impl PartyHead {
     ///
     /// # Errors
     ///
-    /// As [`check_link`].
+    /// As `check_link`.
     pub fn advance(&self, link: &[u8]) -> Result<(Self, [u8; 32]), PartyError> {
         let commitment = check_link(link, &self.head)?;
         Ok((

@@ -9,13 +9,13 @@
 //!
 //! * **Y10 (`extract_object_from_optical_seconds`)**: reads QR-PNG frames
 //!   second-by-second from pixels, runs RFC 6330 segment decoding, and parses
-//!   the canonical BOF-1 [`Object`] solely from the optical stream.
+//!   the canonical BOF-1 `Object` solely from the optical stream.
 //! * **Y11 (`two_path_gate`)**: verifies that the object extracted from the QR
 //!   video is byte-for-byte identical to the encoder's candidate object,
 //!   returning the video-extracted object as authoritative.
 //! * **Y12 (`round_trip_gate`)**: re-emits logical frames from the extracted
 //!   object, checks `video_commitment` equality, reconstructs the content,
-//!   and checks [`ContentId`] equality.
+//!   and checks `ContentId` equality.
 //! * **G4 / G5 (`decode_logical_path` / `decode_optical_path`)**: reconstructs
 //!   public content from logical frames (no pixels) and from QR-PNG pixels,
 //!   producing identical content bytes even under symbol loss within the repair

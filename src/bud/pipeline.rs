@@ -412,7 +412,7 @@ fn code_public_object(
 ///
 /// [`PipelineError::ContentMismatch`] for a payload that is no map, a
 /// sealed id or a base list the record cannot bind, and as
-/// [`prepare_public_upload`] for the coding.
+/// `prepare_public_upload` for the coding.
 pub fn prepare_public_map(
     payload: Vec<u8>,
     content_id: ContentId,
@@ -1160,7 +1160,7 @@ pub fn prepare_sealed_upload_csprng(
 /// sealed content id of the object derives from `(content_key, salt)`, and
 /// 256 random bits make a repeat negligible without any ledger of past salts.
 /// An all-zero salt is refused as not random. Prefer
-/// [`prepare_sealed_upload_csprng`] or [`fresh_sealed_salt`].
+/// `prepare_sealed_upload_csprng` or [`fresh_sealed_salt`].
 ///
 /// # Errors
 ///

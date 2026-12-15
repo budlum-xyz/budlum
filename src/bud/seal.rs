@@ -27,8 +27,8 @@
 //!
 //! [`CipherProfile::FieldNative`] is a profile restriction, not a feature: it
 //! is never chosen for user content or a long-lived archive
-//! ([`seal_object_with_profile`] refuses it) and only seals a witness that
-//! stays inside a proof ([`seal_proof_witness`]).
+//! (`seal_object_with_profile` refuses it) and only seals a witness that
+//! stays inside a proof (`seal_proof_witness`).
 
 use super::bof1::{Bof1Error, CodecId, Flags, Header, Object, CODEC_RAW};
 use super::content_id::{ContentId, ContentKey};
@@ -124,7 +124,7 @@ pub enum ObjectVisibility {
 }
 
 /// Manifest committing to ciphertext, plaintext, key and owner of one sealed
-/// object. Every field has a verifier: [`open_sealed_object_with_profile`]
+/// object. Every field has a verifier: `open_sealed_object_with_profile`
 /// checks the version, suite, profile, chunk size, padded length, salt,
 /// ciphertext root, key commitment, object commitment, visibility and,
 /// after opening, the plaintext root; [`ConsentProof::verify`] checks the
@@ -133,7 +133,7 @@ pub enum ObjectVisibility {
 /// to someone who holds the same file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedObjectManifest {
-    /// Manifest format version ([`SEAL_MANIFEST_VERSION`]).
+    /// Manifest format version (`SEAL_MANIFEST_VERSION`).
     pub version: u16,
     /// Hash suite identifier (`1` for AEAD/SHA-256, `2` for Goldilocks/Poseidon).
     pub hash_suite: u8,

@@ -418,7 +418,7 @@ impl<'a> StreamUpload<'a> {
     }
 
     /// Code public `source` under `profile`: the object
-    /// [`super::pipeline::prepare_public_upload`] makes of the same bytes.
+    /// `super::pipeline::prepare_public_upload` makes of the same bytes.
     ///
     /// # Errors
     ///

@@ -734,7 +734,7 @@ fn search_frame(luma: &[u8], width: usize, height: usize) -> Option<EmbeddedLink
 ///
 /// The picture is read first as its own frame. When that fails the reader
 /// looks for the frame a little inside or outside the picture's edges (up
-/// to [`FRAME_REACH`] fine samples of [`FINE_SIDE`] each way), which is how
+/// to `FRAME_REACH` fine samples of `FINE_SIDE` each way), which is how
 /// a screenshot cut by hand lands. Each frame tried is one more chance for
 /// random bits to pass the 32 bits of version and check; the search tries
 /// about two hundred and twenty, so an unmarked picture reads as marked with odds

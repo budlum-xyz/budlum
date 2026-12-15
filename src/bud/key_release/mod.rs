@@ -9,7 +9,7 @@
 //! * **Members** are staked validators of both local lanes; each seats an
 //!   X-Wing receive key with `RegisterBoardKey`, and the executor reads the
 //!   member's lane from the validator sets, never from the transaction.
-//! * **Selection** is by rule: for each capsule, [`BOARD_MEMBERS`] members
+//! * **Selection** is by rule: for each capsule, `BOARD_MEMBERS` members
 //!   ranked by the grant tag and the epoch seed, with each lane holding
 //!   between `BOARD_MEMBERS - BOARD_THRESHOLD + 1` and
 //!   `BOARD_THRESHOLD - 1` seats. Every lane alone stays below the
@@ -20,8 +20,8 @@
 //! * **Release:** the requester sends `ConsumeGrant` with an ephemeral
 //!   receive key. Once the block that holds it is final under LDF, each
 //!   member opens its share and seals it again to the ephemeral key
-//!   ([`release_share`]); `BOARD_THRESHOLD` shares rebuild the mask and the
-//!   key ([`open_released`]). `ONCE` rows are marked consumed, so a second
+//!   (`release_share`); `BOARD_THRESHOLD` shares rebuild the mask and the
+//!   key (`open_released`). `ONCE` rows are marked consumed, so a second
 //!   request is refused. The requester's fee is split among the members
 //!   that answer (`ReportRelease`); there is no pool.
 //! * **What the board never sees:** the content, and who asked (only the

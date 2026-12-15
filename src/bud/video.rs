@@ -1,7 +1,7 @@
 //! B.U.D. video commitment over logical frames.
 //!
 //! Construction:
-//! 1. Each segment folds its ordered logical frame digests via [`fold_frame_digests`].
+//! 1. Each segment folds its ordered logical frame digests via `fold_frame_digests`.
 //! 2. Segment results chain sequentially into one 32-byte video commitment.
 //! 3. The video commitment is never stored inside a BOF-1 object; it is derived
 //!    deterministically from `(Object, Profile)`.
@@ -52,7 +52,7 @@ fn chain_segment_video_digests(segment_digests: &[[u8; 32]]) -> [u8; 32] {
 ///
 /// Each segment's frame digests are held until the next segment starts, so memory is one segment's
 /// digests (32 bytes a frame) whatever the object's length. The result is
-/// [`fold_frame_digests`] and [`chain_segment_video_digests`] over the same
+/// `fold_frame_digests` and `chain_segment_video_digests` over the same
 /// frames, independent of layout and container.
 #[derive(Debug, Clone, Default)]
 pub struct VideoFolder {

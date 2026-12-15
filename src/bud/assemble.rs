@@ -6,7 +6,7 @@
 //! ESI and `k`; the assembler collects distinct ESIs per segment and decodes
 //! a segment as soon as its symbols allow (`k` source symbols, or a few more
 //! when repair symbols stand in). A decoded segment is written at its place
-//! in a target file and forgotten. At most [`MAX_OPEN_SEGMENTS`] segments are
+//! in a target file and forgotten. At most `MAX_OPEN_SEGMENTS` segments are
 //! open at a time: frames of any other segment are turned away until one
 //! closes, and the stream is played again for them.
 //!
@@ -38,7 +38,7 @@ pub enum Taken {
     Duplicate,
     /// Its segment is already written.
     Closed,
-    /// Its segment is not open and [`MAX_OPEN_SEGMENTS`] are: play it again.
+    /// Its segment is not open and `MAX_OPEN_SEGMENTS` are: play it again.
     Deferred,
     /// Its geometry disagrees with the stream's: not a frame of this object.
     Foreign,

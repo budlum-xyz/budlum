@@ -326,7 +326,7 @@ fn object_leaf(key: &ObjectKey, o: &ObjectEntry) -> [u8; 32] {
 }
 
 /// An object record proven against a `bud_root`
-/// ([`BudRegistry::prove_object`]).
+/// (`BudRegistry::prove_object`).
 ///
 /// Convenience: the type of the inclusion proofs in a `LineageEvidence`, which `src/bud/tx.rs`
 /// carries in `CompleteRetire`.
@@ -2598,7 +2598,7 @@ impl BudRegistry {
     }
 
     /// Verify that `receipt` corresponds to an unexpired, unconsumed on-chain
-    /// [`PaidViewRecord`] at `current_epoch` (even before `expire` sweeps the
+    /// `PaidViewRecord` at `current_epoch` (even before `expire` sweeps the
     /// epoch boundary).
     #[must_use]
     pub fn verify_paid_view_at(&self, receipt: &PaidViewReceipt, current_epoch: u64) -> bool {
@@ -2642,7 +2642,7 @@ impl BudRegistry {
         self.paid_views.contains_key(receipt_id)
     }
 
-    /// Highest epoch observed across live [`PaidViewRecord`] entries, providing a
+    /// Highest epoch observed across live `PaidViewRecord` entries, providing a
     /// monotonic lower bound against caller-omitted or backdated epoch parameters.
     #[must_use]
     pub fn observed_paid_view_epoch(&self) -> u64 {
@@ -3223,7 +3223,7 @@ impl BudRegistry {
     /// `BurnReference`. A holder who is not the object's owner only unbinds
     /// its NFT; the object is never deleted for it. The owner's NFT, while
     /// the owner has another on the object, only unbinds too. The owner's
-    /// last NFT removes the object by [`Self::removal`]: deleted once no
+    /// last NFT removes the object by `Self::removal`: deleted once no
     /// reference is left, handed over with the NFT `Burning` until the
     /// draw, retired by rebase with the NFT `Burning` until
     /// `CompleteRetire`, or refused while only the owner's own dependents
@@ -3303,7 +3303,7 @@ impl BudRegistry {
     /// `DeleteObject`, by the object's owner only. Nothing standing on it:
     /// it is deleted now, and the commitment is tombstoned when its custody
     /// was confirmed. Others standing on it: it is handed over to one of
-    /// them at the draw ([`Self::removal`]). Only the owner's own
+    /// them at the draw (`Self::removal`). Only the owner's own
     /// dependents on it: refused.
     ///
     /// # Errors

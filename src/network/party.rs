@@ -1262,7 +1262,7 @@ impl PartyService {
         }
     }
 
-    /// Deliver forever, one round every [`DELIVERY_INTERVAL`].
+    /// Deliver forever, one round every `DELIVERY_INTERVAL`.
     pub async fn run_delivery(self: Arc<Self>) {
         let mut tick = tokio::time::interval(DELIVERY_INTERVAL);
         loop {

@@ -10,7 +10,7 @@
 //!   is one the caller proved (a segment root under the record's segments
 //!   root). The candidates equal to what the recovered bytes code at their
 //!   ESI are then verified, and so is every symbol derived from those bytes.
-//! * [`verify_proven`] checks one symbol through its Merkle path to a symbol
+//! * `verify_proven` checks one symbol through its Merkle path to a symbol
 //!   root the caller proved.
 //! * [`verify_object_segments`] recovers every segment of an object at once and accepts them when the recomputed segment roots fold to the
 //!   record's segments root, so a viewer holding only the record can check
@@ -18,7 +18,7 @@
 //!
 //! Recovering bytes from symbols nobody checked yet is part of checking them,
 //! so it happens only here: [`recover_candidate`] returns a
-//! [`CandidateSegment`] whose bytes stay sealed until [`verify_object_bytes`]
+//! [`CandidateSegment`] whose bytes stay sealed until `verify_object_bytes`
 //! matches the whole object against its commitment, or
 //! [`CandidateSegment::is`] compares them with bytes the caller already holds.
 //! An unverified symbol cannot reach a decoder: the type does not let it.

@@ -552,7 +552,7 @@ pub fn holder_draw(
 const RECLAIM_CHALLENGES: usize = 16;
 
 /// The challenges a holder answers to take a lost share back: for each of
-/// [`RECLAIM_CHALLENGES`] draws, one share (by index into `shares`), one
+/// `RECLAIM_CHALLENGES` draws, one share (by index into `shares`), one
 /// symbol of it and one sub-block. The seed is the epoch seed, so the holder
 /// cannot know them before the epoch opens, and answering them all needs the
 /// whole share at hand.

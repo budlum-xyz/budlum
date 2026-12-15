@@ -1,9 +1,9 @@
 //! The custody duty loop: once per new block, the node plans its custody
-//! duties ([`crate::bud::duty::plan`]), signs at most one duty transaction
+//! duties ([`crate::bud::duty::plan`](fn@crate::bud::duty::plan)), signs at most one duty transaction
 //! with the validator account's wallet key and hands it to the pool and to
 //! the `transactions` topic. A renewal it is the named repairer of is
 //! rebuilt from checked live symbols and pushed to the new holder
-//! ([`repair`]); one it cannot decode is counted and left for the next
+//! (`repair`); one it cannot decode is counted and left for the next
 //! repairer.
 //!
 //! The worker signs with the validator's account key, the one its

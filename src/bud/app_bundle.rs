@@ -10,11 +10,11 @@
 //! manifest, the owner or the policy; the gateway names
 //! [`AppBundle::digest`] in every site answer.
 //!
-//! [`StorageMirrorAttestation`] is the other half of "verifiable": the object
+//! `StorageMirrorAttestation` is the other half of "verifiable": the object
 //! the bundle names is also held outside the chain (IPFS, Arweave) and the
 //! mirror's claim to hold it is checked, not believed. The mirror answers one
 //! drawn sub-block with the same two-path custody proof the audit path uses
-//! ([`CustodyProof::verify`] under `BDLM_BUD_SYMBOLS_V1`), and the verifier's
+//! (`CustodyProof::verify` under `BDLM_BUD_SYMBOLS_V1`), and the verifier's
 //! nonce is bound into the attestation, so a replay for another draw fails.
 //!
 //! Neither type consults chain state. The caller passes the root it trusts and

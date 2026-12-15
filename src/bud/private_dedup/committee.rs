@@ -96,7 +96,7 @@ enum PrivateDedupError {
 }
 
 /// Padme padded byte bucket, floored at
-/// [`MIN_DEDUP_BUCKET_BYTES`].
+/// `MIN_DEDUP_BUCKET_BYTES`.
 #[must_use]
 pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
     if raw_len <= MIN_DEDUP_BUCKET_BYTES {
