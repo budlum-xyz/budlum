@@ -2,8 +2,8 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: e5305b9d24ca85737137ce26f2ccd97cdee7dadf4b0b621bcaf78eb711e97e30
-entries: 103
+digest: 3d8f2ad5ff34953f931dec76a3eb6e9d1cebb89ac30b5505539994065067c464
+entries: 109
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
 bin	src/bin/budlum-domain-producer.rs
@@ -15,7 +15,13 @@ bin	src/bin/budlum-light.rs
 bin	src/bin/budlum-relayer.rs
 bin	src/bin/support/faucet_client.rs
 bin	src/bin/support/http.rs
+bin	src/bin/support/party_cli.rs
 bin	src/bin/support/storage_cli.rs
+bin	src/bin/support/storage_composite.rs
+bin	src/bin/support/storage_qr.rs
+bin	src/bin/support/storage_refs.rs
+bin	src/bin/support/storage_site.rs
+bin	src/bin/support/storage_text.rs
 bin	src/bin/test_support/domain_clients.rs
 manifest	Cargo.toml
 manifest	budzero/Cargo.toml

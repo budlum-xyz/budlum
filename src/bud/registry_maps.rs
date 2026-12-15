@@ -133,62 +133,17 @@ impl BudRegistry {
         }
     }
 
-    /// Check a map against every rule and price it; nothing changes.
-    #[allow(clippy::too_many_lines)]
-    fn admit_map(
+    /// Every base of a map, checked in order: the deepest map it stands on,
+    /// how many bytes its owner already holds, the foreign bases it pays a
+    /// share of, and the bases its life extends.
+    fn walk_map_bases(
         &self,
         owner: &Address,
-        record: &ObjectRecord,
+        public: bool,
         bases: &[ObjectKey],
         parts: &[u16],
-        epoch: u64,
-        lifetime_epochs: u64,
-    ) -> Result<Option<Admitted>, RegistryError> {
-        let map = record
-            .reference
-            .map
-            .ok_or(RegistryError::BadBase("a map names its bases"))?;
-        if bases.is_empty()
-            || u64::try_from(bases.len()).map_or(true, |n| n > bud_codec::map::MAX_MAP_BASES)
-            || usize::from(map.base_count) != bases.len()
-            || map.bases_root != map_bases_root(bases)
-            || !strictly_ascending(bases)
-        {
-            return Err(RegistryError::BadBase(
-                "the bases are 1 to 1024, ascending, and bound by the record",
-            ));
-        }
-        if !strictly_ascending(parts) || parts.iter().any(|p| usize::from(*p) >= bases.len()) {
-            return Err(RegistryError::BadBase("parts name bases, ascending"));
-        }
-        if !crate::bud::bof1::codec_is_registered(record.codec)
-            || !bud_codec::is_open(record.codec)
-            || !crate::bud::bof1::codec_is_open_on_testnet(record.codec)
-        {
-            return Err(RegistryError::CodecNotOpen(record.codec));
-        }
-        check_record(record, &self.params)?;
-        self.check_holders()?;
-        if lifetime_epochs == 0 {
-            return Err(RegistryError::BadLifetime);
-        }
-        let expires_at = epoch
-            .checked_add(lifetime_epochs)
-            .ok_or(RegistryError::LifetimeOverflow)?;
-        let public = record.content_id.kind == ContentIdKind::Public;
-        if public && self.takedowns.contains(&record.content_id.digest) {
-            return Err(RegistryError::TakenDown);
-        }
-        let (key, dedup) = self.map_key(owner, record)?;
-        if dedup {
-            return Ok(None);
-        }
-        if self.is_taken_down_key(&key) {
-            return Err(RegistryError::Tombstoned);
-        }
-        if bases.contains(&key) {
-            return Err(RegistryError::BadBase("a map is not its own base"));
-        }
+        expires_at: u64,
+    ) -> Result<MapBases, RegistryError> {
         let cap = self.dependents_cap();
         let mut depth: u8 = 0;
         let mut owned_len: u64 = 0;
@@ -252,6 +207,53 @@ impl BudRegistry {
                 ));
             }
         }
+        Ok(MapBases {
+            depth,
+            owned_len,
+            foreign,
+            extend,
+        })
+    }
+
+    /// Check a map against every rule and price it; nothing changes.
+    fn admit_map(
+        &self,
+        owner: &Address,
+        record: &ObjectRecord,
+        bases: &[ObjectKey],
+        parts: &[u16],
+        epoch: u64,
+        lifetime_epochs: u64,
+    ) -> Result<Option<Admitted>, RegistryError> {
+        check_map_shape(record, bases, parts)?;
+        check_record(record, &self.params)?;
+        self.check_holders()?;
+        if lifetime_epochs == 0 {
+            return Err(RegistryError::BadLifetime);
+        }
+        let expires_at = epoch
+            .checked_add(lifetime_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        let public = record.content_id.kind == ContentIdKind::Public;
+        if public && self.takedowns.contains(&record.content_id.digest) {
+            return Err(RegistryError::TakenDown);
+        }
+        let (key, dedup) = self.map_key(owner, record)?;
+        if dedup {
+            return Ok(None);
+        }
+        if self.is_taken_down_key(&key) {
+            return Err(RegistryError::Tombstoned);
+        }
+        if bases.contains(&key) {
+            return Err(RegistryError::BadBase("a map is not its own base"));
+        }
+        let MapBases {
+            depth,
+            owned_len,
+            foreign,
+            extend,
+        } = self.walk_map_bases(owner, public, bases, parts, expires_at)?;
         let depth = depth.saturating_add(1);
         if depth > MAX_MAP_DEPTH {
             return Err(RegistryError::BadBase("maps stand at most three deep"));
@@ -591,6 +593,48 @@ impl BudRegistry {
             base_count: u16::try_from(bases.len()).ok()?,
         })
     }
+}
+
+/// What a map's bases add up to, before its fees.
+struct MapBases {
+    depth: u8,
+    owned_len: u64,
+    foreign: Vec<ObjectKey>,
+    extend: Vec<ObjectKey>,
+}
+
+/// The rules a map's record, bases and parts meet on their own: the
+/// bases bound by the record, ascending, the parts naming bases, and an
+/// open codec.
+fn check_map_shape(
+    record: &ObjectRecord,
+    bases: &[ObjectKey],
+    parts: &[u16],
+) -> Result<(), RegistryError> {
+    let map = record
+        .reference
+        .map
+        .ok_or(RegistryError::BadBase("a map names its bases"))?;
+    if bases.is_empty()
+        || u64::try_from(bases.len()).map_or(true, |n| n > bud_codec::map::MAX_MAP_BASES)
+        || usize::from(map.base_count) != bases.len()
+        || map.bases_root != map_bases_root(bases)
+        || !strictly_ascending(bases)
+    {
+        return Err(RegistryError::BadBase(
+            "the bases are 1 to 1024, ascending, and bound by the record",
+        ));
+    }
+    if !strictly_ascending(parts) || parts.iter().any(|p| usize::from(*p) >= bases.len()) {
+        return Err(RegistryError::BadBase("parts name bases, ascending"));
+    }
+    if !crate::bud::bof1::codec_is_registered(record.codec)
+        || !bud_codec::is_open(record.codec)
+        || !crate::bud::bof1::codec_is_open_on_testnet(record.codec)
+    {
+        return Err(RegistryError::CodecNotOpen(record.codec));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -946,3 +990,4 @@ mod tests {
         assert!(r.object(&b).is_some() && r.object(&c).is_some());
     }
 }
+

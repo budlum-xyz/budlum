@@ -218,9 +218,34 @@ struct Part {
     record: super::ObjectRecord,
 }
 
+/// What a referenced upload reads at every step.
+struct RefJob<'a> {
+    file: &'a Path,
+    how: &'a PutHow,
+    name: &'a str,
+    kind: &'a str,
+    dedup: bool,
+    sealed: bool,
+    len: u64,
+    /// What storing the content alone costs, in atoms.
+    alone: u64,
+    span: u64,
+    limits: budlum_core::bud::limits::BudLimits,
+    symbols_per_segment: u32,
+    lifetime_epochs: u64,
+}
+
+/// A map laid over a content: its parts, the map itself, and the stretches
+/// of the content the parts store.
+struct RefLaid {
+    parts: Vec<Part>,
+    map: MapPlan,
+    prepared: budlum_core::bud::pipeline::PreparedUpload,
+    stretches: Vec<(u64, u64)>,
+}
+
 /// `bud storage put` with references. Falls back to storing the content
 /// alone (returning `false`) when the map would not pay.
-#[allow(clippy::too_many_lines)]
 pub(super) fn put_referenced(
     s: &mut Session,
     file: &Path,
@@ -239,7 +264,6 @@ pub(super) fn put_referenced(
     let max = s.limits()?.max_object_bytes;
     let plan = s.plan(len.min(max), how.lifetime)?;
     check_lifetime(&plan)?;
-    let limits = *s.limits()?;
     // Stored alone, a long file goes as parts under a map of its own.
     let alone = if needs_parts(len, max) {
         s.plan_composite(len, sealed, how.lifetime)?
@@ -249,7 +273,20 @@ pub(super) fn put_referenced(
     } else {
         plan.fee_atoms
     };
-    let span = part_span(max, sealed).map_err(|e| e.to_string())?;
+    let job = RefJob {
+        file,
+        how,
+        name,
+        kind,
+        dedup: args.dedup,
+        sealed,
+        len,
+        alone,
+        span: part_span(max, sealed).map_err(|e| e.to_string())?,
+        limits: *s.limits()?,
+        symbols_per_segment: plan.symbols_per_segment,
+        lifetime_epochs: plan.lifetime_epochs,
+    };
     let found = if wants_discovery(how.public, len, args.budget) {
         let found = s.discover(file, args.budget)?;
         println!(
@@ -265,224 +302,275 @@ pub(super) fn put_referenced(
         return Ok(false);
     }
     let bases = s.local_bases(args, &found)?;
-    let result = (|| -> Result<bool, String> {
-        let ref_sources: Vec<FileSource> = bases
-            .iter()
-            .map(|b| FileSource::open(&b.path).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let mut ref_at: Vec<FileAt> = bases
-            .iter()
-            .map(|b| FileAt::open(&b.path).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let refs: Vec<&dyn Reopen> = ref_sources.iter().map(|r| -> &dyn Reopen { r }).collect();
-        let mut refs_at: Vec<&mut dyn RandomRead> = ref_at
-            .iter_mut()
-            .map(|r| -> &mut dyn RandomRead { r })
-            .collect();
-        let mut content_at = FileAt::open(file).map_err(|e| e.to_string())?;
-        let layout = find_runs(&source, &mut content_at, &refs, &mut refs_at, args.dedup)
-            .map_err(|e| format!("reading for repeats: {e}"))?;
-        let stored = layout.stored();
-        let self_copies = layout.pieces.iter().any(|p| {
-            matches!(
-                p,
-                budlum_core::bud::composite::refs::Piece::Copy {
-                    from: budlum_core::bud::composite::refs::Origin::Itself(_),
-                    ..
-                }
-            )
-        });
-        println!(
-            "{} of {len} bytes repeat {}: {stored} bytes to store",
-            len - stored,
-            if args.dedup {
-                "within the file or the named objects"
-            } else {
-                "the named objects"
-            }
-        );
-        if stored == len {
-            println!("nothing repeats: stored as usual");
-            return Ok(false);
-        }
-        // Stored bytes go into parts when the content copies itself or they
-        // exceed one object; otherwise they are the map's literals.
-        let use_parts = self_copies || stored > span;
-        let (mut cat, head) = s.load_catalog()?;
-        let index = cat.next_index(s.device);
-        let top = sealed.then(|| s.root.content_key(s.device, index));
-        let stretches = layout.stretches();
-        let mut parts: Vec<Part> = Vec::new();
-        if use_parts {
-            let shape = CompositeShape::of(stored, span).map_err(|e| e.to_string())?;
-            if shape.levels > 1 {
-                println!("{} parts exceed one map: stored as usual", shape.parts);
-                return Ok(false);
-            }
-            let mut start = 0u64;
-            for i in 0..shape.parts {
-                let plen = span.min(stored - start);
-                let spliced = Spliced::new(file, stretches.clone(), start, plen);
-                let key = top.as_ref().map(|t| leaf_key(t, &shape, i));
-                let salt = key.as_ref().map(|_| fresh_sealed_salt());
-                let stream = code(
-                    s,
-                    &spliced,
-                    key.as_ref(),
-                    salt,
-                    &limits,
-                    plan.symbols_per_segment,
-                )?;
-                let (record, _) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-                parts.push(Part {
-                    base: NamedBase {
-                        key: record.commitment,
-                        digest: record.content_id.digest,
-                    },
-                    start,
-                    len: plen,
-                    key,
-                    salt,
-                    record,
-                });
-                start += plen;
-            }
-        }
-        let named: Vec<NamedBase> = bases.iter().map(|b| b.base).collect();
-        let part_bases: Vec<NamedBase> = parts.iter().map(|p| p.base).collect();
-        let map: MapPlan = layout_map(&layout, &mut content_at, &part_bases, span, &named)
-            .map_err(|e| e.to_string())?;
-        let prepared = match &top {
-            Some(t) => prepare_sealed_map(
-                &map.payload,
-                t,
-                fresh_sealed_salt(),
-                &map.bases,
-                &limits,
-                plan.symbols_per_segment,
-            ),
-            None => prepare_public_map(
-                map.payload.clone(),
-                public_id(file)?,
-                &map.bases,
-                &Profile::P0,
-                plan.symbols_per_segment,
-            ),
-        }
-        .map_err(|e| format!("coding the map: {e:?}"))?;
-        // The map's way: its parts, its own storage, its bases' extension
-        // and its reference share; against storing the content alone.
-        let mut parts_fee = 0u64;
-        for p in &parts {
-            let bound = if sealed {
-                sealed_object_bound(p.len)
-            } else {
-                public_object_bound(p.len)
-            };
-            parts_fee = parts_fee.saturating_add(s.plan(bound, how.lifetime)?.fee_atoms);
-        }
-        let mut request = json!({
-            "object_len": prepared.record.object_len,
-            "map_bases": map.bases.iter().map(hex::encode).collect::<Vec<_>>(),
-            "owner": hex::encode(s.key.address().0),
-            "map_content_len": len,
-            "sealed": sealed,
-        });
-        let (field, value) = how.lifetime.request_field();
-        request[field] = json!(value);
-        let answer = s.call("bud_storagePlan", request)?;
-        let item = |name: &str| {
-            answer
-                .pointer(&format!("/map_fees/{name}"))
-                .and_then(Value::as_u64)
-        };
-        let map_fee = ["storage", "extensions", "reference_share"]
-            .iter()
-            .map(|n| item(n).unwrap_or(0))
-            .sum::<u64>();
-        let total = parts_fee.saturating_add(map_fee);
-        let pays = map_pays(total, alone, false);
-        println!(
-            "as a map: {total} atoms ({} parts {parts_fee}, map {map_fee}); alone: {alone} atoms: {}",
-            parts.len(),
-            if pays { "stored as a map" } else { "the map does not pay, stored alone" }
-        );
-        if !pays {
-            return Ok(false);
-        }
-        super::composite_put::covers(total, s.spendable()?)?;
-        for p in &parts {
-            let hash = s.send_bud(BudTx::RegisterObject {
-                record: p.record.clone(),
-                lifetime_epochs: plan.lifetime_epochs,
-                gateway: None,
-            })?;
-            s.wait_included(&[hash])?;
-        }
-        let hash = s.send_bud(BudTx::RegisterMap {
-            record: prepared.record.clone(),
-            bases: map.bases.clone(),
-            parts: map.parts.clone(),
-            lifetime_epochs: plan.lifetime_epochs,
-            gateway: None,
-        })?;
-        s.wait_included(&[hash])?;
-        let object = prepared.record.commitment;
-        let visibility = if sealed {
-            EntryVisibility::Sealed
-        } else {
-            EntryVisibility::Public
-        };
-        let nft = if how.mint {
-            Some(s.mint_and_bind(&object, name, visibility)?)
-        } else {
-            None
-        };
-        cat.append(
-            s.device,
-            CatalogOp::Add(CatalogEntry {
-                device: s.device,
-                index,
-                object,
-                name: name.to_owned(),
-                kind: kind.to_owned(),
-                visibility,
-                len,
-                nft,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut pending = Vec::new();
-        let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
-        s.wait_included(&pending)?;
-        for p in &parts {
-            let spliced = Spliced::new(file, stretches.clone(), p.start, p.len);
-            let stream = code(
-                s,
-                &spliced,
-                p.key.as_ref(),
-                p.salt,
-                &limits,
-                plan.symbols_per_segment,
-            )?;
-            let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-            if record.commitment != p.base.key {
-                return Err("the file changed while it was uploaded".into());
-            }
-            s.deliver_stream(&stream, &record.commitment, &roots)?;
-        }
-        s.deliver(&prepared)?;
-        s.finish_catalog(&cat_prepared, head)?;
-        let _ = std::io::stdout().flush();
-        println!("object: {}", hex::encode(object));
-        Ok(true)
-    })();
+    let result = store_as_map(s, &job, &source, &bases);
     for b in &bases {
         if b.spooled {
             let _ = std::fs::remove_file(&b.path);
         }
     }
     result
+}
+
+/// The content as a map over what it repeats, when that pays.
+fn store_as_map(
+    s: &mut Session,
+    job: &RefJob<'_>,
+    source: &FileSource,
+    bases: &[LocalBase],
+) -> Result<bool, String> {
+    let len = job.len;
+    let ref_sources: Vec<FileSource> = bases
+        .iter()
+        .map(|b| FileSource::open(&b.path).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let mut ref_at: Vec<FileAt> = bases
+        .iter()
+        .map(|b| FileAt::open(&b.path).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<&dyn Reopen> = ref_sources.iter().map(|r| -> &dyn Reopen { r }).collect();
+    let mut refs_at: Vec<&mut dyn RandomRead> = ref_at
+        .iter_mut()
+        .map(|r| -> &mut dyn RandomRead { r })
+        .collect();
+    let mut content_at = FileAt::open(job.file).map_err(|e| e.to_string())?;
+    let layout = find_runs(source, &mut content_at, &refs, &mut refs_at, job.dedup)
+        .map_err(|e| format!("reading for repeats: {e}"))?;
+    let stored = layout.stored();
+    let self_copies = layout.pieces.iter().any(|p| {
+        matches!(
+            p,
+            budlum_core::bud::composite::refs::Piece::Copy {
+                from: budlum_core::bud::composite::refs::Origin::Itself(_),
+                ..
+            }
+        )
+    });
+    println!(
+        "{} of {len} bytes repeat {}: {stored} bytes to store",
+        len - stored,
+        if job.dedup {
+            "within the file or the named objects"
+        } else {
+            "the named objects"
+        }
+    );
+    if stored == len {
+        println!("nothing repeats: stored as usual");
+        return Ok(false);
+    }
+    // Stored bytes go into parts when the content copies itself or they
+    // exceed one object; otherwise they are the map's literals.
+    let use_parts = self_copies || stored > job.span;
+    let (cat, head) = s.load_catalog()?;
+    let index = cat.next_index(s.device);
+    let top = job.sealed.then(|| s.root.content_key(s.device, index));
+    let stretches = layout.stretches();
+    let parts = if use_parts {
+        let Some(parts) = code_parts(s, job, &stretches, stored, top.as_ref())? else {
+            return Ok(false);
+        };
+        parts
+    } else {
+        Vec::new()
+    };
+    let named: Vec<NamedBase> = bases.iter().map(|b| b.base).collect();
+    let part_bases: Vec<NamedBase> = parts.iter().map(|p| p.base).collect();
+    let map: MapPlan = layout_map(&layout, &mut content_at, &part_bases, job.span, &named)
+        .map_err(|e| e.to_string())?;
+    let prepared = match &top {
+        Some(t) => prepare_sealed_map(
+            &map.payload,
+            t,
+            fresh_sealed_salt(),
+            &map.bases,
+            &job.limits,
+            job.symbols_per_segment,
+        ),
+        None => prepare_public_map(
+            map.payload.clone(),
+            public_id(job.file)?,
+            &map.bases,
+            &Profile::P0,
+            job.symbols_per_segment,
+        ),
+    }
+    .map_err(|e| format!("coding the map: {e:?}"))?;
+    let laid = RefLaid {
+        parts,
+        map,
+        prepared,
+        stretches,
+    };
+    let total = map_way_fee(s, job, &laid)?;
+    let pays = map_pays(total, job.alone, false);
+    println!(
+        "as a map: {total} atoms ({} parts); alone: {} atoms: {}",
+        laid.parts.len(),
+        job.alone,
+        if pays { "stored as a map" } else { "the map does not pay, stored alone" }
+    );
+    if !pays {
+        return Ok(false);
+    }
+    super::composite_put::covers(total, s.spendable()?)?;
+    register_and_deliver(s, job, (cat, head, index), &laid)?;
+    Ok(true)
+}
+
+/// The parts the stored bytes go into, each coded; `None` when they need
+/// more than one map.
+fn code_parts(
+    s: &Session,
+    job: &RefJob<'_>,
+    stretches: &[(u64, u64)],
+    stored: u64,
+    top: Option<&ContentKey>,
+) -> Result<Option<Vec<Part>>, String> {
+    let shape = CompositeShape::of(stored, job.span).map_err(|e| e.to_string())?;
+    if shape.levels > 1 {
+        println!("{} parts exceed one map: stored as usual", shape.parts);
+        return Ok(None);
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    let mut start = 0u64;
+    for i in 0..shape.parts {
+        let plen = job.span.min(stored - start);
+        let spliced = Spliced::new(job.file, stretches.to_vec(), start, plen);
+        let key = top.map(|t| leaf_key(t, &shape, i));
+        let salt = key.as_ref().map(|_| fresh_sealed_salt());
+        let stream = code(
+            s,
+            &spliced,
+            key.as_ref(),
+            salt,
+            &job.limits,
+            job.symbols_per_segment,
+        )?;
+        let (record, _) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        parts.push(Part {
+            base: NamedBase {
+                key: record.commitment,
+                digest: record.content_id.digest,
+            },
+            start,
+            len: plen,
+            key,
+            salt,
+            record,
+        });
+        start += plen;
+    }
+    Ok(Some(parts))
+}
+
+/// The map's way: its parts, its own storage, its bases' extension and its
+/// reference share, as the node prices them.
+fn map_way_fee(s: &mut Session, job: &RefJob<'_>, laid: &RefLaid) -> Result<u64, String> {
+    let mut parts_fee = 0u64;
+    for p in &laid.parts {
+        let bound = if job.sealed {
+            sealed_object_bound(p.len)
+        } else {
+            public_object_bound(p.len)
+        };
+        parts_fee = parts_fee.saturating_add(s.plan(bound, job.how.lifetime)?.fee_atoms);
+    }
+    let mut request = json!({
+        "object_len": laid.prepared.record.object_len,
+        "map_bases": laid.map.bases.iter().map(hex::encode).collect::<Vec<_>>(),
+        "owner": hex::encode(s.key.address().0),
+        "map_content_len": job.len,
+        "sealed": job.sealed,
+    });
+    let (field, value) = job.how.lifetime.request_field();
+    request[field] = json!(value);
+    let answer = s.call("bud_storagePlan", request)?;
+    let item = |name: &str| {
+        answer
+            .pointer(&format!("/map_fees/{name}"))
+            .and_then(Value::as_u64)
+    };
+    let map_fee = ["storage", "extensions", "reference_share"]
+        .iter()
+        .map(|n| item(n).unwrap_or(0))
+        .sum::<u64>();
+    println!("the parts cost {parts_fee} atoms, the map {map_fee}");
+    Ok(parts_fee.saturating_add(map_fee))
+}
+
+/// Register the parts and the map, add the map to the catalog, and deliver
+/// every part and the map to their holders.
+fn register_and_deliver(
+    s: &mut Session,
+    job: &RefJob<'_>,
+    (mut cat, head, index): (super::Catalog, Option<ObjectKey>, u64),
+    laid: &RefLaid,
+) -> Result<(), String> {
+    for p in &laid.parts {
+        let hash = s.send_bud(BudTx::RegisterObject {
+            record: p.record.clone(),
+            lifetime_epochs: job.lifetime_epochs,
+            gateway: None,
+        })?;
+        s.wait_included(&[hash])?;
+    }
+    let hash = s.send_bud(BudTx::RegisterMap {
+        record: laid.prepared.record.clone(),
+        bases: laid.map.bases.clone(),
+        parts: laid.map.parts.clone(),
+        lifetime_epochs: job.lifetime_epochs,
+        gateway: None,
+    })?;
+    s.wait_included(&[hash])?;
+    let object = laid.prepared.record.commitment;
+    let visibility = if job.sealed {
+        EntryVisibility::Sealed
+    } else {
+        EntryVisibility::Public
+    };
+    let nft = if job.how.mint {
+        Some(s.mint_and_bind(&object, job.name, visibility)?)
+    } else {
+        None
+    };
+    cat.append(
+        s.device,
+        CatalogOp::Add(CatalogEntry {
+            device: s.device,
+            index,
+            object,
+            name: job.name.to_owned(),
+            kind: job.kind.to_owned(),
+            visibility,
+            len: job.len,
+            nft,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
+    s.wait_included(&pending)?;
+    for p in &laid.parts {
+        let spliced = Spliced::new(job.file, laid.stretches.clone(), p.start, p.len);
+        let stream = code(
+            s,
+            &spliced,
+            p.key.as_ref(),
+            p.salt,
+            &job.limits,
+            job.symbols_per_segment,
+        )?;
+        let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        if record.commitment != p.base.key {
+            return Err("the file changed while it was uploaded".into());
+        }
+        s.deliver_stream(&stream, &record.commitment, &roots)?;
+    }
+    s.deliver(&laid.prepared)?;
+    s.finish_catalog(&cat_prepared, head)?;
+    let _ = std::io::stdout().flush();
+    println!("object: {}", hex::encode(object));
+    Ok(())
 }
 
 /// A part's coding, with its key and salt when sealed.

@@ -17,6 +17,20 @@ use crate::bud::party::chain::PartyHead;
 /// The party record key tag.
 const PARTY_RECORD_TAG: &[u8] = b"BDLM_BUD_PARTY_RECORD_V1";
 
+/// What a `RegisterPartyRecord` names: the session, its sorted parties,
+/// one head a party, and how long the record lives.
+#[derive(Debug, Clone, Copy)]
+pub struct PartyClaim<'a> {
+    /// The session the parties held.
+    pub session_id: &'a [u8; 32],
+    /// The parties, sorted and distinct.
+    pub parties: &'a [Address],
+    /// One head a party, in the parties' order.
+    pub heads: &'a [PartyHead],
+    /// How many epochs the record lives.
+    pub lifetime_epochs: u64,
+}
+
 /// A record of the heads a session's parties agreed on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartyRecord {
@@ -165,17 +179,19 @@ impl BudRegistry {
     ///
     /// [`RegistryError::Party`] naming the rule that fails,
     /// [`RegistryError::BadLifetime`] and the fee's errors.
-    #[allow(clippy::too_many_arguments)]
     pub fn check_party_record(
         &self,
         signer: &Address,
-        session_id: &[u8; 32],
-        parties: &[Address],
-        heads: &[PartyHead],
-        lifetime_epochs: u64,
+        claim: &PartyClaim<'_>,
         validators: &BTreeSet<Address>,
         epoch: u64,
     ) -> Result<u64, RegistryError> {
+        let PartyClaim {
+            session_id,
+            parties,
+            heads,
+            lifetime_epochs,
+        } = *claim;
         let max = usize::try_from(self.params.party.max_parties).unwrap_or(usize::MAX);
         crate::bud::party::session::check_parties(parties, max)
             .map_err(|_| party_err("the parties are not 2 to the maximum, sorted and distinct"))?;
@@ -216,27 +232,21 @@ impl BudRegistry {
     /// # Errors
     ///
     /// As [`Self::check_party_record`].
-    #[allow(clippy::too_many_arguments)]
     pub fn register_party_record(
         &mut self,
         signer: Address,
-        session_id: [u8; 32],
-        parties: Vec<Address>,
-        heads: Vec<PartyHead>,
-        lifetime_epochs: u64,
+        claim: &PartyClaim<'_>,
         validators: &BTreeSet<Address>,
         epoch: u64,
     ) -> Result<u64, RegistryError> {
-        let fee = self.check_party_record(
-            &signer,
-            &session_id,
-            &parties,
-            &heads,
+        let fee = self.check_party_record(&signer, claim, validators, epoch)?;
+        let PartyClaim {
+            session_id,
+            parties,
+            heads,
             lifetime_epochs,
-            validators,
-            epoch,
-        )?;
-        let key = party_record_key(&session_id, &parties, &heads);
+        } = *claim;
+        let key = party_record_key(session_id, parties, heads);
         let pending_until = epoch.saturating_add(self.params.party_pending_epochs());
         let expires_at = epoch
             .checked_add(lifetime_epochs)
@@ -244,9 +254,9 @@ impl BudRegistry {
         self.party_records.insert(
             key,
             PartyRecord {
-                session_id,
-                parties,
-                heads,
+                session_id: *session_id,
+                parties: parties.to_vec(),
+                heads: heads.to_vec(),
                 registrar: signer,
                 confirmed: BTreeSet::from([signer]),
                 registered_at: epoch,
@@ -480,16 +490,14 @@ mod tests {
         let mut r = BudRegistry::default();
         let parties = vec![[0xA1; 32], [0xA2; 32]];
         let validators: BTreeSet<Address> = parties.iter().copied().collect();
-        r.register_party_record(
-            [0xA1; 32],
-            [7; 32],
-            parties.clone(),
-            heads(),
-            10,
-            &validators,
-            0,
-        )
-        .unwrap();
+        let claim = PartyClaim {
+            session_id: &[7; 32],
+            parties: &parties,
+            heads: &heads(),
+            lifetime_epochs: 10,
+        };
+        r.register_party_record([0xA1; 32], &claim, &validators, 0)
+            .unwrap();
         (r, party_record_key(&[7; 32], &parties, &heads()))
     }
 

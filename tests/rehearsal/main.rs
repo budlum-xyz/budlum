@@ -90,7 +90,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         .collect();
     let directory = Directory::new(holders);
     bud.set_directory(directory.clone());
-    let up = session_upload(&payload, &P, &bud);
+    let up = session_upload(&payload, &P, &bud).unwrap();
     let key = up.record.commitment;
     let nft_id = [0xEE; 32];
     bud.register_object([1u8; 32], up.record.clone(), 1, 30)
@@ -232,7 +232,7 @@ fn session_upload(
     content: &[u8],
     profile: &budlum_core::bud::limits::Profile,
     registry: &budlum_core::bud::registry::BudRegistry,
-) -> budlum_core::bud::pipeline::PreparedUpload {
+) -> Result<budlum_core::bud::pipeline::PreparedUpload, budlum_core::bud::upload::UploadError> {
     let params = *registry.params();
     let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
     let sid = sessions
@@ -243,13 +243,12 @@ fn session_upload(
             30,
             false,
             (1, &params),
-        )
-        .unwrap();
-    sessions.append_chunk(sid, content, 1).unwrap();
-    let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
-    budlum_core::bud::pipeline::PreparedUpload {
+        )?;
+    sessions.append_chunk(sid, content, 1)?;
+    let done = sessions.finish_session(sid, profile, registry, 1)?;
+    Ok(budlum_core::bud::pipeline::PreparedUpload {
         record: done.record,
         segments: done.segments,
         segment_roots: done.segment_roots,
-    }
+    })
 }

@@ -790,7 +790,7 @@ pub use maps::{MapEntry, MapFees};
 
 #[path = "registry_party.rs"]
 mod party_records;
-pub use party_records::{party_record_key, PartyRecord};
+pub use party_records::{party_record_key, PartyClaim, PartyRecord};
 
 /// An RPC read of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10675,7 +10675,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_to_anothers_public_object_pays_its_share() {
+    fn binding_to_another_owners_public_object_pays_its_share() {
         use super::super::tx::{apply_with_validators_and_nft_owner, Applied, BudTx};
         let mut r = BudRegistry::with_full_custodians(4);
         let (alice, bob) = (addr(1), addr(2));
@@ -10693,7 +10693,7 @@ mod tests {
         };
         // The owner's own reference is free.
         assert_eq!(r.reference_fee(&alice, &x, 5), Ok(0));
-        assert_eq!(bind(&mut r, alice, [0xA1; 32]), Ok(Applied::Bound(0)));
+        assert_eq!(bind(&mut r, alice, [0xA1; 32]), Ok(Applied::Bound));
         // Another account pays its share of the object's physical bytes
         // over the references after its bind, for the remaining epochs.
         let obj = r.object(&x).unwrap().clone();
@@ -10706,7 +10706,7 @@ mod tests {
         .unwrap();
         assert!(expected > 0);
         assert_eq!(r.reference_fee(&bob, &x, 5), Ok(expected));
-        assert_eq!(bind(&mut r, bob, [0xB1; 32]), Ok(Applied::Bound(expected)));
+        assert_eq!(bind(&mut r, bob, [0xB1; 32]), Ok(Applied::BoundPaying(expected)));
         let after = r.object(&x).unwrap().endowment;
         assert_eq!(
             after.total_deposited - obj.endowment.total_deposited,

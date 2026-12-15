@@ -354,7 +354,7 @@ fn custody_assignment_handover_after_the_ack_deadline() {
     let owner = [0x99; 32];
 
     let payload = b"bud custody handover test payload".repeat(16);
-    let upload = session_upload(&payload, &TEST_PROFILE, &registry);
+    let upload = session_upload(&payload, &TEST_PROFILE, &registry).unwrap();
     let key = upload.record.commitment;
     registry
         .register_object(owner, upload.record, 10, 100)
@@ -640,7 +640,7 @@ fn session_upload(
     content: &[u8],
     profile: &budlum_core::bud::limits::Profile,
     registry: &budlum_core::bud::registry::BudRegistry,
-) -> budlum_core::bud::pipeline::PreparedUpload {
+) -> Result<budlum_core::bud::pipeline::PreparedUpload, budlum_core::bud::upload::UploadError> {
     let params = *registry.params();
     let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
     let sid = sessions
@@ -651,13 +651,12 @@ fn session_upload(
             30,
             false,
             (1, &params),
-        )
-        .unwrap();
-    sessions.append_chunk(sid, content, 1).unwrap();
-    let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
-    budlum_core::bud::pipeline::PreparedUpload {
+        )?;
+    sessions.append_chunk(sid, content, 1)?;
+    let done = sessions.finish_session(sid, profile, registry, 1)?;
+    Ok(budlum_core::bud::pipeline::PreparedUpload {
         record: done.record,
         segments: done.segments,
         segment_roots: done.segment_roots,
-    }
+    })
 }

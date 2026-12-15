@@ -342,8 +342,8 @@ pub enum Applied {
     Proved(usize),
     /// A lost holder reclaimed this many shares.
     Reclaimed(usize),
-    /// NFT bound; the share it paid into the object's endowment.
-    Bound(u64),
+    /// NFT bound; it paid nothing.
+    Bound,
     /// A delete or a burn began a handover; the fee it paid into the
     /// object's endowment.
     HandedOver(u64),
@@ -394,6 +394,9 @@ pub enum Applied {
         /// Objects retiring.
         retiring: usize,
     },
+    /// NFT bound to another account's public object; the share it paid
+    /// into that object's endowment.
+    BoundPaying(u64),
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -496,7 +499,11 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             let fee = registry.reference_fee(&signer, &object, epoch)?;
             registry.bind_nft(nft, signer, verified_nft_owner, &object)?;
             registry.deposit_fee(&object, fee);
-            Ok(Applied::Bound(fee))
+            Ok(if fee == 0 {
+                Applied::Bound
+            } else {
+                Applied::BoundPaying(fee)
+            })
         }
         BudTx::BurnReference { nft } => {
             let key = registry.nft_object(&nft);
@@ -672,16 +679,14 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => {
             let validators: std::collections::BTreeSet<Address> =
                 validator_keys.keys().copied().collect();
+            let claim = super::registry::PartyClaim {
+                session_id: &session_id,
+                parties: &parties,
+                heads: &heads,
+                lifetime_epochs,
+            };
             registry
-                .register_party_record(
-                    signer,
-                    session_id,
-                    parties,
-                    heads,
-                    lifetime_epochs,
-                    &validators,
-                    epoch,
-                )
+                .register_party_record(signer, &claim, &validators, epoch)
                 .map(Applied::PartyPaid)
         }
         BudTx::ConfirmPartyRecord { record } => registry
@@ -780,7 +785,7 @@ mod tests {
                 Some([2; 32]),
                 &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
-            Ok(Applied::Bound(0))
+            Ok(Applied::Bound)
         );
         assert_eq!(
             apply(
@@ -818,7 +823,7 @@ mod tests {
                 Some([1; 32]),
                 &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
-            Ok(Applied::Bound(0))
+            Ok(Applied::Bound)
         );
         assert_eq!(
             apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
@@ -989,7 +994,7 @@ mod tests {
                 alice_owner,
                 &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
-            Ok(Applied::Bound(0))
+            Ok(Applied::Bound)
         );
     }
 }

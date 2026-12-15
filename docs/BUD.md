@@ -632,7 +632,7 @@ The tests that state this: `a_near_copy_is_stored_as_a_delta_under_one_percent_a
 `a_base_with_a_foreign_dependent_is_handed_over_not_deleted`,
 `the_successor_is_drawn_from_the_seed_and_weighted_by_lifetime`,
 `a_handover_burns_the_deleters_nft_at_the_draw`,
-`binding_to_anothers_public_object_pays_its_share`,
+`binding_to_another_owners_public_object_pays_its_share`,
 `an_object_with_only_own_dependents_refuses_deletion`,
 `a_non_owner_unbinds_its_last_reference_without_deleting_the_object`,
 `a_no_base_object_is_deleted_at_once_whatever_is_bound_to_it`,

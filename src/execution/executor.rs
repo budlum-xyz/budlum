@@ -4584,10 +4584,12 @@ impl Executor {
                             .bud
                             .check_party_record(
                                 tx.from.as_bytes(),
-                                session_id,
-                                parties,
-                                heads,
-                                *lifetime_epochs,
+                                &crate::bud::registry::PartyClaim {
+                                    session_id,
+                                    parties,
+                                    heads,
+                                    lifetime_epochs: *lifetime_epochs,
+                                },
                                 &validators,
                                 state.epoch_index,
                             )
@@ -4885,7 +4887,9 @@ impl Executor {
                     | Applied::Replaced(_)
                     | Applied::Renewed(_)
                     | Applied::PaidFallbackView => pre_storage_fee,
-                    Applied::Bound(fee) | Applied::HandedOver(fee) | Applied::PartyPaid(fee) => fee,
+                    Applied::BoundPaying(fee)
+                    | Applied::HandedOver(fee)
+                    | Applied::PartyPaid(fee) => fee,
                     _ => 0,
                 };
                 // A board grant's release fee sits in that grant's own

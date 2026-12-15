@@ -376,11 +376,35 @@ struct Laid {
     top: ObjectKey,
 }
 
+/// What laying a composite out reads at every step.
+struct LayCtx<'a> {
+    file: &'a Path,
+    plan: &'a Plan,
+    top_key: Option<&'a ContentKey>,
+    shape: CompositeShape,
+    limits: budlum_core::bud::limits::BudLimits,
+    journal_path: std::path::PathBuf,
+    me: String,
+    whole_id: ContentId,
+    ids: Vec<Vec<ContentId>>,
+}
+
+/// Whether the chain holds `key` live.
+fn is_live(s: &Session, key: &ObjectKey) -> Result<bool, String> {
+    Ok(s.object_answer(key)?.get("status").and_then(Value::as_str) == Some("live"))
+}
+
+/// The salt a journal entry names, if it names one.
+fn journaled_salt(hexed: &str) -> Option<[u8; 32]> {
+    hex::decode(hexed)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+}
+
 /// Register every part and map of `file` not registered yet, as the journal
 /// says, and lay out what to deliver. Run again after an interruption, it
 /// registers nothing twice: a journaled object that is live is coded again
 /// (with its journaled salt) for delivery and not sent.
-#[allow(clippy::too_many_lines)]
 fn lay_composite(
     s: &mut Session,
     file: &Path,
@@ -388,50 +412,82 @@ fn lay_composite(
     top_key: Option<&ContentKey>,
     journal: &mut ResumeJournal,
 ) -> Result<Laid, String> {
-    let len = journal.content_len;
-    let span = journal.span;
-    let shape = CompositeShape::of(len, span).map_err(|e| e.to_string())?;
-    let journal_path = ResumeJournal::path_for(file);
+    let shape = CompositeShape::of(journal.content_len, journal.span).map_err(|e| e.to_string())?;
     let (whole_id, ids) = if top_key.is_some() {
         (ContentId::public(&[]), Vec::new())
     } else {
-        group_ids(file, &shape, span)?
+        group_ids(file, &shape, journal.span)?
     };
-    let me = hex::encode(s.key.address().0);
-    let limits = *s.limits()?;
-    let sps = plan.symbols_per_segment;
-    let live = |s: &Session, key: &ObjectKey| -> Result<bool, String> {
-        Ok(s.object_answer(key)?.get("status").and_then(Value::as_str) == Some("live"))
+    let ctx = LayCtx {
+        file,
+        plan,
+        top_key,
+        shape,
+        limits: *s.limits()?,
+        journal_path: ResumeJournal::path_for(file),
+        me: hex::encode(s.key.address().0),
+        whole_id,
+        ids,
     };
-    let salt_of = |hexed: &str| -> Option<[u8; 32]> {
-        hex::decode(hexed)
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-    };
-    // Level 0: the parts.
+    let mut level = lay_parts(s, &ctx, journal)?;
+    let mut deliver: Vec<Registered> = Vec::new();
+    // Levels 1..: maps over 1 024 children each; the last level is the top.
+    let fanout = usize::try_from(MAP_FANOUT).unwrap_or(1_024);
+    for depth in 1..=shape.levels {
+        let mut chunks: Vec<Vec<Registered>> = Vec::new();
+        for r in level {
+            match chunks.last_mut() {
+                Some(chunk) if chunk.len() < fanout => chunk.push(r),
+                _ => chunks.push(vec![r]),
+            }
+        }
+        let mut next = Vec::new();
+        for (g, chunk) in (0u64..).zip(chunks) {
+            let children: Vec<MapChild> = chunk.iter().map(|r| r.child.clone()).collect();
+            next.push(lay_map(s, &ctx, journal, depth, g, &children)?);
+            deliver.extend(chunk);
+        }
+        level = next;
+    }
+    let top = level.pop().ok_or("no top map")?;
+    let key = top.child.key;
+    deliver.push(top);
+    Ok(Laid { deliver, top: key })
+}
+
+/// Level 0 of a composite: every part, registered unless the journal names
+/// it live.
+fn lay_parts(
+    s: &mut Session,
+    ctx: &LayCtx<'_>,
+    journal: &mut ResumeJournal,
+) -> Result<Vec<Registered>, String> {
+    let shape = &ctx.shape;
+    let sps = ctx.plan.symbols_per_segment;
     let mut level: Vec<Registered> = Vec::new();
-    for (i, (offset, plen)) in (0u64..).zip(part_ranges(len, span)) {
-        let part_key = top_key.map(|k| leaf_key(k, &shape, i));
+    for (i, (offset, plen)) in (0u64..).zip(part_ranges(journal.content_len, journal.span)) {
+        let part_key = ctx.top_key.map(|k| leaf_key(k, shape, i));
         let journaled = journal
             .part(i)
-            .and_then(|p| Some((parse_key(&p.object).ok()?, salt_of(&p.salt))));
+            .and_then(|p| Some((parse_key(&p.object).ok()?, journaled_salt(&p.salt))));
         let (key, salt) = match journaled {
-            Some((key, salt)) if live(s, &key)? => (key, salt),
+            Some((key, salt)) if is_live(s, &key)? => (key, salt),
             _ => {
-                let range = FileRange::open(file, offset, plen).map_err(|e| e.to_string())?;
+                let range =
+                    FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
                 let salt = part_key.as_ref().map(|_| fresh_sealed_salt());
-                let stream = code_part(&range, part_key.as_ref(), salt, &limits, sps, s)?;
+                let stream = code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?;
                 let (record, _) = stream
                     .record()
                     .map_err(|e| format!("coding part {i}: {e:?}"))?;
                 let key = record.commitment;
                 s.register_and_wait(BudTx::RegisterObject {
                     record,
-                    lifetime_epochs: plan.lifetime_epochs,
+                    lifetime_epochs: ctx.plan.lifetime_epochs,
                     gateway: None,
                 })?;
                 journal.record(i, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
-                write_private(&journal_path, journal.encode()?.as_bytes())?;
+                write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
                 (key, salt)
             }
         };
@@ -440,7 +496,7 @@ fn lay_composite(
             .get("owner")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let own = owner == me;
+        let own = owner == ctx.me;
         if !own && answer.get("custody_confirmed").and_then(Value::as_bool) != Some(true) {
             return Err(format!(
                 "part {i} deduplicates onto {}, owned by {owner}, which cannot stand as a \
@@ -469,102 +525,97 @@ fn lay_composite(
         });
         println!("part {}/{}: {}", i + 1, shape.parts, hex::encode(key));
     }
-    let mut deliver: Vec<Registered> = Vec::new();
-    // Levels 1..: maps over 1 024 children each; the last level is the top.
-    for depth in 1..=shape.levels {
-        let top = depth == shape.levels;
-        let lifetime = plan
-            .lifetime_epochs
-            .saturating_add(INTERMEDIATE_SLACK_EPOCHS * u64::from(shape.levels - depth));
-        let fanout = usize::try_from(MAP_FANOUT).unwrap_or(1_024);
-        let mut chunks: Vec<Vec<Registered>> = Vec::new();
-        for r in level {
-            match chunks.last_mut() {
-                Some(chunk) if chunk.len() < fanout => chunk.push(r),
-                _ => chunks.push(vec![r]),
-            }
-        }
-        let mut next = Vec::new();
-        for (g, chunk) in (0u64..).zip(chunks) {
-            let children: Vec<MapChild> = chunk.iter().map(|r| r.child.clone()).collect();
-            let plan_map = map_over(&children).map_err(|e| e.to_string())?;
-            let journaled = journal
-                .map(depth, g)
-                .and_then(|p| Some((parse_key(&p.object).ok()?, salt_of(&p.salt))));
-            let reuse = match journaled {
-                Some((key, salt)) if live(s, &key)? => Some((key, salt)),
-                _ => None,
+    Ok(level)
+}
+
+/// Map `g` at `depth` over `children`, registered unless the journal names
+/// it live; what the next level stands on.
+fn lay_map(
+    s: &mut Session,
+    ctx: &LayCtx<'_>,
+    journal: &mut ResumeJournal,
+    depth: u8,
+    g: u64,
+    children: &[MapChild],
+) -> Result<Registered, String> {
+    let shape = &ctx.shape;
+    let sps = ctx.plan.symbols_per_segment;
+    let top = depth == shape.levels;
+    let lifetime = ctx
+        .plan
+        .lifetime_epochs
+        .saturating_add(INTERMEDIATE_SLACK_EPOCHS * u64::from(shape.levels - depth));
+    let plan_map = map_over(children).map_err(|e| e.to_string())?;
+    let journaled = journal
+        .map(depth, g)
+        .and_then(|p| Some((parse_key(&p.object).ok()?, journaled_salt(&p.salt))));
+    let reuse = match journaled {
+        Some((key, salt)) if is_live(s, &key)? => Some((key, salt)),
+        _ => None,
+    };
+    let salt = ctx.top_key.map(|_| {
+        reuse
+            .and_then(|(_, salt)| salt)
+            .unwrap_or_else(fresh_sealed_salt)
+    });
+    let prepared = match (ctx.top_key, salt) {
+        (Some(top_ck), Some(salt)) => prepare_sealed_map(
+            &plan_map.payload,
+            &key_at(top_ck, shape, depth, g),
+            salt,
+            &plan_map.bases,
+            &ctx.limits,
+            sps,
+        ),
+        _ => {
+            let id = if top {
+                ctx.whole_id
+            } else {
+                *ctx.ids
+                    .get(usize::from(depth))
+                    .and_then(|l| l.get(usize::try_from(g).unwrap_or(usize::MAX)))
+                    .ok_or("a map's content id was not read")?
             };
-            let salt = top_key.map(|_| {
-                reuse
-                    .and_then(|(_, salt)| salt)
-                    .unwrap_or_else(fresh_sealed_salt)
-            });
-            let prepared = match (top_key, salt) {
-                (Some(top_ck), Some(salt)) => prepare_sealed_map(
-                    &plan_map.payload,
-                    &key_at(top_ck, &shape, depth, g),
-                    salt,
-                    &plan_map.bases,
-                    &limits,
-                    sps,
-                ),
-                _ => {
-                    let id = if top {
-                        whole_id
-                    } else {
-                        *ids.get(usize::from(depth))
-                            .and_then(|l| l.get(usize::try_from(g).unwrap_or(usize::MAX)))
-                            .ok_or("a map's content id was not read")?
-                    };
-                    prepare_public_map(
-                        plan_map.payload.clone(),
-                        id,
-                        &plan_map.bases,
-                        &Profile::P0,
-                        sps,
-                    )
-                }
-            }
-            .map_err(|e| format!("coding a map: {e:?}"))?;
-            let key = prepared.record.commitment;
-            if reuse.is_some_and(|(k, _)| k != key) {
-                return Err("the file no longer rebuilds a map it registered".into());
-            }
-            if reuse.is_none() {
-                s.register_and_wait(BudTx::RegisterMap {
-                    record: prepared.record.clone(),
-                    bases: plan_map.bases.clone(),
-                    parts: plan_map.parts.clone(),
-                    lifetime_epochs: lifetime,
-                    gateway: None,
-                })?;
-                journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
-                write_private(&journal_path, journal.encode()?.as_bytes())?;
-            }
-            println!(
-                "{} {g} over {} children: {}",
-                if top { "map" } else { "intermediate map" },
-                children.len(),
-                hex::encode(key)
-            );
-            deliver.extend(chunk);
-            next.push(Registered {
-                child: MapChild {
-                    key,
-                    digest: prepared.record.content_id.digest,
-                    len: plan_map.content_len,
-                    own: true,
-                },
-                source: Source::Map(Box::new(prepared)),
-            });
+            prepare_public_map(
+                plan_map.payload.clone(),
+                id,
+                &plan_map.bases,
+                &Profile::P0,
+                sps,
+            )
         }
-        level = next;
     }
-    let top = level.pop().ok_or("no top map")?;
-    let key = top.child.key;
-    deliver.push(top);
-    Ok(Laid { deliver, top: key })
+    .map_err(|e| format!("coding a map: {e:?}"))?;
+    let key = prepared.record.commitment;
+    if reuse.is_some_and(|(k, _)| k != key) {
+        return Err("the file no longer rebuilds a map it registered".into());
+    }
+    if reuse.is_none() {
+        s.register_and_wait(BudTx::RegisterMap {
+            record: prepared.record.clone(),
+            bases: plan_map.bases.clone(),
+            parts: plan_map.parts.clone(),
+            lifetime_epochs: lifetime,
+            gateway: None,
+        })?;
+        journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
+        write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
+    }
+    println!(
+        "{} {g} over {} children: {}",
+        if top { "map" } else { "intermediate map" },
+        children.len(),
+        hex::encode(key)
+    );
+    Ok(Registered {
+        child: MapChild {
+            key,
+            digest: prepared.record.content_id.digest,
+            len: plan_map.content_len,
+            own: true,
+        },
+        source: Source::Map(Box::new(prepared)),
+    })
 }
 
 /// A part's coding: sealed under its key and salt, or public.
