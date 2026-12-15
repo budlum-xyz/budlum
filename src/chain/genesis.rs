@@ -194,6 +194,10 @@ impl GenesisWorkMember {
 pub struct GenesisConsensusKeys {
     pub validator: Address,
     pub registration: crate::core::transaction::ConsensusKeyRegistration,
+    /// The libp2p Ed25519 public key of the validator's node: the directory
+    /// record genesis seats for it carries this key as its peer id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<[u8; 32]>,
 }
 
 /// The validation reward pool as a genesis parameter, written
@@ -793,7 +797,16 @@ impl GenesisConfig {
         }
 
         let mut registered = std::collections::BTreeSet::new();
+        let mut peer_keys = std::collections::BTreeSet::new();
         for keys in &self.validator_consensus_keys {
+            if let Some(peer) = keys.peer_key {
+                if peer == [0u8; 32] || !peer_keys.insert(peer) {
+                    return Err(format!(
+                        "the peer key of {} is zero or names another validator's node",
+                        keys.validator
+                    ));
+                }
+            }
             if !validator_set.contains(&keys.validator) {
                 return Err(format!(
                     "Consensus keys supplied for non-validator {}",
@@ -1224,6 +1237,14 @@ impl GenesisConfig {
                         entry.active = entry.stake >= validator_stake
                             && entry.is_consensus_ready()
                             && entry.verify_pop_is_valid(self.chain_id);
+                        if let Some(peer) = keys.peer_key {
+                            state.validator_directory.seat_genesis_full(
+                                *validator,
+                                keys.registration.bls_public_key.clone(),
+                                keys.registration.pop_signature.clone(),
+                                peer,
+                            );
+                        }
                     }
                 }
             }

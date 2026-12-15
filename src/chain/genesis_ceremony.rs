@@ -33,6 +33,11 @@ pub struct OperatorRecord {
     /// A display name. Not part of the genesis.
     #[serde(default)]
     pub moniker: String,
+    /// The libp2p Ed25519 public key of the validator's node. Genesis seats
+    /// the validator in the directory under it, so custody pushes and
+    /// repairs can reach the node that holds its shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<[u8; 32]>,
 }
 
 /// One work-lane member's public contribution to the ceremony.
@@ -209,6 +214,7 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
         .map(|record| crate::chain::genesis::GenesisConsensusKeys {
             validator: record.validator,
             registration: record.registration,
+            peer_key: record.peer_key,
         })
         .collect();
     genesis.tokenomics_addresses = Some(inputs.tokenomics_addresses);
@@ -319,6 +325,7 @@ mod tests {
                 .consensus_key_registration(TESTNET)
                 .expect("a full key set registers"),
             moniker: String::new(),
+            peer_key: None,
         }
     }
 
@@ -462,6 +469,38 @@ mod tests {
     }
 
     #[test]
+    fn a_ceremony_peer_key_seats_the_validator_where_custody_finds_its_node() {
+        let mut records = operators(8);
+        records[0].peer_key = Some([0x42; 32]);
+        let genesis = assemble(Network::Testnet, inputs(records.clone())).expect("assembles");
+        let state = genesis.build_state();
+        let seated = state
+            .validator_directory
+            .get(&records[0].validator)
+            .expect("a validator that named its node is in the directory");
+        assert_eq!(seated.peer_id, [0x42; 32]);
+        assert_eq!(seated.class, crate::validators::ValidatorClass::Full);
+        assert_eq!(
+            seated.stake, 0,
+            "a Full validator's stake is in the consensus set"
+        );
+        assert_eq!(seated.bls_key, records[0].registration.bls_public_key);
+        assert!(
+            state
+                .validator_directory
+                .get(&records[1].validator)
+                .is_none(),
+            "a validator that named no node is not seated"
+        );
+        // The same node named for two validators is refused.
+        let mut twice = operators(8);
+        twice[0].peer_key = Some([0x42; 32]);
+        twice[1].peer_key = Some([0x42; 32]);
+        let err = assemble(Network::Testnet, inputs(twice)).unwrap_err();
+        assert!(err.contains("peer key"), "{err}");
+    }
+
+    #[test]
     fn the_published_network_ceremony_floor_is_eight() {
         let err = assemble(Network::Testnet, inputs(operators(7))).unwrap_err();
         assert!(err.contains("at least eight"), "{err}");
@@ -478,6 +517,7 @@ mod tests {
             // The proof of possession is bound to the devnet chain id.
             registration: keys.consensus_key_registration(45262).expect("registers"),
             moniker: String::new(),
+            peer_key: None,
         });
         assert!(assemble(Network::Testnet, inputs(records)).is_err());
     }

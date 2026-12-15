@@ -413,6 +413,36 @@ impl ValidatorDirectory {
         self.records.get(&owner.0)
     }
 
+    /// Seat a genesis validator as a Full record: its stake lives in the
+    /// consensus set, so the record bonds nothing; it carries the node's
+    /// libp2p key so custody pushes and repairs reach that node. A record
+    /// already present for `owner` is kept.
+    pub fn seat_genesis_full(
+        &mut self,
+        owner: Address,
+        bls_key: Vec<u8>,
+        bls_pop: Vec<u8>,
+        peer_id: [u8; 32],
+    ) {
+        self.records.entry(owner.0).or_insert(ValidatorRecord {
+            owner,
+            class: ValidatorClass::Full,
+            stake: 0,
+            operator_key: Vec::new(),
+            bls_key,
+            bls_pop,
+            peer_id,
+            custody_quota_bytes: 0,
+            relay_offer: None,
+            gateway_offer: None,
+            registered_epoch: 0,
+            quota_seq: 0,
+            pending_class: None,
+            pending_operator_key: None,
+            pending_quota: None,
+        });
+    }
+
     /// Seat `owner` as a Full validator whose storage attestations verify
     /// under `operator_key`, without the registration transaction. Storage
     /// tests need the key the executor reads attestations against; the

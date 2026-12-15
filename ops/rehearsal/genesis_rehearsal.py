@@ -144,12 +144,13 @@ def stage_public_records(registrations_dir, staging_dir):
     records = []
     seen_addresses = set()
     seen_keys = {field: set() for field in ("vrf_public_key", "bls_public_key", "lane_key")}
+    seen_peers = set()
     for path in paths:
         if path.is_symlink() or not path.is_file():
             refuse(f"registration entry {path.name!r} is not a regular file")
         label = f"registration {path.name!r}"
         record = load_json(path, label, MAX_RECORD_BYTES)
-        check_fields(record, {"validator", "registration"}, {"moniker"}, label)
+        check_fields(record, {"validator", "registration"}, {"moniker", "peer_key"}, label)
         if "moniker" in record and not isinstance(record["moniker"], str):
             refuse(f"{label}.moniker must be a string")
 
@@ -175,7 +176,23 @@ def stage_public_records(registrations_dir, staging_dir):
 
         # OperatorRecord's moniker is display-only and is not part of genesis.
         # Omitting it ensures arbitrary operator metadata is never published.
-        records.append({"validator": address, "registration": public_registration})
+        staged = {"validator": address, "registration": public_registration}
+        # The node's P2P key is public: genesis seats the validator under it
+        # so custody deliveries reach its node.
+        if "peer_key" in record:
+            peer = record["peer_key"]
+            if (
+                not isinstance(peer, list)
+                or len(peer) != 32
+                or any(type(byte) is not int or byte < 0 or byte > 255 for byte in peer)
+                or not any(peer)
+            ):
+                refuse(f"{label}.peer_key must be a nonzero 32-byte public key")
+            if bytes(peer) in seen_peers:
+                refuse("duplicate peer_key across validator records")
+            seen_peers.add(bytes(peer))
+            staged["peer_key"] = list(peer)
+        records.append(staged)
 
     if len(records) < MIN_FULL_VALIDATORS:
         refuse(

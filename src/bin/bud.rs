@@ -582,6 +582,12 @@ enum ValidatorAction {
         /// `BUDLUM_KEY_PASSWORD` gives.
         #[arg(long)]
         plaintext: bool,
+        /// Lane A only: the node's P2P identity file (`p2p.identity_file`),
+        /// created when missing. Its public key goes into the record, and
+        /// genesis seats the validator under it, so custody deliveries and
+        /// repairs reach the node that holds its shares.
+        #[arg(long)]
+        identity_file: Option<std::path::PathBuf>,
     },
     /// Bond stake and register the consensus keys: the validator becomes
     /// active at the next epoch.
@@ -2315,11 +2321,22 @@ fn run_validator_init(
     chain_id: u64,
     moniker: &str,
     plaintext: bool,
+    identity_file: Option<&std::path::Path>,
 ) -> Result<(), String> {
     use budlum_core::core::chain_config::Network;
     if Network::from_chain_id(chain_id) == Some(Network::Mainnet) {
         return Err("mainnet validator keys live in an HSM; this command writes a key file".into());
     }
+    let peer_key = identity_file
+        .map(|path| {
+            let path = path
+                .to_str()
+                .ok_or("the identity file path is not UTF-8")?;
+            let keypair = budlum_core::network::node::load_or_generate_identity_key(Some(path));
+            budlum_core::network::bud_protocol::identity_peer_key(&keypair)
+                .ok_or_else(|| format!("{path} holds no Ed25519 node identity"))
+        })
+        .transpose()?;
     if plaintext && Network::from_chain_id(chain_id) == Some(Network::Testnet) {
         return Err(
             "a testnet node refuses an unsealed key file: drop --plaintext and give the key password"
@@ -2341,6 +2358,7 @@ fn run_validator_init(
             .consensus_key_registration(chain_id)
             .map_err(|e| format!("consensus keys: {e}"))?,
         moniker: moniker.to_string(),
+        peer_key,
     };
     match &password {
         Some(password) => keys.save_sealed(
@@ -5044,6 +5062,12 @@ fn run_node_identity(
     let peer_id = keypair.public().to_peer_id().to_string();
     let multiaddr = bootnode_multiaddr(host, port, &peer_id);
     println!("peer id: {peer_id}");
+    if let Some(key) = budlum_core::network::bud_protocol::identity_peer_key(&keypair) {
+        println!(
+            "peer key (operator record `peer_key`): {}",
+            hex::encode(key)
+        );
+    }
     println!("bootnode (config [p2p] bootnodes): \"{multiaddr}\"");
     if let Some(domain) = seed_domain {
         // `p2p.dns_seeds` names are resolved through their address records
@@ -5187,8 +5211,16 @@ fn main() {
                 chain_id,
                 moniker,
                 plaintext,
+                identity_file,
                 ..
-            }) => run_validator_init(key_file, record_out, *chain_id, moniker, *plaintext),
+            }) => run_validator_init(
+                key_file,
+                record_out,
+                *chain_id,
+                moniker,
+                *plaintext,
+                identity_file.as_deref(),
+            ),
             Some(ValidatorAction::Init {
                 lane: HubLane::B,
                 key_file,

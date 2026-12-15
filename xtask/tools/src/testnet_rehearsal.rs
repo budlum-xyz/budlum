@@ -573,6 +573,9 @@ impl LocalStack {
         let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
         let rec_file = operators_dir.join(format!("validator{seat}.json"));
         let moniker = format!("validator{seat}");
+        // The record names the seat's node identity, so genesis seats the
+        // validator where custody deliveries and repairs reach its node.
+        let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
         self.run_bin(
             root,
             "bud",
@@ -587,9 +590,10 @@ impl LocalStack {
                 &key_file.to_string_lossy(),
                 "--record-out",
                 &rec_file.to_string_lossy(),
+                "--identity-file",
+                &id_file.to_string_lossy(),
             ],
         )?;
-        let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
         let port = LOCAL_P2P_BASE
             .checked_add(u16::try_from(seat).map_err(|_| "seat index overflow")?)
             .ok_or("port overflow")?;
