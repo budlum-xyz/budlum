@@ -366,6 +366,28 @@ fn bud_args(args: &[&str]) -> Vec<String> {
     full
 }
 
+/// Where a failed `--local` run keeps its node logs: the teardown deletes
+/// the stack's work directory, and with it the only record of why a step
+/// failed.
+const KEPT_LOGS_DIR: &str = "target/testnet-rehearsal-logs";
+
+/// Copy every `*.log` file of `logs` into `dest`. Returns how many.
+fn keep_logs(logs: &Path, dest: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let entries = fs::read_dir(logs).map_err(|e| format!("cannot list {}: {e}", logs.display()))?;
+    let mut kept = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", logs.display()))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "log") {
+            fs::copy(&path, dest.join(entry.file_name()))
+                .map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+            kept += 1;
+        }
+    }
+    Ok(kept)
+}
+
 /// Local `--local` process stack with RAII teardown.
 struct LocalStack {
     work_dir: PathBuf,
@@ -2394,7 +2416,17 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 .unwrap_or_else(|| root.join("target/release"));
             let stack = LocalStack::start(root, bin_dir, options.keep_running)?;
             let mut backend = Backend::Local { root, stack };
-            run_scenarios(&mut backend, options.large)
+            let verdicts = run_scenarios(&mut backend, options.large);
+            if verdicts.iter().any(|verdict| verdict.result.is_err()) {
+                if let Backend::Local { stack, .. } = &backend {
+                    let dest = root.join(KEPT_LOGS_DIR);
+                    match keep_logs(&stack.work_dir.join("logs"), &dest) {
+                        Ok(kept) => println!("kept {kept} node logs in {}", dest.display()),
+                        Err(e) => eprintln!("the node logs were not kept: {e}"),
+                    }
+                }
+            }
+            verdicts
         }
     };
 
@@ -2686,6 +2718,24 @@ fn run_tee(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_runs_node_logs_are_kept_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("keep-logs-{}", std::process::id()));
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("validator1.log"), "custody duty: started\n").unwrap();
+        fs::write(logs.join("peak.out"), "1").unwrap();
+        let dest = root.join("kept");
+        assert_eq!(keep_logs(&logs, &dest).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(dest.join("validator1.log")).unwrap(),
+            "custody duty: started\n"
+        );
+        assert!(!dest.join("peak.out").exists());
+        assert!(keep_logs(&root.join("missing"), &dest).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn the_resident_peak_is_read_from_the_status_text() {
