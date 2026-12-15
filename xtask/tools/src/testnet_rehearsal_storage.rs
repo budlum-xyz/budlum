@@ -314,9 +314,13 @@ pub(super) fn scenario_put(
         .map_err(|e| format!("cannot write public.bin: {e}"))?;
     // The second wallet pays for its own upload in step 6. A transfer pays
     // a cut of its amount on top of the base fee, so the fee is the node's
-    // own estimate for this transfer rather than a fixed figure.
+    // own estimate for this transfer rather than a fixed figure. The
+    // uploads below read the account nonce from the chain, so the transfer
+    // has to be in a block first: a put signed while it waits in the pool
+    // takes its nonce and is refused as an underpriced replacement.
     let share = super::balance(&wallets.alice) / 4;
     if super::balance(&wallets.bob) < share {
+        let before = super::nonce(&wallets.alice);
         backend.bud(&[
             "tx",
             "send",
@@ -327,6 +331,8 @@ pub(super) fn scenario_put(
             "--amount",
             &share.to_string(),
         ])?;
+        super::wait_for(60, || (super::nonce(&wallets.alice) > before).then_some(()))
+            .ok_or("the transfer to the second wallet was not in a block within 120 s")?;
     }
     let sealed = put(
         backend,
