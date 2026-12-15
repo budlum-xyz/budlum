@@ -36,6 +36,7 @@ use budlum_core::bud::qr::layout::{read_png, render_png, OpticalLayout, RasterKi
 use budlum_core::bud::qr::optical::detect_plane_frames;
 use budlum_core::bud::segment::Segmentation;
 use budlum_core::bud::stream::{object_stream, view_object_reader};
+use budlum_core::bud::video::VideoFolder;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -216,7 +217,8 @@ fn framing_for(symbol_size: usize) -> Result<Profile, String> {
 }
 
 /// Write the frames of an object read from `object` into one container at
-/// `dest`. Returns the frames written.
+/// `dest`. Returns the frames written and their video commitment, the
+/// digest a reader of any container of the same frames recomputes.
 pub(super) fn write_container(
     object: &mut dyn Read,
     object_len: u64,
@@ -224,8 +226,9 @@ pub(super) fn write_container(
     record_profile: &Profile,
     pres: &Presentation,
     dest: &Path,
-) -> Result<u64, String> {
+) -> Result<(u64, [u8; 32]), String> {
     let framing = pres.framing(record_profile);
+    let mut video = VideoFolder::new();
     let frames = frame_count(object_len, &framing, pres.repair)?;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dest.display());
     let mut failure: Option<String> = None;
@@ -244,6 +247,7 @@ pub(super) fn write_container(
             let file = create_private(dest)?;
             let mut w = FrameStreamWriter::new(BufWriter::new(file), header).map_err(|e| at(&e))?;
             let r = stream_object_frames(object, object_len, &framing, pres.repair, |f| {
+                video.push(&f)?;
                 w.push(&f).map_err(|e| fail(e.to_string()))
             });
             r.and_then(|_| w.finish().map(|_| ()).map_err(|e| fail(e.to_string())))
@@ -263,6 +267,7 @@ pub(super) fn write_container(
             .map_err(|e| at(&e))?;
             let mut group: Vec<Vec<u8>> = Vec::with_capacity(layout.symbols());
             let r = stream_object_frames(object, object_len, &framing, pres.repair, |f| {
+                video.push(&f)?;
                 group.push(f.encode_wire());
                 if group.len() == layout.symbols() {
                     w.push(&group).map_err(|e| fail(e.to_string()))?;
@@ -292,6 +297,7 @@ pub(super) fn write_container(
                 Ok(())
             };
             let r = stream_object_frames(object, object_len, &framing, pres.repair, |f| {
+                video.push(&f)?;
                 group.push(f.encode_wire());
                 if group.len() == layout.symbols() {
                     flush(&mut group, &mut n).map_err(&mut fail)?;
@@ -308,7 +314,12 @@ pub(super) fn write_container(
         }
     };
     match streamed {
-        Ok(()) => Ok(frames),
+        Ok(()) => {
+            let video = video
+                .finish()
+                .map_err(|e| format!("video commitment: {e:?}"))?;
+            Ok((frames, video))
+        }
         Err(e) => Err(failure.unwrap_or_else(|| format!("framing: {e:?}"))),
     }
 }
@@ -621,7 +632,7 @@ pub(super) fn render(
         } else {
             container_path(dir, &key, pres.format.kind())
         };
-        let frames = write_container(
+        let (frames, video) = write_container(
             &mut BufReader::new(&mut file),
             record.object_len,
             &key,
@@ -631,9 +642,10 @@ pub(super) fn render(
         )?;
         drop(guard);
         println!(
-            "{frames} frames of {} in {}",
+            "{frames} frames of {} in {} (video commitment {})",
             hex::encode(key),
-            dest.display()
+            dest.display(),
+            hex::encode(video)
         );
     }
     Ok(())
@@ -1112,6 +1124,30 @@ mod tests {
         let err = play_offline(&dir, &path, 1, &[0xAB; 32], &wrong).unwrap_err();
         assert!(err.contains("another object"), "{err}");
         assert!(!wrong.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_written_container_names_its_frames_video_commitment() {
+        let dir = temp_dir("video");
+        let object = raw_object(&content(3, 9_000));
+        let bytes = object.encode().unwrap();
+        let commitment = commit_object(&bytes, &Profile::P0).unwrap();
+        let dest = container_path(&dir, &commitment, ContainerKind::Frames);
+        let (_, video) = write_container(
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            &commitment,
+            &Profile::P0,
+            &FRAMES,
+            &dest,
+        )
+        .unwrap();
+        // The same digest the object yields without any container.
+        assert_eq!(
+            video,
+            budlum_core::bud::video_commitment(&object, &Profile::P0, FRAMES.repair).unwrap()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

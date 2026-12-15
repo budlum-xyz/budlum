@@ -760,7 +760,7 @@ mod tests {
         );
         sa.delivered(&b, &id, 0).unwrap();
         assert!(sa.pending(&b).is_empty());
-        // A session this node is not part of is refused, and holds nothing.
+        // A session this node is not part of is refused, and nothing of it is stored.
         assert_eq!(
             sb.accept_push(&a, &[9u8; 32], &a, 0, &link),
             PartyResponse::Reject {

@@ -495,12 +495,32 @@ pub fn self_test() -> Result<String, String> {
             "canary: a test-module caller was treated as a production call",
         ));
     }
-    // Under the storage layer a header sentence settles nothing, and an item
-    // note has to name a file the tree holds.
-    write_fixture(baseline.clone(), "")?;
-    write_fixture(dir.join("src/lib.rs"), "fn quiet() {}\n")?;
+    if let Err(why) = storage_note_canaries(&dir, &baseline) {
+        return Err(fail(why));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(String::from(
+        "dead-pub-api canary OK: growth fails, a stale baseline nags, a call site clears an \
+         entry, a doc token exempts at the declaration, a test-only caller does not count, and \
+         under src/bud only a note whose own paragraph names a file the tree holds exempts.",
+    ))
+}
+
+/// Under the storage layer a header sentence settles nothing, and an item
+/// note has to name a file the tree holds.
+///
+/// # Errors
+/// Names the first canary that misbehaves.
+fn storage_note_canaries(
+    dir: &std::path::Path,
+    baseline: &std::path::Path,
+) -> Result<(), &'static str> {
+    let io = |_| "canary: the storage fixture could not be written";
+    write_fixture(baseline.to_path_buf(), "").map_err(io)?;
+    write_fixture(dir.join("src/lib.rs"), "fn quiet() {}\n").map_err(io)?;
     if std::fs::create_dir_all(dir.join("src/bud")).is_err() {
-        return Err(fail("canary: no scratch directory for the storage fixture"));
+        return Err("canary: no scratch directory for the storage fixture");
     }
     let strict_cases = [
         (
@@ -530,17 +550,11 @@ pub fn self_test() -> Result<String, String> {
         ),
     ];
     for (body, passes, why) in strict_cases {
-        write_fixture(dir.join("src/bud/noted.rs"), body)?;
-        if run(&dir).is_ok() != passes {
-            return Err(fail(why));
+        write_fixture(dir.join("src/bud/noted.rs"), body).map_err(io)?;
+        if run(dir).is_ok() != passes {
+            return Err(why);
         }
     }
     let _ = std::fs::remove_file(dir.join("src/bud/noted.rs"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(String::from(
-        "dead-pub-api canary OK: growth fails, a stale baseline nags, a call site clears an \
-         entry, a doc token exempts at the declaration, a test-only caller does not count, and \
-         under src/bud only a note whose own paragraph names a file the tree holds exempts.",
-    ))
+    Ok(())
 }

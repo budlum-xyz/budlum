@@ -1749,194 +1749,151 @@ fn char_literal_canaries(clean: &Path, tmp: &Path) -> Result<(), String> {
 /// # Errors
 /// Returns the first canary that misbehaves.
 fn wiring_exemption_canaries(clean: &Path, tmp: &Path) -> Result<(), String> {
+    for case in WIRING_CANARIES {
+        if accepts_with(clean, tmp, case.tag, case.files)? != case.accepted {
+            let _ = fs::remove_dir_all(tmp);
+            return Err(format!("canary: {}", case.failure));
+        }
+    }
+    Ok(())
+}
+
+/// One exemption canary: a tree, whether the audit must accept it, and what
+/// it means when it does not.
+struct WiringCanary {
+    tag: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    accepted: bool,
+    failure: &'static str,
+}
+
+/// The documented-unwired exemption canaries, in the order they run.
+const WIRING_CANARIES: &[WiringCanary] = &[
     // An item-level WIRING: note above the declaration is a named door.
-    if !accepts_with(
-        clean,
-        tmp,
-        "wiring_item",
-        &[(
+    WiringCanary {
+        tag: "wiring_item",
+        files: &[(
             "src/staged.rs",
             "/// WIRING: driven by the health layer when that slice lands.\npub fn staged_helper() -> u32 { 8 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: an item with a WIRING: note above it was reported idle",
-        ));
-    }
-
+        accepted: true,
+        failure: "an item with a WIRING: note above it was reported idle",
+    },
     // The same note settles a crate-visible item: the scan reports
     // `pub(crate)` declarations, so the exemption reader has to see them
     // too - matching only the `pub ` spelling left such an item with no
     // way to carry its note.
-    if !accepts_with(
-        clean,
-        tmp,
-        "wiring_crate_item",
-        &[(
+    WiringCanary {
+        tag: "wiring_crate_item",
+        files: &[(
             "src/staged_crate.rs",
             "/// WIRING: called from the policy refresh beside it today.\npub(crate) fn staged_crate_helper() -> u32 { 10 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a pub(crate) item with a WIRING: note above it was reported idle",
-        ));
-    }
-
+        accepted: true,
+        failure: "a pub(crate) item with a WIRING: note above it was reported idle",
+    },
     // A module-header WIRING: note settles the whole staged file.
-    if !accepts_with(
-        clean,
-        tmp,
-        "wiring_module",
-        &[(
+    WiringCanary {
+        tag: "wiring_module",
+        files: &[(
             "src/staged_mod.rs",
             "//! A staged slice, waiting on its door.\n//!\n//! WIRING: the intake quorum slice is the production caller.\n\npub fn staged_whole_module() -> u32 { 9 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a module-header WIRING: note did not settle the module",
-        ));
-    }
-
+        accepted: true,
+        failure: "a module-header WIRING: note did not settle the module",
+    },
     // A note too far above the item has expired: the audit's window is
     // fourteen lines, not wherever the word last occurred.
-    if accepts_with(
-        clean,
-        tmp,
-        "wiring_expired",
-        &[(
+    WiringCanary {
+        tag: "wiring_expired",
+        files: &[(
             "src/expired_note.rs",
             "/// WIRING: this note is more than fourteen lines away.\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\n//\npub fn note_expired() -> u32 { 1 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a WIRING: note older than the lookback window exempted its item",
-        ));
-    }
-
+        accepted: false,
+        failure: "a WIRING: note older than the lookback window exempted its item",
+    },
     // A header note in one file does not settle an item in another.
-    if accepts_with(
-        clean,
-        tmp,
-        "wiring_foreign",
-        &[
+    WiringCanary {
+        tag: "wiring_foreign",
+        files: &[
             (
                 "src/has_note.rs",
                 "//! WIRING: this file names its own staged items.\npub fn noted_here() -> u32 { 2 }\n",
             ),
             ("src/no_note.rs", "pub fn not_covered_elsewhere() -> u32 { 3 }\n"),
         ],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a module header in one file exempted an item in another",
-        ));
-    }
-
+        accepted: false,
+        failure: "a module header in one file exempted an item in another",
+    },
     // Under the storage layer a module header settles nothing.
-    if accepts_with(
-        clean,
-        tmp,
-        "strict_header",
-        &[(
+    WiringCanary {
+        tag: "strict_header",
+        files: &[(
             "src/bud/blanket_note.rs",
             "//! Convenience: exposed for every caller there is.\n\npub fn blanket_item() -> u32 { 4 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a module header note settled an item under src/bud",
-        ));
-    }
-
+        accepted: false,
+        failure: "a module header note settled an item under src/bud",
+    },
     // There an item note has to name a file the tree holds.
-    if accepts_with(
-        clean,
-        tmp,
-        "strict_missing_file",
-        &[(
+    WiringCanary {
+        tag: "strict_missing_file",
+        files: &[(
             "src/bud/ghost_note.rs",
             "/// Convenience: called from `src/bud/no_such_door.rs`.\npub fn ghost_door() -> u32 { 5 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: an item note naming a missing file settled an item under src/bud",
-        ));
-    }
-    if accepts_with(
-        clean,
-        tmp,
-        "strict_no_file",
-        &[(
+        accepted: false,
+        failure: "an item note naming a missing file settled an item under src/bud",
+    },
+    WiringCanary {
+        tag: "strict_no_file",
+        files: &[(
             "src/bud/vague_note.rs",
             "/// Convenience: exposed for RPC and wallet callers.\npub fn vague_door() -> u32 { 6 }\n",
         )],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: an item note naming no file settled an item under src/bud",
-        ));
-    }
-    if !accepts_with(
-        clean,
-        tmp,
-        "strict_real_file",
-        &[
+        accepted: false,
+        failure: "an item note naming no file settled an item under src/bud",
+    },
+    WiringCanary {
+        tag: "strict_real_file",
+        files: &[
             (
                 "src/bud/real_note.rs",
                 "/// Convenience: called from `src/bud/real_caller.rs`.\npub fn real_door() -> u32 { 7 }\n",
             ),
             ("src/bud/real_caller.rs", "fn calls_nothing_public() -> u32 { 8 }\n"),
         ],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: an item note naming a file the tree holds was refused under src/bud",
-        ));
-    }
+        accepted: true,
+        failure: "an item note naming a file the tree holds was refused under src/bud",
+    },
     // A note wrapped over two doc lines names its file on the second one;
     // a file named only after an empty doc line is another paragraph.
-    if !accepts_with(
-        clean,
-        tmp,
-        "strict_wrapped_note",
-        &[
+    WiringCanary {
+        tag: "strict_wrapped_note",
+        files: &[
             (
                 "src/bud/wrapped_note.rs",
                 "/// Convenience: what the door returns, which\n/// `src/bud/wrapped_caller.rs` reads.\npub fn wrapped_door() -> u32 { 9 }\n",
             ),
             ("src/bud/wrapped_caller.rs", "fn reads_nothing_public() -> u32 { 10 }\n"),
         ],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: an item note wrapped onto a second doc line was refused under src/bud",
-        ));
-    }
-    if accepts_with(
-        clean,
-        tmp,
-        "strict_detached_file",
-        &[
+        accepted: true,
+        failure: "an item note wrapped onto a second doc line was refused under src/bud",
+    },
+    WiringCanary {
+        tag: "strict_detached_file",
+        files: &[
             (
                 "src/bud/detached_note.rs",
                 "/// Convenience: exposed for callers.\n///\n/// See `src/bud/detached_caller.rs`.\npub fn detached_door() -> u32 { 11 }\n",
             ),
             ("src/bud/detached_caller.rs", "fn names_nothing_public() -> u32 { 12 }\n"),
         ],
-    )? {
-        let _ = fs::remove_dir_all(tmp);
-        return Err(String::from(
-            "canary: a file named in a later paragraph settled an item note under src/bud",
-        ));
-    }
-
-    Ok(())
-}
+        accepted: false,
+        failure: "a file named in a later paragraph settled an item note under src/bud",
+    },
+];
 
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;

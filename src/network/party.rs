@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!(a.party.next(&id).unwrap().unwrap().content, b"heard you");
-        // The third validator, connected to both, holds nothing of it.
+        // The third validator, connected to both, stores none of it.
         assert!(!c.party.holds(&id));
         assert_eq!(kc.party_keys(), 0);
     }
@@ -1798,7 +1798,7 @@ pub(crate) mod tests {
                 }
             );
         }
-        // C running its own delivery and refill holds nothing.
+        // C running its own delivery and refill stores none of it.
         c.party.deliver().await;
         assert!(c.party.refill(&id).await.is_err());
         assert!(!c.party.holds(&id));

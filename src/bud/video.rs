@@ -55,7 +55,7 @@ fn chain_segment_video_digests(segment_digests: &[[u8; 32]]) -> [u8; 32] {
 /// [`fold_frame_digests`] and [`chain_segment_video_digests`] over the same
 /// frames, independent of layout and container.
 #[derive(Debug, Clone, Default)]
-struct VideoFolder {
+pub struct VideoFolder {
     current: Option<u64>,
     frames: Vec<[u8; 32]>,
     segments: Vec<[u8; 32]>,

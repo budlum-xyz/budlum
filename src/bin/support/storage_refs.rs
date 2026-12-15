@@ -625,7 +625,10 @@ mod tests {
             { "object": "not hex", "content_len": 1, "shared": 1 },
         ]});
         assert_eq!(within_budget(&answer, 260), vec![[1; 32], [3; 32]]);
-        assert_eq!(within_budget(&answer, 99), Vec::<[u8; 32]>::new());
+        // A candidate too long for what is left is passed over; a shorter
+        // one after it still fits.
+        assert_eq!(within_budget(&answer, 99), vec![[3; 32]]);
+        assert_eq!(within_budget(&answer, 59), Vec::<[u8; 32]>::new());
         assert!(within_budget(&json!({}), u64::MAX).is_empty());
         let block = bud_codec::MAX_BLOCK_BYTES;
         assert!(wants_discovery(true, block + 1, 1));

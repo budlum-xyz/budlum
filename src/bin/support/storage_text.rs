@@ -228,7 +228,7 @@ pub(crate) fn frames_from_text(
         .header
         .profile()
         .ok_or("the text names an unregistered profile")?;
-    let frames = write_container(
+    let (frames, _video) = write_container(
         &mut BufReader::new(file),
         text.object_len,
         &text.commitment,

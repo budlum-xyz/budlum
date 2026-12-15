@@ -547,9 +547,11 @@ pub mod wasm_bindings {
     ///
     /// Every refusal of [`crate::app_bundle::verify_app_bundle`].
     ///
-    /// Convenience: a `#[wasm_bindgen]` export a browser page calls.
-    #[wasm_bindgen]
-    pub fn verify_app_bundle(
+    /// Convenience: a `#[wasm_bindgen]` export a browser page calls as
+    /// `verify_app_bundle`; the Rust name keeps it apart from the verifier
+    /// it wraps.
+    #[wasm_bindgen(js_name = verify_app_bundle)]
+    pub fn verify_site_app_bundle(
         name: &str,
         bundle_json: &str,
         proof_json: &str,

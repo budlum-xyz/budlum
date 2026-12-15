@@ -954,6 +954,16 @@ mod tests {
             twice.insert(at, lines[at]);
             assert!(agree(&twice.concat()), "line {at} twice");
         }
+        // Without its first line the text is refused by both readers.
+        let headless = lines[1..].concat();
+        assert!(Object::decode_text(&headless, &mut Meter::for_object(1 << 22)).is_err());
+        let mut sink = Vec::new();
+        assert!(read_text_stream(
+            headless.as_bytes(),
+            &mut sink,
+            &mut Meter::for_object(1 << 22)
+        )
+        .is_err());
         for tail in ["", "\n", "x\n", "end"] {
             assert!(agree(&format!("{text}{tail}")));
             assert!(agree(&text[..text.len() - 1]));
