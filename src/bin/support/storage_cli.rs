@@ -2588,12 +2588,28 @@ fn open_granted(
         Some(other) => return Err(format!("the grant is {other}")),
         None => return Err("the chain holds no such grant".into()),
     }
-    if status
-        .get("capsule")
+    // The chain's own row, read whole: it must be one grant row long, name
+    // this grant and commit to this capsule.
+    let row_bytes = status
+        .get("row")
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        != budlum_core::bud::grants::capsule_commitment(&capsule_bytes).map(hex::encode)
-    {
+        .map(hex::decode)
+        .transpose()
+        .map_err(|e| format!("grant row: {e}"))?
+        .ok_or("the chain did not return the grant row")?;
+    if row_bytes.len() != budlum_core::bud::grants::GRANT_ROW_BYTES {
+        return Err(format!(
+            "the grant row is {} bytes, not {}",
+            row_bytes.len(),
+            budlum_core::bud::grants::GRANT_ROW_BYTES
+        ));
+    }
+    let row = budlum_core::bud::grants::GrantRow::from_bytes(&row_bytes)
+        .map_err(|e| format!("grant row: {e:?}"))?;
+    if row.grant_tag != grant_tag {
+        return Err("the chain returned the row of another grant".into());
+    }
+    if Some(row.capsule) != budlum_core::bud::grants::capsule_commitment(&capsule_bytes) {
         return Err("the capsule is not the one the grant row commits to".into());
     }
     let capsule = Capsule::from_bytes(&capsule_bytes).map_err(|e| format!("capsule: {e:?}"))?;

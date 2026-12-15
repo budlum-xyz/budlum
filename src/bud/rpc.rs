@@ -346,7 +346,19 @@ impl BudRpcService {
                 // an uploader cuts shares by and a reader fetches by.
                 let mut val = match params.get("segment").and_then(Value::as_u64) {
                     Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
-                    None => registry.query_json(&BudQuery::Placement(live_key)),
+                    None => {
+                        // The whole placement also names the segments whose
+                        // shares are owed a repair: the read a repairer and
+                        // an owner both watch.
+                        let mut whole = registry.query_json(&BudQuery::Placement(live_key));
+                        if let Some(map) = whole.as_object_mut() {
+                            map.insert(
+                                "repairs_due".to_owned(),
+                                json!(registry.repairs_due(&live_key)),
+                            );
+                        }
+                        whole
+                    }
                 };
                 // Asked for a replaced commitment, the read says so: the
                 // status is the asked commitment's, and the placement shown
@@ -1497,6 +1509,8 @@ mod upload_delivery_tests {
         assert_eq!(placement_reply["status"], "replaced");
         assert_eq!(placement_reply["resolved_commitment"], hex::encode(new_key));
         assert!(placement_reply["total_physical_bytes"].as_u64().unwrap() > 0);
+        // Every holder acked, so no segment is owed a repair.
+        assert_eq!(placement_reply["repairs_due"], json!([]));
 
         let bundle_reply = rpc
             .handle(

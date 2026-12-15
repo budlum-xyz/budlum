@@ -42,10 +42,8 @@ const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
 #[cfg(test)]
 const GRANT_LINK_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_LINK_V1";
 
-test_visible! {
-    /// The exact size of a grant row on chain.
-    const GRANT_ROW_BYTES: usize = 112;
-}
+/// The exact size of a grant row on chain.
+pub const GRANT_ROW_BYTES: usize = 112;
 
 /// Magic prefix of an encoded capsule.
 const CAPSULE_MAGIC: [u8; 4] = *b"BGC1";

@@ -2,17 +2,17 @@
 //!
 //! # What this protects
 //!
-//! `README.md` lines 1 to 12 are the project's definition: the banner, the
-//! title and the paragraph that says what the consensus of consensuses is
-//! (every consensus joins as a domain under its own rules, the hub verifies
-//! their finality proofs in one header and moves value and data between
-//! domains without relayers, one common structure). `README.tr.md` lines 1
-//! to 13 are the same block in Turkish. Their SHA-256 digests, over the LF
-//! line endings, are:
+//! `README.md` lines 1 to 7 are the project's definition: the banner, the
+//! title, the tagline and the paragraph that says where every financial
+//! system, blockchain and consensus meets. `README.tr.md` lines 1 to 7 are
+//! the same block in Turkish. The badges below the block are not part of
+//! it: their figures follow the tree. The owner rewrote the definition on
+//! the default branch (commit 40742f9a), and the block was measured again
+//! from that text. Their SHA-256 digests, over the LF line endings, are:
 //!
 //! ```text
-//! README.md      1..12 1a52f8ab55f01493af9bf16ffc5f8d433712f1951fef93aeeeca9bfed9e30d16
-//! README.tr.md   1..13 fddf422b5dc66c6e0a8ecc259b94a2c166e471ba1d935922c9c1d9bac053f4c6
+//! README.md      1..7 49af837b31ec8cf0387738612cba80323ff43a5b537946faca13d435445afb2d
+//! README.tr.md   1..7 eca5227917ebe0de7bd04b1533f086cbeb78b4eb38b9d1d66d2137b2d67def7a
 //! ```
 //!
 //! # Why a digest and not a reader
@@ -41,13 +41,13 @@ struct Block {
 const BLOCKS: &[Block] = &[
     Block {
         file: "README.md",
-        lines: 12,
-        sha256: "1a52f8ab55f01493af9bf16ffc5f8d433712f1951fef93aeeeca9bfed9e30d16",
+        lines: 7,
+        sha256: "49af837b31ec8cf0387738612cba80323ff43a5b537946faca13d435445afb2d",
     },
     Block {
         file: "README.tr.md",
-        lines: 13,
-        sha256: "fddf422b5dc66c6e0a8ecc259b94a2c166e471ba1d935922c9c1d9bac053f4c6",
+        lines: 7,
+        sha256: "eca5227917ebe0de7bd04b1533f086cbeb78b4eb38b9d1d66d2137b2d67def7a",
     },
 ];
 

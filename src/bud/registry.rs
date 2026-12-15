@@ -5005,22 +5005,20 @@ impl BudRegistry {
         }
     }
 
-    test_visible! {
-        /// The segments of `key` with a renewal waiting for its new holder.
-        #[must_use]
-        fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
-            let Some(obj) = self.objects.get(key) else {
-                return Vec::new();
-            };
-            obj.custody
-                .renewals
-                .iter()
-                .filter(|r| !r.acked)
-                .map(|r| r.segment)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        }
+    /// The segments of `key` with a renewal waiting for its new holder.
+    #[must_use]
+    pub fn repairs_due(&self, key: &ObjectKey) -> Vec<u64> {
+        let Some(obj) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        obj.custody
+            .renewals
+            .iter()
+            .filter(|r| !r.acked)
+            .map(|r| r.segment)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// The renewals assigned to `holder` and not acknowledged yet, with
@@ -6390,7 +6388,6 @@ impl BudRegistry {
                     "due_epoch": o.custody.due_epoch,
                     "custody_confirmed": o.custody_confirmed,
                     "expires_at_epoch": o.expires_at,
-                    "repairs_due": self.repairs_due(key),
                     "segments_at_risk": self.segments_at_risk(key),
                     "n_full": n_full,
                     "n_mobile": n_mobile,
@@ -6453,6 +6450,7 @@ impl BudRegistry {
                         "grant_tag": hex::encode(row.grant_tag),
                         "status": "active",
                         "capsule": hex::encode(row.capsule),
+                        "row": hex::encode(row.to_bytes()),
                         "policy": row.policy.bits(),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
@@ -6473,6 +6471,7 @@ impl BudRegistry {
                         "status": if expired { "expired" } else { "active" },
                         "current_epoch": current_epoch,
                         "capsule": hex::encode(row.capsule),
+                        "row": hex::encode(row.to_bytes()),
                         "policy": row.policy.bits(),
                         "expires_at_epoch": row.expires_at_epoch,
                     })
@@ -8290,6 +8289,14 @@ mod tests {
         let active = r.query_json(&BudQuery::GrantAt(tag, 14));
         assert_eq!(active["status"], "active");
         assert_eq!(active["current_epoch"], 14);
+        // The answer carries the row itself, the bytes a reader checks
+        // the capsule against.
+        let served = hex::decode(active["row"].as_str().unwrap()).unwrap();
+        assert_eq!(served.len(), super::super::grants::GRANT_ROW_BYTES);
+        assert_eq!(
+            super::super::grants::GrantRow::from_bytes(&served).unwrap(),
+            row
+        );
 
         let expired = r.query_json(&BudQuery::GrantAt(tag, 15));
         assert_eq!(expired["status"], "expired");
