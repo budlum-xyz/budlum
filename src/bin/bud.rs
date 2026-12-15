@@ -5915,73 +5915,6 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     let folders = budlum_core::socialfi::nft_folders::NftFolderRegistry::new();
     let _ = (nft_id, folders.folder(0));
 
-    // Verify G5 optical upload and view equivalence through the production CLI helpers.
-    let optical_profile = budlum_core::bud::limits::Profile {
-        id: 0,
-        qr_version: 40,
-        symbol_size: 128,
-        fps: 10,
-        k_max: 16,
-    };
-    let optical_payload = b"budlum g5 optical conformance probe";
-    // Registration needs four Full custodians in the directory: the
-    // placement is drawn by rule from it.
-    let optical_directory = budlum_core::bud::placement::Directory::new(
-        (0..4u8)
-            .map(|i| budlum_core::bud::placement::Holder {
-                address: [0x60 + i; 32],
-                class: budlum_core::bud::placement::Class::Full,
-                quota_bytes: u64::MAX,
-                domain: 0,
-            })
-            .collect(),
-    );
-    let optical_params = budlum_core::cli::bud_storage_commands::CliUploadParams {
-        uploader: [0x51; 32],
-        signing_chain_id: budlum_core::core::chain_config::Network::Testnet
-            .chain_id()
-            .value(),
-        chunk_size: 128,
-        profile: optical_profile,
-        lifetime_epochs: 20,
-        now_secs: 1,
-    };
-    let (optical_up, _optical_video_commit, optical_tx) =
-        budlum_core::cli::bud_storage_commands::cli_storage_upload_optical(
-            &optical_params,
-            optical_payload,
-            &budlum_core::bud::params::BudParams::default(),
-        )
-        .map_err(|e| format!("optical upload conformance failed: {e}"))?;
-    let mut optical_registry = budlum_core::bud::registry::BudRegistry::default();
-    optical_registry.set_directory(optical_directory);
-    budlum_core::bud::tx::apply(
-        &mut optical_registry,
-        optical_params.uploader,
-        optical_tx,
-        1,
-    )
-    .map_err(|e| format!("optical registry apply failed: {e:?}"))?;
-    let optical_selected = bud_codec::select(optical_payload);
-    let optical_object = budlum_core::bud::bof1::Object::public_coded(
-        optical_selected.codec,
-        optical_selected.payload,
-        optical_payload,
-    )
-    .map_err(|e| format!("optical bof1 encode failed: {e:?}"))?;
-    let optical_seconds =
-        budlum_core::bud::qr::render_optical_seconds(&optical_object, &optical_profile, 2)
-            .map_err(|e| format!("optical render failed: {e:?}"))?;
-    let optical_viewed = budlum_core::cli::bud_storage_commands::cli_storage_view_optical(
-        &optical_registry,
-        &optical_up.record.commitment,
-        &optical_seconds,
-    )
-    .map_err(|e| format!("optical view conformance failed: {e}"))?;
-    if optical_viewed.as_slice() != optical_payload {
-        return Err(String::from("optical G5 view mismatch"));
-    }
-
     let _ = budlum_core::execution::zkvm::four_words_to_address([0, 0, 0, 0]);
 
     println!(
@@ -6854,22 +6787,52 @@ mod rpc_auth_tests {
         assert!(parse_bns_sell_list("ayaz.bud 100\nayaz.bud 200\n", 10_000).is_err());
     }
 
+    /// A public upload of `content` through the gateway's session path
+    /// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+    fn session_upload(
+        content: &[u8],
+        profile: &budlum_core::bud::limits::Profile,
+        registry: &budlum_core::bud::registry::BudRegistry,
+    ) -> budlum_core::bud::pipeline::PreparedUpload {
+        let params = *registry.params();
+        let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+        let sid = sessions
+            .open_session_for_days(
+                ([0x5A; 32], [0; 16]),
+                content.len() as u64,
+                0,
+                30,
+                false,
+                (1, &params),
+            )
+            .unwrap();
+        sessions.append_chunk(sid, content, 1).unwrap();
+        let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
+        budlum_core::bud::pipeline::PreparedUpload {
+            record: done.record,
+            segments: done.segments,
+            segment_roots: done.segment_roots,
+        }
+    }
+
+    /// The registry of a testnet chain.
+    fn testnet_registry() -> budlum_core::bud::registry::BudRegistry {
+        let mut registry = budlum_core::bud::registry::BudRegistry::default();
+        registry.set_params(budlum_core::bud::params::BudParams::TESTNET);
+        registry
+    }
+
     #[test]
     fn a_published_site_manifest_executes_in_consensus_and_its_proof_verifies() {
         use budlum_core::bud::content_ref::ContentRef;
-        use budlum_core::bud::pipeline::prepare_public_upload_two_path;
         use budlum_core::core::account::AccountState;
         use budlum_core::execution::executor::Executor;
         use budlum_core::web_gateway::manifest::{Route, SiteManifest};
 
         // A site is one public object per file and a manifest naming them.
-        let params = budlum_core::bud::params::BudParams::TESTNET;
         let profile = budlum_core::bud::limits::Profile::P0;
-        let sps = budlum_core::bud::pipeline::committed_symbols(&profile, &params).unwrap();
         let page = b"<!doctype html><html><body><h1>Hello ayaz.bud</h1></body></html>";
-        let page_upload = prepare_public_upload_two_path(page, &profile, &params.limits, sps)
-            .unwrap()
-            .0;
+        let page_upload = session_upload(page, &profile, &testnet_registry());
         let page_ref = ContentRef::new(
             page_upload.record.content_id,
             page_upload.record.commitment,
@@ -6892,10 +6855,7 @@ mod rpc_auth_tests {
         .unwrap();
         let served = SiteManifest::from_json_bytes(&manifest_bytes).unwrap();
         assert_eq!(served.resolve("/").unwrap().content, page_ref);
-        let manifest_upload =
-            prepare_public_upload_two_path(&manifest_bytes, &profile, &params.limits, sps)
-                .unwrap()
-                .0;
+        let manifest_upload = session_upload(&manifest_bytes, &profile, &testnet_registry());
         let cref = ContentRef::new(
             manifest_upload.record.content_id,
             manifest_upload.record.commitment,

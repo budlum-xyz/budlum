@@ -9,8 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload_two_path};
+use budlum_core::bud::limits::Profile;
 use budlum_core::bud::placement::{Class as StorageClass, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
 use budlum_core::bud::repair::{assign_repairer, REPAIR_HANDOVER_BLOCKS};
@@ -355,10 +354,7 @@ fn custody_assignment_handover_after_the_ack_deadline() {
     let owner = [0x99; 32];
 
     let payload = b"bud custody handover test payload".repeat(16);
-    let space = committed_symbols(&TEST_PROFILE, registry.params()).unwrap();
-    let (upload, _) =
-        prepare_public_upload_two_path(&payload, &TEST_PROFILE, &BudLimits::default(), space)
-            .unwrap();
+    let upload = session_upload(&payload, &TEST_PROFILE, &registry);
     let key = upload.record.commitment;
     registry
         .register_object(owner, upload.record, 10, 100)
@@ -635,4 +631,32 @@ fn churn_random_leave_and_return_keeps_finality() {
     assert!(departed.is_empty(), "every random departure returned");
     assert_eq!(sim.finalized_height, 60);
     assert_eq!(sim.stalled_metric(), 0);
+}
+
+/// A public upload of `content` through the gateway's session path
+/// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+fn session_upload(
+    content: &[u8],
+    profile: &budlum_core::bud::limits::Profile,
+    registry: &budlum_core::bud::registry::BudRegistry,
+) -> budlum_core::bud::pipeline::PreparedUpload {
+    let params = *registry.params();
+    let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+    let sid = sessions
+        .open_session_for_days(
+            ([0x5A; 32], [0; 16]),
+            content.len() as u64,
+            0,
+            30,
+            false,
+            (1, &params),
+        )
+        .unwrap();
+    sessions.append_chunk(sid, content, 1).unwrap();
+    let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
+    budlum_core::bud::pipeline::PreparedUpload {
+        record: done.record,
+        segments: done.segments,
+        segment_roots: done.segment_roots,
+    }
 }

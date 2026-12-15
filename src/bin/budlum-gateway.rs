@@ -2766,23 +2766,52 @@ mod tests {
         (addr, server)
     }
 
+    /// A public upload of `content` through the gateway's session path
+    /// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+    fn session_upload(
+        content: &[u8],
+        profile: &budlum_core::bud::limits::Profile,
+        registry: &budlum_core::bud::registry::BudRegistry,
+    ) -> budlum_core::bud::pipeline::PreparedUpload {
+        let params = *registry.params();
+        let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+        let sid = sessions
+            .open_session_for_days(
+                ([0x5A; 32], [0; 16]),
+                content.len() as u64,
+                0,
+                30,
+                false,
+                (1, &params),
+            )
+            .unwrap();
+        sessions.append_chunk(sid, content, 1).unwrap();
+        let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
+        budlum_core::bud::pipeline::PreparedUpload {
+            record: done.record,
+            segments: done.segments,
+            segment_roots: done.segment_roots,
+        }
+    }
+
+    /// The registry of a testnet chain.
+    fn testnet_registry() -> budlum_core::bud::registry::BudRegistry {
+        let mut registry = budlum_core::bud::registry::BudRegistry::default();
+        registry.set_params(budlum_core::bud::params::BudParams::TESTNET);
+        registry
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_gateway_decodes_a_site_from_symbols_without_a_paid_decode() {
         use budlum_core::bud::client::{cut_share, Share};
         use budlum_core::bud::content_ref::ContentRef;
-        use budlum_core::bud::pipeline::{
-            committed_symbols, prepare_public_upload_two_path, PreparedUpload,
-        };
+        use budlum_core::bud::pipeline::PreparedUpload;
         use budlum_core::web_gateway::manifest::Route;
 
         budlum_core::crypto::tls::install_default_provider();
-        let params = budlum_core::bud::params::BudParams::TESTNET;
         let profile = budlum_core::bud::limits::Profile::P0;
-        let sps = committed_symbols(&profile, &params).unwrap();
         let page = b"<!doctype html><h1>served from symbols</h1>".repeat(40);
-        let page_up = prepare_public_upload_two_path(&page, &profile, &params.limits, sps)
-            .unwrap()
-            .0;
+        let page_up = session_upload(&page, &profile, &testnet_registry());
         let page_ref =
             ContentRef::new(page_up.record.content_id, page_up.record.commitment, None).unwrap();
         let mut routes = std::collections::BTreeMap::new();
@@ -2799,10 +2828,7 @@ mod tests {
             csp: None,
         };
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-        let manifest_up =
-            prepare_public_upload_two_path(&manifest_bytes, &profile, &params.limits, sps)
-                .unwrap()
-                .0;
+        let manifest_up = session_upload(&manifest_bytes, &profile, &testnet_registry());
         let manifest_ref = ContentRef::new(
             manifest_up.record.content_id,
             manifest_up.record.commitment,
@@ -3014,10 +3040,7 @@ mod tests {
     /// An upload of `len` bytes no codec shrinks: the object is the
     /// content behind its header.
     fn noise_upload(len: usize, seed: u8) -> budlum_core::bud::pipeline::PreparedUpload {
-        use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload_two_path};
-        let params = budlum_core::bud::params::BudParams::TESTNET;
         let profile = budlum_core::bud::limits::Profile::P0;
-        let sps = committed_symbols(&profile, &params).unwrap();
         let mut x = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(7);
         let content: Vec<u8> = (0..len)
             .map(|_| {
@@ -3027,9 +3050,7 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect();
-        prepare_public_upload_two_path(&content, &profile, &params.limits, sps)
-            .unwrap()
-            .0
+        session_upload(&content, &profile, &testnet_registry())
     }
 
     /// Run a view's writer as the blocking thread of a served answer does.
@@ -3662,19 +3683,9 @@ mod tests {
             }
         }
 
-        let params = budlum_core::bud::params::BudParams::TESTNET;
         let profile = budlum_core::bud::limits::Profile::P0;
-        let sps = budlum_core::bud::pipeline::committed_symbols(&profile, &params).unwrap();
         let manifest = br#"{"index":"/index.html","routes":{}}"#;
-        let record = budlum_core::bud::pipeline::prepare_public_upload_two_path(
-            manifest,
-            &profile,
-            &params.limits,
-            sps,
-        )
-        .unwrap()
-        .0
-        .record;
+        let record = session_upload(manifest, &profile, &testnet_registry()).record;
         let content = ContentRef::new(record.content_id, record.commitment, None).unwrap();
         // The name is bought, the manifest registered and bound, the policy
         // set, each through the executor as a block applies them.

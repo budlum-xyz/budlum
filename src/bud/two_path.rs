@@ -1,5 +1,11 @@
 //! Upload two-path verification (Y10, Y11, Y12) and view equivalence (G4, G5).
-//! `src/bud/pipeline.rs` checks every public upload through it.
+//!
+//! The pixel round trip is a compatibility check the tests run: an upload
+//! renders no pixels before it is paid, so the session path in
+//! `src/bud/upload.rs` checks each frame by its wire bytes instead, and
+//! `bud storage qr --play` reads frames through `src/bud/stream.rs`. A
+//! production build keeps only [`TwoPathError`], which
+//! `src/bud/pipeline.rs` carries.
 //!
 //! * **Y10 (`extract_object_from_optical_seconds`)**: reads QR-PNG frames
 //!   second-by-second from pixels, runs RFC 6330 segment decoding, and parses
@@ -15,15 +21,23 @@
 //!   producing identical content bytes even under symbol loss within the repair
 //!   budget.
 
-use super::bof1::{Bof1Error, Object};
-use super::content_id::ContentId;
-use super::fountain::{verify, FountainError};
-use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
-use super::limits::Profile;
-use super::meter::Meter;
-use super::qr::{png_to_frame, render_optical_seconds, BudQrError, OpticalSecond};
-use super::segment::{commit_object, ObjectCommitment};
-use super::video::video_commitment_from_frames;
+use super::bof1::Bof1Error;
+use super::fountain::FountainError;
+use super::frame::FrameWireError;
+use super::qr::BudQrError;
+#[cfg(test)]
+use super::{
+    bof1::Object,
+    content_id::ContentId,
+    fountain::verify,
+    frame::{frames_for_object_bytes, BudFrame},
+    limits::Profile,
+    meter::Meter,
+    qr::{png_to_frame, render_optical_seconds, OpticalSecond},
+    segment::{commit_object, ObjectCommitment},
+    video::video_commitment_from_frames,
+};
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 /// Errors refused by the Y10-Y12 upload gates or G4-G5 view paths.
@@ -77,8 +91,8 @@ impl From<BudQrError> for TwoPathError {
 
 /// Verified upload bundle produced after passing Y10, Y11, and Y12.
 ///
-/// Convenience: what `verify_upload_two_path_and_round_trip` returns; `src/bud/pipeline.rs`
-/// checks every public upload with it.
+/// What `verify_upload_two_path_and_round_trip` returns.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOpticalObject {
     /// Authoritative BOF-1 object extracted from the QR optical stream (Y10/Y11).
@@ -87,117 +101,116 @@ pub struct VerifiedOpticalObject {
     pub video_commitment: [u8; 32],
 }
 
-test_visible! {
-    /// Reconstruct serialized BOF-1 object bytes and parse [`Object`] from a
-    /// potentially lossy or out-of-order stream of [`BudFrame`]s using RFC 6330.
-    ///
-    /// Groups frames per segment by `(segment_len, symbol_len, source_symbols)` and
-    /// prioritizes majority geometry so a single rogue/corrupted frame with spoofed
-    /// dimensions cannot hijack or `DoS` the segment decoder.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TwoPathError`] if any segment lacks enough independent symbols,
-    /// the recovered bytes are not the object `commitment` names under the
-    /// record's `profile`, or they are not a valid canonical BOF-1 [`Object`].
-    fn extract_object_from_frames(
-        frames: &[BudFrame],
-        commitment: &ObjectCommitment,
-        profile: &Profile,
-        meter: &mut Meter,
-    ) -> Result<Object, TwoPathError> {
-        if frames.is_empty() {
-            return Err(TwoPathError::MissingSegment(0));
+/// Reconstruct serialized BOF-1 object bytes and parse [`Object`] from a
+/// potentially lossy or out-of-order stream of [`BudFrame`]s using RFC 6330.
+///
+/// Groups frames per segment by `(segment_len, symbol_len, source_symbols)` and
+/// prioritizes majority geometry so a single rogue/corrupted frame with spoofed
+/// dimensions cannot hijack or `DoS` the segment decoder.
+///
+/// # Errors
+///
+/// Returns [`TwoPathError`] if any segment lacks enough independent symbols,
+/// the recovered bytes are not the object `commitment` names under the
+/// record's `profile`, or they are not a valid canonical BOF-1 [`Object`].
+#[cfg(test)]
+pub fn extract_object_from_frames(
+    frames: &[BudFrame],
+    commitment: &ObjectCommitment,
+    profile: &Profile,
+    meter: &mut Meter,
+) -> Result<Object, TwoPathError> {
+    if frames.is_empty() {
+        return Err(TwoPathError::MissingSegment(0));
+    }
+    const MAX_STREAM_SEGMENTS: usize = 1024;
+    type GeomKey = (u32, usize, u32);
+    let mut by_segment: BTreeMap<u64, BTreeMap<GeomKey, BTreeMap<u32, &BudFrame>>> =
+        BTreeMap::new();
+    for frame in frames {
+        let _ = u16::try_from(frame.data.len())
+            .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
+        if !by_segment.contains_key(&frame.segment) && by_segment.len() >= MAX_STREAM_SEGMENTS {
+            return Err(TwoPathError::Frame(FrameWireError::BadGeometry));
         }
-        const MAX_STREAM_SEGMENTS: usize = 1024;
-        type GeomKey = (u32, usize, u32);
-        let mut by_segment: BTreeMap<u64, BTreeMap<GeomKey, BTreeMap<u32, &BudFrame>>> =
-            BTreeMap::new();
-        for frame in frames {
-            let _ = u16::try_from(frame.data.len())
-                .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
-            if !by_segment.contains_key(&frame.segment) && by_segment.len() >= MAX_STREAM_SEGMENTS {
+        by_segment
+            .entry(frame.segment)
+            .or_default()
+            .entry((frame.segment_len, frame.data.len(), frame.source_symbols))
+            .or_default()
+            .entry(frame.esi)
+            .or_insert(frame);
+    }
+
+    let seg_count = u64::try_from(by_segment.len())
+        .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
+    let mut segments = Vec::new();
+    for expected_seg in 0..seg_count {
+        let geom_map = by_segment
+            .remove(&expected_seg)
+            .ok_or(TwoPathError::MissingSegment(expected_seg))?;
+        let multi_geom = geom_map.len() > 1;
+        let mut candidates: Vec<(GeomKey, BTreeMap<u32, &BudFrame>)> =
+            geom_map.into_iter().collect();
+        // Try the geometry with the highest unique-ESI count first so duplicate
+        // rogue-frame floods cannot preempt an honest majority stream.
+        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+        let mut recovered: Option<verify::CandidateSegment> = None;
+        for ((seg_len, sym_len, source_symbols), group) in candidates.into_iter().take(4) {
+            if source_symbols == 0 || source_symbols > Profile::P0.k_max {
+                if multi_geom {
+                    continue;
+                }
                 return Err(TwoPathError::Frame(FrameWireError::BadGeometry));
             }
-            by_segment
-                .entry(frame.segment)
-                .or_default()
-                .entry((frame.segment_len, frame.data.len(), frame.source_symbols))
-                .or_default()
-                .entry(frame.esi)
-                .or_insert(frame);
-        }
-
-        let seg_count = u64::try_from(by_segment.len())
-            .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
-        let mut segments = Vec::new();
-        for expected_seg in 0..seg_count {
-            let geom_map = by_segment
-                .remove(&expected_seg)
-                .ok_or(TwoPathError::MissingSegment(expected_seg))?;
-            let multi_geom = geom_map.len() > 1;
-            let mut candidates: Vec<(GeomKey, BTreeMap<u32, &BudFrame>)> =
-                geom_map.into_iter().collect();
-            // Try the geometry with the highest unique-ESI count first so duplicate
-            // rogue-frame floods cannot preempt an honest majority stream.
-            candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-
-            let mut recovered: Option<verify::CandidateSegment> = None;
-            for ((seg_len, sym_len, source_symbols), group) in candidates.into_iter().take(4) {
-                if source_symbols == 0 || source_symbols > Profile::P0.k_max {
-                    if multi_geom {
-                        continue;
-                    }
-                    return Err(TwoPathError::Frame(FrameWireError::BadGeometry));
+            let sym_size_u16 = u16::try_from(sym_len)
+                .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
+            let eph = Profile {
+                id: 0,
+                qr_version: 40,
+                symbol_size: sym_size_u16,
+                fps: 10,
+                k_max: source_symbols,
+            };
+            // A decoder reserves both the padded segment buffer and the per-symbol
+            // slot table (~24 bytes per source symbol) regardless of how tiny the
+            // arriving frame payload is: charge the meter up front so a stream of
+            // 27-byte frames across distinct segments cannot bypass memory limits.
+            let decoder_overhead = eph
+                .segment_bytes()
+                .saturating_add(u64::from(eph.k_max).saturating_mul(24));
+            meter
+                .charge_bytes(decoder_overhead)
+                .map_err(|e| TwoPathError::Frame(FrameWireError::Budget(e)))?;
+            let symbols: Vec<_> = group
+                .into_values()
+                .map(|frame| frame.clone().into_symbol())
+                .collect();
+            match verify::recover_candidate(expected_seg, u64::from(seg_len), &eph, &symbols, meter)
+            {
+                Ok(Some(candidate)) => {
+                    recovered = Some(candidate);
+                    break;
                 }
-                let sym_size_u16 = u16::try_from(sym_len)
-                    .map_err(|_| TwoPathError::Frame(FrameWireError::BadGeometry))?;
-                let eph = Profile {
-                    id: 0,
-                    qr_version: 40,
-                    symbol_size: sym_size_u16,
-                    fps: 10,
-                    k_max: source_symbols,
-                };
-                // A decoder reserves both the padded segment buffer and the per-symbol
-                // slot table (~24 bytes per source symbol) regardless of how tiny the
-                // arriving frame payload is: charge the meter up front so a stream of
-                // 27-byte frames across distinct segments cannot bypass memory limits.
-                let decoder_overhead = eph
-                    .segment_bytes()
-                    .saturating_add(u64::from(eph.k_max).saturating_mul(24));
-                meter
-                    .charge_bytes(decoder_overhead)
-                    .map_err(|e| TwoPathError::Frame(FrameWireError::Budget(e)))?;
-                let symbols: Vec<_> = group
-                    .into_values()
-                    .map(|frame| frame.clone().into_symbol())
-                    .collect();
-                match verify::recover_candidate(expected_seg, u64::from(seg_len), &eph, &symbols, meter)
-                {
-                    Ok(Some(candidate)) => {
-                        recovered = Some(candidate);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) if multi_geom => {}
-                    Err(e) => return Err(TwoPathError::Fountain(e)),
-                }
+                Ok(None) => {}
+                Err(_) if multi_geom => {}
+                Err(e) => return Err(TwoPathError::Fountain(e)),
             }
-
-            let segment = recovered.ok_or(if multi_geom {
-                TwoPathError::Frame(FrameWireError::BadGeometry)
-            } else {
-                TwoPathError::IncompleteSegment(expected_seg)
-            })?;
-            segments.push(segment);
         }
-        // The symbols on screen carry no proof of their own: the recovered
-        // segments count only once they hash to the object commitment.
-        let object_bytes = verify::verify_object_bytes(segments, commitment, profile)
-            .ok_or(TwoPathError::CommitmentMismatch)?;
-        Ok(Object::decode(&object_bytes, meter)?)
+
+        let segment = recovered.ok_or(if multi_geom {
+            TwoPathError::Frame(FrameWireError::BadGeometry)
+        } else {
+            TwoPathError::IncompleteSegment(expected_seg)
+        })?;
+        segments.push(segment);
     }
+    // The symbols on screen carry no proof of their own: the recovered
+    // segments count only once they hash to the object commitment.
+    let object_bytes = verify::verify_object_bytes(segments, commitment, profile)
+        .ok_or(TwoPathError::CommitmentMismatch)?;
+    Ok(Object::decode(&object_bytes, meter)?)
 }
 
 /// Y10: Read ephemeral QR-PNG batches second-by-second from pixels and extract
@@ -207,6 +220,7 @@ test_visible! {
 ///
 /// Returns [`TwoPathError`] if pixel QR decoding, fountain recovery, the
 /// commitment check or BOF-1 parsing fails.
+#[cfg(test)]
 pub fn extract_object_from_optical_seconds(
     seconds: &[OpticalSecond],
     commitment: &ObjectCommitment,
@@ -234,6 +248,7 @@ pub fn extract_object_from_optical_seconds(
 /// # Errors
 ///
 /// Returns [`TwoPathError`] on any divergence or verification failure.
+#[cfg(test)]
 pub fn verify_upload_two_path_and_round_trip(
     candidate: &Object,
     profile: &Profile,

@@ -107,6 +107,7 @@ impl VideoFolder {
 ///
 /// Returns [`FrameWireError::BadGeometry`] if `frames` is empty or segment
 /// indices are not contiguous starting at `0`.
+#[cfg(test)]
 pub fn video_commitment_from_frames(frames: &[BudFrame]) -> Result<[u8; 32], FrameWireError> {
     let mut folder = VideoFolder::new();
     for frame in frames {

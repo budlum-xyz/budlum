@@ -5,10 +5,8 @@ use std::collections::BTreeSet;
 
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::content_id::ContentId;
-use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{
-    committed_symbols, prepare_public_upload_two_path, verify_object_symbols, view_public,
-};
+use budlum_core::bud::limits::Profile;
+use budlum_core::bud::pipeline::{verify_object_symbols, view_public};
 use budlum_core::bud::placement::{Class, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
 use budlum_core::bud::volume::{root_of, AggregationVolume, Visibility};
@@ -92,9 +90,7 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         .collect();
     let directory = Directory::new(holders);
     bud.set_directory(directory.clone());
-    let space = committed_symbols(&P, bud.params()).unwrap();
-    let (up, _) =
-        prepare_public_upload_two_path(&payload, &P, &BudLimits::default(), space).unwrap();
+    let up = session_upload(&payload, &P, &bud);
     let key = up.record.commitment;
     let nft_id = [0xEE; 32];
     bud.register_object([1u8; 32], up.record.clone(), 1, 30)
@@ -228,4 +224,32 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     let suite_summary =
         budlum_core::registry::rehearsal::run_rehearsal_suite(&topo, &report, &jsonl).unwrap();
     assert_eq!(suite_summary, field_summary);
+}
+
+/// A public upload of `content` through the gateway's session path
+/// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+fn session_upload(
+    content: &[u8],
+    profile: &budlum_core::bud::limits::Profile,
+    registry: &budlum_core::bud::registry::BudRegistry,
+) -> budlum_core::bud::pipeline::PreparedUpload {
+    let params = *registry.params();
+    let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+    let sid = sessions
+        .open_session_for_days(
+            ([0x5A; 32], [0; 16]),
+            content.len() as u64,
+            0,
+            30,
+            false,
+            (1, &params),
+        )
+        .unwrap();
+    sessions.append_chunk(sid, content, 1).unwrap();
+    let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
+    budlum_core::bud::pipeline::PreparedUpload {
+        record: done.record,
+        segments: done.segments,
+        segment_roots: done.segment_roots,
+    }
 }

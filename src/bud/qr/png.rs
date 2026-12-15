@@ -8,19 +8,18 @@
 //! A QR raster is long runs of two colours, so deflate is nearly free on it.
 //! The stored-block writer this replaced made every frame PNG the size of its
 //! raw RGB8 buffer: measured on a 224-byte optical frame that was 203 086
-//! bytes against 2 104 with deflate, a 96.6x difference, and the whole BDLV
-//! video inherits it frame by frame.
+//! bytes against 2 104 with deflate, a 96.6x difference, and every frame of
+//! a container inherits it.
 //!
 //! # What the determinism claim covers
 //!
-//! The PNG bytes go into the BDLV blob that `QrVideo::blob_commitment` and
-//! the video object commitment hash, so they are committed bytes. Deflate
-//! output is fixed for one compressor implementation at one level: the
-//! `flate2` crate with its `rust_backend` (`miniz_oxide`), at the versions
-//! `Cargo.lock` pins. It is not promised across compressor versions; a
-//! dependency bump may change the bytes, and then every blob committed under
-//! the old bytes stops matching. The golden test below pins the exact digest
-//! of one frame so such a bump fails the build instead of the commitments.
+//! The PNG bytes are presentation only: no commitment hashes them, and a
+//! reader takes the frame back from the pixels. Deflate output is fixed for
+//! one compressor implementation at one level: the `flate2` crate with its
+//! `rust_backend` (`miniz_oxide`), at the versions `Cargo.lock` pins. It is
+//! not promised across compressor versions. The golden tests pin the exact
+//! digest of a frame so that a dependency bump which changes the bytes is
+//! seen in review rather than by a reader comparing rasters.
 
 use super::matrix::{QrMatrix, QrMatrixError, MODULE_PX, QUIET_ZONE};
 
@@ -53,11 +52,11 @@ impl From<QrMatrixError> for QrPngError {
     }
 }
 
-/// Upper bound on the PNG side (px) the raster encoder emits and the BDLV decoder accepts.
+/// Upper bound on the PNG side (px) the raster encoder emits and the optical reader accepts.
 ///
 /// A QR matrix is at most 177×177 modules; at [`MODULE_PX`] per module plus quiet
-/// zone the largest honest side is `(177 + 8) * 4 = 740` px, and `qr_video::decode_png_grey`
-/// reuses this ceiling so a hostile IHDR cannot declare an outsized geometry.
+/// zone the largest honest side is `(177 + 8) * 4 = 740` px, and the reader in
+/// `src/bud/qr/optical.rs` reuses this ceiling so a hostile IHDR cannot declare an outsized geometry.
 /// 1024 leaves headroom
 /// while bounding a hostile frame to a few MiB of raw pixels.
 pub const MAX_PNG_SIDE_PX: u32 = 1024;
@@ -105,6 +104,7 @@ pub fn matrix_to_png(matrix: &QrMatrix) -> Result<Vec<u8>, QrPngError> {
 /// # Errors
 ///
 /// Propagates `QrPngError` from the step that failed; its variants name the refused conditions.
+#[cfg(test)]
 pub fn frame_to_qr_png(frame: &[u8]) -> Result<Vec<u8>, QrPngError> {
     let m = QrMatrix::encode(frame)?;
     matrix_to_png(&m)
@@ -262,8 +262,8 @@ mod tests {
     /// Golden bytes: the digest of one frame's PNG under the compressor
     /// `Cargo.lock` pins. Bit-equality across two runs on one machine says
     /// nothing about a compressor bump; this does. If it fails after a
-    /// dependency change, the change alters committed BDLV bytes and needs a
-    /// recorded decision, not a new constant.
+    /// dependency change, the change alters every raster a reader may have
+    /// cached and needs a recorded decision, not a new constant.
     #[test]
     fn png_bytes_match_the_golden_digest() {
         use sha2::{Digest, Sha256};

@@ -45,6 +45,9 @@ const LARGE_OBJECT_MIN_SAMPLE_PER_SEGMENT: usize = 32;
 const CLOSED_FLAG_BIT3: u8 = 0x08;
 
 /// Errors refused by [`UploadSessionManager`].
+///
+/// Convenience: `src/bud/rpc.rs` turns it into the text of a refused
+/// `bud_storageUpload*` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
     /// Gateway has reached the chain's `sessions_per_gateway`.

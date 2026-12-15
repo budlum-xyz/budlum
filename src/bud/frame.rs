@@ -302,6 +302,7 @@ where
 ///
 /// Returns [`FrameWireError`] if `object_bytes` is empty, `repair_per_segment`
 /// exceeds the per-segment ceiling, or profile coding fails.
+#[cfg(test)]
 pub fn frames_for_object_bytes(
     object_bytes: &[u8],
     profile: &Profile,

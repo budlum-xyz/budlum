@@ -121,12 +121,12 @@ pub use fees::{
     FeeParams, FeeRecord, ObjectEndowment, ShareRewardInput,
 };
 pub use fountain::verify::{
-    verify_object_bytes, verify_object_segments, verify_segment, CandidateSegment, ObjectCheckError,
+    verify_object_segments, verify_segment, CandidateSegment, ObjectCheckError,
 };
 pub use fountain::{
     FountainError, SegmentDecoder, SegmentEncoder, Symbol, SymbolKind, VerifiedSymbol,
 };
-pub use frame::{frames_for_object_bytes, BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN};
+pub use frame::{BudFrame, FrameWireError, BUD_FRAME_HEADER_LEN};
 pub use grants::{
     build_grant, capsule_commitment, check_capsule, compute_grant_tag, revoke_lock, BoardShare,
     Capsule, GrantBudError, GrantPolicy, GrantRow, GrantTerms,
@@ -139,14 +139,14 @@ pub use maintenance::{prioritize_shrink_repairs, BudStorageMetrics, SegmentRisk}
 pub use meter::{Meter, MeterError};
 pub use params::{BudParams, PlacementParams, BUD_GOVERNANCE_KEYS};
 pub use pipeline::{
-    decode_object, prepare_public_upload_two_path, prepare_sealed_upload, verify_object_symbols,
-    view_public, view_public_optical, view_sealed, ObjectRecord, PipelineError, PreparedUpload,
+    decode_object, prepare_sealed_upload, verify_object_symbols, view_public, view_sealed,
+    ObjectRecord, PipelineError, PreparedUpload,
 };
 pub use placement::{
     fault_base, place_segment, rank, renewal_holder, repair_space, Class, Directory, Holder,
     PlacementError, Rule, SegmentPlacement, Share,
 };
-pub use qr::{png_to_frame, render_optical_seconds, BudQrError, OpticalSecond};
+pub use qr::BudQrError;
 pub use repair::{
     assign_repairer, bad_repair_slash_amount, verify_repaired_symbol, RepairError,
     REPAIR_HANDOVER_BLOCKS,
@@ -165,11 +165,9 @@ pub use symbol_protocol::{
     SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
     CUSTODY_PROTOCOL_ID, MAX_SYMBOLS_PER_REQUEST, SYMBOLS_PROTOCOL_ID,
 };
-pub use two_path::{
-    extract_object_from_optical_seconds, verify_upload_two_path_and_round_trip, TwoPathError,
-};
+pub use two_path::TwoPathError;
 pub use upload::{FinishedUploadSession, UploadError, UploadSessionManager};
-pub use video::{video_commitment, video_commitment_from_frames};
+pub use video::video_commitment;
 pub use view::{
     collect_symbols_full_then_mobile, fallback_decode_public, NetworkSymbolSource, PaidViewReceipt,
     ViewBudError, MIN_PAID_VIEW_FEE_ATOMS,

@@ -257,6 +257,7 @@ pub fn prepare_public_upload(
 
 /// Prepare public content with the codec already selected: selection
 /// runs once per upload, however many paths check the object.
+#[cfg(test)]
 fn prepare_public_upload_selected(
     content: &[u8],
     selected: bud_codec::Selected,
@@ -1056,6 +1057,7 @@ fn check_volume_layout(
 /// # Errors
 ///
 /// Returns [`PipelineError`] if limits, coding, or two-path verification fails.
+#[cfg(test)]
 pub fn prepare_public_upload_two_path(
     content: &[u8],
     profile: &Profile,
@@ -1082,6 +1084,7 @@ pub fn prepare_public_upload_two_path(
 ///
 /// Returns [`PipelineError`] if pixel QR decoding, record commitment/codec
 /// binding, or `content_id` verification fails.
+#[cfg(test)]
 pub fn view_public_optical(
     record: &ObjectRecord,
     seconds: &[super::qr::OpticalSecond],

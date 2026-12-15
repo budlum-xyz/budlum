@@ -246,6 +246,64 @@ mod tests {
     }
 
     #[test]
+    fn gateway_fetches_each_share_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNetwork<'a> {
+            inner: &'a MemorySymbolNetwork,
+            calls: AtomicUsize,
+        }
+        impl NetworkSymbolSource for CountingNetwork<'_> {
+            fn fetch_holder_symbols(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &crate::bud::registry::ObjectKey,
+                segment: u64,
+                first_esi: u32,
+                count: u32,
+            ) -> Vec<crate::bud::fountain::Symbol> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .fetch_holder_symbols(holder, object, segment, first_esi, count)
+            }
+
+            fn fetch_segment_path(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &crate::bud::registry::ObjectKey,
+                segment: u64,
+            ) -> Option<([u8; 32], Vec<crate::bud::custody::PathStep>)> {
+                self.inner.fetch_segment_path(holder, object, segment)
+            }
+        }
+
+        let payload = b"single pass gateway fetch".repeat(4);
+        let up = prepare_public_upload(&payload, &PROFILE, &BudLimits::default(), space()).unwrap();
+        let key = up.record.commitment;
+        let cref = ContentRef::new(up.record.content_id, key, None).unwrap();
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], up.record.clone(), 0, 10)
+            .unwrap();
+        let mut net = MemorySymbolNetwork::default();
+        net.push_object(&reg, &key, &up.segments, &up.segment_roots);
+        let view = reg.object_view(&key).unwrap();
+        let expected: usize = (0..view.segments())
+            .map(|seg| view.live_shares(seg).len())
+            .sum();
+
+        let counting = CountingNetwork {
+            inner: &net,
+            calls: AtomicUsize::new(0),
+        };
+        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &counting).unwrap();
+        assert_eq!(
+            view_public(&bundle.record, bundle.symbols).unwrap(),
+            payload
+        );
+        assert_eq!(counting.calls.load(Ordering::Relaxed), expected);
+    }
+
+    #[test]
     fn gateway_follows_finalized_replacement_with_nft_ref() {
         use super::super::bof1::Object;
         use super::super::custody::{segments_root, symbol_leaf, symbol_root};

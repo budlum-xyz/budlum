@@ -31,7 +31,9 @@ use crate::bud::custody::{segments_root, symbol_leaf, symbol_root};
 use crate::bud::custody::{verify_symbol_root_path, PathStep};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
-use crate::bud::segment::{commit_object, ObjectCommitment, Segmentation};
+use crate::bud::segment::Segmentation;
+#[cfg(test)]
+use crate::bud::segment::{commit_object, ObjectCommitment};
 
 /// The largest committed symbol space a check codes again.
 const MAX_SPACE: u32 = crate::bud::pipeline::MAX_SYMBOLS_PER_SEGMENT;
@@ -427,6 +429,9 @@ pub fn verify_object_segments(
 
 /// Segment bytes recovered from symbols nobody checked yet. The bytes stay
 /// inside until a check accepts them.
+///
+/// Convenience: what `recover_candidate` returns; `src/registry/handover.rs`
+/// compares it to the original segment.
 #[derive(Debug, Clone)]
 pub struct CandidateSegment {
     segment: u64,
@@ -552,6 +557,7 @@ where
 /// `profile`. The candidates may come from a presentation cut another way
 /// (another symbol size): only the joined bytes are committed. `None` when a
 /// segment is out of order or the bytes are not the committed object.
+#[cfg(test)]
 #[must_use]
 pub fn verify_object_bytes(
     segments: Vec<CandidateSegment>,
