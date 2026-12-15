@@ -753,10 +753,11 @@ mod tests {
         struct Prefix(u64);
         impl Write for Prefix {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 += buf.len() as u64;
-                if self.0 > 3 * COPY_CHUNK as u64 {
+                // A write past the prefix is refused before it is counted.
+                if self.0 + buf.len() as u64 > 3 * COPY_CHUNK as u64 {
                     return Err(std::io::Error::other("enough"));
                 }
+                self.0 += buf.len() as u64;
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
