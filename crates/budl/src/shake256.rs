@@ -15,7 +15,7 @@
 
 use keccak::Keccak;
 
-use super::hash::{frame_bytes, BpqsHash};
+use super::hash::{frame_bytes, BudlHash};
 
 /// Sponge rate for SHAKE-256 in bytes (rate 1088 bits).
 const RATE: usize = 136;
@@ -60,18 +60,18 @@ fn xor_block(st: &mut [u64; 25], block: &[u8]) {
     }
 }
 
-/// SHAKE-256 backend behind the [`BpqsHash`] seam: FIPS 202 XOF with the
+/// SHAKE-256 backend behind the [`BudlHash`] seam: FIPS 202 XOF with the
 /// 0x1F suffix. This is the canonical backend for long-lived use, exported
 /// as [`super::CanonicalHash`]. Distinct function from
 /// [`super::hash::Sha3_256Hash`] (their domain suffixes differ by
 /// construction); SHA3-256 stays as the cross-check.
 ///
 /// WIRING: exposed as the canonical backend for whoever instantiates the
-/// scheme behind the `BpqsHash` seam; the differential audit battery and the
+/// scheme behind the `BudlHash` seam; the differential audit battery and the
 /// KAT corpus pin it.
 pub struct Shake256Hash;
 
-impl BpqsHash for Shake256Hash {
+impl BudlHash for Shake256Hash {
     fn digest32(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         shake256_32(&frame_bytes(domain, parts))
     }
@@ -80,7 +80,7 @@ impl BpqsHash for Shake256Hash {
 #[cfg(test)]
 mod shake256_tests {
     use super::*;
-    use crate::hash::BpqsHash;
+    use crate::hash::BudlHash;
 
     fn hx(s: &str) -> [u8; 32] {
         let bytes: alloc::vec::Vec<u8> = (0..s.len())

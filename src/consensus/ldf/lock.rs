@@ -620,7 +620,7 @@ mod tests {
         }
     }
     use crate::consensus::ldf::sig::LaneSigner;
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
     use std::collections::BTreeMap;
 
     struct Fixture {

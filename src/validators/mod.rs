@@ -89,7 +89,7 @@ pub struct LeaderCommitment {
 /// The fields only a Full validator carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatFields {
-    /// The lane A (BPQS) key of the finality vote.
+    /// The lane A (BUDL) key of the finality vote.
     pub lane_key: Vec<u8>,
     pub leader_commitment: LeaderCommitment,
 }
@@ -157,7 +157,7 @@ impl SeatFields {
         if !crate::consensus::ldf::sig::LaneKey::is_lane_a(&self.lane_key) {
             return Err(ValidatorError::new(
                 "validator_seat_lane_key",
-                "the lane key must be a lane A (BPQS) key",
+                "the lane key must be a lane A (BUDL) key",
             ));
         }
         if self.leader_commitment.length == 0

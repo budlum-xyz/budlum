@@ -3964,7 +3964,7 @@ impl Blockchain {
 
     /// Check the lane A half of a precommit and take it into the round.
     ///
-    /// A voter who is a lane A member must attach its BPQS signature when the
+    /// A voter who is a lane A member must attach its BUDL signature when the
     /// checkpoint needs an LDF certificate; a member's attached signature
     /// must verify over the subject this node derived. A vote for a checkpoint this node
     /// has not applied yet is let through: its BLS half is still checked and
@@ -9247,7 +9247,7 @@ impl Blockchain {
         let snapshot = self.require_validator_snapshot(cert.epoch)?;
 
         // Finality is the LDF certificate of the checkpoint (two thirds of
-        // lane A in BPQS over SHAKE-256 and two thirds of the lane B
+        // lane A in BUDL over SHAKE-256 and two thirds of the lane B
         // committee in LMS over SHA-256) and, until the quantum alarm takes
         // its curve away, the BLS certificate of lane A. Under the alarm the
         // LDF certificate alone decides.
@@ -9968,7 +9968,7 @@ impl Blockchain {
             }
         }
         // The lane A half of the vote: a lane A member's precommit carries a
-        // BPQS signature over the checkpoint subject. It is checked before
+        // BUDL signature over the checkpoint subject. It is checked before
         // the aggregator can deduplicate by voter, so an empty or forged
         // replacement cannot race the authentic vote.
         self.take_lane_a_precommit(&vote)?;
@@ -10222,7 +10222,7 @@ impl Blockchain {
             return Err("No BLS signing capability available".to_string());
         };
 
-        // The lane A half of the vote: the BPQS signature over the
+        // The lane A half of the vote: the BUDL signature over the
         // checkpoint subject, when this node is a lane A member and holds the
         // subject. Taken into this node's own LDF round as well.
         let lane_sig = match self
@@ -13796,7 +13796,7 @@ mod tests {
                 bls.generate_pop(crate::core::transaction::DEFAULT_CHAIN_ID, &voter_id);
             // A lane key makes the voter consensus-ready, so the round's
             // snapshot holds it and a replayed vote reaches the aggregator.
-            v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test(voter_id.0, 5)
+            v.lane_key = crate::consensus::ldf::sig::LaneSigner::budl_test(voter_id.0, 5)
                 .expect("lane signer")
                 .key()
                 .to_bytes();
@@ -15416,7 +15416,7 @@ mod bond_and_reorg_tests {
         let v = bc.state.validators.get_mut(&voter).unwrap();
         v.bls_public_key = bls_kp.public_key.clone();
         v.pop_signature = pop;
-        v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x66; 32], 5)
+        v.lane_key = crate::consensus::ldf::sig::LaneSigner::budl_test([0x66; 32], 5)
             .unwrap()
             .key()
             .to_bytes();
@@ -15478,7 +15478,7 @@ mod bond_and_reorg_tests {
         v.pop_signature = pop;
         // A validator without a lane key is not consensus ready and never
         // enters the snapshot the replayed vote is counted against.
-        v.lane_key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([0x71; 32], 5)
+        v.lane_key = crate::consensus::ldf::sig::LaneSigner::budl_test([0x71; 32], 5)
             .unwrap()
             .key()
             .to_bytes();

@@ -27,7 +27,7 @@ sha3 = "0.10"
 zeroize = { version = "=1.9.1", features = ["derive"] }
 # The account policy's classical domain and per-device hash keys.
 ed25519-dalek = "=3.0.0"
-budlum-bpqs = { path = "../../crates/bpqs" }
+budlum-budl = { path = "../../crates/budl" }
 
 [dev-dependencies]
 # The NIST ACVP and Wycheproof vectors the mounted pq tests parse.
@@ -39,7 +39,7 @@ serde_json = "=1.0.157"
 # directory; cargo-machete scans the crate directory only and cannot see the
 # `use` statements that read these.
 ignored = [
-    "budlum-bpqs",
+    "budlum-budl",
     "ed25519-dalek",
     "hex",
     "ml-dsa",

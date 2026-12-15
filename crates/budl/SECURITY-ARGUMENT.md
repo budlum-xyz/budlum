@@ -1,12 +1,12 @@
-# Budlum-BPQS Security Argument (research bar item 1)
+# Budlum-BUDL Security Argument (research bar item 1)
 
-Status: WRITTEN 2026-09-22 for crates/bpqs as of `60e69f3` (M2 canonical
+Status: WRITTEN 2026-09-22 for crates/budl as of `60e69f3` (M2 canonical
 backend landed). Verdict line is at the end of section 6: the document
 closes everything it can prove from first principles and opens exactly one
 decision item it cannot settle by fiat (decision item 7, pending user
 decision). Bar item 1 therefore sits at "written, one open decision" -
 it is not marked complete here, and nothing in this file should be read
-as a promotion signal. The `BudlumBpqsReserved` production slot stays
+as a promotion signal. The `BudlumBudlReserved` production slot stays
 fail-closed regardless.
 
 Writing rules of this document: every claim is one of PROVEN (follows from
@@ -18,7 +18,7 @@ pinned test named in section 9.
 
 ## 1. Scope
 
-Covers: the BPQS construction exactly as implemented in `crates/bpqs`:
+Covers: the BUDL construction exactly as implemented in `crates/budl`:
 epoch-chained Winternitz few-time signatures over a Merkle epoch tree,
 with both FIPS 202 hash backends (canonical SHAKE-256 and the SHA3-256
 cross-check) and both parameter rows (L5 canonical, L3
@@ -36,7 +36,7 @@ public-domain index data, which is noted, not proven).
 
 Notation: H(dom, parts) = the canonical framing (u16le dom length, dom,
 u32le part length, part) digested once per hash call; every construction
-step uses one `BpqsHash` backend. N is the row's digest width in bytes
+step uses one `BudlHash` backend. N is the row's digest width in bytes
 (L5: 32, L3: 24); lanes are 32-byte arrays with a meaningful N-byte prefix
 and zero tail (canonicity enforced at generation; the fuzz harness mutates
 tails to prove the tail is invisible by design).
@@ -239,7 +239,7 @@ checksum half of the "first-order" label above. The exact checksum side
 is computable by full enumeration: T = sum of 64 iid uniform nibbles has
 an exact 961-bin distribution (convolution, exact integers), and the
 digit ranks are (T mod 16, (T div 16) mod 16, T div 256). The script
-`tools/bpqs_checksum_domination_exact.py` does this with exact rational
+`tools/budl_checksum_domination_exact.py` does this with exact rational
 arithmetic; the numbers below are its stdout, reproducible with no
 randomness and no dependencies.
 
@@ -320,7 +320,7 @@ Design responses the literature and this codebase can actually support:
   influence real protocol content toward a dominated digest; the
   structurally meaningful anchor space per (h, window) is tiny).
   Honest reading: this constraint is real but quantitatively not yet
-  priced; leaning on it alone recasts BPQS' security as a property of
+  priced; leaning on it alone recasts BUDL' security as a property of
   the anchor flow rather than the primitive - inside this document the
   flow is out of scope, so R-1 is recorded as context, not as a fix.
 - R-2 (signer-side message randomization) - IMPLEMENTED 2026-09-22, one
@@ -418,13 +418,13 @@ constant-time proof.
 ## 9. Test map (claim -> pin)
 
 - PRF/chain independence and domains: `domains` table in lib.rs, KAT
-  per-backend rows in `kat/bpqs-kat-v1.txt` verified by
+  per-backend rows in `kat/budl-kat-v1.txt` verified by
   `kat_file_matches_computation` and frozen by `kat_rows_are_frozen`.
 - Framing injectivity (A4): `frame_matches_the_documented_sketch`,
   `packaging_is_length_honest` (both backends via hash-face tests).
 - WOTS checksum behavior: `digits_of` unit tests + per-backend tamper
   matrices (`tamper_refuses_*`, 6 cases) + mutated-walk panic safety
-  (`bpqs_wots_reject` fuzz harness, wired into quick and nightly fuzz).
+  (`budl_wots_reject` fuzz harness, wired into quick and nightly fuzz).
 - Epoch semantics: `epoch_flips_exactly_at_the_window_boundary`,
   window-zero refusal, `signature_moved_to_another_epoch_refuses`,
   per-backend `epoch_replay_refuses_*`.
@@ -441,9 +441,9 @@ constant-time proof.
 ## 10. Appendix: domain tags and parameters
 
 Domain tags (exact bytes, from `lib.rs` `domains`):
-BPQS-PRF-EPOCH-SEED-v0, BPQS-WOTS-CHAIN-SEED-v0, BPQS-WOTS-CHAIN-STEP-v0,
-BPQS-WOTS-VK-COMPRESS-v0, BPQS-MERKLE-LEAF-v0, BPQS-MERKLE-NODE-v0,
-BPQS-MESSAGE-BIND-v1, BPQS-RANDOMIZER-v0 (2026-09-22 wire: the v0
+BUDL-PRF-EPOCH-SEED-v0, BUDL-WOTS-CHAIN-SEED-v0, BUDL-WOTS-CHAIN-STEP-v0,
+BUDL-WOTS-VK-COMPRESS-v0, BUDL-MERKLE-LEAF-v0, BUDL-MERKLE-NODE-v0,
+BUDL-MESSAGE-BIND-v1, BUDL-RANDOMIZER-v0 (2026-09-22 wire: the v0
 unbound tag is retired; nothing accepts v0 digests).
 
 Rows: L5 - N=32, w=16, LEN1=64, LEN2=3, LEN=67, T_LOG2=16, Q_MAX=1,

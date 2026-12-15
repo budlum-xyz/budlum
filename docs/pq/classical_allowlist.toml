@@ -3,7 +3,7 @@
 # no object is accepted on a classical signature alone. The only
 # classical components allowed are
 #   a  the Ed25519 component of a paired signature: the account policy
-#      (Ed25519, ML-DSA-87 and a device BPQS key) and the PoA authority pair
+#      (Ed25519, ML-DSA-87 and a device BUDL key) and the PoA authority pair
 #      (Ed25519 and ML-DSA-87),
 #   b  the BLS12-381 finality peer, required together with both hash-based LDF lanes,
 #   c  X25519 inside a hybrid KEM,
@@ -31,7 +31,7 @@ unregistered_baseline = 5
 [[entry]]
 path = "src/crypto/auth_policy.rs"
 function = "*"
-pq_companion = "ML-DSA-87 and the device BPQS key over the same message representative; all three are required"
+pq_companion = "ML-DSA-87 and the device BUDL key over the same message representative; all three are required"
 category = "a"
 
 [[entry]]
@@ -43,19 +43,19 @@ category = "a"
 [[entry]]
 path = "src/chain/finality.rs"
 function = "*"
-pq_companion = "LDF certificate of the same checkpoint: BPQS L5 lane A and LMS lane B signatures (consensus/ldf); finality needs both"
+pq_companion = "LDF certificate of the same checkpoint: BUDL L5 lane A and LMS lane B signatures (consensus/ldf); finality needs both"
 category = "b"
 
 [[entry]]
 path = "src/consensus/mod.rs"
 function = "bls_secret_key"
-pq_companion = "lane A (BPQS L5) key of the same validator key set"
+pq_companion = "lane A (BUDL L5) key of the same validator key set"
 category = "b"
 
 [[entry]]
 path = "src/consensus/pos.rs"
 function = "bls_secret_key"
-pq_companion = "lane A (BPQS L5) key of the same validator key set"
+pq_companion = "lane A (BUDL L5) key of the same validator key set"
 category = "b"
 
 [[entry]]
@@ -97,7 +97,7 @@ category = "f"
 [[entry]]
 path = "src/domain/producer.rs"
 function = "(imports)"
-pq_companion = "the corresponding LDF certificate requires both BPQS L5 lane A and LMS-SHA256 lane B; no signature substitute is inferred"
+pq_companion = "the corresponding LDF certificate requires both BUDL L5 lane A and LMS-SHA256 lane B; no signature substitute is inferred"
 category = "b"
 
 [[entry]]

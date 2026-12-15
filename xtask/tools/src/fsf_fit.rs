@@ -147,7 +147,7 @@ const PROJECTS: &[ProjectFit] = &[
         license_summary: "BSD-3-Clause in the FSF Directory entry",
         boundary: "Permissive, but privacy-crypto code still needs independent cryptographic review before reuse.",
         budlum_modules: &["note-packing", "wallet privacy", "settlement privacy research"],
-        adaptation: "Use as research reference for decoy/amount privacy threat models. Do not introduce ring-signature code without a bar like BPQS.",
+        adaptation: "Use as research reference for decoy/amount privacy threat models. Do not introduce ring-signature code without a bar like BUDL.",
         next_step: "Add to privacy research backlog, not current PR code.",
     },
     ProjectFit {

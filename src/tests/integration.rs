@@ -484,7 +484,7 @@ mod integration_tests {
             })
             .unwrap();
         let id = [0xB1; 32];
-        let signer = LaneSigner::lms(budlum_bpqs::lms::LmsHeight::H5, [0x51; 32], [1; 16]);
+        let signer = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [0x51; 32], [1; 16]);
         ldf.committee
             .insert(LaneMember {
                 id,

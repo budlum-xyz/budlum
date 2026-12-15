@@ -2,7 +2,7 @@
 //! (`Account.auth_program_hash`), and domain state-transition finality
 //! through `ClaimedDomainFinalityAdapter`.
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 use zeroize::Zeroizing;
 
 use crate::aggregation::backend::{AggBackend, TickCtx};

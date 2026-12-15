@@ -2,7 +2,7 @@
 //!
 //! Joining and leaving the work lane (lane B, the `WORK_VALIDATOR` role),
 //! renewing a member's SHA-256 HCLE chain, the era handover of a validator's
-//! lane A key (BPQS-2: the next era's key is registered before the current
+//! lane A key (BUDL-2: the next era's key is registered before the current
 //! tree runs out, and the lane A set takes it at the first epoch boundary its
 //! era covers), and the lane evidence door: a lock
 //! equivocation (two locks by one leader for one height and round), an LMS
@@ -55,7 +55,7 @@ pub enum LaneTx {
     /// Lane evidence: a slashable offence of a work-lane member.
     SubmitEvidence(Box<LaneEvidence>),
     /// The era handover of the sender's lane A key. The sender is a
-    /// validator; `next_key` is its BPQS-2 key for an era that starts after
+    /// validator; `next_key` is its BUDL-2 key for an era that starts after
     /// the current chain epoch and no later than the current key's era end,
     /// on the same row and window. The lane A set takes it at the first epoch
     /// boundary its era covers (`derived_lane_a_at`), and the validator
@@ -537,13 +537,13 @@ fn check_handover(
     let current = LaneKey::from_bytes(&validator.lane_key)
         .map_err(|_| H("the validator holds no lane A key"))?;
     let (
-        LaneKey::Bpqs {
+        LaneKey::Budl {
             row,
             root,
             window,
             era_start: _,
         },
-        LaneKey::Bpqs {
+        LaneKey::Budl {
             row: next_row,
             root: next_root,
             window: next_window,
@@ -747,7 +747,7 @@ mod tests {
     use super::*;
     use crate::consensus::ldf::lanes::{committee_set, select_committee, WorkHcleChain};
     use crate::consensus::ldf::sig::LaneSigner;
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     const CHAIN: u64 = 1;
 
@@ -1020,7 +1020,7 @@ mod tests {
             signature: vec![0; 64],
         }];
         for i in [2u8, 3] {
-            let mut fresh = LaneSigner::bpqs_test([i; 32], 5).unwrap();
+            let mut fresh = LaneSigner::budl_test([i; 32], 5).unwrap();
             lane_a.push(LaneAttestation {
                 member: [i; 32],
                 signature: fresh.sign(10, &ma).unwrap(),

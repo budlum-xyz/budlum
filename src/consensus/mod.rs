@@ -440,7 +440,7 @@ pub trait ConsensusEngine: Send + Sync {
     /// This node's lane signature over `msg` at checkpoint `height`, with
     /// its lane member id, or an error when it holds no key for `lane`.
     ///
-    /// Lane A (the stake lane) signs with BPQS over SHAKE-256 inside the
+    /// Lane A (the stake lane) signs with BUDL over SHAKE-256 inside the
     /// precommit; lane B (the work lane committee) signs with LMS over
     /// SHA-256 in its own attestation. Both halves make the LDF certificate.
     fn lane_sign(

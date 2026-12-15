@@ -609,7 +609,7 @@ pub struct FfiValidatorEntry {
     pub bls_public_key: Vec<u8>,
     /// BLS proof-of-possession signature bytes.
     pub pop_signature: Vec<u8>,
-    /// The validator's lane A key (BPQS), canonical encoding.
+    /// The validator's lane A key (BUDL), canonical encoding.
     pub lane_key: Vec<u8>,
 }
 

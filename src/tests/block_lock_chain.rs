@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use budlum_bpqs::lms::LmsHeight;
+use budlum_budl::lms::LmsHeight;
 
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::ldf::lanes::{

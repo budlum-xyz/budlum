@@ -2,7 +2,7 @@
 //!
 //! A checkpoint is final when two thirds of lane A's weight **and** two
 //! thirds of the work-lane committee's seats have signed the same
-//! [`CheckpointSubject`]. Lane A signs with BPQS (SHAKE-256), lane B with LMS
+//! [`CheckpointSubject`]. Lane A signs with BUDL (SHAKE-256), lane B with LMS
 //! (SHA-256), so reverting a final checkpoint needs at least one third of
 //! each lane to sign twice (slashable on both lanes) and a break of two hash
 //! families, not one.
@@ -139,8 +139,8 @@ pub struct VerifiedCertificate {
     /// `(member, leaf)` for every lane B signer.
     pub lms_leaves: Vec<([u8; 32], u32)>,
     /// `(member, chain epoch)` for every lane A signer: the leaf map entry
-    /// its BPQS-2 signature spends.
-    pub bpqs_epochs: Vec<([u8; 32], u64)>,
+    /// its BUDL-2 signature spends.
+    pub budl_epochs: Vec<([u8; 32], u64)>,
 }
 
 /// The chain epoch each lane A attestation spends, read from the signer's
@@ -281,7 +281,7 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
-            bpqs_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
+            budl_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
         })
     }
 
@@ -339,7 +339,7 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
-            bpqs_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
+            budl_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
         })
     }
 
@@ -372,7 +372,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::consensus::ldf::lanes::LaneMember;
     use crate::consensus::ldf::sig::LaneSigner;
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     pub(crate) struct Lanes {
         pub a: LaneSet,
@@ -394,7 +394,7 @@ pub(crate) mod tests {
         let mut sa = Vec::new();
         let mut sb = Vec::new();
         for i in 1..=n {
-            let s = LaneSigner::bpqs_test([i; 32], window).unwrap();
+            let s = LaneSigner::budl_test([i; 32], window).unwrap();
             a.insert(LaneMember {
                 id: [i; 32],
                 weight: 10,

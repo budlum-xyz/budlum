@@ -270,7 +270,7 @@ impl BlsKeypair {
 #[derive(Clone)]
 pub struct ValidatorKeys {
     pub sig_key: KeyPair,
-    /// The root seed of the lane A key (a BPQS SHAKE-256 epoch tree). The
+    /// The root seed of the lane A key (a BUDL SHAKE-256 epoch tree). The
     /// tree is derived from it on start; the seed is wiped on drop.
     pub lane_seed: Option<Zeroizing<[u8; 32]>>,
     pub bls_key: Option<BlsKeypair>,
@@ -373,7 +373,7 @@ impl ValidatorKeys {
     }
 
     /// The lane A signer of this key set on the network with `chain_id`
-    /// (BPQS L5 on testnet and mainnet, the test row elsewhere), one epoch
+    /// (BUDL L5 on testnet and mainnet, the test row elsewhere), one epoch
     /// per checkpoint.
     ///
     /// # Errors
@@ -442,7 +442,7 @@ impl ValidatorKeys {
         spent_through: Option<u32>,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
         use crate::consensus::ldf::sig::{LaneKey, LaneSigner};
-        let LaneKey::Bpqs {
+        let LaneKey::Budl {
             row,
             window,
             era_start,

@@ -323,7 +323,7 @@ message ProtoConsensusKeyRegistration {
     reserved 2;
     bytes bls_public_key = 3;
     bytes pop_signature = 4;
-    // The validator's lane A key (BPQS epoch-tree root), canonical encoding.
+    // The validator's lane A key (BUDL epoch-tree root), canonical encoding.
     bytes lane_key = 5;
     // The head of the validator's lane A HCLE chain (32 bytes) and its length.
     bytes hcle_commitment = 6;
@@ -910,7 +910,7 @@ message ProtoPrecommit {
     string voter_id = 4;
     bytes sig_bls = 5;
     bytes auth_sig = 6;
-    // The signer's lane A attestation of the same checkpoint: a BPQS
+    // The signer's lane A attestation of the same checkpoint: a BUDL
     // (SHAKE-256) signature over the checkpoint subject's lane A message.
     bytes lane_sig = 7;
 }

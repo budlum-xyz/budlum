@@ -380,7 +380,7 @@ jobs:
             echo "::error::the real-size B.U.D. run did not pass"
             exit 1
           }
-  budlum-bpqs:
+  budlum-budl:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
     # two full builds, a Miri sweep, coverage and a fuzz round is what filled
@@ -392,11 +392,11 @@ jobs:
     # in this list and is unaffected. The heavy battery still runs on every
     # push and on every human pull request.
     if: github.actor != 'dependabot[bot]'
-    # Crates/bpqs was a package no workflow tested - the
+    # Crates/budl was a package no workflow tested - the
     # fuzz target and a cargo-hack check were not a test gate. The research
     # line's KAT freeze, its quota counter and its verifier refusals all live
     # here, and a silent break in them is exactly what a gate exists for.
-    name: Budlum-BPQS (research crate gate)
+    name: Budlum-BUDL (research crate gate)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -413,21 +413,21 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: budlum-bpqs
+          shared-key: budlum-budl
       - name: Format
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Clippy
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Test
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo test --manifest-path crates/bpqs/Cargo.toml --verbose 2>&1 | tee /tmp/bpqstests.log
+          cargo test --manifest-path crates/budl/Cargo.toml --verbose 2>&1 | tee /tmp/budltests.log
       - name: Ceremony-scale keygen (release, ignored test)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --release --manifest-path crates/bpqs/Cargo.toml -- --ignored full_size_ceremony_l5
+        run: cargo test --release --manifest-path crates/budl/Cargo.toml -- --ignored full_size_ceremony_l5
   budlum-quality:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -1354,7 +1354,7 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- explorer-patchset
 
-  # ============================ Standalone crates: bpqs and note-packing ============================
+  # ============================ Standalone crates: budl and note-packing ============================
   standalone-crates:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -1369,8 +1369,8 @@ jobs:
     if: github.actor != 'dependabot[bot]'
     # Both crates carry their own lock file and are not members of the root
     # package, so `cargo test --lib` at the root never runs their tests. Without this
-    # job a break in the note packing code or in the BPQS research line stays green.
-    name: Standalone crates (bpqs, note-packing)
+    # job a break in the note packing code or in the BUDL research line stays green.
+    name: Standalone crates (budl, note-packing)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1387,7 +1387,7 @@ jobs:
         with:
           shared-key: standalone-crates
           workspaces: |
-            crates/bpqs
+            crates/budl
             crates/bud-codec
             crates/budlum-nipopow
             crates/note-packing
@@ -1409,9 +1409,9 @@ jobs:
         name: Install protoc
         if: always() && steps.rust.outcome == 'success'
         run: python3 .github/scripts/install_protoc.py
-      - name: Format (bpqs)
+      - name: Format (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo fmt --manifest-path crates/bpqs/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/budl/Cargo.toml --all -- --check
       - name: Format (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-codec/Cargo.toml --all -- --check
@@ -1460,9 +1460,9 @@ jobs:
       - name: Format (ee-wasm)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path execution/wasm/Cargo.toml --all -- --check
-      - name: Clippy (bpqs)
+      - name: Clippy (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo clippy --manifest-path crates/bpqs/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path crates/budl/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-codec/Cargo.toml --all-targets -- -D warnings
@@ -1511,9 +1511,9 @@ jobs:
       - name: Clippy (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
         run: cargo clippy --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
-      - name: Tests (bpqs)
+      - name: Tests (budl)
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --manifest-path crates/bpqs/Cargo.toml
+        run: cargo test --manifest-path crates/budl/Cargo.toml
       - name: Tests (bud-codec)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-codec/Cargo.toml
@@ -1705,7 +1705,7 @@ jobs:
             "budzero|budzero/Cargo.toml|"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1789,7 +1789,7 @@ jobs:
             "budzero|budzero/Cargo.toml|"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1826,7 +1826,7 @@ jobs:
             "budzero|budzero/Cargo.toml|"
             "fuzz|fuzz/Cargo.toml|--config .quality/deny-fuzz.toml"
             "ai-inference|crates/ai-inference/Cargo.toml|--config .quality/deny.toml"
-            "bpqs|crates/bpqs/Cargo.toml|--config .quality/deny.toml"
+            "budl|crates/budl/Cargo.toml|--config .quality/deny.toml"
             "budlum-explorer|crates/budlum-explorer/Cargo.toml|--config .quality/deny.toml"
             "note-packing|crates/note-packing/Cargo.toml|--config .quality/deny.toml"
             "wallet-core|crates/wallet-core/Cargo.toml|--config .quality/deny.toml"
@@ -1930,10 +1930,10 @@ jobs:
             zk_verifier
             budl_compile
             vm_execute
-            # BPQS WOTS chain-walk refusal safety (crates/bpqs, M2 fuzz
+            # BUDL WOTS chain-walk refusal safety (crates/budl, M2 fuzz
             # harness): two chain-set builds per iteration, far inside the
             # 60 second budget; long coverage in fuzz-nightly.
-            bpqs_wots_reject
+            budl_wots_reject
             # Light-client header segment linking: one hash per header and at
             # most 32 headers per input.
             light_client_header_chain

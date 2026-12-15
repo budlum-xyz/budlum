@@ -126,7 +126,7 @@ pub struct LdfState {
     #[serde(default)]
     pub pending_deep_lock: Option<PendingDeepLock>,
     /// The lane A leaf map the chain keeps: the highest chain epoch it
-    /// accepted a BPQS-2 signature at from each member. A certificate that
+    /// accepted a BUDL-2 signature at from each member. A certificate that
     /// spends an epoch at or below it is refused, and a restarted validator
     /// resumes its signer above it.
     #[serde(default)]
@@ -429,7 +429,7 @@ impl LdfState {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
         let mut leaf_map = self.lane_a_leaves.clone();
-        for (member, epoch) in &verified.bpqs_epochs {
+        for (member, epoch) in &verified.budl_epochs {
             if let Some(last) = leaf_map.get(member) {
                 if epoch <= last {
                     return Err(LdfError::Lane(LaneError::EpochSpent {
@@ -1306,7 +1306,7 @@ mod tests {
         use super::super::*;
         use crate::consensus::ldf::lanes::{committee_set, select_committee, WorkHcleChain};
         use crate::consensus::ldf::sig::{Lane, LaneSigner};
-        use budlum_bpqs::lms::LmsHeight;
+        use budlum_budl::lms::LmsHeight;
 
         /// Devnet: a checkpoint every 2 blocks, an epoch of 10.
         const DEV: u64 = 45_262;

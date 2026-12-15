@@ -653,7 +653,7 @@ pub struct Pkcs11VendorCapabilities {
 impl Pkcs11VendorCapabilities {
     /// True only when the BLS vendor mechanism is configured: the BLS key
     /// is the consensus secret a validator keeps in its token. The
-    /// post-quantum half of finality is the lane A (BPQS) signature, a
+    /// post-quantum half of finality is the lane A (BUDL) signature, a
     /// stateful hash-based key no token mechanism serves, so no PQ mechanism
     /// is asked for. Still requires external audit before mainnet
     /// "non-extractable" claims.

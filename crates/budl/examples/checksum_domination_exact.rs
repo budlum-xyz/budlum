@@ -1,14 +1,14 @@
-//! Exact checksum-side enumeration for the Budlum-BPQS domination hunt.
+//! Exact checksum-side enumeration for the Budlum-BUDL domination hunt.
 //!
-//! Companion to crates/bpqs/SECURITY-ARGUMENT.md section 6. The security
+//! Companion to crates/budl/SECURITY-ARGUMENT.md section 6. The security
 //! argument prices the few-time hunt with the three checksum digits treated
 //! as uniform ("first-order estimate"). This program computes the checksum
 //! side EXACTLY, so the only un-priced term left in the first-order
 //! decomposition is the message-into-checksum cross-correlation (the
 //! reviewer's formal refinement, question 1 of
-//! `crates/bpqs/SECURITY-ARGUMENT.md` section 6; the standalone review-call document was retired).
+//! `crates/budl/SECURITY-ARGUMENT.md` section 6; the standalone review-call document was retired).
 //!
-//! Ground truth used here (must match crates/bpqs/src/params.rs):
+//! Ground truth used here (must match crates/budl/src/params.rs):
 //!  - LEN = 67 for any w = 16 row; 64 message digits + 3 checksum digits.
 //!  - checksum T = sum_{j=1..64} (15 - m_j); since 15 - m_j is uniform on
 //!    0..15 whenever m_j is, T is the sum of 64 iid uniform 0..15 digits.
@@ -21,7 +21,7 @@
 //! cross-multiplication. Floats appear ONLY to print the display digits, and
 //! are derived from the exact pair (top 64 bits of each side).
 //!
-//! This is the Rust port of the former tools/bpqs_checksum_domination_exact.py;
+//! This is the Rust port of the former tools/budl_checksum_domination_exact.py;
 //! the stdout is byte-identical to that script's, pinned in
 //! `checksum_domination_exact.expected.txt`.
 //!

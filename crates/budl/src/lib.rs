@@ -3,7 +3,7 @@
 //! Budlum's consensus signs only with hash-based signatures, in two hash
 //! families, one per local lane:
 //!
-//! - **Lane A (stake lane): BPQS-2 over SHAKE-256.** Epoch-chained Winternitz
+//! - **Lane A (stake lane): BUDL-2 over SHAKE-256.** Epoch-chained Winternitz
 //!   one-time signatures under one Merkle root ([`sign`]). Leaf `i` of a tree
 //!   signs chain epoch `era_start + i` (the leaf map, [`epoch::LeafMap`]), the
 //!   epoch seeds are links of a forward-secure hash chain ([`seed_chain`]),
@@ -31,27 +31,27 @@ extern crate alloc;
 /// separation constants shared by every construction step.
 pub mod domains {
     /// The first link of the forward-secure seed chain, from the root seed.
-    pub const SEED_CHAIN_START: &[u8] = b"BPQS2-SEED-CHAIN-START-v1";
+    pub const SEED_CHAIN_START: &[u8] = b"BUDL2-SEED-CHAIN-START-v1";
     /// One step of the seed chain: `link_{p+1} = H(tag, link_p || p_le)`.
-    pub const SEED_CHAIN_STEP: &[u8] = b"BPQS2-SEED-CHAIN-STEP-v1";
+    pub const SEED_CHAIN_STEP: &[u8] = b"BUDL2-SEED-CHAIN-STEP-v1";
     /// The secret seed of one chain epoch: `H(tag, link_p || p_le)`.
-    pub const EPOCH_SEED: &[u8] = b"BPQS2-EPOCH-SEED-v1";
+    pub const EPOCH_SEED: &[u8] = b"BUDL2-EPOCH-SEED-v1";
     /// Expansion of the per-epoch seed into Winternitz secret chains.
-    pub const WOTS_CHAIN_SEED: &[u8] = b"BPQS-WOTS-CHAIN-SEED-v0";
+    pub const WOTS_CHAIN_SEED: &[u8] = b"BUDL-WOTS-CHAIN-SEED-v0";
     /// Winternitz chain step hash.
-    pub const WOTS_CHAIN_STEP: &[u8] = b"BPQS-WOTS-CHAIN-STEP-v0";
+    pub const WOTS_CHAIN_STEP: &[u8] = b"BUDL-WOTS-CHAIN-STEP-v0";
     /// Compression of a chain-head vector into one verification digest.
-    pub const WOTS_VK_COMPRESS: &[u8] = b"BPQS-WOTS-VK-COMPRESS-v0";
+    pub const WOTS_VK_COMPRESS: &[u8] = b"BUDL-WOTS-VK-COMPRESS-v0";
     /// Merkle leaf label: leaf = H(DOM_LEAF, epoch_vk_digest).
-    pub const MERKLE_LEAF: &[u8] = b"BPQS-MERKLE-LEAF-v0";
+    pub const MERKLE_LEAF: &[u8] = b"BUDL-MERKLE-LEAF-v0";
     /// Merkle node label: node = H(DOM_NODE, left, right).
-    pub const MERKLE_NODE: &[u8] = b"BPQS-MERKLE-NODE-v0";
+    pub const MERKLE_NODE: &[u8] = b"BUDL-MERKLE-NODE-v0";
     /// Domain the anchor digest is bound to before WOTS signing.
     /// Message binding with the per-call randomizer (2026-09-22 decision,
     /// bar-1 record): `H(tag, r16 || msg)` where r16 is the 16-byte
     /// randomizer carried in the signature. v0 (unbound randomizer) is
     /// retired with the wire-format change; nothing accepts v0 digests.
-    pub const MESSAGE_BIND_V1: &[u8] = b"BPQS-MESSAGE-BIND-v1";
+    pub const MESSAGE_BIND_V1: &[u8] = b"BUDL-MESSAGE-BIND-v1";
     /// Per-call signature randomizer derivation:
     /// `H(tag, epoch_seed || position_le || count_le || msg)`, first 16
     /// bytes carried in the signature. Deterministic per (seed position,
@@ -62,7 +62,7 @@ pub mod domains {
     /// names the absolute position rather than the leaf, so two keys whose
     /// eras overlap sign one message at one position with one Winternitz
     /// digest and never spend a one-time key over two.
-    pub const RANDOMIZER: &[u8] = b"BPQS2-RANDOMIZER-v1";
+    pub const RANDOMIZER: &[u8] = b"BUDL2-RANDOMIZER-v1";
 }
 
 pub mod epoch;
@@ -77,8 +77,8 @@ pub mod sign;
 pub mod wots;
 
 pub use epoch::{epoch_of, EpochWindow, LeafMap};
-pub use hash::{BpqsHash, Sha3_256Hash};
-pub use params::{BpqsParams, ParamsL3, ParamsL5, ParamsL5Device};
+pub use hash::{BudlHash, Sha3_256Hash};
+pub use params::{BudlParams, ParamsL3, ParamsL5, ParamsL5Device};
 pub use seed_chain::SeedChain;
 pub use shake256::Shake256Hash;
 
@@ -86,7 +86,7 @@ pub use shake256::Shake256Hash;
 /// SHAKE-256, a FIPS 202 member whose security rests on the Keccak
 /// permutation alone. No algebraic hash backs a signature or a commitment.
 pub type CanonicalHash = Shake256Hash;
-pub use sign::{keygen_root, verify_at_height, BpqsSignature, BpqsVerifierLog};
+pub use sign::{keygen_root, verify_at_height, BudlSignature, BudlVerifierLog};
 
 #[cfg(test)]
 mod tests;

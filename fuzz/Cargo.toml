@@ -33,10 +33,10 @@ bud-proof = { path = "../budzero/bud-proof" }
 bud-compiler = { path = "../budzero/bud-compiler" }
 bud-isa = { path = "../budzero/bud-isa" }
 bud-vm = { path = "../budzero/bud-vm" }
-# BPQS research line (crates/bpqs): M2 landed the fuzz-harness item of the
+# BUDL research line (crates/budl): M2 landed the fuzz-harness item of the
 # F2 pre-registration. The crate stays research-gated in the root package;
 # here it fuzzes its own verify walk, which the root never links.
-budlum-bpqs = { path = "../crates/bpqs" }
+budlum-budl = { path = "../crates/budl" }
 # The worker-socket frame codec reads bytes from a peer process.
 budlum-uel-abi = { path = "../crates/uel-abi" }
 libfuzzer-sys = "0.4"
@@ -159,11 +159,11 @@ test = false
 doc = false
 bench = false
 
-# WOTS chain-walk refusal safety for the BPQS research line (see the harness
+# WOTS chain-walk refusal safety for the BUDL research line (see the harness
 # header for the two checked properties and the iteration-cost budget).
 [[bin]]
-name = "bpqs_wots_reject"
-path = "fuzz_targets/bpqs_wots_reject.rs"
+name = "budl_wots_reject"
+path = "fuzz_targets/budl_wots_reject.rs"
 test = false
 doc = false
 bench = false

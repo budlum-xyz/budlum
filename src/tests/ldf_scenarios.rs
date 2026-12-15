@@ -68,7 +68,7 @@ fn certify_with_restored_lane_a(
             .take(a)
             .map(|(id, _)| LaneAttestation {
                 member: *id,
-                signature: LaneSigner::bpqs_test(*id, 5)
+                signature: LaneSigner::budl_test(*id, 5)
                     .expect("restored lane A key")
                     .sign(height, &message)
                     .expect("a restored key signs its leaf"),
@@ -571,7 +571,7 @@ fn a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields() {
     use crate::consensus::ldf::lock::BlockLock;
     use crate::consensus::ldf::sig::LaneSigner;
     use crate::core::block::Block;
-    use budlum_bpqs::lms::LmsHeight;
+    use budlum_budl::lms::LmsHeight;
 
     let mut signer = LaneSigner::lms(LmsHeight::H5, [0x41; 32], [0x42; 16]);
     let mut lock = BlockLock {

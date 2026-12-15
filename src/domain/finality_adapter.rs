@@ -246,7 +246,7 @@ pub enum FinalityProof {
         headers: Vec<PoWHeader>,
     },
     /// `PoS` finality with the hash-signature half: the BLS certificate
-    /// and, from every BLS signer, a lane signature (BPQS over SHAKE-256)
+    /// and, from every BLS signer, a lane signature (BUDL over SHAKE-256)
     /// under the lane key its snapshot entry registers, over the same
     /// checkpoint ([`domain_lane_message`]). Appended so earlier bincode
     /// indices stay stable.
@@ -789,7 +789,7 @@ pub trait DomainFinalityAdapter: Send + Sync {
 }
 
 /// The schemes a BLS finality certificate rests on: the BLS12-381 aggregate
-/// always, and BPQS L5 when every signer's validator entry binds a lane A
+/// always, and BUDL L5 when every signer's validator entry binds a lane A
 /// key. The LDF certificate that carries the lane signatures themselves is
 /// checked on the chain's own import path, not here; what this adapter has
 /// verified is the set hash, which commits to both keys of each validator.
@@ -811,7 +811,7 @@ fn certificate_schemes(
     let all_bound =
         signers.peek().is_some() && signers.all(|(_, validator)| !validator.lane_key.is_empty());
     if all_bound {
-        schemes.push(ObservedScheme::Scheme(SchemeId::BPQS2_L5));
+        schemes.push(ObservedScheme::Scheme(SchemeId::BUDL2_L5));
     }
     schemes
 }
@@ -4792,14 +4792,14 @@ mod tests {
         }
     }
 
-    /// the native `PoS` and BFT adapters name BLS12-381 and BPQS L5.
-    /// BPQS L5 is named only when every signer's entry binds a lane A key; a
+    /// the native `PoS` and BFT adapters name BLS12-381 and BUDL L5.
+    /// BUDL L5 is named only when every signer's entry binds a lane A key; a
     /// signer without one leaves BLS as the only fact.
     #[test]
-    fn native_certificates_report_bls_and_bpqs_l5() {
+    fn native_certificates_report_bls_and_budl_l5() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
         let bls = ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG);
-        let lane = ObservedScheme::Scheme(SchemeId::BPQS2_L5);
+        let lane = ObservedScheme::Scheme(SchemeId::BUDL2_L5);
 
         let bound = snapshot_with_pq_keys(&[true, true, true]);
         let cert = cert_with_bitmap(&bound, vec![0b0000_0111]);
@@ -5079,7 +5079,7 @@ mod tests {
         let mut validators = Vec::new();
         let mut keys = Vec::new();
         for i in 0..3u8 {
-            let key = crate::consensus::ldf::sig::LaneSigner::bpqs_test([i + 1; 32], 10)
+            let key = crate::consensus::ldf::sig::LaneSigner::budl_test([i + 1; 32], 10)
                 .expect("a test lane key");
             validators.push(ValidatorEntry {
                 address: crate::core::address::Address::from([i + 1; 32]),

@@ -48,7 +48,7 @@ will prove the Budlum-native implementation.
    - Output: proxy/egress boundary tests and leak model.
 6. **Privacy research**: Monero/Zcash-style research inspiration.
    - Modules: note-packing, wallet privacy, settlement privacy research.
-   - Output: research memo only; no new cryptographic primitive without a BPQS-like bar.
+   - Output: research memo only; no new cryptographic primitive without a BUDL-like bar.
 
 ### Phase 2: first safe Budlum-native code
 

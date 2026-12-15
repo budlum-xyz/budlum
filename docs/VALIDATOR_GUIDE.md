@@ -20,7 +20,7 @@ the next epoch boundary.
 | | Lane A (proof of stake) | Lane B (work lane) |
 |---|---|---|
 | Job | Propose blocks, vote on checkpoints, hold B.U.D. custody shares | Run the delay ladder, lock blocks, attest checkpoints, produce proof work |
-| Keys | Ed25519 signing key, BLS with proof of possession, BPQS-2 hash signature key, HCLE chain (derived from the lane seed) | LMS hash signature key, HCLE chain (its leader election proof) |
+| Keys | Ed25519 signing key, BLS with proof of possession, BUDL-2 hash signature key, HCLE chain (derived from the lane seed) | LMS hash signature key, HCLE chain (its leader election proof) |
 | Join | `bud validator init --lane a`, then `bud validator join --lane a` | `bud validator init --lane b --member <wallet>`, then `bud validator join --lane b --wallet-key-file <wallet file>` |
 | Minimum stake | 1,000 BUD | 1,000 BUD |
 
@@ -100,7 +100,7 @@ another block for a checkpoint the hub recorded freezes the domain.
   when a slot stalls, so a missing leader does not stop the chain). The
   reveal is the next link of a hash chain the validator registered; nobody
   else knows it before the block.
-- Signs finality votes (BLS and its BPQS-2 hash signature) at every finality
+- Signs finality votes (BLS and its BUDL-2 hash signature) at every finality
   checkpoint. A checkpoint is final only when two thirds of each lane have
   signed it: lane A by stake, lane B by committee seat.
 - Earns a share of the validation reward pool every epoch, by stake.
@@ -115,7 +115,7 @@ another block for a checkpoint the hub recorded freezes the domain.
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
 | Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
-| Keys | signing key, BLS key with proof of possession, lane A key (BPQS-2), HCLE chain (derived from the lane seed) | `bud validator init --lane a` |
+| Keys | signing key, BLS key with proof of possession, lane A key (BUDL-2), HCLE chain (derived from the lane seed) | `bud validator init --lane a` |
 
 Hardware figures are not published yet: they have not been measured (see
 section 11). Nothing in this guide is an estimate presented as a measurement.
@@ -218,7 +218,7 @@ tip (`blockNumber`) and the finalized height (`finalizedHeight`).
 
 ## 7. Hand the lane A key over to its next era
 
-The lane A key signs one finality checkpoint per leaf of its BPQS tree. The
+The lane A key signs one finality checkpoint per leaf of its BUDL tree. The
 testnet row has 65,536 leaves, so one era covers 65,536 checkpoints (327,680
 blocks, about 11 days at 3 s). Every era's tree is derived from the same root
 seed through a forward-secure seed chain: once a checkpoint is signed, the
