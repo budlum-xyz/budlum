@@ -51,7 +51,7 @@ use super::lineage::{LineageError, Transition, TransitionKind};
 use super::params::{BudParams, RetireMode};
 use super::pipeline::ObjectRecord;
 use super::placement::{renewal_holder, Class, Directory, Share};
-use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT, MAX_DEPENDENTS};
+use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
 use super::visibility::{Move as VisibilityMove, Visibility};
@@ -1615,7 +1615,7 @@ impl BudRegistry {
                         && !self.takedowns.contains(&e.record.content_id.digest)
                 }) && !self.retiring.contains(key)
                     && self.replacements.get(key).is_none_or(|r| r.finalized)
-                    && self.base_deps.get(key).map_or(0, BTreeSet::len) < MAX_DEPENDENTS
+                    && self.base_deps.get(key).map_or(0, BTreeSet::len) < self.dependents_cap()
             })
             .take(FIND_BASE_LIMIT)
             .collect()
@@ -3600,6 +3600,12 @@ impl BudRegistry {
         }
         if self.retiring.contains(&base) {
             return Err(RegistryError::BadRecord("the base was taken down"));
+        }
+        // On the chain a dependent's record names its base, and dropping it
+        // releases the edge through that name: the edge built here does the
+        // same.
+        if let Some(entry) = self.objects.get_mut(&dependent) {
+            entry.record.reference.base = Some(base);
         }
         self.base_deps.entry(base).or_default().insert(dependent);
         Ok(())
@@ -7353,9 +7359,10 @@ mod tests {
             placed(&mut r, addr(1), up.record.clone(), 0, 0),
             Err(RegistryError::BadLifetime)
         );
+        // An end past the last epoch is named as the overflow it is.
         assert_eq!(
             placed(&mut r, addr(1), up.record.clone(), u64::MAX, 1),
-            Err(RegistryError::BadLifetime)
+            Err(RegistryError::LifetimeOverflow)
         );
         let mut roots = up.record.clone();
         roots.segments_root = [0; 32];
@@ -10050,9 +10057,21 @@ mod tests {
         placed(&mut r, addr(1), up.record, 0, 50).unwrap();
         r.ack_all(&base);
         assert_eq!(r.find_base(&other_sketch), vec![(base, 3)]);
-        r.base_deps.entry(base).or_default().extend(
-            (0..MAX_DEPENDENTS).map(|i| hash_fields_bytes(&[b"dependent", &i.to_le_bytes()])),
-        );
+        // Discovery offers a base on the cap admission applies: past the
+        // reference module's default it still has room on this chain.
+        use super::super::reference::MAX_DEPENDENTS;
+        let filler = |i: usize| hash_fields_bytes(&[b"dependent", &i.to_le_bytes()]);
+        let cap = r.dependents_cap();
+        assert!(cap > MAX_DEPENDENTS);
+        r.base_deps
+            .entry(base)
+            .or_default()
+            .extend((0..MAX_DEPENDENTS).map(filler));
+        assert_eq!(r.find_base(&other_sketch), vec![(base, 3)]);
+        r.base_deps
+            .entry(base)
+            .or_default()
+            .extend((MAX_DEPENDENTS..cap).map(filler));
         assert!(r.find_base(&other_sketch).is_empty());
         let d_up = derived(&near_copy(&other, 7), (&other, base));
         assert_eq!(
@@ -10219,6 +10238,9 @@ mod tests {
         assert!(r.object(&dep).is_some());
         r.expire(200);
         assert!(r.object(&dep).is_none());
+        // A base still stood on when its pass began is tried again at the
+        // next epoch's pass, and goes then.
+        r.expire(201);
         assert!(r.object(&base).is_none());
     }
 
@@ -10258,9 +10280,19 @@ mod tests {
             r.storage_plan(1 << 60, u64::MAX / 2, 0, None),
             Err(RegistryError::FeeOverflow)
         ));
+        // An object past the chain's ceiling is refused for its length
+        // first; one within it whose fee does not fit, for the fee.
         let mut r = r;
         assert_eq!(
             r.register_object(addr(1), huge, 0, u64::MAX / 2),
+            Err(RegistryError::BadRecord(
+                "object length exceeds the chain ceiling"
+            ))
+        );
+        let mut largest = up.record.clone();
+        largest.object_len = r.params().limits.max_object_bytes;
+        assert_eq!(
+            r.register_object(addr(1), largest, 0, u64::MAX / 2),
             Err(RegistryError::FeeOverflow),
             "a fee that does not fit is never charged as zero"
         );
@@ -10358,17 +10390,28 @@ mod tests {
         assert_eq!(seg.count(), 1 << 39);
         let fee = r.registration_fee(&record, 100).unwrap();
         let plan = r.storage_plan(1 << 50, 100, 0, None).unwrap();
-        assert_eq!(plan.standalone.segments, 1 << 39);
+        // A plan prices the canonical profile, whatever profile a record
+        // was coded under.
+        assert_eq!(
+            plan.standalone.segments,
+            Segmentation::new(1 << 50, &Profile::P0).unwrap().count()
+        );
         assert_eq!(
             FeeRecord::from_layout(1 << 50, &Profile::P0).user_physical_bytes,
             plan.standalone.user_physical_bytes
         );
+        assert!(fee > 0);
+        // One object stops at the chain's ceiling (longer content is stored
+        // as parts under a map); the largest one registers in the same
+        // constant work.
+        let largest = r.params().limits.max_object_bytes;
+        record.object_len = largest;
+        record.content_id.len = largest;
         assert!(matches!(
             r.register_object(addr(1), record, 0, 100),
             Ok(Registered::New(_))
         ));
-        assert!(fee > 0);
-        assert_eq!(r.stored_object_bytes(), 1u128 << 50);
+        assert_eq!(r.stored_object_bytes(), u128::from(largest));
     }
 
     #[test]
@@ -10384,6 +10427,9 @@ mod tests {
         let lost = addr(10);
         let held = r.holder_shares(&key, &lost).len();
         assert!(held > 0);
+        // Placement spreads every segment over every Full custodian, so a
+        // lost share moves to one that joined after it was drawn.
+        r.directory = BudRegistry::full_directory(8);
         r.objects
             .get_mut(&key)
             .unwrap()

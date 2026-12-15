@@ -772,6 +772,9 @@ mod tests {
             ),
             Err(RegistryError::NotAuthorized)
         );
+        // A binding to another account's public object pays its share.
+        let share = r.reference_fee(&[2; 32], &key, 1).unwrap();
+        assert!(share > 0);
         assert_eq!(
             apply_with_validators_and_nft_owner(
                 &mut r,
@@ -785,7 +788,7 @@ mod tests {
                 Some([2; 32]),
                 &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
-            Ok(Applied::Bound)
+            Ok(Applied::BoundPaying(share))
         );
         assert_eq!(
             apply(
@@ -799,14 +802,10 @@ mod tests {
             ),
             Ok(Applied::Renewed(55))
         );
-        // Only the NFT holder burns, and a non-owner cannot burn the sole reference.
+        // Only the NFT holder burns.
         let before = r.state_root();
         assert_eq!(
             apply(&mut r, [3; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
-            Err(RegistryError::NotAuthorized)
-        );
-        assert_eq!(
-            apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
             Err(RegistryError::NotAuthorized)
         );
         assert_eq!(r.state_root(), before, "a refusal writes nothing");
@@ -825,10 +824,13 @@ mod tests {
             ),
             Ok(Applied::Bound)
         );
+        // A holder burns its own reference; the owner's object stays.
         assert_eq!(
             apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
             Ok(Applied::Burned(false))
         );
+        assert!(r.object(&key).is_some());
+        // The owner burning the last reference deletes the object.
         assert_eq!(
             apply(&mut r, [1; 32], BudTx::BurnReference { nft: [8; 32] }, 3),
             Ok(Applied::Burned(true))

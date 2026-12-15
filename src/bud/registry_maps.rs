@@ -98,7 +98,7 @@ impl BudRegistry {
             RetireMode::Handover => {
                 usize::try_from(self.params.reference.max_dependents).unwrap_or(usize::MAX)
             }
-            RetireMode::Rebase => MAX_DEPENDENTS,
+            RetireMode::Rebase => super::super::reference::MAX_DEPENDENTS,
         }
     }
 
