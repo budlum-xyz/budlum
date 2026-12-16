@@ -451,6 +451,21 @@ fn seat_of(backend: &Backend<'_>, seats: usize, address: &str) -> Option<usize> 
     })
 }
 
+/// Whether the placement `p` shows the repair of `lost` settled on `fresh`:
+/// no segment is owed a repair (`repairs_due` is a list of segments, and
+/// the reply must carry it), every renewal of `lost` is acknowledged (an
+/// acknowledged renewal stays in the list), and `fresh` is a holder.
+fn repair_settled(p: &Value, lost: &str, fresh: &str) -> bool {
+    matches!(p.get("repairs_due"), Some(Value::Array(due)) if due.is_empty())
+        && rows(p, "renewals")
+            .iter()
+            .filter(|r| text(r, "replaces") == Some(lost))
+            .all(|r| flag(r, "acked"))
+        && rows(p, "holders")
+            .iter()
+            .any(|h| text(h, "validator") == Some(fresh))
+}
+
 /// Step 4: a holder of the public object stops; its share is renewed,
 /// rebuilt and acknowledged elsewhere, and the object still reads.
 pub(super) fn scenario_repair(
@@ -484,12 +499,7 @@ pub(super) fn scenario_repair(
     let settled = renewed.as_ref().map(|fresh| {
         wait_long(|| {
             let p = placement(&uploads.public, None)?;
-            let settled = rows(&p, "renewals").is_empty()
-                && number(&p, "repairs_due") == Some(0)
-                && rows(&p, "holders")
-                    .iter()
-                    .any(|h| text(h, "validator") == Some(fresh.as_str()));
-            settled.then_some(())
+            repair_settled(&p, &lost, fresh).then_some(())
         })
     });
     let restart = match backend {
@@ -830,6 +840,51 @@ mod tests {
         // Fewer holders a segment than seats: a lost share is renewed on a
         // seat that holds none of the segment.
         assert!(GENESIS_BUD_PARAMS.contains(&"bud.placement.max_full_holders=6"));
+    }
+
+    /// A whole-placement reply in the shape `bud_storageGetPlacement`
+    /// answers: the renewal list keeps an acknowledged renewal, and
+    /// `repairs_due` lists the segments still owed one.
+    fn placement_reply(acked: bool, due: &str, holders: &[&str]) -> Value {
+        let holders: Vec<String> = holders
+            .iter()
+            .map(|h| format!("{{\"validator\":\"{h}\",\"class\":\"full\"}}"))
+            .collect();
+        crate::json::parse(&format!(
+            "{{\"renewals\":[{{\"segment\":0,\"replaces\":\"aa\",\"validator\":\"cc\",\
+             \"acked\":{acked}}}],\"repairs_due\":{due},\"holders\":[{}]}}",
+            holders.join(",")
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_repair_is_settled_once_its_renewal_is_acknowledged() {
+        // Acknowledged: the renewal stays listed, nothing is due, and the
+        // new holder is among the holders.
+        assert!(repair_settled(
+            &placement_reply(true, "[]", &["bb", "cc"]),
+            "aa",
+            "cc"
+        ));
+        // Not yet acknowledged: the segment is still due.
+        assert!(!repair_settled(
+            &placement_reply(false, "[0]", &["aa", "bb"]),
+            "aa",
+            "cc"
+        ));
+        // Acknowledged on chain, but the new holder is not listed yet.
+        assert!(!repair_settled(
+            &placement_reply(true, "[]", &["bb"]),
+            "aa",
+            "cc"
+        ));
+        // A reply without the field is not read as nothing due.
+        let mut bare = placement_reply(true, "[]", &["bb", "cc"]);
+        if let Value::Object(map) = &mut bare {
+            map.retain(|(k, _)| k != "repairs_due");
+        }
+        assert!(!repair_settled(&bare, "aa", "cc"));
     }
 
     #[test]
