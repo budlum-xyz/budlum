@@ -1900,9 +1900,13 @@ jobs:
       # process close to the runner's memory: main's build finishes in about
       # 23 minutes, and a larger tree had the runner stopped ("received a
       # shutdown signal") 22 to 25 minutes in, mid-build, three runs in a row.
-      # A swap file turns that cliff into a slower build, and the fuzz step
-      # compiles two units at a time: with swap alone the runner was still
-      # lost once at the 60 minute mark.
+      # A swap file turns that cliff into a slower build. The process is one
+      # process because cargo-fuzz compiles a release build as a single
+      # codegen unit unless told otherwise: with swap alone the runner was
+      # still lost twice an hour in ("lost communication with the server"),
+      # so the fuzz step asks for 16 units, which cargo-fuzz documents as
+      # the faster build at the cost of a somewhat slower run, the right
+      # trade for a 60 second round.
       - name: Swap for the instrumented build
         run: |
           set -euo pipefail
@@ -1932,8 +1936,6 @@ jobs:
       - name: Fuzz each target for 60 seconds
         # cargo-fuzz resolves fuzz/Cargo.toml relative to the CURRENT crate root;
         # it must be run from the repo root (calling from fuzz/ gives a fuzz/fuzz error).
-        env:
-          CARGO_BUILD_JOBS: "2"
         run: |
           set -euo pipefail
           targets=(
@@ -1974,7 +1976,7 @@ jobs:
           # one slow input would eat the 60 second budget for the target.
           for t in "${targets[@]}"; do
             echo "=== fuzz-quick: $t (60s) ==="
-            cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
+            cargo +nightly-2026-10-09 fuzz run --codegen-units 16 "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
       - name: Crash artifact (if any)
