@@ -12,7 +12,8 @@
 //! With `--local` it spawns native `budlum-core`, `budlum-faucet`, and
 //! `budlum-indexer` processes on loopback using pre-built binaries in
 //! `target/release` (or `--bin-dir`), assembles a fresh testnet ceremony on
-//! chain `45261` wired as a 3-regular chordal ring, and runs the same live
+//! chain `45261` whose seats dial a 3-regular chordal ring first and every
+//! other seat after it (see `seat_bootnodes`), and runs the same live
 //! `AppBinding`, domain, delegation, BNS, faucet, and finality scenarios plus
 //! public/operator RPC split and multi-VM/storage checks.
 //!
@@ -439,6 +440,24 @@ fn storage_door_p2p(all_bootnodes: &[String], vote_history: &str, banned: &str) 
     )
 }
 
+/// A seat's bootnodes: its chordal-ring neighbours first, then every other
+/// seat, and the same list is its unconditional peers. Custody runs between
+/// validators directly: a repairer fetches symbols from the surviving holders
+/// and pushes the rebuilt share to the new one. On one machine a node learns
+/// no peer address beyond the ones it is given (the testnet profile refuses
+/// loopback advertisements) and counts every loopback peer in one bucket of
+/// four, so each seat is given every other seat and exempts them.
+#[must_use]
+fn seat_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<String> {
+    let mut out = chordal_bootnodes(seat_zero_idx, all_bootnodes);
+    for (idx, boot) in all_bootnodes.iter().enumerate() {
+        if idx != seat_zero_idx && !out.contains(boot) {
+            out.push(boot.clone());
+        }
+    }
+    out
+}
+
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
 /// connects to at most 3 validator peers (`<= max_peers_per_subnet = 4`).
 #[must_use]
@@ -816,17 +835,21 @@ impl LocalStack {
         let seat_dir = self.work_dir.join(format!("validator{seat}"));
         fs::create_dir_all(&seat_dir)
             .map_err(|e| format!("cannot create {}: {e}", seat_dir.display()))?;
-        let peers = chordal_bootnodes(seat - 1, &self.bootnodes);
+        let peers = seat_bootnodes(seat - 1, &self.bootnodes);
         let first_boot = peers
             .first()
             .cloned()
             .ok_or_else(|| format!("validator{seat} has no bootnode"))?;
-        let quoted: Vec<String> = peers.iter().map(|b| format!("\"{b}\"")).collect();
+        let quoted = peers
+            .iter()
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         let toml_path = seat_dir.join("node.toml");
         let toml_body = format!(
-            "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n\n\
+            "[p2p]\nbootnodes = [{quoted}]\nunconditional_peers = [{quoted}]\n\
+             vote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n\n\
              [custody]\nenabled = true\n",
-            quoted.join(", "),
             seat_dir.join("vote-history.json").display(),
             seat_dir.join("banned-peers.json").display()
         );
@@ -2888,6 +2911,19 @@ mod tests {
         );
         assert!(lines.contains(&"vote_history_db = \"v.json\""));
         assert!(lines.contains(&"banned_peer_db = \"b.json\""));
+    }
+
+    #[test]
+    fn a_seat_reaches_every_other_seat_ring_first() {
+        let eight: Vec<String> = (1..=8).map(|i| format!("b{i}")).collect();
+        for idx in 0..8 {
+            let peers = seat_bootnodes(idx, &eight);
+            assert_eq!(peers.len(), 7, "a repairer pushes to any seat");
+            assert!(!peers.contains(&eight[idx]));
+            assert_eq!(peers[..3], chordal_bootnodes(idx, &eight)[..]);
+            let unique: std::collections::BTreeSet<&String> = peers.iter().collect();
+            assert_eq!(unique.len(), 7);
+        }
     }
 
     #[test]
