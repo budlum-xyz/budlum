@@ -29,7 +29,7 @@
 
 use super::{
     call, line_value, quantity, rpc, Backend, Wallets, BNS_NAME, GATEWAY_CHECKPOINTS, GATEWAY_PORT,
-    GATEWAY_SUFFIX, LOCAL_VAL_RPC_BASE, PAUSE,
+    GATEWAY_SUFFIX, PAUSE,
 };
 use crate::json::Value;
 use std::fs;
@@ -537,53 +537,62 @@ fn shares(commitment: &str) -> Vec<(String, u64)> {
         .unwrap_or_default()
 }
 
-/// Whether the validator at `seat` serves symbols of `holder`'s share.
-fn serves(seat: usize, holder: &str, commitment: &str, first_esi: u64) -> Option<bool> {
-    let port = LOCAL_VAL_RPC_BASE + u16::try_from(seat).ok()?;
-    let params = format!(
-        "[{{\"holder\":\"{holder}\",\"object\":\"{commitment}\",\"segment\":0,\"first_esi\":{first_esi},\"count\":1}}]"
-    );
+/// The port and parameters that ask for one symbol of `holder`'s share.
+/// A validator opens no JSON-RPC listener, so the request goes to the RPC
+/// node: holding nothing of the share, it pulls the range from the holder
+/// over the custody protocol before it answers.
+fn symbol_probe(holder: &str, commitment: &str, first_esi: u64) -> (u16, String) {
+    (
+        super::RPC_PORT,
+        format!(
+            "[{{\"holder\":\"{holder}\",\"object\":\"{commitment}\",\"segment\":0,\"first_esi\":{first_esi},\"count\":1}}]"
+        ),
+    )
+}
+
+/// Whether a `bud_storageGetSymbols` reply serves a symbol: `Some(false)`
+/// for an empty answer or a refusal, `None` for a reply that is neither.
+fn served_in(reply: &Value) -> Option<bool> {
+    if let Some(result) = reply.get("result") {
+        return Some(!rows(result, "symbols").is_empty());
+    }
+    reply.get("error").map(|_| false)
+}
+
+/// Whether a symbol of `holder`'s share is served; `None` when the RPC
+/// node did not answer.
+fn serves(holder: &str, commitment: &str, first_esi: u64) -> Option<bool> {
+    let (port, params) = symbol_probe(holder, commitment, first_esi);
     let body = rpc::call(
         port,
         "bud_storageGetSymbols",
         &params,
-        Duration::from_secs(5),
+        Duration::from_mins(1),
     )
     .ok()?;
-    let reply = crate::json::parse(&body).ok()?;
-    Some(
-        reply
-            .get("result")
-            .is_some_and(|r| !rows(r, "symbols").is_empty()),
-    )
+    served_in(&crate::json::parse(&body).ok()?)
 }
 
-/// Step 5: the sealed object is deleted, tombstoned, and no validator serves
-/// a symbol of it any more.
+/// Step 5: the sealed object is deleted, tombstoned, and no symbol of it is
+/// served any more. Each holder's range is asked for through the RPC node,
+/// which pulls it from the holder before the deletion.
 pub(super) fn scenario_delete(
     backend: &Backend<'_>,
     wallets: &Wallets,
     uploads: &Uploads,
 ) -> Result<String, String> {
-    let seats = match backend {
-        Backend::Local { stack, .. } => stack.seats,
-        Backend::Compose { .. } => return Err("the storage steps run on the --local stack".into()),
-    };
-    let held: Vec<(usize, String, u64)> = shares(&uploads.sealed)
-        .into_iter()
-        .filter_map(|(holder, esi)| Some((seat_of(backend, seats, &holder)?, holder, esi)))
-        .collect();
+    if let Backend::Compose { .. } = backend {
+        return Err("the storage steps run on the --local stack".into());
+    }
+    let held = shares(&uploads.sealed);
     if held.is_empty() {
-        return Err("no rehearsal seat holds a share of the sealed object".into());
+        return Err("the sealed object has no share".into());
     }
     // Before the deletion each holder serves its share: the check after it
     // is not empty by construction.
-    for (seat, holder, esi) in &held {
-        if serves(*seat, holder, &uploads.sealed, *esi) != Some(true) {
-            return Err(format!(
-                "seat {seat} does not serve its share before the deletion"
-            ));
-        }
+    for (holder, esi) in &held {
+        wait_long(|| serves(holder, &uploads.sealed, *esi).filter(|s| *s))
+            .ok_or_else(|| format!("{holder} does not serve its share before the deletion"))?;
     }
     let output = backend.bud(&[
         "storage",
@@ -600,7 +609,7 @@ pub(super) fn scenario_delete(
     .ok_or("the sealed object was not tombstoned")?;
     wait_long(|| {
         held.iter()
-            .all(|(seat, holder, esi)| serves(*seat, holder, &uploads.sealed, *esi) == Some(false))
+            .all(|(holder, esi)| serves(holder, &uploads.sealed, *esi) == Some(false))
             .then_some(())
     })
     .ok_or("a validator still serves a symbol of the deleted object")?;
@@ -885,6 +894,28 @@ mod tests {
             map.retain(|(k, _)| k != "repairs_due");
         }
         assert!(!repair_settled(&bare, "aa", "cc"));
+    }
+
+    #[test]
+    fn a_share_is_probed_through_the_rpc_node() {
+        // A validator opens no JSON-RPC listener: the probe asks the RPC
+        // node, which pulls the holder's range from the holder itself.
+        let (port, params) = symbol_probe("bb", "cc", 7);
+        assert_eq!(port, super::super::RPC_PORT);
+        assert_eq!(
+            params,
+            "[{\"holder\":\"bb\",\"object\":\"cc\",\"segment\":0,\"first_esi\":7,\"count\":1}]"
+        );
+        // A refusal is an answer: nothing is served. A reply with neither a
+        // result nor an error is no answer.
+        let served = |body: &str| served_in(&crate::json::parse(body).unwrap());
+        assert_eq!(served(r#"{"result":{"symbols":[{"esi":7}]}}"#), Some(true));
+        assert_eq!(served(r#"{"result":{"symbols":[]}}"#), Some(false));
+        assert_eq!(
+            served(r#"{"error":{"code":-32000,"message":"unknown or tombstoned"}}"#),
+            Some(false)
+        );
+        assert_eq!(served(r#"{"id":1}"#), None);
     }
 
     #[test]
