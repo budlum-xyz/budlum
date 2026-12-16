@@ -96,11 +96,15 @@ const UPLOAD_DAYS: &str = "2";
 
 /// The B.U.D. parameters the rehearsal genesis sets, so the audit and
 /// loss steps happen within the run: every Full holder is audited each
-/// epoch, answers within five minutes and is lost after ten.
-pub(super) const GENESIS_BUD_PARAMS: [&str; 3] = [
+/// epoch, answers within five minutes and is lost after ten. A segment is
+/// spread over six Full holders, so two of the eight seats hold none of it
+/// and a lost share has a validator to be renewed on: a renewal never goes
+/// to a holder of the same segment.
+pub(super) const GENESIS_BUD_PARAMS: [&str; 4] = [
     "bud.audit.full_ppm=1000000",
     "bud.audit.full_window_secs=300",
     "bud.audit.full_loss_secs=600",
+    "bud.placement.max_full_holders=6",
 ];
 
 /// The uploads the storage steps share.
@@ -816,6 +820,9 @@ mod tests {
         // loses one unseen past ten minutes.
         assert!(GENESIS_BUD_PARAMS.contains(&"bud.audit.full_ppm=1000000"));
         assert!(GENESIS_BUD_PARAMS.contains(&"bud.audit.full_loss_secs=600"));
+        // Fewer holders a segment than seats: a lost share is renewed on a
+        // seat that holds none of the segment.
+        assert!(GENESIS_BUD_PARAMS.contains(&"bud.placement.max_full_holders=6"));
     }
 
     #[test]

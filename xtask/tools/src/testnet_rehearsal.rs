@@ -823,6 +823,8 @@ impl LocalStack {
                 storage::GENESIS_BUD_PARAMS[1],
                 "--bud-param",
                 storage::GENESIS_BUD_PARAMS[2],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[3],
                 "--out",
                 &genesis_out.to_string_lossy(),
             ],
