@@ -420,23 +420,23 @@ impl Drop for LocalStack {
     }
 }
 
-/// The RPC node's bootnodes: every seat. Uploads enter there and it relays
-/// each holder's share to that holder's node, so a seat it is not connected
-/// to never receives its share. On one machine every seat listens on the
-/// wildcard address and is announced at `127.0.0.1`, and a node keeps at most
-/// four peers in one /24 (the testnet eclipse bound): each seat is dialled at
-/// `127.0.<seat>.1` instead, which reaches the same listener and puts each
-/// seat in a /24 of its own. An address of any other form is kept as given.
+/// The RPC node's `[p2p]` table: every seat as a bootnode and as an
+/// unconditional peer. Uploads enter there and it relays each holder's share
+/// to that holder's node, so a seat it is not connected to never receives its
+/// share. On one machine every seat is a loopback peer, and loopback peers
+/// share one bucket of the testnet eclipse bound (four peers): naming the
+/// seats as unconditional peers is the operator setting that exempts them.
 #[must_use]
-fn storage_door_bootnodes(all_bootnodes: &[String]) -> Vec<String> {
-    all_bootnodes
+fn storage_door_p2p(all_bootnodes: &[String], vote_history: &str, banned: &str) -> String {
+    let seats = all_bootnodes
         .iter()
-        .zip(1u16..)
-        .map(|(boot, seat)| match boot.strip_prefix("/ip4/127.0.0.1/") {
-            Some(rest) if seat < 255 => format!("/ip4/127.0.{seat}.1/{rest}"),
-            _ => boot.clone(),
-        })
-        .collect()
+        .map(|b| format!("\"{b}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[p2p]\nbootnodes = [{seats}]\nunconditional_peers = [{seats}]\n\
+         vote_history_db = \"{vote_history}\"\nbanned_peer_db = \"{banned}\"\n"
+    )
 }
 
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
@@ -965,10 +965,6 @@ impl LocalStack {
         let rpc_dir = self.work_dir.join("rpc");
         fs::create_dir_all(&rpc_dir)
             .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
-        let rpc_peers: Vec<String> = storage_door_bootnodes(&self.bootnodes)
-            .iter()
-            .map(|b| format!("\"{b}\""))
-            .collect();
         let rpc_toml = rpc_dir.join("node.toml");
         let rpc_section = if self.eight_seat {
             "\n[rpc]\nauth_required = false\noperator_auth_required = true\napi_key_env = \"BUDLUM_RPC_API_KEY\"\n"
@@ -978,10 +974,12 @@ impl LocalStack {
         fs::write(
             &rpc_toml,
             format!(
-                "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n{rpc_section}",
-                rpc_peers.join(", "),
-                rpc_dir.join("vote-history.json").display(),
-                rpc_dir.join("banned-peers.json").display()
+                "{}{rpc_section}",
+                storage_door_p2p(
+                    &self.bootnodes,
+                    &rpc_dir.join("vote-history.json").display().to_string(),
+                    &rpc_dir.join("banned-peers.json").display().to_string(),
+                )
             ),
         )
         .map_err(|e| format!("cannot write {}: {e}", rpc_toml.display()))?;
@@ -2868,33 +2866,28 @@ mod tests {
     }
 
     #[test]
-    fn the_storage_door_reaches_every_seat_each_in_its_own_subnet() {
+    fn the_storage_door_reaches_every_seat_past_the_loopback_bound() {
         let eight: Vec<String> = (1..=8)
             .map(|i| format!("/ip4/127.0.0.1/tcp/{}/p2p/peer{i}", 30_000 + i))
             .collect();
-        let door = storage_door_bootnodes(&eight);
-        assert_eq!(
-            door.len(),
-            8,
-            "a seat the door is not connected to gets no share"
+        let table = storage_door_p2p(&eight, "v.json", "b.json");
+        let seats = eight
+            .iter()
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.first(), Some(&"[p2p]"));
+        assert!(
+            lines.contains(&format!("bootnodes = [{seats}]").as_str()),
+            "a seat the door does not dial gets no share"
         );
-        let mut subnets = std::collections::BTreeSet::new();
-        for (i, boot) in door.iter().enumerate() {
-            let seat = i + 1;
-            assert_eq!(
-                boot,
-                &format!("/ip4/127.0.{seat}.1/tcp/{}/p2p/peer{seat}", 30_000 + seat)
-            );
-            let octets: Vec<&str> = boot.split('/').nth(2).unwrap().split('.').collect();
-            subnets.insert(octets[..3].join("."));
-        }
-        assert_eq!(
-            subnets.len(),
-            8,
-            "four peers in one /24 is the eclipse bound"
+        assert!(
+            lines.contains(&format!("unconditional_peers = [{seats}]").as_str()),
+            "loopback peers share one bucket of four, so the seats are exempt"
         );
-        let named = vec!["/dns4/seed.example/tcp/1/p2p/x".to_string()];
-        assert_eq!(storage_door_bootnodes(&named), named);
+        assert!(lines.contains(&"vote_history_db = \"v.json\""));
+        assert!(lines.contains(&"banned_peer_db = \"b.json\""));
     }
 
     #[test]
