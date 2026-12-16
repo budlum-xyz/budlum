@@ -398,6 +398,9 @@ struct LocalStack {
     eight_seat: bool,
     keep_running: bool,
     bootnodes: Vec<String>,
+    /// The RPC node's peer id, made before the seats start so each seat
+    /// names it as an unconditional peer.
+    storage_door: String,
     validators: Vec<Option<Child>>,
     services: Vec<Child>,
 }
@@ -456,6 +459,32 @@ fn seat_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<String>
         }
     }
     out
+}
+
+/// A seat's `[p2p]` table: `peers` (from [`seat_bootnodes`]) as bootnodes,
+/// and as unconditional peers together with the RPC node `door`. Every seat
+/// it is given counts in the one loopback bucket of four, so without the
+/// door on the list a seat refuses the RPC node, and uploads entering there
+/// never reach its shares.
+#[must_use]
+fn seat_p2p(peers: &[String], door: &str, vote_history: &str, banned: &str) -> String {
+    let quote = |items: &mut dyn Iterator<Item = &str>| {
+        items
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let boots = quote(&mut peers.iter().map(String::as_str));
+    let exempt = quote(
+        &mut peers
+            .iter()
+            .map(String::as_str)
+            .chain(Some(door).filter(|d| !d.is_empty())),
+    );
+    format!(
+        "[p2p]\nbootnodes = [{boots}]\nunconditional_peers = [{exempt}]\n\
+         vote_history_db = \"{vote_history}\"\nbanned_peer_db = \"{banned}\"\n"
+    )
 }
 
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
@@ -532,10 +561,12 @@ impl LocalStack {
             eight_seat,
             keep_running,
             bootnodes: Vec::with_capacity(seats),
+            storage_door: String::new(),
             validators: (0..seats).map(|_| None).collect(),
             services: Vec::new(),
         };
         stack.assemble_ceremony(root)?;
+        stack.storage_door = stack.storage_door_identity(root)?;
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
         }
@@ -842,18 +873,15 @@ impl LocalStack {
             .first()
             .cloned()
             .ok_or_else(|| format!("validator{seat} has no bootnode"))?;
-        let quoted = peers
-            .iter()
-            .map(|b| format!("\"{b}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
         let toml_path = seat_dir.join("node.toml");
         let toml_body = format!(
-            "[p2p]\nbootnodes = [{quoted}]\nunconditional_peers = [{quoted}]\n\
-             vote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n\n\
-             [custody]\nenabled = true\n",
-            seat_dir.join("vote-history.json").display(),
-            seat_dir.join("banned-peers.json").display()
+            "{}\n[custody]\nenabled = true\n",
+            seat_p2p(
+                &peers,
+                &self.storage_door,
+                &seat_dir.join("vote-history.json").display().to_string(),
+                &seat_dir.join("banned-peers.json").display().to_string(),
+            )
         );
         fs::write(&toml_path, toml_body)
             .map_err(|e| format!("cannot write {}: {e}", toml_path.display()))?;
@@ -984,6 +1012,29 @@ impl LocalStack {
                 ))
             }
         }
+    }
+
+    /// Make (or read) the RPC node's P2P identity and return its peer id.
+    fn storage_door_identity(&self, root: &Path) -> Result<String, String> {
+        let rpc_dir = self.work_dir.join("rpc");
+        fs::create_dir_all(&rpc_dir)
+            .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
+        let out = self.run_bin(
+            root,
+            "bud",
+            &[
+                "node",
+                "identity",
+                "--identity-file",
+                &rpc_dir.join("node-id.key").to_string_lossy(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &(LOCAL_P2P_BASE + 9).to_string(),
+            ],
+        )?;
+        line_value(&out, "peer id: ")
+            .ok_or_else(|| "node identity printed no peer id for the RPC node".into())
     }
 
     fn spawn_rpc_node(&mut self, root: &Path) -> Result<(), String> {
@@ -2913,6 +2964,25 @@ mod tests {
         );
         assert!(lines.contains(&"vote_history_db = \"v.json\""));
         assert!(lines.contains(&"banned_peer_db = \"b.json\""));
+    }
+
+    #[test]
+    fn a_seat_admits_the_storage_door_past_the_loopback_bound() {
+        let peers: Vec<String> = (2..=8).map(|i| format!("b{i}")).collect();
+        let table = seat_p2p(&peers, "door", "v.json", "b.json");
+        let lines: Vec<&str> = table.lines().collect();
+        let listed = peers
+            .iter()
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(lines.contains(&format!("bootnodes = [{listed}]").as_str()));
+        assert!(
+            lines.contains(&format!("unconditional_peers = [{listed}, \"door\"]").as_str()),
+            "a seat whose bucket is full of seats refuses the RPC node"
+        );
+        let without = seat_p2p(&peers, "", "v.json", "b.json");
+        assert!(without.contains(&format!("unconditional_peers = [{listed}]")));
     }
 
     #[test]
