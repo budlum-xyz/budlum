@@ -478,6 +478,20 @@ pub(super) fn scenario_repair(
             .find(|r| text(r, "replaces") == Some(lost.as_str()))
             .and_then(|r| text(r, "validator").map(str::to_string))
     });
+    // The seat stays stopped until the renewal settles: a holder that
+    // returns first reclaims its share, and the reclaim drops every renewal
+    // of it not yet acknowledged.
+    let settled = renewed.as_ref().map(|fresh| {
+        wait_long(|| {
+            let p = placement(&uploads.public, None)?;
+            let settled = rows(&p, "renewals").is_empty()
+                && number(&p, "repairs_due") == Some(0)
+                && rows(&p, "holders")
+                    .iter()
+                    .any(|h| text(h, "validator") == Some(fresh.as_str()));
+            settled.then_some(())
+        })
+    });
     let restart = match backend {
         Backend::Local { root, stack } => stack
             .spawn_validator(root, seat)
@@ -485,17 +499,10 @@ pub(super) fn scenario_repair(
         Backend::Compose { .. } => Ok(()),
     };
     let fresh = renewed.ok_or_else(|| format!("the share of {lost} was never renewed"))?;
+    settled
+        .flatten()
+        .ok_or_else(|| format!("the renewal to {fresh} was not rebuilt and acknowledged"))?;
     restart?;
-    wait_long(|| {
-        let p = placement(&uploads.public, None)?;
-        let settled = rows(&p, "renewals").is_empty()
-            && number(&p, "repairs_due") == Some(0)
-            && rows(&p, "holders")
-                .iter()
-                .any(|h| text(h, "validator") == Some(fresh.as_str()));
-        settled.then_some(())
-    })
-    .ok_or_else(|| format!("the renewal to {fresh} was not rebuilt and acknowledged"))?;
     read_back(
         backend,
         &wallets.alice_file,
