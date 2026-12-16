@@ -17,15 +17,14 @@
 //!   commitment.
 //!
 //! Segment digests are not written in the object: they are computed from it.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use super::limits::Profile;
 use crate::core::hash::hash_fields_bytes;
 
 /// The segment digest tag.
-pub const SEGMENT_TAG: &[u8] = b"BDLM_BUD_SEGMENT_V1";
+const SEGMENT_TAG: &[u8] = b"BDLM_BUD_SEGMENT_V1";
 /// The object commitment tag.
-pub const OBJECT_TAG: &[u8] = b"BDLM_BUD_OBJECT_V1";
+const OBJECT_TAG: &[u8] = b"BDLM_BUD_OBJECT_V1";
 
 /// The 32-byte object commitment.
 pub type ObjectCommitment = [u8; 32];
@@ -93,8 +92,8 @@ impl Segmentation {
     }
 
     /// Byte range `offset..offset + len` of segment `index` in the object.
-    /// Convenience: exposed for `.bof1` text rendering and optical frame slicing.
     #[must_use]
+    #[cfg(test)]
     pub const fn byte_range(&self, index: u64) -> Option<std::ops::Range<u64>> {
         let Some(start) = self.offset(index) else {
             return None;
@@ -114,6 +113,50 @@ impl Segmentation {
         };
         let k = len.div_ceil(self.symbol_size);
         Some(if k == 0 { 1 } else { k })
+    }
+
+    /// The number of segments that carry the most source symbols: every
+    /// segment but the last, and the last too when it is full. A layout has
+    /// at most two distinct `k` values, so any per-segment sum is a closed
+    /// form over this count and [`Self::last_source_symbols`].
+    #[must_use]
+    pub const fn full_segments(&self) -> u64 {
+        let count = self.count();
+        if self.object_len != 0 && self.object_len.is_multiple_of(self.segment_bytes) {
+            count
+        } else {
+            count - 1
+        }
+    }
+
+    /// Source symbols of a full segment (`k_max`).
+    #[must_use]
+    pub const fn max_source_symbols_per_segment(&self) -> u64 {
+        let k = self.segment_bytes / self.symbol_size;
+        if k == 0 {
+            1
+        } else {
+            k
+        }
+    }
+
+    /// Source symbols of the last segment.
+    #[must_use]
+    pub const fn last_source_symbols(&self) -> u64 {
+        match self.source_symbols(self.count() - 1) {
+            Some(k) => k,
+            None => 1,
+        }
+    }
+
+    /// The largest `k` of any segment, without walking the segments.
+    #[must_use]
+    pub const fn widest_source_symbols(&self) -> u64 {
+        if self.count() > 1 {
+            self.max_source_symbols_per_segment()
+        } else {
+            self.last_source_symbols()
+        }
     }
 
     /// Total source symbols of the object (the frame count of the logical
@@ -172,7 +215,8 @@ pub fn commit_object(object: &[u8], profile: &Profile) -> Option<ObjectCommitmen
 
 /// Refusal reasons for [`SegmentStreamCommitter`].
 ///
-/// WIRING: streaming multi-GiB object ingestion path.
+///
+/// Convenience: the error of `SegmentStreamCommitter`, which `src/bud/stream.rs` drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCommitError {
     /// More bytes were pushed than declared in `expected_len`.
@@ -195,7 +239,6 @@ pub enum StreamCommitError {
 /// buffer in memory (`<= profile.segment_bytes()`, well below the two-segment
 /// ceiling).
 ///
-/// WIRING: streaming multi-GiB object ingestion path.
 #[derive(Debug, Clone)]
 pub struct SegmentStreamCommitter {
     layout: Segmentation,
@@ -210,7 +253,6 @@ pub struct SegmentStreamCommitter {
 impl SegmentStreamCommitter {
     /// Create a streaming committer for an object of `expected_len` bytes.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
     pub fn new(expected_len: u64, profile: &Profile) -> Option<Self> {
         let layout = Segmentation::new(expected_len, profile)?;
@@ -235,7 +277,6 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::LengthExceeded`] if `chunk` pushes total
     /// bytes past the declared `expected_len`.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), StreamCommitError> {
         let attempted = self.received.saturating_add(chunk.len() as u64);
         if attempted > self.layout.object_len() {
@@ -268,9 +309,9 @@ impl SegmentStreamCommitter {
 
     /// Peak bytes held in the segment buffer across the lifetime of this stream.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     #[must_use]
-    pub const fn peak_buffered_bytes(&self) -> usize {
+    #[cfg(test)]
+    const fn peak_buffered_bytes(&self) -> usize {
         self.peak_buffered
     }
 
@@ -282,7 +323,6 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::IncompleteObject`] if fewer than
     /// `expected_len` bytes were pushed.
     ///
-    /// WIRING: streaming multi-GiB object ingestion path.
     pub fn finish(mut self) -> Result<ObjectCommitment, StreamCommitError> {
         if self.received != self.layout.object_len() {
             return Err(StreamCommitError::IncompleteObject {
@@ -385,7 +425,7 @@ mod tests {
             (1024 * 1024) + 1,
             64 * (1024 * 1024) + 1,
             4 * super::super::limits::GIB + 1,
-            crate::bud::limits::BudLimits::default().max_content_bytes,
+            crate::bud::limits::BudLimits::default().max_object_bytes,
         ] {
             let layout = Segmentation::new(len, &p0).unwrap();
             let last = layout.count() - 1;
@@ -429,7 +469,7 @@ mod tests {
     #[ignore = "nightly T4: streams a 16 GiB object under bounded segment buffer"]
     fn bud_sixteen_gib_object() {
         let p0 = Profile::P0;
-        let target_len = crate::bud::limits::BudLimits::default().max_content_bytes;
+        let target_len = crate::bud::limits::BudLimits::default().max_object_bytes;
         assert_eq!(target_len, 16 * super::super::limits::GIB);
         let two_segments = 2 * usize::try_from(p0.segment_bytes()).unwrap();
         let chunk = vec![0xA3u8; 4 * 1024 * 1024];

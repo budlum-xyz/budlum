@@ -2225,6 +2225,303 @@
       "x-listener": "operator"
     },
     {
+      "description": "Operator-only: open a party session of this validator with the\nvalidators `with` (hex addresses); `kind` is `message` (default) or\n`call`. The other parties take the session and its secret as soon as\nthey answer.",
+      "name": "bud_partyOpen",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "with",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "name": "kind",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: open a party session of this validator with the validators `with` (hex addresses); `kind` is `message` (default) or `call`.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: send `content_hex` in a party session, cut into\nsealed live links. With `more` true the message goes on in the next\nsend.",
+      "name": "bud_partySend",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "content_hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "more",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: send `content_hex` in a party session, cut into sealed live links.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: the next message of a party session this node has not\nread, opened, or null.",
+      "name": "bud_partyNext",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: the next message of a party session this node has not read, opened, or null.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: where a party session stands: every party's head, what\nis still to be delivered and what was refused.",
+      "name": "bud_partyStatus",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: where a party session stands: every party's head, what is still to be delivered and what was refused.",
+      "x-effect": "read",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: close a party session with every other party, comparing\nheads.",
+      "name": "bud_partyClose",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: close a party session with every other party, comparing heads.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: every party session this node keeps.",
+      "name": "bud_partyList",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: every party session this node keeps.",
+      "x-effect": "read",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: remove this node's copy of a party session; the other\nparties keep theirs.",
+      "name": "bud_partyDelete",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: remove this node's copy of a party session; the other parties keep theirs.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: every message of a party session, opened, for the\nuser to keep; with `sealed` true, the session's archive instead,\nevery link byte for byte, as hex.",
+      "name": "bud_partyExport",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "sealed",
+          "required": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: every message of a party session, opened, for the user to keep; with `sealed` true, the session's archive instead, every link byte for byte, as hex.",
+      "x-effect": "read",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: fetch back from the other parties every link of a party\nsession this node lost.",
+      "name": "bud_partyRefill",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: fetch back from the other parties every link of a party session this node lost.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: check a party archive read back from the network\n(`archive_hex`): it names the session, its links make the heads this\nnode keeps, and every link opens under the session's keys.",
+      "name": "bud_partyCheckArchive",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "archive_hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: check a party archive read back from the network (`archive_hex`): it names the session, its links make the heads this node keeps, and every link opens under the session's keys.",
+      "x-effect": "read",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: push one call segment (`segment_hex`) as the next link\nof a call session.",
+      "name": "bud_partyCallPush",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "segment_hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: push one call segment (`segment_hex`) as the next link of a call session.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: the next call segments this node has not played, up to\n`max` of them, oldest first; when more are waiting than `max`, the\noldest are coalesced into the first.",
+      "name": "bud_partyCallNext",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "max",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: the next call segments this node has not played, up to `max` of them, oldest first; when more are waiting than `max`, the oldest are coalesced into the first.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
       "description": "Resolve a human-readable name to an address.",
       "name": "bud_bnsResolve",
       "paramStructure": "by-position",
@@ -2430,6 +2727,27 @@
         "schema": {}
       },
       "summary": "The same proof as `bud_bnsGetProof`, under the short name: the record, the proof path, the state root and the block height, or a proof that the name is absent.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "A site's verifiable bundle: the name's state proof at the tip, the\ncontent its leaf binds (the site manifest object), that object's\nrecord, the isolation policy the name's `app.policy` record binds and\nthe bundle digest. A client checks it against the BNS root of the\nheader at `height` it trusts.",
+      "name": "bud_bnsGetAppBundle",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "A site's verifiable bundle: the name's state proof at the tip, the content its leaf binds (the site manifest object), that object's record, the isolation policy the name's `app.policy` record binds and the bundle digest.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -4601,7 +4919,7 @@
       "x-listener": "public"
     },
     {
-      "description": "B.U.D. object record and status by `object` (commitment hex).",
+      "description": "B.U.D. object record and status by `object` (commitment hex); a\nmap's `bases`, `parts` and `depth` and a part's `part_of`.",
       "name": "bud_storageGetObject",
       "paramStructure": "by-position",
       "params": [
@@ -4715,7 +5033,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The canonical plan for `object_len` bytes over `lifetime_days` (or\n`lifetime_epochs`): layout, fault base, placement epoch and fee; with\n`delta_object_len`, the derivative quote beside it.",
+      "description": "The canonical plan for `object_len` bytes over exactly one of\n`lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to\nwhole epochs): layout, fault base, placement epoch, fee, the chain's\nobject ceiling, lifetime floor and epoch length; with\n`delta_object_len`, the derivative quote beside it; with\n`content_len` longer than one object (and `sealed`), the composite:\nits parts, levels of maps and whole fee; with `map_bases` and\n`owner`, a map's storage, base extension and reference share apart.",
       "name": "bud_storagePlan",
       "paramStructure": "by-position",
       "params": [
@@ -4729,7 +5047,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The canonical plan for `object_len` bytes over `lifetime_days` (or `lifetime_epochs`): layout, fault base, placement epoch and fee; with `delta_object_len`, the derivative quote beside it.",
+      "summary": "The canonical plan for `object_len` bytes over exactly one of `lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to whole epochs): layout, fault base, placement epoch, fee, the chain's object ceiling, lifetime floor and epoch length; with `delta_object_len`, the derivative quote beside it; with `content_len` longer than one object (and `sealed`), the composite: its parts, levels of maps and whole fee; with `map_bases` and `owner`, a map's storage, base extension and reference share apart.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -4924,6 +5242,25 @@
       "x-listener": "public"
     },
     {
+      "description": "Party records: `{\"record\"}` answers that record, `{\"address\"}` every\nrecord the address is a party to, each with its parties, heads,\nconfirmations, epochs and bound NFTs.",
+      "name": "bud_storageGetPartyRecords",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Party records: `{\"record\"}` answers that record, `{\"address\"}` every record the address is a party to, each with its parties, heads, confirmations, epochs and bound NFTs.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The grant row of `grant_tag` and its status (`active`, `expired`,\n`revoked`) at the live epoch, or null.",
       "name": "bud_storageGetGrant",
       "paramStructure": "by-position",
@@ -4959,6 +5296,82 @@
       },
       "summary": "Deliver a holder's share: `{\"holder\", \"object\", \"segment\", \"items\"}` with 1..=64 symbols, each with its custody proof.",
       "x-effect": "local-admin",
+      "x-listener": "public"
+    },
+    {
+      "description": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with\n`lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an\nobject sealed on the client. Answers the session id and the gateway's\nlimit: at most `max_upload_bytes`, never a composite (longer content\nis coded on the client). Refused while the delivery queue is full.",
+      "name": "bud_storageUploadOpen",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with `lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an object sealed on the client.",
+      "x-effect": "local-admin",
+      "x-listener": "public"
+    },
+    {
+      "description": "Append `{\"session_id\", \"chunk_hex\"}` to an open upload session.",
+      "name": "bud_storageUploadAppend",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Append `{\"session_id\", \"chunk_hex\"}` to an open upload session.",
+      "x-effect": "local-admin",
+      "x-listener": "public"
+    },
+    {
+      "description": "Finish `{\"session_id\"}`: the object is coded and its record answered\nfor the owner to sign in a `RegisterObject` naming this gateway. Its\nshares are queued (`delivery: pending`) and pushed to their holders\nonce the registration is on chain and the placement drawn.",
+      "name": "bud_storageUploadFinish",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Finish `{\"session_id\"}`: the object is coded and its record answered for the owner to sign in a `RegisterObject` naming this gateway.",
+      "x-effect": "local-admin",
+      "x-listener": "public"
+    },
+    {
+      "description": "Where a gateway upload's delivery stands: `{\"object\"}` answers its\nstage and the shares and symbols delivered.",
+      "name": "bud_storageUploadStatus",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Where a gateway upload's delivery stands: `{\"object\"}` answers its stage and the shares and symbols delivered.",
+      "x-effect": "read",
       "x-listener": "public"
     },
     {

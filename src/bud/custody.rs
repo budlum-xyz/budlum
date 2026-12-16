@@ -20,26 +20,25 @@
 //!
 //! The Merkle trees here hash an odd node up unchanged and bind the leaf count
 //! into the root, the same rule as the object commitment.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::hash::hash_fields_bytes;
 
 /// Sub-block size in bytes.
 pub const SUB_BLOCK: usize = 64;
 /// Symbol leaf tag.
-pub const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
+const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
 /// Symbol root tag.
-pub const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
+const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
 /// Segments tree tag.
-pub const SEGMENTS_TAG: &[u8] = b"BDLM_BUD_SEGMENTS_V1";
+const SEGMENTS_TAG: &[u8] = b"BDLM_BUD_SEGMENTS_V1";
 /// Audit draw tag.
-pub const AUDIT_TAG: &[u8] = b"BDLM_BUD_AUDIT_V1";
+const AUDIT_TAG: &[u8] = b"BDLM_BUD_AUDIT_V1";
 
 /// Parts per million.
 pub const PPM: u32 = 1_000_000;
 
 /// The longest Merkle path a proof may carry (2^32 leaves).
-pub const MAX_PATH: usize = 32;
+const MAX_PATH: usize = 32;
 
 fn leaf_hash(tag: &[u8], index: u64, bytes: &[u8]) -> [u8; 32] {
     hash_fields_bytes(&[tag, &[0x00], &index.to_le_bytes(), bytes])
@@ -291,7 +290,36 @@ impl CustodyProof {
     }
 }
 
-/// Convenience: build a Merkle inclusion path from a symbol leaf at `position`
+/// The proof of sub-block `sub_block` of a symbol a holder stores, from the
+/// symbol bytes and the proof it was delivered with (the sub-block 0 proof
+/// carrying the symbol's root path and segment path). The sub-block path is
+/// recomputed from the symbol; the paths above the symbol leaf are the
+/// stored ones, so no leaf of the segment space is needed. `None` when the
+/// stored proof is not this symbol's or the sub-block is past its end.
+#[must_use]
+pub fn prove_stored(symbol: &[u8], stored: &CustodyProof, sub_block: u64) -> Option<CustodyProof> {
+    let blocks = sub_blocks(symbol);
+    let stored_at = usize::try_from(stored.sub_block).ok()?;
+    if blocks.get(stored_at)? != &stored.bytes {
+        return None;
+    }
+    let at = usize::try_from(sub_block).ok()?;
+    let bytes = *blocks.get(at)?;
+    let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(at));
+    Some(CustodyProof {
+        segment: stored.segment,
+        esi: stored.esi,
+        position: stored.position,
+        sub_block,
+        bytes,
+        symbol_path,
+        root_path: stored.root_path.clone(),
+        segment_root: stored.segment_root,
+        segment_path: stored.segment_path.clone(),
+    })
+}
+
+/// Build a Merkle inclusion path from a symbol leaf at `position`
 /// up to the segment root (`SYMBOLS_TAG`) over `placed`.
 #[must_use]
 pub fn prove_symbol_root_path(
@@ -410,7 +438,7 @@ impl CustodyProof {
     /// # Errors
     ///
     /// [`ProofError::BadPath`] when it does not hash to the root.
-    pub fn verify_symbol(&self, ctx: &ProofContext) -> Result<(), ProofError> {
+    fn verify_symbol(&self, ctx: &ProofContext) -> Result<(), ProofError> {
         let leaf = leaf_hash(SYMBOL_TAG, self.sub_block, &self.bytes);
         let symbol = fold(
             SYMBOL_TAG,
@@ -473,6 +501,8 @@ fn draw_u64(fields: &[&[u8]]) -> u64 {
 /// The draws of one (object, holder) audit this epoch, if the holder is
 /// drawn: which segment to try first, which symbol of the share and which
 /// sub-block.
+///
+/// Convenience: the answer of `holder_draw`, which `src/bud/registry.rs` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HolderDraw {
     /// Picks the segment: `segment_pick % segments` is tried first.
@@ -519,10 +549,10 @@ pub fn holder_draw(
 }
 
 /// How many symbols a reclaim must prove, spread over the holder's shares.
-pub const RECLAIM_CHALLENGES: usize = 16;
+const RECLAIM_CHALLENGES: usize = 16;
 
 /// The challenges a holder answers to take a lost share back: for each of
-/// [`RECLAIM_CHALLENGES`] draws, one share (by index into `shares`), one
+/// `RECLAIM_CHALLENGES` draws, one share (by index into `shares`), one
 /// symbol of it and one sub-block. The seed is the epoch seed, so the holder
 /// cannot know them before the epoch opens, and answering them all needs the
 /// whole share at hand.
@@ -615,6 +645,37 @@ mod tests {
                 assert_eq!(proof.verify(&audit, &ctx), Ok(()), "pos {pos} sb {sb}");
             }
         }
+    }
+
+    #[test]
+    fn a_stored_symbol_answers_an_audit_of_any_sub_block() {
+        // The holder keeps each symbol with its delivered sub-block 0 proof
+        // and nothing else of the segment space.
+        let (syms, leaves, ctx) = setup(9, 2911);
+        for (pos, (_, symbol)) in syms.iter().enumerate() {
+            let stored = prove(2, &leaves, pos, symbol, 0).unwrap();
+            for sb in 0..ctx.sub_blocks {
+                let audit = Audit {
+                    segment: 2,
+                    position: pos as u64,
+                    sub_block: sb,
+                };
+                let proof = prove_stored(symbol, &stored, sb).unwrap();
+                assert_eq!(proof.verify(&audit, &ctx), Ok(()), "pos {pos} sb {sb}");
+            }
+            assert!(prove_stored(symbol, &stored, ctx.sub_blocks).is_none());
+        }
+        // A stored proof of another symbol is refused, not misapplied.
+        let stored = prove(2, &leaves, 0, &syms[0].1, 0).unwrap();
+        assert!(prove_stored(&syms[1].1, &stored, 3).is_none());
+        // A segment path carried with the stored proof is carried over.
+        let with_path = stored.with_segment_path(vec![Some([7; 32])]);
+        assert_eq!(
+            prove_stored(&syms[0].1, &with_path, 5)
+                .unwrap()
+                .segment_path,
+            vec![Some([7; 32])]
+        );
     }
 
     #[test]

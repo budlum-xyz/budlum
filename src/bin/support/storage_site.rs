@@ -1,0 +1,971 @@
+//! `bud bns publish-site`: a static site as public objects and a manifest.
+//!
+//! Every file of the site is its own public object, coded and delivered
+//! through the same streaming path as `bud storage put --public`. A
+//! [`SiteManifest`] maps each route to the file's reference; it is a public
+//! object too, and `BnsSetContent` points the name at it. The gateway reads
+//! the name's proof, then the manifest, then the route's object, and checks
+//! each body against the content id the manifest names.
+//!
+//! The name moves only after every object of the new site is registered
+//! and every holder of every segment has its share: a name never points at
+//! a manifest whose files are not held yet. A file already live under this
+//! wallet with confirmed custody is not uploaded again, and every object the
+//! site stands on is brought to the same end, so no file of a live site
+//! lapses before its manifest. `--prune` deletes the objects the previous
+//! manifest named and the new one does not.
+
+use super::composite_put;
+use super::{
+    check_lifetime, code, json, rpc_call, unix_now, Lifetime, ObjectKey, ObjectRecord, Session,
+    TempFile, TransactionType, Value,
+};
+use budlum_core::bud::content_ref::ContentRef;
+use budlum_core::bud::stream::{FileSource, Reopen};
+use budlum_core::bud::tx::BudTx;
+use budlum_core::bud::wallet_data::EntryVisibility;
+use budlum_core::web_gateway::manifest::{Route, SiteManifest, MAX_MANIFEST_ROUTES};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The route a site directory's entry page answers at.
+const INDEX_ROUTE: &str = "/index.html";
+
+/// One file of a site, as the walker found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiteFile {
+    /// The request path, with its leading slash.
+    pub(super) route: String,
+    /// The type the gateway serves it with.
+    pub(super) mime: &'static str,
+    /// Where the bytes are on this machine.
+    pub(super) path: PathBuf,
+}
+
+/// The type a site file is served with, from its extension: only the types
+/// the gateway's manifest admits, so a publish never builds a manifest the
+/// gateway refuses to serve.
+fn mime_of(path: &Path) -> Result<&'static str, String> {
+    let ext = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    Ok(match ext.as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("txt" | "md") => "text/plain",
+        Some("js" | "mjs") => "application/javascript",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        _ => {
+            return Err(format!(
+                "{} has a type the gateway does not serve (html, css, txt, js, json, png, \
+                 jpeg, webp, svg, woff2)",
+                path.display()
+            ))
+        }
+    })
+}
+
+/// The files of a site: a directory with an `index.html`, or one file,
+/// which is then the site's index. Routes are sorted; symbolic links are
+/// refused, so a site cannot publish a file outside its directory.
+fn walk(root: &Path) -> Result<(String, Vec<SiteFile>), String> {
+    let meta = std::fs::symlink_metadata(root)
+        .map_err(|e| format!("cannot stat {}: {e}", root.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing a symbolic link: {}", root.display()));
+    }
+    if meta.is_file() {
+        let name = root
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or("the file name is not UTF-8")?;
+        let route = format!("/{name}");
+        let file = SiteFile {
+            route: route.clone(),
+            mime: mime_of(root)?,
+            path: root.to_path_buf(),
+        };
+        return Ok((route, vec![file]));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "{} is neither a file nor a directory",
+            root.display()
+        ));
+    }
+    let mut files = BTreeMap::new();
+    walk_dir(root, root, &mut files)?;
+    if !files.contains_key(INDEX_ROUTE) {
+        return Err("a site directory needs an `index.html`".into());
+    }
+    Ok((INDEX_ROUTE.to_owned(), files.into_values().collect()))
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, SiteFile>) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_symlink() {
+            return Err(format!("refusing a symbolic link: {}", path.display()));
+        }
+        if kind.is_dir() {
+            walk_dir(root, &path, out)?;
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let mut route = String::new();
+        for part in rel.components() {
+            let part = part
+                .as_os_str()
+                .to_str()
+                .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))?;
+            route.push('/');
+            route.push_str(part);
+        }
+        if out.len() >= MAX_MANIFEST_ROUTES {
+            return Err(format!("a site holds at most {MAX_MANIFEST_ROUTES} files"));
+        }
+        let mime = mime_of(&path)?;
+        out.insert(route.clone(), SiteFile { route, mime, path });
+    }
+    Ok(())
+}
+
+/// What the chain holds of an object a site names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Held {
+    /// Not live: it is registered and delivered.
+    Absent,
+    /// Live under this wallet. Unconfirmed custody is delivered again.
+    Own { confirmed: bool },
+    /// Live under another wallet: the site reads it, and does not stand on it.
+    Other,
+}
+
+/// What a name holds before the publish.
+#[derive(Debug, Clone, Default)]
+struct NameState {
+    /// The reference the name points at.
+    pub(super) content: Option<ContentRef>,
+    /// That reference read as a site manifest, when it is one.
+    pub(super) manifest: Option<SiteManifest>,
+}
+
+/// The chain and the network, as a publish uses them.
+trait SiteBackend {
+    /// The longest object the chain admits in one piece.
+    fn max_object_bytes(&mut self) -> Result<u64, String>;
+    /// The length of the file at `path`.
+    fn file_len(&mut self, path: &Path) -> Result<u64, String>;
+    /// Code the file at `path` as a public object and answer its reference.
+    fn content_of(&mut self, path: &Path) -> Result<ContentRef, String>;
+    /// Whether the object is live, and whose.
+    fn held(&mut self, content: &ContentRef) -> Result<Held, String>;
+    /// Register every coded file of `paths` and wait for their blocks.
+    fn register(&mut self, paths: &[&Path]) -> Result<(), String>;
+    /// Hand every holder of every segment of the file's object its share.
+    fn deliver(&mut self, path: &Path) -> Result<(), String>;
+    /// Bring every object of `objects` to the same end as the newest.
+    fn align(&mut self, objects: &[ObjectKey]) -> Result<(), String>;
+    /// What `name` points at now. Refuses a name this wallet does not own.
+    fn name_state(&mut self, name: &str) -> Result<NameState, String>;
+    /// Point `name` at `manifest` and wait for the block.
+    fn bind(&mut self, name: &str, manifest: &ContentRef) -> Result<(), String>;
+    /// Delete an object this wallet owns.
+    fn delete(&mut self, object: &ObjectKey) -> Result<(), String>;
+}
+
+/// What a publish did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Published {
+    /// The manifest the name now points at.
+    pub(super) manifest: ContentRef,
+    /// The routes whose objects were registered by this publish.
+    pub(super) uploaded: Vec<String>,
+    /// The routes whose objects were already live under this wallet.
+    pub(super) kept: Vec<String>,
+    /// The objects deleted by `--prune`.
+    pub(super) pruned: Vec<ObjectKey>,
+}
+
+/// Publish `files` as `name`'s site, its manifest written to `manifest_path`.
+///
+/// # Errors
+///
+/// A bad name, a file the gateway cannot serve in one object, a manifest
+/// the gateway would refuse, or any refusal of the chain or a holder. The
+/// name is not moved unless every object was registered and delivered.
+fn publish<B: SiteBackend>(
+    b: &mut B,
+    name: &str,
+    index: &str,
+    files: &[SiteFile],
+    csp: Option<String>,
+    prune: bool,
+    manifest_path: &Path,
+) -> Result<Published, String> {
+    if !budlum_core::bns::BnsRegistry::is_valid_name(name) {
+        return Err(format!("`{name}` is not a <label>.bud name"));
+    }
+    let before = b.name_state(name)?;
+    let max = b.max_object_bytes()?;
+    let mut routes = BTreeMap::new();
+    let mut by_route = BTreeMap::new();
+    for file in files {
+        let len = b.file_len(&file.path)?;
+        if len == 0 {
+            return Err(format!("{} is empty", file.path.display()));
+        }
+        // A file longer than one object is a map of parts, and the gateway
+        // serves a site route from one object.
+        if len > max {
+            return Err(format!(
+                "{} is {len} bytes; a site file is at most {max} bytes",
+                file.path.display()
+            ));
+        }
+        let content = b.content_of(&file.path)?;
+        routes.insert(
+            file.route.clone(),
+            Route {
+                content,
+                mime: file.mime.to_owned(),
+            },
+        );
+        by_route.insert(file.route.clone(), (file.path.clone(), content));
+    }
+    let manifest = SiteManifest {
+        index: index.to_owned(),
+        routes,
+        csp,
+    };
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    // The manifest the gateway would read back, checked before anything is
+    // paid for.
+    SiteManifest::from_json_bytes(&bytes)?;
+    manifest
+        .resolve("/")
+        .map_err(|e| format!("the manifest does not serve its index: {e:?}"))?;
+    std::fs::write(manifest_path, &bytes)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest_ref = b.content_of(manifest_path)?;
+
+    // Each object once, whatever number of routes name it.
+    let mut objects: BTreeMap<ObjectKey, (PathBuf, ContentRef, Vec<String>)> = BTreeMap::new();
+    for (route, (path, content)) in &by_route {
+        objects
+            .entry(content.object_commitment)
+            .or_insert_with(|| (path.clone(), *content, Vec::new()))
+            .2
+            .push(route.clone());
+    }
+    objects
+        .entry(manifest_ref.object_commitment)
+        .or_insert_with(|| (manifest_path.to_path_buf(), manifest_ref, Vec::new()));
+
+    let mut register = Vec::new();
+    let mut deliver = Vec::new();
+    let mut own = Vec::new();
+    let mut uploaded = Vec::new();
+    let mut kept = Vec::new();
+    for (object, (path, content, named_by)) in &objects {
+        match b.held(content)? {
+            Held::Absent => {
+                register.push(path.as_path());
+                deliver.push(path.as_path());
+                own.push(*object);
+                uploaded.extend(named_by.iter().cloned());
+            }
+            Held::Own { confirmed } => {
+                if !confirmed {
+                    deliver.push(path.as_path());
+                }
+                own.push(*object);
+                kept.extend(named_by.iter().cloned());
+            }
+            Held::Other => {
+                eprintln!(
+                    "note: {} is held by another wallet; the site reads it and does not \
+                     stand on it",
+                    named_by.join(", ")
+                );
+                kept.extend(named_by.iter().cloned());
+            }
+        }
+    }
+    b.register(&register)?;
+    for path in &deliver {
+        b.deliver(path)?;
+    }
+    b.align(&own)?;
+    if before.content != Some(manifest_ref) {
+        b.bind(name, &manifest_ref)?;
+    }
+
+    let mut pruned = Vec::new();
+    if prune {
+        let mut old = BTreeSet::new();
+        if let Some(prev) = before.content {
+            old.insert(prev.object_commitment);
+        }
+        if let Some(prev) = &before.manifest {
+            old.extend(prev.routes.values().map(|r| r.content.object_commitment));
+        }
+        for object in old {
+            if objects.contains_key(&object) {
+                continue;
+            }
+            let content = before
+                .manifest
+                .as_ref()
+                .and_then(|m| {
+                    m.routes
+                        .values()
+                        .find(|r| r.content.object_commitment == object)
+                })
+                .map(|r| r.content)
+                .or(before.content.filter(|c| c.object_commitment == object));
+            // Only what this wallet owns is deleted.
+            let mine = match content {
+                Some(c) => matches!(b.held(&c)?, Held::Own { .. }),
+                None => false,
+            };
+            if mine {
+                b.delete(&object)?;
+                pruned.push(object);
+            }
+        }
+    }
+    Ok(Published {
+        manifest: manifest_ref,
+        uploaded,
+        kept,
+        pruned,
+    })
+}
+
+/// The objects a site's manifest stands on, the manifest first.
+fn site_objects(manifest_ref: &ContentRef, manifest: &SiteManifest) -> Vec<ObjectKey> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for object in std::iter::once(manifest_ref.object_commitment).chain(
+        manifest
+            .routes
+            .values()
+            .map(|r| r.content.object_commitment),
+    ) {
+        if seen.insert(object) {
+            out.push(object);
+        }
+    }
+    out
+}
+
+/// A publish run against the node: the wallet session and the lifetime it
+/// pays for.
+struct SessionSite<'a> {
+    s: &'a mut Session,
+    lifetime: Lifetime,
+    coded: BTreeMap<PathBuf, (ObjectRecord, Vec<[u8; 32]>)>,
+}
+
+impl<'a> SessionSite<'a> {
+    pub(super) fn new(s: &'a mut Session, lifetime: Lifetime) -> Self {
+        Self {
+            s,
+            lifetime,
+            coded: BTreeMap::new(),
+        }
+    }
+
+    fn coded(&self, path: &Path) -> Result<&(ObjectRecord, Vec<[u8; 32]>), String> {
+        self.coded
+            .get(path)
+            .ok_or_else(|| format!("{} was not coded", path.display()))
+    }
+
+    fn expiry(&self, object: &ObjectKey) -> Result<Option<u64>, String> {
+        let answer = self.s.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(object) }),
+        )?;
+        Ok(answer.get("expires_at_epoch").and_then(Value::as_u64))
+    }
+}
+
+impl SiteBackend for SessionSite<'_> {
+    fn max_object_bytes(&mut self) -> Result<u64, String> {
+        Ok(self.s.limits()?.max_object_bytes)
+    }
+
+    fn file_len(&mut self, path: &Path) -> Result<u64, String> {
+        Ok(std::fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len())
+    }
+
+    fn content_of(&mut self, path: &Path) -> Result<ContentRef, String> {
+        let source =
+            FileSource::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let plan = self.s.plan(source.content_len(), self.lifetime)?;
+        let stream = code(
+            self.s,
+            &source,
+            EntryVisibility::Public,
+            (0, 0),
+            plan.symbols_per_segment,
+        )?;
+        let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        let content = ContentRef::new(record.content_id, record.commitment, None)
+            .map_err(|e| format!("{}: {e:?}", path.display()))?;
+        self.coded.insert(path.to_path_buf(), (record, roots));
+        Ok(content)
+    }
+
+    fn held(&mut self, content: &ContentRef) -> Result<Held, String> {
+        let answer = self.s.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(content.object_commitment) }),
+        )?;
+        if answer.get("status").and_then(Value::as_str) != Some("live") {
+            return Ok(Held::Absent);
+        }
+        let owner = answer.get("owner").and_then(Value::as_str);
+        if owner != Some(self.s.address_hex().as_str()) {
+            return Ok(Held::Other);
+        }
+        Ok(Held::Own {
+            confirmed: answer
+                .get("custody_confirmed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    fn register(&mut self, paths: &[&Path]) -> Result<(), String> {
+        let mut txs = Vec::new();
+        let mut total: u64 = 0;
+        for path in paths {
+            let (record, _) = self.coded(path)?.clone();
+            let plan = self.s.plan(record.object_len, self.lifetime)?;
+            check_lifetime(&plan)?;
+            if !plan.registrable {
+                return Err(format!(
+                    "the network holds {} Full custodians of the {} a registration needs",
+                    plan.full_holders, plan.needed_holders
+                ));
+            }
+            total = total.saturating_add(plan.fee_atoms);
+            txs.push(BudTx::RegisterObject {
+                record,
+                lifetime_epochs: plan.lifetime_epochs,
+                gateway: None,
+            });
+        }
+        if txs.is_empty() {
+            return Ok(());
+        }
+        println!("registering {} objects, fee {total} atoms", txs.len());
+        composite_put::covers(total, self.s.spendable()?)?;
+        let mut hashes = Vec::new();
+        for tx in txs {
+            hashes.push(self.s.send_bud(tx)?);
+        }
+        self.s.wait_included(&hashes)
+    }
+
+    fn deliver(&mut self, path: &Path) -> Result<(), String> {
+        let (record, roots) = self.coded(path)?.clone();
+        let source =
+            FileSource::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let stream = code(
+            self.s,
+            &source,
+            EntryVisibility::Public,
+            (0, 0),
+            record.symbols_per_segment,
+        )?;
+        self.s.deliver_stream(&stream, &record.commitment, &roots)
+    }
+
+    fn align(&mut self, objects: &[ObjectKey]) -> Result<(), String> {
+        let mut ends = Vec::new();
+        for object in objects {
+            ends.push((*object, self.expiry(object)?));
+        }
+        let Some(end) = ends.iter().filter_map(|(_, e)| *e).max() else {
+            return Ok(());
+        };
+        for (object, expires) in ends {
+            if expires.is_some_and(|e| e < end) {
+                composite_put::renew_to(self.s, &object, end, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn name_state(&mut self, name: &str) -> Result<NameState, String> {
+        let full = rpc_call(&self.s.rpc, "bud_bnsResolveFull", json!([name]))?;
+        if full.is_null() {
+            return Err(format!("{name} is not registered; register it first"));
+        }
+        let owner = full
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(|o| o.trim_start_matches("0x").to_ascii_lowercase());
+        if owner.as_deref() != Some(self.s.address_hex().as_str()) {
+            return Err(format!("{name} is not owned by this wallet"));
+        }
+        if full.get("is_expired").and_then(Value::as_bool) == Some(true) {
+            return Err(format!("{name} has expired; renew it first"));
+        }
+        let content = match full.get("content") {
+            Some(v) if !v.is_null() => Some(
+                budlum_core::bns::types::content_ref_from_json(v)
+                    .map_err(|e| format!("{name}: {e}"))?,
+            ),
+            _ => None,
+        };
+        let manifest = content
+            .filter(|c| {
+                c.content_id.kind == budlum_core::bud::content_id::ContentIdKind::Public
+                    && c.content_id.len
+                        <= budlum_core::web_gateway::manifest::MAX_MANIFEST_BYTES as u64
+            })
+            .and_then(|c| self.s.open_with(&c.object_commitment, None).ok())
+            .and_then(|bytes| SiteManifest::from_json_bytes(&bytes).ok());
+        Ok(NameState { content, manifest })
+    }
+
+    fn bind(&mut self, name: &str, manifest: &ContentRef) -> Result<(), String> {
+        let data =
+            bincode::serialize(&(name.to_owned(), Some(*manifest))).map_err(|e| e.to_string())?;
+        let hash = self.s.send(TransactionType::BnsSetContent, data)?;
+        self.s.wait_included(&[hash])
+    }
+
+    fn delete(&mut self, object: &ObjectKey) -> Result<(), String> {
+        let hash = self.s.send_bud(BudTx::DeleteObject { object: *object })?;
+        self.s.wait_included(&[hash])
+    }
+}
+
+/// `bud bns publish-site`.
+pub(super) fn run_publish(
+    s: &mut Session,
+    name: &str,
+    root: &Path,
+    lifetime: Lifetime,
+    csp: Option<String>,
+    prune: bool,
+) -> Result<(), String> {
+    let (index, files) = walk(root)?;
+    std::fs::create_dir_all(&s.state_dir).map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
+    let manifest_path = s
+        .state_dir
+        .join(format!("site-{}-{}.json", name, std::process::id()));
+    let _cleanup = TempFile::new(&manifest_path);
+    let mut site = SessionSite::new(s, lifetime);
+    let done = publish(&mut site, name, &index, &files, csp, prune, &manifest_path)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "name": name,
+            "manifest": budlum_core::bns::types::content_ref_to_json(&done.manifest),
+            "uploaded": done.uploaded,
+            "kept": done.kept,
+            "pruned": done.pruned.iter().map(hex::encode).collect::<Vec<_>>(),
+            "url": format!("https://{}.{}/", name.trim_end_matches(".bud"),
+                budlum_core::web_gateway::host::DEFAULT_GATEWAY_SUFFIX),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// The manifest `name` points at, read through the node and checked
+/// against the content id the name's record holds.
+fn served_manifest(rpc: &str, name: &str) -> Result<(ContentRef, SiteManifest), String> {
+    let answer = rpc_call(rpc, "bud_bnsResolveContent", json!([name]))?;
+    if answer.is_null() {
+        return Err(format!("{name} points at no content"));
+    }
+    let content = budlum_core::bns::types::content_ref_from_json(
+        answer.get("content").ok_or("the answer has no content")?,
+    )
+    .map_err(|e| format!("{name}: {e}"))?;
+    let raw = answer.get("bytes").and_then(Value::as_str).ok_or_else(|| {
+        format!(
+            "the node cannot read the manifest: {}",
+            answer
+                .get("view_error")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason given")
+        )
+    })?;
+    let bytes =
+        hex::decode(raw.trim_start_matches("0x")).map_err(|e| format!("manifest bytes: {e}"))?;
+    if !content.content_id.matches_public(&bytes) {
+        return Err("the manifest bytes do not match the name's content id".into());
+    }
+    Ok((content, SiteManifest::from_json_bytes(&bytes)?))
+}
+
+/// `bud bns renew-site`: every object of the site to the same new end.
+pub(super) fn run_renew(s: &mut Session, name: &str, lifetime: Lifetime) -> Result<(), String> {
+    let (content, manifest) = served_manifest(&s.rpc, name)?;
+    let objects = site_objects(&content, &manifest);
+    let extra = s.plan(1, lifetime)?.lifetime_epochs;
+    let mut latest = 0u64;
+    for object in &objects {
+        let answer = s.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(object) }),
+        )?;
+        let expires = answer
+            .get("expires_at_epoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{} is not live", hex::encode(object)))?;
+        latest = latest.max(expires);
+    }
+    let end = latest.saturating_add(extra);
+    for object in &objects {
+        composite_put::renew_to(s, object, end, 0)?;
+    }
+    println!("{name}: {} objects run to epoch {end}", objects.len());
+    Ok(())
+}
+
+/// `bud bns site-status`: each object of the site and the first epoch at
+/// which one of them lapses.
+pub(super) fn run_status(rpc: &str, name: &str) -> Result<(), String> {
+    let (content, manifest) = served_manifest(rpc, name)?;
+    let mut rows = Vec::new();
+    let mut earliest: Option<u64> = None;
+    let mut all_live = true;
+    let mut route_of: BTreeMap<ObjectKey, Vec<&str>> = BTreeMap::new();
+    for (route, r) in &manifest.routes {
+        route_of
+            .entry(r.content.object_commitment)
+            .or_default()
+            .push(route);
+    }
+    for object in site_objects(&content, &manifest) {
+        let object_hex = hex::encode(object);
+        let answer = rpc_call(
+            rpc,
+            "bud_storageGetObject",
+            json!([{ "object": object_hex }]),
+        )?;
+        let status = answer
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let expires = answer.get("expires_at_epoch").and_then(Value::as_u64);
+        all_live &= status == "live";
+        if let Some(e) = expires {
+            earliest = Some(earliest.map_or(e, |x| x.min(e)));
+        }
+        rows.push(json!({
+            "object": object_hex,
+            "routes": if object == content.object_commitment {
+                vec!["(manifest)"]
+            } else {
+                route_of.get(&object).cloned().unwrap_or_default()
+            },
+            "status": status,
+            "expires_at_epoch": expires,
+            "custody_confirmed": answer.get("custody_confirmed"),
+        }));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "name": name,
+            "index": manifest.index,
+            "all_live": all_live,
+            "lapses_at_epoch": earliest,
+            "checked_at": unix_now(),
+            "objects": rows,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use budlum_core::bud::content_id::ContentId;
+    use budlum_core::web_gateway::resolve::route_of;
+
+    /// The chain and the holders as a map: objects by commitment, the
+    /// owner of each and what each holder took, in the order it happened.
+    #[derive(Default)]
+    struct Fake {
+        bytes: BTreeMap<ObjectKey, Vec<u8>>,
+        live: BTreeMap<ObjectKey, Held>,
+        delivered: BTreeSet<ObjectKey>,
+        name: Option<ContentRef>,
+        log: Vec<String>,
+        max: u64,
+    }
+
+    fn reference(bytes: &[u8]) -> ContentRef {
+        let id = ContentId::public(bytes);
+        // Any nonzero key distinct per content stands in for the commitment.
+        let mut commitment = id.digest;
+        commitment[0] ^= 0xa5;
+        ContentRef::new(id, commitment, None).expect("a public reference")
+    }
+
+    impl SiteBackend for Fake {
+        fn max_object_bytes(&mut self) -> Result<u64, String> {
+            Ok(self.max)
+        }
+        fn file_len(&mut self, path: &Path) -> Result<u64, String> {
+            Ok(std::fs::metadata(path).map_err(|e| e.to_string())?.len())
+        }
+        fn content_of(&mut self, path: &Path) -> Result<ContentRef, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let r = reference(&bytes);
+            self.bytes.insert(r.object_commitment, bytes);
+            Ok(r)
+        }
+        fn held(&mut self, content: &ContentRef) -> Result<Held, String> {
+            Ok(match self.live.get(&content.object_commitment) {
+                Some(Held::Own { .. }) => Held::Own {
+                    confirmed: self.delivered.contains(&content.object_commitment),
+                },
+                Some(h) => *h,
+                None => Held::Absent,
+            })
+        }
+        fn register(&mut self, paths: &[&Path]) -> Result<(), String> {
+            for path in paths {
+                let r = reference(&std::fs::read(path).map_err(|e| e.to_string())?);
+                self.live
+                    .insert(r.object_commitment, Held::Own { confirmed: false });
+                self.log
+                    .push(format!("register {}", hex::encode(r.object_commitment)));
+            }
+            Ok(())
+        }
+        fn deliver(&mut self, path: &Path) -> Result<(), String> {
+            let r = reference(&std::fs::read(path).map_err(|e| e.to_string())?);
+            if !self.live.contains_key(&r.object_commitment) {
+                return Err("delivered before registration".into());
+            }
+            self.delivered.insert(r.object_commitment);
+            self.log
+                .push(format!("deliver {}", hex::encode(r.object_commitment)));
+            Ok(())
+        }
+        fn align(&mut self, objects: &[ObjectKey]) -> Result<(), String> {
+            self.log.push(format!("align {}", objects.len()));
+            Ok(())
+        }
+        fn name_state(&mut self, _name: &str) -> Result<NameState, String> {
+            let manifest = self
+                .name
+                .and_then(|c| self.bytes.get(&c.object_commitment))
+                .and_then(|b| SiteManifest::from_json_bytes(b).ok());
+            Ok(NameState {
+                content: self.name,
+                manifest,
+            })
+        }
+        fn bind(&mut self, _name: &str, manifest: &ContentRef) -> Result<(), String> {
+            let pending = self
+                .live
+                .keys()
+                .filter(|k| !self.delivered.contains(*k))
+                .count();
+            self.log.push(format!("bind with {pending} undelivered"));
+            self.name = Some(*manifest);
+            Ok(())
+        }
+        fn delete(&mut self, object: &ObjectKey) -> Result<(), String> {
+            self.live.remove(object);
+            self.log.push(format!("delete {}", hex::encode(object)));
+            Ok(())
+        }
+    }
+
+    fn site_dir(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (rel, bytes) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir");
+            }
+            std::fs::write(path, bytes).expect("write");
+        }
+        dir
+    }
+
+    fn run(fake: &mut Fake, dir: &Path, prune: bool) -> Published {
+        let (index, files) = walk(dir).expect("walk");
+        let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+        publish(
+            fake,
+            "alice.bud",
+            &index,
+            &files,
+            None,
+            prune,
+            manifest.path(),
+        )
+        .expect("publish")
+    }
+
+    fn fake() -> Fake {
+        Fake {
+            max: 1 << 20,
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn a_published_site_is_served_by_the_gateway_from_its_manifest() {
+        let dir = site_dir(&[
+            ("index.html", b"<h1>alice</h1>"),
+            ("css/site.css", b"h1{color:red}"),
+            ("img/logo.svg", b"<svg/>"),
+        ]);
+        let mut fake = fake();
+        let done = run(&mut fake, dir.path(), false);
+        // The name points at the manifest, and the manifest bytes are what
+        // the gateway parses.
+        let bound = fake.name.expect("the name is bound");
+        assert_eq!(bound, done.manifest);
+        let raw = fake.bytes.get(&bound.object_commitment).expect("manifest");
+        assert!(bound.content_id.matches_public(raw));
+        let manifest = SiteManifest::from_json_bytes(raw).expect("the gateway reads it");
+        for (path, body, mime) in [
+            ("/", &b"<h1>alice</h1>"[..], "text/html"),
+            ("/css/site.css", b"h1{color:red}", "text/css"),
+            ("/img/logo.svg", b"<svg/>", "image/svg+xml"),
+        ] {
+            let route = route_of(&manifest, path).expect("the route resolves");
+            assert_eq!(route.mime, mime);
+            let held = fake
+                .bytes
+                .get(&route.content.object_commitment)
+                .expect("the route names a held object");
+            assert!(route.content.content_id.matches_public(held));
+            assert_eq!(held.as_slice(), body);
+        }
+        assert!(route_of(&manifest, "/missing.html").is_err());
+        // Each file is its own object; the old one-object bundle is gone.
+        assert_eq!(done.uploaded.len(), 3);
+    }
+
+    #[test]
+    fn publish_site_delivers_every_share_before_it_returns() {
+        let dir = site_dir(&[("index.html", b"<p>one</p>"), ("a.css", b"p{}")]);
+        let mut fake = fake();
+        run(&mut fake, dir.path(), false);
+        // Three objects (two files and the manifest), each registered, then
+        // delivered, and the name moves last with nothing undelivered.
+        let registers = fake
+            .log
+            .iter()
+            .filter(|l| l.starts_with("register"))
+            .count();
+        let delivers = fake.log.iter().filter(|l| l.starts_with("deliver")).count();
+        assert_eq!((registers, delivers), (3, 3));
+        let bind_at = fake
+            .log
+            .iter()
+            .position(|l| l.starts_with("bind"))
+            .expect("bound");
+        assert_eq!(fake.log[bind_at], "bind with 0 undelivered");
+        assert!(
+            fake.log[..bind_at]
+                .iter()
+                .filter(|l| l.starts_with("deliver"))
+                .count()
+                == 3
+        );
+        assert_eq!(
+            fake.log.last().map(String::as_str),
+            Some("bind with 0 undelivered")
+        );
+    }
+
+    #[test]
+    fn a_second_publish_uploads_only_changed_files() {
+        let dir = site_dir(&[
+            ("index.html", b"<p>v1</p>"),
+            ("keep.css", b"p{}"),
+            ("gone.txt", b"old"),
+        ]);
+        let mut fake = fake();
+        let first = run(&mut fake, dir.path(), false);
+        std::fs::write(dir.path().join("index.html"), b"<p>v2</p>").expect("edit");
+        std::fs::remove_file(dir.path().join("gone.txt")).expect("remove");
+        fake.log.clear();
+        let second = run(&mut fake, dir.path(), true);
+        assert_eq!(second.uploaded, vec!["/index.html".to_owned()]);
+        assert_eq!(second.kept, vec!["/keep.css".to_owned()]);
+        assert_ne!(first.manifest, second.manifest);
+        // Two objects registered: the changed page and the new manifest.
+        let registers = fake
+            .log
+            .iter()
+            .filter(|l| l.starts_with("register"))
+            .count();
+        assert_eq!(registers, 2);
+        // Prune deletes the old page, the removed file and the old manifest.
+        assert_eq!(second.pruned.len(), 3);
+        assert!(second.pruned.contains(&first.manifest.object_commitment));
+        // An unchanged site moves nothing and uploads nothing.
+        fake.log.clear();
+        let third = run(&mut fake, dir.path(), false);
+        assert!(third.uploaded.is_empty());
+        assert!(!fake
+            .log
+            .iter()
+            .any(|l| l.starts_with("register") || l.starts_with("bind")));
+    }
+
+    #[test]
+    fn a_site_the_gateway_cannot_serve_is_refused_before_anything_is_paid() {
+        let mut fake = fake();
+        let no_index = site_dir(&[("about.html", b"x")]);
+        assert!(walk(no_index.path()).is_err());
+        let bad_type = site_dir(&[("index.html", b"x"), ("tool.exe", b"MZ")]);
+        assert!(walk(bad_type.path()).is_err());
+        fake.max = 4;
+        let long = site_dir(&[("index.html", b"longer than four")]);
+        let (index, files) = walk(long.path()).expect("walk");
+        let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+        assert!(publish(
+            &mut fake,
+            "alice.bud",
+            &index,
+            &files,
+            None,
+            false,
+            manifest.path()
+        )
+        .is_err());
+        assert!(fake.log.is_empty());
+    }
+}

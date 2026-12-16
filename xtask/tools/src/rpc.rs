@@ -47,11 +47,41 @@ pub fn request(
     json_body: Option<&str>,
     max_time: Duration,
 ) -> Result<Reply, String> {
+    exchange(
+        port,
+        &build_request(method, port, path, json_body),
+        max_time,
+    )
+}
+
+/// `GET path` from `127.0.0.1:port` under the `Host` header `host`: a name
+/// gateway serves a site by the name its host carries.
+///
+/// # Errors
+///
+/// As [`request`], and for a `host` or `path` that would break the request
+/// line or its headers.
+pub fn get_with_host(
+    port: u16,
+    host: &str,
+    path: &str,
+    max_time: Duration,
+) -> Result<Reply, String> {
+    let clean = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic());
+    if !clean(host) || !clean(path) {
+        return Err(format!("refused host `{host}` or path `{path}`"));
+    }
+    let message =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: */*\r\n\r\n");
+    exchange(port, &message, max_time)
+}
+
+/// Write `message` to `127.0.0.1:port` and read the whole reply.
+fn exchange(port: u16, message: &str, max_time: Duration) -> Result<Reply, String> {
     let deadline = Instant::now() + max_time;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, max_time)
         .map_err(|e| format!("connect to {addr} failed: {e}"))?;
-    let message = build_request(method, port, path, json_body);
     stream
         .set_write_timeout(Some(max_time))
         .map_err(|e| format!("socket setup failed: {e}"))?;
@@ -198,6 +228,15 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_or_path_that_breaks_the_request_is_refused() {
+        let wait = Duration::from_millis(10);
+        let header = get_with_host(1, "site.example\r\nX-Smuggled: 1", "/", wait).unwrap_err();
+        assert!(header.contains("refused"), "{header}");
+        let line = get_with_host(1, "site.example", "/ HTTP/1.0", wait).unwrap_err();
+        assert!(line.contains("refused"), "{line}");
+    }
 
     #[test]
     fn a_reply_above_the_cap_is_refused() {

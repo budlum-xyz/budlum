@@ -96,7 +96,9 @@ fn csp_is_at_least_as_strict(candidate: &str, baseline: &str) -> bool {
         let Some(candidate_values) = candidate.get(name) else {
             return false;
         };
-        if candidate_values.is_empty() {
+        // An empty floor directive (`sandbox`) is matched by the same empty
+        // directive; any token added to it widens it and fails below.
+        if candidate_values.is_empty() && !baseline_values.is_empty() {
             return false;
         }
         // CSP's `'none'` is the empty source set, and therefore narrower
@@ -111,9 +113,46 @@ fn csp_is_at_least_as_strict(candidate: &str, baseline: &str) -> bool {
             }
         }
     }
+    let floor_defaults = baseline.get("default-src");
     candidate.iter().all(|(name, values)| {
-        baseline.contains_key(name) || is_valid_narrowing_directive(name, values)
+        baseline.contains_key(name)
+            || is_valid_narrowing_directive(name, values)
+            || is_fetch_directive_within(name, values, floor_defaults)
     })
+}
+
+/// Fetch directives a browser checks in place of `default-src`.
+const FETCH_DIRECTIVES: [&str; 11] = [
+    "child-src",
+    "connect-src",
+    "font-src",
+    "frame-src",
+    "img-src",
+    "manifest-src",
+    "media-src",
+    "object-src",
+    "script-src",
+    "style-src",
+    "worker-src",
+];
+
+/// A fetch directive replaces `default-src` for its kind of request, so it
+/// narrows only when every source it names is one the floor's `default-src`
+/// already allows, or when it is the empty set (`'none'` alone).
+fn is_fetch_directive_within(name: &str, values: &[String], floor: Option<&Vec<String>>) -> bool {
+    if !FETCH_DIRECTIVES.contains(&name) || values.is_empty() {
+        return false;
+    }
+    if values == ["'none'"] {
+        return true;
+    }
+    let Some(floor) = floor else {
+        return false;
+    };
+    if floor.as_slice() == ["'none'"] {
+        return false;
+    }
+    values.iter().all(|value| floor.contains(value))
 }
 
 /// Extra directives a site may add only when their token list genuinely narrows
@@ -636,6 +675,39 @@ mod tests {
                 "loosening directive value must be refused: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_fetch_directive_narrows_only_within_the_floors_default_sources() {
+        for good in [
+            "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'none'; frame-ancestors 'none'",
+            "default-src 'self'; style-src 'none'; frame-ancestors 'none'",
+        ] {
+            assert!(
+                csp_is_at_least_as_strict(good, DEFAULT_CSP),
+                "a fetch directive inside the floor must be accepted: {good:?}"
+            );
+        }
+        for bad in [
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            "default-src 'none'; connect-src https://exfil.example; frame-ancestors 'none'",
+            "default-src 'none'; img-src *; frame-ancestors 'none'",
+            "default-src 'none'; script-src; frame-ancestors 'none'",
+        ] {
+            assert!(
+                !csp_is_at_least_as_strict(bad, DEFAULT_CSP),
+                "a fetch directive past the floor must be refused: {bad:?}"
+            );
+        }
+        // The SVG floor has no sources: only an empty set narrows it.
+        assert!(!csp_is_at_least_as_strict(
+            "default-src 'none'; script-src 'self'; sandbox; frame-ancestors 'none'",
+            SVG_SANDBOX_CSP
+        ));
+        assert!(csp_is_at_least_as_strict(
+            "default-src 'none'; img-src 'none'; sandbox; frame-ancestors 'none'",
+            SVG_SANDBOX_CSP
+        ));
     }
 
     #[test]

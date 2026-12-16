@@ -128,7 +128,8 @@ bud validator init --lane a \
   --key-file ./secrets/testnet-validator.key \
   --record-out ./validator-record.json \
   --chain-id 45261 \
-  --moniker my-validator
+  --moniker my-validator \
+  --identity-file ./secrets/node-id.key
 ```
 
 - The key file holds the secret keys sealed under the key password, mode
@@ -138,6 +139,12 @@ bud validator init --lane a \
 - The record holds public keys only: the validator address, the BLS key, the
   BLS proof of possession bound to chain 45261 and to the address, the lane A
   key, and the head of the HCLE chain. It is safe to publish.
+- `--identity-file` names the node's P2P identity (`p2p.identity_file`,
+  created when missing); the record then carries its public key as
+  `peer_key`. Genesis seats the validator in the directory under that key,
+  so the shares placed on it reach its node and repairs find it. A genesis
+  validator whose record names no node holds custody duties nobody can
+  deliver to. `bud node identity` prints the same key.
 - These keys are new and Budlum-only. Never reuse an Ethereum validator key
   here, and never reuse these keys on Ethereum.
 

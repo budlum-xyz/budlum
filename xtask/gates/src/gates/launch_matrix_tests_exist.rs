@@ -31,6 +31,9 @@ const SCAN_ROOTS: &[&str] = &[
     "docs",
     "config",
     "ops",
+    // The local rehearsal: a row's gates may name the test that pins the
+    // steps a real multi-node run takes.
+    "xtask/tools/src",
     "README.md",
     "README.tr.md",
 ];

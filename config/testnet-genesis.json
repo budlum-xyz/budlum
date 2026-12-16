@@ -65,5 +65,59 @@
     }
   ],
   "ceremony_status": "template_ready",
-  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`), the work-lane member records (`bud work init`, at least eight) and the four PoA authorities and four BFT validators of the echo domains. A node refuses this template: it has no validators."
+  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`), the work-lane member records (`bud work init`, at least eight) and the four PoA authorities and four BFT validators of the echo domains. A node refuses this template: it has no validators.",
+  "bud": {
+    "limits": {
+      "max_object_bytes": 17179869184,
+      "volume_bytes": 4194304,
+      "upload_session_secs": 21600,
+      "sessions_per_account": 4,
+      "daily_upload_bytes_per_account": 68719476736,
+      "sessions_per_gateway": 64,
+      "mobile_quota_min_bytes": 1073741824,
+      "mobile_quota_max_bytes": 68719476736
+    },
+    "fees": {
+      "price_per_gib_year": 1000000,
+      "min_fee": 1000,
+      "epochs_per_day": 576,
+      "reference_share_ppm": 100000
+    },
+    "audit": {
+      "full_window_secs": 7200,
+      "mobile_window_secs": 86400,
+      "full_loss_secs": 86400,
+      "mobile_loss_secs": 604800,
+      "full_ppm": 20000,
+      "mobile_ppm": 10000
+    },
+    "placement": {
+      "min_full_holders": 4,
+      "max_full_holders": 128,
+      "max_mobile_holders": 1024,
+      "seed_lag_epochs": 3,
+      "ack_deadline_secs": 1800,
+      "capacity_fill_ppm": 800000
+    },
+    "repair": {
+      "space_multiplier": 4,
+      "repair_audit_ppm": 10000
+    },
+    "retention": {
+      "paid_view_secs": 2592000,
+      "tombstone_secs": 2592000,
+      "decline_secs": 31536000,
+      "max_declines_per_validator": 1024
+    },
+    "reference": {
+      "retire_mode": "Handover",
+      "max_dependents": 65536
+    },
+    "party": {
+      "max_parties": 8,
+      "max_records_per_account": 4096,
+      "pending_secs": 86400
+    },
+    "epoch_secs": 150
+  }
 }

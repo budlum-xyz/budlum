@@ -1,29 +1,43 @@
 //! Upload two-path verification (Y10, Y11, Y12) and view equivalence (G4, G5).
-//! exposed for upload optical round-trip gate and viewer equivalence checks.
+//!
+//! The pixel round trip is a compatibility check the tests run: an upload
+//! renders no pixels before it is paid, so the session path in
+//! `src/bud/upload.rs` checks each frame by its wire bytes instead, and
+//! `bud storage qr --play` reads frames through `src/bud/stream.rs`. A
+//! production build keeps only [`TwoPathError`], which
+//! `src/bud/pipeline.rs` carries.
 //!
 //! * **Y10 (`extract_object_from_optical_seconds`)**: reads QR-PNG frames
 //!   second-by-second from pixels, runs RFC 6330 segment decoding, and parses
-//!   the canonical BOF-1 [`Object`] solely from the optical stream.
+//!   the canonical BOF-1 `Object` solely from the optical stream.
 //! * **Y11 (`two_path_gate`)**: verifies that the object extracted from the QR
 //!   video is byte-for-byte identical to the encoder's candidate object,
 //!   returning the video-extracted object as authoritative.
 //! * **Y12 (`round_trip_gate`)**: re-emits logical frames from the extracted
 //!   object, checks `video_commitment` equality, reconstructs the content,
-//!   and checks [`ContentId`] equality.
+//!   and checks `ContentId` equality.
 //! * **G4 / G5 (`decode_logical_path` / `decode_optical_path`)**: reconstructs
 //!   public content from logical frames (no pixels) and from QR-PNG pixels,
 //!   producing identical content bytes even under symbol loss within the repair
 //!   budget.
 
-use super::bof1::{Bof1Error, Object};
-use super::content_id::ContentId;
-use super::fountain::{verify, FountainError};
-use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
-use super::limits::Profile;
-use super::meter::Meter;
-use super::qr::{png_to_frame, render_optical_seconds, BudQrError, OpticalSecond};
-use super::segment::{commit_object, ObjectCommitment};
-use super::video::video_commitment_from_frames;
+use super::bof1::Bof1Error;
+use super::fountain::FountainError;
+use super::frame::FrameWireError;
+use super::qr::BudQrError;
+#[cfg(test)]
+use super::{
+    bof1::Object,
+    content_id::ContentId,
+    fountain::verify,
+    frame::{frames_for_object_bytes, BudFrame},
+    limits::Profile,
+    meter::Meter,
+    qr::{png_to_frame, render_optical_seconds, OpticalSecond},
+    segment::{commit_object, ObjectCommitment},
+    video::video_commitment_from_frames,
+};
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 /// Errors refused by the Y10-Y12 upload gates or G4-G5 view paths.
@@ -76,6 +90,9 @@ impl From<BudQrError> for TwoPathError {
 }
 
 /// Verified upload bundle produced after passing Y10, Y11, and Y12.
+///
+/// What `verify_upload_two_path_and_round_trip` returns.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOpticalObject {
     /// Authoritative BOF-1 object extracted from the QR optical stream (Y10/Y11).
@@ -96,6 +113,7 @@ pub struct VerifiedOpticalObject {
 /// Returns [`TwoPathError`] if any segment lacks enough independent symbols,
 /// the recovered bytes are not the object `commitment` names under the
 /// record's `profile`, or they are not a valid canonical BOF-1 [`Object`].
+#[cfg(test)]
 pub fn extract_object_from_frames(
     frames: &[BudFrame],
     commitment: &ObjectCommitment,
@@ -202,6 +220,7 @@ pub fn extract_object_from_frames(
 ///
 /// Returns [`TwoPathError`] if pixel QR decoding, fountain recovery, the
 /// commitment check or BOF-1 parsing fails.
+#[cfg(test)]
 pub fn extract_object_from_optical_seconds(
     seconds: &[OpticalSecond],
     commitment: &ObjectCommitment,
@@ -229,6 +248,7 @@ pub fn extract_object_from_optical_seconds(
 /// # Errors
 ///
 /// Returns [`TwoPathError`] on any divergence or verification failure.
+#[cfg(test)]
 pub fn verify_upload_two_path_and_round_trip(
     candidate: &Object,
     profile: &Profile,
@@ -275,13 +295,14 @@ pub fn verify_upload_two_path_and_round_trip(
     })
 }
 
-/// Convenience: G4 (Logical view path) reconstructs public content directly
+/// G4 (Logical view path) reconstructs public content directly
 /// from logical frames without generating or reading any pixels.
 ///
 /// # Errors
 ///
 /// Returns [`TwoPathError`] if segment recovery or content verification fails.
-pub fn decode_logical_path(
+#[cfg(test)]
+fn decode_logical_path(
     frames: &[BudFrame],
     commitment: &ObjectCommitment,
     profile: &Profile,
@@ -298,7 +319,8 @@ pub fn decode_logical_path(
 ///
 /// Returns [`TwoPathError`] if QR pixel decoding, fountain recovery, or content
 /// verification fails.
-pub fn decode_optical_path(
+#[cfg(test)]
+fn decode_optical_path(
     seconds: &[OpticalSecond],
     commitment: &ObjectCommitment,
     profile: &Profile,

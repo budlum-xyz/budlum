@@ -1199,7 +1199,7 @@ impl Transaction {
     #[must_use]
     pub fn new_vote(from: Address, proposal_id: u64, vote_for: bool, nonce: u64) -> Self {
         let mut data = Vec::new();
-        data.push(if vote_for { 1 } else { 0 });
+        data.push(u8::from(vote_for));
         data.extend_from_slice(&proposal_id.to_le_bytes());
 
         Self::new_with_chain_id(
@@ -3480,7 +3480,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 }
                 None => put_u8(out, 0),
             }
-            put_u8(out, if payment.require_proof { 1 } else { 0 });
+            put_u8(out, u8::from(payment.require_proof));
             put_u64(out, payment.submitted_at_block);
             put_u64(out, payment.expiry_block);
         }
@@ -4551,6 +4551,78 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::Delist { listing } => {
             put_u8(out, 28);
             put_fixed(out, listing);
+        }
+        BudTx::CustodyAckBatch { objects } => {
+            put_u8(out, 29);
+            put_u64(out, objects.len() as u64);
+            for object in objects {
+                put_fixed(out, object);
+            }
+        }
+        BudTx::RegisterMap {
+            record,
+            bases,
+            parts,
+            lifetime_epochs,
+            gateway,
+        } => {
+            put_u8(out, 30);
+            encode_bud_record(record, out);
+            put_u64(out, bases.len() as u64);
+            for base in bases {
+                put_fixed(out, base);
+            }
+            put_u64(out, parts.len() as u64);
+            for part in parts {
+                out.extend_from_slice(&part.to_le_bytes());
+            }
+            put_u64(out, *lifetime_epochs);
+            put_option_fixed32(out, *gateway);
+        }
+        BudTx::RegisterPartyRecord {
+            session_id,
+            parties,
+            heads,
+            lifetime_epochs,
+        } => {
+            put_u8(out, 31);
+            put_fixed(out, session_id);
+            put_u64(out, parties.len() as u64);
+            for party in parties {
+                put_fixed(out, party);
+            }
+            put_u64(out, heads.len() as u64);
+            for head in heads {
+                put_fixed(out, &head.head);
+                put_u64(out, head.objects);
+                put_u64(out, head.bytes);
+            }
+            put_u64(out, *lifetime_epochs);
+        }
+        BudTx::ConfirmPartyRecord { record } => {
+            put_u8(out, 32);
+            put_fixed(out, record);
+        }
+        BudTx::BindPartyNft { nft, record } => {
+            put_u8(out, 33);
+            put_fixed(out, nft);
+            put_fixed(out, record);
+        }
+        BudTx::UnbindPartyNft { nft } => {
+            put_u8(out, 34);
+            put_fixed(out, nft);
+        }
+        BudTx::RenewPartyRecord {
+            record,
+            extra_epochs,
+        } => {
+            put_u8(out, 35);
+            put_fixed(out, record);
+            put_u64(out, *extra_epochs);
+        }
+        BudTx::LeavePartyRecord { record } => {
+            put_u8(out, 36);
+            put_fixed(out, record);
         }
     }
 }

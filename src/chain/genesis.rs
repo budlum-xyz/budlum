@@ -194,6 +194,10 @@ impl GenesisWorkMember {
 pub struct GenesisConsensusKeys {
     pub validator: Address,
     pub registration: crate::core::transaction::ConsensusKeyRegistration,
+    /// The libp2p Ed25519 public key of the validator's node: the directory
+    /// record genesis seats for it carries this key as its peer id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<[u8; 32]>,
 }
 
 /// The validation reward pool as a genesis parameter, written
@@ -351,7 +355,7 @@ pub struct GenesisConfig {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero_u64(value: &u64) -> bool {
+const fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
@@ -429,7 +433,7 @@ impl GenesisConfig {
 
     /// Enable $BUD tokenomics with explicit parameters.
     #[must_use]
-    pub fn with_bud_tokenomics_params(
+    pub const fn with_bud_tokenomics_params(
         mut self,
         params: crate::tokenomics::TokenomicsParams,
     ) -> Self {
@@ -504,7 +508,7 @@ impl GenesisConfig {
                     {
                         self.poa_authorities
                             .iter()
-                            .map(|address| address.to_hex())
+                            .map(budlum_types::Address::to_hex)
                             .collect()
                     } else {
                         cfg.poa_authorities.clone()
@@ -726,6 +730,9 @@ impl GenesisConfig {
     }
 
     /// The B.U.D. parameters of the chain, on this chain's epoch length.
+    /// A public network's genesis must name the set
+    /// ([`GenesisConfig::validate_consensus_ceremony`] refuses one that does
+    /// not); a local chain without one runs on the testnet numbers.
     #[must_use]
     pub fn bud_params(&self) -> crate::bud::params::BudParams {
         self.bud.unwrap_or_default().with_epoch_secs(
@@ -790,7 +797,16 @@ impl GenesisConfig {
         }
 
         let mut registered = std::collections::BTreeSet::new();
+        let mut peer_keys = std::collections::BTreeSet::new();
         for keys in &self.validator_consensus_keys {
+            if let Some(peer) = keys.peer_key {
+                if peer == [0u8; 32] || !peer_keys.insert(peer) {
+                    return Err(format!(
+                        "the peer key of {} is zero or names another validator's node",
+                        keys.validator
+                    ));
+                }
+            }
             if !validator_set.contains(&keys.validator) {
                 return Err(format!(
                     "Consensus keys supplied for non-validator {}",
@@ -843,6 +859,12 @@ impl GenesisConfig {
         }
         // The testnet is the mainnet rehearsal: the same validator ceremony.
         if matches!(network, Network::Mainnet | Network::Testnet) {
+            if self.bud.is_none() {
+                return Err(format!(
+                    "{network} genesis names no `bud` storage set; a public network reads every \
+                     storage number from its genesis file"
+                ));
+            }
             if self.validators.len() < 4 {
                 return Err(format!(
                     "{network} genesis requires at least four ceremony validators (3f+1)"
@@ -1215,6 +1237,14 @@ impl GenesisConfig {
                         entry.active = entry.stake >= validator_stake
                             && entry.is_consensus_ready()
                             && entry.verify_pop_is_valid(self.chain_id);
+                        if let Some(peer) = keys.peer_key {
+                            state.validator_directory.seat_genesis_full(
+                                *validator,
+                                keys.registration.bls_public_key.clone(),
+                                keys.registration.pop_signature.clone(),
+                                peer,
+                            );
+                        }
                     }
                 }
             }
@@ -1494,6 +1524,15 @@ fn address(byte: u8) -> Address {
 
 // === MAINNET GENESIS ===
 
+/// The storage set a network template writes into its genesis file: the
+/// public testnet numbers on the network's own epoch length. The file, not
+/// the binary, is what a node reads; the template only seeds it.
+fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
+    crate::bud::params::BudParams::TESTNET.with_epoch_secs(
+        crate::core::chain_config::epoch_seconds_for_chain_id(network.chain_id().value()),
+    )
+}
+
 /// Mainnet genesis configuration.
 ///
 /// Key characteristics:
@@ -1523,7 +1562,7 @@ pub fn mainnet_genesis() -> GenesisConfig {
 /// burns, the team schedule and the reward settings on the mainnet calendar.
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+pub const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     use crate::core::chain_config::FIXED_POINT_SCALE;
     use crate::tokenomics::bud;
 
@@ -1594,7 +1633,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Mainnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
@@ -1632,7 +1671,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         reward_pool: Some(GenesisRewardPool::enabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Testnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
@@ -1646,7 +1685,7 @@ pub fn testnet_genesis() -> GenesisConfig {
 /// TESTNET-DEFAULT: every economic value equals the mainnet template's.
 /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     const EPOCHS_PER_YEAR: u64 = 210_240;
     let mut params = mainnet_tokenomics();
     params.epochs_per_year = EPOCHS_PER_YEAR;
@@ -1680,7 +1719,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         reward_pool: Some(GenesisRewardPool::disabled()),
         aggregation: None,
         ldf: None,
-        bud: None,
+        bud: Some(network_bud_params(Network::Devnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
@@ -2118,12 +2157,13 @@ mod tests {
     /// `DEVNET_GENESIS_HASH` in `xtask/tools/src/docker_smoke.rs` in the same change. The pin
     /// moved when the devnet registry took its own 120-epoch unbonding window,
     /// and again when the state gained the tables the genesis state root
-    /// commits to (inline-spec pins among them).
+    /// commits to (inline-spec pins among them), and again when the storage
+    /// registry's parameters became part of the genesis state.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "c187da21c76c53ef2204872703da4fa3f901b3286e39f7694462f46b6cb6e76b",
+            block.hash, "cdd5756fa689ebfb38c4e4112d3032e8681cb3133e4af3e7a87385c52655fb86",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

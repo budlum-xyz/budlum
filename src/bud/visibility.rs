@@ -17,7 +17,7 @@
 //! public cannot be made secret again, only no longer served. Publishing
 //! is a new object too: the public record is another commitment.
 //!
-//! WIRING: `bud storage publish` and `reseal` check their move here,
+//! `bud storage publish` and `reseal` (`src/bin/support/storage_cli.rs`) check their move here,
 //! `BudRegistry` checks a Polen listing and purchase here, and
 //! `bud storage ls` prints each entry's card.
 
@@ -79,6 +79,9 @@ pub enum Card {
 }
 
 /// Why a move was refused.
+///
+/// Convenience: the error of `step`, which `src/bud/registry.rs` takes for every visibility
+/// move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{from:?} does not take {step:?}")]
 pub struct VisibilityError {

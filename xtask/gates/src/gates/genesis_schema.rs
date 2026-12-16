@@ -18,6 +18,10 @@
 //! * Every gas and tokenomics entry is a non-negative integer.
 //! * The scheduling keys (`chain_id`, `epochs_per_year`,
 //!   `slot_duration_secs`, `epoch_length_slots`) are strictly positive.
+//! * The `bud` storage set is present with every group the node reads, each
+//!   numeric field an integer and the size, holder and epoch fields
+//!   strictly positive: a public network never starts on built-in storage
+//!   numbers.
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -32,7 +36,131 @@ const REQUIRED_TOP: &[&str] = &[
     "gas_schedule",
     "timestamp",
     "bud_tokenomics",
+    "bud",
 ];
+
+/// Every numeric field of the `bud` set, by group.
+const BUD_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "limits",
+        &[
+            "max_object_bytes",
+            "volume_bytes",
+            "upload_session_secs",
+            "sessions_per_account",
+            "daily_upload_bytes_per_account",
+            "sessions_per_gateway",
+            "mobile_quota_min_bytes",
+            "mobile_quota_max_bytes",
+        ],
+    ),
+    (
+        "fees",
+        &[
+            "price_per_gib_year",
+            "min_fee",
+            "epochs_per_day",
+            "reference_share_ppm",
+        ],
+    ),
+    (
+        "audit",
+        &[
+            "full_window_secs",
+            "mobile_window_secs",
+            "full_loss_secs",
+            "mobile_loss_secs",
+            "full_ppm",
+            "mobile_ppm",
+        ],
+    ),
+    (
+        "placement",
+        &[
+            "min_full_holders",
+            "max_full_holders",
+            "max_mobile_holders",
+            "seed_lag_epochs",
+            "ack_deadline_secs",
+            "capacity_fill_ppm",
+        ],
+    ),
+    ("repair", &["space_multiplier", "repair_audit_ppm"]),
+    (
+        "retention",
+        &[
+            "paid_view_secs",
+            "tombstone_secs",
+            "decline_secs",
+            "max_declines_per_validator",
+        ],
+    ),
+    ("reference", &["max_dependents"]),
+    (
+        "party",
+        &["max_parties", "max_records_per_account", "pending_secs"],
+    ),
+];
+
+/// `bud` fields that must be strictly positive.
+const BUD_POSITIVE: &[&str] = &[
+    "max_object_bytes",
+    "volume_bytes",
+    "upload_session_secs",
+    "min_full_holders",
+    "max_full_holders",
+    "seed_lag_epochs",
+    "ack_deadline_secs",
+    "space_multiplier",
+    "max_dependents",
+    "max_parties",
+];
+
+/// The `bud` set: every group, every field an integer, the positive ones
+/// above zero, the retirement mode one the node knows.
+fn check_bud(bud: &Value, errs: &mut Vec<String>) {
+    let Some(map) = bud.as_object() else {
+        errs.push(String::from("bud: must be an object"));
+        return;
+    };
+    for (group, keys) in BUD_GROUPS {
+        let name = format!("bud.{group}");
+        let Some(table) = map.get(*group) else {
+            errs.push(format!("{name} is missing"));
+            continue;
+        };
+        let Some(fields) = table.as_object() else {
+            errs.push(format!("{name}: must be an object"));
+            continue;
+        };
+        for key in *keys {
+            match fields.get(*key) {
+                None => errs.push(format!("{name}.{key} is missing")),
+                Some(v) => match as_u64(v) {
+                    None => errs.push(format!("{name}.{key}: must be an integer >= 0")),
+                    Some(0) if BUD_POSITIVE.contains(key) => {
+                        errs.push(format!("{name}.{key}: must be > 0"));
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+    match map
+        .get("reference")
+        .and_then(|r| r.get("retire_mode"))
+        .and_then(Value::as_str)
+    {
+        Some("Handover" | "Rebase") => {}
+        _ => errs.push(String::from(
+            "bud.reference.retire_mode: must be \"Handover\" or \"Rebase\"",
+        )),
+    }
+    match map.get("epoch_secs").and_then(as_u64) {
+        Some(0) | None => errs.push(String::from("bud.epoch_secs: must be an integer > 0")),
+        Some(_) => {}
+    }
+}
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 
@@ -176,6 +304,7 @@ fn validate(g: &Value) -> Vec<String> {
         TOKENOMICS_KEYS,
         &mut errs,
     );
+    check_bud(&map["bud"], &mut errs);
     errs
 }
 
@@ -203,11 +332,12 @@ pub fn run(root: &Path) -> Result<String, String> {
         return Err(msg);
     }
     Ok(format!(
-        "genesis schema OK: {} file(s), {} top-level, {} gas and {} tokenomics fields typed, {} scheduling fields positive",
+        "genesis schema OK: {} file(s), {} top-level, {} gas, {} tokenomics and {} bud groups typed, {} scheduling fields positive",
         GENESIS_FILES.len(),
         REQUIRED_TOP.len(),
         GAS_KEYS.len(),
         TOKENOMICS_KEYS.len(),
+        BUD_GROUPS.len(),
         POSITIVE_KEYS.len()
     ))
 }
@@ -245,6 +375,18 @@ pub fn self_test() -> Result<String, String> {
         }),
         ("epoch_length_slots = 0", |g| {
             g["bud_tokenomics"]["epoch_length_slots"] = Value::from(0);
+        }),
+        ("no bud set", |g| {
+            g.as_object_mut().map(|m| m.remove("bud"));
+        }),
+        ("a bud set without its fees", |g| {
+            g["bud"].as_object_mut().map(|m| m.remove("fees"));
+        }),
+        ("min_full_holders = 0", |g| {
+            g["bud"]["placement"]["min_full_holders"] = Value::from(0);
+        }),
+        ("an unknown retire_mode", |g| {
+            g["bud"]["reference"]["retire_mode"] = Value::from("Burn");
         }),
     ];
     for (name, mutate) in variants {

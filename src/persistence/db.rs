@@ -1797,7 +1797,7 @@ impl Storage {
             // leaves the node with no checkpoints and no seen blocks, which
             // turns off checkpoint enforcement and double-sign detection.
             let parsed: Result<_, String> = (|| {
-                let producer = Address::from_hex(parts[0]).map_err(|e| e.clone())?;
+                let producer = Address::from_hex(parts[0])?;
                 let index: u64 = parts[1].parse().map_err(|e| format!("bad height: {e}"))?;
                 let data: (crate::core::block::BlockHeader, Vec<u8>) =
                     decode(&val).map_err(|e| e.to_string())?;
@@ -1996,7 +1996,7 @@ impl Storage {
         Ok(bytes)
     }
 
-    fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
+    const fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
         let mut prefix = [0u8; BUD_SYMBOL_OBJECT_END];
         let (tag, rest) = prefix.split_at_mut(BUD_SYMBOL_PREFIX.len());
         tag.copy_from_slice(BUD_SYMBOL_PREFIX);
@@ -2414,6 +2414,34 @@ impl BlockchainStorage for Storage {
     }
 }
 
+/// The party store lives in the node's database under `BUD_PARTY:`; the
+/// store writes every key with that prefix itself.
+impl crate::bud::party::store::PartyKv for Storage {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.db.get(key).ok().flatten().map(|v| v.to_vec())
+    }
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), crate::bud::party::PartyError> {
+        self.db
+            .insert(key, value)
+            .map(|_| ())
+            .map_err(|_| crate::bud::party::PartyError::Store("database write"))
+    }
+    fn delete(&mut self, key: &[u8]) -> Result<(), crate::bud::party::PartyError> {
+        self.db
+            .remove(key)
+            .map(|_| ())
+            .map_err(|_| crate::bud::party::PartyError::Store("database write"))
+    }
+    fn keys(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        self.db
+            .scan_prefix(prefix)
+            .keys()
+            .filter_map(Result::ok)
+            .map(|k| k.to_vec())
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2421,6 +2449,49 @@ mod tests {
     use crate::core::address::Address;
     use crate::core::block::Block;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_party_store_keeps_its_sessions_across_a_restart() {
+        use crate::bud::party::session::{PartyKind, PartySession, SessionSecret};
+        use crate::bud::party::store::{PartyKv, PartyStore, PARTY_PREFIX};
+        use crate::bud::party::PeerDirectory;
+        struct All;
+        impl PeerDirectory for All {
+            fn peer_key(&self, a: &[u8; 32]) -> Option<[u8; 32]> {
+                Some(*a)
+            }
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let (me, other) = ([1u8; 32], [2u8; 32]);
+        let session = PartySession::new(vec![me, other], [9; 32], PartyKind::Message, 8, &All)
+            .expect("session");
+        let secret = SessionSecret::from_bytes([7; 32]);
+        {
+            let storage = Storage::new(path.to_str().unwrap()).unwrap();
+            let mut store = PartyStore::new(storage, me, [5; 32], 1 << 20);
+            store.open(&session, &me, Some(&secret)).unwrap();
+            store
+                .send(
+                    session.id(),
+                    b"kept",
+                    crate::bud::party::chain::LinkCodec::Raw,
+                    [0; crate::bud::seal::SEAL_SALT_LEN],
+                )
+                .unwrap();
+            store.kv().db().flush().unwrap();
+        }
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        assert!(storage
+            .keys(PARTY_PREFIX)
+            .iter()
+            .all(|k| k.starts_with(PARTY_PREFIX)));
+        let store = PartyStore::new(storage, me, [5; 32], 1 << 20);
+        assert_eq!(store.sessions(), vec![*session.id()]);
+        assert_eq!(store.head(session.id(), &me).unwrap().objects, 1);
+        assert_eq!(store.secret(session.id()).unwrap().as_bytes(), &[7; 32]);
+        assert_eq!(store.pending(&other), vec![(*session.id(), 0)]);
+    }
 
     #[test]
     fn ldf_certificate_storage_round_trips_and_refuses_another_height() {

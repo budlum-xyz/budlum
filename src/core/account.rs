@@ -634,7 +634,7 @@ impl Validator {
     /// same validator stake set. Leader election needs the HCLE Chain
     /// besides, registered on its own.
     #[must_use]
-    pub fn has_consensus_keys(&self) -> bool {
+    pub const fn has_consensus_keys(&self) -> bool {
         !self.bls_public_key.is_empty() && !self.lane_key.is_empty()
     }
 
@@ -644,7 +644,7 @@ impl Validator {
     /// BLS + Proof-of-Possession and a lane key before it can count toward
     /// quorum.
     #[must_use]
-    pub fn is_consensus_ready(&self) -> bool {
+    pub const fn is_consensus_ready(&self) -> bool {
         self.has_consensus_keys() && !self.pop_signature.is_empty()
     }
 
@@ -690,12 +690,12 @@ impl Validator {
     /// Shared security restaked weight, capped and recomputed at every epoch
     /// boundary.
     #[must_use]
-    pub fn voting_weight(&self) -> u64 {
+    pub const fn voting_weight(&self) -> u64 {
         self.stake.saturating_add(self.restaked_weight)
     }
 
     #[must_use]
-    pub fn effective_stake(&self) -> u64 {
+    pub const fn effective_stake(&self) -> u64 {
         if self.slashed || self.jailed {
             0
         } else {
@@ -703,7 +703,7 @@ impl Validator {
         }
     }
     #[must_use]
-    pub fn is_eligible(&self, current_epoch: u64) -> bool {
+    pub const fn is_eligible(&self, current_epoch: u64) -> bool {
         self.active && !self.slashed && (!self.jailed || current_epoch >= self.jail_until)
     }
 }
@@ -4076,12 +4076,23 @@ impl AccountState {
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
+        // A handover drawn at this boundary burned the former owner's NFT:
+        // it leaves the NFT registry in the same step.
+        for (nft, holder) in self.bud.take_nft_burns() {
+            let holder = crate::core::address::Address::from(holder);
+            if let Some(id) = self.nft_registry.owned_id_for_bud_nft(&holder, &nft) {
+                // The id was just read as the holder's own, so the burn
+                // cannot be refused for ownership.
+                let _ = self.nft_registry.burn(id, &holder);
+            }
+        }
         // A domain whose data object lost its custody (or the object) loses
         // its data availability at the same boundary.
         let bud = &self.bud;
-        self.settlement
-            .domain_data
-            .refresh(|object| bud.object(object).is_some_and(|e| e.custody_stands()));
+        self.settlement.domain_data.refresh(|object| {
+            bud.object(object)
+                .is_some_and(super::super::bud::registry::ObjectEntry::custody_stands)
+        });
     }
 
     /// Install the custody directory built from the validator set, as
@@ -4445,11 +4456,7 @@ impl AccountState {
                                 .unwrap_or_else(|_| STATE_SERIALIZE_FAILED.to_vec());
                             sha2::Sha256::digest(&bytes).as_slice() == evidence_hash
                         });
-                if !evidence_matches {
-                    tracing::warn!(
-                        "Rejecting SlashValidator {address}: no eligible unconsumed validator slashing record matching the committed evidence_hash"
-                    );
-                } else {
+                if evidence_matches {
                     self.governance.consumed_slash_evidence.insert(slash_digest);
                     let committed_before = self.total_bud_committed();
                     if let Some(v) = self.validators.get_mut(address) {
@@ -4489,6 +4496,10 @@ impl AccountState {
                             "Executing Governance: Slashed validator {address} (evidence-verified)"
                         );
                     }
+                } else {
+                    tracing::warn!(
+                        "Rejecting SlashValidator {address}: no eligible unconsumed validator slashing record matching the committed evidence_hash"
+                    );
                 }
             }
             ProposalType::PoaAddAdmin { domain_id, admin } => {
@@ -4592,7 +4603,7 @@ impl AccountState {
                 // Wire ParameterUpdate into RegistryParams with bounds.
                 match self.apply_registry_parameter_update(key, value) {
                     Ok(()) => {
-                        tracing::info!("Executing Governance: Parameter {key} updated to {value}")
+                        tracing::info!("Executing Governance: Parameter {key} updated to {value}");
                     }
                     Err(e) => tracing::warn!("Rejecting ParameterUpdate {key}={value}: {e}"),
                 }
@@ -4742,7 +4753,7 @@ impl AccountState {
             ProposalType::BnsSetBaseCost { base_cost } => {
                 match self.bns_registry.set_base_cost(*base_cost) {
                     Ok(()) => {
-                        tracing::info!("Executing Governance: BNS base cost updated to {base_cost}")
+                        tracing::info!("Executing Governance: BNS base cost updated to {base_cost}");
                     }
                     Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
                 }
@@ -5701,7 +5712,7 @@ impl AccountState {
     /// `u64::MAX`; past it the counter saturates upward, which records at
     /// least the destruction that occurred and so never reopens issuance
     /// headroom. A wrapping or clamped-down counter would.
-    fn checked_burned_total(&self, amount: u64) -> u64 {
+    const fn checked_burned_total(&self, amount: u64) -> u64 {
         self.burned_total.saturating_add(amount)
     }
 
@@ -5902,7 +5913,7 @@ impl AccountState {
 
     /// Mark the transaction being applied as useful carriage (see
     /// [`Self::useful_carriage`]).
-    pub fn note_useful_carriage(&mut self) {
+    pub const fn note_useful_carriage(&mut self) {
         self.useful_carriage = true;
     }
 

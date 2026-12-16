@@ -300,7 +300,7 @@ impl Custody {
     ///
     /// Bytes of the fixed part and the bitmap: what a healthy object costs.
     #[must_use]
-    pub fn base_bytes(&self) -> usize {
+    pub const fn base_bytes(&self) -> usize {
         // due epoch, placement (epoch, seed, directory), bitmap.
         8 + 8 + 32 + 32 + self.acks.len()
     }
@@ -334,7 +334,7 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    fn seg(&self) -> Option<Segmentation> {
+    const fn seg(&self) -> Option<Segmentation> {
         Segmentation::new(self.record.object_len, &self.record.profile)
     }
 
@@ -436,6 +436,25 @@ impl View<'_> {
         shares
     }
 
+    /// Whether `holder` may keep symbol `esi` of `segment`: a live share
+    /// covers it, or a renewal assigned to `holder` and not yet acknowledged
+    /// does. A new holder stores the rebuilt symbols before it acknowledges,
+    /// so its share must admit them while the replaced one still stands.
+    #[must_use]
+    pub fn admits_symbol(&self, holder: &Address, segment: u64, esi: u32) -> bool {
+        let covers = |share: &Share| {
+            share.validator == *holder
+                && esi >= share.first_esi
+                && u64::from(esi) < u64::from(share.first_esi) + u64::from(share.symbols)
+        };
+        self.live_shares(segment).iter().any(|s| covers(&s.share))
+            || self
+                .custody
+                .renewals
+                .iter()
+                .any(|r| r.segment == segment && !r.acked && covers(&r.share))
+    }
+
     /// This function is exposed for `BudRegistry::holder_shares` in `src/bud/registry.rs`
     /// (both files define the name, so the idle scan cannot attribute the call)
     /// and for the tests in `src/bud/symbol_protocol.rs`.
@@ -461,6 +480,23 @@ impl View<'_> {
         let mut replaced: BTreeMap<u64, BTreeSet<Address>> = BTreeMap::new();
         for r in self.custody.renewals.iter().filter(|r| r.acked) {
             replaced.entry(r.segment).or_default().insert(r.replaces);
+        }
+        // Every segment but the last carries the same `k`, so when the whole
+        // directory holds every segment and no renewal replaced anyone, the
+        // per-holder sum is a product: the work does not grow with the
+        // segment count.
+        let n = self.segments();
+        if replaced.is_empty() && n > 0 {
+            if let (Some(first), Some(last)) = (self.everyone_holds(0), self.everyone_holds(n - 1))
+            {
+                let per = u64::from(first)
+                    .saturating_mul(n - 1)
+                    .saturating_add(u64::from(last));
+                for h in self.directory.holders() {
+                    out.insert(h.address, (h.class, per));
+                }
+                return out;
+            }
         }
         for segment in 0..self.segments() {
             let gone = replaced.get(&segment);
@@ -508,7 +544,7 @@ impl View<'_> {
     /// (proven against the record's segments root), or a space the chain
     /// opened later. With the first ESI and the symbol count of that root.
     #[must_use]
-    pub fn root_of(&self, segment: u64, esi: u32) -> Option<(Option<[u8; 32]>, u32, u32)> {
+    fn root_of(&self, segment: u64, esi: u32) -> Option<(Option<[u8; 32]>, u32, u32)> {
         if esi < self.record.symbols_per_segment {
             return Some((None, 0, self.record.symbols_per_segment));
         }
@@ -545,25 +581,22 @@ impl View<'_> {
         if u64::from(proof.esi - first) != proof.position {
             return false;
         }
-        let root = match space_root {
-            Some(root) => {
-                if root != proof.segment_root || !proof.segment_path.is_empty() {
-                    return false;
-                }
-                root
+        let root = if let Some(root) = space_root {
+            if root != proof.segment_root || !proof.segment_path.is_empty() {
+                return false;
             }
-            None => {
-                if !verify_segment_root(
-                    &self.record.segments_root,
-                    self.segments(),
-                    proof.segment,
-                    &proof.segment_root,
-                    &proof.segment_path,
-                ) {
-                    return false;
-                }
-                proof.segment_root
+            root
+        } else {
+            if !verify_segment_root(
+                &self.record.segments_root,
+                self.segments(),
+                proof.segment,
+                &proof.segment_root,
+                &proof.segment_path,
+            ) {
+                return false;
             }
+            proof.segment_root
         };
         let ctx = ProofContext {
             symbol_root: root,

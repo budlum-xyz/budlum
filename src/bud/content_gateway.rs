@@ -1,5 +1,5 @@
 //! B.U.D. content gateway (`bud::content_gateway`).
-//! exposed for HTTP/RPC content gateway endpoints and symbol exchange handlers.
+//! `src/bud/rpc.rs` and `src/bns/bud.rs` serve content through it.
 //!
 //! Replaces legacy gateway serving with B.U.D.'s two-mode delivery:
 //! 1. **Default client-decoded delivery (G3/G4)**: collects `>= k + 2` verified
@@ -16,9 +16,12 @@ use super::content_ref::ContentRef;
 use super::fountain::VerifiedSymbol;
 use super::pipeline::{view_public, view_sealed, ObjectRecord};
 use super::registry::BudRegistry;
+#[cfg(test)]
+use super::symbol_protocol::verify_symbol_range_response;
+#[cfg(test)]
 use super::symbol_protocol::{
-    verify_symbol_range_response, LinkMetering, MobileServePolicy, SymbolPeerLimiter,
-    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse,
+    LinkMetering, MobileServePolicy, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest,
+    SymbolRangeResponse,
 };
 use super::view::{
     collect_symbols_full_then_mobile, fallback_decode_public, NetworkSymbolSource, PaidViewReceipt,
@@ -34,6 +37,9 @@ pub type ContentGatewayError = ViewBudError;
 
 /// Bundle of `>= k + 2` symbols per segment returned by [`BudContentGateway`]
 /// for client-side verification and decoding.
+///
+/// Convenience: what `fetch_symbol_bundle` returns; `src/bud/rpc.rs` fetches and decodes
+/// bundles.
 #[derive(Debug, Clone)]
 pub struct GatewaySymbolBundle {
     /// On-chain record binding `content_id`, `commitment`, and `symbol_roots`.
@@ -136,12 +142,12 @@ impl BudContentGateway {
 
     /// Enforce peer symbol-request rate limits, Mobile Wi-Fi/cellular link policy,
     /// and Merkle range verification on `/budlum/bud/symbols/1`.
-    /// Convenience: exposed for symbol request-response handler and RPC symbol serving.
     ///
     /// # Errors
     ///
     /// Returns `SymbolExchangeError` if rate limits, link policy, or Merkle verification fail.
-    pub fn serve_verified_symbol_exchange(
+    #[cfg(test)]
+    fn serve_verified_symbol_exchange(
         limiter: &mut SymbolPeerLimiter,
         mobile_policy: &mut MobileServePolicy,
         peer_link: (&[u8; 32], LinkMetering, u64),
@@ -237,6 +243,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback, b"gateway delivered bud content");
+    }
+
+    #[test]
+    fn gateway_fetches_each_share_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNetwork<'a> {
+            inner: &'a MemorySymbolNetwork,
+            calls: AtomicUsize,
+        }
+        impl NetworkSymbolSource for CountingNetwork<'_> {
+            fn fetch_holder_symbols(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &crate::bud::registry::ObjectKey,
+                segment: u64,
+                first_esi: u32,
+                count: u32,
+            ) -> Vec<crate::bud::fountain::Symbol> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .fetch_holder_symbols(holder, object, segment, first_esi, count)
+            }
+
+            fn fetch_segment_path(
+                &self,
+                holder: &crate::bud::registry::Address,
+                object: &crate::bud::registry::ObjectKey,
+                segment: u64,
+            ) -> Option<([u8; 32], Vec<crate::bud::custody::PathStep>)> {
+                self.inner.fetch_segment_path(holder, object, segment)
+            }
+        }
+
+        let payload = b"single pass gateway fetch".repeat(4);
+        let up = prepare_public_upload(&payload, &PROFILE, &BudLimits::default(), space()).unwrap();
+        let key = up.record.commitment;
+        let cref = ContentRef::new(up.record.content_id, key, None).unwrap();
+        let mut reg = BudRegistry::with_full_custodians(4);
+        reg.register_placed([1; 32], up.record.clone(), 0, 10)
+            .unwrap();
+        let mut net = MemorySymbolNetwork::default();
+        net.push_object(&reg, &key, &up.segments, &up.segment_roots);
+        let view = reg.object_view(&key).unwrap();
+        let expected: usize = (0..view.segments())
+            .map(|seg| view.live_shares(seg).len())
+            .sum();
+
+        let counting = CountingNetwork {
+            inner: &net,
+            calls: AtomicUsize::new(0),
+        };
+        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &counting).unwrap();
+        assert_eq!(
+            view_public(&bundle.record, bundle.symbols).unwrap(),
+            payload
+        );
+        assert_eq!(counting.calls.load(Ordering::Relaxed), expected);
     }
 
     #[test]

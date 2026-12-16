@@ -42,6 +42,10 @@ pub mod bridge_negatives;
 #[cfg(test)]
 pub mod bud_custody_acceptance;
 #[cfg(test)]
+pub mod bud_fuzz_seeds;
+#[cfg(test)]
+pub mod bud_party_records;
+#[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]
 pub mod chain_id_registry_locks;
@@ -166,6 +170,8 @@ pub mod state_recovery;
 pub mod target_700;
 #[cfg(test)]
 pub mod tendermint_bisection_door;
+#[cfg(test)]
+pub mod testnet_closed_doors;
 #[cfg(test)]
 pub mod testnet_closed_features;
 #[cfg(test)]
@@ -307,6 +313,8 @@ pub mod rpc_ai_coverage;
 // The Solana compatibility door: every row answered and refused on the real wire.
 #[cfg(test)]
 pub mod rpc_door_solana;
+#[cfg(test)]
+pub mod rpc_party_and_upload_doors;
 
 // Success and refusal RPC coverage for BNS, bridge, encoding/relayer, and role registry.
 #[cfg(test)]

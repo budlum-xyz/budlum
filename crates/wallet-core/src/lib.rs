@@ -27,6 +27,8 @@
 
 #[cfg(test)]
 mod api_surface_tests;
+/// A `.bud` site's app bundle, verified against a header the page trusts.
+pub mod app_bundle;
 mod bip39_wordlist;
 /// `.bud` recipient validation and Merkle state-proof verification.
 pub mod bns;
@@ -532,6 +534,30 @@ pub mod wasm_bindings {
         headers: &BrowserHeaderBook,
     ) -> Result<String, JsError> {
         crate::bns::resolve_bns(name, &answers, &headers.inner)
+            .map(|v| v.to_json())
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Verify the app bundle of `name` (`bud_bnsGetAppBundle`) and its
+    /// proof (`bud_bnsProof`) against `headers`. Returns the bundle's
+    /// digest, the manifest object and the policy as JSON; a page compares
+    /// the digest with the gateway's `x-bud-app-bundle` header.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::app_bundle::verify_app_bundle`].
+    ///
+    /// Convenience: a `#[wasm_bindgen]` export a browser page calls as
+    /// `verify_app_bundle`; the Rust name keeps it apart from the verifier
+    /// it wraps.
+    #[wasm_bindgen(js_name = verify_app_bundle)]
+    pub fn verify_site_app_bundle(
+        name: &str,
+        bundle_json: &str,
+        proof_json: &str,
+        headers: &BrowserHeaderBook,
+    ) -> Result<String, JsError> {
+        crate::app_bundle::verify_app_bundle(name, bundle_json, proof_json, &headers.inner)
             .map(|v| v.to_json())
             .map_err(|e| JsError::new(&e))
     }

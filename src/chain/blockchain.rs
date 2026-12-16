@@ -315,7 +315,7 @@ impl Blockchain {
     /// This is a consensus parameter and must be set identically on every
     /// node of the chain before the activation height.
     #[must_use]
-    pub fn with_sharding(mut self, sharding: crate::sharding::ShardingConfig) -> Self {
+    pub const fn with_sharding(mut self, sharding: crate::sharding::ShardingConfig) -> Self {
         self.sharding = sharding;
         self
     }
@@ -895,27 +895,7 @@ impl Blockchain {
         // gate, as the live path did when it applied them.
         state.execution_domain = consensus.domain_kind();
 
-        if !loaded_chain {
-            let genesis = resolved_genesis_config.build_genesis_block();
-            if let Some(ref store) = storage {
-                let mut accounts_to_save = Vec::new();
-                for (pubkey, account) in &state.accounts {
-                    accounts_to_save.push((*pubkey, account.clone()));
-                }
-                let batch = crate::persistence::traits::DurableCommitBatch {
-                    block: genesis.clone(),
-                    state_root: genesis.state_root.clone(),
-                    finality_cert: None,
-                    global_headers: Vec::new(),
-                    bridge_state: Some(state.bridge_state.clone()),
-                    accounts: accounts_to_save,
-                };
-                if let Err(e) = store.commit_durable_batch(&batch) {
-                    error!("Failed to persist genesis block to storage: {:?}", e);
-                }
-            }
-            chain_vec.push(genesis);
-        } else {
+        if loaded_chain {
             // VERIFICATION CHAIN:
             // Check that the existing genesis block in DB matches resolved_genesis_config / network config!
             let db_genesis = &chain_vec[0];
@@ -958,6 +938,26 @@ impl Blockchain {
                 #[cfg(test)]
                 panic!("Startup Network Magic mismatch!");
             }
+        } else {
+            let genesis = resolved_genesis_config.build_genesis_block();
+            if let Some(ref store) = storage {
+                let mut accounts_to_save = Vec::new();
+                for (pubkey, account) in &state.accounts {
+                    accounts_to_save.push((*pubkey, account.clone()));
+                }
+                let batch = crate::persistence::traits::DurableCommitBatch {
+                    block: genesis.clone(),
+                    state_root: genesis.state_root.clone(),
+                    finality_cert: None,
+                    global_headers: Vec::new(),
+                    bridge_state: Some(state.bridge_state.clone()),
+                    accounts: accounts_to_save,
+                };
+                if let Err(e) = store.commit_durable_batch(&batch) {
+                    error!("Failed to persist genesis block to storage: {:?}", e);
+                }
+            }
+            chain_vec.push(genesis);
         }
 
         let mut snapshot_height = 0;
@@ -4044,18 +4044,19 @@ impl Blockchain {
         let notice = epoch_checkpoints.saturating_mul(LANE_A_HANDOVER_NOTICE_EPOCHS);
         if map.leaves_left(epoch) <= notice && !ldf.lane_a_next.contains_key(&member) {
             let era_start = epoch.saturating_add(1);
-            match self.consensus.lane_a_handover_key(self.chain_id, era_start) {
-                Some(next) => warn!(
+            if let Some(next) = self.consensus.lane_a_handover_key(self.chain_id, era_start) {
+                warn!(
                     height,
                     era_end = map.era_end(),
                     next_key = %hex::encode(next.to_bytes()),
                     "the lane A era ends soon: run `bud validator handover --era-start {era_start}`"
-                ),
-                None => warn!(
+                );
+            } else {
+                warn!(
                     height,
                     era_end = map.era_end(),
                     "the lane A era ends soon and no next-era key is registered"
-                ),
+                );
             }
         }
         true
@@ -5893,8 +5894,10 @@ impl Blockchain {
             return;
         }
         for _ in 0..ROUNDS {
-            let Some((frame, transactions)) =
-                self.agg_node.as_ref().and_then(|node| node.block_input())
+            let Some((frame, transactions)) = self
+                .agg_node
+                .as_ref()
+                .and_then(super::super::aggregation::node::AggNode::block_input)
             else {
                 return;
             };
@@ -7483,7 +7486,7 @@ impl Blockchain {
     ///
     /// Mirrors `mainnet_requires_signed_remote_snapshot`, which is the
     /// established way this file asks the question.
-    fn mainnet_chain_id(&self) -> bool {
+    const fn mainnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
                 .chain_id()
@@ -7492,7 +7495,7 @@ impl Blockchain {
 
     /// True when this chain is devnet, by chain id. The development credit
     /// paths run here and nowhere else.
-    fn devnet_chain_id(&self) -> bool {
+    const fn devnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Devnet
                 .chain_id()
@@ -8870,7 +8873,7 @@ impl Blockchain {
         Ok(Some(snapshot))
     }
 
-    fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
+    const fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
                 .chain_id()
@@ -9355,7 +9358,7 @@ impl Blockchain {
     /// is non-zero, fits the sample ceiling, and is met by both the report's
     /// declared threshold and its sample count. Every other proof kind is
     /// priced by what it carries, not by governance, so it always qualifies.
-    fn report_satisfies_live_threshold(
+    const fn report_satisfies_live_threshold(
         report: &crate::registry::evidence::SlashingReport,
         live_threshold: u64,
     ) -> bool {
@@ -9828,11 +9831,11 @@ impl Blockchain {
             Some(agg) => agg.checkpoint_height != vote.checkpoint_height,
         };
         if off_round {
-            if !self
+            if self
                 .state
                 .validators
                 .get(&vote.voter_id)
-                .is_some_and(|v| !v.bls_public_key.is_empty())
+                .is_none_or(|v| v.bls_public_key.is_empty())
             {
                 return Err(
                     "Rejecting early prevote: voter is not a registered validator with a BLS key"
@@ -9876,7 +9879,7 @@ impl Blockchain {
             // quorum is in, and it is published once.
             self.replay_early_precommits();
         }
-        result.map_err(|e| e.clone())
+        result
     }
 
     pub fn handle_precommit(&mut self, vote: Precommit) -> Result<Option<FinalityCert>, String> {
@@ -9998,11 +10001,11 @@ impl Blockchain {
                 .as_ref()
                 .is_some_and(|agg| !agg.prevote_quorum_reached)
         {
-            if !self
+            if self
                 .state
                 .validators
                 .get(&vote.voter_id)
-                .is_some_and(|v| !v.bls_public_key.is_empty())
+                .is_none_or(|v| v.bls_public_key.is_empty())
             {
                 return Err(
                     "Rejecting early precommit: voter is not a registered validator with a BLS key"
@@ -10045,7 +10048,7 @@ impl Blockchain {
         for report in reports {
             self.enqueue_pending_slashing_report(report);
         }
-        result.map_err(|e| e.clone())?;
+        result?;
 
         if !quorum_reached {
             return Ok(None);
@@ -10892,7 +10895,7 @@ impl Blockchain {
             let intent_registry = &self.state.settlement.relayer_policy;
             m.relayer_intent_rows
                 .set(i64::try_from(intent_registry.intents.len()).unwrap_or(i64::MAX));
-            let bid_count: usize = intent_registry.bids.values().map(|bids| bids.len()).sum();
+            let bid_count: usize = intent_registry.bids.values().map(std::vec::Vec::len).sum();
             m.relayer_bid_rows
                 .set(i64::try_from(bid_count).unwrap_or(i64::MAX));
             let escrowed_atoms: u128 = intent_registry
@@ -10933,7 +10936,7 @@ impl Blockchain {
                 .state
                 .poa_admitted
                 .values()
-                .map(|members| members.len())
+                .map(std::collections::BTreeSet::len)
                 .sum();
             m.poa_admitted_authorities
                 .set(i64::try_from(admitted_authorities).unwrap_or(i64::MAX));
@@ -11149,6 +11152,178 @@ impl Blockchain {
             self.prune_persisted_unregistered_bud_symbols();
             self.last_bud_disk_prune_epoch = self.state.epoch_index;
         }
+    }
+}
+
+/// The shares this node keeps for `holder`, as the duty planner reads them:
+/// every symbol re-verified against the live registry on read.
+struct NodeShares<'a> {
+    chain: &'a Blockchain,
+    holder: [u8; 32],
+}
+
+impl crate::bud::duty::ShareStore for NodeShares<'_> {
+    fn item(
+        &self,
+        object: &[u8; 32],
+        segment: u64,
+        esi: u32,
+    ) -> Option<crate::bud::symbol_protocol::VerifiedSymbolItem> {
+        self.chain
+            .fetch_verified_bud_symbols(&self.holder, object, segment, esi, 1)
+            .ok()?
+            .items
+            .into_iter()
+            .find(|item| item.symbol.esi == esi)
+    }
+
+    fn holds_range(&self, object: &[u8; 32], segment: u64, first_esi: u32, count: u32) -> bool {
+        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
+        let end = u64::from(first_esi).saturating_add(u64::from(count));
+        let mut at = u64::from(first_esi);
+        while at < end {
+            let Ok(start) = u32::try_from(at) else {
+                return false;
+            };
+            let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
+                .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
+            let Ok(found) =
+                self.chain
+                    .fetch_verified_bud_symbols(&self.holder, object, segment, start, page)
+            else {
+                return false;
+            };
+            if found.items.len() != page as usize {
+                return false;
+            }
+            at = at.saturating_add(u64::from(page));
+        }
+        true
+    }
+}
+
+/// What the duty worker reads from the chain at one block.
+#[derive(Debug, Clone)]
+pub struct DutyView {
+    /// The block height.
+    pub height: u64,
+    /// The chain id the duty transactions are signed for.
+    pub chain_id: u64,
+    /// The node's next nonce in committed state.
+    pub nonce: u64,
+    /// Whether the node's account is a duty-lane signer (an active
+    /// validator): only then does a duty transaction pass the pool's own
+    /// floor and its lane.
+    pub duty_signer: bool,
+    /// The consensus fee floor. A duty transaction pays it like every
+    /// other: the lane lifts the pool's floor above it, not this one.
+    pub fee: u64,
+    /// The node's duties at this block.
+    pub plan: crate::bud::duty::DutyPlan,
+    /// The renewals this node rebuilds at this block, each with the
+    /// verified symbols of its own share of the segment.
+    pub repairs: Vec<(
+        crate::bud::duty::RepairJob,
+        Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+    )>,
+}
+
+impl DutyView {
+    /// The unsigned duty transaction `node` sends at `nonce`: no value, the
+    /// consensus fee floor this view names, the duty itself as the payload.
+    #[must_use]
+    pub fn transaction(
+        &self,
+        node: Address,
+        duty: Box<crate::bud::tx::BudTx>,
+        nonce: u64,
+    ) -> Transaction {
+        Transaction::new_with_chain_id(
+            node,
+            Address::zero(),
+            0,
+            self.fee,
+            nonce,
+            Vec::new(),
+            self.chain_id,
+            crate::core::transaction::TransactionType::Bud(duty),
+        )
+    }
+}
+
+impl Blockchain {
+    /// The duties of `node` at the current head, planned over the registry
+    /// and the shares this node keeps for `node`.
+    #[must_use]
+    pub fn bud_duty_view(&self, node: &Address) -> DutyView {
+        let holder = *node.as_bytes();
+        let store = NodeShares {
+            chain: self,
+            holder,
+        };
+        let height = self.chain.len().saturating_sub(1) as u64;
+        let at = crate::bud::duty::DutyAt {
+            node: holder,
+            epoch: self.state.epoch_index,
+            height,
+            blocks_per_epoch: crate::core::chain_config::epoch_len_for_chain_id(self.chain_id),
+            lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+        };
+        let plan = crate::bud::duty::plan(&self.state.bud, &store, &at);
+        let repairs = plan
+            .tasks
+            .iter()
+            .filter_map(|task| match task {
+                crate::bud::duty::DutyTask::Repair { object, renewal } => {
+                    crate::bud::duty::repair_job(&self.state.bud, object, renewal, &holder)
+                }
+                _ => None,
+            })
+            .map(|job| {
+                let own = self.own_repair_symbols(&holder, &job);
+                (job, own)
+            })
+            .collect();
+        DutyView {
+            height,
+            chain_id: self.chain_id,
+            nonce: self.state.get_nonce(node),
+            duty_signer: self.active_duty_validators().contains(node),
+            fee: self.state.base_fee,
+            plan,
+            repairs,
+        }
+    }
+
+    /// The verified symbols this node keeps of its own shares of `job`'s
+    /// segment, at most the symbols the decoder needs.
+    fn own_repair_symbols(
+        &self,
+        holder: &[u8; 32],
+        job: &crate::bud::duty::RepairJob,
+    ) -> Vec<crate::bud::symbol_protocol::VerifiedSymbolItem> {
+        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
+        let needed = job.needed_symbols() as usize;
+        let mut out = Vec::new();
+        for source in job.sources.iter().filter(|s| s.holder == *holder) {
+            let end = u64::from(source.first_esi) + u64::from(source.symbols);
+            let mut at = u64::from(source.first_esi);
+            while at < end && out.len() < needed {
+                let Ok(start) = u32::try_from(at) else {
+                    break;
+                };
+                let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
+                    .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
+                if let Ok(found) =
+                    self.fetch_verified_bud_symbols(holder, &job.object, job.segment, start, page)
+                {
+                    out.extend(found.items);
+                }
+                at = at.saturating_add(u64::from(page));
+            }
+        }
+        out.truncate(needed);
+        out
     }
 }
 

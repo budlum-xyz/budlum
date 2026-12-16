@@ -10,32 +10,45 @@
 //!    pricing, and epoch-batched submission counters so public state never
 //!    reveals whether two owners hold the same sealed bytes.
 //!
-//! WIRING: closed - no production transaction consumes this experimental
+//! Closed (`private_dedup` in `.quality/testnet-feature-matrix.toml`): no
+//! production transaction consumes this experimental
 //! transcript model. Its hash-derived shares are not a threshold OPRF and the
 //! caller-supplied plaintext transcript is not a zero-knowledge ownership
 //! proof. The public request/upload methods stay closed on testnet until both
 //! primitives and the transaction admission path are implemented.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use crate::core::address::Address;
 
 /// Domain tag for threshold OPRF partial share derivation and aggregation.
-pub const PRIVATE_DEDUP_OPRF_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_OPRF_V1";
+#[cfg(test)]
+const PRIVATE_DEDUP_OPRF_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_OPRF_V1";
 /// Domain tag for plaintext ownership proof transcripts.
-pub const PRIVATE_DEDUP_OWNERSHIP_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1";
+#[cfg(test)]
+const PRIVATE_DEDUP_OWNERSHIP_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_OWNERSHIP_V1";
 /// Domain tag for blinded NFT field commitments.
-pub const PRIVATE_DEDUP_RECORD_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_RECORD_V1";
+#[cfg(test)]
+const PRIVATE_DEDUP_RECORD_TAG: &[u8] = b"BDLM_BUD_PRIVATE_DEDUP_RECORD_V1";
 
 /// Default per-account OPRF evaluation cap per epoch.
-pub const DEFAULT_OPRF_RATE_LIMIT_PER_EPOCH: u32 = 8;
+#[cfg(test)]
+const DEFAULT_OPRF_RATE_LIMIT_PER_EPOCH: u32 = 8;
 /// Minimum Padme bucket size for sealed envelopes (bytes).
-pub const MIN_SEALED_BUCKET_BYTES: u64 = 256;
+const MIN_DEDUP_BUCKET_BYTES: u64 = 256;
 
 /// Activation gate for private cross-owner deduplication on chain `45261`.
+///
+/// Convenience: the type of `ACTIVATION`. Private deduplication stays unwired by decision:
+/// `.quality/testnet-feature-matrix.toml` lists `private_dedup` closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateDedupActivation {
     /// First block height at which private cross-owner deduplication is open,
@@ -63,7 +76,8 @@ impl PrivateDedupActivation {
 
 /// Why a private deduplication request failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrivateDedupError {
+#[cfg(test)]
+enum PrivateDedupError {
     /// Feature is closed at the current block height.
     ClosedOnNetwork,
     /// Account exceeded its per-epoch OPRF token quota.
@@ -82,11 +96,11 @@ pub enum PrivateDedupError {
 }
 
 /// Padme padded byte bucket, floored at
-/// [`MIN_SEALED_BUCKET_BYTES`].
+/// `MIN_DEDUP_BUCKET_BYTES`.
 #[must_use]
 pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
-    if raw_len <= MIN_SEALED_BUCKET_BYTES {
-        return MIN_SEALED_BUCKET_BYTES;
+    if raw_len <= MIN_DEDUP_BUCKET_BYTES {
+        return MIN_DEDUP_BUCKET_BYTES;
     }
     let exp = 63u32.saturating_sub(raw_len.leading_zeros());
     let exp_bits = 32u32.saturating_sub(exp.leading_zeros());
@@ -103,7 +117,8 @@ pub const fn padme_bucket_bytes(raw_len: u64) -> u64 {
 
 /// Experimental hash transcript share (not a cryptographic OPRF share).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OprfPartialShare {
+#[cfg(test)]
+struct OprfPartialShare {
     /// Committee seat index.
     pub member_index: u16,
     /// Deterministic partial evaluation over the blinded content digest.
@@ -116,16 +131,19 @@ pub struct OprfPartialShare {
 /// hash is neither blinded nor a threshold secret reconstruction. Never use
 /// this API as evidence of content ownership or privacy on a live network.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThresholdOprfCommittee {
+#[cfg(test)]
+struct ThresholdOprfCommittee {
     epoch_secret_seed: [u8; 32],
     threshold: usize,
     committee_size: u16,
 }
 
+#[cfg(test)]
 impl ThresholdOprfCommittee {
     /// Create a committee for `committee_size` seats with `threshold` minimum
     /// partial shares.
     #[must_use]
+    #[cfg(test)]
     pub fn new(epoch_secret_seed: [u8; 32], threshold: usize, committee_size: u16) -> Self {
         let bounded_threshold = threshold.max(1).min(usize::from(committee_size.max(1)));
         Self {
@@ -137,11 +155,8 @@ impl ThresholdOprfCommittee {
 
     /// Produce seat `member_index`'s partial evaluation for `content_digest`.
     #[must_use]
-    pub fn partial_evaluate(
-        &self,
-        member_index: u16,
-        content_digest: &[u8; 32],
-    ) -> OprfPartialShare {
+    #[cfg(test)]
+    fn partial_evaluate(&self, member_index: u16, content_digest: &[u8; 32]) -> OprfPartialShare {
         let mut h = Sha256::new();
         h.update(PRIVATE_DEDUP_OPRF_TAG);
         h.update(b"share");
@@ -160,7 +175,8 @@ impl ThresholdOprfCommittee {
     /// # Errors
     ///
     /// Refuses duplicate, out-of-range, forged, or below-threshold share sets.
-    pub fn finalize_token(
+    #[cfg(test)]
+    fn finalize_token(
         &self,
         content_digest: &[u8; 32],
         shares: &[OprfPartialShare],
@@ -197,7 +213,8 @@ impl ThresholdOprfCommittee {
 /// a verifier receives the secret bytes. This is suitable only for isolated
 /// algorithm tests, not for private sealed-object admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnershipProof {
+#[cfg(test)]
+struct OwnershipProof {
     /// Plain SHA-256 digest of the plaintext proven by the uploader.
     pub plaintext_sha256: [u8; 32],
     /// Declared plaintext byte length before Padme bucket padding.
@@ -208,9 +225,11 @@ pub struct OwnershipProof {
     pub sampled_chunk_mac: [u8; 32],
 }
 
+#[cfg(test)]
 impl OwnershipProof {
     /// Construct an ownership proof from the full `plaintext`.
     #[must_use]
+    #[cfg(test)]
     pub fn prove(
         plaintext: &[u8],
         uploader: &Address,
@@ -232,7 +251,8 @@ impl OwnershipProof {
     /// True iff `self` matches the transcript computed over `plaintext` for
     /// `(uploader, epoch, oprf_token, expected_challenge)`.
     #[must_use]
-    pub fn is_authentic(
+    #[cfg(test)]
+    fn is_authentic(
         &self,
         plaintext: &[u8],
         uploader: &Address,
@@ -256,6 +276,7 @@ impl OwnershipProof {
     }
 }
 
+#[cfg(test)]
 fn ownership_transcript(
     plaintext: &[u8],
     uploader: &Address,
@@ -292,7 +313,8 @@ fn ownership_transcript(
 /// Contains only unlinkable commitments and Padme bucket metadata; never
 /// reveals whether an internal OPRF match occurred.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicSealedNftView {
+#[cfg(test)]
+struct PublicSealedNftView {
     /// Unlinkable blinded object pointer (`SHA-256(tag || nft_id || blind || oprf_token)`).
     pub blinded_object_field: [u8; 32],
     /// Padme-bucketed byte size (`content_len` is never exposed in the clear).
@@ -303,7 +325,8 @@ pub struct PublicSealedNftView {
 
 /// Epoch-batched public summary emitted at epoch boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicEpochDedupSummary {
+#[cfg(test)]
+struct PublicEpochDedupSummary {
     /// Epoch number.
     pub epoch: u64,
     /// Total sealed uploads processed in the epoch (hits + misses combined).
@@ -314,13 +337,15 @@ pub struct PublicEpochDedupSummary {
 
 /// Private validator-side state for rate-limited cross-owner sealed dedup.
 #[derive(Debug, Clone)]
-pub struct PrivateDedupEngine {
+#[cfg(test)]
+struct PrivateDedupEngine {
     /// Maximum OPRF token queries allowed per `(epoch, account)`.
     pub max_queries_per_epoch: u32,
     /// Sealed-pool average fee per Padme-bucketed byte (uniform across hits and
     /// misses so fees never leak deduplication status).
     pub sealed_pool_fee_per_bucket_byte: u64,
     /// Per-`(epoch, account)` OPRF query counter.
+    #[cfg(test)]
     oprf_queries: BTreeMap<(u64, Address), u32>,
     /// Internal sealed table mapping `oprf_token -> canonical_object_commitment`.
     /// Never exposed via public RPC or per-tx state diffs.
@@ -331,11 +356,13 @@ pub struct PrivateDedupEngine {
     pub sealed_endowment_pool: u64,
 }
 
+#[cfg(test)]
 impl Default for PrivateDedupEngine {
     fn default() -> Self {
         Self {
             max_queries_per_epoch: DEFAULT_OPRF_RATE_LIMIT_PER_EPOCH,
             sealed_pool_fee_per_bucket_byte: 2,
+            #[cfg(test)]
             oprf_queries: BTreeMap::new(),
             sealed_index: BTreeMap::new(),
             epoch_summaries: BTreeMap::new(),
@@ -346,7 +373,8 @@ impl Default for PrivateDedupEngine {
 
 /// Input parameters for [`PrivateDedupEngine::submit_sealed_upload`].
 #[derive(Debug, Clone, Copy)]
-pub struct CommitteeUploadRequest<'a> {
+#[cfg(test)]
+struct CommitteeUploadRequest<'a> {
     pub uploader: Address,
     pub epoch: u64,
     pub nft_id: &'a [u8; 32],
@@ -358,6 +386,7 @@ pub struct CommitteeUploadRequest<'a> {
     pub candidate_object_commitment: [u8; 32],
 }
 
+#[cfg(test)]
 impl PrivateDedupEngine {
     /// Reserved token request, closed until a real threshold OPRF and an
     /// activation-height-aware network context are implemented.
@@ -365,8 +394,8 @@ impl PrivateDedupEngine {
     /// # Errors
     ///
     /// Returns [`PrivateDedupError::ClosedOnNetwork`] under the testnet gate.
-    /// Convenience: exposed for B.U.D. threshold OPRF client request builder.
-    pub fn request_oprf_token(
+    #[cfg(test)]
+    fn request_oprf_token(
         &mut self,
         committee: &ThresholdOprfCommittee,
         account: Address,
@@ -385,6 +414,7 @@ impl PrivateDedupEngine {
 
     // Private simulation core. Test-only callers exercise bookkeeping without
     // implying that the public, proof-bearing endpoint has been activated.
+    #[cfg(test)]
     fn request_oprf_token_inner(
         &mut self,
         committee: &ThresholdOprfCommittee,
@@ -412,7 +442,8 @@ impl PrivateDedupEngine {
     /// # Errors
     ///
     /// Returns [`PrivateDedupError::ClosedOnNetwork`] under the testnet gate.
-    pub fn submit_sealed_upload(
+    #[cfg(test)]
+    fn submit_sealed_upload(
         &mut self,
         payer_balance: &mut u64,
         req: &CommitteeUploadRequest<'_>,
@@ -426,6 +457,7 @@ impl PrivateDedupEngine {
         self.submit_sealed_upload_inner(payer_balance, req)
     }
 
+    #[cfg(test)]
     fn submit_sealed_upload_inner(
         &mut self,
         payer_balance: &mut u64,
@@ -498,8 +530,8 @@ impl PrivateDedupEngine {
     /// Publicly visible epoch summary (batched counter only; zero hit/miss
     /// breakdown).
     #[must_use]
-    /// Convenience: exposed for B.U.D. private-dedup epoch summary reader.
-    pub fn public_epoch_summary(&self, epoch: u64) -> PublicEpochDedupSummary {
+    #[cfg(test)]
+    fn public_epoch_summary(&self, epoch: u64) -> PublicEpochDedupSummary {
         self.epoch_summaries
             .get(&epoch)
             .copied()

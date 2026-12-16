@@ -44,6 +44,9 @@ gates = [
     "a_deleted_or_expired_object_can_be_uploaded_again_by_anyone",
     "retired_sets_return_to_their_size_after_retention",
     "the_same_file_sealed_twice_shares_no_field",
+    "the_local_rehearsal_runs_the_seven_storage_steps",
+    "the_large_run_crosses_a_segment_by_one_byte_and_seals_four_gib",
+    "streamed_content_is_the_content_of_the_same_seed",
 ]
 
 [[feature]]
@@ -56,6 +59,114 @@ gates = [
     "grant_rows_are_unlinkable_and_revoke_by_preimage",
     "a_sealed_upload_shows_neither_its_kind_nor_its_name_nor_its_text",
     "after_a_reseal_under_a_new_key_the_old_grant_holder_opens_nothing_new",
+]
+
+[[feature]]
+id = "custody_duty_worker"
+state = "open"
+evidence = "custody_duty_worker_is_open_on_testnet"
+gates = [
+    "a_full_node_acknowledges_only_shares_it_holds_whole",
+    "an_open_audit_is_answered_from_the_store_and_the_chain_takes_it",
+    "the_duty_loop_sends_one_duty_transaction_and_waits_for_it",
+    "an_ack_batch_is_cut_to_the_duty_lane_share",
+    "an_ack_batch_with_one_empty_entry_changes_nothing",
+    "a_node_without_a_duty_key_does_no_duty_and_says_so",
+    "a_validator_signs_its_duty_with_its_account_key",
+    "a_lost_share_is_rebuilt_by_the_named_repairer_and_acknowledged",
+    "a_repairer_that_cannot_decode_sends_nothing",
+    "the_repair_duty_moves_to_the_next_holder_after_twenty_blocks",
+]
+
+[[feature]]
+id = "reference_map"
+state = "open"
+evidence = "reference_map_is_open_on_testnet"
+gates = [
+    "a_map_of_copies_and_literals_round_trips",
+    "a_map_streams_a_content_larger_than_memory",
+    "a_wrong_hint_never_yields_accepted_content",
+    "a_public_map_rebuilds_its_content_as_a_stream_and_checks_it",
+    "a_map_registers_its_edges_and_bonds_its_leaf_bases",
+    "a_map_over_an_unknown_retiring_or_private_base_is_refused",
+    "a_fourth_level_of_maps_is_refused",
+    "a_foreign_map_cannot_be_a_base",
+    "the_reference_share_reaches_the_foreign_bases_endowments",
+    "deleting_a_map_drops_its_parts_and_nothing_else",
+    "a_part_cannot_be_deleted_under_its_map",
+    "a_base_never_expires_before_a_map_that_stands_on_it",
+    "a_refused_map_changes_no_base",
+    "the_edge_tables_agree_after_every_operation",
+    "a_map_tells_its_content_length_without_its_bases",
+    "content_longer_than_one_object_registers_as_parts_and_a_map",
+    "a_composite_round_trips_byte_for_byte_with_one_segment_in_memory",
+    "a_composite_reads_part_after_part_with_one_segment_in_memory",
+    "one_grant_opens_every_part_of_a_sealed_composite",
+    "an_interrupted_composite_upload_resumes_without_registering_twice",
+    "more_than_1024_parts_go_under_intermediate_maps",
+    "a_range_of_a_raw_base_is_read_from_its_source_symbols",
+    "a_range_of_a_framed_base_is_read_through_its_hint",
+    "a_base_larger_than_memory_no_longer_exhausts_the_viewer",
+    "a_repeat_inside_one_content_is_stored_once",
+    "an_explicit_reference_copies_only_verified_runs",
+    "a_map_that_does_not_pay_is_not_used",
+    "a_ref_file_names_its_local_copy_and_its_object",
+    "the_plan_prices_a_composite_as_the_sum_of_its_parts",
+    "put_refuses_before_registering_when_the_balance_cannot_cover_the_whole",
+    "the_documented_fee_examples_hold",
+    "the_index_candidates_read_stay_within_the_reference_budget",
+]
+
+[[feature]]
+id = "gateway_upload"
+state = "open"
+evidence = "gateway_upload_is_open_on_testnet"
+gates = [
+    "a_gateway_upload_reaches_every_first_holder",
+    "an_upload_finish_before_registration_delivers_nothing",
+    "a_full_delivery_queue_refuses_new_sessions",
+    "a_failed_push_is_sent_again",
+    "upload_finish_queues_a_new_object_until_its_registration",
+]
+
+[[feature]]
+id = "site_publishing"
+state = "open"
+evidence = "site_publishing_is_open_on_testnet"
+gates = [
+    "a_published_site_is_served_by_the_gateway_from_its_manifest",
+    "publish_site_delivers_every_share_before_it_returns",
+    "a_second_publish_uploads_only_changed_files",
+    "a_site_the_gateway_cannot_serve_is_refused_before_anything_is_paid",
+    "a_published_site_manifest_executes_in_consensus_and_its_proof_verifies",
+    "an_app_bundle_verifies_against_a_trusted_root_and_refuses_a_swapped_manifest",
+    "a_policy_the_name_does_not_bind_is_refused",
+    "a_name_proved_against_another_state_root_is_refused",
+    "the_gateway_decodes_a_site_from_symbols_without_a_paid_decode",
+    "a_site_answer_carries_the_bundle_digest_only_when_it_verifies",
+    "app_bundle_digest_matches_the_wallet_vector",
+    "the_wallet_bundle_digest_is_the_nodes",
+]
+
+[[feature]]
+id = "reference_discovery"
+state = "closed"
+evidence = "reference_discovery_is_closed_on_testnet"
+
+[[feature]]
+id = "object_handover"
+state = "open"
+evidence = "object_handover_is_open_on_testnet"
+gates = [
+    "an_owner_delete_hands_the_object_to_a_standing_nft_holder",
+    "a_base_with_a_foreign_dependent_is_handed_over_not_deleted",
+    "the_successor_is_drawn_from_the_seed_and_weighted_by_lifetime",
+    "a_handover_burns_the_deleters_nft_at_the_draw",
+    "binding_to_another_owners_public_object_pays_its_share",
+    "an_object_with_only_own_dependents_refuses_deletion",
+    "a_non_owner_unbinds_its_last_reference_without_deleting_the_object",
+    "a_no_base_object_is_deleted_at_once_whatever_is_bound_to_it",
+    "a_taken_down_base_serves_only_its_dependents_until_they_leave",
 ]
 
 [[feature]]
@@ -114,8 +225,6 @@ id = "reference_fabric"
 state = "open"
 evidence = "reference_fabric_is_open_on_testnet"
 gates = [
-    "a_burned_base_retires_through_a_successor_and_completes_on_its_lineage",
-    "a_tampered_lineage_does_not_complete_a_retirement",
     "deleted_content_uploads_again_and_is_offered_as_a_base_again",
     "a_near_copy_is_stored_as_a_delta_under_one_percent_and_views_back",
     "sealed_content_is_never_offered_as_a_base",
@@ -167,8 +276,14 @@ id = "bud_live"
 state = "open"
 evidence = "bud_live_is_open_on_testnet"
 gates = [
-    "bud_live_stream_segments_chain_in_order",
-    "a_live_segment_is_admitted_with_its_link",
+    "a_session_id_binds_its_parties_and_nonce",
+    "a_party_chain_links_every_object_to_the_one_before",
+    "a_sealed_live_object_opens_only_with_its_sender_key",
+    "an_archive_verifies_against_the_heads_it_was_made_from",
+    "a_reordered_or_dropped_link_breaks_the_chain",
+    "a_call_streams_both_ways_and_both_heads_agree",
+    "a_slow_receiver_coalesces_and_loses_nothing",
+    "a_three_party_call_delivers_every_link_to_every_other_party",
 ]
 
 [[feature]]
@@ -203,12 +318,8 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "open"
-evidence = "live_stream_is_open_on_testnet"
-gates = [
-    "bud_live_viewer_join_goes_through_the_gateway",
-    "bud_live_broadcast_emits_sources_before_repairs",
-]
+state = "closed"
+evidence = "live_stream_is_closed_on_testnet"
 
 [[feature]]
 id = "move_sui"
@@ -224,6 +335,11 @@ evidence = "near_wasm_is_closed_on_testnet"
 id = "note_registry"
 state = "closed"
 evidence = "note_registry_is_closed_on_testnet"
+
+[[feature]]
+id = "object_replacement"
+state = "closed"
+evidence = "object_replacement_is_closed_on_testnet"
 
 [[feature]]
 id = "object_layer"
@@ -309,3 +425,83 @@ gates = [
     "an_equal_work_fork_at_the_same_height_neither_freezes_nor_slashes_through_a_work_witness",
     "a_real_stale_bitcoin_block_is_withdrawn_once_the_canonical_chain_outgrows_it_by_the_depth",
 ]
+
+[[feature]]
+id = "optical_layouts"
+state = "open"
+evidence = "optical_layouts_is_open_on_testnet"
+gates = [
+    "frames_stream_from_a_source_with_one_segment_in_memory",
+    "the_video_commitment_is_the_same_streamed_and_whole",
+    "frames_in_any_order_rebuild_the_object",
+    "no_more_than_four_segments_decode_at_once",
+    "forty_eight_symbols_in_one_picture_read_back_by_direct_sampling",
+    "the_three_planes_read_back_through_the_detector",
+    "a_layout_wider_than_the_png_ceiling_is_refused",
+    "a_blank_slot_is_no_frame",
+    "the_detector_never_sees_a_tiled_picture",
+    "one_dense_symbol_is_within_its_size_bound",
+    "a_frame_stream_is_the_frames_plus_four_bytes_each",
+    "an_apng_plays_back_to_the_same_frames",
+    "a_container_is_recognized_by_its_magic",
+    "a_derivative_plays_back_to_its_content_through_its_base",
+    "offline_play_checks_the_expected_commitment",
+    "a_self_contained_directory_plays_without_the_network",
+]
+
+[[feature]]
+id = "optical_camera"
+state = "closed"
+evidence = "optical_camera_is_closed_on_testnet"
+
+[[feature]]
+id = "party_custody"
+state = "open"
+evidence = "party_custody_is_open_on_testnet"
+gates = [
+    "a_voice_message_reaches_the_other_party_and_only_it",
+    "a_push_from_a_peer_that_is_not_the_named_validator_is_refused",
+    "an_offline_party_receives_its_messages_when_it_returns",
+    "a_lost_store_is_refilled_from_the_other_party",
+    "a_full_store_refuses_and_says_so",
+    "no_third_node_ever_holds_a_party_object",
+    "a_call_streams_both_ways_and_both_heads_agree",
+    "a_slow_receiver_coalesces_and_loses_nothing",
+    "a_three_party_call_delivers_every_link_to_every_other_party",
+    "a_party_record_is_confirmed_only_by_every_party",
+    "a_record_naming_a_non_validator_is_refused",
+    "an_unconfirmed_record_expires",
+    "each_party_binds_one_nft_to_a_confirmed_record",
+    "a_party_bound_nft_does_not_transfer",
+    "a_record_past_its_lifetime_drops_with_its_bindings",
+    "a_promoted_session_reads_back_from_the_network_and_matches_its_heads",
+    "a_promoted_nft_moves_from_the_record_to_the_object",
+]
+
+# Opens when libp2p relay, dcutr and autonat are in (behind the dependency
+# gates), a Full validator offering a relay serves a bounded relay, a party
+# node dials through one, and the rehearsal stack shows two nodes whose
+# listen addresses are not reachable completing a session through a relay.
+# The relay carries the encrypted stream only and keeps no link.
+[[feature]]
+id = "party_relay"
+state = "closed"
+evidence = "party_relay_is_closed_on_testnet"
+
+# Opens when the mobile core has a peer-to-peer connection and a store, and
+# `mobile/ffi` exposes open, send, call_push, call_next and close; and two
+# phone emulators complete a voice message through a relay.
+[[feature]]
+id = "party_mobile"
+state = "closed"
+evidence = "party_mobile_is_closed_on_testnet"
+
+[[feature]]
+id = "storage_mirror"
+state = "closed"
+evidence = "storage_mirror_is_closed_on_testnet"
+
+[[feature]]
+id = "small_object_volumes"
+state = "closed"
+evidence = "small_object_volumes_is_closed_on_testnet"

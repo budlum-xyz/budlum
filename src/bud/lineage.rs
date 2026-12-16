@@ -14,24 +14,24 @@
 //! inclusion of each object against the checkpoint `bud_root` is checked by
 //! the caller, which holds the roots.
 //!
-//! WIRING: `NftRegistry` extends a chain with [`next_head`] on every mint and
-//! move, `bud_storageGetLineage` answers it checked by [`verify_chain`]; the
-//! tag, the bound, [`head_of`] and [`LineageError`] are exposed for a light
-//! client checking a lineage proof.
+//! `src/socialfi/mod.rs` extends a chain with [`next_head`] on every mint and
+//! move, and `bud_storageGetLineage` in `src/bud/rpc.rs` answers it checked by
+//! [`verify_chain`]; `src/bud/registry.rs` checks a moved NFT's chain the same
+//! way.
 
 use super::content_id::{ContentId, ContentIdKind};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
 /// Domain tag of a lineage link.
-pub const LINEAGE_TAG: &[u8] = b"BDLM_NFT_LINEAGE_V1";
+const LINEAGE_TAG: &[u8] = b"BDLM_NFT_LINEAGE_V1";
 
 /// The head before the first link.
 pub const GENESIS_HEAD: [u8; 32] = [0u8; 32];
 
 /// The most links one NFT's chain may hold. A chain is short (tens of
 /// links); the bound keeps a proof's work and a record's history finite.
-pub const MAX_LINEAGE_LINKS: usize = 256;
+const MAX_LINEAGE_LINKS: usize = 256;
 
 /// What a link records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +48,9 @@ pub enum TransitionKind {
     Reseal,
     /// The NFT was burned.
     Burn,
+    /// An NFT minted over a party record moved to the sealed object that
+    /// holds the session's archive: the record was promoted to the network.
+    Promote,
 }
 
 impl TransitionKind {
@@ -61,6 +64,7 @@ impl TransitionKind {
             Self::Publish => 3,
             Self::Reseal => 4,
             Self::Burn => 5,
+            Self::Promote => 6,
         }
     }
 
@@ -74,6 +78,7 @@ impl TransitionKind {
             Self::Publish => "publish",
             Self::Reseal => "reseal",
             Self::Burn => "burn",
+            Self::Promote => "promote",
         }
     }
 }
@@ -120,12 +125,14 @@ pub fn next_head(prev: &[u8; 32], link: &Transition) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The head of a whole chain from [`GENESIS_HEAD`].
-#[must_use]
-pub fn head_of(links: &[Transition]) -> [u8; 32] {
-    links
-        .iter()
-        .fold(GENESIS_HEAD, |head, link| next_head(&head, link))
+test_visible! {
+    /// The head of a whole chain from [`GENESIS_HEAD`].
+    #[must_use]
+    fn head_of(links: &[Transition]) -> [u8; 32] {
+        links
+            .iter()
+            .fold(GENESIS_HEAD, |head, link| next_head(&head, link))
+    }
 }
 
 /// Why a chain does not prove what it claims.
@@ -134,7 +141,7 @@ pub enum LineageError {
     /// No links at all.
     #[error("the chain is empty")]
     Empty,
-    /// More links than [`MAX_LINEAGE_LINKS`].
+    /// More links than `MAX_LINEAGE_LINKS`.
     #[error("the chain has more links than a lineage may hold")]
     TooLong,
     /// The first link is not a mint, or a later link is.
@@ -159,6 +166,20 @@ pub enum LineageError {
     /// The recomputed head is not the one claimed.
     #[error("the recomputed head differs from the claimed head")]
     HeadMismatch,
+    /// A promotion that does not start at a party record's mint, or does
+    /// not end at a sealed object.
+    #[error("link {0} promotes something that is not a party record")]
+    BadPromote(usize),
+}
+
+/// Whether `link` is the mint over a party record: a sealed content id with
+/// no length whose digest is the record key it names.
+#[must_use]
+fn is_party_record_link(link: &Transition) -> bool {
+    link.kind == TransitionKind::Mint
+        && link.content_id.kind == ContentIdKind::Sealed
+        && link.content_id.len == 0
+        && link.content_id.digest == link.new_object
 }
 
 /// Check a chain against the head a record carries.
@@ -213,6 +234,13 @@ pub fn verify_chain(links: &[Transition], claimed_head: &[u8; 32]) -> Result<(),
                     || link.content_id.kind != ContentIdKind::Sealed
                 {
                     return Err(LineageError::BadVisibilityChange(i));
+                }
+            }
+            // Only from the party record the NFT was minted over, and only
+            // to a sealed object.
+            TransitionKind::Promote => {
+                if !is_party_record_link(prev) || link.content_id.kind != ContentIdKind::Sealed {
+                    return Err(LineageError::BadPromote(i));
                 }
             }
         }

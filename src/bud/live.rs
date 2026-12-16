@@ -24,35 +24,46 @@
 //!   holds `height: Some(0)`). A chain with no activation height, or one not
 //!   reached yet, refuses bit1 objects with [`LiveError::Closed`].
 //!
-//! WIRING: a segment is an ordinary BOF-1 object with its `prev_object`
-//! link, so the upload door (`upload::admit_testnet_flags`), the object
-//! check (`Object::validate_testnet`) and `BudTx::RegisterObject` admit it
-//! like any other object; the final NFT binding is written through
-//! `BudTx::BindNft`. The broadcast driver and the gateway door are in
-//! `live_broadcast`.
+//! A segment is an ordinary BOF-1 object with its `prev_object` link, so the
+//! upload door, the object check and `BudTx::RegisterObject` admit it like any
+//! other object. Nothing on this chain builds one-to-many streams
+//! (`live_stream` is closed in `.quality/testnet-feature-matrix.toml`), so this
+//! module and `live_broadcast` are built for tests only; two-party live
+//! sessions run through `src/network/party.rs`.
 
-use super::bof1::{Bof1Error, Flags, Header, Object, CODEC_RAW};
+use super::bof1::{Bof1Error, Flags, Object};
+#[cfg(test)]
+use super::bof1::{Header, CODEC_RAW};
+#[cfg(test)]
 use super::content_id::ContentId;
+#[cfg(test)]
 use super::fountain::MAX_ESI;
 use super::limits::Profile;
+#[cfg(test)]
 use super::registry::NftId;
 use super::segment::{commit_object, ObjectCommitment};
+#[cfg(test)]
 use crate::core::hash::hash_fields_bytes;
 
 /// The default segment duration, in milliseconds, on the testnet.
+#[cfg(test)]
 pub const LIVE_SEGMENT_MS: u64 = 2_000;
 
 /// A viewer joins within this many segment durations of the head (two).
-pub const MAX_JOIN_LATENCY_SEGMENTS: u64 = 2;
+#[cfg(test)]
+const MAX_JOIN_LATENCY_SEGMENTS: u64 = 2;
 
 /// The join latency budget in milliseconds.
-pub const MAX_JOIN_LATENCY_MS: u64 = MAX_JOIN_LATENCY_SEGMENTS * LIVE_SEGMENT_MS;
+#[cfg(test)]
+const MAX_JOIN_LATENCY_MS: u64 = MAX_JOIN_LATENCY_SEGMENTS * LIVE_SEGMENT_MS;
 
 /// The stream id domain separation tag.
-pub const LIVE_STREAM_TAG: &[u8] = b"BDLM_BUD_LIVE_STREAM_V1";
+#[cfg(test)]
+const LIVE_STREAM_TAG: &[u8] = b"BDLM_BUD_LIVE_STREAM_V1";
 
 /// The stream end domain separation tag.
-pub const LIVE_END_TAG: &[u8] = b"BDLM_BUD_LIVE_END_V1";
+#[cfg(test)]
+const LIVE_END_TAG: &[u8] = b"BDLM_BUD_LIVE_END_V1";
 
 /// When live segments open. `None`: closed on this chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +75,7 @@ pub struct LiveActivation {
 impl LiveActivation {
     /// Whether live segments are open at `height`.
     #[must_use]
+    #[cfg(test)]
     pub fn is_open_at(&self, height: u64) -> bool {
         self.height.is_some_and(|h| height >= h)
     }
@@ -75,6 +87,7 @@ pub const ACTIVATION: LiveActivation = LiveActivation { height: Some(0) };
 
 /// The gate context of one live call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub struct LiveContext {
     /// The block height the call is applied at.
     pub height: u64,
@@ -82,9 +95,11 @@ pub struct LiveContext {
     pub activation: LiveActivation,
 }
 
+#[cfg(test)]
 impl LiveContext {
     /// Explicitly closed live-stream gate context (used by unit tests verifying gated refusal).
     #[must_use]
+    #[cfg(test)]
     pub const fn closed() -> Self {
         Self {
             height: 1,
@@ -95,6 +110,7 @@ impl LiveContext {
     /// The public-testnet launch context at `height` (open from the first
     /// block).
     #[must_use]
+    #[cfg(test)]
     pub const fn testnet(height: u64) -> Self {
         Self {
             height,
@@ -102,6 +118,7 @@ impl LiveContext {
         }
     }
 
+    #[cfg(test)]
     fn check_open(&self) -> Result<(), LiveError> {
         if self.activation.is_open_at(self.height) {
             Ok(())
@@ -172,6 +189,7 @@ pub enum LiveError {
 
 /// One produced live segment: the BOF-1 object and its commitment.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct LiveSegment {
     /// The P0 BOF-1 object with the live flag set.
     pub object: Object,
@@ -189,6 +207,7 @@ pub struct LiveSegment {
 /// Convert an in-memory count without silently truncating the wire index or
 /// the final binding. The generic boundary also lets the regression exercise
 /// values above u64 on hosts whose `usize` is only 64 bits.
+#[cfg(test)]
 fn checked_segment_count<T>(count: T) -> Result<u64, LiveError>
 where
     u64: TryFrom<T>,
@@ -203,12 +222,14 @@ where
 /// object of every segment carries the commitment of the previous segment in
 /// `prev_object`. The first segment carries the stream id.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct LiveStream {
     stream_id: [u8; 32],
     ctx: LiveContext,
     segments: Vec<LiveSegment>,
 }
 
+#[cfg(test)]
 impl LiveStream {
     /// Start a stream. Refused while the chain has not opened live.
     ///
@@ -216,6 +237,7 @@ impl LiveStream {
     ///
     /// [`LiveError::Closed`] at testnet launch and below the activation
     /// height.
+    #[cfg(test)]
     pub fn begin(
         originator: [u8; 32],
         nonce: [u8; 32],
@@ -231,26 +253,22 @@ impl LiveStream {
 
     /// The stream id: the head of the segment chain.
     #[must_use]
-    pub fn stream_id(&self) -> [u8; 32] {
+    #[cfg(test)]
+    fn stream_id(&self) -> [u8; 32] {
         self.stream_id
     }
 
     /// The produced segments, in order.
     #[must_use]
+    #[cfg(test)]
     pub fn segments(&self) -> &[LiveSegment] {
         &self.segments
     }
 
-    /// The end of the newest segment, if any.
-    #[must_use]
-    /// Convenience: exposed for B.U.D. live stream head timestamp reader.
-    pub fn head_end_ms(&self) -> Option<u64> {
-        self.segments.last().map(|segment| segment.end_ms)
-    }
-
     /// The commitment of the newest segment, if any.
     #[must_use]
-    pub fn head_commitment(&self) -> Option<ObjectCommitment> {
+    #[cfg(test)]
+    fn head_commitment(&self) -> Option<ObjectCommitment> {
         self.segments.last().map(|segment| segment.commitment)
     }
 
@@ -270,7 +288,7 @@ impl LiveStream {
     /// index cannot be represented,
     /// [`LiveError::NonContiguous`] when `start_ms` does not continue the
     /// timeline.
-    /// Convenience: exposed for B.U.D. live stream segment publisher.
+    #[cfg(test)]
     pub fn push_segment(
         &mut self,
         start_ms: u64,
@@ -340,6 +358,7 @@ impl LiveStream {
     /// [`LiveError::EmptyStream`] before the first segment,
     /// [`LiveError::HeadStale`] when the head is older than
     /// [`MAX_JOIN_LATENCY_MS`].
+    #[cfg(test)]
     pub fn viewer_join(&self, now_ms: u64) -> Result<ViewerTicket, LiveError> {
         let head = self.segments.last().ok_or(LiveError::EmptyStream)?;
         let latency_ms = now_ms.saturating_sub(head.end_ms);
@@ -370,6 +389,7 @@ impl LiveStream {
     /// [`LiveError::Closed`] before the activation height,
     /// [`LiveError::EmptyStream`] when the broadcast produced no segment,
     /// [`LiveError::SegmentCountOverflow`] when the count cannot be encoded.
+    #[cfg(test)]
     pub fn finish(self, nft: NftId) -> Result<StreamEnd, LiveError> {
         self.ctx.check_open()?;
         let head = self.segments.last().ok_or(LiveError::EmptyStream)?;
@@ -393,6 +413,7 @@ impl LiveStream {
 
 /// Where a viewer starts watching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub struct ViewerTicket {
     /// The stream the viewer joined.
     pub stream_id: [u8; 32],
@@ -406,6 +427,7 @@ pub struct ViewerTicket {
 
 /// The end of a broadcast, bound to an NFT.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct StreamEnd {
     /// The stream that ended.
     pub stream_id: [u8; 32],
@@ -459,6 +481,7 @@ pub fn verify_chain(
 
 /// One frame in the ratioless send order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub enum LiveFrame {
     /// Source symbol `esi` of segment `segment`.
     Source {
@@ -485,6 +508,7 @@ pub enum LiveFrame {
 /// every segment reaches its inclusive repair limit. [`RatiolessPlan::new`]
 /// uses [`MAX_ESI`]; a real encoder can supply a lower per-segment limit.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct RatiolessPlan {
     sources: std::vec::IntoIter<LiveFrame>,
     /// The next repair ESI to emit, per segment (starts at the segment's
@@ -496,9 +520,11 @@ pub struct RatiolessPlan {
     cursor: usize,
 }
 
+#[cfg(test)]
 impl RatiolessPlan {
     /// Build the plan for segments whose source-symbol counts are `ks`.
     #[must_use]
+    #[cfg(test)]
     pub fn new(ks: &[u32]) -> Self {
         Self::build(ks, vec![MAX_ESI; ks.len()])
     }
@@ -512,6 +538,7 @@ impl RatiolessPlan {
     /// # Errors
     /// [`LiveError::RepairLimitCountMismatch`] or
     /// [`LiveError::RepairLimitOutOfRange`].
+    #[cfg(test)]
     pub fn with_repair_limits(ks: &[u32], repair_limits: &[u32]) -> Result<Self, LiveError> {
         if ks.len() != repair_limits.len() {
             return Err(LiveError::RepairLimitCountMismatch {
@@ -530,6 +557,7 @@ impl RatiolessPlan {
         Ok(Self::build(ks, repair_limits.to_vec()))
     }
 
+    #[cfg(test)]
     fn build(ks: &[u32], repair_limit_esi: Vec<u32>) -> Self {
         let mut sources = Vec::new();
         let mut next_repair_esi = Vec::with_capacity(ks.len());
@@ -549,6 +577,7 @@ impl RatiolessPlan {
     }
 }
 
+#[cfg(test)]
 impl Iterator for RatiolessPlan {
     type Item = LiveFrame;
 

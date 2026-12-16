@@ -41,7 +41,7 @@
 //! final and each changed NFT's lineage is checked, `CompleteRetire` releases
 //! the base's shares and only then deletes its NFT.
 //!
-//! WIRING: `BudRegistry::register_object` checks [`ReferenceFields`] and
+//! `register_object` in `src/bud/registry.rs` checks [`ReferenceFields`] and
 //! writes the dependency edge, keeps a [`SketchIndex`] for
 //! `bud_storageFindBase`, and draws successors in `begin_epoch`;
 //! `bud storage put` sketches public content and stores a delta when one
@@ -54,31 +54,26 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Domain of a super-feature.
-pub const SKETCH_TAG: &[u8] = b"bud/sketch/v1";
+const SKETCH_TAG: &[u8] = b"bud/sketch/v1";
 /// Domain of a successor draw.
-pub const SUCCESSOR_TAG: &[u8] = b"bud/successor/v1";
+const SUCCESSOR_TAG: &[u8] = b"bud/successor/v1";
 /// A sketch's length: three 8-byte super-features.
-pub const SKETCH_LEN: usize = 24;
+const SKETCH_LEN: usize = 24;
 /// Feature functions per sketch.
-pub const FEATURES: usize = 12;
+const FEATURES: usize = 12;
 /// Features hashed into one super-feature.
-pub const FEATURES_PER_SUPER: usize = 4;
-/// The average chunk length the cut rule aims at.
-pub const CHUNK_AVG: usize = 16 * 1024;
+const FEATURES_PER_SUPER: usize = 4;
 /// No chunk is cut shorter than this, except the last.
-pub const CHUNK_MIN: usize = 4 * 1024;
+const CHUNK_MIN: usize = 4 * 1024;
 /// A chunk is cut at this length whatever the content.
 pub const CHUNK_MAX: usize = 64 * 1024;
 /// The most derivatives one base takes.
 pub const MAX_DEPENDENTS: usize = 1024;
-/// The time a retirement aims to finish in. Past it the task is put first;
-/// the base stays `Retiring`, since data others stand on is never deleted.
-pub const RETIRE_DEADLINE_SECS: u64 = 86_400;
 /// The most candidates `bud_storageFindBase` answers.
 pub const FIND_BASE_LIMIT: usize = 16;
 /// The segment slot a retirement's worker is ranked under, apart from every
 /// real segment's repair.
-pub const RETIRE_TASK_SLOT: u64 = u64::MAX;
+const RETIRE_TASK_SLOT: u64 = u64::MAX;
 
 /// A cut falls where the top 14 bits of the rolling hash are zero: once in
 /// 16 KiB on average.
@@ -125,7 +120,7 @@ pub struct Sketch(pub [u8; SKETCH_LEN]);
 impl Sketch {
     /// The three super-features.
     #[must_use]
-    pub fn super_features(&self) -> [[u8; 8]; 3] {
+    fn super_features(&self) -> [[u8; 8]; 3] {
         let mut out = [[0u8; 8]; 3];
         for (slot, chunk) in out.iter_mut().zip(self.0.chunks_exact(8)) {
             slot.copy_from_slice(chunk);
@@ -148,6 +143,37 @@ impl Sketch {
     pub fn from_hex(text: &str) -> Option<Self> {
         let bytes = hex::decode(text.trim_start_matches("0x")).ok()?;
         Some(Self(bytes.try_into().ok()?))
+    }
+}
+
+/// The content-defined cut rule on its own: the chunk boundaries the
+/// sketch uses, found over content handed in pieces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkCutter {
+    hash: u64,
+    len: usize,
+}
+
+impl ChunkCutter {
+    /// A cutter at the start of a content.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { hash: 0, len: 0 }
+    }
+
+    /// The first cut in `data`: the length of the chunk it closes within
+    /// `data`, or `None` when `data` ends inside the open chunk.
+    pub fn next_cut(&mut self, data: &[u8]) -> Option<usize> {
+        for (i, &b) in data.iter().enumerate() {
+            self.hash = (self.hash << 1).wrapping_add(GEAR[usize::from(b)]);
+            self.len += 1;
+            if (self.len >= CHUNK_MIN && self.hash & BOUNDARY_MASK == 0) || self.len >= CHUNK_MAX {
+                self.hash = 0;
+                self.len = 0;
+                return Some(i + 1);
+            }
+        }
+        None
     }
 }
 
@@ -251,6 +277,33 @@ pub struct ReferenceFields {
     /// The uploader keeps the content from serving as a base.
     #[serde(default)]
     pub no_base: bool,
+    /// The bases a reference map (codec 28) copies from, bound by their
+    /// root: the signed encoding carries the root and the count, the
+    /// transaction the list.
+    #[serde(default)]
+    pub map: Option<MapRef>,
+}
+
+/// The bases of a reference map, as its record binds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapRef {
+    /// [`map_bases_root`] of the map's bases, in their order.
+    pub bases_root: [u8; 32],
+    /// How many bases the map names.
+    pub base_count: u16,
+}
+
+/// The root binding a map's base list: the count, then every base in order.
+#[must_use]
+pub fn map_bases_root(bases: &[ObjectKey]) -> [u8; 32] {
+    let count = (bases.len() as u64).to_le_bytes();
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(bases.len() + 2);
+    fields.push(b"BDLM_BUD_MAP_BASES_V1");
+    fields.push(&count);
+    for base in bases {
+        fields.push(base);
+    }
+    hash_fields_bytes(&fields)
 }
 
 impl ReferenceFields {
@@ -260,9 +313,9 @@ impl ReferenceFields {
         *self == Self::default()
     }
 
-    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`), then the base
-    /// and the sketch when present: what a signed transaction and the record
-    /// digest carry.
+    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`, bit3 map),
+    /// then the base, the sketch and the map's root and count when present:
+    /// what a signed transaction and the record digest carry.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut flags = 0u8;
@@ -275,12 +328,19 @@ impl ReferenceFields {
         if self.no_base {
             flags |= 4;
         }
+        if self.map.is_some() {
+            flags |= 8;
+        }
         let mut out = vec![flags];
         if let Some(base) = &self.base {
             out.extend_from_slice(base);
         }
         if let Some(sketch) = &self.sketch {
             out.extend_from_slice(&sketch.0);
+        }
+        if let Some(map) = &self.map {
+            out.extend_from_slice(&map.bases_root);
+            out.extend_from_slice(&map.base_count.to_le_bytes());
         }
         out
     }
@@ -491,9 +551,24 @@ mod tests {
             base: Some([4; 32]),
             sketch: Some(Sketch([5; 24])),
             no_base: true,
+            map: None,
         };
         assert_eq!(full.encode().len(), 1 + 32 + 24);
         assert_eq!(full.encode()[0], 7);
+        let map = ReferenceFields {
+            map: Some(MapRef {
+                bases_root: map_bases_root(&[[1; 32], [2; 32]]),
+                base_count: 2,
+            }),
+            ..ReferenceFields::default()
+        };
+        assert_eq!(map.encode().len(), 1 + 32 + 2);
+        assert_eq!(map.encode()[0], 8);
+        assert_ne!(
+            map_bases_root(&[[1; 32], [2; 32]]),
+            map_bases_root(&[[2; 32], [1; 32]]),
+            "the root binds the order"
+        );
     }
 
     #[test]

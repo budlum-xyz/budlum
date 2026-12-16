@@ -12,7 +12,10 @@
 //! content has no limit (the payload is the content, already in hand), and
 //! content above one block is carried in the block frame (id 27): independent
 //! blocks of at most 8 MiB, each with its own codec, decoded one by one. The
-//! sealed and the public path share this decoder.
+//! sealed and the public path share this decoder. Content that repeats
+//! bytes of other objects is carried in the reference map (id 28, [`map`]):
+//! copies of byte ranges of named bases and coded literals, decoded as a
+//! stream against a base reader. Selection never picks it.
 //!
 //! Selection: deterministic. The content's magic bytes route it to its
 //! candidates (JPEG to the JPEG codec, small text to the dictionary codec,
@@ -33,10 +36,15 @@ pub type CodecId = u16;
 
 pub mod codecs;
 pub mod jpeg;
+pub mod map;
 mod rc;
 pub mod registry;
 
-pub use codecs::{decode_with_base, encode_with_base};
+pub use codecs::{decode_with_base, decode_with_base_at, encode_with_base, BaseAt};
+pub use map::{
+    decode_map, map_bases, map_content_len, walk_map, BaseReader, MapEntry, MapSummary, MapWriter,
+    REFERENCE_MAP,
+};
 
 /// Raw: the payload is the content.
 pub const RAW: CodecId = 0;
@@ -148,6 +156,7 @@ fn decode_stream(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec
                 "a frame inside a frame",
             )))
         }
+        REFERENCE_MAP => return Err(CodecError::NeedsBase(REFERENCE_MAP)),
         id if is_open(id) => codecs::decode_codec(id, payload, content_len)?,
         other => return Err(CodecError::Unknown(other)),
     };
@@ -206,6 +215,7 @@ fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>,
             .ok_or_else(|| bad("truncated block"))?;
         pos += len;
         if codec == BLOCK_FRAME
+            || codec == REFERENCE_MAP
             || !is_open(codec)
             || matches!(
                 codec,
@@ -241,6 +251,7 @@ fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>,
 /// not decode to `len` bytes.
 pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Vec<u8>, CodecError> {
     if codec == BLOCK_FRAME
+        || codec == REFERENCE_MAP
         || !is_open(codec)
         || matches!(
             codec,
@@ -328,7 +339,7 @@ pub(crate) fn zstd_encode(
 /// `true` when they compress to more than [`SAMPLE_RAW_PERCENT`] percent:
 /// the general compressors are not worth running.
 #[must_use]
-pub fn sampled_incompressible(content: &[u8]) -> bool {
+fn sampled_incompressible(content: &[u8]) -> bool {
     if content.is_empty() {
         return true;
     }
@@ -810,7 +821,7 @@ mod tests {
             .filter(|row| row.state == registry::CodecState::Open)
             .map(|row| row.id)
             .collect();
-        assert_eq!(open, vec![0, 1, 3, 4, 5, 7, 8, 10, 11, 12, 27]);
+        assert_eq!(open, vec![0, 1, 3, 4, 5, 7, 8, 10, 11, 12, 27, 28]);
         let sample = text(1_024);
         for &cid in &[0, 1, 3, 4, 7, 8] {
             let encoded = codecs::encode_codec(cid, &sample).expect("encode open codec");

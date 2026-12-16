@@ -12,6 +12,44 @@ use crate::store::{AssignedShare, ShareId, ShareStore};
 /// Testnet chain id.
 pub const TESTNET_CHAIN_ID: u64 = 45_261;
 
+/// The most objects one acknowledgement batch names; the chain refuses more.
+pub const MAX_ACK_BATCH: usize = 1_024;
+
+/// Fold every acknowledgement in `duties` into strictly ascending batches of
+/// at most [`MAX_ACK_BATCH`] objects, one duty transaction each, placed where
+/// the first acknowledgement stood. Other duties keep their order.
+#[must_use]
+pub fn batch_acks(duties: Vec<DutyTx>) -> Vec<DutyTx> {
+    let mut objects = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(duties.len());
+    let mut at = None;
+    for duty in duties {
+        match duty {
+            DutyTx::CustodyAck { object, .. } => {
+                objects.insert(object);
+                at.get_or_insert(out.len());
+            }
+            DutyTx::CustodyAckBatch { objects: batch } => {
+                objects.extend(batch);
+                at.get_or_insert(out.len());
+            }
+            other => out.push(other),
+        }
+    }
+    let Some(at) = at else {
+        return out;
+    };
+    let objects: Vec<[u8; 32]> = objects.into_iter().collect();
+    let batches: Vec<DutyTx> = objects
+        .chunks(MAX_ACK_BATCH)
+        .map(|chunk| DutyTx::CustodyAckBatch {
+            objects: chunk.to_vec(),
+        })
+        .collect();
+    out.splice(at..at, batches);
+    out
+}
+
 /// A duty-lane transaction this core wants the host to submit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DutyTx {
@@ -21,6 +59,12 @@ pub enum DutyTx {
         object: [u8; 32],
         /// Local share id that was accepted.
         share: ShareId,
+    },
+    /// Confirm many held objects in one duty transaction: keys strictly
+    /// ascending, at most [`MAX_ACK_BATCH`].
+    CustodyAckBatch {
+        /// Object keys, strictly ascending.
+        objects: Vec<[u8; 32]>,
     },
     /// Answer open audits.
     CustodyProofBatch(CustodyProofBatch),
@@ -401,6 +445,42 @@ mod tests {
     use super::*;
     use crate::custody::symbol_leaf;
     use crate::quota::FREE_SPACE_FLOOR_BYTES;
+
+    #[test]
+    fn acknowledgements_leave_the_phone_as_one_ascending_batch() {
+        let ack = |b: u8| DutyTx::CustodyAck {
+            object: [b; 32],
+            share: ShareId(0),
+        };
+        let release = DutyTx::ReleaseShares { shares: Vec::new() };
+        let folded = batch_acks(vec![ack(9), release.clone(), ack(3), ack(9)]);
+        assert_eq!(
+            folded,
+            vec![
+                DutyTx::CustodyAckBatch {
+                    objects: vec![[3; 32], [9; 32]]
+                },
+                release
+            ]
+        );
+        let many: Vec<DutyTx> = (0..=u16::try_from(MAX_ACK_BATCH).unwrap_or(u16::MAX))
+            .map(|i| {
+                let mut object = [0u8; 32];
+                object[..2].copy_from_slice(&i.to_be_bytes());
+                DutyTx::CustodyAck {
+                    object,
+                    share: ShareId(0),
+                }
+            })
+            .collect();
+        let folded = batch_acks(many);
+        assert_eq!(folded.len(), 2, "one past the cap makes a second batch");
+        assert!(folded.iter().all(|duty| matches!(
+            duty,
+            DutyTx::CustodyAckBatch { objects }
+                if objects.len() <= MAX_ACK_BATCH && objects.windows(2).all(|w| w[0] < w[1])
+        )));
+    }
 
     fn assignment(object: u8, size: usize) -> AssignedShare {
         let symbol = vec![object; size];

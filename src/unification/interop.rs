@@ -47,6 +47,8 @@ pub enum InteropError {
 }
 
 /// A CAIP-2 chain id.
+///
+/// Convenience: the chain half of `AccountId`, which `src/registry/account_binding.rs` uses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChainId {
     /// `[-a-z0-9]{3,8}`.
@@ -249,7 +251,7 @@ pub fn chain_type(namespace: &str) -> Option<u16> {
     }
 }
 
-fn namespace_of(chain_type: u16) -> Option<&'static str> {
+const fn namespace_of(chain_type: u16) -> Option<&'static str> {
     match chain_type {
         0x0000 => Some("eip155"),
         0x0002 => Some("solana"),
