@@ -1900,11 +1900,13 @@ jobs:
       # process close to the runner's memory: main's build finishes in about
       # 23 minutes, and a larger tree had the runner stopped ("received a
       # shutdown signal") 22 to 25 minutes in, mid-build, three runs in a row.
-      # A swap file turns that cliff into a slower build.
+      # A swap file turns that cliff into a slower build, and the fuzz step
+      # compiles two units at a time: with swap alone the runner was still
+      # lost once at the 60 minute mark.
       - name: Swap for the instrumented build
         run: |
           set -euo pipefail
-          sudo fallocate -l 8G /swapfile-fuzz
+          sudo fallocate -l 12G /swapfile-fuzz
           sudo chmod 600 /swapfile-fuzz
           sudo mkswap /swapfile-fuzz
           sudo swapon /swapfile-fuzz
@@ -1930,6 +1932,8 @@ jobs:
       - name: Fuzz each target for 60 seconds
         # cargo-fuzz resolves fuzz/Cargo.toml relative to the CURRENT crate root;
         # it must be run from the repo root (calling from fuzz/ gives a fuzz/fuzz error).
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           set -euo pipefail
           targets=(
