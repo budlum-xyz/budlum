@@ -189,7 +189,7 @@ const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(3
 /// The daemon block-production loop runs for every engine that produces from this process.
 /// `PoA` is included: the engine signs only when this node is the elected leader, and
 /// `produce_block` returns `None` for the other slots.
-fn daemon_producer_loop_runs(consensus_type: ConsensusType) -> bool {
+const fn daemon_producer_loop_runs(consensus_type: ConsensusType) -> bool {
     matches!(
         consensus_type,
         ConsensusType::PoS | ConsensusType::PoW | ConsensusType::PoA
@@ -1284,6 +1284,7 @@ async fn async_main() {
             config.backup_retention_count,
         )
     });
+    let party_kv = storage_instance.clone();
     let storage = Some(storage_instance);
 
     if config.network == budlum_core::core::chain_config::Network::Mainnet
@@ -1532,7 +1533,8 @@ async fn async_main() {
     // producer candidate is a validator action whatever the role string says,
     // so the check here is on the network alone.
     let mainnet = config.network == budlum_core::core::chain_config::Network::Mainnet;
-    let validator_keys_address: Option<Address> = (!mainnet
+    // The account key of the loaded validator also signs its custody duty.
+    let validator_sig_key: Option<budlum_core::crypto::primitives::KeyPair> = (!mainnet
         && consensus_type == ConsensusType::PoS)
         .then_some(config.validator_key_file.clone())
         .flatten()
@@ -1545,17 +1547,18 @@ async fn async_main() {
                 })
                 .ok()
         })
-        .map(|keys| {
-            let addr = Address::from(keys.sig_key.public_key_bytes());
-            println!("Auto-bootstrapping validator: {addr}");
-            addr
-        });
+        .map(|keys| keys.sig_key);
+    let validator_keys_address: Option<Address> = validator_sig_key.as_ref().map(|key| {
+        let addr = Address::from(key.public_key_bytes());
+        println!("Auto-bootstrapping validator: {addr}");
+        addr
+    });
 
     if consensus_type == ConsensusType::PoA {
-        if !poa_validators.is_empty() {
-            println!("Initializing PoA validators: {poa_validators:?}");
-        } else {
+        if poa_validators.is_empty() {
             println!("No validators configured!");
+        } else {
+            println!("Initializing PoA validators: {poa_validators:?}");
         }
     }
 
@@ -1630,6 +1633,11 @@ async fn async_main() {
             .mdns_enabled
             .unwrap_or(network.security_config().mdns_enabled);
 
+    // The party store keeps session secrets under a key only this node's
+    // identity derives.
+    let party_root = budlum_core::core::hash::calculate_hash_bytes(
+        &identity_key.to_protobuf_encoding().unwrap_or_default(),
+    );
     let mut node = Node::with_key(
         chain.clone(),
         identity_key,
@@ -1766,6 +1774,26 @@ async fn async_main() {
             eprintln!("Error: could not dial {addr}: {e}");
             std::process::exit(1);
         }
+    }
+    // Party custody: a validator keeps the sessions it is a party to, in
+    // its own database, and no byte of anyone else's.
+    if let Err(e) = config.party.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    if let Some(me) = chain.get_validator_address().await {
+        if let Err(e) = node.enable_party(
+            Box::new(party_kv),
+            *me.as_bytes(),
+            &party_root,
+            &config.party,
+        ) {
+            eprintln!("Error: could not keep party sessions: {e}");
+            std::process::exit(1);
+        }
+    } else {
+        drop(party_kv);
+        tracing::info!("party custody is off: this node runs as no validator");
     }
     let client = node.get_client();
     let peer_id = node.peer_id.to_string();
@@ -1962,7 +1990,7 @@ async fn async_main() {
                 std::process::exit(1);
             }
         };
-        let pub_addr = public_addr.clone();
+        let pub_addr = public_addr;
         tokio::spawn(async move {
             if let Err(e) = pub_server.run(pub_addr.clone()).await {
                 eprintln!("Public RPC Server Error on {pub_addr}: {e}");
@@ -2027,7 +2055,7 @@ async fn async_main() {
                 RpcMode::Operator,
             )
             .with_metrics(metrics.clone());
-            let op_addr = operator_addr.clone();
+            let op_addr = operator_addr;
             tokio::spawn(async move {
                 if let Err(e) = op_server.run(op_addr.clone()).await {
                     eprintln!("Operator RPC Server Error on {op_addr}: {e}");
@@ -2237,6 +2265,42 @@ async fn async_main() {
                     }
                 }
             });
+        }
+    }
+
+    // The gateway delivery loop: the shares of objects coded by this node's
+    // upload sessions go to their holders once the owner's registration is
+    // on chain.
+    tokio::spawn(budlum_core::network::gateway_delivery::run(
+        chain.clone(),
+        client.clone(),
+        network_params.slot_ms,
+    ));
+
+    // The custody duty worker: acknowledgements, audit answers and repairs,
+    // one duty transaction per block, signed with the validator's account
+    // key, or with the wallet key `[custody] duty_key_file` names. Without
+    // either the node does no custody duty and says so.
+    match budlum_core::network::custody_duty::duty_setup(
+        config.network,
+        &budlum_core::network::custody_duty::CustodySettings {
+            duty_key_file: config.custody_duty_key_file.clone(),
+            duty_password_file: config.custody_duty_password_file.clone(),
+            enabled: config.custody_enabled,
+        },
+        validator_sig_key,
+    ) {
+        budlum_core::network::custody_duty::DutySetup::Off(reason) => {
+            tracing::warn!("{reason}");
+        }
+        budlum_core::network::custody_duty::DutySetup::On(key) => {
+            tokio::spawn(budlum_core::network::custody_duty::run(
+                chain.clone(),
+                client.clone(),
+                key,
+                metrics.clone(),
+                network_params.slot_ms,
+            ));
         }
     }
 

@@ -15,7 +15,7 @@ pub enum Network {
 
 /// Privacy transfers and note insertion remain closed on public networks
 /// until complete proof verification is wired. Devnet remains available for testing.
-pub(crate) fn privacy_transfers_enabled(chain_id: u64) -> bool {
+pub(crate) const fn privacy_transfers_enabled(chain_id: u64) -> bool {
     chain_id == Network::Devnet.chain_id().value()
 }
 
@@ -114,32 +114,41 @@ impl Network {
         }
     }
 
+    /// Whether this is a public network (testnet or mainnet): the networks
+    /// whose storage door holds records to the canonical profile, the
+    /// lifetime floor and the network's capacity. Devnet and unit tests keep
+    /// small profiles and short lifetimes.
     #[must_use]
-    pub fn epoch_len(&self) -> u64 {
+    pub const fn is_public_network(&self) -> bool {
+        matches!(self, Self::Mainnet | Self::Testnet)
+    }
+
+    #[must_use]
+    pub const fn epoch_len(&self) -> u64 {
         self.consensus_params().epoch_len
     }
 
     #[must_use]
-    pub fn min_stake(&self) -> u64 {
+    pub const fn min_stake(&self) -> u64 {
         self.consensus_params().min_stake
     }
 
     /// The bond floor of a Full validator. Same value as [`Self::min_stake`],
     /// named for the class split.
     #[must_use]
-    pub fn min_stake_full(&self) -> u64 {
+    pub const fn min_stake_full(&self) -> u64 {
         self.consensus_params().min_stake
     }
 
     /// The bond floor of a mobile validator (Android or iOS opportunistic).
     #[must_use]
-    pub fn min_stake_mobile(&self) -> u64 {
+    pub const fn min_stake_mobile(&self) -> u64 {
         self.consensus_params().min_stake_mobile
     }
 
     /// The bond floor of a validator class on this profile.
     #[must_use]
-    pub fn class_floor(&self, class: crate::validators::ValidatorClass) -> u64 {
+    pub const fn class_floor(&self, class: crate::validators::ValidatorClass) -> u64 {
         if class.holds_seat() {
             self.min_stake_full()
         } else {
@@ -148,7 +157,7 @@ impl Network {
     }
 
     #[must_use]
-    pub fn slot_ms(&self) -> u64 {
+    pub const fn slot_ms(&self) -> u64 {
         self.consensus_params().slot_ms
     }
 

@@ -53,7 +53,7 @@ fn is_reserved_label(label: &str) -> bool {
 /// `ayaz.budlum.xyz:8443` and `ayaz.budlum.xyz` are the same address. An IPv6
 /// literal in brackets is never a gateway address, so it strips to something
 /// the suffix match then rejects.
-fn strip_port(host: &str) -> Option<&str> {
+pub(crate) fn strip_port(host: &str) -> Option<&str> {
     match host.rsplit_once(':') {
         Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
             let port: u16 = tail.parse().ok()?;

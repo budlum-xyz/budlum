@@ -317,6 +317,20 @@ pub struct Metrics {
     /// Segments that have reached the repair threshold and have an open
     /// repair task.
     pub bud_repair_backlog: IntGauge,
+    /// Shares this node acknowledged through its custody duty worker.
+    pub bud_duty_acks_total: IntCounter,
+    /// Audit and reclaim proofs this node's duty worker sent.
+    pub bud_duty_proofs_total: IntCounter,
+    /// Duties waiting at the last block: planned tasks plus objects whose
+    /// shares have not all arrived.
+    pub bud_duty_pending: IntGauge,
+    /// Unix seconds of the duty worker's last failure; zero when it never
+    /// failed.
+    pub bud_duty_last_error: IntGauge,
+    /// Rebuilt symbols this node pushed to new holders as a named repairer.
+    pub bud_repair_symbols_pushed_total: IntCounter,
+    /// Repairs this node could not decode and sent nothing for.
+    pub bud_repair_undecodable_total: IntCounter,
     /// Age of a currently open custody audit, sampled in seconds.
     ///
     /// The age is derived from the canonical audit deadline and class window;
@@ -327,6 +341,14 @@ pub struct Metrics {
     /// by a high quantile against the window length, not by the age of the
     /// oldest audit.
     pub bud_audit_latency_seconds: Histogram,
+    /// Milliseconds from a party link's push to the other party's receipt:
+    /// what a call's mouth-to-ear delay adds on the network.
+    pub bud_party_latency_ms: Histogram,
+    /// The size of each party link a receipt came back for, in KiB.
+    pub bud_party_link_kib: Histogram,
+    /// Party links pushed again: a push that failed, or a link a party
+    /// lost and asked for again.
+    pub bud_party_resends_total: IntCounter,
     /// Live custody bytes per validator class (`class="full"` and
     /// `class="mobile"`).
     ///
@@ -885,10 +907,54 @@ impl Metrics {
             "budlum_bud_repair_backlog",
             "B.U.D. segments past the repair threshold with an open repair task",
         )?;
+        let bud_duty_acks_total = IntCounter::new(
+            "budlum_bud_duty_acks_total",
+            "B.U.D. shares this node acknowledged through its duty worker",
+        )?;
+        let bud_duty_proofs_total = IntCounter::new(
+            "budlum_bud_duty_proofs_total",
+            "B.U.D. audit and reclaim proofs this node's duty worker sent",
+        )?;
+        let bud_duty_pending = IntGauge::new(
+            "budlum_bud_duty_pending",
+            "B.U.D. duties waiting at the last block",
+        )?;
+        let bud_duty_last_error = IntGauge::new(
+            "budlum_bud_duty_last_error",
+            "Unix seconds of the B.U.D. duty worker's last failure, zero when none",
+        )?;
+        let bud_repair_symbols_pushed_total = IntCounter::new(
+            "budlum_bud_repair_symbols_pushed_total",
+            "B.U.D. rebuilt symbols this node pushed to new holders as a named repairer",
+        )?;
+        let bud_repair_undecodable_total = IntCounter::new(
+            "budlum_bud_repair_undecodable_total",
+            "B.U.D. repairs this node could not decode and sent nothing for",
+        )?;
         let bud_audit_latency_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_bud_audit_latency_seconds",
             "Age of a currently open B.U.D. custody audit in seconds",
         ))?;
+        let bud_party_latency_ms = Histogram::with_opts(
+            HistogramOpts::new(
+                "budlum_bud_party_latency_ms",
+                "Milliseconds from a party link's push to the other party's receipt",
+            )
+            .buckets(vec![
+                5.0, 10.0, 25.0, 50.0, 100.0, 150.0, 250.0, 400.0, 1_000.0, 5_000.0,
+            ]),
+        )?;
+        let bud_party_link_kib = Histogram::with_opts(
+            HistogramOpts::new(
+                "budlum_bud_party_link_kib",
+                "Size of each party link a receipt came back for, in KiB",
+            )
+            .buckets(vec![1.0, 4.0, 16.0, 64.0, 256.0, 1_024.0, 4_096.0]),
+        )?;
+        let bud_party_resends_total = IntCounter::new(
+            "budlum_bud_party_resends_total",
+            "Party links pushed again after a failed push or a lost link",
+        )?;
         let bud_custody_bytes = IntGaugeVec::new(
             prometheus::Opts::new(
                 "budlum_bud_custody_bytes",
@@ -1044,7 +1110,16 @@ impl Metrics {
         registry.register(Box::new(bud_segments_at_risk.clone()))?;
         registry.register(Box::new(bud_repair_backlog.clone()))?;
         registry.register(Box::new(bud_audit_latency_seconds.clone()))?;
+        registry.register(Box::new(bud_party_latency_ms.clone()))?;
+        registry.register(Box::new(bud_party_link_kib.clone()))?;
+        registry.register(Box::new(bud_party_resends_total.clone()))?;
         registry.register(Box::new(bud_custody_bytes.clone()))?;
+        registry.register(Box::new(bud_duty_acks_total.clone()))?;
+        registry.register(Box::new(bud_duty_proofs_total.clone()))?;
+        registry.register(Box::new(bud_duty_pending.clone()))?;
+        registry.register(Box::new(bud_duty_last_error.clone()))?;
+        registry.register(Box::new(bud_repair_symbols_pushed_total.clone()))?;
+        registry.register(Box::new(bud_repair_undecodable_total.clone()))?;
 
         Ok(Self {
             registry: Arc::new(registry),
@@ -1189,7 +1264,16 @@ impl Metrics {
             bud_objects,
             bud_segments_at_risk,
             bud_repair_backlog,
+            bud_duty_acks_total,
+            bud_duty_proofs_total,
+            bud_duty_pending,
+            bud_duty_last_error,
+            bud_repair_symbols_pushed_total,
+            bud_repair_undecodable_total,
             bud_audit_latency_seconds,
+            bud_party_latency_ms,
+            bud_party_link_kib,
+            bud_party_resends_total,
             bud_custody_bytes,
         })
     }

@@ -17,9 +17,6 @@
 //! The codec register sits between content and payload: the upload path
 //! selects the codec and stores its payload, the view path decodes it back.
 //! Nothing after the object changes with the codec.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
-//!
-//! WIRING: library - verify_volume_symbols: the reader-side check a client runs on the symbols it collected for a placed volume; the node stores and serves symbols and does not recover volumes.
 
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
@@ -29,7 +26,11 @@ use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
 use super::segment::{commit_object, Segmentation};
-use super::volume::{self, AggregationVolume, Visibility, VolumeError, VolumeMember};
+#[cfg(test)]
+use super::volume;
+use super::volume::VolumeError;
+#[cfg(test)]
+use super::volume::{AggregationVolume, Visibility, VolumeMember};
 
 /// What the chain records for one object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,7 +58,8 @@ pub struct ObjectRecord {
 
 /// One object small enough to share a placed segment with other objects.
 #[derive(Debug, Clone)]
-pub struct SmallObject {
+#[cfg(test)]
+struct SmallObject {
     /// Registry-verified owner: `None` for public content, `Some(owner)` for
     /// sealed content. The aggregation volume checks this isolation boundary.
     pub owner: Option<super::registry::Address>,
@@ -72,7 +74,8 @@ pub struct SmallObject {
 
 /// What the chain records for one aggregation volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VolumeRecord {
+#[cfg(test)]
+struct VolumeRecord {
     /// The id of the volume bytes.
     pub volume_id: [u8; 32],
     /// The member root.
@@ -93,7 +96,8 @@ pub struct VolumeRecord {
 
 /// A volume ready for placement: the record, its symbols and the volume.
 #[derive(Debug, Clone)]
-pub struct PreparedVolume {
+#[cfg(test)]
+struct PreparedVolume {
     /// The record.
     pub record: VolumeRecord,
     /// Symbols of the volume, in ESI order.
@@ -230,6 +234,7 @@ impl From<Bof1Error> for PipelineError {
 ///
 /// [`PipelineError`] for a refused length, a too-small placement or a coding
 /// error.
+#[cfg(test)]
 pub fn prepare_public_upload(
     content: &[u8],
     profile: &Profile,
@@ -237,7 +242,7 @@ pub fn prepare_public_upload(
     symbols_per_segment: u32,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     // The codec register picks the shortest verified representation; the
     // object carries the codec and its payload, and nothing after the
@@ -250,8 +255,9 @@ pub fn prepare_public_upload(
     )
 }
 
-/// [`prepare_public_upload`] with the codec already selected: selection
+/// Prepare public content with the codec already selected: selection
 /// runs once per upload, however many paths check the object.
+#[cfg(test)]
 fn prepare_public_upload_selected(
     content: &[u8],
     selected: bud_codec::Selected,
@@ -294,7 +300,7 @@ pub fn prepare_derived_upload(
     symbols_per_segment: u32,
 ) -> Result<Option<PreparedUpload>, PipelineError> {
     let len = u64::try_from(content.len()).map_err(|_| PipelineError::TooLarge)?;
-    limits.admit_content(len).map_err(PipelineError::Limit)?;
+    limits.admit_object(len).map_err(PipelineError::Limit)?;
     if len > bud_codec::MAX_BLOCK_BYTES || base_content.is_empty() {
         return Ok(None);
     }
@@ -398,6 +404,65 @@ fn code_public_object(
     })
 }
 
+/// Code a public reference map (codec 28) for upload: `payload` is the map,
+/// `content_id` the content it rebuilds, `bases` the object keys its record
+/// binds, strictly ascending.
+///
+/// # Errors
+///
+/// [`PipelineError::ContentMismatch`] for a payload that is no map, a
+/// sealed id or a base list the record cannot bind, and as
+/// `prepare_public_upload` for the coding.
+pub fn prepare_public_map(
+    payload: Vec<u8>,
+    content_id: ContentId,
+    bases: &[[u8; 32]],
+    profile: &Profile,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
+    let object =
+        Object::public_map(payload, content_id).map_err(|_| PipelineError::ContentMismatch)?;
+    code_public_object(
+        &object,
+        content_id,
+        profile,
+        symbols_per_segment,
+        super::reference::ReferenceFields {
+            map: Some(map),
+            ..Default::default()
+        },
+    )
+}
+
+/// Seal a reference map under `key` and `salt` and code it for upload: the
+/// sealed object's plaintext is the map (codec 0), its record binds `bases`.
+///
+/// # Errors
+///
+/// As [`prepare_sealed_upload`], and [`PipelineError::ContentMismatch`] for a
+/// base list the record cannot bind.
+pub fn prepare_sealed_map(
+    payload: &[u8],
+    key: &super::content_id::ContentKey,
+    salt: [u8; super::seal::SEAL_SALT_LEN],
+    bases: &[[u8; 32]],
+    limits: &BudLimits,
+    symbols_per_segment: u32,
+) -> Result<PreparedUpload, PipelineError> {
+    let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
+    let mut prepared = prepare_sealed_upload(
+        payload,
+        key,
+        salt,
+        &Profile::P0,
+        limits,
+        symbols_per_segment,
+    )?;
+    prepared.record.reference.map = Some(map);
+    Ok(prepared)
+}
+
 /// Prepare small objects for one aggregation volume.
 ///
 /// Every object must be smaller than one symbol, so it is not placed on its
@@ -409,9 +474,8 @@ fn code_public_object(
 /// [`PipelineError`] for an empty batch, an object the limits or the volume
 /// refuse, a too-small placement or a coding error.
 ///
-/// WIRING: the upload session calls this for a batch of sub-symbol
-/// objects once the `bud` door replaces the legacy storage path.
-pub fn prepare_volume_upload(
+#[cfg(test)]
+fn prepare_volume_upload(
     objects: &[SmallObject],
     visibility: Visibility,
     profile: &Profile,
@@ -425,7 +489,7 @@ pub fn prepare_volume_upload(
     let mut volume = AggregationVolume::new(visibility, capacity)?;
     for object in objects {
         limits
-            .admit_content(object.bytes.len() as u64)
+            .admit_object(object.bytes.len() as u64)
             .map_err(PipelineError::Limit)?;
         if commit_object(&object.bytes, profile) != Some(object.commitment) {
             return Err(PipelineError::CommitmentMismatch);
@@ -668,9 +732,65 @@ pub fn view_derived<I>(
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
+    let mut at = base_content;
+    view_derived_at(
+        record,
+        symbols,
+        &mut at,
+        ContentId::public(base_content).digest,
+    )
+}
+
+/// [`view_derived`] against a base read by position, whose content digest
+/// the caller verified to be `base_digest` (a viewed base checks its record's
+/// content id): a base of any length, with only the copied ranges read.
+///
+/// # Errors
+///
+/// As [`view_derived`].
+pub fn view_derived_at<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError>
+where
+    I: IntoIterator<Item = VerifiedSymbol>,
+{
     let object = decode_object(record, symbols)?;
+    derived_content_at(record, &object, base, base_digest)
+}
+
+/// The content of a derivative whose object bytes are `object`.
+///
+/// It is rebuilt against a base read by position whose content digest the
+/// caller verified to be `base_digest`. The bytes are held to the record's
+/// commitment first: they may come off a screen or a file.
+///
+/// # Errors
+///
+/// [`PipelineError::CommitmentMismatch`] for bytes that are another object,
+/// and as [`view_derived`].
+pub fn view_derived_object_at(
+    record: &ObjectRecord,
+    object: &[u8],
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError> {
+    if commit_object(object, &record.profile) != Some(record.commitment) {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    derived_content_at(record, object, base, base_digest)
+}
+
+fn derived_content_at(
+    record: &ObjectRecord,
+    object: &[u8],
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, PipelineError> {
     let mut parse_meter = Meter::for_object(record.object_len);
-    let parsed = Object::decode(&object, &mut parse_meter)?;
+    let parsed = Object::decode(object, &mut parse_meter)?;
     if parsed.header.codec != record.codec
         || parsed.header.content_digest != record.content_id.digest
         || parsed.header.content_len != record.content_id.len
@@ -678,7 +798,7 @@ where
         return Err(PipelineError::ContentMismatch);
     }
     let content = parsed
-        .public_content_with_base(base_content)
+        .public_content_with_base_at(base, base_digest)
         .map_err(|_| PipelineError::ContentMismatch)?;
     if !record.content_id.matches_public(&content) {
         return Err(PipelineError::ContentMismatch);
@@ -696,7 +816,8 @@ where
 /// [`PipelineError::TooManySymbols`] for an overstated record, and
 /// [`PipelineError::Unverified`] when the candidates do not recover the
 /// volume the record commits to.
-pub fn verify_volume_symbols<I>(
+#[cfg(test)]
+fn verify_volume_symbols<I>(
     record: &VolumeRecord,
     symbols: I,
 ) -> Result<Vec<VerifiedSymbol>, PipelineError>
@@ -742,9 +863,8 @@ where
 /// [`PipelineError`] when the symbols do not decode, the length differs, the
 /// bytes are not the recorded bytes, or the member table does not tile them.
 ///
-/// WIRING: the reveal session calls this when the viewer has collected
-/// the symbols of a volume.
-pub fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
+#[cfg(test)]
+fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
 where
     I: IntoIterator<Item = VerifiedSymbol>,
 {
@@ -836,9 +956,8 @@ where
 /// member, the proof fails, or the member bytes do not match the recorded
 /// commitment.
 ///
-/// WIRING: the reveal session calls this for the one member the viewer
-/// asked for.
-pub fn view_volume_member<I>(
+#[cfg(test)]
+fn view_volume_member<I>(
     record: &VolumeRecord,
     symbols: I,
     content_id: &ContentId,
@@ -879,6 +998,7 @@ where
 /// The member table must tile the volume bytes, match the volume visibility,
 /// name each content id once and hold only non-empty members smaller than a
 /// symbol. A slot freed by a deletion is zeroed, so a hole is all zero bytes.
+#[cfg(test)]
 fn check_volume_layout(
     visibility: &Visibility,
     symbol_size: u64,
@@ -930,13 +1050,14 @@ fn check_volume_layout(
     Ok(())
 }
 
-/// Convenience: prepare public content through the full optical two-path and
+/// Prepare public content through the full optical two-path and
 /// round-trip gates (Y10, Y11, Y12), ensuring the registered `ObjectRecord`
 /// comes from the QR-extracted object bytes.
 ///
 /// # Errors
 ///
 /// Returns [`PipelineError`] if limits, coding, or two-path verification fails.
+#[cfg(test)]
 pub fn prepare_public_upload_two_path(
     content: &[u8],
     profile: &Profile,
@@ -944,7 +1065,7 @@ pub fn prepare_public_upload_two_path(
     symbols_per_segment: u32,
 ) -> Result<(PreparedUpload, [u8; 32]), PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     let selected = bud_codec::select(content);
     let candidate = Object::public_coded(selected.codec, selected.payload.clone(), content)?;
@@ -956,13 +1077,14 @@ pub fn prepare_public_upload_two_path(
     Ok((up, verified.video_commitment))
 }
 
-/// Convenience: G5 optical view path verified against the full on-chain
+/// G5 optical view path verified against the full on-chain
 /// [`ObjectRecord`] (`object_len`, `commitment`, `codec`, and `content_id`).
 ///
 /// # Errors
 ///
 /// Returns [`PipelineError`] if pixel QR decoding, record commitment/codec
 /// binding, or `content_id` verification fails.
+#[cfg(test)]
 pub fn view_public_optical(
     record: &ObjectRecord,
     seconds: &[super::qr::OpticalSecond],
@@ -998,7 +1120,7 @@ pub fn view_public_optical(
     Ok(content)
 }
 
-/// Convenience: generate a fresh 32-byte sealing salt from the OS CSPRNG.
+/// Generate a fresh 32-byte sealing salt from the OS CSPRNG.
 #[must_use]
 pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
     let mut salt = [0u8; super::seal::SEAL_SALT_LEN];
@@ -1006,13 +1128,14 @@ pub fn fresh_sealed_salt() -> [u8; super::seal::SEAL_SALT_LEN] {
     salt
 }
 
-/// Convenience: prepare sealed content (`Flags::SEALED`, Padme-padded
+/// Prepare sealed content (`Flags::SEALED`, Padme-padded
 /// chunked `XChaCha20Poly1305`, `content_len = 0`, `codec = CODEC_RAW`) using
 /// a fresh 32-byte salt drawn from the OS CSPRNG.
 ///
 /// # Errors
 ///
 /// [`PipelineError`] for a refused length, sealing failure, or coding error.
+#[cfg(test)]
 pub fn prepare_sealed_upload_csprng(
     content: &[u8],
     content_key: &super::content_id::ContentKey,
@@ -1037,7 +1160,7 @@ pub fn prepare_sealed_upload_csprng(
 /// sealed content id of the object derives from `(content_key, salt)`, and
 /// 256 random bits make a repeat negligible without any ledger of past salts.
 /// An all-zero salt is refused as not random. Prefer
-/// [`prepare_sealed_upload_csprng`] or [`fresh_sealed_salt`].
+/// `prepare_sealed_upload_csprng` or [`fresh_sealed_salt`].
 ///
 /// # Errors
 ///
@@ -1052,7 +1175,7 @@ pub fn prepare_sealed_upload(
     symbols_per_segment: u32,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
-        .admit_content(content.len() as u64)
+        .admit_object(content.len() as u64)
         .map_err(PipelineError::Limit)?;
     if salt == [0u8; super::seal::SEAL_SALT_LEN] {
         return Err(PipelineError::Seal(
@@ -1276,7 +1399,7 @@ mod tests {
     #[test]
     fn upload_refuses_limits_and_thin_placements() {
         let limits = BudLimits {
-            max_content_bytes: 10,
+            max_object_bytes: 10,
             ..Default::default()
         };
         assert!(matches!(

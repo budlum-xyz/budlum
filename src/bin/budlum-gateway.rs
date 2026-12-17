@@ -15,14 +15,20 @@
 //! # How a request is answered
 //!
 //! ```text
-//! Host header     -> web_gateway::host::parse_host     (pure)
+//! Host header     -> web_gateway::object_views::route_host (pure)
 //! block list      -> web_gateway::policy::BlockList     (pure)
 //! rate limit      -> web_gateway::policy::RateLimiter   (pure)
 //! RPC proof       -> web_gateway::resolve::resolve_verified
 //! path -> route   -> web_gateway::manifest::SiteManifest::resolve
 //! content         -> ContentSource
 //! headers         -> web_gateway::policy::content_headers_with_csp
+//! app bundle      -> bud_bnsGetAppBundle, verified like the proof
 //! ```
+//!
+//! A site answer carries `x-bud-app-bundle`, the digest of the name's app
+//! bundle, when a node answered one that verifies against the same
+//! checkpoints as the name proof and binds the content being served. A
+//! browser extension that verifies the bundle itself compares the two.
 //!
 //! # Configuration
 //!
@@ -35,10 +41,13 @@
 //! # Content sources
 //!
 //! The process supports two mutually exclusive content sources:
-//! - `[bud]`: production B.U.D. RPC source (`bud_storageGetObject`
-//!   metadata agreement across all configured RPC endpoints plus
-//!   `bud_storageGetContent` paid fallback decode verified against the proved
-//!   public `ContentId` and cached under `cache_dir`).
+//! - `[bud]`: the network. Every configured RPC endpoint must agree on the
+//!   object's record (`bud_storageGetObject`). In `mode = "symbols"`, the
+//!   default, the gateway collects the object's symbols from its holders,
+//!   checks each against that record and decodes here; the paid decode
+//!   (`bud_storageGetContent`) is the fallback, and `mode = "paid"` asks for
+//!   it alone. Every body is checked against the proved public `ContentId`
+//!   and cached under `cache_dir`.
 //! - `content_dir`: local directory source for offline rehearsals.
 //!
 //! If neither is configured (or both are set), the process refuses to start.
@@ -48,12 +57,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use budlum_core::bud::pipeline::{ObjectRecord, PipelineError};
+use budlum_core::bud::qr::container::{frame_stream_len, FrameStreamHeader, FrameStreamWriter};
+use budlum_core::bud::registry::ObjectKey;
+use budlum_core::bud::stream::{SegmentFetch, VerifiedObjectReader};
 use budlum_core::web_gateway::content_path::{
     accepts_gzip, etag as content_etag, gzip_body, gzip_etag, not_modified, open_redirect,
     parse_bud_path, parse_range, range_headers, range_status, ByteRange, OPEN_PATH,
 };
-use budlum_core::web_gateway::host::{parse_host, DEFAULT_GATEWAY_SUFFIX};
+use budlum_core::web_gateway::host::DEFAULT_GATEWAY_SUFFIX;
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
+use budlum_core::web_gateway::object_views::{
+    parse_object_view, qr_page, qr_script, route_host, HostRoute, ObjectView, FRAMES_REPAIR,
+    QR_PAGE_CSP, QR_SCRIPT_PATH,
+};
 use budlum_core::web_gateway::policy::{
     content_headers_with_csp, BlockList, LimitDecision, RateLimiter, BLOCKED_STATUS,
     IMMUTABLE_CACHE, RESOLUTION_CACHE,
@@ -134,9 +151,24 @@ struct GatewayConfig {
     checkpoints_file: Option<PathBuf>,
 }
 
+/// How the B.U.D. content source reads a body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceMode {
+    /// Collect the object's symbols from its holders and decode here; the
+    /// paid decode is the fallback when the holders cannot be read.
+    #[default]
+    Symbols,
+    /// Ask a node for a paid decode (`bud_storageGetContent`) only.
+    Paid,
+}
+
 /// Configuration for the production B.U.D. RPC-backed content source.
 #[derive(Debug, Clone, Deserialize)]
 struct BudSourceConfig {
+    /// `symbols` (the default) or `paid`.
+    #[serde(default)]
+    mode: SourceMode,
     /// Payer account (32-byte hex) that funded the gateway's fallback-view receipts.
     payer: String,
     /// Paid fallback-view receipt identifier (32-byte hex, `BudTx::PayFallbackView`).
@@ -188,19 +220,19 @@ fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
 
-fn default_cache_bytes() -> usize {
+const fn default_cache_bytes() -> usize {
     10_000_000_000
 }
 
-fn default_rate() -> u32 {
+const fn default_rate() -> u32 {
     120
 }
 
-fn default_resolve_ttl() -> u64 {
+const fn default_resolve_ttl() -> u64 {
     10
 }
 
-fn default_fill_rate() -> u32 {
+const fn default_fill_rate() -> u32 {
     30
 }
 
@@ -255,6 +287,9 @@ struct GatewayState {
     provers: Vec<RpcProver>,
     roots: Arc<dyn StateRoots + Send + Sync>,
     content: Arc<dyn ContentSource + Send + Sync>,
+    /// The network source again, for the object host's views; `None` on a
+    /// rehearsal gateway serving a directory.
+    objects: Option<Arc<BudRpcSource>>,
     blocklist: BlockList,
     identity: http_support::ClientIdentity,
     limiter: std::sync::Mutex<RateLimiter>,
@@ -271,6 +306,10 @@ struct GatewayState {
 struct CachedResolution {
     content: budlum_core::bud::content_ref::ContentRef,
     height: u64,
+    /// The digest of the name's app bundle, when a node answered one that
+    /// verified against a checkpoint and binds `content`. A subdomain has
+    /// none: the bundle is the name's.
+    bundle: Option<[u8; 32]>,
 }
 
 /// One RPC endpoint.
@@ -322,17 +361,17 @@ async fn read_bounded_rpc_json(
     serde_json::from_slice(&bytes).map_err(|e| format!("rpc json decode: {e}"))
 }
 
-impl NameProver for RpcProver {
-    fn proof_for(&self, name: &str) -> Result<NameProof, String> {
+impl RpcProver {
+    /// One JSON-RPC call: its `result`, or the error the node answered.
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "bud_bnsGetProof",
-            "params": [name],
+            "method": method,
+            "params": params,
         });
-        // The verifier is synchronous and the client is not. The request is
-        // driven to completion here, and `block_in_place` tells the runtime
-        // this worker is busy so the other connections move to another one.
+        // `block_in_place` tells the runtime this worker is busy, so the
+        // other connections move to another one.
         let request = async {
             let resp = self
                 .client
@@ -351,8 +390,42 @@ impl NameProver for RpcProver {
         if let Some(error) = json.get("error") {
             return Err(format!("{}: rpc error {error}", self.url));
         }
-        let result = json.get("result").ok_or("rpc answer has no result")?;
-        let parsed = decode_proof_result(result)?;
+        json.get("result")
+            .cloned()
+            .ok_or_else(|| String::from("rpc answer has no result"))
+    }
+}
+
+/// The digest of the app bundle in `answer`, when it names `name`, binds
+/// `content` and verifies against the checkpoint of its own height. A bundle
+/// is checked like a name proof: against a root this process verified, never
+/// against one the answer carries.
+fn verified_bundle_digest(
+    answer: &serde_json::Value,
+    name: &str,
+    content: &budlum_core::bud::content_ref::ContentRef,
+    roots: &dyn StateRoots,
+) -> Option<[u8; 32]> {
+    let bundle: budlum_core::bud::app_bundle::AppBundle =
+        serde_json::from_value(answer.clone()).ok()?;
+    if bundle.name != name || bundle.content != *content {
+        return None;
+    }
+    let root = roots.verified_state_root(bundle.height)?;
+    let epoch = roots.verified_epoch(bundle.height)?;
+    bundle.verify(&root, epoch).ok()?;
+    Some(bundle.digest())
+}
+
+/// The response header that carries a site's verified app bundle digest.
+const APP_BUNDLE_HEADER: &str = "x-bud-app-bundle";
+
+impl NameProver for RpcProver {
+    fn proof_for(&self, name: &str) -> Result<NameProof, String> {
+        // The verifier is synchronous and the client is not: `call` drives
+        // the request to completion on this worker.
+        let answer = self.call("bud_bnsGetProof", serde_json::json!([name]))?;
+        let parsed = decode_proof_result(&answer)?;
         if parsed.proof.name != name {
             return Err(format!(
                 "{}: proof name `{}` does not match requested name `{name}`",
@@ -576,7 +649,7 @@ struct FollowedCheckpoints {
 }
 
 impl FollowedCheckpoints {
-    fn new(path: PathBuf) -> Self {
+    const fn new(path: PathBuf) -> Self {
         Self {
             path,
             seen: std::sync::Mutex::new((None, RootTable::new())),
@@ -703,6 +776,7 @@ impl ContentSource for DirectorySource {
 /// against the proved public `ContentId` (both SHA-3 digest and exact length).
 struct BudRpcSource {
     endpoints: Vec<String>,
+    mode: SourceMode,
     client: reqwest::Client,
     payer_hex: String,
     receipt_id_hex: String,
@@ -743,6 +817,7 @@ impl BudRpcSource {
         let held = Self::sweep_orphan_tmp_and_measure(&cache_dir);
         Ok(Self {
             endpoints,
+            mode: cfg.mode,
             client,
             payer_hex: hex::encode(payer),
             receipt_id_hex: hex::encode(receipt_id),
@@ -755,7 +830,7 @@ impl BudRpcSource {
 
     /// Time-to-live after which stale cached objects may be reclaimed when the
     /// on-disk verified cache hits `cache_max_bytes`.
-    const DISK_CACHE_ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const DISK_CACHE_ENTRY_TTL: std::time::Duration = std::time::Duration::from_hours(24);
 
     fn is_tmp_cache_entry(path: &std::path::Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()) == Some("tmp")
@@ -853,6 +928,207 @@ impl BudRpcSource {
         json.get("result")
             .cloned()
             .ok_or_else(|| format!("{url}: rpc answer has no result"))
+    }
+
+    /// The body of `content` decoded here from its holders' symbols, each
+    /// checked against the record every configured node agreed on, and the
+    /// whole against the proved content id. No node is paid and none is
+    /// trusted for a byte.
+    fn fetch_from_symbols(
+        &self,
+        content: &budlum_core::bud::content_ref::ContentRef,
+    ) -> Result<Vec<u8>, String> {
+        use budlum_core::bud::client;
+        use budlum_core::bud::fountain::FountainError;
+        use budlum_core::bud::pipeline::PipelineError;
+        let max = budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
+        let commitment_hex = hex::encode(content.object_commitment);
+        let mut last = String::from("no rpc endpoint is configured");
+        for url in &self.endpoints {
+            let call = |method: &str, request: serde_json::Value| {
+                self.call_rpc(url, method, &serde_json::json!([request]))
+            };
+            let answer = match call(
+                "bud_storageGetObject",
+                serde_json::json!({ "object": commitment_hex }),
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let record = client::record_from_answer(&answer).map_err(|e| format!("{url}: {e}"))?;
+            // The record must name the very object and content the proof
+            // named; a derivative or a map reads other objects, which this
+            // door does not follow.
+            if record.commitment != content.object_commitment
+                || record.content_id != content.content_id
+            {
+                return Err(format!("{url}: the record names another object"));
+            }
+            if record.reference.base.is_some() || record.reference.map.is_some() {
+                return Err("a derivative or a map is read through the paid decode".into());
+            }
+            let seg =
+                budlum_core::bud::segment::Segmentation::new(record.object_len, &record.profile)
+                    .ok_or("the record names no segmentation")?;
+            let mut out = CappedBody::new(max);
+            let viewed = client::open_view_stream(&record, None, &mut out, |segment| {
+                client::fetch_segment_via(&call, &record.commitment, &seg, segment)
+                    .map_err(|e| PipelineError::Fountain(FountainError::Io(e)))
+            });
+            match viewed {
+                Ok(_) if content.content_id.matches_public(&out.bytes) => return Ok(out.bytes),
+                Ok(_) => return Err("the decoded body does not match the content id".into()),
+                Err(e) => last = format!("{url}: {e}"),
+            }
+        }
+        Err(last)
+    }
+
+    /// The record every configured node answers for `commitment`; a node
+    /// that answers another, or one that is not live, refuses the view.
+    fn agreed_record(&self, commitment: &ObjectKey) -> Result<ObjectRecord, String> {
+        let commitment_hex = hex::encode(commitment);
+        let mut agreed: Option<ObjectRecord> = None;
+        for url in &self.endpoints {
+            let answer = self.call_rpc(
+                url,
+                "bud_storageGetObject",
+                &serde_json::json!([{ "object": commitment_hex }]),
+            )?;
+            if answer.get("status").and_then(serde_json::Value::as_str) != Some("live") {
+                return Err(format!("{url}: object {commitment_hex} is not live"));
+            }
+            let record = budlum_core::bud::client::record_from_answer(&answer)
+                .map_err(|e| format!("{url}: {e}"))?;
+            if record.commitment != *commitment {
+                return Err(format!("{url}: the record names another object"));
+            }
+            match &agreed {
+                Some(seen) if *seen != record => {
+                    return Err("the configured nodes disagree on the record".into());
+                }
+                Some(_) => {}
+                None => agreed = Some(record),
+            }
+        }
+        agreed.ok_or_else(|| "no rpc endpoint is configured".into())
+    }
+
+    /// The candidates of each segment of `record`, from the first node whose
+    /// holders answer symbols; the reader proves every one.
+    fn segment_fetch(
+        source: Arc<Self>,
+        record: &ObjectRecord,
+    ) -> Result<impl FnMut(u64) -> Result<SegmentFetch, PipelineError> + Send + 'static, String>
+    {
+        let seg = budlum_core::bud::segment::Segmentation::new(record.object_len, &record.profile)
+            .ok_or("the record names no segmentation")?;
+        let commitment = record.commitment;
+        Ok(move |segment| {
+            let mut last = String::from("no rpc endpoint is configured");
+            for url in &source.endpoints {
+                let call = |method: &str, request: serde_json::Value| {
+                    source.call_rpc(url, method, &serde_json::json!([request]))
+                };
+                match budlum_core::bud::client::fetch_segment_via(&call, &commitment, &seg, segment)
+                {
+                    Ok(fetched) if !fetched.symbols.is_empty() => return Ok(fetched),
+                    Ok(_) => last = format!("{url}: no holder answered a symbol"),
+                    Err(e) => last = format!("{url}: {e}"),
+                }
+            }
+            Err(PipelineError::Fountain(
+                budlum_core::bud::fountain::FountainError::Io(last),
+            ))
+        })
+    }
+
+    /// The text or frame stream of `commitment`, built from its source
+    /// symbols, each proven against the record every node agreed on: the
+    /// length, known before the first byte, and the writer. A sealed object
+    /// is served too: its bytes are ciphertext and its symbols are public.
+    fn object_view(
+        source: &Arc<Self>,
+        commitment: &ObjectKey,
+        view: ObjectView,
+    ) -> Result<ViewBody, String> {
+        let record = source.agreed_record(commitment)?;
+        if record.object_len > budlum_core::bud::limits::BudLimits::default().max_object_bytes {
+            return Err("the record is longer than an object may be".into());
+        }
+        let fetch = Self::segment_fetch(Arc::clone(source), &record)?;
+        let mut reader =
+            VerifiedObjectReader::new(record.clone(), fetch).map_err(|e| format!("{e:?}"))?;
+        let object_len = record.object_len;
+        let commitment = *commitment;
+        match view {
+            ObjectView::Text => {
+                let header = reader.header().map_err(|e| format!("{e:?}"))?;
+                let len = budlum_core::bud::text::text_len(&header, object_len)
+                    .ok_or("the header names no text")?;
+                Ok(ViewBody {
+                    len,
+                    write: Box::new(move |out| {
+                        let made =
+                            budlum_core::bud::text::write_text_stream(&mut reader, object_len, out)
+                                .map_err(|e| format!("{e:?}"))?;
+                        if made == commitment {
+                            Ok(())
+                        } else {
+                            Err("the text makes another commitment".into())
+                        }
+                    }),
+                })
+            }
+            ObjectView::Frames => {
+                let profile = record.profile;
+                let seg = budlum_core::bud::segment::Segmentation::new(object_len, &profile)
+                    .ok_or("the record names no segmentation")?;
+                let mut frames = 0u64;
+                for index in 0..seg.count() {
+                    let len = seg.len(index).ok_or("segmentation")?;
+                    let k = len.div_ceil(u64::from(profile.symbol_size)).max(1);
+                    frames = frames.saturating_add(k + u64::from(FRAMES_REPAIR));
+                }
+                let header = FrameStreamHeader {
+                    profile_id: u16::from(profile != budlum_core::bud::limits::Profile::P0),
+                    symbol_size: profile.symbol_size,
+                    frame_count: frames,
+                    commitment,
+                };
+                Ok(ViewBody {
+                    len: frame_stream_len(frames, profile.symbol_size),
+                    write: Box::new(move |out| {
+                        let mut w =
+                            FrameStreamWriter::new(out, header).map_err(|e| e.to_string())?;
+                        let mut failure: Option<String> = None;
+                        let made = budlum_core::bud::frame::stream_object_frames(
+                            &mut reader,
+                            object_len,
+                            &profile,
+                            FRAMES_REPAIR,
+                            |frame| {
+                                w.push(&frame).map_err(|e| {
+                                    failure = Some(e.to_string());
+                                    budlum_core::bud::frame::FrameWireError::BadGeometry
+                                })
+                            },
+                        )
+                        .map_err(|e| failure.take().unwrap_or_else(|| format!("{e:?}")))?;
+                        w.finish().map_err(|e| e.to_string())?;
+                        if made == commitment {
+                            Ok(())
+                        } else {
+                            Err("the frames make another commitment".into())
+                        }
+                    }),
+                })
+            }
+            ObjectView::Qr => Err("the canvas page is static".into()),
+        }
     }
 
     fn verify_object_record(
@@ -974,6 +1250,35 @@ impl BudRpcSource {
     }
 }
 
+/// A body buffer that refuses to grow past the gateway's ceiling.
+struct CappedBody {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedBody {
+    const fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cap,
+        }
+    }
+}
+
+impl std::io::Write for CappedBody {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.cap {
+            return Err(std::io::Error::other("body exceeds the gateway ceiling"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ContentSource for BudRpcSource {
     fn fetch(
         &self,
@@ -994,6 +1299,17 @@ impl ContentSource for BudRpcSource {
         }
         let commitment_hex = hex::encode(content.object_commitment);
         self.verify_object_record(content, &commitment_hex)?;
+        if self.mode == SourceMode::Symbols {
+            match self.fetch_from_symbols(content) {
+                Ok(bytes) => {
+                    self.write_verified_cache(&content.content_id.digest, &bytes);
+                    return Ok(bytes);
+                }
+                Err(e) => {
+                    tracing::debug!(object = %commitment_hex, "symbols read failed, paid decode: {e}");
+                }
+            }
+        }
 
         // Every `bud_storage*` method takes one JSON object as its single
         // positional parameter.
@@ -1104,7 +1420,81 @@ impl ContentSource for BudRpcSource {
     }
 }
 
-type BoxBody = http_body_util::Full<Bytes>;
+/// A response body: whole bytes, or bytes a blocking writer streams in
+/// with their length named up front.
+#[derive(Debug)]
+enum BoxBody {
+    Whole(Option<Bytes>),
+    Stream {
+        rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        len: u64,
+    },
+}
+
+impl From<Bytes> for BoxBody {
+    fn from(bytes: Bytes) -> Self {
+        Self::Whole(Some(bytes))
+    }
+}
+
+impl hyper::body::Body for BoxBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        match &mut *self {
+            Self::Whole(bytes) => {
+                std::task::Poll::Ready(bytes.take().map(|b| Ok(hyper::body::Frame::data(b))))
+            }
+            Self::Stream { rx, .. } => rx
+                .poll_recv(cx)
+                .map(|next| next.map(|r| r.map(hyper::body::Frame::data))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Whole(None))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Whole(Some(bytes)) => hyper::body::SizeHint::with_exact(bytes.len() as u64),
+            Self::Whole(None) => hyper::body::SizeHint::with_exact(0),
+            Self::Stream { len, .. } => hyper::body::SizeHint::with_exact(*len),
+        }
+    }
+}
+
+/// The writer a streamed answer is written to from a blocking thread: each
+/// write goes to the response body, and a client that left ends it.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client gone"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The writer that streams an object view into a response.
+type ViewWriter = Box<dyn FnOnce(&mut dyn std::io::Write) -> Result<(), String> + Send>;
+
+/// What an object view answers: its length, and the writer that streams it.
+struct ViewBody {
+    len: u64,
+    write: ViewWriter,
+}
 
 fn plain(status: StatusCode, message: &str) -> Response<BoxBody> {
     let headers = content_headers_with_csp("text/plain; charset=utf-8", RESOLUTION_CACHE, None);
@@ -1216,9 +1606,12 @@ fn answer(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let Some(target) = parse_host(&host, &state.suffix) else {
-        let response = plain(StatusCode::NOT_FOUND, "unknown name");
-        return response;
+    // The object host is answered before any name is looked at: `bud` is a
+    // reserved label, so no site can stand there.
+    let target = match route_host(&host, &state.suffix) {
+        Some(HostRoute::Objects) => return answer_object_view(&request, state, peer),
+        Some(HostRoute::Site(target)) => target,
+        None => return plain(StatusCode::NOT_FOUND, "unknown name"),
     };
     if state.blocklist.is_blocked(&target.name) {
         let response = plain(
@@ -1320,13 +1713,125 @@ fn answer(
     // The bytes are immutable for their content id, but this answer is
     // reached through a name that can move to other content, so it is cached
     // as briefly as a resolution. Only the commitment door is immutable.
-    let headers = content_headers_with_csp(&route.mime, RESOLUTION_CACHE, manifest.csp.as_deref());
+    let mut headers =
+        content_headers_with_csp(&route.mime, RESOLUTION_CACHE, manifest.csp.as_deref());
+    if let Some(digest) = resolution.bundle {
+        headers.push((APP_BUNDLE_HEADER.to_owned(), hex::encode(digest)));
+    }
     let mut response = Response::new(BoxBody::from(Bytes::from(bytes)));
     *response.status_mut() = StatusCode::OK;
     apply_headers(&mut response, headers);
     if method == hyper::Method::HEAD {
         *response.body_mut() = BoxBody::from(Bytes::new());
     }
+    response
+}
+
+/// A whole answer of `body` as `mime` under `csp`, briefly cached.
+fn static_answer(method: &hyper::Method, body: String, mime: &str, csp: &str) -> Response<BoxBody> {
+    let mut response = Response::new(BoxBody::from(Bytes::from(body)));
+    apply_headers(
+        &mut response,
+        content_headers_with_csp(mime, RESOLUTION_CACHE, Some(csp)),
+    );
+    if method == hyper::Method::HEAD {
+        *response.body_mut() = BoxBody::from(Bytes::new());
+    }
+    response
+}
+
+/// `bud.<suffix>`: `GET /o/<commitment>/text`, `/frames` or `/qr`, and the
+/// canvas page's script. The text and the frames are written as their
+/// symbols are proven, under the same rate and fill budgets as any answer,
+/// with their length named first.
+fn answer_object_view(
+    request: &Request<hyper::body::Incoming>,
+    state: &GatewayState,
+    peer: SocketAddr,
+) -> Response<BoxBody> {
+    let method = request.method().clone();
+    let client = match state.identity.client_ip(peer.ip(), request.headers()) {
+        Ok(ip) => ip.to_string(),
+        Err(reason) => return plain(StatusCode::BAD_REQUEST, reason),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    {
+        let mut limiter = match state.limiter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if limiter.check(&client, now) == LimitDecision::Refused {
+            return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        }
+    }
+    let path = request.uri().path();
+    if path == QR_SCRIPT_PATH {
+        return static_answer(
+            &method,
+            qr_script(),
+            "text/javascript; charset=utf-8",
+            QR_PAGE_CSP,
+        );
+    }
+    let Some((commitment, view)) = parse_object_view(path) else {
+        return plain(StatusCode::NOT_FOUND, "no such object view");
+    };
+    if view == ObjectView::Qr {
+        return static_answer(&method, qr_page(), view.mime(), QR_PAGE_CSP);
+    }
+    let Some(objects) = state.objects.as_ref() else {
+        return plain(StatusCode::NOT_FOUND, "this gateway serves no object");
+    };
+    {
+        let mut fills = match state.fill_limiter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if fills.check(&client, now) == LimitDecision::Refused {
+            return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        }
+    }
+    let body = match BudRpcSource::object_view(objects, &commitment, view) {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::debug!(object = %hex::encode(commitment), "object view refused: {e}");
+            return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+        }
+    };
+    let mut headers = content_headers_with_csp(view.mime(), IMMUTABLE_CACHE, None);
+    let tag = match view {
+        ObjectView::Text => "text",
+        _ => "frames",
+    };
+    headers.push((
+        "etag".to_owned(),
+        format!("\"{}-{tag}\"", hex::encode(commitment)),
+    ));
+    headers.push(("content-length".to_owned(), body.len.to_string()));
+    if method == hyper::Method::HEAD {
+        let mut response = Response::new(BoxBody::from(Bytes::new()));
+        apply_headers(&mut response, headers);
+        return response;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let failed = tx.clone();
+    let write = body.write;
+    let object = hex::encode(commitment);
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, ChannelWriter { tx });
+        let done = write(&mut out)
+            .and_then(|()| std::io::Write::flush(&mut out).map_err(|e| e.to_string()));
+        if let Err(e) = done {
+            // The body ends short of its length, so the client sees the
+            // answer cut, never an unproven byte.
+            tracing::debug!(%object, "object view stopped: {e}");
+            let _ = failed.blocking_send(Err(std::io::Error::other(e)));
+        }
+    });
+    let mut response = Response::new(BoxBody::Stream { rx, len: body.len });
+    apply_headers(&mut response, headers);
     response
 }
 
@@ -1364,7 +1869,7 @@ fn answer_bud_path(
     let tag = content_etag(commitment);
     let gzip = accepts_gzip(header(hyper::header::ACCEPT_ENCODING).as_deref());
     let held = header(hyper::header::IF_NONE_MATCH);
-    let held_tag = [tag.clone(), gzip_etag(commitment)]
+    let held_tag = [tag, gzip_etag(commitment)]
         .into_iter()
         .find(|t| not_modified(held.as_deref(), t));
     if let Some(tag) = held_tag {
@@ -1561,9 +2066,20 @@ fn resolve_name(
     let proved = resolve_verified(&state.provers, state.roots.as_ref(), target)?;
     let content =
         served_content_of(&proved.branch, target.sub.as_deref()).ok_or(GatewayError::NoContent)?;
+    let bundle = if target.sub.is_none() {
+        state.provers.iter().find_map(|prover| {
+            let answer = prover
+                .call("bud_bnsGetAppBundle", serde_json::json!([name]))
+                .ok()?;
+            verified_bundle_digest(&answer, name, &content, state.roots.as_ref())
+        })
+    } else {
+        None
+    };
     let resolved = CachedResolution {
         content,
         height: proved.height,
+        bundle,
     };
     tracing::debug!(
         name,
@@ -1622,6 +2138,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         }
         None => BlockList::default(),
     };
+    let mut objects: Option<Arc<BudRpcSource>> = None;
     let content: Arc<dyn ContentSource + Send + Sync> =
         match (config.content_dir.clone(), config.bud.clone()) {
             (Some(_), Some(_)) => {
@@ -1646,12 +2163,16 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
                 }
                 Arc::new(DirectorySource { root: content_dir })
             }
-            (None, Some(bud_cfg)) => Arc::new(BudRpcSource::new(
-                config.rpc.clone(),
-                &bud_cfg,
-                config.cache_dir.clone(),
-                config.cache_max_bytes,
-            )?),
+            (None, Some(bud_cfg)) => {
+                let source = Arc::new(BudRpcSource::new(
+                    config.rpc.clone(),
+                    &bud_cfg,
+                    config.cache_dir.clone(),
+                    config.cache_max_bytes,
+                )?);
+                objects = Some(Arc::clone(&source));
+                source
+            }
         };
     let pinned = checkpoint_table(&config.checkpoints)?;
     let followed = config
@@ -1673,6 +2194,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         provers,
         roots: Arc::new(PinnedHeaderRoots { pinned, followed }),
         content,
+        objects,
         blocklist,
         identity,
         limiter: std::sync::Mutex::new(RateLimiter::new(rate, 60)),
@@ -1707,7 +2229,7 @@ async fn main() -> Result<(), String> {
     );
     let counted = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut tick = tokio::time::interval(std::time::Duration::from_mins(1));
         loop {
             tick.tick().await;
             counted.counters.log();
@@ -2167,6 +2689,7 @@ mod tests {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         });
         assert!(
             build_state(dual).is_err(),
@@ -2179,6 +2702,7 @@ mod tests {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS - 1,
+            mode: SourceMode::Paid,
         });
         assert!(
             build_state(underpaid).is_err(),
@@ -2191,11 +2715,454 @@ mod tests {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         });
         assert!(
             build_state(valid).is_ok(),
             "valid [bud] configuration must start without content_dir"
         );
+    }
+
+    /// What a test node answers to one method and its parameters.
+    type RpcAnswer = Arc<dyn Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync>;
+
+    /// A JSON-RPC server on a local port whose answers `answer` computes.
+    async fn spawn_rpc(answer: RpcAnswer) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use http_body_util::BodyExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let answer = Arc::clone(&answer);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let answer = Arc::clone(&answer);
+                        async move {
+                            let body = req.collect().await.unwrap().to_bytes();
+                            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let method = v["method"].as_str().unwrap_or("").to_owned();
+                            let param = v["params"][0].clone();
+                            let result = answer(&method, &param);
+                            let resp = if result.is_null() {
+                                serde_json::json!({"jsonrpc": "2.0", "id": 1,
+                                    "error": {"code": -32601, "message": "unknown"}})
+                            } else {
+                                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result})
+                            };
+                            Ok::<_, std::convert::Infallible>(Response::new(BoxBody::from(
+                                Bytes::from(serde_json::to_vec(&resp).unwrap()),
+                            )))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    /// A public upload of `content` through the gateway's session path
+    /// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+    fn session_upload(
+        content: &[u8],
+        profile: &budlum_core::bud::limits::Profile,
+        registry: &budlum_core::bud::registry::BudRegistry,
+    ) -> budlum_core::bud::pipeline::PreparedUpload {
+        let params = *registry.params();
+        let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+        let sid = sessions
+            .open_session_for_days(
+                ([0x5A; 32], [0; 16]),
+                content.len() as u64,
+                0,
+                30,
+                false,
+                (1, &params),
+            )
+            .unwrap();
+        sessions.append_chunk(sid, content, 1).unwrap();
+        let done = sessions.finish_session(sid, profile, registry, 1).unwrap();
+        budlum_core::bud::pipeline::PreparedUpload {
+            record: done.record,
+            segments: done.segments,
+            segment_roots: done.segment_roots,
+        }
+    }
+
+    /// The registry of a testnet chain.
+    fn testnet_registry() -> budlum_core::bud::registry::BudRegistry {
+        let mut registry = budlum_core::bud::registry::BudRegistry::default();
+        registry.set_params(budlum_core::bud::params::BudParams::TESTNET);
+        registry
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gateway_decodes_a_site_from_symbols_without_a_paid_decode() {
+        use budlum_core::bud::client::{cut_share, Share};
+        use budlum_core::bud::content_ref::ContentRef;
+        use budlum_core::bud::pipeline::PreparedUpload;
+        use budlum_core::web_gateway::manifest::Route;
+
+        budlum_core::crypto::tls::install_default_provider();
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let page = b"<!doctype html><h1>served from symbols</h1>".repeat(40);
+        let page_up = session_upload(&page, &profile, &testnet_registry());
+        let page_ref =
+            ContentRef::new(page_up.record.content_id, page_up.record.commitment, None).unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(
+            "/index.html".to_owned(),
+            Route {
+                content: page_ref,
+                mime: "text/html".to_owned(),
+            },
+        );
+        let manifest = SiteManifest {
+            index: "/index.html".to_owned(),
+            routes,
+            csp: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_up = session_upload(&manifest_bytes, &profile, &testnet_registry());
+        let manifest_ref = ContentRef::new(
+            manifest_up.record.content_id,
+            manifest_up.record.commitment,
+            None,
+        )
+        .unwrap();
+
+        // One Full holder holds every symbol of both objects.
+        let holder = [9u8; 32];
+        let objects: Arc<std::collections::BTreeMap<String, PreparedUpload>> = Arc::new(
+            [page_up, manifest_up]
+                .into_iter()
+                .map(|up| (hex::encode(up.record.commitment), up))
+                .collect(),
+        );
+        let paid = Arc::new(AtomicU64::new(0));
+        let paid_seen = Arc::clone(&paid);
+        let (addr, server) = spawn_rpc(Arc::new(move |method, p| {
+            let key = p["object"].as_str().unwrap_or("").to_owned();
+            let Some(up) = objects.get(&key) else {
+                return serde_json::Value::Null;
+            };
+            let segment = p["segment"].as_u64().unwrap_or(0);
+            let count = up
+                .segments
+                .get(usize::try_from(segment).unwrap())
+                .map_or(0, Vec::len);
+            match method {
+                "bud_storageGetObject" => serde_json::json!({
+                    "status": "live",
+                    "sealed": false,
+                    "content_digest": hex::encode(up.record.content_id.digest),
+                    "content_len": up.record.content_id.len,
+                    "record": up.record,
+                }),
+                "bud_storageGetPlacement" => serde_json::json!({
+                    "shares": [{
+                        "validator": hex::encode(holder),
+                        "class": "Full",
+                        "first_esi": 0,
+                        "symbols": count,
+                    }],
+                }),
+                "bud_storageGetSymbols" => {
+                    let first = u32::try_from(p["first_esi"].as_u64().unwrap()).unwrap();
+                    let want = u32::try_from(p["count"].as_u64().unwrap()).unwrap();
+                    let share = Share {
+                        mobile: false,
+                        segment,
+                        first_esi: first,
+                        symbols: want.min(u32::try_from(count).unwrap() - first),
+                        holder,
+                    };
+                    let symbols = &up.segments[usize::try_from(segment).unwrap()];
+                    let path = up.segment_path(segment).unwrap();
+                    let items: Vec<_> = cut_share(&up.record.commitment, symbols, &path, &share)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    serde_json::json!({
+                        "symbols": items.iter().map(|i| serde_json::json!({
+                            "segment": i.symbol.segment,
+                            "esi": i.symbol.esi,
+                            "data_hex": hex::encode(&i.symbol.data),
+                        })).collect::<Vec<_>>(),
+                        "items": items.iter().map(|i| serde_json::json!({
+                            "symbol": i.symbol,
+                            "proof": i.proof,
+                        })).collect::<Vec<_>>(),
+                    })
+                }
+                "bud_storageGetContent" => {
+                    paid_seen.fetch_add(1, Ordering::Relaxed);
+                    serde_json::Value::Null
+                }
+                _ => serde_json::Value::Null,
+            }
+        }))
+        .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let cfg: BudSourceConfig = toml::from_str(&format!(
+            "payer = \"{}\"\nreceipt_id = \"{}\"\nfee_paid_atoms = {}\nmode = \"symbols\"\n",
+            "11".repeat(32),
+            "22".repeat(32),
+            budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS
+        ))
+        .unwrap();
+        assert_eq!(cfg.mode, SourceMode::Symbols);
+        let source = BudRpcSource::new(
+            vec![format!("http://{addr}")],
+            &cfg,
+            cache.path().to_path_buf(),
+            1024 * 1024,
+        )
+        .unwrap();
+        // The manifest and the page it routes `/` to are decoded here from
+        // the holder's symbols, each checked against the proved id.
+        let served = source.fetch_manifest(&manifest_ref).unwrap();
+        assert_eq!(served, manifest);
+        let route = route_of(&served, "/").unwrap();
+        assert_eq!(source.fetch(&route.content).unwrap(), page);
+        assert_eq!(paid.load(Ordering::Relaxed), 0, "no paid decode was asked");
+        server.abort();
+    }
+
+    /// A node whose one Full holder answers every symbol of `ups`; with
+    /// `tamper` set, every symbol it hands out has its first byte flipped.
+    async fn holder_node(
+        ups: Vec<budlum_core::bud::pipeline::PreparedUpload>,
+        tamper: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use budlum_core::bud::client::{cut_share, Share};
+        let holder = [9u8; 32];
+        let objects: Arc<std::collections::BTreeMap<String, _>> = Arc::new(
+            ups.into_iter()
+                .map(|up| (hex::encode(up.record.commitment), up))
+                .collect(),
+        );
+        spawn_rpc(Arc::new(move |method, p| {
+            let key = p["object"].as_str().unwrap_or("").to_owned();
+            let Some(up) = objects.get(&key) else {
+                return serde_json::Value::Null;
+            };
+            let up: &budlum_core::bud::pipeline::PreparedUpload = up;
+            let segment = p["segment"].as_u64().unwrap_or(0);
+            let count = up
+                .segments
+                .get(usize::try_from(segment).unwrap())
+                .map_or(0, Vec::len);
+            match method {
+                "bud_storageGetObject" => serde_json::json!({
+                    "status": "live",
+                    "sealed": false,
+                    "content_digest": hex::encode(up.record.content_id.digest),
+                    "content_len": up.record.content_id.len,
+                    "record": up.record,
+                }),
+                "bud_storageGetPlacement" => serde_json::json!({
+                    "shares": [{
+                        "validator": hex::encode(holder),
+                        "class": "Full",
+                        "first_esi": 0,
+                        "symbols": count,
+                    }],
+                }),
+                "bud_storageGetSymbols" => {
+                    let first = u32::try_from(p["first_esi"].as_u64().unwrap()).unwrap();
+                    let want = u32::try_from(p["count"].as_u64().unwrap()).unwrap();
+                    let share = Share {
+                        mobile: false,
+                        segment,
+                        first_esi: first,
+                        symbols: want.min(u32::try_from(count).unwrap() - first),
+                        holder,
+                    };
+                    let symbols = &up.segments[usize::try_from(segment).unwrap()];
+                    let path = up.segment_path(segment).unwrap();
+                    let mut items: Vec<_> =
+                        cut_share(&up.record.commitment, symbols, &path, &share)
+                            .unwrap()
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if tamper.load(Ordering::Relaxed) {
+                        for item in &mut items {
+                            item.symbol.data[0] ^= 1;
+                        }
+                    }
+                    serde_json::json!({
+                        "symbols": items.iter().map(|i| serde_json::json!({
+                            "segment": i.symbol.segment,
+                            "esi": i.symbol.esi,
+                            "data_hex": hex::encode(&i.symbol.data),
+                        })).collect::<Vec<_>>(),
+                        "items": items.iter().map(|i| serde_json::json!({
+                            "symbol": i.symbol,
+                            "proof": i.proof,
+                        })).collect::<Vec<_>>(),
+                    })
+                }
+                _ => serde_json::Value::Null,
+            }
+        }))
+        .await
+    }
+
+    /// The network source of a gateway that asks `addr`.
+    fn symbols_source(addr: SocketAddr, cache: &std::path::Path) -> Arc<BudRpcSource> {
+        let cfg: BudSourceConfig = toml::from_str(&format!(
+            "payer = \"{}\"\nreceipt_id = \"{}\"\nfee_paid_atoms = {}\nmode = \"symbols\"\n",
+            "11".repeat(32),
+            "22".repeat(32),
+            budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS
+        ))
+        .unwrap();
+        Arc::new(
+            BudRpcSource::new(
+                vec![format!("http://{addr}")],
+                &cfg,
+                cache.to_path_buf(),
+                1024 * 1024,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// An upload of `len` bytes no codec shrinks: the object is the
+    /// content behind its header.
+    fn noise_upload(len: usize, seed: u8) -> budlum_core::bud::pipeline::PreparedUpload {
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let mut x = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(7);
+        let content: Vec<u8> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        session_upload(&content, &profile, &testnet_registry())
+    }
+
+    /// Run a view's writer as the blocking thread of a served answer does.
+    async fn served(body: ViewBody) -> (u64, Result<(), String>, Vec<u8>) {
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let len = body.len;
+            let r = (body.write)(&mut out);
+            (len, r, out)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gateway_serves_an_objects_text_from_proven_symbols() {
+        budlum_core::crypto::tls::install_default_provider();
+        let up = noise_upload(9_000, 1);
+        let commitment = up.record.commitment;
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) = holder_node(vec![up.clone()], Arc::clone(&tamper)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, cache.path());
+
+        let body = BudRpcSource::object_view(&source, &commitment, ObjectView::Text).unwrap();
+        let (len, written, text) = served(body).await;
+        written.unwrap();
+        // The length was named before a byte was written, and the text is
+        // the canonical text: the stream reader takes it and the writer gives it back
+        // byte for byte.
+        assert_eq!(len, text.len() as u64);
+        let mut object_bytes = Vec::new();
+        budlum_core::bud::text::read_text_stream(
+            text.as_slice(),
+            &mut object_bytes,
+            &mut budlum_core::bud::meter::Meter::for_object(1 << 24),
+        )
+        .unwrap();
+        let mut rewritten = Vec::new();
+        budlum_core::bud::text::write_text_stream(
+            &mut object_bytes.as_slice(),
+            object_bytes.len() as u64,
+            &mut rewritten,
+        )
+        .unwrap();
+        assert_eq!(rewritten, text);
+
+        // The frame stream is its header and four bytes of length a frame.
+        let body = BudRpcSource::object_view(&source, &commitment, ObjectView::Frames).unwrap();
+        let (len, written, frames) = served(body).await;
+        written.unwrap();
+        assert_eq!(len, frames.len() as u64);
+        let mut reader =
+            budlum_core::bud::qr::container::FrameStreamReader::new(frames.as_slice()).unwrap();
+        assert_eq!(reader.header().commitment, commitment);
+        let count = reader.header().frame_count;
+        assert_eq!(len, frame_stream_len(count, up.record.profile.symbol_size));
+        let mut meter = budlum_core::bud::meter::Meter::for_object(1 << 24);
+        let mut read = 0u64;
+        while reader.next_frame(&mut meter).unwrap().is_some() {
+            read += 1;
+        }
+        assert_eq!(read, count);
+
+        // A holder whose symbols do not prove gets no byte served: the view
+        // is refused before its answer starts.
+        tamper.store(true, Ordering::Relaxed);
+        assert!(BudRpcSource::object_view(&source, &commitment, ObjectView::Text).is_err());
+        assert!(BudRpcSource::object_view(&source, &[0x5a; 32], ObjectView::Text).is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_served_text_decodes_to_the_registered_commitment() {
+        budlum_core::crypto::tls::install_default_provider();
+        let up = noise_upload(20_000, 2);
+        let commitment = up.record.commitment;
+        let (addr, server) = holder_node(
+            vec![up.clone()],
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
+        let cache = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, cache.path());
+        let body = BudRpcSource::object_view(&source, &commitment, ObjectView::Text).unwrap();
+        let (_, written, text) = served(body).await;
+        written.unwrap();
+        // The streaming reader rebuilds the object from the served text and
+        // it is the registered object, under the registered content id.
+        let mut object = Vec::new();
+        let read = budlum_core::bud::text::read_text_stream(
+            text.as_slice(),
+            &mut object,
+            &mut budlum_core::bud::meter::Meter::for_object(1 << 24),
+        )
+        .unwrap();
+        assert_eq!(read.commitment, commitment);
+        assert_eq!(read.object_len, up.record.object_len);
+        assert_eq!(
+            budlum_core::bud::segment::commit_object(&object, &up.record.profile),
+            Some(commitment)
+        );
+        let parsed = budlum_core::bud::bof1::Object::decode(
+            &object,
+            &mut budlum_core::bud::meter::Meter::for_object(1 << 24),
+        )
+        .unwrap();
+        assert!(up
+            .record
+            .content_id
+            .matches_public(parsed.raw_public_content().unwrap()));
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2290,6 +3257,7 @@ mod tests {
             payer: "11".repeat(32),
             receipt_id: "22".repeat(32),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         };
         let source = BudRpcSource::new(
             vec![format!("http://{addr}")],
@@ -2521,6 +3489,7 @@ mod tests {
             payer: hex::encode([0x11; 32]),
             receipt_id: hex::encode([0x22; 32]),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         };
         let source = BudRpcSource::new(
             vec!["http://127.0.0.1:9".to_string()],
@@ -2557,6 +3526,7 @@ mod tests {
             payer: hex::encode([0x11; 32]),
             receipt_id: hex::encode([0x22; 32]),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         };
         let source = BudRpcSource::new(
             vec!["http://127.0.0.1:9".to_string()],
@@ -2576,8 +3546,7 @@ mod tests {
 
         // Age the first entry beyond DISK_CACHE_ENTRY_TTL (25h); a subsequent
         // 40-byte entry must reclaim the stale entry instead of freezing cache.
-        let expired_mtime =
-            std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        let expired_mtime = std::time::SystemTime::now() - std::time::Duration::from_hours(25);
         std::fs::File::options()
             .write(true)
             .open(&first_path)
@@ -2643,6 +3612,7 @@ mod tests {
                 CachedResolution {
                     content: manifest_ref,
                     height: 1,
+                    bundle: Some([0xB0; 32]),
                 },
             ),
         );
@@ -2674,10 +3644,174 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        // The resolution carried a verified bundle: the answer names it.
+        let bundle = resp
+            .headers()
+            .get(APP_BUNDLE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         server.abort();
         assert_eq!(
             cc, RESOLUTION_CACHE,
             "mutable name resolution must not be pinned as 1-year immutable; got {cc:?}"
+        );
+        assert_eq!(bundle, hex::encode([0xB0; 32]));
+    }
+
+    #[test]
+    fn a_site_answer_carries_the_bundle_digest_only_when_it_verifies() {
+        use budlum_core::bud::app_bundle::{
+            AppBundle, AppIsolationPolicy, APP_BUNDLE_VERSION, POLICY_RECORD,
+        };
+        use budlum_core::bud::content_ref::ContentRef;
+        use budlum_core::bud::tx::BudTx;
+        use budlum_core::core::account::AccountState;
+        use budlum_core::core::address::Address;
+        use budlum_core::core::transaction::{Transaction, TransactionType};
+        use budlum_core::crypto::primitives::KeyPair;
+        use budlum_core::execution::executor::Executor;
+
+        struct Pinned([u8; 32], u64);
+        impl StateRoots for Pinned {
+            fn verified_state_root(&self, height: u64) -> Option<[u8; 32]> {
+                (height == 7).then_some(self.0)
+            }
+            fn verified_epoch(&self, height: u64) -> Option<u64> {
+                (height == 7).then_some(self.1)
+            }
+        }
+
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let manifest = br#"{"index":"/index.html","routes":{}}"#;
+        let record = session_upload(manifest, &profile, &testnet_registry()).record;
+        let content = ContentRef::new(record.content_id, record.commitment, None).unwrap();
+        // The name is bought, the manifest registered and bound, the policy
+        // set, each through the executor as a block applies them.
+        let seller_kp = KeyPair::generate().unwrap();
+        let seller = Address::from(seller_kp.public_key_bytes());
+        let kp = KeyPair::generate().unwrap();
+        let owner = Address::from(kp.public_key_bytes());
+        let mut state = AccountState::new();
+        state.epoch_index = 5;
+        state.add_balance(&seller, 50_000_000_000);
+        state.add_balance(&owner, 50_000_000_000);
+        for _ in 0..4 {
+            let custodian = Address::from(KeyPair::generate().unwrap().public_key_bytes());
+            state.add_validator(custodian, 1_000);
+        }
+        let directory = state.bud_custody_directory();
+        state.bud.set_directory(directory);
+        state.bns_registry.set_primary_sellers([seller]).unwrap();
+        let mut apply = |from: &KeyPair, nonce: u64, amount: u64, data: Vec<u8>, kind| {
+            let mut tx = Transaction::new_with_chain_id(
+                Address::from(from.public_key_bytes()),
+                Address::zero(),
+                amount,
+                1_000,
+                nonce,
+                data,
+                45261,
+                kind,
+            );
+            tx.max_fee = 1_000;
+            tx.sign(from);
+            Executor::apply_transaction_checked(&mut state, &tx).unwrap();
+        };
+        let offer = budlum_core::bns::CreateNameOffer {
+            name: "alice.bud".to_owned(),
+            price_atoms: 10_000,
+            duration: 1_000,
+            kind: budlum_core::bns::OfferKind::Primary,
+            expires_at_epoch: 50,
+        };
+        apply(
+            &seller_kp,
+            0,
+            0,
+            bincode::serialize(&offer).unwrap(),
+            TransactionType::BnsCreateOffer,
+        );
+        apply(
+            &kp,
+            0,
+            10_000,
+            bincode::serialize(&0u64).unwrap(),
+            TransactionType::BnsBuyName,
+        );
+        apply(
+            &kp,
+            1,
+            0,
+            Vec::new(),
+            TransactionType::Bud(Box::new(BudTx::RegisterObject {
+                record: record.clone(),
+                lifetime_epochs: 100,
+                gateway: None,
+            })),
+        );
+        apply(
+            &kp,
+            2,
+            0,
+            bincode::serialize(&("alice.bud".to_owned(), Some(content))).unwrap(),
+            TransactionType::BnsSetContent,
+        );
+        let policy = AppIsolationPolicy::site_default();
+        let mut records = std::collections::BTreeMap::new();
+        records.insert(
+            POLICY_RECORD.to_owned(),
+            Some(serde_json::to_string(&policy).unwrap()),
+        );
+        apply(
+            &kp,
+            3,
+            0,
+            bincode::serialize(&("alice.bud".to_owned(), records)).unwrap(),
+            TransactionType::BnsSetRecords,
+        );
+        let bns = &state.bns_registry;
+        let bundle = AppBundle {
+            version: APP_BUNDLE_VERSION,
+            name: "alice.bud".to_owned(),
+            owner,
+            content,
+            manifest_record: record,
+            policy,
+            name_proof: bns.prove_name("alice.bud", 10),
+            height: 7,
+            issued_epoch: 10,
+            expires_epoch: 100,
+        };
+        assert!(bundle.name_proof.included);
+        let mut answer = serde_json::to_value(&bundle).unwrap();
+        answer["digest"] = serde_json::json!(hex::encode(bundle.digest()));
+        let roots = Pinned(bns.root(), 10);
+        assert_eq!(
+            verified_bundle_digest(&answer, "alice.bud", &content, &roots),
+            Some(bundle.digest())
+        );
+        // Another name, another content, an unknown height or a root the
+        // bundle does not fold to: no header.
+        assert_eq!(
+            verified_bundle_digest(&answer, "bob.bud", &content, &roots),
+            None
+        );
+        let mut other = content;
+        other.object_commitment = [0x55; 32];
+        assert_eq!(
+            verified_bundle_digest(&answer, "alice.bud", &other, &roots),
+            None
+        );
+        let mut moved = answer.clone();
+        moved["height"] = serde_json::json!(8);
+        assert_eq!(
+            verified_bundle_digest(&moved, "alice.bud", &content, &roots),
+            None
+        );
+        assert_eq!(
+            verified_bundle_digest(&answer, "alice.bud", &content, &Pinned([0xEE; 32], 10)),
+            None
         );
     }
 
@@ -2713,6 +3847,7 @@ mod tests {
             payer: hex::encode([0x11; 32]),
             receipt_id: hex::encode([0x22; 32]),
             fee_paid_atoms: budlum_core::bud::view::MIN_PAID_VIEW_FEE_ATOMS,
+            mode: SourceMode::Paid,
         };
         let rsrc = BudRpcSource::new(
             vec!["http://127.0.0.1:9".to_string()],

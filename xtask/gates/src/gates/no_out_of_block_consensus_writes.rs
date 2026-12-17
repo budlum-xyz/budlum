@@ -60,6 +60,9 @@ const CALLS: &[(&str, Class)] = &[
     ("aggregation_tick", NodeLocal),
     ("apply_state_snapshot", Sync),
     ("bridge_guard_view", Read),
+    // The custody duty worker's plan for this node: `&self`. Its duty
+    // transactions reach the state only inside a block, as any transaction.
+    ("bud_duty_view", Read),
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
     ("consensus", Read),

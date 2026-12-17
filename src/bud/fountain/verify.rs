@@ -10,7 +10,7 @@
 //!   is one the caller proved (a segment root under the record's segments
 //!   root). The candidates equal to what the recovered bytes code at their
 //!   ESI are then verified, and so is every symbol derived from those bytes.
-//! * [`verify_proven`] checks one symbol through its Merkle path to a symbol
+//! * `verify_proven` checks one symbol through its Merkle path to a symbol
 //!   root the caller proved.
 //! * [`verify_object_segments`] recovers every segment of an object at once and accepts them when the recomputed segment roots fold to the
 //!   record's segments root, so a viewer holding only the record can check
@@ -18,7 +18,7 @@
 //!
 //! Recovering bytes from symbols nobody checked yet is part of checking them,
 //! so it happens only here: [`recover_candidate`] returns a
-//! [`CandidateSegment`] whose bytes stay sealed until [`verify_object_bytes`]
+//! [`CandidateSegment`] whose bytes stay sealed until `verify_object_bytes`
 //! matches the whole object against its commitment, or
 //! [`CandidateSegment::is`] compares them with bytes the caller already holds.
 //! An unverified symbol cannot reach a decoder: the type does not let it.
@@ -26,12 +26,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
-use crate::bud::custody::{
-    segments_root, symbol_leaf, symbol_root, verify_symbol_root_path, PathStep,
-};
+use crate::bud::custody::{segments_root, symbol_leaf, symbol_root};
+#[cfg(test)]
+use crate::bud::custody::{verify_symbol_root_path, PathStep};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
-use crate::bud::segment::{commit_object, ObjectCommitment, Segmentation};
+use crate::bud::segment::Segmentation;
+#[cfg(test)]
+use crate::bud::segment::{commit_object, ObjectCommitment};
 
 /// The largest committed symbol space a check codes again.
 const MAX_SPACE: u32 = crate::bud::pipeline::MAX_SYMBOLS_PER_SEGMENT;
@@ -106,6 +108,7 @@ impl VerifiedSymbol {
 /// The caller proves `root` itself against the record (a segment root under
 /// the segments root, or a later space the chain stores).
 #[must_use]
+#[cfg(test)]
 pub fn verify_proven(
     symbol: Symbol,
     root: &[u8; 32],
@@ -128,10 +131,12 @@ pub fn verify_proven(
 /// proved against the record.
 pub type RootCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
 
-/// This type is exposed for callers of `verify_segment` and `verify_object_segments`, which return it.
 ///
 /// A segment recovered from candidate symbols whose committed symbol space
 /// codes to an accepted root.
+///
+/// Convenience: what `verify_segment` returns; `src/bud/duty/repair.rs` rebuilds a segment with
+/// it.
 #[derive(Debug, Clone)]
 pub struct VerifiedSegment {
     segment: u64,
@@ -424,6 +429,9 @@ pub fn verify_object_segments(
 
 /// Segment bytes recovered from symbols nobody checked yet. The bytes stay
 /// inside until a check accepts them.
+///
+/// Convenience: what `recover_candidate` returns; `src/registry/handover.rs`
+/// compares it to the original segment.
 #[derive(Debug, Clone)]
 pub struct CandidateSegment {
     segment: u64,
@@ -439,13 +447,13 @@ impl CandidateSegment {
 
     /// The recovered length.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.bytes.len()
     }
 
     /// Whether nothing was recovered.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
@@ -456,6 +464,62 @@ impl CandidateSegment {
             self.bytes.as_slice(),
             expected,
         ))
+    }
+}
+
+impl CandidateSegment {
+    /// The recovered bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// A segment recovered one unchecked candidate at a time.
+///
+/// A reader of frames off a screen or a file feeds them as they arrive.
+/// What comes out is a
+/// candidate, held to the object commitment once every segment is in.
+pub struct CandidateDecoder {
+    segment: u64,
+    decoder: SegmentDecoder,
+}
+
+impl CandidateDecoder {
+    /// A decoder for segment `segment` of `segment_len` bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentDecoder::new`].
+    pub fn new(segment: u64, segment_len: u64, profile: &Profile) -> Result<Self, FountainError> {
+        Ok(Self {
+            segment,
+            decoder: SegmentDecoder::new(segment, segment_len, profile)?,
+        })
+    }
+
+    /// `k`.
+    #[must_use]
+    pub const fn k(&self) -> u32 {
+        self.decoder.k()
+    }
+
+    /// Offer one candidate; whether the segment is now recovered.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentDecoder::push`].
+    pub fn push(&mut self, candidate: Symbol, meter: &mut Meter) -> Result<bool, FountainError> {
+        Ok(self.decoder.push_unchecked(candidate, meter)?.is_some())
+    }
+
+    /// The recovered segment, once enough candidates arrived.
+    #[must_use]
+    pub fn into_candidate(self) -> Option<CandidateSegment> {
+        let segment = self.segment;
+        self.decoder
+            .into_bytes()
+            .map(|bytes| CandidateSegment { segment, bytes })
     }
 }
 
@@ -493,6 +557,7 @@ where
 /// `profile`. The candidates may come from a presentation cut another way
 /// (another symbol size): only the joined bytes are committed. `None` when a
 /// segment is out of order or the bytes are not the committed object.
+#[cfg(test)]
 #[must_use]
 pub fn verify_object_bytes(
     segments: Vec<CandidateSegment>,

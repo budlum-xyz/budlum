@@ -1,6 +1,6 @@
 //! The one B.U.D. grant system: a 112-byte row on chain and a capsule beside it.
-//! exposed for `BudRegistry` (`IssueViewGrant`, `RevokeViewGrant`,
-//! `SocialDelete`), the Data Market sale flow and the CLI grant builder.
+//! `src/bud/registry.rs` keeps the rows, `src/bud/client.rs` builds grants for
+//! the CLI.
 //!
 //! A [`GrantRow`] is the only grant state the chain keeps. It never names the
 //! content, the issuer or the grantee, and it is exactly [`GRANT_ROW_BYTES`]
@@ -33,32 +33,33 @@ use crate::core::hash::hash_fields_bytes;
 use crate::crypto::hpke::{HpkeEnvelope, HpkeKeyPair};
 
 /// Domain tag for unlinkable grant tags: `H(BDLM_BUD_GRANT_V1 ‖ nft_id ‖ grant_nonce)`.
-pub const GRANT_TAG_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_V1";
+const GRANT_TAG_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_V1";
 
 /// Domain tag for the revocation lock `H(domain ‖ grant_tag ‖ revoke_secret)`.
-pub const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
+const GRANT_REVOKE_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_REVOKE_V2";
 
 /// Domain tag deriving the X-Wing key a link secret opens.
-pub const GRANT_LINK_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_LINK_V1";
+#[cfg(test)]
+const GRANT_LINK_DOMAIN: &[u8] = b"BDLM_BUD_GRANT_LINK_V1";
 
 /// The exact size of a grant row on chain.
 pub const GRANT_ROW_BYTES: usize = 112;
 
 /// Magic prefix of an encoded capsule.
-pub const CAPSULE_MAGIC: [u8; 4] = *b"BGC1";
+const CAPSULE_MAGIC: [u8; 4] = *b"BGC1";
 
 /// Upper bound on an encoded capsule carried by `IssueViewGrant` (32 KiB).
-pub const MAX_CAPSULE_BYTES: usize = 32 * 1024;
+const MAX_CAPSULE_BYTES: usize = 32 * 1024;
 
 /// Most key release board members one capsule can name.
-pub const MAX_BOARD_MEMBERS: usize = 16;
+const MAX_BOARD_MEMBERS: usize = 16;
 
 /// Upper bound on one sealed board share.
-pub const MAX_BOARD_SHARE_BYTES: usize = 4096;
+const MAX_BOARD_SHARE_BYTES: usize = 4096;
 
 /// Exact wire length of a direct key package: the 6-byte suite header, the
 /// 1,120-byte X-Wing encapsulation, the 64-byte plaintext and the 16-byte tag.
-pub const DIRECT_KEY_PACKAGE_BYTES: usize =
+const DIRECT_KEY_PACKAGE_BYTES: usize =
     6 + crate::crypto::hpke::HPKE_ENCAPPED_KEY_LEN + super::keys::KEYPKG_PLAINTEXT_LEN + 16;
 
 /// Length of the key package a board capsule wraps under its mask: the
@@ -87,7 +88,8 @@ pub fn revoke_lock(grant_tag: &[u8; 32], revoke_secret: &[u8; 32]) -> [u8; 32] {
 /// # Errors
 ///
 /// Returns [`GrantBudError::InvalidKeyPackage`] if key derivation fails.
-pub fn link_receive_key(link_secret: &[u8; 32]) -> Result<HpkeKeyPair, GrantBudError> {
+#[cfg(test)]
+fn link_receive_key(link_secret: &[u8; 32]) -> Result<HpkeKeyPair, GrantBudError> {
     let seed = hash_fields_bytes(&[GRANT_LINK_DOMAIN, link_secret]);
     HpkeKeyPair::from_seed(&seed).map_err(|_| GrantBudError::InvalidKeyPackage)
 }
@@ -118,7 +120,7 @@ impl GrantPolicy {
     /// The grant settles a sale.
     pub const SALE: Self = Self(1 << 2);
     /// The board releases the capsule only after a time condition.
-    pub const TIMELOCK: Self = Self(1 << 3);
+    const TIMELOCK: Self = Self(1 << 3);
 
     const KNOWN: u32 = 0b1111;
 
@@ -321,9 +323,9 @@ pub struct BoardShare {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capsule {
     /// The object commitment and content key sealed to one X-Wing key: the
-    /// grantee's receive key, a link key ([`link_receive_key`]) or a group key.
+    /// grantee's receive key, a link key (`link_receive_key`) or a group key.
     Direct {
-        /// Exactly [`DIRECT_KEY_PACKAGE_BYTES`] of X-Wing envelope.
+        /// Exactly `DIRECT_KEY_PACKAGE_BYTES` of X-Wing envelope.
         key_package: Vec<u8>,
     },
     /// Board escrow: a 32-byte mask split into shares, each sealed to one
@@ -525,7 +527,6 @@ pub struct GrantTerms<'a> {
 
 /// Build and check a row for `(nft_id, grant_nonce)` at `current_epoch`, with
 /// the capsule bytes the issuing transaction carries.
-/// Convenience: exposed for Data Market sale settlement and CLI grant issuance.
 ///
 /// # Errors
 ///

@@ -92,6 +92,9 @@ fn echo_grade_is_open_on_testnet() {
 fn bud_core_is_open_on_testnet() {
     admitted(vec![
         BudTx::CustodyAck { object: [1; 32] },
+        BudTx::CustodyAckBatch {
+            objects: vec![[1; 32], [2; 32]],
+        },
         BudTx::RenewObject {
             object: [1; 32],
             extra_epochs: 10,
@@ -117,6 +120,100 @@ fn direct_grants_is_open_on_testnet() {
             grant_shreds: Vec::new(),
         },
     ]);
+}
+
+#[test]
+fn custody_duty_worker_is_open_on_testnet() {
+    let batch = BudTx::CustodyAckBatch {
+        objects: vec![[1; 32], [2; 32]],
+    };
+    let kind = TransactionType::Bud(Box::new(batch));
+    let tx = Transaction::new_with_chain_id(
+        Address::zero(),
+        Address::zero(),
+        0,
+        0,
+        0,
+        Vec::new(),
+        testnet(),
+        kind.clone(),
+    );
+    assert!(crate::mempool::duty_lane::is_duty(&tx));
+    if let Err(error) = check_transaction_features(testnet(), &kind) {
+        panic!(
+            "testnet refused the acknowledgement batch: {}",
+            error.code()
+        );
+    }
+}
+
+#[test]
+fn object_handover_is_open_on_testnet() {
+    use crate::bud::params::{BudParams, RetireMode};
+    assert_eq!(
+        BudParams::TESTNET.reference.retire_mode,
+        RetireMode::Handover
+    );
+    admitted(vec![
+        BudTx::BindNft {
+            nft: [1; 32],
+            object: [2; 32],
+        },
+        BudTx::BurnReference { nft: [1; 32] },
+        BudTx::DeleteObject { object: [2; 32] },
+    ]);
+}
+
+#[test]
+fn reference_map_is_open_on_testnet() {
+    use crate::bud::bof1::codec_is_open_on_testnet;
+    use crate::bud::limits::{BudLimits, Profile};
+    use crate::bud::params::BudParams;
+    use crate::bud::pipeline::{committed_symbols, prepare_public_upload};
+    use crate::bud::registry::{BudRegistry, Registered};
+    assert!(codec_is_open_on_testnet(bud_codec::map::REFERENCE_MAP));
+    let profile = Profile {
+        id: 0,
+        qr_version: 40,
+        symbol_size: 128,
+        fps: 10,
+        k_max: 16,
+    };
+    let space = committed_symbols(&profile, &BudParams::default()).unwrap();
+    let record = |content: &[u8]| {
+        prepare_public_upload(content, &profile, &BudLimits::default(), space)
+            .unwrap()
+            .record
+    };
+    let mut registry = BudRegistry::with_full_custodians(4);
+    let Ok(Registered::New(base)) =
+        registry.register_placed([1; 32], record(b"a base a map copies from"), 0, 100)
+    else {
+        panic!("the base registers");
+    };
+    let bases = vec![base];
+    let mut map = record(b"the map over that base");
+    map.codec = bud_codec::map::REFERENCE_MAP;
+    map.content_id.len = 4_096;
+    // A map names its bases in its own field only: the sketch a public
+    // upload computes for its content does not belong on it.
+    map.reference = Default::default();
+    map.reference.map = BudRegistry::map_ref(&bases);
+    let tx = BudTx::RegisterMap {
+        record: map.clone(),
+        bases: bases.clone(),
+        parts: Vec::new(),
+        lifetime_epochs: 50,
+        gateway: None,
+    };
+    admitted(vec![tx]);
+    let epoch = registry.epoch();
+    let registered = registry.register_map([2; 32], map, &bases, &[], epoch, 50);
+    assert!(
+        matches!(registered, Ok(Registered::New(_))),
+        "{registered:?}"
+    );
+    assert!(registry.map_edges_agree());
 }
 
 #[test]
@@ -245,4 +342,145 @@ fn pull_profiles_is_open_on_testnet() {
     use crate::light_client::export_profile::ExportProfile;
     assert!(ExportProfile::parse("evm-ldf").is_some());
     assert!(ExportProfile::parse("wasm-ldf").is_some());
+}
+
+#[test]
+fn gateway_upload_is_open_on_testnet() {
+    use crate::bud::registry::BudRegistry;
+    use crate::bud::rpc::{BudRpcService, BUD_RPC_METHODS};
+    use crate::bud::view::MemorySymbolNetwork;
+    use serde_json::json;
+    for method in [
+        "bud_storageUploadOpen",
+        "bud_storageUploadAppend",
+        "bud_storageUploadFinish",
+        "bud_storageUploadStatus",
+    ] {
+        assert!(BUD_RPC_METHODS.contains(&method), "{method} is served");
+    }
+    // A session codes the object; the owner signs its registration naming
+    // the gateway, which testnet admits; the shares then wait for it.
+    let registry = BudRegistry::with_full_custodians(4);
+    let network = MemorySymbolNetwork::default();
+    let mut service = BudRpcService::default();
+    let content = b"uploaded through a gateway".repeat(8);
+    let open = service
+        .handle(
+            "bud_storageUploadOpen",
+            &json!({ "account": hex::encode([2u8; 32]), "declared_len": content.len() }),
+            &registry,
+            &network,
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        open["max_upload_bytes"],
+        crate::bud::upload::MAX_BUFFERED_UPLOAD_BYTES
+    );
+    let sid = open["session_id"].clone();
+    service
+        .handle(
+            "bud_storageUploadAppend",
+            &json!({ "session_id": sid, "chunk_hex": hex::encode(&content) }),
+            &registry,
+            &network,
+            101,
+        )
+        .unwrap();
+    let done = service
+        .handle(
+            "bud_storageUploadFinish",
+            &json!({ "session_id": sid }),
+            &registry,
+            &network,
+            102,
+        )
+        .unwrap();
+    assert_eq!(done["delivery"], "pending");
+    let record: crate::bud::pipeline::ObjectRecord =
+        serde_json::from_value(done["record"].clone()).unwrap();
+    admitted(vec![BudTx::RegisterObject {
+        record,
+        lifetime_epochs: 100,
+        gateway: Some([7; 32]),
+    }]);
+}
+
+#[test]
+fn site_publishing_is_open_on_testnet() {
+    use crate::bud::content_id::ContentId;
+    use crate::bud::content_ref::ContentRef;
+    use crate::rpc::method_class::METHOD_CLASSES;
+    use crate::web_gateway::manifest::{Route, SiteManifest};
+    // A site is public objects and a manifest; the name points at the
+    // manifest with `BnsSetContent`, which testnet admits.
+    let page = b"<h1>site</h1>";
+    let id = ContentId::public(page);
+    let mut commitment = id.digest;
+    commitment[0] ^= 1;
+    let page_ref = ContentRef::new(id, commitment, None).unwrap();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/index.html".to_owned(),
+        Route {
+            content: page_ref,
+            mime: "text/html".to_owned(),
+        },
+    );
+    let bytes = serde_json::to_vec(&SiteManifest {
+        index: "/index.html".to_owned(),
+        routes,
+        csp: None,
+    })
+    .unwrap();
+    let manifest = SiteManifest::from_json_bytes(&bytes).unwrap();
+    assert_eq!(manifest.resolve("/").unwrap().content, page_ref);
+    check_transaction_features(testnet(), &TransactionType::BnsSetContent)
+        .unwrap_or_else(|e| panic!("testnet refused BnsSetContent: {}", e.code()));
+    // The bundle a browser checks a site against is served by every node.
+    assert!(METHOD_CLASSES
+        .iter()
+        .any(|row| row.name == "bud_bnsGetAppBundle"));
+}
+
+#[test]
+fn optical_layouts_is_open_on_testnet() {
+    use crate::bud::assemble::FrameAssembler;
+    use crate::bud::bof1::Object;
+    use crate::bud::frame::frames_for_object_bytes;
+    use crate::bud::limits::Profile;
+    use crate::bud::qr::layout::{picture_frames, render_png, OpticalLayout, RasterKind};
+    use crate::bud::segment::commit_object;
+    // A file path: three planes of one dense picture carry three frames,
+    // read back by direct sampling and rebuilt into the object.
+    let bytes = Object::raw_public(&b"optical layouts".repeat(300))
+        .encode()
+        .unwrap();
+    let commitment = commit_object(&bytes, &Profile::P0).unwrap();
+    let frames = frames_for_object_bytes(&bytes, &Profile::P0, 1).unwrap();
+    let layout = OpticalLayout {
+        planes: 3,
+        tiles_x: 1,
+        tiles_y: 1,
+        module_px: 1,
+        qr_version: 40,
+    };
+    let mut asm = FrameAssembler::new(
+        Profile::P0,
+        Some(bytes.len() as u64),
+        1 << 30,
+        std::io::Cursor::new(Vec::new()),
+    )
+    .unwrap();
+    for group in frames.chunks(layout.symbols()) {
+        let wires: Vec<Vec<u8>> = group.iter().map(|f| f.encode_wire()).collect();
+        let png = render_png(&layout, RasterKind::Dense, &wires).unwrap();
+        let mut meter = crate::bud::meter::Meter::for_object(1 << 24);
+        for frame in picture_frames(&png, &mut meter).unwrap() {
+            asm.push(frame).unwrap();
+        }
+    }
+    let (out, len) = asm.finish(&commitment, &Profile::P0).unwrap();
+    assert_eq!(len, bytes.len() as u64);
+    assert_eq!(out.into_inner(), bytes);
 }

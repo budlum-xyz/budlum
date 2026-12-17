@@ -46,9 +46,13 @@ use super::tx::BudTx;
 use super::wallet_data::DataRoot;
 use serde_json::Value;
 
-/// This type is exposed for callers of `cut_share`, `grant`, `open_view_derived`, which name it in their signatures.
+/// Convenience: the type `cut_share`, `grant` and `open_view_derived` take;
+/// `src/bin/support/storage_cli.rs` calls them.
 ///
 /// Why a client step failed.
+///
+/// Convenience: the error of `prepare_upload_stream` and the other client steps, which
+/// `src/bin/support/storage_cli.rs` runs.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
     /// Coding, checking or decoding failed.
@@ -135,10 +139,88 @@ pub fn record_from_answer(answer: &Value) -> Result<ObjectRecord, ClientError> {
         .map_err(|_| ClientError::Answer("the answer carries no record"))
 }
 
+/// Symbols fetched beyond a segment's source count before decoding: the
+/// fountain decodes from `k` with a small overhead.
+const FETCH_SLACK: u64 = 4;
+
+/// Retries of one symbol read the node's rate limit refused.
+const RATE_LIMIT_RETRIES: u32 = 20;
+
+/// Enough symbols of one segment of `object` to decode it, Full holders
+/// first, and the roots the holders claim for it, read through `call` (a
+/// `bud_storage*` method and its one parameter object). Nothing is trusted
+/// yet: the view checks every symbol against the record.
+///
+/// # Errors
+///
+/// The placement read's error. A holder that does not answer is skipped;
+/// too few symbols are found out by the decode.
+pub fn fetch_segment_via(
+    call: &dyn Fn(&str, Value) -> Result<Value, String>,
+    object: &ObjectKey,
+    seg: &super::segment::Segmentation,
+    segment: u64,
+) -> Result<SegmentFetch, String> {
+    let object_hex = hex::encode(object);
+    let need = seg
+        .source_symbols(segment)
+        .unwrap_or(0)
+        .saturating_add(FETCH_SLACK);
+    let placement = call(
+        "bud_storageGetPlacement",
+        serde_json::json!({ "object": object_hex, "segment": segment }),
+    )?;
+    let mut fetch = SegmentFetch::default();
+    let mut got = 0u64;
+    for share in shares_from_answer(segment, &placement) {
+        let end = share.first_esi.saturating_add(share.symbols);
+        let mut esi = share.first_esi;
+        while esi < end && got < need {
+            let count = (end - esi).min(64);
+            let request = serde_json::json!({
+                "holder": hex::encode(share.holder),
+                "object": object_hex,
+                "segment": share.segment,
+                "first_esi": esi,
+                "count": count,
+            });
+            let mut tries = 0;
+            let answer = loop {
+                match call("bud_storageGetSymbols", request.clone()) {
+                    Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    other => break other,
+                }
+            };
+            let Ok(answer) = answer else {
+                break;
+            };
+            for claim in roots_from_answer(&answer) {
+                if !fetch.roots.contains(&claim) {
+                    fetch.roots.push(claim);
+                }
+            }
+            let batch = symbols_from_answer(&answer);
+            if batch.is_empty() {
+                break;
+            }
+            got = got.saturating_add(batch.len() as u64);
+            fetch.symbols.extend(batch);
+            esi = esi.saturating_add(count);
+        }
+        if got >= need {
+            break;
+        }
+    }
+    Ok(fetch)
+}
+
 /// The symbols of a `bud_storageGetSymbols` answer. They are checked later,
 /// against the record, by `open_view`.
 #[must_use]
-pub fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
+fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
     answer
         .get("symbols")
         .and_then(Value::as_array)
@@ -162,7 +244,7 @@ pub fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
 /// roots under the items' custody proofs, once each. Claims only: a reader
 /// proves every root against the record before a symbol under it counts.
 #[must_use]
-pub fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
+fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
     /// The part of a custody proof that names its segment root.
     #[derive(serde::Deserialize)]
     struct RootClaim {
@@ -200,7 +282,10 @@ pub fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
             .get("proof")
             .cloned()
             .and_then(|p| serde_json::from_value::<RootClaim>(p).ok());
-        if let Some(claim) = claim.filter(|c| !c.segment_path.is_empty()) {
+        // An empty path is a claim too: a one-segment object's root is the
+        // record's segments root. A claim that does not prove is dropped by
+        // the reader, so none is filtered here.
+        if let Some(claim) = claim {
             add(claim.segment_root, claim.segment_path);
         }
     }
@@ -229,6 +314,18 @@ fn prepare_upload(
         }
         None => prepare_public_upload(content, &profile, limits, symbols_per_segment)?,
     })
+}
+
+/// The longest base a viewer holds in memory to rebuild a derivative; a
+/// longer one is spooled to a file and read by position
+/// ([`open_view_derived_at`]), so its length costs no memory.
+const MAX_DERIVATIVE_BASE_BYTES: u64 = 2 * bud_codec::MAX_BLOCK_BYTES;
+
+/// Whether a derivative's base of `base_len` content bytes is held in
+/// memory; otherwise it is read from a file by position.
+#[must_use]
+pub const fn derivative_base_in_memory(base_len: u64) -> bool {
+    base_len <= MAX_DERIVATIVE_BASE_BYTES
 }
 
 /// Seal `content` under the content key of `(device, index)` below the
@@ -505,6 +602,31 @@ where
     )?)
 }
 
+/// [`open_view_derived`] against a base read by position whose content
+/// digest the caller verified (a viewed base checks its record's content
+/// id): only the ranges the derivative copies are read.
+///
+/// # Errors
+///
+/// As [`open_view_derived`].
+pub fn open_view_derived_at<I>(
+    record: &ObjectRecord,
+    symbols: I,
+    base: &mut dyn bud_codec::BaseAt,
+    base_digest: [u8; 32],
+) -> Result<Vec<u8>, ClientError>
+where
+    I: IntoIterator<Item = Symbol>,
+{
+    let verified = verify_object_symbols(record, symbols)?;
+    Ok(super::pipeline::view_derived_at(
+        record,
+        verified,
+        base,
+        base_digest,
+    )?)
+}
+
 /// What a grant opens and how long.
 #[derive(Debug, Clone, Copy)]
 pub struct GrantRequest<'a> {
@@ -577,6 +699,75 @@ mod tests {
 
     fn space() -> u32 {
         committed_symbols(&Profile::P0, &BudParams::default()).unwrap()
+    }
+
+    #[test]
+    fn a_one_segment_objects_root_is_claimed_with_an_empty_path() {
+        // The one segment's root is the record's segments root, so its path
+        // has no step; a holder that names it only in its items' proofs
+        // still names a root the reader can prove.
+        let root = [7u8; 32];
+        let answer = serde_json::json!({
+            "items": [{ "proof": { "segment_root": root, "segment_path": [] } }],
+        });
+        assert_eq!(roots_from_answer(&answer), vec![(root, Vec::new())]);
+    }
+
+    #[test]
+    fn a_base_larger_than_memory_no_longer_exhausts_the_viewer() {
+        // A base past the bound a viewer holds is read by position: only the
+        // ranges a derivative copies leave it, whatever its length.
+        struct Counted<'a> {
+            base: &'a [u8],
+            read: u64,
+        }
+        impl bud_codec::BaseAt for Counted<'_> {
+            fn base_len(&self) -> u64 {
+                self.base.len() as u64
+            }
+            fn read_base_at(
+                &mut self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> Result<(), bud_codec::CodecError> {
+                self.read += buf.len() as u64;
+                let mut at = self.base;
+                at.read_base_at(offset, buf)
+            }
+        }
+        assert!(derivative_base_in_memory(MAX_DERIVATIVE_BASE_BYTES));
+        assert!(!derivative_base_in_memory(MAX_DERIVATIVE_BASE_BYTES + 1));
+        let len = usize::try_from(MAX_DERIVATIVE_BASE_BYTES + (1 << 20)).unwrap();
+        let mut base = vec![0u8; len];
+        let mut x = 0x9e37_79b9_u32;
+        for b in &mut base {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x.to_le_bytes()[0];
+        }
+        let mut content = base[len - (3 << 20)..len - (1 << 20)].to_vec();
+        content[4096] ^= 0xFF;
+        let payload =
+            bud_codec::encode_with_base(bud_codec::codecs::VERSION_DELTA, &content, &base).unwrap();
+        let mut counted = Counted {
+            base: &base,
+            read: 0,
+        };
+        let out = bud_codec::decode_with_base_at(
+            bud_codec::codecs::VERSION_DELTA,
+            &payload,
+            &mut counted,
+            content.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(out, content);
+        assert!(
+            counted.read <= content.len() as u64,
+            "{} base bytes read for {} content bytes",
+            counted.read,
+            content.len()
+        );
     }
 
     fn all_shares(prepared: &PreparedUpload, holders: u32) -> Vec<Share> {

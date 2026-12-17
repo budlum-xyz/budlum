@@ -26,6 +26,7 @@ fn make_operator_record(index: usize) -> OperatorRecord {
             .consensus_key_registration(Network::Testnet.chain_id().value())
             .expect("consensus registration signs"),
         moniker: format!("rehearsal-full-{index:02}"),
+        peer_key: None,
     }
 }
 

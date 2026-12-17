@@ -721,6 +721,8 @@ impl MobileNode {
             }
             outbox.push(duty);
         }
+        let pending = std::mem::take(&mut *outbox);
+        *outbox = budlum_mobile_core::batch_acks(pending);
         released
     }
 }

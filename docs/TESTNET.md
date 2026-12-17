@@ -60,7 +60,7 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 | Supply | 100M BUD fixed; the testnet genesis carries the mainnet distribution |
 | Governance | two thirds of eligible weight in each lane |
 | B.U.D. price | 1 BUD per GiB per year, minimum 0.001 BUD |
-| B.U.D. lifetime | 30 to 3,650 days |
+| B.U.D. lifetime | at least 16 epochs (40 minutes: the placement and acknowledgment window), no ceiling; `--days`, `--hours`, `--epochs` or `--until`, rounded up to whole 150 s epochs |
 | B.U.D. redundancy | `n / (n - f)` with `f = floor((n - 1) / 3)` of `n` Full holders: 1.33x to 1.50x |
 | B.U.D. audit answer window | 2 h (Full), 24 h (Mobile) |
 

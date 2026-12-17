@@ -1,12 +1,13 @@
 //! Budlum mobile validator core (`budlum-mobile-core`).
 //!
-//! the mobile validator core, 2/N. The production path is [`duty::MobileCore`]. A phone runs
-//! custody duties without linking `budlum-core`. The validator class and the
-//! presence message come from `crates/budlum-types`, the crate the node binds
-//! too. Shared cryptographic verification code is mounted in [`crypto`].
-//! The Kotlin and Swift bindings live in
-//! `mobile/ffi`. Later slices add the BLS presence key, libp2p and the light
-//! client.
+//! The production path is [`duty::MobileCore`]. A phone runs custody duties
+//! without linking `budlum-core`. The validator class and the presence
+//! message come from `crates/budlum-types`, the crate the node binds too.
+//! Shared cryptographic verification code is mounted in [`crypto`]; the
+//! checkpoint light client is [`light_client`]. Acknowledgements leave the
+//! core folded into batches ([`duty::batch_acks`]). The Kotlin and Swift
+//! bindings live in `mobile/ffi`; the host app owns the network transport
+//! and submits the duties the core queues.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +25,10 @@ pub mod relay;
 pub mod store;
 
 pub use custody::{Audit, CustodyProof, CustodyProofBatch, ProofContext};
-pub use duty::{Connection, CoreStatus, DutyTx, LastAudit, MobileCore, TESTNET_CHAIN_ID};
+pub use duty::{
+    batch_acks, Connection, CoreStatus, DutyTx, LastAudit, MobileCore, MAX_ACK_BATCH,
+    TESTNET_CHAIN_ID,
+};
 pub use error::CoreError;
 pub use handover::{
     fetch_from_holders, fetch_verified_from_holders, Holder, ShareSource, SHARE_OWNER_TIMEOUT,

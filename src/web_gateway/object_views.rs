@@ -1,0 +1,221 @@
+//! The object host: `bud.<suffix>` serves the views of an object by its
+//! commitment, with no name and no command line.
+//!
+//! - `GET /o/<commitment>/text`: the object's canonical `BUD-OBJECT 1`
+//!   text, `text/plain`, its length known before the first symbol.
+//! - `GET /o/<commitment>/frames`: the object's frame stream file.
+//! - `GET /o/<commitment>/qr`: a static page that reads the frame stream
+//!   and draws its frames on a canvas; [`QR_SCRIPT_PATH`] is its script.
+//!   The server draws no picture.
+//!
+//! `bud` is a reserved label: the registry sells it to no one but the
+//! primary seller and [`super::host::parse_host`] never resolves it, so no
+//! site can stand at the object host. [`route_host`] answers the object
+//! host before any name is looked at.
+//!
+//! The rules here are pure; the process builds each answer from symbols
+//! each proven against the record every configured node agreed on.
+
+use super::host::{parse_host, strip_port, Target};
+use crate::bud::qr::encode::level_l_tables_js;
+use crate::bud::registry::ObjectKey;
+
+/// The label of the object host.
+const OBJECT_HOST_LABEL: &str = "bud";
+
+/// Where an object's views start: `/o/<commitment>/<view>`.
+const OBJECT_VIEW_PREFIX: &str = "/o/";
+
+/// The canvas page's script, the same for every object.
+pub const QR_SCRIPT_PATH: &str = "/qr.js";
+
+/// Repair frames a segment in a served frame stream: what `bud storage qr`
+/// renders by default.
+pub const FRAMES_REPAIR: u32 = 2;
+
+/// The policy of the canvas page: its own script, its own frame stream,
+/// nothing else.
+pub const QR_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
+     img-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// What a host is to the gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRoute {
+    /// The object host.
+    Objects,
+    /// A site under a registry name.
+    Site(Target),
+}
+
+/// The route of a `Host` header against `suffix`: the object host first,
+/// then a registry name. `None` for a host the gateway does not answer.
+#[must_use]
+pub fn route_host(host: &str, suffix: &str) -> Option<HostRoute> {
+    if is_object_host(host, suffix) {
+        return Some(HostRoute::Objects);
+    }
+    parse_host(host, suffix).map(HostRoute::Site)
+}
+
+/// Whether `host` is `bud.<suffix>`, in any case and with any port.
+#[must_use]
+fn is_object_host(host: &str, suffix: &str) -> bool {
+    let Some(host) = strip_port(host.trim()) else {
+        return false;
+    };
+    let suffix = suffix.trim_matches('.');
+    if suffix.is_empty() {
+        return false;
+    }
+    host.eq_ignore_ascii_case(&format!("{OBJECT_HOST_LABEL}.{suffix}"))
+}
+
+/// One view of an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectView {
+    /// The canonical text.
+    Text,
+    /// The frame stream file.
+    Frames,
+    /// The canvas page.
+    Qr,
+}
+
+impl ObjectView {
+    /// The media type the view is served as.
+    #[must_use]
+    pub const fn mime(self) -> &'static str {
+        match self {
+            Self::Text => "text/plain; charset=utf-8",
+            Self::Frames => "application/octet-stream",
+            Self::Qr => "text/html; charset=utf-8",
+        }
+    }
+}
+
+/// The commitment and view a `/o/<commitment>/<view>` path names: 64 hex
+/// digits (an optional `0x`), then `text`, `frames` or `qr`, nothing after.
+#[must_use]
+pub fn parse_object_view(path: &str) -> Option<(ObjectKey, ObjectView)> {
+    let rest = path.strip_prefix(OBJECT_VIEW_PREFIX)?;
+    let (hex_part, view) = rest.split_once('/')?;
+    let hex_part = hex_part.strip_prefix("0x").unwrap_or(hex_part);
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(hex_part, &mut key).ok()?;
+    if key == [0u8; 32] {
+        return None;
+    }
+    let view = match view {
+        "text" => ObjectView::Text,
+        "frames" => ObjectView::Frames,
+        "qr" => ObjectView::Qr,
+        _ => return None,
+    };
+    Some((key, view))
+}
+
+/// The canvas page: static, the same bytes for every object. Its script
+/// reads the commitment from the address.
+#[must_use]
+pub fn qr_page() -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <title>B.U.D. frames</title>\n</head>\n<body>\n\
+         <canvas id=\"frames\" width=\"1\" height=\"1\"></canvas>\n\
+         <p id=\"status\">reading frames</p>\n\
+         <p>Choose a layout with <code>?planes=3&amp;tiles=2x2&amp;px=4&amp;fps=10</code>.</p>\n\
+         <script src=\"{QR_SCRIPT_PATH}\"></script>\n</body>\n</html>\n"
+    )
+}
+
+/// The canvas page's script: the tree's level-L tables, then the drawing
+/// code.
+#[must_use]
+pub fn qr_script() -> String {
+    format!("{}{}", level_l_tables_js(), include_str!("qr_page.js"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::params::RESERVED_LABELS;
+
+    const SUFFIX: &str = "budlum.xyz";
+
+    #[test]
+    fn a_site_name_cannot_shadow_the_object_host() {
+        // The label is reserved: no name resolves there, and the object
+        // host is answered before any name is looked at.
+        assert!(RESERVED_LABELS.contains(&OBJECT_HOST_LABEL));
+        assert_eq!(parse_host("bud.budlum.xyz", SUFFIX), None);
+        for host in ["bud.budlum.xyz", "BUD.Budlum.XYZ", "bud.budlum.xyz:8443"] {
+            assert_eq!(route_host(host, SUFFIX), Some(HostRoute::Objects), "{host}");
+        }
+        // Neither a subdomain called `bud` nor a name under it is the host.
+        assert_eq!(route_host("bud.ayaz.budlum.xyz", SUFFIX), None);
+        assert_eq!(route_host("x.bud.budlum.xyz", SUFFIX), None);
+        assert_eq!(route_host("bud.evil.example", SUFFIX), None);
+        assert_eq!(route_host("bud.budlum.xyz:0", SUFFIX), None);
+        assert!(matches!(
+            route_host("ayaz.budlum.xyz", SUFFIX),
+            Some(HostRoute::Site(t)) if t.name == "ayaz.bud"
+        ));
+    }
+
+    #[test]
+    fn an_object_view_path_names_a_commitment_and_a_view() {
+        let hex = "ab".repeat(32);
+        assert_eq!(
+            parse_object_view(&format!("/o/{hex}/text")),
+            Some(([0xab; 32], ObjectView::Text))
+        );
+        assert_eq!(
+            parse_object_view(&format!("/o/0x{hex}/frames")),
+            Some(([0xab; 32], ObjectView::Frames))
+        );
+        assert_eq!(
+            parse_object_view(&format!("/o/{hex}/qr")),
+            Some(([0xab; 32], ObjectView::Qr))
+        );
+        for bad in [
+            format!("/o/{hex}"),
+            format!("/o/{hex}/"),
+            format!("/o/{hex}/text/"),
+            format!("/o/{hex}/png"),
+            format!("/o/{}/text", "00".repeat(32)),
+            format!("/o/{}/text", "ab".repeat(31)),
+            format!("/o/{}g/text", "ab".repeat(31) + "a"),
+            format!("/bud/{hex}"),
+        ] {
+            assert_eq!(parse_object_view(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_qr_page_draws_from_the_frame_stream_and_serves_no_picture() {
+        let page = qr_page();
+        assert!(page.contains(&format!("<script src=\"{QR_SCRIPT_PATH}\"></script>")));
+        assert!(!page.contains("<img"));
+        assert!(QR_PAGE_CSP.contains("img-src 'none'"));
+        // The gateway keeps the page's policy: it is stricter than its floor.
+        let headers = crate::web_gateway::policy::content_headers_with_csp(
+            ObjectView::Qr.mime(),
+            crate::web_gateway::policy::RESOLUTION_CACHE,
+            Some(QR_PAGE_CSP),
+        );
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n == "content-security-policy" && v == QR_PAGE_CSP));
+        let script = qr_script();
+        assert!(script.contains("\"/frames\""));
+        assert!(script.contains("BUDFRMS1"));
+        // The script draws with the encoder's own tables.
+        assert!(script.starts_with("const CAP=[[26,7,19,1,0,0],"));
+        assert!(script.contains("[3706,30,118,19,119,6]]"));
+        assert!(script.contains("[6,30,58,86,114,142,170]]"));
+        assert_eq!(qr_page(), page, "the page is the same for every object");
+    }
+}

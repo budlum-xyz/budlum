@@ -124,7 +124,6 @@ crates/ai-inference/crates/ai-knowledge/src/chunk.rs	const	DEFAULT_MAX_LINES
 crates/ai-inference/crates/ai-knowledge/src/chunk.rs	const	DEFAULT_OVERLAP_LINES
 crates/ai-inference/crates/ai-knowledge/src/chunk.rs	fn	chunk_document
 crates/ai-inference/crates/ai-knowledge/src/chunk.rs	fn	format_evidence
-crates/ai-inference/crates/ai-knowledge/src/chunk.rs	struct	Chunk
 crates/ai-inference/crates/ai-knowledge/src/context.rs	const	DEFAULT_CELL_MAX_CHARS
 crates/ai-inference/crates/ai-knowledge/src/context.rs	const	DEFAULT_CONTEXT_MAX_CHARS
 crates/ai-inference/crates/ai-knowledge/src/context.rs	fn	estimate_tokens
@@ -298,7 +297,6 @@ src/chain/chain_actor.rs	fn	get_domain_height
 src/chain/fee_market.rs	const	DEFAULT_BASE_FEE_MAX_CHANGE_DENOMINATOR
 src/chain/fee_market.rs	const	DEFAULT_ELASTICITY_MULTIPLIER
 src/chain/fee_market.rs	const	DEFAULT_TARGET_GAS
-src/chain/fee_market.rs	enum	FeeError
 src/chain/fee_market.rs	fn	effective_fee
 src/chain/fee_market.rs	fn	next_base_fee
 src/chain/fee_market.rs	struct	EffectiveFee
@@ -587,7 +585,6 @@ src/network/mobile.rs	struct	NetworkStatus
 src/network/mobile.rs	struct	StorageStatus
 src/network/node.rs	const	DHT_BOOTSTRAP_INTERVAL
 src/network/node.rs	const	MAX_PEERS
-src/network/node.rs	enum	NodeCommand
 src/network/node.rs	fn	accepts_storage_work
 src/network/node.rs	fn	apply_power_mode
 src/network/node.rs	fn	broadcast_domain_commitment_sync

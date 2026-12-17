@@ -94,6 +94,18 @@ pub fn custody_receipt_digest(
 /// # Errors
 ///
 /// Returns an error if `key` is zero or not a valid Ed25519 public key.
+/// The 32-byte Ed25519 public key of a node identity: what a validator's
+/// directory record names as its peer ([`ed25519_key_to_peer_id`] turns it
+/// back into the node's `PeerId`). `None` for a key of another type.
+#[must_use]
+pub fn identity_peer_key(keypair: &identity::Keypair) -> Option<[u8; 32]> {
+    keypair
+        .public()
+        .try_into_ed25519()
+        .ok()
+        .map(|key| key.to_bytes())
+}
+
 pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
     if *key == [0u8; 32] {
         return Err(String::from("validator peer_id is zero"));
@@ -379,6 +391,75 @@ impl request_response::Codec for BudCustodyCodec {
     }
 }
 
+/// `/budlum/bud/party/1`: party requests and answers in their canonical
+/// encoding, each bounded before it is read.
+#[derive(Debug, Clone, Default)]
+pub struct BudPartyCodec;
+
+fn party_wire(e: crate::bud::party::PartyError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+impl request_response::Codec for BudPartyCodec {
+    type Protocol = StreamProtocol;
+    type Request = crate::bud::party::wire::PartyRequest;
+    type Response = crate::bud::party::wire::PartyResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_REQUEST_BYTES).await?;
+        crate::bud::party::wire::PartyRequest::decode(&bytes).map_err(party_wire)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_RESPONSE_BYTES).await?;
+        crate::bud::party::wire::PartyResponse::decode(&bytes).map_err(party_wire)
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&req.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        resp: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&resp.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures::io::Cursor;
@@ -392,6 +473,17 @@ mod tests {
         build_symbol_range_response, build_symbol_range_response_with_path, CUSTODY_PROTOCOL_ID,
         SYMBOLS_PROTOCOL_ID,
     };
+
+    #[test]
+    fn a_node_identitys_peer_key_names_the_same_peer() {
+        let keypair = identity::Keypair::generate_ed25519();
+        let key = identity_peer_key(&keypair).expect("an Ed25519 identity has a peer key");
+        assert_eq!(
+            ed25519_key_to_peer_id(&key).expect("the key names a peer"),
+            keypair.public().to_peer_id()
+        );
+        assert!(ed25519_key_to_peer_id(&[0u8; 32]).is_err());
+    }
 
     type SampleSymbols = (Vec<Symbol>, Vec<(u32, [u8; 32])>, ObjectRoots);
 

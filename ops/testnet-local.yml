@@ -65,10 +65,13 @@ services:
         [ -f "$$dir/genesis.json" ] && exit 0
         wallets=/home/budlum/rpc-data/wallets
         mkdir -p "$$dir/operators" "$$dir/work" "$$wallets"
-        # Eight full-validator records go into the ceremony.
+        # Eight full-validator records go into the ceremony. Each names its
+        # node's P2P identity, so genesis seats the validator where custody
+        # deliveries and repairs reach that node.
         for i in 1 2 3 4 5 6 7 8; do
           bud validator init --chain-id 45261 --moniker "validator$$i" \
-            --key-file "$$dir/validator$$i.key" --record-out "$$dir/operators/validator$$i.json"
+            --key-file "$$dir/validator$$i.key" --record-out "$$dir/operators/validator$$i.json" \
+            --identity-file "$$dir/validator$$i.p2p"
         done
         # Eight work-lane members (lane B): a wallet for each member account
         # and the LMS key its seat locks and attests with.

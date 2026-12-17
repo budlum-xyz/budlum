@@ -7,7 +7,7 @@ Budlum, the Consensus of Consensuses.
 From SWIFT to mBridge, from Bitcoin to Ethereum, from PoW to PoA, every financial system, every blockchain and every consensus meets in a single provable ground.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6130%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6281%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -264,7 +264,8 @@ included: keep them offline and apart from every device. <!-- claim:L-WALLET-01 
 K="--key-file ./secrets/wallet.json"
 bud storage put $K ./photo.jpg                  # sealed by default
 bud storage put $K ./post.txt --public --mint   # public, minted as an NFT
-bud storage text $K <commitment> --bof          # the plain text of the object
+bud storage text $K <commitment> --bof --out photo.bud.txt  # the object as text
+bud storage text $K --import photo.bud.txt --out ./photo.jpg # and back
 bud storage qr $K <commitment> --out-dir ./qr   # the QR video, one PNG per frame
 bud storage qr $K <commitment> --play ./qr --out ./photo.jpg
 bud storage get $K <commitment> --out ./photo.jpg

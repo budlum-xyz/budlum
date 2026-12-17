@@ -315,6 +315,23 @@ fn parse_fields(src: &str) -> (BTreeSet<String>, BTreeMap<String, Vec<String>>) 
     (variable, docs)
 }
 
+/// Does this line open a function (any visibility, `const`, `async`)?
+fn starts_a_function(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = after.trim_start();
+        if rest.starts_with('(') {
+            rest = rest.find(')').map_or("", |at| &rest[at + 1..]).trim_start();
+        }
+    }
+    for qualifier in ["const ", "async ", "unsafe "] {
+        if let Some(after) = rest.strip_prefix(qualifier) {
+            rest = after.trim_start();
+        }
+    }
+    rest.starts_with("fn ")
+}
+
 /// Does the doc comment declare a written exemption from the length rule?
 fn hashlens_exempt(doc: &str) -> bool {
     let Some(at) = doc.find("HASHLEN:") else {
@@ -396,6 +413,11 @@ fn measure_file(
             String::new()
         };
         if between.contains(".update(") {
+            continue;
+        }
+        // Two functions each hashing one field do not feed one preimage,
+        // even when their hashers share a name.
+        if between.lines().any(starts_a_function) {
             continue;
         }
         let (Some(recv_a), Some(recv_b)) = (receiver_of(&cur.text), receiver_of(&nxt.text)) else {
@@ -677,6 +699,24 @@ pub fn digest(k: &Keys, hasher: &mut Sha3_256) {
 }",
         extra_test: None,
         expect: Expect::Finding,
+    },
+    Canary {
+        name: "two_functions",
+        body: "pub struct Blob {
+    pub content: Vec<u8>,
+}
+pub fn public(content: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(content);
+    h.finalize().into()
+}
+pub fn keyed(key: &[u8; 32], content: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new_with_prefix(key);
+    h.update(content);
+    h.finalize().into()
+}",
+        extra_test: None,
+        expect: Expect::Pass,
     },
     Canary {
         name: "testonly",

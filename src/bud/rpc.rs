@@ -10,7 +10,9 @@
 //!   `bud_storageGetCustody`, `bud_storageGetGrant` (the 112-byte row and its
 //!   status), `bud_storageGetLineage` (an NFT's lineage chain, checked),
 //!   `bud_storageGetNftObject` (the record an NFT names),
-//!   `bud_storageGetCatalog` (where a wallet's catalog stands).
+//!   `bud_storageGetCatalog` (where a wallet's catalog stands),
+//!   `bud_storageGetPartyRecords` (a party record, or every record an
+//!   address is a party to).
 //! * Planning: `bud_storagePlan` (the canonical layout, fault base,
 //!   placement epoch and fee for a length, standalone and as a delta).
 //! * Symbols and paid public decode: `bud_storageGetSymbols`,
@@ -19,10 +21,16 @@
 //! * Unsigned transaction bodies: `bud_storagePrepareBurn`,
 //!   `bud_storagePrepareRenew`. Every write is an ordinary signed
 //!   transaction.
-//! * Node-local doors, not served on the public RPC: the upload sessions of
-//!   an upload gateway (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
-//!   `bud_storageUploadFinish`), `bud_storageFetchBundle` and
-//!   `bud_storageAuditRepairSymbol`.
+//! * Gateway uploads, for a user who reaches only this node: an upload
+//!   session (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
+//!   `bud_storageUploadFinish`) codes a small object (at most
+//!   `MAX_BUFFERED_UPLOAD_BYTES`) and queues it for delivery; the owner signs
+//!   its `RegisterObject` naming this gateway, and once the registration is
+//!   on chain the node pushes every share to its holder
+//!   (`crate::network::gateway_delivery`). `bud_storageUploadStatus` counts
+//!   the shares delivered. Longer content is coded on the client.
+//! * Node-local doors, not served on the public RPC: `bud_storageFetchBundle`
+//!   and `bud_storageAuditRepairSymbol`.
 //!
 //! Coding and sealing happen on the client. The node never assembles frames
 //! of an object for a viewer and never holds a sealed object's plaintext.
@@ -30,6 +38,7 @@
 use super::access_tiering::AccessTierTracker;
 use super::content_gateway::BudContentGateway;
 use super::content_ref::ContentRef;
+use super::delivery::{DeliveryQueue, Push};
 use super::fountain::Symbol;
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
@@ -52,6 +61,7 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetGrant",
     "bud_storageGetLineage",
     "bud_storageGetNftObject",
+    "bud_storageGetPartyRecords",
     "bud_storageGetCatalog",
     "bud_storageGetBoard",
     "bud_storageFindBase",
@@ -64,21 +74,19 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetText",
     "bud_storagePrepareBurn",
     "bud_storagePrepareRenew",
-];
-
-/// Node-local methods of the same service, for an upload gateway and the
-/// custody streams; the public RPC does not serve them.
-pub const BUD_LOCAL_METHODS: &[&str] = &[
     "bud_storageUploadOpen",
     "bud_storageUploadAppend",
     "bud_storageUploadFinish",
-    "bud_storageFetchBundle",
-    "bud_storageAuditRepairSymbol",
+    "bud_storageUploadStatus",
 ];
 
+/// Node-local methods of the same service, for the custody streams; the
+/// public RPC does not serve them.
+pub const BUD_LOCAL_METHODS: &[&str] = &["bud_storageFetchBundle", "bud_storageAuditRepairSymbol"];
+
 /// The most lines one `bud_storageGetText` answer carries.
-/// WIRING: exposed for a client paging through a long text.
-pub const MAX_TEXT_LINES: u64 = 10_000;
+/// A client pages through a longer text.
+const MAX_TEXT_LINES: u64 = 10_000;
 
 /// What a request is answered against.
 #[derive(Clone, Copy)]
@@ -146,6 +154,7 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
 /// paid-view replay cache and the symbol request limiter.
 pub struct BudRpcService {
     uploads: UploadSessionManager,
+    delivery: DeliveryQueue,
     tiers: AccessTierTracker,
     limiter: SymbolPeerLimiter,
     metrics: BudStorageMetrics,
@@ -156,6 +165,7 @@ impl Default for BudRpcService {
     fn default() -> Self {
         Self {
             uploads: UploadSessionManager::new(BudLimits::default()),
+            delivery: DeliveryQueue::default(),
             tiers: AccessTierTracker::default(),
             limiter: SymbolPeerLimiter::default(),
             metrics: BudStorageMetrics::default(),
@@ -165,6 +175,17 @@ impl Default for BudRpcService {
 }
 
 impl BudRpcService {
+    /// The pushes due now from the delivery queue
+    /// ([`DeliveryQueue::due`]).
+    pub fn take_deliveries(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<Push> {
+        self.delivery.due(registry, now_sec)
+    }
+
+    /// The outcome of one push ([`DeliveryQueue::report`]).
+    pub fn report_delivery(&mut self, push: &Push, outcome: Result<usize, String>, now_sec: u64) {
+        self.delivery.report(push, outcome, now_sec);
+    }
+
     /// [`Self::handle_in`] against `registry` alone, at the paid-view epoch
     /// the registry last observed; lineage reads need the NFT registry and
     /// are refused here.
@@ -205,7 +226,13 @@ impl BudRpcService {
         let registry = view.registry;
         match method {
             "bud_storageUploadOpen" => {
-                self.uploads.set_limits(registry.params().limits);
+                self.uploads.set_params(registry.params());
+                self.delivery.purge_expired(registry, now_sec);
+                if !self.delivery.has_room() {
+                    return Err(String::from(
+                        "the delivery queue is full: try again later or through another gateway",
+                    ));
+                }
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
@@ -249,7 +276,12 @@ impl BudRpcService {
                             )
                             .map_err(|e| format!("{e:?}"))?
                     };
-                Ok(json!({ "session_id": sid }))
+                // The gateway codes small objects only, and says so.
+                Ok(json!({
+                    "session_id": sid,
+                    "max_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
+                    "composite": false,
+                }))
             }
             "bud_storageUploadAppend" => {
                 let sid = params
@@ -272,21 +304,31 @@ impl BudRpcService {
                     .uploads
                     .finish_session(sid, &Profile::P0, registry, now_sec)
                     .map_err(|e| format!("{e:?}"))?;
-                // The current symbol protocol defines custody push messages but
-                // has no network send/receipt implementation. Until every new
-                // share is durably delivered, returning a successful commitment
-                // would discard `done.segments` and advertise unavailable data.
-                if done.deduplicated_existing.is_none() || !done.segments.is_empty() {
-                    return Err(String::from(
-                        "custody delivery unavailable: upload produced symbols but no verified holder receipts",
-                    ));
-                }
-                Ok(json!({
+                let base = json!({
                     "object_commitment": hex::encode(done.record.commitment),
                     "content_digest": hex::encode(done.record.content_id.digest),
                     "object_len": done.record.object_len,
+                    "record": serde_json::to_value(&done.record).map_err(|e| e.to_string())?,
                     "deduplicated_existing": done.deduplicated_existing.map(hex::encode),
-                }))
+                });
+                if done.segments.is_empty() {
+                    // The network holds it already: nothing to deliver.
+                    return Ok(base);
+                }
+                // The shares go out once the owner's registration is on
+                // chain and its placement is drawn.
+                self.delivery
+                    .enqueue(done, now_sec)
+                    .map_err(|_| String::from("the delivery queue is full: nothing was kept"))?;
+                let mut answer = base;
+                if let Some(map) = answer.as_object_mut() {
+                    map.insert("delivery".to_string(), json!("pending"));
+                }
+                Ok(answer)
+            }
+            "bud_storageUploadStatus" => {
+                let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
+                Ok(self.delivery.status(&object, registry))
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
@@ -302,9 +344,20 @@ impl BudRpcService {
                 // With `segment`, the shares of that segment: each holder's
                 // first ESI and count, and the object's roots, which is what
                 // an uploader cuts shares by and a reader fetches by.
-                let mut val = match params.get("segment").and_then(Value::as_u64) {
-                    Some(segment) => registry.query_json(&BudQuery::Segment(live_key, segment)),
-                    None => registry.query_json(&BudQuery::Placement(live_key)),
+                let mut val = if let Some(segment) = params.get("segment").and_then(Value::as_u64) {
+                    registry.query_json(&BudQuery::Segment(live_key, segment))
+                } else {
+                    // The whole placement also names the segments whose
+                    // shares are owed a repair: the read a repairer and
+                    // an owner both watch.
+                    let mut whole = registry.query_json(&BudQuery::Placement(live_key));
+                    if let Some(map) = whole.as_object_mut() {
+                        map.insert(
+                            "repairs_due".to_owned(),
+                            json!(registry.repairs_due(&live_key)),
+                        );
+                    }
+                    whole
                 };
                 // Asked for a replaced commitment, the read says so: the
                 // status is the asked commitment's, and the placement shown
@@ -322,7 +375,21 @@ impl BudRpcService {
             }
             "bud_storageGetCustody" => {
                 let validator: Address = parse_hex32(params.get("validator"), "validator")?;
-                Ok(registry.query_json(&BudQuery::Custody(validator)))
+                let cursor = match params.get("cursor") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(parse_hex32(params.get("cursor"), "cursor")?),
+                };
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map_or(super::registry::MAX_CUSTODY_PAGE, |l| {
+                        usize::try_from(l).unwrap_or(usize::MAX)
+                    });
+                let pending = params
+                    .get("pending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(registry.custody_page(&validator, cursor, limit, pending))
             }
             "bud_storageGetSymbols" => {
                 let holder: Address = parse_hex32(params.get("holder"), "holder")?;
@@ -441,19 +508,55 @@ impl BudRpcService {
                     .get("object_len")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `object_len`"))?;
-                let lifetime_epochs = match params.get("lifetime_days").and_then(Value::as_u64) {
-                    Some(days) => days.saturating_mul(registry.params().epochs_per_day()),
-                    None => params
-                        .get("lifetime_epochs")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| {
-                            String::from("missing `lifetime_days` or `lifetime_epochs`")
-                        })?,
-                };
+                let lifetime_epochs = requested_lifetime_epochs(params, registry.params())?;
                 let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
-                let plan = registry
+                let mut plan = registry
                     .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
                     .map_err(|e| format!("{e:?}"))?;
+                let sealed = params.get("sealed").and_then(Value::as_bool) == Some(true);
+                // Content longer than one object is priced as its parts and
+                // maps, each at its worst-case length.
+                if let Some(content_len) = params.get("content_len").and_then(Value::as_u64) {
+                    let max = registry.params().limits.max_object_bytes;
+                    if crate::bud::composite::needs_parts(content_len, max) {
+                        let span = crate::bud::composite::part_span(max, sealed)
+                            .map_err(|e| e.to_string())?;
+                        plan.composite = Some(
+                            crate::bud::composite::composite_quote(
+                                content_len,
+                                span,
+                                sealed,
+                                lifetime_epochs,
+                                &registry.params().fee_schedule(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        );
+                    }
+                }
+                // A map's storage, its bases' extension and its reference
+                // share, each on its own.
+                if let Some(bases) = params.get("map_bases").and_then(Value::as_array) {
+                    let bases = bases
+                        .iter()
+                        .map(|b| parse_hex32(Some(b), "map_bases"))
+                        .collect::<Result<Vec<ObjectKey>, _>>()?;
+                    let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                    let content_len = params
+                        .get("map_content_len")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(object_len);
+                    plan.map_fees = Some(
+                        registry
+                            .map_fee_items(
+                                &owner,
+                                !sealed,
+                                (object_len, content_len),
+                                &bases,
+                                lifetime_epochs,
+                            )
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
+                }
                 serde_json::to_value(plan).map_err(|e| e.to_string())
             }
             "bud_storageGetLineage" => {
@@ -494,6 +597,7 @@ impl BudRpcService {
                 }))
             }
             "bud_storageGetNftObject" => Self::nft_object(params, view),
+            "bud_storageGetPartyRecords" => Self::party_records(params, view),
             "bud_storageGetCatalog" => {
                 let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
                 Ok(registry.query_json(&BudQuery::Catalog(tag)))
@@ -704,7 +808,9 @@ impl BudRpcService {
                     "object": hex::encode(object),
                     "state": "retiring",
                     "kind": format!("{:?}", ret.kind),
+                    "mode": format!("{:?}", ret.mode),
                     "began_at": ret.began_at,
+                    "draw_at": ret.began_at.saturating_add(registry.params().placement.seed_lag_epochs),
                     "burning": ret.burning.map(|(n, _)| hex::encode(n)),
                     "successor": ret.successor.map(|(s, _)| hex::encode(s)),
                     "drawn_at": ret.successor.map(|(_, at)| at),
@@ -779,6 +885,58 @@ impl BudRpcService {
     /// The record an NFT names. `nft` is the `SocialFi` id (a number, or its
     /// decimal string) or the 32-byte B.U.D. NFT id in hex; for a `SocialFi`
     /// id the answer adds the NFT itself.
+    /// `{"record"}`: that party record; `{"address"}`: every record the
+    /// address is a party to. Each with its parties, heads, confirmations,
+    /// epochs and the NFTs bound to it.
+    fn party_records(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
+        let registry = view.registry;
+        let keys: Vec<[u8; 32]> = if let Some(record) = params.get("record") {
+            vec![parse_hex32(Some(record), "record")?]
+        } else {
+            let address: Address = parse_hex32(params.get("address"), "address")?;
+            registry.party_records_of(&address)
+        };
+        let records: Vec<Value> = keys
+            .iter()
+            .filter_map(|key| {
+                registry.party_record(key).map(|r| {
+                    let heads: Vec<Value> = r
+                        .heads
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "head": hex::encode(h.head),
+                                "objects": h.objects,
+                                "bytes": h.bytes,
+                            })
+                        })
+                        .collect();
+                    let nfts: Vec<Value> = registry
+                        .party_nfts_of(key)
+                        .into_iter()
+                        .map(|(nft, holder)| {
+                            json!({ "nft_id": hex::encode(nft), "holder": hex::encode(holder) })
+                        })
+                        .collect();
+                    json!({
+                        "record": hex::encode(key),
+                        "session": hex::encode(r.session_id),
+                        "parties": r.parties.iter().map(hex::encode).collect::<Vec<_>>(),
+                        "heads": heads,
+                        "registrar": hex::encode(r.registrar),
+                        "confirmed": r.confirmed.iter().map(hex::encode).collect::<Vec<_>>(),
+                        "fully_confirmed": r.is_confirmed(),
+                        "registered_at": r.registered_at,
+                        "pending_until": r.pending_until,
+                        "expires_at": r.expires_at,
+                        "nfts": nfts,
+                    })
+                })
+            })
+            .collect();
+        Ok(json!({ "epoch": registry.epoch(), "records": records }))
+    }
+
     fn nft_object(params: &Value, view: BudRpcView<'_>) -> Result<Value, String> {
         // With `owner` and `object`, the NFTs that owner holds over the
         // object and whether each is bound to it: what a client reads back
@@ -798,6 +956,10 @@ impl BudRpcService {
                         "socialfi_id": id,
                         "nft_id": hex::encode(bud_nft),
                         "bound": view.registry.nft_object(&bud_nft) == Some(object),
+                        "party_bound": view
+                            .registry
+                            .party_nft(&bud_nft)
+                            .is_some_and(|(record, _)| record == object),
                     })
                 })
                 .collect();
@@ -956,6 +1118,79 @@ impl BudRpcService {
     }
 }
 
+/// The fields a plan request may name its lifetime in, exactly one of them.
+const LIFETIME_FIELDS: [&str; 3] = ["lifetime_epochs", "lifetime_days", "lifetime_secs"];
+
+/// The lifetime a plan request names, in epochs. The request names exactly
+/// one of `lifetime_epochs`, `lifetime_days` or `lifetime_secs`; days and
+/// seconds are rounded up to whole epochs of this chain.
+///
+/// # Errors
+///
+/// No lifetime field, more than one, or one that is not a whole number.
+fn requested_lifetime_epochs(
+    params: &Value,
+    bud: &super::params::BudParams,
+) -> Result<u64, String> {
+    let named: Vec<&str> = LIFETIME_FIELDS
+        .into_iter()
+        .filter(|field| params.get(*field).is_some())
+        .collect();
+    let field = match named.as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(String::from(
+                "missing `lifetime_epochs`, `lifetime_days` or `lifetime_secs`",
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "name one lifetime, not {}",
+                named
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ))
+        }
+    };
+    let value = params
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("`{field}` must be a whole number"))?;
+    Ok(match field {
+        "lifetime_days" => bud.epochs_for(value.saturating_mul(86_400)),
+        "lifetime_secs" => bud.epochs_for(value),
+        _ => value,
+    })
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::requested_lifetime_epochs;
+    use crate::bud::params::BudParams;
+    use serde_json::json;
+
+    #[test]
+    fn a_plan_request_names_exactly_one_lifetime() {
+        let bud = BudParams::TESTNET;
+        assert!(requested_lifetime_epochs(&json!({ "object_len": 1 }), &bud).is_err());
+        assert!(requested_lifetime_epochs(
+            &json!({ "object_len": 1, "lifetime_days": 1, "lifetime_epochs": 3 }),
+            &bud
+        )
+        .is_err());
+        assert_eq!(
+            requested_lifetime_epochs(&json!({ "lifetime_secs": 3_601 }), &bud),
+            Ok(25)
+        );
+        assert_eq!(
+            requested_lifetime_epochs(&json!({ "lifetime_days": 1 }), &bud),
+            Ok(bud.epochs_for(86_400))
+        );
+    }
+}
+
 #[cfg(test)]
 mod upload_delivery_tests {
     use super::super::pipeline::prepare_public_upload;
@@ -994,14 +1229,22 @@ mod upload_delivery_tests {
     }
 
     #[test]
-    fn upload_finish_refuses_new_object_without_custody_delivery_receipts() {
-        let err = upload_from_rpc(
-            &mut BudRpcService::default(),
-            &BudRegistry::default(),
-            b"new object needs custody",
-        )
-        .unwrap_err();
-        assert!(err.contains("custody delivery unavailable"), "{err}");
+    fn upload_finish_queues_a_new_object_until_its_registration() {
+        let mut service = BudRpcService::default();
+        let registry = BudRegistry::default();
+        let reply = upload_from_rpc(&mut service, &registry, b"new object needs custody").unwrap();
+        assert_eq!(reply["delivery"], "pending");
+        let status = service
+            .handle(
+                "bud_storageUploadStatus",
+                &json!({ "object": reply["object_commitment"] }),
+                &registry,
+                &MemorySymbolNetwork::default(),
+                103,
+            )
+            .unwrap();
+        assert_eq!(status["delivery"], "awaiting_registration");
+        assert!(service.take_deliveries(&registry, 104).is_empty());
     }
 
     #[test]
@@ -1265,6 +1508,8 @@ mod upload_delivery_tests {
         assert_eq!(placement_reply["status"], "replaced");
         assert_eq!(placement_reply["resolved_commitment"], hex::encode(new_key));
         assert!(placement_reply["total_physical_bytes"].as_u64().unwrap() > 0);
+        // Every holder acked, so no segment is owed a repair.
+        assert_eq!(placement_reply["repairs_due"], json!([]));
 
         let bundle_reply = rpc
             .handle(

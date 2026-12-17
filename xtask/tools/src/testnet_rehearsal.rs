@@ -12,7 +12,8 @@
 //! With `--local` it spawns native `budlum-core`, `budlum-faucet`, and
 //! `budlum-indexer` processes on loopback using pre-built binaries in
 //! `target/release` (or `--bin-dir`), assembles a fresh testnet ceremony on
-//! chain `45261` wired as a 3-regular chordal ring, and runs the same live
+//! chain `45261` whose seats dial a 3-regular chordal ring first and every
+//! other seat after it (see `seat_bootnodes`), and runs the same live
 //! `AppBinding`, domain, delegation, BNS, faucet, and finality scenarios plus
 //! public/operator RPC split and multi-VM/storage checks.
 //!
@@ -21,6 +22,9 @@
 //! report still records what passed before it.
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
+
+#[path = "testnet_rehearsal_storage.rs"]
+mod storage;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -36,6 +40,11 @@ const TESTNET_RPC_RATE_LIMIT_PER_MINUTE: u64 = 600;
 const RPC_OPERATOR_PORT: u16 = 28546;
 const FAUCET_PORT: u16 = 28600;
 const INDEXER_PORT: u16 = 28700;
+/// The `--local` name gateway: plain HTTP on loopback, the suffix it
+/// answers for, and the checkpoint file the storage steps keep for it.
+const GATEWAY_PORT: u16 = 28900;
+const GATEWAY_SUFFIX: &str = "budlum.test";
+const GATEWAY_CHECKPOINTS: &str = "gateway-checkpoints.toml";
 /// Base P2P port for `--local` validators (`25001..=25008`, RPC on `25009`).
 const LOCAL_P2P_BASE: u16 = 25000;
 /// Base validator RPC/metrics ports for `--local` seats (`28800+`, `29100+`).
@@ -63,6 +72,8 @@ enum Mode {
 struct Options {
     mode: Mode,
     keep_running: bool,
+    /// Add the large round trips after the storage steps (`--large`).
+    large: bool,
     bin_dir: Option<PathBuf>,
     report: Option<PathBuf>,
 }
@@ -72,6 +83,7 @@ impl Options {
         let mut options = Self {
             mode: Mode::Preflight,
             keep_running: false,
+            large: false,
             bin_dir: None,
             report: None,
         };
@@ -91,6 +103,7 @@ impl Options {
                     options.mode = Mode::Local;
                 }
                 "--keep" => options.keep_running = true,
+                "--large" => options.large = true,
                 "--bin-dir" => {
                     index += 1;
                     let path = args.get(index).ok_or("--bin-dir needs a path")?;
@@ -103,7 +116,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>]] [--keep] [--report <path>]"
+                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>] [--large]] [--keep] [--report <path>]"
                             .into(),
                     )
                 }
@@ -118,6 +131,9 @@ impl Options {
         }
         if options.bin_dir.is_some() && options.mode != Mode::Local {
             return Err("--bin-dir is only valid with --local".into());
+        }
+        if options.large && options.mode != Mode::Local {
+            return Err("--large is only valid with --local".into());
         }
         Ok(options)
     }
@@ -351,6 +367,28 @@ fn bud_args(args: &[&str]) -> Vec<String> {
     full
 }
 
+/// Where a failed `--local` run keeps its node logs: the teardown deletes
+/// the stack's work directory, and with it the only record of why a step
+/// failed.
+const KEPT_LOGS_DIR: &str = "target/testnet-rehearsal-logs";
+
+/// Copy every `*.log` file of `logs` into `dest`. Returns how many.
+fn keep_logs(logs: &Path, dest: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let entries = fs::read_dir(logs).map_err(|e| format!("cannot list {}: {e}", logs.display()))?;
+    let mut kept = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", logs.display()))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "log") {
+            fs::copy(&path, dest.join(entry.file_name()))
+                .map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+            kept += 1;
+        }
+    }
+    Ok(kept)
+}
+
 /// Local `--local` process stack with RAII teardown.
 struct LocalStack {
     work_dir: PathBuf,
@@ -360,6 +398,9 @@ struct LocalStack {
     eight_seat: bool,
     keep_running: bool,
     bootnodes: Vec<String>,
+    /// The RPC node's peer id, made before the seats start so each seat
+    /// names it as an unconditional peer.
+    storage_door: String,
     validators: Vec<Option<Child>>,
     services: Vec<Child>,
 }
@@ -381,6 +422,69 @@ impl Drop for LocalStack {
         }
         let _ = fs::remove_dir_all(&self.work_dir);
     }
+}
+
+/// The RPC node's `[p2p]` table: every seat as a bootnode and as an
+/// unconditional peer. Uploads enter there and it relays each holder's share
+/// to that holder's node, so a seat it is not connected to never receives its
+/// share. On one machine every seat is a loopback peer, and loopback peers
+/// share one bucket of the testnet eclipse bound (four peers): naming the
+/// seats as unconditional peers is the operator setting that exempts them.
+#[must_use]
+fn storage_door_p2p(all_bootnodes: &[String], vote_history: &str, banned: &str) -> String {
+    let seats = all_bootnodes
+        .iter()
+        .map(|b| format!("\"{b}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[p2p]\nbootnodes = [{seats}]\nunconditional_peers = [{seats}]\n\
+         vote_history_db = \"{vote_history}\"\nbanned_peer_db = \"{banned}\"\n"
+    )
+}
+
+/// A seat's bootnodes: its chordal-ring neighbours first, then every other
+/// seat, and the same list is its unconditional peers. Custody runs between
+/// validators directly: a repairer fetches symbols from the surviving holders
+/// and pushes the rebuilt share to the new one. On one machine a node learns
+/// no peer address beyond the ones it is given (the testnet profile refuses
+/// loopback advertisements) and counts every loopback peer in one bucket of
+/// four, so each seat is given every other seat and exempts them.
+#[must_use]
+fn seat_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<String> {
+    let mut out = chordal_bootnodes(seat_zero_idx, all_bootnodes);
+    for (idx, boot) in all_bootnodes.iter().enumerate() {
+        if idx != seat_zero_idx && !out.contains(boot) {
+            out.push(boot.clone());
+        }
+    }
+    out
+}
+
+/// A seat's `[p2p]` table: `peers` (from [`seat_bootnodes`]) as bootnodes,
+/// and as unconditional peers together with the RPC node `door`. Every seat
+/// it is given counts in the one loopback bucket of four, so without the
+/// door on the list a seat refuses the RPC node, and uploads entering there
+/// never reach its shares.
+#[must_use]
+fn seat_p2p(peers: &[String], door: &str, vote_history: &str, banned: &str) -> String {
+    let quote = |items: &mut dyn Iterator<Item = &str>| {
+        items
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let boots = quote(&mut peers.iter().map(String::as_str));
+    let exempt = quote(
+        &mut peers
+            .iter()
+            .map(String::as_str)
+            .chain(Some(door).filter(|d| !d.is_empty())),
+    );
+    format!(
+        "[p2p]\nbootnodes = [{boots}]\nunconditional_peers = [{exempt}]\n\
+         vote_history_db = \"{vote_history}\"\nbanned_peer_db = \"{banned}\"\n"
+    )
 }
 
 /// Chordal-ring bootnodes (`(i+1)%n`, `(i+n-1)%n`, `(i+n/2)%n`) so every seat
@@ -410,7 +514,13 @@ fn chordal_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<Stri
 
 impl LocalStack {
     fn start(root: &Path, bin_dir: PathBuf, keep_running: bool) -> Result<Self, String> {
-        for bin in ["budlum-core", "bud", "budlum-faucet", "budlum-indexer"] {
+        for bin in [
+            "budlum-core",
+            "bud",
+            "budlum-faucet",
+            "budlum-indexer",
+            "budlum-gateway",
+        ] {
             let path = bin_dir.join(bin);
             if !path.is_file() {
                 return Err(format!(
@@ -451,10 +561,12 @@ impl LocalStack {
             eight_seat,
             keep_running,
             bootnodes: Vec::with_capacity(seats),
+            storage_door: String::new(),
             validators: (0..seats).map(|_| None).collect(),
             services: Vec::new(),
         };
         stack.assemble_ceremony(root)?;
+        stack.storage_door = stack.storage_door_identity(root)?;
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
         }
@@ -465,6 +577,7 @@ impl LocalStack {
         stack.wait_until_ready(&all)?;
         stack.spawn_rpc_node(root)?;
         stack.spawn_faucet_and_indexer(root)?;
+        stack.spawn_gateway(root)?;
         Ok(stack)
     }
 
@@ -492,6 +605,54 @@ impl LocalStack {
         }
     }
 
+    /// [`Self::run_bin`], reading the process's resident high-water mark
+    /// (`VmHWM`) while it runs. Output goes to files so a long run cannot
+    /// fill a pipe.
+    fn run_bin_peak(&self, root: &Path, bin: &str, args: &[&str]) -> Result<(String, u64), String> {
+        let exe = self.bin_dir.join(bin);
+        let out_path = self.work_dir.join("logs/peak.out");
+        let err_path = self.work_dir.join("logs/peak.err");
+        let out =
+            fs::File::create(&out_path).map_err(|e| format!("cannot create peak.out: {e}"))?;
+        let err =
+            fs::File::create(&err_path).map_err(|e| format!("cannot create peak.err: {e}"))?;
+        let mut child = Command::new(&exe)
+            .args(args)
+            .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+            .current_dir(root)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+        let status_path = format!("/proc/{}/status", child.id());
+        let mut peak_kib = 0u64;
+        let status = loop {
+            if let Some(kib) = fs::read_to_string(&status_path)
+                .ok()
+                .as_deref()
+                .and_then(high_water_kib)
+            {
+                peak_kib = peak_kib.max(kib);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(format!("cannot wait for {bin}: {e}")),
+            }
+        };
+        let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+        if status.success() {
+            Ok((stdout, peak_kib))
+        } else {
+            Err(format!(
+                "`{bin} {}` failed: {}{}",
+                args.join(" "),
+                stdout,
+                fs::read_to_string(&err_path).unwrap_or_default()
+            ))
+        }
+    }
+
     /// One seat's ceremony output: its validator key and record, its p2p
     /// identity and its work-lane member. Returns the seat's bootnode.
     fn init_validator_seat(
@@ -503,6 +664,9 @@ impl LocalStack {
         let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
         let rec_file = operators_dir.join(format!("validator{seat}.json"));
         let moniker = format!("validator{seat}");
+        // The record names the seat's node identity, so genesis seats the
+        // validator where custody deliveries and repairs reach its node.
+        let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
         self.run_bin(
             root,
             "bud",
@@ -517,9 +681,10 @@ impl LocalStack {
                 &key_file.to_string_lossy(),
                 "--record-out",
                 &rec_file.to_string_lossy(),
+                "--identity-file",
+                &id_file.to_string_lossy(),
             ],
         )?;
-        let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
         let port = LOCAL_P2P_BASE
             .checked_add(u16::try_from(seat).map_err(|_| "seat index overflow")?)
             .ok_or("port overflow")?;
@@ -581,6 +746,18 @@ impl LocalStack {
         Ok(())
     }
 
+    /// Create the ceremony wallet `<name>.key` and return its address.
+    fn ceremony_wallet(&self, root: &Path, name: &str) -> Result<String, String> {
+        let key = self.ceremony_dir.join(format!("{name}.key"));
+        let out = self.run_bin(
+            root,
+            "bud",
+            &["wallet", "create", "--key-file", &key.to_string_lossy()],
+        )?;
+        line_value(&out, "address: 0x")
+            .ok_or_else(|| format!("bud wallet create printed no address for {name}"))
+    }
+
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
         // Each seat's keys are minutes of one core (a hash-based validator
@@ -621,25 +798,8 @@ impl LocalStack {
         // The rehearsal wallets are ceremony output for the reason
         // `Backend::wallet_path` gives: alice is a `.bud` primary seller, and
         // that list is a genesis field.
-        let alice_key = self.ceremony_dir.join("alice.key");
-        let alice_out = self.run_bin(
-            root,
-            "bud",
-            &[
-                "wallet",
-                "create",
-                "--key-file",
-                &alice_key.to_string_lossy(),
-            ],
-        )?;
-        let alice_addr = line_value(&alice_out, "address: 0x")
-            .ok_or("bud wallet create printed no address for alice")?;
-        let bob_key = self.ceremony_dir.join("bob.key");
-        self.run_bin(
-            root,
-            "bud",
-            &["wallet", "create", "--key-file", &bob_key.to_string_lossy()],
-        )?;
+        let alice_addr = self.ceremony_wallet(root, "alice")?;
+        self.ceremony_wallet(root, "bob")?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -688,6 +848,14 @@ impl LocalStack {
                 "7373737373737373737373737373737373737373737373737373737373737373",
                 "--bft-validator",
                 "7474747474747474747474747474747474747474747474747474747474747474",
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[0],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[1],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[2],
+                "--bud-param",
+                storage::GENESIS_BUD_PARAMS[3],
                 "--out",
                 &genesis_out.to_string_lossy(),
             ],
@@ -700,18 +868,20 @@ impl LocalStack {
         let seat_dir = self.work_dir.join(format!("validator{seat}"));
         fs::create_dir_all(&seat_dir)
             .map_err(|e| format!("cannot create {}: {e}", seat_dir.display()))?;
-        let peers = chordal_bootnodes(seat - 1, &self.bootnodes);
+        let peers = seat_bootnodes(seat - 1, &self.bootnodes);
         let first_boot = peers
             .first()
             .cloned()
             .ok_or_else(|| format!("validator{seat} has no bootnode"))?;
-        let quoted: Vec<String> = peers.iter().map(|b| format!("\"{b}\"")).collect();
         let toml_path = seat_dir.join("node.toml");
         let toml_body = format!(
-            "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n",
-            quoted.join(", "),
-            seat_dir.join("vote-history.json").display(),
-            seat_dir.join("banned-peers.json").display()
+            "{}\n[custody]\nenabled = true\n",
+            seat_p2p(
+                &peers,
+                &self.storage_door,
+                &seat_dir.join("vote-history.json").display().to_string(),
+                &seat_dir.join("banned-peers.json").display().to_string(),
+            )
         );
         fs::write(&toml_path, toml_body)
             .map_err(|e| format!("cannot write {}: {e}", toml_path.display()))?;
@@ -844,16 +1014,33 @@ impl LocalStack {
         }
     }
 
+    /// Make (or read) the RPC node's P2P identity and return its peer id.
+    fn storage_door_identity(&self, root: &Path) -> Result<String, String> {
+        let rpc_dir = self.work_dir.join("rpc");
+        fs::create_dir_all(&rpc_dir)
+            .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
+        let out = self.run_bin(
+            root,
+            "bud",
+            &[
+                "node",
+                "identity",
+                "--identity-file",
+                &rpc_dir.join("node-id.key").to_string_lossy(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &(LOCAL_P2P_BASE + 9).to_string(),
+            ],
+        )?;
+        line_value(&out, "peer id: ")
+            .ok_or_else(|| "node identity printed no peer id for the RPC node".into())
+    }
+
     fn spawn_rpc_node(&mut self, root: &Path) -> Result<(), String> {
         let rpc_dir = self.work_dir.join("rpc");
         fs::create_dir_all(&rpc_dir)
             .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
-        let rpc_peers: Vec<String> = self
-            .bootnodes
-            .iter()
-            .take(4)
-            .map(|b| format!("\"{b}\""))
-            .collect();
         let rpc_toml = rpc_dir.join("node.toml");
         let rpc_section = if self.eight_seat {
             "\n[rpc]\nauth_required = false\noperator_auth_required = true\napi_key_env = \"BUDLUM_RPC_API_KEY\"\n"
@@ -863,10 +1050,12 @@ impl LocalStack {
         fs::write(
             &rpc_toml,
             format!(
-                "[p2p]\nbootnodes = [{}]\nvote_history_db = \"{}\"\nbanned_peer_db = \"{}\"\n{rpc_section}",
-                rpc_peers.join(", "),
-                rpc_dir.join("vote-history.json").display(),
-                rpc_dir.join("banned-peers.json").display()
+                "{}{rpc_section}",
+                storage_door_p2p(
+                    &self.bootnodes,
+                    &rpc_dir.join("vote-history.json").display().to_string(),
+                    &rpc_dir.join("banned-peers.json").display().to_string(),
+                )
             ),
         )
         .map_err(|e| format!("cannot write {}: {e}", rpc_toml.display()))?;
@@ -985,17 +1174,80 @@ impl LocalStack {
         Ok(())
     }
 
+    /// The name gateway, reading sites through the RPC node in `symbols`
+    /// mode. It trusts the headers the checkpoint file names; the storage
+    /// steps write that file from the RPC node, the one source a local
+    /// stack's operator has.
+    fn spawn_gateway(&mut self, root: &Path) -> Result<(), String> {
+        let config = self.work_dir.join("gateway.toml");
+        let checkpoints = self.work_dir.join(GATEWAY_CHECKPOINTS);
+        fs::write(&checkpoints, "checkpoints = []\n")
+            .map_err(|e| format!("cannot write {}: {e}", checkpoints.display()))?;
+        let cache = self.work_dir.join("gateway-cache");
+        fs::create_dir_all(&cache)
+            .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+        let zero = "00".repeat(32);
+        let text = format!(
+            "suffix = \"{GATEWAY_SUFFIX}\"\n\
+             listen = \"127.0.0.1:{GATEWAY_PORT}\"\n\
+             rpc = [\"http://127.0.0.1:{RPC_PORT}\"]\n\
+             cache_dir = \"{}\"\n\
+             allow_direct = true\n\
+             resolve_ttl_secs = 1\n\
+             checkpoints_file = \"{}\"\n\
+             \n\
+             [bud]\n\
+             mode = \"symbols\"\n\
+             payer = \"{zero}\"\n\
+             receipt_id = \"{zero}\"\n\
+             fee_paid_atoms = 1000\n",
+            cache.display(),
+            checkpoints.display()
+        );
+        fs::write(&config, text).map_err(|e| format!("cannot write {}: {e}", config.display()))?;
+        let log = fs::File::create(self.work_dir.join("logs/gateway.log"))
+            .map_err(|e| format!("cannot create gateway.log: {e}"))?;
+        let err = log
+            .try_clone()
+            .map_err(|e| format!("cannot clone gateway.log: {e}"))?;
+        let child = Command::new(self.bin_dir.join("budlum-gateway"))
+            .arg(&config)
+            .current_dir(root)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn budlum-gateway: {e}"))?;
+        self.services.push(child);
+        // Any answer means the listener is up: no site is published yet.
+        wait_for(20, || {
+            rpc::get_with_host(GATEWAY_PORT, GATEWAY_SUFFIX, "/", Duration::from_secs(3)).ok()
+        })
+        .ok_or_else(|| {
+            format!(
+                "local budlum-gateway did not answer within 40 s; gateway.log ends:\n{}",
+                log_tail(&self.work_dir.join("logs/gateway.log"), 20)
+            )
+        })?;
+        Ok(())
+    }
+
     fn stop_last_validator(&mut self) -> Result<usize, String> {
         let seat = self.seats;
-        let slot = self
-            .validators
-            .get_mut(seat - 1)
-            .ok_or("missing last validator slot")?;
+        self.stop_seat(seat)?;
+        Ok(seat)
+    }
+
+    /// Stop the validator of `seat` (from 1); its data stays for a restart.
+    fn stop_seat(&mut self, seat: usize) -> Result<(), String> {
+        let slot = seat
+            .checked_sub(1)
+            .and_then(|index| self.validators.get_mut(index))
+            .ok_or_else(|| format!("no validator seat {seat}"))?;
         if let Some(mut child) = slot.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        Ok(seat)
+        Ok(())
     }
 }
 
@@ -1059,6 +1311,19 @@ impl Backend<'_> {
                 stack.run_bin(root, "bud", &full)
             }
         }
+    }
+
+    /// `bud args` on the local stack, with the peak resident memory the
+    /// process reached, in KiB.
+    fn bud_peak(&self, args: &[&str]) -> Result<(String, u64), String> {
+        let Self::Local { root, stack } = self else {
+            return Err("peak memory is measured on the --local stack".into());
+        };
+        let rpc_url = format!("http://127.0.0.1:{RPC_PORT}");
+        let chain = CHAIN_ID.to_string();
+        let mut full = vec!["--rpc-url", &rpc_url, "--signing-chain-id", &chain];
+        full.extend_from_slice(args);
+        stack.run_bin_peak(root, "bud", &full)
     }
 
     fn request_faucet(&self, address_no_0x: &str) -> Result<(), String> {
@@ -1190,6 +1455,14 @@ fn balance(address: &str) -> u64 {
 }
 
 /// Poll `check` every two seconds for up to `tries` rounds.
+/// The `VmHWM` line of a `/proc/<pid>/status` text, in KiB.
+fn high_water_kib(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
 fn wait_for<T>(tries: u32, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..tries {
         if let Some(found) = check() {
@@ -1575,8 +1848,11 @@ fn scenario_delegation(backend: &Backend<'_>, wallets: &Wallets) -> Result<Strin
     ))
 }
 
+/// The `.bud` name the BNS step buys for bob and the site step publishes.
+const BNS_NAME: &str = "rehearsal.bud";
+
 fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
-    const NAME: &str = "rehearsal.bud";
+    const NAME: &str = BNS_NAME;
     const PRICE_ATOMS: &str = "1000";
     const DURATION: &str = "1000";
     // The offer has to outlive the whole scenario; the epoch ladder here is
@@ -2013,7 +2289,7 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     }
 }
 
-fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
+fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
@@ -2048,7 +2324,68 @@ fn run_scenarios(backend: &mut Backend<'_>) -> Vec<Verdict> {
         )
         && push("10. load", scenario_load(backend, &wallets))
         && push("11. validator loss and rejoin", scenario_chaos(backend));
+    if matches!(backend, Backend::Local { .. }) && verdicts.iter().all(|v| v.result.is_ok()) {
+        run_storage(backend, &wallets, &mut verdicts);
+        if large && verdicts.iter().all(|v| v.result.is_ok()) {
+            run_large(backend, &wallets, &mut verdicts);
+        }
+    }
     verdicts
+}
+
+/// The large round trips of a `--large` run, in order.
+fn run_large(backend: &Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
+    let public = storage::scenario_large(backend, wallets, &storage::LARGE_PUBLIC);
+    let ok = public.is_ok();
+    verdicts.push(Verdict {
+        name: storage::LARGE_STEPS[0],
+        result: public,
+    });
+    if ok {
+        verdicts.push(Verdict {
+            name: storage::LARGE_STEPS[1],
+            result: storage::scenario_large(backend, wallets, &storage::LARGE_SEALED),
+        });
+    }
+}
+
+/// The B.U.D. storage steps, in order; each stops the run when it fails.
+fn run_storage(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
+    let mut push = |name: &'static str, result: Result<String, String>| -> bool {
+        let ok = result.is_ok();
+        verdicts.push(Verdict { name, result });
+        ok
+    };
+    let uploads = match storage::scenario_put(backend, wallets) {
+        Ok((uploads, detail)) => {
+            push(storage::STORAGE_STEPS[0], Ok(detail));
+            uploads
+        }
+        Err(error) => {
+            push(storage::STORAGE_STEPS[0], Err(error));
+            return;
+        }
+    };
+    let _ = push(
+        storage::STORAGE_STEPS[1],
+        storage::scenario_read(backend, wallets, &uploads),
+    ) && push(storage::STORAGE_STEPS[2], storage::scenario_audit(backend))
+        && push(
+            storage::STORAGE_STEPS[3],
+            storage::scenario_repair(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[4],
+            storage::scenario_delete(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[5],
+            storage::scenario_handover(backend, wallets, &uploads),
+        )
+        && push(
+            storage::STORAGE_STEPS[6],
+            storage::scenario_site(backend, wallets),
+        );
 }
 
 fn report_text(verdicts: &[Verdict]) -> String {
@@ -2126,7 +2463,7 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
         root,
         eight_seat: is_eight_seat_repo(root),
     };
-    let out = run_scenarios(&mut backend);
+    let out = run_scenarios(&mut backend, false);
     if !options.keep_running {
         let _ = run_checked(
             "docker",
@@ -2153,6 +2490,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
 
+    let expected = match options.mode {
+        Mode::Local if options.large => {
+            SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len()
+        }
+        Mode::Local => SCENARIOS + storage::STORAGE_SCENARIOS,
+        Mode::Preflight | Mode::Compose => SCENARIOS,
+    };
     let verdicts = match options.mode {
         Mode::Preflight => Vec::new(),
         Mode::Compose => run_compose(root, &options)?,
@@ -2163,7 +2507,17 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 .unwrap_or_else(|| root.join("target/release"));
             let stack = LocalStack::start(root, bin_dir, options.keep_running)?;
             let mut backend = Backend::Local { root, stack };
-            run_scenarios(&mut backend)
+            let verdicts = run_scenarios(&mut backend, options.large);
+            if verdicts.iter().any(|verdict| verdict.result.is_err()) {
+                if let Backend::Local { stack, .. } = &backend {
+                    let dest = root.join(KEPT_LOGS_DIR);
+                    match keep_logs(&stack.work_dir.join("logs"), &dest) {
+                        Ok(kept) => println!("kept {kept} node logs in {}", dest.display()),
+                        Err(e) => eprintln!("the node logs were not kept: {e}"),
+                    }
+                }
+            }
+            verdicts
         }
     };
 
@@ -2182,9 +2536,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         .filter(|verdict| verdict.result.is_err())
         .map(|verdict| verdict.name)
         .collect();
-    if failed.is_empty() && verdicts.len() == SCENARIOS {
+    if failed.is_empty() && verdicts.len() == expected {
         Ok(format!(
-            "testnet rehearsal passed: {SCENARIOS} of {SCENARIOS} scenarios; report at {}",
+            "testnet rehearsal passed: {expected} of {expected} scenarios; report at {}",
             path.display()
         ))
     } else {
@@ -2457,6 +2811,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_runs_node_logs_are_kept_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("keep-logs-{}", std::process::id()));
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("validator1.log"), "custody duty: started\n").unwrap();
+        fs::write(logs.join("peak.out"), "1").unwrap();
+        let dest = root.join("kept");
+        assert_eq!(keep_logs(&logs, &dest).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(dest.join("validator1.log")).unwrap(),
+            "custody duty: started\n"
+        );
+        assert!(!dest.join("peak.out").exists());
+        assert!(keep_logs(&root.join("missing"), &dest).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_resident_peak_is_read_from_the_status_text() {
+        let status = "Name:\tbud\nVmPeak:\t  900 kB\nVmHWM:\t   12345 kB\nVmRSS:\t 100 kB\n";
+        assert_eq!(high_water_kib(status), Some(12_345));
+        assert_eq!(high_water_kib("Name:\tbud\n"), None);
+    }
+
+    #[test]
+    fn large_runs_only_on_the_local_stack() {
+        assert!(Options::parse(&["--local", "--large"]).unwrap().large);
+        assert!(Options::parse(&["--compose", "--large"]).is_err());
+        assert!(Options::parse(&["--large"]).is_err());
+    }
+
+    #[test]
     fn preflight_requires_four_pos_validators() {
         let compose = "validator1: validator2: validator3: validator4: --consensus=pos";
         assert_eq!(count_text(compose, "--consensus=pos"), 1);
@@ -2553,6 +2939,63 @@ mod tests {
         assert_eq!(local.bin_dir, Some(PathBuf::from("target/debug")));
         assert!(Options::parse(&["--compose", "--local"]).is_err());
         assert!(Options::parse(&["--compose", "--report"]).is_err());
+    }
+
+    #[test]
+    fn the_storage_door_reaches_every_seat_past_the_loopback_bound() {
+        let eight: Vec<String> = (1..=8)
+            .map(|i| format!("/ip4/127.0.0.1/tcp/{}/p2p/peer{i}", 30_000 + i))
+            .collect();
+        let table = storage_door_p2p(&eight, "v.json", "b.json");
+        let seats = eight
+            .iter()
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.first(), Some(&"[p2p]"));
+        assert!(
+            lines.contains(&format!("bootnodes = [{seats}]").as_str()),
+            "a seat the door does not dial gets no share"
+        );
+        assert!(
+            lines.contains(&format!("unconditional_peers = [{seats}]").as_str()),
+            "loopback peers share one bucket of four, so the seats are exempt"
+        );
+        assert!(lines.contains(&"vote_history_db = \"v.json\""));
+        assert!(lines.contains(&"banned_peer_db = \"b.json\""));
+    }
+
+    #[test]
+    fn a_seat_admits_the_storage_door_past_the_loopback_bound() {
+        let peers: Vec<String> = (2..=8).map(|i| format!("b{i}")).collect();
+        let table = seat_p2p(&peers, "door", "v.json", "b.json");
+        let lines: Vec<&str> = table.lines().collect();
+        let listed = peers
+            .iter()
+            .map(|b| format!("\"{b}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(lines.contains(&format!("bootnodes = [{listed}]").as_str()));
+        assert!(
+            lines.contains(&format!("unconditional_peers = [{listed}, \"door\"]").as_str()),
+            "a seat whose bucket is full of seats refuses the RPC node"
+        );
+        let without = seat_p2p(&peers, "", "v.json", "b.json");
+        assert!(without.contains(&format!("unconditional_peers = [{listed}]")));
+    }
+
+    #[test]
+    fn a_seat_reaches_every_other_seat_ring_first() {
+        let eight: Vec<String> = (1..=8).map(|i| format!("b{i}")).collect();
+        for idx in 0..8 {
+            let peers = seat_bootnodes(idx, &eight);
+            assert_eq!(peers.len(), 7, "a repairer pushes to any seat");
+            assert!(!peers.contains(&eight[idx]));
+            assert_eq!(peers[..3], chordal_bootnodes(idx, &eight)[..]);
+            let unique: std::collections::BTreeSet<&String> = peers.iter().collect();
+            assert_eq!(unique.len(), 7);
+        }
     }
 
     #[test]

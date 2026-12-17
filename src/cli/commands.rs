@@ -112,6 +112,26 @@ pub struct NodeConfig {
     #[arg(long)]
     pub aggregator_key_file: Option<String>,
 
+    /// The validator account's wallet key file the custody duty worker
+    /// signs acknowledgements, audit answers and repairs with. Without it the
+    /// node does no custody duty and says so at startup.
+    #[arg(long)]
+    pub custody_duty_key_file: Option<String>,
+
+    /// The owner-only file holding the duty key's password; else
+    /// `BUD_WALLET_PASSWORD`.
+    #[arg(long)]
+    pub custody_duty_password_file: Option<String>,
+
+    /// Turn the custody duty worker off even with a duty key.
+    #[arg(long)]
+    pub custody_enabled: Option<bool>,
+
+    /// `[party]`: the party store bound, the push rate and the validators
+    /// whose sessions this node takes or refuses. Read from the file only.
+    #[arg(skip)]
+    pub party: crate::network::party::PartyConfig,
+
     #[arg(long)]
     pub gen_key: Option<String>,
 
@@ -410,6 +430,10 @@ impl Default for NodeConfig {
             chain_id: None,
             validator_key_file: None,
             aggregator_key_file: None,
+            custody_duty_key_file: None,
+            custody_duty_password_file: None,
+            custody_enabled: None,
+            party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
             rpc_port: 8545,
@@ -508,6 +532,22 @@ pub struct FileConfig {
     pub features: Option<FeaturesSection>,
     pub consensus: Option<ConsensusSection>, // for integration of other sections
     pub compat: Option<CompatSection>,
+    pub custody: Option<CustodySection>,
+    pub party: Option<crate::network::party::PartyConfig>,
+}
+
+/// `[custody]`: the custody duty worker.
+///
+/// Convenience: the `[custody]` table of the node config file, read into `FileConfig::custody`.
+#[derive(Debug, serde::Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CustodySection {
+    /// The validator account's wallet key file.
+    pub duty_key_file: Option<String>,
+    /// The file holding its password; else `BUD_WALLET_PASSWORD`.
+    pub duty_password_file: Option<String>,
+    /// Whether the worker runs; on when a key file is set.
+    pub enabled: Option<bool>,
 }
 
 /// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
@@ -733,19 +773,18 @@ impl NodeConfig {
                 }
                 Err(e) => {
                     // Try to parse as legacy config to see if it is valid legacy format
-                    match toml::from_str::<LegacyFileConfig>(&content) {
-                        Ok(legacy) => {
-                            eprintln!("WARNING: Config parsed as legacy format, please migrate to Strict Config V2!");
-                            self.apply_legacy_config(legacy);
-                        }
-                        Err(_) => {
-                            eprintln!(
-                                "CRITICAL CONFIGURATION ERROR: Failed to parse TOML configuration."
-                            );
-                            eprintln!("Details: {e}");
-                            eprintln!("Ensure there are no unknown/invalid fields or wrong section blocks.");
-                            std::process::exit(1);
-                        }
+                    if let Ok(legacy) = toml::from_str::<LegacyFileConfig>(&content) {
+                        eprintln!("WARNING: Config parsed as legacy format, please migrate to Strict Config V2!");
+                        self.apply_legacy_config(legacy);
+                    } else {
+                        eprintln!(
+                            "CRITICAL CONFIGURATION ERROR: Failed to parse TOML configuration."
+                        );
+                        eprintln!("Details: {e}");
+                        eprintln!(
+                            "Ensure there are no unknown/invalid fields or wrong section blocks."
+                        );
+                        std::process::exit(1);
                     }
                 }
             }
@@ -1013,7 +1052,7 @@ impl NodeConfig {
                             std::process::exit(1);
                         }
                     } else {
-                        self.raw_signer_backend = Some(backend.clone());
+                        self.raw_signer_backend = Some(backend);
                         self.signer_backend = Some(canonical);
                     }
                 }
@@ -1050,6 +1089,21 @@ impl NodeConfig {
             }
             if self.aggregator_key_file.is_none() {
                 self.aggregator_key_file = validator.aggregator_key_file;
+            }
+        }
+
+        if let Some(party) = fc.party {
+            self.party = party;
+        }
+        if let Some(custody) = fc.custody {
+            if self.custody_duty_key_file.is_none() {
+                self.custody_duty_key_file = custody.duty_key_file;
+            }
+            if self.custody_duty_password_file.is_none() {
+                self.custody_duty_password_file = custody.duty_password_file;
+            }
+            if self.custody_enabled.is_none() {
+                self.custody_enabled = custody.enabled;
             }
         }
 

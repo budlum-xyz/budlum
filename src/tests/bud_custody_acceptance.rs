@@ -530,3 +530,240 @@ fn a_holder_lost_on_an_object_takes_none_of_its_renewals() {
         assert_ne!(r.share.validator, lost, "segment {}", r.segment);
     }
 }
+
+/// The repair duty, end to end below the network: the named repairer
+/// gathers checked live symbols, rebuilds the new holder's share, the new
+/// holder checks it against the chain and acknowledges it.
+mod repair_duty {
+    use super::*;
+    use crate::bud::duty::{self, DutyAt, DutyTask, ShareStore};
+    use crate::bud::holdings::Renewal;
+    use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
+    use crate::bud::symbol_protocol::{
+        build_symbol_range_response_with_path, verify_item_against_entry, SymbolRangeRequest,
+        VerifiedSymbolItem,
+    };
+    use crate::bud::tx::BudTx;
+    use std::collections::BTreeMap;
+
+    const NEWCOMER: Address = [20; 32];
+    const BLOCKS_PER_EPOCH: u64 = 50;
+
+    #[derive(Default)]
+    struct Store(BTreeMap<(ObjectKey, u64, u32), VerifiedSymbolItem>);
+
+    impl ShareStore for Store {
+        fn item(&self, object: &ObjectKey, segment: u64, esi: u32) -> Option<VerifiedSymbolItem> {
+            self.0.get(&(*object, segment, esi)).cloned()
+        }
+
+        fn holds_range(&self, object: &ObjectKey, segment: u64, first: u32, count: u32) -> bool {
+            (first..first.saturating_add(count))
+                .all(|esi| self.0.contains_key(&(*object, segment, esi)))
+        }
+    }
+
+    /// The object's committed symbols `first..first + count` of `segment`,
+    /// as a holder serves them.
+    fn served(run: &Run, segment: u64, first: u32, count: u32) -> Vec<VerifiedSymbolItem> {
+        let seg = usize::try_from(segment).unwrap();
+        let leaves: Vec<(u32, [u8; 32])> = run.up.segments[seg]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let path = run.up.segment_path(segment).unwrap();
+        let mut out = Vec::new();
+        let mut at = first;
+        while at < first + count {
+            let n = (first + count - at).min(64);
+            out.extend(
+                build_symbol_range_response_with_path(
+                    &SymbolRangeRequest {
+                        object: run.key,
+                        segment,
+                        first_esi: at,
+                        count: n,
+                    },
+                    &leaves,
+                    &path,
+                    &run.up.segments[seg],
+                )
+                .unwrap()
+                .items,
+            );
+            at += n;
+        }
+        out
+    }
+
+    /// Everything the sources of a renewal's job serve, as the repairer
+    /// gathers it.
+    fn gathered(run: &Run, job: &duty::RepairJob) -> Vec<VerifiedSymbolItem> {
+        job.sources
+            .iter()
+            .flat_map(|s| served(run, job.segment, s.first_esi, s.symbols))
+            .collect()
+    }
+
+    fn at(node: Address, epoch: u64, height: u64) -> DutyAt {
+        DutyAt {
+            node,
+            epoch,
+            height,
+            blocks_per_epoch: BLOCKS_PER_EPOCH,
+            lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+        }
+    }
+
+    /// A run in which the first holder was lost and every share it had is
+    /// renewed on the newcomer.
+    fn lost_run() -> (Run, u64, Vec<(ObjectKey, Renewal)>) {
+        let mut run = placed_object();
+        let away = run.holders()[0];
+        let start = run.placed_at + 1;
+        let gone = start + epochs(25 * 3600);
+        run.run(start, gone, &away);
+        let renewals = run.reg.renewals_for(&NEWCOMER);
+        assert!(!renewals.is_empty());
+        (run, gone, renewals)
+    }
+
+    #[test]
+    fn a_lost_share_is_rebuilt_by_the_named_repairer_and_acknowledged() {
+        let (mut run, epoch, renewals) = lost_run();
+        let mut newcomer = Store::default();
+        for (key, renewal) in &renewals {
+            let named = renewal.repairer;
+            let height = renewal.assigned_epoch * BLOCKS_PER_EPOCH;
+            assert_eq!(
+                duty::repairer_at(&run.reg, key, renewal, &at(named, epoch, height)),
+                Some(named),
+                "the planner starts from the repairer the chain named"
+            );
+            // The named repairer's plan holds this repair; another holder's
+            // does not.
+            let plan = duty::plan(&run.reg, &Store::default(), &at(named, epoch, height));
+            assert!(plan.tasks.contains(&DutyTask::Repair {
+                object: *key,
+                renewal: *renewal,
+            }));
+            let other = run
+                .holders()
+                .into_iter()
+                .find(|h| *h != named && *h != renewal.replaces)
+                .unwrap();
+            let plan = duty::plan(&run.reg, &Store::default(), &at(other, epoch, height));
+            assert!(!plan
+                .tasks
+                .iter()
+                .any(|t| matches!(t, DutyTask::Repair { renewal: r, .. } if r == renewal)));
+
+            let job = duty::repair_job(&run.reg, key, renewal, &named).unwrap();
+            assert_eq!(job.sources[0].holder, named, "its own share is read first");
+            assert!(job.sources.iter().all(|s| s.holder != NEWCOMER));
+            let items = duty::rebuild_renewal(&job, &gathered(&run, &job)).unwrap();
+            assert_eq!(
+                items.iter().map(|i| i.symbol.esi).collect::<Vec<_>>(),
+                (renewal.share.first_esi..renewal.share.first_esi + renewal.share.symbols)
+                    .collect::<Vec<_>>()
+            );
+            // The new holder checks every symbol against the chain before
+            // it keeps it.
+            let view = run.reg.object_view(key).unwrap();
+            for item in items {
+                verify_item_against_entry(&view, &NEWCOMER, renewal.segment, &item).unwrap();
+                newcomer
+                    .0
+                    .insert((*key, renewal.segment, item.symbol.esi), item);
+            }
+        }
+        // It holds every renewal whole: its plan acknowledges the object and
+        // the chain takes the batch.
+        let height = (epoch + 1) * BLOCKS_PER_EPOCH;
+        let plan = duty::plan(&run.reg, &newcomer, &at(NEWCOMER, epoch, height));
+        let Some(Some(BudTx::CustodyAckBatch { objects })) = plan
+            .tasks
+            .iter()
+            .find(|t| matches!(t, DutyTask::Ack(_)))
+            .map(DutyTask::transaction)
+        else {
+            panic!("an acknowledgement batch, got {:?}", plan.tasks);
+        };
+        assert_eq!(objects, vec![run.key]);
+        assert_eq!(run.reg.ack_batch(&objects, &NEWCOMER), Ok(1));
+        assert!(run.reg.renewals_for(&NEWCOMER).is_empty());
+        assert!(run
+            .reg
+            .object_view(&run.key)
+            .unwrap()
+            .custody
+            .renewals
+            .iter()
+            .all(|r| r.acked));
+    }
+
+    #[test]
+    fn a_repairer_that_cannot_decode_sends_nothing() {
+        let (run, _, renewals) = lost_run();
+        let (key, renewal) = renewals[0];
+        let job = duty::repair_job(&run.reg, &key, &renewal, &renewal.repairer).unwrap();
+        let all = gathered(&run, &job);
+        // Too few symbols: nothing to send.
+        let k = usize::try_from(job.needed_symbols()).unwrap() - 2;
+        assert_eq!(
+            duty::rebuild_renewal(&job, &all[..k - 1]),
+            Err(RepairError::SegmentUnrecoverable)
+        );
+        // Altered symbols fail their check and count for nothing.
+        let mut forged = all.clone();
+        for item in &mut forged {
+            item.symbol.data[0] ^= 1;
+        }
+        assert_eq!(
+            duty::rebuild_renewal(&job, &forged),
+            Err(RepairError::SegmentUnrecoverable)
+        );
+        // Nothing gathered at all.
+        assert_eq!(
+            duty::rebuild_renewal(&job, &[]),
+            Err(RepairError::SegmentUnrecoverable)
+        );
+        // The renewal is still open for the next repairer.
+        assert!(run
+            .reg
+            .open_renewals()
+            .iter()
+            .any(|(k, r)| *k == key && *r == renewal));
+    }
+
+    #[test]
+    fn the_repair_duty_moves_to_the_next_holder_after_twenty_blocks() {
+        let (run, epoch, renewals) = lost_run();
+        let (key, renewal) = renewals[0];
+        let start = renewal.assigned_epoch * BLOCKS_PER_EPOCH;
+        let named = renewal.repairer;
+        let repairer = |height| {
+            duty::repairer_at(&run.reg, &key, &renewal, &at(named, epoch, height)).unwrap()
+        };
+        assert_eq!(repairer(start + REPAIR_HANDOVER_BLOCKS - 1), named);
+        let next = repairer(start + REPAIR_HANDOVER_BLOCKS);
+        assert_ne!(
+            next, named,
+            "twenty blocks without the repair move the duty"
+        );
+        assert_ne!(next, renewal.replaces);
+        assert_ne!(next, renewal.share.validator);
+        // The next holder's plan now holds the repair, the named one's not.
+        let height = start + REPAIR_HANDOVER_BLOCKS;
+        let holds = |node| {
+            duty::plan(&run.reg, &Store::default(), &at(node, epoch, height))
+                .tasks
+                .contains(&DutyTask::Repair {
+                    object: key,
+                    renewal,
+                })
+        };
+        assert!(holds(next));
+        assert!(!holds(named));
+    }
+}

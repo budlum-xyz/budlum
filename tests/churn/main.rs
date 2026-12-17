@@ -9,18 +9,17 @@
 
 use std::collections::BTreeSet;
 
-use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::limits::Profile;
 use budlum_core::bud::placement::{Class as StorageClass, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
-use budlum_core::bud::repair::{RepairScheduler, REPAIR_TASK_HANDOVER_BLOCKS};
+use budlum_core::bud::repair::{assign_repairer, REPAIR_HANDOVER_BLOCKS};
 use budlum_core::consensus::{MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS};
 use budlum_core::core::metrics::Metrics;
 use budlum_core::validators::handover::{
-    handover_custody_assignments, handover_repair_tasks, handover_spec,
-    proposer_round_for_timestamps, select_round_proposer, DutyKind, HandoverBound,
-    PresenceAggregateQueue, RecoveryTracker, SeatHandoverTracker, CUSTODY_ACK_DEADLINE_SECS,
-    FINALITY_STALL_BLOCKS, PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    handover_custody_assignments, handover_spec, proposer_round_for_timestamps,
+    select_round_proposer, DutyKind, HandoverBound, PresenceAggregateQueue, RecoveryTracker,
+    SeatHandoverTracker, CUSTODY_ACK_DEADLINE_SECS, FINALITY_STALL_BLOCKS,
+    PROPOSER_ROUND_TIMEOUT_MS, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
 };
 use budlum_core::validators::ValidatorClass;
 
@@ -114,7 +113,7 @@ impl ChurnSimulator {
         u32::try_from(x >> 32).unwrap_or(0)
     }
 
-    fn current_epoch(&self) -> u64 {
+    const fn current_epoch(&self) -> u64 {
         if self.cfg.epoch_blocks == 0 {
             return 0;
         }
@@ -319,23 +318,18 @@ fn proposer_round_handover() {
 fn repair_task_handover_after_20_blocks() {
     assert_eq!(
         handover_spec(DutyKind::RepairTask).bound,
-        HandoverBound::Blocks(REPAIR_TASK_HANDOVER_BLOCKS)
+        HandoverBound::Blocks(REPAIR_HANDOVER_BLOCKS)
     );
-    let mut scheduler = RepairScheduler::new();
     let object_key = [0x42; 32];
     let candidates = [[1u8; 32], [2u8; 32], [3u8; 32]];
-
-    let initial = scheduler
-        .schedule_task(object_key, 0, 50, &candidates)
-        .unwrap();
-    assert!(handover_repair_tasks(&mut scheduler, 69, &candidates).is_empty());
-    assert_eq!(scheduler.task(&object_key, 0).unwrap().assigned_to, initial);
-
-    let moved = handover_repair_tasks(&mut scheduler, 70, &candidates);
-    assert_eq!(moved.len(), 1);
-    let reassigned = moved[0].2;
+    // The renewal was assigned at height 50.
+    let initial = assign_repairer(&object_key, 0, &candidates, 0).unwrap();
+    assert_eq!(
+        assign_repairer(&object_key, 0, &candidates, 69 - 50),
+        Some(initial)
+    );
+    let reassigned = assign_repairer(&object_key, 0, &candidates, 70 - 50).unwrap();
     assert_ne!(reassigned, initial);
-    assert_eq!(scheduler.task(&object_key, 0).unwrap().assigned_height, 70);
 }
 
 #[test]
@@ -360,9 +354,7 @@ fn custody_assignment_handover_after_the_ack_deadline() {
     let owner = [0x99; 32];
 
     let payload = b"bud custody handover test payload".repeat(16);
-    let space = committed_symbols(&TEST_PROFILE, registry.params()).unwrap();
-    let upload =
-        prepare_public_upload(&payload, &TEST_PROFILE, &BudLimits::default(), space).unwrap();
+    let upload = session_upload(&payload, &TEST_PROFILE, &registry).unwrap();
     let key = upload.record.commitment;
     registry
         .register_object(owner, upload.record, 10, 100)
@@ -402,7 +394,10 @@ fn custody_assignment_handover_after_the_ack_deadline() {
         handover_custody_assignments(&mut registry, placed + deadline),
         holders.len() - 1
     );
-    let shares = registry.shares_of(&key);
+    // A renewal belongs to the custodian it moved to, so read every holder.
+    let shares: Vec<_> = (0..10u8)
+        .flat_map(|i| registry.holder_shares(&key, &[0xA1 + i; 32]))
+        .collect();
     assert!(shares
         .iter()
         .any(|s| s.share.validator == holders[0] && s.acked && s.renewal.is_none()));
@@ -637,4 +632,30 @@ fn churn_random_leave_and_return_keeps_finality() {
     assert!(departed.is_empty(), "every random departure returned");
     assert_eq!(sim.finalized_height, 60);
     assert_eq!(sim.stalled_metric(), 0);
+}
+
+/// A public upload of `content` through the gateway's session path
+/// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+fn session_upload(
+    content: &[u8],
+    profile: &budlum_core::bud::limits::Profile,
+    registry: &budlum_core::bud::registry::BudRegistry,
+) -> Result<budlum_core::bud::pipeline::PreparedUpload, budlum_core::bud::upload::UploadError> {
+    let params = *registry.params();
+    let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+    let sid = sessions.open_session_for_days(
+        ([0x5A; 32], [0; 16]),
+        content.len() as u64,
+        0,
+        30,
+        false,
+        (1, &params),
+    )?;
+    sessions.append_chunk(sid, content, 1)?;
+    let done = sessions.finish_session(sid, profile, registry, 1)?;
+    Ok(budlum_core::bud::pipeline::PreparedUpload {
+        record: done.record,
+        segments: done.segments,
+        segment_roots: done.segment_roots,
+    })
 }

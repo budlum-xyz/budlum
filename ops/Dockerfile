@@ -2,21 +2,12 @@
 # Multi-stage build: builder → runtime
 
 # ── Stage 1: Builder ────────────────────────────────────────
-# The toolchain MUST be THE SAME as rust-toolchain.toml (channel = "1.97.1") and
-# the dtolnay/rust-toolchain pin in CI. It used to be 1.97.1:
-# the image was built with a different compiler from CI, which invalidated the
-# "reproducible build" claim (codegen and MIR optimisations change between
-# releases and the produced binary comes out bit-for-bit different).
-#
-#
-# The digest was verified from the registry: the config blob of this image carries
-# RUST_VERSION=1.97.1. A tag name is not evidence -- the previous shape was
-# was `rust:1.97.1-bookworm@sha256:77fac8b9...` and the toolchain inside
-# and the RUST_VERSION inside that digest really was 1.97.1, even though the comment
-# said "verified for 1.94.0". Turning only the tag into 1.97.1 would let the digest
-# override it; the two must change together. `check-docker-toolchain-matches-pin.sh`
-# verifies on every PR that these two and rust-toolchain.toml point at the same version.
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+# The builder must use the toolchain pinned by rust-toolchain.toml and CI.
+# Both the tag and immutable digest are pinned; the image config carries
+# RUST_VERSION=1.97.1, matching the project toolchain. Keep the tag and digest
+# paired: changing only the tag does not change the image the digest selects.
+# The Docker toolchain gate checks this match on every pull request.
+FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -94,7 +85,7 @@ RUN PROTOC=/usr/bin/protoc cargo build --release --locked && \
     cp target/release/budlum-indexer /usr/local/bin/budlum-indexer
 
 # ── Stage 2: Runtime ────────────────────────────────────────
-FROM cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
+FROM cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063
 
 # Runtime stage migrated from debian:bookworm-slim (which carried 305 unfixed
 # Debian no-dsa Trivy OS advisories) to digest-pinned Chainguard Wolfi glibc

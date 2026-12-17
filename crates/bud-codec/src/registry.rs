@@ -19,6 +19,9 @@ use crate::CodecId;
 pub mod shared_context;
 
 /// The state of a codec id in the register.
+///
+/// Convenience: the type of a [`CodecEntry`] field; `src/bud/registry.rs` reads
+/// entries through `entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecState {
     /// The decoder is in this crate and tested.
@@ -30,6 +33,9 @@ pub enum CodecState {
 }
 
 /// The speed class a codec must reach on one core of the reference client.
+///
+/// Convenience: the type of a [`CodecEntry`] field; `src/bud/registry.rs` reads
+/// entries through `entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speed {
     /// At least 50 MB/s.
@@ -61,7 +67,7 @@ pub struct CodecEntry {
 /// reserved until it has a specification, vectors from an independent
 /// implementation and a round-trip fuzz target; a name always describes the
 /// bit stream the id decodes.
-const ROWS: [CodecEntry; 28] = [
+const ROWS: [CodecEntry; 29] = [
     CodecEntry {
         id: 0,
         name: "raw",
@@ -258,17 +264,24 @@ const ROWS: [CodecEntry; 28] = [
         speed: Some(Speed::High),
         state: CodecState::Open,
     },
+    CodecEntry {
+        id: 28,
+        name: "reference map: copies of byte ranges of named bases and coded literals",
+        applies_to: "content that repeats bytes of other objects or of itself",
+        speed: Some(Speed::High),
+        state: CodecState::Open,
+    },
 ];
 
 /// This static is exposed for the crate's tests in `lib.rs`; it is also the table the `bud_codec_and_replace` gate reads.
 ///
 /// The register, in id order.
-pub static REGISTER: [CodecEntry; 28] = ROWS;
+pub static REGISTER: [CodecEntry; 29] = ROWS;
 
 /// This constant is exposed for the `bud_codec_decode` fuzz target, which draws ids up to it.
 ///
 /// The largest registered id.
-pub const MAX_ID: CodecId = 27;
+pub const MAX_ID: CodecId = 28;
 
 /// The id that was never a codec. Never valid.
 #[cfg(test)]
@@ -318,7 +331,7 @@ mod tests {
 
     #[test]
     fn every_id_is_registered_exactly_once() {
-        assert_eq!(REGISTER.len(), 28);
+        assert_eq!(REGISTER.len(), 29);
         for (index, row) in REGISTER.iter().enumerate() {
             assert_eq!(row.id, index as u16, "row {index} carries another id");
             assert!(!row.name.is_empty());
@@ -363,7 +376,7 @@ mod tests {
                 "expansion codec {id} must be closed at testnet launch"
             );
         }
-        for id in [0, 1, 3, 4, 5, 10, 11, 12, 27] {
+        for id in [0, 1, 3, 4, 5, 10, 11, 12, 27, 28] {
             assert!(crate::is_open_on_testnet(id), "launch codec {id}");
         }
     }

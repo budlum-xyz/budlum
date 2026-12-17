@@ -1,29 +1,42 @@
 //! Ephemeral ISO QR optical presentation for B.U.D. frames.
-//! exposed for upload pixel round-trip verification and P1 optical transfer.
+//! `src/bin/support/storage_qr.rs` draws and reads containers through its
+//! submodules, and `src/bud/upload.rs` checks frames under its error. The
+//! single-frame PNG round trip here is built for tests.
 //!
-//! Renders [`BudFrame`] wire payloads into deterministic ISO/IEC 18004 QR
+//! Renders [`super::frame::BudFrame`] wire payloads into deterministic ISO/IEC 18004 QR
 //! matrices (byte mode, error-correction level L, deterministic mask order
 //! `0..=7`) and PNG rasters, and reads PNG pixels back through the optical QR
-//! detector (`png_to_optical_frame`) into verified [`BudFrame`]s.
+//! detector (`png_to_optical_frame`) into verified frames.
 //!
 //! QR matrices and PNG rasters are strictly transient presentation artifacts:
 //! their bytes never enter [`super::ContentId`], [`super::object_commitment`],
 //! [`super::video::video_commitment`], or [`super::registry::BudRegistry`].
 
-use super::bof1::Object;
-use super::frame::{frames_for_object_bytes, BudFrame, FrameWireError};
-use super::limits::{OpticalProfile, Profile};
-use super::meter::Meter;
+use super::frame::FrameWireError;
+#[cfg(test)]
+use super::{
+    bof1::Object,
+    frame::{frames_for_object_bytes, BudFrame},
+    limits::{OpticalProfile, Profile},
+    meter::Meter,
+};
+pub mod container;
 pub mod encode;
+pub mod layout;
 pub mod matrix;
 pub mod optical;
 pub mod png;
 
-use matrix::{QrMatrix, QrMatrixError, BUD_QR_EC};
-use optical::{png_to_optical_frame, OpticalError};
-use png::{frame_to_qr_png, QrPngError};
+use matrix::QrMatrixError;
+#[cfg(test)]
+use optical::png_to_optical_frame;
+use optical::OpticalError;
+#[cfg(test)]
+use png::frame_to_qr_png;
+use png::QrPngError;
 
 /// One second of ephemeral QR-PNG optical presentation frames (`fps` frames max).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpticalSecond {
     /// Zero-based playback second (`frame_ordinal / fps`).
@@ -79,22 +92,12 @@ impl From<OpticalError> for BudQrError {
     }
 }
 
-/// Convenience: build the deterministic ISO QR matrix (byte mode, ECC L,
-/// deterministic mask `0..=7`) for one [`BudFrame`].
-///
-/// # Errors
-///
-/// Returns [`BudQrError`] if the encoded frame wire exceeds QR v40 ECC-L capacity.
-pub fn frame_to_matrix(frame: &BudFrame) -> Result<QrMatrix, BudQrError> {
-    let wire = frame.encode_wire();
-    Ok(QrMatrix::encode_at(&wire, BUD_QR_EC)?)
-}
-
 /// Render one [`BudFrame`] into a deterministic grayscale PNG image.
 ///
 /// # Errors
 ///
 /// Returns [`BudQrError`] if QR encoding or PNG rasterization fails.
+#[cfg(test)]
 pub fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
     let wire = frame.encode_wire();
     Ok(frame_to_qr_png(&wire)?)
@@ -107,6 +110,7 @@ pub fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
 ///
 /// Returns [`BudQrError`] if the PNG is malformed, contains no readable QR
 /// symbol, or carries an invalid [`BudFrame`].
+#[cfg(test)]
 pub fn png_to_frame(png_bytes: &[u8], meter: &mut Meter) -> Result<BudFrame, BudQrError> {
     let wire = png_to_optical_frame(png_bytes)?;
     Ok(BudFrame::decode_wire(&wire, meter)?)
@@ -117,6 +121,7 @@ pub fn png_to_frame(png_bytes: &[u8], meter: &mut Meter) -> Result<BudFrame, Bud
 /// # Errors
 ///
 /// Returns [`BudQrError`] if framing or QR rasterization fails.
+#[cfg(test)]
 pub fn render_optical_seconds(
     object: &Object,
     profile: &Profile,
@@ -138,13 +143,14 @@ pub fn render_optical_seconds(
     Ok(seconds)
 }
 
-/// Convenience: render `object` on demand under a derived `P1` [`OpticalProfile`]
+/// Render `object` on demand under a derived `P1` [`OpticalProfile`]
 /// (`QR v25..=30`, `550..=900` byte symbols, `10..=30` fps) without mutating
 /// the canonical P0 BOF-1 object.
 ///
 /// # Errors
 ///
 /// Returns [`BudQrError::InvalidOpticalProfile`] if `optical` is outside P1 bounds.
+#[cfg(test)]
 pub fn render_p1_optical_seconds(
     object: &Object,
     optical: &OpticalProfile,

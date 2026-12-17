@@ -13,7 +13,7 @@ use qrcode::types::EcLevel;
 use super::encode::{self as qr_encode, EncodedMatrix, QrError};
 
 /// Lab-default: EC level L (fountain handles erasure; QR ECC handles damage).
-pub const BUD_QR_EC: EcLevel = EcLevel::L;
+const BUD_QR_EC: EcLevel = EcLevel::L;
 /// Quiet zone modules (ISO).
 pub const QUIET_ZONE: u32 = 4;
 /// Pixels per module in the deterministic PNG raster.
@@ -100,7 +100,7 @@ impl QrMatrix {
     /// # Errors
     ///
     /// Empty / oversized / encode failure / [`QrMatrixError::UnsupportedEc`].
-    pub fn encode_at(payload: &[u8], ec: EcLevel) -> Result<Self, QrMatrixError> {
+    fn encode_at(payload: &[u8], ec: EcLevel) -> Result<Self, QrMatrixError> {
         if ec != BUD_QR_EC {
             return Err(QrMatrixError::UnsupportedEc(ec));
         }
@@ -116,6 +116,21 @@ impl QrMatrix {
         Self::from_encoded(
             &qr_encode::encode(payload).map_err(QrMatrixError::Encode)?,
             ec,
+        )
+    }
+
+    /// Encode `payload` in byte mode at exactly ISO `version`.
+    ///
+    /// # Errors
+    ///
+    /// Empty, or a payload `version` does not hold.
+    pub fn encode_version(payload: &[u8], version: u8) -> Result<Self, QrMatrixError> {
+        if payload.is_empty() {
+            return Err(QrMatrixError::Empty);
+        }
+        Self::from_encoded(
+            &qr_encode::encode_at_version(payload, version).map_err(QrMatrixError::Encode)?,
+            BUD_QR_EC,
         )
     }
 
@@ -180,9 +195,10 @@ impl QrMatrix {
 
     /// ISO mask pattern this symbol carries.
     #[must_use]
-    /// Convenience: exposed for reports and tests, which need to state which
+    /// For reports and tests, which need to state which
     /// mask was actually emitted now that the encoder chooses one by trial.
-    pub const fn mask_pattern(&self) -> u8 {
+    #[cfg(test)]
+    const fn mask_pattern(&self) -> u8 {
         self.mask
     }
 

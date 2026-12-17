@@ -94,6 +94,9 @@ contract BudlumGateway is IERC7786GatewaySource, BudlumOutboundEmitter {
         return false;
     }
 
+    // The ERC-7786 ABI is payable, but this implementation rejects every
+    // nonzero value below; ordinary calls therefore cannot leave Ether here.
+    // aderyn-fp-next-line(contract-locks-ether)
     function sendMessage(bytes calldata recipient, bytes calldata payload, bytes[] calldata attributes)
         external
         payable

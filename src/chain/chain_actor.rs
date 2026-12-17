@@ -220,6 +220,13 @@ pub enum ChainCommand {
         params: serde_json::Value,
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    /// The gateway delivery queue's pushes due now.
+    BudTakeDeliveries(oneshot::Sender<Vec<crate::bud::delivery::Push>>),
+    /// The outcome of one gateway push.
+    BudReportDelivery {
+        push: Box<crate::bud::delivery::Push>,
+        outcome: Result<usize, String>,
+    },
     BudStoreVerifiedSymbols {
         holder: [u8; 32],
         object: [u8; 32],
@@ -235,6 +242,11 @@ pub enum ChainCommand {
         first_esi: u32,
         count: u32,
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
+    },
+    /// The custody duties of one account at the head.
+    BudDutyView {
+        node: Address,
+        reply: oneshot::Sender<crate::chain::blockchain::DutyView>,
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
@@ -663,7 +675,7 @@ pub struct ChainHandle {
 
 impl ChainHandle {
     #[must_use]
-    pub fn new(tx: mpsc::Sender<ChainCommand>) -> Self {
+    pub const fn new(tx: mpsc::Sender<ChainCommand>) -> Self {
         Self { tx }
     }
 
@@ -1408,6 +1420,36 @@ impl ChainHandle {
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
     }
 
+    /// The pushes the gateway delivery queue has due now: shares of objects
+    /// whose registration is on chain and whose placement is drawn.
+    pub async fn bud_take_deliveries(&self) -> Vec<crate::bud::delivery::Push> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ChainCommand::BudTakeDeliveries(tx))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Report the outcome of one gateway push to the delivery queue.
+    pub async fn bud_report_delivery(
+        &self,
+        push: crate::bud::delivery::Push,
+        outcome: Result<usize, String>,
+    ) {
+        let _ = self
+            .tx
+            .send(ChainCommand::BudReportDelivery {
+                push: Box::new(push),
+                outcome,
+            })
+            .await;
+    }
+
     /// Verify node-local B.U.D. custody symbols against live consensus roots
     /// and keep them in the bounded cache; `persist` also writes them to
     /// disk, for the shares this node holds itself.
@@ -1453,6 +1495,23 @@ impl ChainHandle {
                 count,
                 reply,
             })
+            .await
+            .map_err(|_| "B.U.D. chain actor is unavailable")?;
+        rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
+    }
+
+    /// The custody duties of `node` at the head.
+    ///
+    /// # Errors
+    ///
+    /// The chain actor is gone.
+    pub async fn bud_duty_view(
+        &self,
+        node: Address,
+    ) -> Result<crate::chain::blockchain::DutyView, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudDutyView { node, reply })
             .await
             .map_err(|_| "B.U.D. chain actor is unavailable")?;
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
@@ -2941,7 +3000,7 @@ impl ChainActor {
     /// Height the AI read queries judge deadlines at. It is the height the
     /// executor uses for the same checks, not an epoch guess that is only
     /// right on a chain with 100 blocks per epoch.
-    fn ai_query_height(&self) -> u64 {
+    const fn ai_query_height(&self) -> u64 {
         self.blockchain.state.current_block_height
     }
 
@@ -2993,11 +3052,7 @@ impl ChainActor {
                     let _ = tx.send(Some(bundle));
                 }
                 ChainCommand::AddTransaction(tx_obj, res_tx) => {
-                    let _ = res_tx.send(
-                        self.blockchain
-                            .add_transaction(tx_obj)
-                            .map_err(|e| e.clone()),
-                    );
+                    let _ = res_tx.send(self.blockchain.add_transaction(tx_obj));
                 }
                 ChainCommand::EnableAggregator(key, res_tx) => {
                     let _ = res_tx.send(self.blockchain.enable_aggregator(*key));
@@ -3092,10 +3147,7 @@ impl ChainActor {
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::HandleFinalityCert(cert, res_tx) => {
-                    let res = self
-                        .blockchain
-                        .handle_finality_cert(cert)
-                        .map_err(|e| e.clone());
+                    let res = self.blockchain.handle_finality_cert(cert);
                     if res.is_ok() {
                         self.blockchain.start_pending_finality_round();
                     }
@@ -3237,7 +3289,7 @@ impl ChainActor {
                     let _ = tx.send(removed);
                 }
                 ChainCommand::TryReorg(fork, res_tx) => {
-                    let outcome = self.blockchain.try_reorg(fork).map_err(|e| e.clone());
+                    let outcome = self.blockchain.try_reorg(fork);
                     // After a successful reorg the old tip's
                     // finality round is dead (0186 invalidated it), but nobody
                     // restarted voting - the node just sat there and the post-
@@ -3251,10 +3303,7 @@ impl ChainActor {
                     let _ = res_tx.send(outcome);
                 }
                 ChainCommand::TryReorgSuffix(suffix, res_tx) => {
-                    let outcome = self
-                        .blockchain
-                        .try_reorg_suffix(suffix)
-                        .map_err(|e| e.clone());
+                    let outcome = self.blockchain.try_reorg_suffix(suffix);
                     self.resume_finality_after_reorg(&outcome);
                     let _ = res_tx.send(outcome);
                 }
@@ -3348,6 +3397,21 @@ impl ChainActor {
                         .collect();
                     let _ = tx.send(values);
                 }
+                ChainCommand::BudTakeDeliveries(reply) => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let due = self
+                        .bud_rpc
+                        .take_deliveries(&self.blockchain.state.bud, now_sec);
+                    let _ = reply.send(due);
+                }
+                ChainCommand::BudReportDelivery { push, outcome } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.bud_rpc.report_delivery(&push, outcome, now_sec);
+                }
                 ChainCommand::BudStoreVerifiedSymbols {
                     holder,
                     object,
@@ -3378,6 +3442,9 @@ impl ChainActor {
                             items,
                         });
                     let _ = reply.send(res);
+                }
+                ChainCommand::BudDutyView { node, reply } => {
+                    let _ = reply.send(self.blockchain.bud_duty_view(&node));
                 }
                 ChainCommand::ValidatorPeerId(owner, reply) => {
                     let record = self
@@ -3426,7 +3493,7 @@ impl ChainActor {
                 }
                 ChainCommand::ApplySnapshot(snapshot, res_tx) => {
                     let res = self.blockchain.apply_state_snapshot(snapshot);
-                    let _ = res_tx.send(res.map_err(|e: String| e.clone()));
+                    let _ = res_tx.send(res.map_err(|e: String| e));
                 }
                 ChainCommand::GetFact(id, tx) => {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(

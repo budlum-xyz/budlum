@@ -1438,3 +1438,44 @@ fn testnet_unstake_below_full_floor_deactivates_and_loses_duty_lane() {
         "underbonded validator must not retain the free duty lane"
     );
 }
+
+/// The duty worker builds its transaction from the duty view, and the view
+/// names the consensus fee floor: the lane lifts the pool's own floor, so a
+/// duty transaction that paid nothing was refused by the chain before the
+/// lane was ever asked.
+#[test]
+fn the_duty_worker_pays_the_floor_its_lane_admits() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::pow::PoWEngine;
+    let key = KeyPair::from_seed(&[51u8; 32]).unwrap();
+    let mut chain = Blockchain::new(
+        std::sync::Arc::new(PoWEngine::new(0)),
+        None,
+        DEFAULT_CHAIN_ID,
+        None,
+    );
+    let owner = register_class(&mut chain.state, &key, ValidatorClass::Mobile, 51);
+    chain
+        .mempool
+        .set_min_fee(chain.state.base_fee.saturating_add(5));
+    let view = chain.bud_duty_view(&owner);
+    assert!(view.duty_signer);
+    assert_eq!(view.fee, chain.state.base_fee);
+
+    let duty = Box::new(BudTx::CustodyAck { object: [9u8; 32] });
+    let mut unpaid = view.transaction(owner, duty.clone(), view.nonce);
+    unpaid.fee = 0;
+    unpaid.max_fee = 0;
+    unpaid.hash = unpaid.calculate_hash();
+    unpaid.sign(&key);
+    let refusal = chain.add_transaction(unpaid).unwrap_err();
+    assert!(refusal.contains("Fee too low"), "{refusal}");
+
+    let mut tx = view.transaction(owner, duty, view.nonce);
+    tx.hash = tx.calculate_hash();
+    tx.sign(&key);
+    chain
+        .add_transaction(tx)
+        .expect("a duty transaction at the floor enters the lane");
+    assert_eq!(chain.mempool.len(), 1);
+}

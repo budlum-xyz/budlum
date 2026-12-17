@@ -13,7 +13,6 @@
 //! the filter's history.
 //!
 //! The hashing is integers only, so two architectures agree bit for bit.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use std::collections::btree_map::{BTreeMap, IntoIter};
 
@@ -37,7 +36,7 @@ const DEFAULT_EXPECTED: u64 = 1024;
 
 /// A Bloom filter over content digests, sized for an expected key count.
 #[derive(Debug, Clone)]
-pub struct BloomFilter {
+struct BloomFilter {
     words: Vec<u64>,
     bits: u64,
     hashes: u32,
@@ -81,7 +80,7 @@ impl Default for BloomFilter {
 impl BloomFilter {
     /// A filter sized for `expected` keys.
     #[must_use]
-    pub fn with_expected(expected: u64) -> Self {
+    fn with_expected(expected: u64) -> Self {
         let expected = expected.max(1);
         let bits = expected.saturating_mul(BITS_PER_KEY).max(MIN_BITS);
         let words = bits.div_ceil(64) as usize;
@@ -124,7 +123,7 @@ impl BloomFilter {
     /// Whether `digest` may have been inserted. "No" is definitive: the
     /// filter has no false negatives. "Yes" is a hint and never a match.
     #[must_use]
-    pub fn maybe_contains(&self, digest: &[u8; 32]) -> bool {
+    fn maybe_contains(&self, digest: &[u8; 32]) -> bool {
         let [h1, h2] = two_hashes(digest);
         (0..self.hashes).all(|i| {
             let bit = h1.wrapping_add(u64::from(i).wrapping_mul(h2)) % self.bits;
@@ -140,12 +139,12 @@ impl BloomFilter {
 /// bound keeps the reader's verification loop constant-size and the root
 /// fold bounded; the quality rule in the registry decides who stays when
 /// the row is full.
-pub const MAX_PUBLIC_CANDIDATES: usize = 3;
+const MAX_PUBLIC_CANDIDATES: usize = 3;
 
 /// The public dedup index: content digest to the candidate objects claiming
 /// it, with the filter in front.
 ///
-/// A row holds up to [`MAX_PUBLIC_CANDIDATES`] object keys in canonical
+/// A row holds up to `MAX_PUBLIC_CANDIDATES` object keys in canonical
 /// (byte) order. The index itself never judges which candidate truly holds
 /// the bytes - consensus cannot see bytes - so a reader verifies candidates
 /// in order and takes the one whose commitment opens. First-writer-wins is

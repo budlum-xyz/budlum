@@ -3,9 +3,10 @@
 # The process listens on plain HTTP. A terminator puts TLS in front, so this
 # file holds no key material and the binary never needs one.
 #
-# An empty `rpc` list, a missing `content_dir` or a missing blocklist file all
-# stop the process at startup. A gateway that cannot check a proof, cannot read
-# a byte or cannot read its own block list should not answer at all.
+# An empty `rpc` list, no content source (or both of them) or a missing
+# blocklist file all stop the process at startup. A gateway that cannot check
+# a proof, cannot read a byte or cannot read its own block list should not
+# answer at all.
 
 # The suffix the gateway answers for. `ayaz.budlum.xyz` is `ayaz.bud`;
 # `shop.ayaz.budlum.xyz` is the `shop` subdomain of `ayaz.bud`.
@@ -42,10 +43,16 @@ trusted_proxies = ["127.0.0.1"]
 # A block list affects this gateway only. It never writes a chain record.
 # blocklist_file = "/etc/budlum-gateway/blocklist.txt"
 
-# The B.U.D. content source is not wired yet. Until it is, the process
-# serves a local directory of published objects and refuses to start without
-# one, so an operator cannot mistake a gateway that answers 502 for a gateway
-# that works.
+# The content source: `[bud]` reads the network, `content_dir` a local
+# directory of published objects for offline rehearsals. Exactly one.
+#
+# In `symbols` mode the gateway collects an object's symbols from its
+# holders, checks each against the record every `rpc` endpoint agreed on and
+# decodes here; the paid decode (`bud_storageGetContent`, paid by the
+# receipt below) is asked only when the holders cannot be read. `paid` asks
+# for the paid decode alone.
+# The `[bud]` table is at the end of this file: TOML puts every key after a
+# table header into that table.
 # content_dir = "/var/lib/budlum-gateway/objects"
 
 # How long a resolved name is cached. A record can move, so this is short.
@@ -67,3 +74,11 @@ fill_per_minute = 30
 # process that follows headers writes it. A file that does not parse leaves
 # its heights unknown.
 # checkpoints_file = "/var/lib/budlum-gateway/checkpoints.toml"
+
+# The payer and the receipt of the gateway's `BudTx::PayFallbackView`; the
+# zeros here pay for nothing, so with them only the symbols path serves.
+[bud]
+mode = "symbols"
+payer = "0000000000000000000000000000000000000000000000000000000000000000"
+receipt_id = "0000000000000000000000000000000000000000000000000000000000000000"
+fee_paid_atoms = 1000

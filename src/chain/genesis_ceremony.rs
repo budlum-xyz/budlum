@@ -33,6 +33,11 @@ pub struct OperatorRecord {
     /// A display name. Not part of the genesis.
     #[serde(default)]
     pub moniker: String,
+    /// The libp2p Ed25519 public key of the validator's node. Genesis seats
+    /// the validator in the directory under it, so custody pushes and
+    /// repairs can reach the node that holds its shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_key: Option<[u8; 32]>,
 }
 
 /// One work-lane member's public contribution to the ceremony.
@@ -121,7 +126,8 @@ pub fn supply_audit(genesis: &GenesisConfig) -> Result<SupplyAudit, String> {
     let network = Network::from_chain_id(genesis.chain_id)
         .ok_or_else(|| format!("unknown chain id {}", genesis.chain_id))?;
     let params = genesis.bud_tokenomics.as_ref();
-    let categories = u128::from(params.map_or(0, |p| p.total()));
+    let categories =
+        u128::from(params.map_or(0, super::super::tokenomics::TokenomicsParams::total));
     let extra_allocations: u128 = genesis
         .allocations
         .iter()
@@ -209,6 +215,7 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
         .map(|record| crate::chain::genesis::GenesisConsensusKeys {
             validator: record.validator,
             registration: record.registration,
+            peer_key: record.peer_key,
         })
         .collect();
     genesis.tokenomics_addresses = Some(inputs.tokenomics_addresses);
@@ -319,6 +326,7 @@ mod tests {
                 .consensus_key_registration(TESTNET)
                 .expect("a full key set registers"),
             moniker: String::new(),
+            peer_key: None,
         }
     }
 
@@ -415,6 +423,43 @@ mod tests {
     }
 
     #[test]
+    fn a_testnet_genesis_without_a_bud_set_is_refused() {
+        let mut genesis = assemble(Network::Testnet, inputs(operators(8))).expect("assembles");
+        assert_eq!(
+            genesis.bud.map(|b| b.epoch_secs),
+            Some(crate::bud::params::TESTNET_EPOCH_SECS),
+            "the assembled file carries the storage set on the testnet epoch"
+        );
+        genesis.bud = None;
+        let refused = genesis
+            .validate_consensus_ceremony(Network::Testnet)
+            .expect_err("a public genesis without a storage set is refused");
+        assert!(refused.contains("`bud`"), "{refused}");
+    }
+
+    #[test]
+    fn the_shipped_genesis_files_carry_the_storage_set() {
+        for path in [
+            "config/testnet-genesis.json",
+            "config/mainnet-genesis.json",
+            "config/devnet-genesis.json",
+            "config/ceremony-rehearsal-genesis.json",
+        ] {
+            let text = std::fs::read_to_string(path).expect("the file is shipped");
+            let genesis: GenesisConfig = serde_json::from_str(&text).expect("the file parses");
+            let bud = genesis
+                .bud
+                .expect("every shipped genesis names its storage set");
+            assert_eq!(
+                bud,
+                genesis.bud_params(),
+                "{path}: the set is on the chain's own epoch"
+            );
+            bud.validate().expect("the shipped set validates");
+        }
+    }
+
+    #[test]
     fn the_hash_does_not_depend_on_the_order_of_the_records() {
         let records = operators(8);
         let mut reversed = records.clone();
@@ -422,6 +467,38 @@ mod tests {
         let a = assemble(Network::Testnet, inputs(records)).expect("assembles");
         let b = assemble(Network::Testnet, inputs(reversed)).expect("assembles");
         assert_eq!(genesis_hash(&a), genesis_hash(&b));
+    }
+
+    #[test]
+    fn a_ceremony_peer_key_seats_the_validator_where_custody_finds_its_node() {
+        let mut records = operators(8);
+        records[0].peer_key = Some([0x42; 32]);
+        let genesis = assemble(Network::Testnet, inputs(records.clone())).expect("assembles");
+        let state = genesis.build_state();
+        let seated = state
+            .validator_directory
+            .get(&records[0].validator)
+            .expect("a validator that named its node is in the directory");
+        assert_eq!(seated.peer_id, [0x42; 32]);
+        assert_eq!(seated.class, crate::validators::ValidatorClass::Full);
+        assert_eq!(
+            seated.stake, 0,
+            "a Full validator's stake is in the consensus set"
+        );
+        assert_eq!(seated.bls_key, records[0].registration.bls_public_key);
+        assert!(
+            state
+                .validator_directory
+                .get(&records[1].validator)
+                .is_none(),
+            "a validator that named no node is not seated"
+        );
+        // The same node named for two validators is refused.
+        let mut twice = operators(8);
+        twice[0].peer_key = Some([0x42; 32]);
+        twice[1].peer_key = Some([0x42; 32]);
+        let err = assemble(Network::Testnet, inputs(twice)).unwrap_err();
+        assert!(err.contains("peer key"), "{err}");
     }
 
     #[test]
@@ -441,6 +518,7 @@ mod tests {
             // The proof of possession is bound to the devnet chain id.
             registration: keys.consensus_key_registration(45262).expect("registers"),
             moniker: String::new(),
+            peer_key: None,
         });
         assert!(assemble(Network::Testnet, inputs(records)).is_err());
     }

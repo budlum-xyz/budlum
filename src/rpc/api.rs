@@ -759,6 +759,96 @@ pub trait BudlumApi {
     #[method(name = "bud_adminSentryStatus")]
     async fn admin_sentry_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Operator-only: open a party session of this validator with the
+    /// validators `with` (hex addresses); `kind` is `message` (default) or
+    /// `call`. The other parties take the session and its secret as soon as
+    /// they answer.
+    #[method(name = "bud_partyOpen")]
+    async fn party_open(
+        &self,
+        with: Vec<String>,
+        kind: Option<String>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: send `content_hex` in a party session, cut into
+    /// sealed live links. With `more` true the message goes on in the next
+    /// send.
+    #[method(name = "bud_partySend")]
+    async fn party_send(
+        &self,
+        session: String,
+        content_hex: String,
+        more: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the next message of a party session this node has not
+    /// read, opened, or null.
+    #[method(name = "bud_partyNext")]
+    async fn party_next(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: where a party session stands: every party's head, what
+    /// is still to be delivered and what was refused.
+    #[method(name = "bud_partyStatus")]
+    async fn party_status(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: close a party session with every other party, comparing
+    /// heads.
+    #[method(name = "bud_partyClose")]
+    async fn party_close(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: every party session this node keeps.
+    #[method(name = "bud_partyList")]
+    async fn party_list(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: remove this node's copy of a party session; the other
+    /// parties keep theirs.
+    #[method(name = "bud_partyDelete")]
+    async fn party_delete(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: every message of a party session, opened, for the
+    /// user to keep; with `sealed` true, the session's archive instead,
+    /// every link byte for byte, as hex.
+    #[method(name = "bud_partyExport")]
+    async fn party_export(
+        &self,
+        session: String,
+        sealed: Option<bool>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: fetch back from the other parties every link of a party
+    /// session this node lost.
+    #[method(name = "bud_partyRefill")]
+    async fn party_refill(&self, session: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: check a party archive read back from the network
+    /// (`archive_hex`): it names the session, its links make the heads this
+    /// node keeps, and every link opens under the session's keys.
+    #[method(name = "bud_partyCheckArchive")]
+    async fn party_check_archive(
+        &self,
+        session: String,
+        archive_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: push one call segment (`segment_hex`) as the next link
+    /// of a call session.
+    #[method(name = "bud_partyCallPush")]
+    async fn party_call_push(
+        &self,
+        session: String,
+        segment_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the next call segments this node has not played, up to
+    /// `max` of them, oldest first; when more are waiting than `max`, the
+    /// oldest are coalesced into the first.
+    #[method(name = "bud_partyCallNext")]
+    async fn party_call_next(
+        &self,
+        session: String,
+        max: Option<u32>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     // --- B.U.D. Name Service (BNS) ---
 
     /// Resolve a human-readable name to an address.
@@ -820,6 +910,15 @@ pub trait BudlumApi {
     /// proof that the name is absent.
     #[method(name = "bud_bnsProof")]
     async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// A site's verifiable bundle: the name's state proof at the tip, the
+    /// content its leaf binds (the site manifest object), that object's
+    /// record, the isolation policy the name's `app.policy` record binds and
+    /// the bundle digest. A client checks it against the BNS root of the
+    /// header at `height` it trusts.
+    #[method(name = "bud_bnsGetAppBundle")]
+    async fn bns_get_app_bundle(&self, name: String)
+        -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Prepare a signed `BnsSetAddress` forwarding/target update transaction.
     #[method(name = "bud_bnsPrepareSetAddress")]
@@ -1433,7 +1532,8 @@ pub trait BudlumApi {
     // actor; the server only forwards. Each takes one JSON object, passed as
     // the single positional parameter, with the fields the service reads.
 
-    /// B.U.D. object record and status by `object` (commitment hex).
+    /// B.U.D. object record and status by `object` (commitment hex); a
+    /// map's `bases`, `parts` and `depth` and a part's `part_of`.
     #[method(name = "bud_storageGetObject")]
     async fn storage_get_object(
         &self,
@@ -1479,9 +1579,14 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The canonical plan for `object_len` bytes over `lifetime_days` (or
-    /// `lifetime_epochs`): layout, fault base, placement epoch and fee; with
-    /// `delta_object_len`, the derivative quote beside it.
+    /// The canonical plan for `object_len` bytes over exactly one of
+    /// `lifetime_epochs`, `lifetime_days` or `lifetime_secs` (rounded up to
+    /// whole epochs): layout, fault base, placement epoch, fee, the chain's
+    /// object ceiling, lifetime floor and epoch length; with
+    /// `delta_object_len`, the derivative quote beside it; with
+    /// `content_len` longer than one object (and `sealed`), the composite:
+    /// its parts, levels of maps and whole fee; with `map_bases` and
+    /// `owner`, a map's storage, base extension and reference share apart.
     #[method(name = "bud_storagePlan")]
     async fn storage_plan(
         &self,
@@ -1568,6 +1673,15 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Party records: `{"record"}` answers that record, `{"address"}` every
+    /// record the address is a party to, each with its parties, heads,
+    /// confirmations, epochs and bound NFTs.
+    #[method(name = "bud_storageGetPartyRecords")]
+    async fn storage_get_party_records(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The grant row of `grant_tag` and its status (`active`, `expired`,
     /// `revoked`) at the live epoch, or null.
     #[method(name = "bud_storageGetGrant")]
@@ -1583,6 +1697,42 @@ pub trait BudlumApi {
     /// others to their holder.
     #[method(name = "bud_storagePutSymbols")]
     async fn storage_put_symbols(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Open a gateway upload session: `{"account", "declared_len"}` with
+    /// `lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an
+    /// object sealed on the client. Answers the session id and the gateway's
+    /// limit: at most `max_upload_bytes`, never a composite (longer content
+    /// is coded on the client). Refused while the delivery queue is full.
+    #[method(name = "bud_storageUploadOpen")]
+    async fn storage_upload_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Append `{"session_id", "chunk_hex"}` to an open upload session.
+    #[method(name = "bud_storageUploadAppend")]
+    async fn storage_upload_append(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Finish `{"session_id"}`: the object is coded and its record answered
+    /// for the owner to sign in a `RegisterObject` naming this gateway. Its
+    /// shares are queued (`delivery: pending`) and pushed to their holders
+    /// once the registration is on chain and the placement drawn.
+    #[method(name = "bud_storageUploadFinish")]
+    async fn storage_upload_finish(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Where a gateway upload's delivery stands: `{"object"}` answers its
+    /// stage and the shares and symbols delivered.
+    #[method(name = "bud_storageUploadStatus")]
+    async fn storage_upload_status(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
