@@ -88,3 +88,23 @@ fn app_binding_is_closed_on_testnet() {
         Network::Mainnet.chain_id().value()
     ));
 }
+
+#[test]
+fn optical_camera_is_closed_on_testnet() {
+    use crate::bud::qr::layout::{render_png, OpticalLayout, RasterKind};
+    use crate::bud::qr::optical::detect_plane_frames;
+    // The camera path reads one symbol a plane through the detector and
+    // nothing tiled; no rate is claimed until cameras are measured.
+    let tiled = OpticalLayout {
+        planes: 1,
+        tiles_x: 2,
+        tiles_y: 1,
+        module_px: 1,
+        qr_version: 5,
+    };
+    let png = render_png(&tiled, RasterKind::Dense, &[b"camera".to_vec()]).unwrap();
+    assert!(detect_plane_frames(&png, 1).is_err());
+    let doc = include_str!("../../docs/BUD.md");
+    assert!(doc.contains("The camera path is closed until measured."));
+    assert!(doc.contains("No rate is claimed for a layout no camera has read."));
+}

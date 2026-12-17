@@ -49,11 +49,17 @@ FAKE_BUD = textwrap.dedent(
     paths = sorted(operators.glob("*.json"))
     records = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
     Path(os.environ["BUD_TEST_CALLS"]).write_text(
-        json.dumps({"args": args, "staged_names": [path.name for path in paths]}),
+        json.dumps(
+            {
+                "args": args,
+                "staged_names": [path.name for path in paths],
+                "staged_records": records,
+            }
+        ),
         encoding="utf-8",
     )
     for record in records:
-        if set(record) != {"validator", "registration"}:
+        if set(record) - {"peer_key"} != {"validator", "registration"}:
             raise SystemExit("staged record contains non-public metadata")
 
     genesis = {
@@ -230,6 +236,36 @@ class GenesisRehearsalTests(unittest.TestCase):
         digest = (self.output / "rehearsal-genesis.sha256").read_text(encoding="utf-8").split()
         self.assertEqual(digest[0], hashlib.sha256(genesis_path.read_bytes()).hexdigest())
         self.assertEqual(digest[1], "rehearsal-genesis.json")
+
+    def test_a_node_peer_key_reaches_the_staged_record(self):
+        records = [public_record(index) for index in range(8)]
+        records[0]["peer_key"] = [0x42] * 32
+        result = self.run_ceremony(
+            [(f"operator-{index}.json", record) for index, record in enumerate(records)]
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call = json.loads(self.call_log.read_text(encoding="utf-8"))
+        staged = [
+            record for record in call["staged_records"] if record.get("peer_key") is not None
+        ]
+        self.assertEqual([record["peer_key"] for record in staged], [[0x42] * 32])
+
+    def test_a_shared_or_zero_peer_key_is_refused(self):
+        for bad in ("shared", "zero"):
+            with self.subTest(bad=bad):
+                records = [public_record(index) for index in range(8)]
+                if bad == "shared":
+                    records[0]["peer_key"] = [0x42] * 32
+                    records[1]["peer_key"] = [0x42] * 32
+                else:
+                    records[0]["peer_key"] = [0] * 32
+                for path in self.records.glob("*.json"):
+                    path.unlink()
+                result = self.run_ceremony(
+                    [(f"operator-{index}.json", record) for index, record in enumerate(records)]
+                )
+                self.assert_refused_before_assembly(result)
+                self.assertIn("peer_key", result.stderr)
 
     def test_assembler_refusal_does_not_publish_partial_files(self):
         result = self.run_ceremony(

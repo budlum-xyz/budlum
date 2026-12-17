@@ -67,9 +67,9 @@ message Symbol {
   bytes data = 3;
 }
 
-// What the chain records for one object. It is the object's
-// identity and its placement, never its bytes: no field here is variable with
-// the content's length except the roots, one per segment.
+// What the chain records for one object (`ObjectRecord` in
+// `src/bud/pipeline.rs`). It is the object's identity and its placement, never
+// its bytes: no field here grows with the content's length.
 message ObjectRecord {
   // SHA-256 and length for public content, keyed HMAC-SHA-256 and length for
   // sealed content.
@@ -84,8 +84,36 @@ message ObjectRecord {
   uint32 codec = 5;
   // Symbols per segment the placement holds, at least `k + 2`.
   uint32 symbols_per_segment = 6;
-  // The symbol root of every segment, in segment order.
-  repeated bytes symbol_roots = 7;
+  // Deprecated: per-segment roots were replaced by segments_root. Keep this
+  // field on the wire for backward compatibility with existing clients.
+  repeated bytes symbol_roots = 7 [deprecated = true];
+  // The Merkle root over every segment's symbol root. Holders receive their
+  // segment's root with their share and prove it against this one.
+  bytes segments_root = 8;
+  // The object's reference fields: the base it is a delta against, its
+  // sketch, its `no_base` flag and the bases a reference map copies from.
+  Reference reference = 9;
+}
+
+// The reference fields of an object record (`ReferenceFields` in
+// `src/bud/reference/mod.rs`).
+message Reference {
+  // The commitment of the base the object is a delta against; empty for none.
+  bytes base = 1;
+  // The content's sketch, public content only; empty for none.
+  bytes sketch = 2;
+  // The uploader keeps the content from serving as a base.
+  bool no_base = 3;
+  // The bases of a reference map (codec 28); absent for any other object.
+  MapRef map = 4;
+}
+
+// The bases of a reference map, as its record binds them.
+message MapRef {
+  // The root binding the map's base list, in order.
+  bytes bases_root = 1;
+  // How many bases the map names.
+  uint32 base_count = 2;
 }
 
 // A custody holder's share of one segment: the different ESIs it holds and the

@@ -478,9 +478,11 @@ pub enum CatalogOp {
     },
 }
 
-/// This type is exposed for callers of the `Catalog` methods, which return it.
 ///
 /// Why a catalog does not open or does not take an operation.
+///
+/// Convenience: the error of `Catalog`'s decode and open, which
+/// `src/bin/support/storage_cli.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     /// The sealed catalog object did not open.
@@ -517,7 +519,7 @@ pub struct CatalogView {
 impl Catalog {
     /// An empty catalog.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             version: CATALOG_VERSION,
             logs: BTreeMap::new(),

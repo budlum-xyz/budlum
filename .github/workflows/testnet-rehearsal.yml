@@ -3,7 +3,9 @@ name: Testnet Rehearsal
 # The full local testnet rehearsal on chain 45261:
 # - `testnet-native-e2e` (`budlum-tools testnet-rehearsal --local`) boots the
 #   PoS validator ring, RPC listener, faucet, explorer indexer, and CLI module
-#   scenarios natively on Ubuntu.
+#   scenarios natively on Ubuntu, then the B.U.D. storage steps (upload and
+#   custody, read and grant, audit, loss and repair, deletion, handover, and
+#   a site published twice and read through the name gateway).
 # - `rehearsal` (`budlum-tools testnet-rehearsal --compose`) boots the full
 #   Docker Compose + Prometheus + Grafana stack from ops/testnet-local.yml.
 
@@ -46,7 +48,11 @@ jobs:
     # Build about 10 min, ceremony about 7, the eight debug validators
     # deriving their lane A and LMS trees about 7.5 before the chain can
     # start, then the scenarios (the chaos seat derives its keys again).
-    timeout-minutes: 75
+    # The storage steps wait on epochs of 150 s: a placement is drawn three
+    # epochs after its registration, a stopped holder is lost after ten
+    # minutes and a handover is drawn three epochs after the deletion, and
+    # the repaired seat derives its keys again; about 60 min more.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +77,7 @@ jobs:
           CARGO_PROFILE_DEV_OPT_LEVEL: "1"
         run: |
           set -euo pipefail
-          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer
+          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Rehearsal tool canary
         run: ./xtask/tools/target/release/budlum-tools --self-test
@@ -86,6 +92,13 @@ jobs:
         with:
           name: testnet-native-rehearsal-report
           path: target/testnet-native-rehearsal.md
+          if-no-files-found: warn
+      - name: Keep the node logs of a failed rehearsal
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-native-rehearsal-logs
+          path: target/testnet-rehearsal-logs/
           if-no-files-found: warn
 
   rehearsal:

@@ -4,7 +4,6 @@
 //! byte budget (memory the path may allocate) and a step budget (work the path
 //! may do). A path charges the meter before it allocates or loops, so an
 //! untrusted length can never make it allocate first and check later.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 /// A spent budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,13 +88,15 @@ impl Meter {
 
     /// Bytes left.
     #[must_use]
-    pub const fn bytes_left(&self) -> u64 {
+    #[cfg(test)]
+    const fn bytes_left(&self) -> u64 {
         self.bytes_left
     }
 
     /// Steps left.
     #[must_use]
-    pub const fn steps_left(&self) -> u64 {
+    #[cfg(test)]
+    const fn steps_left(&self) -> u64 {
         self.steps_left
     }
 }

@@ -39,7 +39,7 @@ const ALLOWED_MIME_TYPES: &[&str] = &[
 ///
 /// Bounds parsing and in-memory manifest caching so a hostile site owner
 /// cannot publish a manifest with unbounded route entries.
-const MAX_MANIFEST_ROUTES: usize = 4096;
+pub const MAX_MANIFEST_ROUTES: usize = 4096;
 
 /// One file of a site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +80,7 @@ pub enum RouteError {
 }
 
 /// Maximum raw JSON byte length accepted for a serialized [`SiteManifest`].
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Reject percent-encoded dot, separator, or NUL sequences (`%2e`, `%2f`,
 /// `%5c`, `%00`, case-insensitive) so a proxy/client mismatch cannot sneak a

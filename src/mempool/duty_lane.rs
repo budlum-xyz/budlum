@@ -1,9 +1,10 @@
 //! The mobile duty lane: the free, rate limited pool lane for validator duty
 //! batches.
 //!
-//! A Mobile validator's duty transactions, the batch of `CustodyAck`, `CustodyProofBatch` and the
-//! presence aggregate, are free, are limited to one batch per validator per
-//! window, and may fill at most 20 percent of a block's bytes (TESTNET-DEFAULT).
+//! A validator's duty transactions, the batch of `CustodyAck`,
+//! `CustodyAckBatch`, `CustodyProofBatch` and the presence aggregate, are
+//! free, are limited to one batch per validator per window, and may fill at
+//! most 20 percent of a block's bytes (TESTNET-DEFAULT).
 //! The lane sits beside the envelope lanes of the pool.
 //!
 //! # Why the rule counts batches and not items
@@ -142,8 +143,8 @@ pub fn window_at(now_ms: u128) -> u64 {
 /// Whether a transaction is a duty transaction, that is, a member of a
 /// validator's duty batch.
 ///
-/// The batch carries the two items that already have a transaction envelope:
-/// a custody acknowledgement and a custody proof batch. Anything else,
+/// The batch carries the items that have a transaction envelope: a custody
+/// acknowledgement, a batch of them and a custody proof batch. Anything else,
 /// including the legacy `Storage` transaction and every envelope that is not a
 /// `BudTx`, is an ordinary transaction and pays the fee floor.
 #[must_use]
@@ -153,7 +154,7 @@ pub fn is_duty(tx: &Transaction) -> bool {
     };
     matches!(
         payload.as_ref(),
-        BudTx::CustodyAck { .. } | BudTx::CustodyProofBatch { .. }
+        BudTx::CustodyAck { .. } | BudTx::CustodyAckBatch { .. } | BudTx::CustodyProofBatch { .. }
     )
 }
 

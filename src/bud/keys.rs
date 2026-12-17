@@ -1,7 +1,7 @@
 //! Per-object key derivation, client-side same-owner sealed deduplication, and
 //! HPKE X-Wing (`0x647a`) key packages for B.U.D. view grants.
 //!
-//! exposed for wallet SDK key derivation and X-Wing grant capsule sealing.
+//! `src/bud/grants.rs` seals and opens grant key packages through it.
 //!
 //! Key rules:
 //! * Content keys are derived deterministically per object from the wallet seed
@@ -14,32 +14,46 @@
 //!   HPKE X-Wing (`0x647a`, ML-KEM-768 + X25519, HKDF-SHA256, ChaCha20-Poly1305)
 //!   public key, bound via AAD to the unlinkable `grant_tag`.
 
+#[cfg(test)]
 use super::bof1::Object;
-use super::content_id::{ContentId, ContentKey};
+#[cfg(test)]
+use super::content_id::ContentId;
+use super::content_id::ContentKey;
+#[cfg(test)]
 use super::meter::Meter;
 use super::registry::ObjectKey;
-use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
+#[cfg(test)]
+use super::seal::seal_object;
+use super::seal::SealBudError;
+#[cfg(test)]
+use super::seal::{open_sealed_object, SEAL_SALT_LEN};
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::hpke::{HpkeEnvelope, HpkeError, HpkeKeyPair};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
 /// Tag deriving per-object 32-byte `ContentKey`s from a wallet seed.
-pub const OBJ_KEY_TAG: &[u8] = b"BDLM_BUD_OBJ_KEY_V1";
+#[cfg(test)]
+const OBJ_KEY_TAG: &[u8] = b"BDLM_BUD_OBJ_KEY_V1";
 
 /// Tag deriving the client-side same-owner sealed deduplication key.
-pub const OWNER_DEDUP_TAG: &[u8] = b"BDLM_BUD_OWNER_DEDUP_V1";
+#[cfg(test)]
+const OWNER_DEDUP_TAG: &[u8] = b"BDLM_BUD_OWNER_DEDUP_V1";
 
 /// Tag deriving the revocation secret of the grant `(nft_id, grant_nonce)`.
-pub const GRANT_REVOKE_SECRET_TAG: &[u8] = b"BDLM_BUD_GRANT_REVOKE_SECRET_V1";
+const GRANT_REVOKE_SECRET_TAG: &[u8] = b"BDLM_BUD_GRANT_REVOKE_SECRET_V1";
 
 /// HPKE `info` label binding B.U.D. key packages.
-pub const KEYPKG_INFO_TAG: &[u8] = b"BDLM_BUD_KEYPKG_INFO_V1";
+const KEYPKG_INFO_TAG: &[u8] = b"BDLM_BUD_KEYPKG_INFO_V1";
 
 /// Plaintext length inside a B.U.D. HPKE key package (`32`-byte object commitment + `32`-byte `ContentKey`).
 pub const KEYPKG_PLAINTEXT_LEN: usize = 64;
 
 /// Errors sealing or opening key packages and the client dedup backup.
+///
+/// Convenience: the error of `seal_key_package` and `open_key_package`, which
+/// `src/bud/grants.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyPkgBudError {
     /// HPKE X-Wing envelope error.
@@ -66,18 +80,13 @@ impl From<SealBudError> for KeyPkgBudError {
 
 /// Derive a deterministic per-object [`ContentKey`] from `wallet_seed` and `object_index`.
 #[must_use]
+#[cfg(test)]
 pub fn derive_object_content_key(wallet_seed: &[u8; 32], object_index: u64) -> ContentKey {
     ContentKey(hash_fields_bytes(&[
         OBJ_KEY_TAG,
         wallet_seed,
         &object_index.to_le_bytes(),
     ]))
-}
-
-/// Convenience: wrap 32 fresh random bytes as a [`ContentKey`].
-#[must_use]
-pub const fn content_key_from_random(random_bytes: [u8; 32]) -> ContentKey {
-    ContentKey(random_bytes)
 }
 
 /// Derive the secret whose reveal revokes the grant `(nft_id, grant_nonce)`.
@@ -153,21 +162,25 @@ pub fn open_key_package(
 /// Client-local same-owner sealed deduplication index.
 /// Never published on chain in plaintext.
 #[derive(Clone, Default)]
-pub struct ClientSealedDedupIndex {
+#[cfg(test)]
+struct ClientSealedDedupIndex {
     dedup_key: [u8; 32],
     entries: BTreeMap<[u8; 32], ObjectKey>,
 }
 
+#[cfg(test)]
 impl Drop for ClientSealedDedupIndex {
     fn drop(&mut self) {
         self.dedup_key.zeroize();
     }
 }
 
+#[cfg(test)]
 impl ClientSealedDedupIndex {
     /// Derive the owner's private deduplication index from `wallet_seed`.
     #[must_use]
-    pub fn from_wallet_seed(wallet_seed: &[u8; 32]) -> Self {
+    #[cfg(test)]
+    fn from_wallet_seed(wallet_seed: &[u8; 32]) -> Self {
         Self {
             dedup_key: hash_fields_bytes(&[OWNER_DEDUP_TAG, wallet_seed]),
             entries: BTreeMap::new(),
@@ -176,29 +189,33 @@ impl ClientSealedDedupIndex {
 
     /// Compute the keyed HMAC-SHA-256 content tag locally on the client.
     #[must_use]
-    pub fn content_tag(&self, content: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    fn content_tag(&self, content: &[u8]) -> [u8; 32] {
         let key = ContentKey(self.dedup_key);
         ContentId::sealed(&key, content).digest
     }
 
     /// Look up whether the owner already holds a live sealed object for `content`.
     #[must_use]
+    #[cfg(test)]
     pub fn lookup(&self, content: &[u8]) -> Option<ObjectKey> {
         self.entries.get(&self.content_tag(content)).copied()
     }
 
     /// Record a newly uploaded sealed object in the owner's local index.
+    #[cfg(test)]
     pub fn record(&mut self, content: &[u8], object: ObjectKey) {
         self.entries.insert(self.content_tag(content), object);
     }
 
-    /// Convenience: export an encrypted BOF-1 sealed backup object of this client index
+    /// Export an encrypted BOF-1 sealed backup object of this client index
     /// using a fresh 24-byte salt drawn from the OS CSPRNG.
     ///
     /// # Errors
     ///
     /// Returns [`KeyPkgBudError`] if sealing fails.
-    pub fn export_sealed_backup(&self) -> Result<Object, KeyPkgBudError> {
+    #[cfg(test)]
+    fn export_sealed_backup(&self) -> Result<Object, KeyPkgBudError> {
         let mut raw = Vec::with_capacity(self.entries.len().saturating_mul(64).saturating_add(8));
         raw.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
         for (tag, obj) in &self.entries {
@@ -213,12 +230,13 @@ impl ClientSealedDedupIndex {
         Ok(sealed?)
     }
 
-    /// Convenience: restore entries from an encrypted BOF-1 sealed backup object.
+    /// Restore entries from an encrypted BOF-1 sealed backup object.
     ///
     /// # Errors
     ///
     /// Returns [`KeyPkgBudError`] if decryption fails or the backup payload is malformed.
-    pub fn import_sealed_backup(
+    #[cfg(test)]
+    fn import_sealed_backup(
         wallet_seed: &[u8; 32],
         backup_object: &Object,
         meter: &mut Meter,

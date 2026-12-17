@@ -132,10 +132,18 @@
     reverse-resolved `author_bud_name` handles to SocialFi RPC posts and feeds.
   - **B12 (complete `bud bns` CLI and static site publishing):**
     completes `bud bns` with `resolve [--verify-proof]`, `info`, `offers`,
-    `get-offer`, and `publish-site` (packaging single files or static site
-    directories into B.U.D. via `BudTx::RegisterObject` +
-    `BnsSetContent` + `BnsSetRecords`), and upgrades `bud tx send --to` to
-    verify `.bud` recipient Merkle proofs client-side.
+    `get-offer`, `publish-site`, `renew-site` and `site-status`, and
+    upgrades `bud tx send --to` to verify `.bud` recipient Merkle proofs
+    client-side. `publish-site` uploads every file of a site as its own
+    public object on the streaming upload path of `bud storage put
+    --public`, builds a `SiteManifest` (route to `ContentRef` and type)
+    that is a public object too, and points the name at the manifest with
+    `BnsSetContent` only after every object is registered and every holder
+    of every segment has its share. A file already live under the wallet
+    with confirmed custody is not uploaded again; every object of the site
+    is brought to the same end; `--prune` deletes what the previous
+    manifest named and the new one does not. A file longer than one object
+    is refused: the gateway serves a route from one object.
 
   - **B12b (governance price door):** `ProposalType::BnsSetBaseCost` and
     `GovernanceAction::BnsSetBaseCost` replace `BnsRegistry::base_cost` and
@@ -169,8 +177,8 @@
     with `bns_content_unknown` unless the reference names an object the
     B.U.D. registry holds under the same content id. Sealed content
     needs an NFT, and an NFT the reference names has to be bound to that
-    object. Share confirmation is not required: `bud bns publish-site`
-    registers and names a site in one block.
+    object. Share confirmation is not required by the chain; `bud bns
+    publish-site` waits for every share before it moves the name.
   - **Storage root existence at the consensus door:** `BnsSetStorage` is
     refused with `bns_storage_unknown` unless the root equals the finalized
     root the chain holds for the named domain (`AccountState::external_roots`,
@@ -218,8 +226,10 @@
     against that epoch, never against the epoch a node answer carries. A
     height with no checkpoint is unknown and answers 502. The binary does
     not follow headers itself: another process has to keep the file
-    current. Its content source is a local directory and its content cache
-    is in memory. Cache misses have their own per-client limit
+    current. Its content source is the network (`[bud]`, by default
+    decoding each object from its holders' symbols, with the paid decode
+    as the fallback) or a local directory for rehearsals; its content
+    cache is in memory and under `cache_dir`. Cache misses have their own per-client limit
     (`fill_per_minute`), and the process logs its counters once a minute. `serve`
     and `tls` live in the binary, not in `src/web_gateway/`.
 
@@ -300,6 +310,20 @@ record and for a proven absence, the subdomain that never falls back to its
 parent, and the rule that one prover alone is not agreement. None of them can be
 deleted without failing the relay. The `bns-gate` CI job runs the gate against
 the `web_gateway` test log and runs the tests of the `budlum-gateway` binary.
+
+### App bundles
+
+`bud_bnsGetAppBundle` answers the name's state proof, the manifest object
+it binds, that object's record and the isolation policy the name binds in
+its `app.policy` record (the site default when it sets none), with the
+bundle's digest. `AppBundle::verify` checks the proof against a root the
+caller trusts, the leaf's owner and content against the bundle, the record
+against the content, the policy against the record, and the window. The
+gateway names the digest of a bundle that verified against its own
+checkpoints in `x-bud-app-bundle`; `budlum-wallet-core`'s
+`verify_app_bundle` recomputes the digest in the browser from the name's
+proof, and the extension's resolver compares the two. The node and the
+wallet pin the same digest vector.
 
 ## Current behaviour (locked by tests)
 

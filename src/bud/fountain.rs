@@ -27,16 +27,17 @@
 //! object past 4 GiB was silently cut. Here symbol identity is the
 //! 24-bit ESI with no degree counter, so independence does not saturate, and
 //! every length and offset is `u64`, so the only object ceiling is the genesis
-//! parameter `BudLimits::max_content_bytes`.
-//! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
+//! parameter `BudLimits::max_object_bytes`.
 
 use super::limits::Profile;
 use super::meter::{Meter, MeterError};
+#[cfg(test)]
 use super::segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 use raptorq::{
     extended_source_block_symbols, EncodingPacket, ObjectTransmissionInformation, PayloadId,
     SourceBlockDecoder, SourceBlockEncoder,
 };
+#[cfg(test)]
 use std::io::Read;
 
 pub mod verify;
@@ -103,7 +104,7 @@ pub enum FountainError {
     /// The object length does not fit this platform.
     TooLarge,
     /// The object is larger than the genesis limit.
-    ContentTooLarge { len: u64, max: u64 },
+    ObjectTooLarge { len: u64, max: u64 },
 }
 
 impl From<MeterError> for FountainError {
@@ -176,6 +177,7 @@ impl SegmentEncoder {
     /// The inclusive largest ESI this encoder can produce after accounting
     /// for RFC 6330 source-block padding.
     #[must_use]
+    #[cfg(test)]
     pub fn max_esi(&self) -> u32 {
         max_esi(self.k)
     }
@@ -353,16 +355,14 @@ impl SegmentDecoder {
 ///
 /// # Errors
 ///
-/// [`FountainError::ContentTooLarge`] when `object_len` is above
-/// `max_content_bytes`.
-pub const fn check_object_ceiling(
-    object_len: u64,
-    max_content_bytes: u64,
-) -> Result<(), FountainError> {
-    if object_len > max_content_bytes {
-        return Err(FountainError::ContentTooLarge {
+/// [`FountainError::ObjectTooLarge`] when `object_len` is above
+/// `max_object_bytes`.
+#[cfg(test)]
+const fn check_object_ceiling(object_len: u64, max_object_bytes: u64) -> Result<(), FountainError> {
+    if object_len > max_object_bytes {
+        return Err(FountainError::ObjectTooLarge {
             len: object_len,
-            max: max_content_bytes,
+            max: max_object_bytes,
         });
     }
     Ok(())
@@ -377,22 +377,23 @@ pub const fn check_object_ceiling(
 ///
 /// # Errors
 ///
-/// [`FountainError::ContentTooLarge`] when `object_len` is above
-/// `max_content_bytes`, [`FountainError::Io`] when the reader fails or ends
+/// [`FountainError::ObjectTooLarge`] when `object_len` is above
+/// `max_object_bytes`, [`FountainError::Io`] when the reader fails or ends
 /// before `object_len` bytes, a coding error, or the error `sink` returns.
-pub fn encode_stream<R, F>(
+#[cfg(test)]
+fn encode_stream<R, F>(
     mut reader: R,
     object_len: u64,
     profile: &Profile,
     repair_per_segment: u32,
-    max_content_bytes: u64,
+    max_object_bytes: u64,
     mut sink: F,
 ) -> Result<ObjectCommitment, FountainError>
 where
     R: Read,
     F: FnMut(Symbol) -> Result<(), FountainError>,
 {
-    check_object_ceiling(object_len, max_content_bytes)?;
+    check_object_ceiling(object_len, max_object_bytes)?;
     let seg = Segmentation::new(object_len, profile).ok_or(FountainError::InvalidProfile)?;
     let mut digests = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -787,20 +788,20 @@ mod tests {
 
     /// The old ceilings were `u32` bytes, so an object past 4 GiB was
     /// silently cut. The layout, the streamer and the genesis parameter now
-    /// carry `u64`, and the only ceiling is `max_content_bytes`.
+    /// carry `u64`, and the only ceiling is `max_object_bytes`.
     #[test]
     fn bud_sixteen_gib_object() {
         let p = Profile::P0;
         let limits = super::super::limits::BudLimits::TESTNET;
         let four_gib_plus = 4 * super::super::limits::GIB + 1;
         let sixteen_gib = 16 * super::super::limits::GIB;
-        assert_eq!(limits.max_content_bytes, sixteen_gib);
+        assert_eq!(limits.max_object_bytes, sixteen_gib);
         // The genesis parameter is the ceiling, checked before the first read.
-        check_object_ceiling(four_gib_plus, limits.max_content_bytes).unwrap();
-        check_object_ceiling(sixteen_gib, limits.max_content_bytes).unwrap();
+        check_object_ceiling(four_gib_plus, limits.max_object_bytes).unwrap();
+        check_object_ceiling(sixteen_gib, limits.max_object_bytes).unwrap();
         assert_eq!(
-            check_object_ceiling(sixteen_gib + 1, limits.max_content_bytes),
-            Err(FountainError::ContentTooLarge {
+            check_object_ceiling(sixteen_gib + 1, limits.max_object_bytes),
+            Err(FountainError::ObjectTooLarge {
                 len: sixteen_gib + 1,
                 max: sixteen_gib
             })
@@ -829,7 +830,7 @@ mod tests {
         });
         assert_eq!(
             r,
-            Err(FountainError::ContentTooLarge {
+            Err(FountainError::ObjectTooLarge {
                 len: 1 << 20,
                 max: (1 << 20) - 1
             })

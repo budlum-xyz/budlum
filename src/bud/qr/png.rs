@@ -8,19 +8,18 @@
 //! A QR raster is long runs of two colours, so deflate is nearly free on it.
 //! The stored-block writer this replaced made every frame PNG the size of its
 //! raw RGB8 buffer: measured on a 224-byte optical frame that was 203 086
-//! bytes against 2 104 with deflate, a 96.6x difference, and the whole BDLV
-//! video inherits it frame by frame.
+//! bytes against 2 104 with deflate, a 96.6x difference, and every frame of
+//! a container inherits it.
 //!
 //! # What the determinism claim covers
 //!
-//! The PNG bytes go into the BDLV blob that `QrVideo::blob_commitment` and
-//! the video object commitment hash, so they are committed bytes. Deflate
-//! output is fixed for one compressor implementation at one level: the
-//! `flate2` crate with its `rust_backend` (`miniz_oxide`), at the versions
-//! `Cargo.lock` pins. It is not promised across compressor versions; a
-//! dependency bump may change the bytes, and then every blob committed under
-//! the old bytes stops matching. The golden test below pins the exact digest
-//! of one frame so such a bump fails the build instead of the commitments.
+//! The PNG bytes are presentation only: no commitment hashes them, and a
+//! reader takes the frame back from the pixels. Deflate output is fixed for
+//! one compressor implementation at one level: the `flate2` crate with its
+//! `rust_backend` (`miniz_oxide`), at the versions `Cargo.lock` pins. It is
+//! not promised across compressor versions. The golden tests pin the exact
+//! digest of a frame so that a dependency bump which changes the bytes is
+//! seen in review rather than by a reader comparing rasters.
 
 use super::matrix::{QrMatrix, QrMatrixError, MODULE_PX, QUIET_ZONE};
 
@@ -53,11 +52,11 @@ impl From<QrMatrixError> for QrPngError {
     }
 }
 
-/// Upper bound on the PNG side (px) the raster encoder emits and the BDLV decoder accepts.
+/// Upper bound on the PNG side (px) the raster encoder emits and the optical reader accepts.
 ///
 /// A QR matrix is at most 177×177 modules; at [`MODULE_PX`] per module plus quiet
-/// zone the largest honest side is `(177 + 8) * 4 = 740` px, and `qr_video::decode_png_grey`
-/// reuses this ceiling so a hostile IHDR cannot declare an outsized geometry.
+/// zone the largest honest side is `(177 + 8) * 4 = 740` px, and the reader in
+/// `src/bud/qr/optical.rs` reuses this ceiling so a hostile IHDR cannot declare an outsized geometry.
 /// 1024 leaves headroom
 /// while bounding a hostile frame to a few MiB of raw pixels.
 pub const MAX_PNG_SIDE_PX: u32 = 1024;
@@ -105,30 +104,92 @@ pub fn matrix_to_png(matrix: &QrMatrix) -> Result<Vec<u8>, QrPngError> {
 /// # Errors
 ///
 /// Propagates `QrPngError` from the step that failed; its variants name the refused conditions.
+#[cfg(test)]
 pub fn frame_to_qr_png(frame: &[u8]) -> Result<Vec<u8>, QrPngError> {
     let m = QrMatrix::encode(frame)?;
     matrix_to_png(&m)
 }
 
 fn write_png_rgb8(width: u32, height: u32, filtered_raw: &[u8]) -> Result<Vec<u8>, QrPngError> {
+    write_png(
+        &PngShape {
+            width,
+            height,
+            depth: 8,
+            color: 2,
+        },
+        None,
+        None,
+        filtered_raw,
+    )
+}
+
+/// The ancillary private chunk that carries a picture's layout.
+pub const LAYOUT_CHUNK: [u8; 4] = *b"buDl";
+
+/// The geometry of one PNG written here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngShape {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Bits per sample: 1, 4 or 8.
+    pub depth: u8,
+    /// PNG colour type: 0 grey, 2 RGB, 3 palette.
+    pub color: u8,
+}
+
+/// The palette of a three-plane dense picture: entry `i` has red dark when
+/// `i & 1`, green when `i & 2` and blue when `i & 4`.
+#[must_use]
+pub fn plane_palette() -> [u8; 24] {
+    let mut plte = [0u8; 24];
+    for (i, rgb) in (0u8..8).zip(plte.chunks_mut(3)) {
+        for (bit, v) in rgb.iter_mut().enumerate() {
+            *v = if i & (1 << bit) != 0 { 0 } else { 255 };
+        }
+    }
+    plte
+}
+
+/// Write a PNG of `shape` from rows already prefixed with filter 0, with an
+/// optional palette and layout chunk ahead of the pixels.
+///
+/// # Errors
+///
+/// [`QrPngError::Compress`] when deflate fails.
+pub fn write_png(
+    shape: &PngShape,
+    palette: Option<&[u8]>,
+    layout: Option<[u8; 6]>,
+    filtered_raw: &[u8],
+) -> Result<Vec<u8>, QrPngError> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(2); // color RGB
+    ihdr.extend_from_slice(&shape.width.to_be_bytes());
+    ihdr.extend_from_slice(&shape.height.to_be_bytes());
+    ihdr.push(shape.depth);
+    ihdr.push(shape.color);
     ihdr.push(0);
     ihdr.push(0);
     ihdr.push(0);
     write_chunk(&mut out, *b"IHDR", &ihdr);
+    if let Some(layout) = layout {
+        write_chunk(&mut out, LAYOUT_CHUNK, &layout);
+    }
+    if let Some(plte) = palette {
+        write_chunk(&mut out, *b"PLTE", plte);
+    }
     let idat = zlib_deflate(filtered_raw)?;
     write_chunk(&mut out, *b"IDAT", &idat);
     write_chunk(&mut out, *b"IEND", &[]);
     Ok(out)
 }
 
-fn write_chunk(out: &mut Vec<u8>, ty: [u8; 4], data: &[u8]) {
+/// Write one PNG chunk: length, type, body and the chunk CRC.
+pub fn write_chunk(out: &mut Vec<u8>, ty: [u8; 4], data: &[u8]) {
     let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&data_len.to_be_bytes());
     out.extend_from_slice(&ty);
@@ -141,6 +202,10 @@ fn write_chunk(out: &mut Vec<u8>, ty: [u8; 4], data: &[u8]) {
 
 /// Deflate `data` at a fixed level so the PNG stays bit-equal across machines.
 /// A failed write is an error. There is no second output path.
+///
+/// # Errors
+///
+/// [`QrPngError::Compress`].
 fn zlib_deflate(data: &[u8]) -> Result<Vec<u8>, QrPngError> {
     let mut out = Vec::new();
     zlib_deflate_via(data, &mut out)?;
@@ -158,7 +223,9 @@ fn zlib_deflate_via<W: std::io::Write>(data: &[u8], sink: W) -> Result<(), QrPng
     Ok(())
 }
 
-fn crc32_png(data: &[u8]) -> u32 {
+/// The PNG chunk CRC over `data`.
+#[must_use]
+pub fn crc32_png(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (i, entry) in (0u32..256).zip(table.iter_mut()) {
         let mut c = i;
@@ -195,8 +262,8 @@ mod tests {
     /// Golden bytes: the digest of one frame's PNG under the compressor
     /// `Cargo.lock` pins. Bit-equality across two runs on one machine says
     /// nothing about a compressor bump; this does. If it fails after a
-    /// dependency change, the change alters committed BDLV bytes and needs a
-    /// recorded decision, not a new constant.
+    /// dependency change, the change alters every raster a reader may have
+    /// cached and needs a recorded decision, not a new constant.
     #[test]
     fn png_bytes_match_the_golden_digest() {
         use sha2::{Digest, Sha256};

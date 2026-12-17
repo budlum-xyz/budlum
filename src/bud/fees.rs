@@ -1,5 +1,5 @@
 //! Storage fees, the Custody Endowment, and per-epoch custody rewards.
-//! exposed for `BudRegistry`, `BudRpcService`, and fee estimation tools.
+//! `src/bud/registry.rs` charges and settles through it.
 //!
 //! Every stored object is priced strictly from its placed physical bytes
 //! (`object_bytes * redundancy`), never from a zero-held-bytes
@@ -12,9 +12,8 @@
 //! that window's payout to the Network Security Pool without slashing stake and
 //! without minting new supply.
 //!
-//! Convenience: pure quote helpers (`storage_fee_for_days`,
-//! `shared_public_reference_fee_epochs`, `same_owner_sealed_dedup_fee`,
-//! `replace_object_refund`) are also exposed for RPC and wallet callers.
+//! The reference share quote (`shared_public_reference_fee_epochs`) is what
+//! `src/bud/registry.rs` charges a binding to another owner's public object.
 
 use super::pipeline::ObjectRecord;
 use crate::core::address::Address as ChainAddress;
@@ -24,28 +23,28 @@ use crate::tokenomics::{epoch_storage_reward_share, BUD_UNIT};
 use std::collections::BTreeMap;
 
 /// Domain-separation tag for the keyless Custody Endowment account.
-pub const CUSTODY_ENDOWMENT_TAG: &[u8] = b"BDLM_BUD_CUSTODY_ENDOWMENT_V1";
+const CUSTODY_ENDOWMENT_TAG: &[u8] = b"BDLM_BUD_CUSTODY_ENDOWMENT_V1";
 
 /// Bytes in one GiB (`2^30`).
-pub const GIB_BYTES: u128 = 1 << 30;
+const GIB_BYTES: u128 = 1 << 30;
 
 /// Days in one pricing year.
-pub const DAYS_PER_YEAR: u128 = 365;
+const DAYS_PER_YEAR: u128 = 365;
 
 /// The testnet storage price `P_s`: `1 BUD / GiB / year` in base units.
-pub const DEFAULT_PRICE_PER_GIB_YEAR_BUD: u64 = BUD_UNIT;
+const DEFAULT_PRICE_PER_GIB_YEAR_BUD: u64 = BUD_UNIT;
 
 /// Minimum storage fee per paid storage action: `0.001 BUD` (`1_000` base units).
-pub const MIN_STORAGE_FEE_BUD: u64 = BUD_UNIT / 1_000;
+const MIN_STORAGE_FEE_BUD: u64 = BUD_UNIT / 1_000;
 
 /// Basis-point denominator for fee splits.
-pub const FEE_SPLIT_BPS_SCALE: u64 = 10_000;
+const FEE_SPLIT_BPS_SCALE: u64 = 10_000;
 
 /// Share of every storage fee deposited into the Custody Endowment (`95%`).
-pub const ENDOWMENT_SHARE_BPS: u64 = 9_500;
+const ENDOWMENT_SHARE_BPS: u64 = 9_500;
 
 /// Share of every storage fee paid to the upload gateway (`5%`).
-pub const GATEWAY_SHARE_BPS: u64 = 500;
+const GATEWAY_SHARE_BPS: u64 = 500;
 
 /// Parts-per-million scale for the validator presence multiplier (`0..=1_000_000`).
 pub const PRESENCE_PPM_SCALE: u32 = 1_000_000;
@@ -55,7 +54,6 @@ const _: () = assert!(MIN_STORAGE_FEE_BUD == 1_000);
 
 /// Deterministic keyless account holding the Custody Endowment.
 ///
-/// Convenience: exposed for RPC inspection and settlement verification.
 #[must_use]
 pub fn custody_endowment_account() -> ChainAddress {
     ChainAddress::from(hash_fields_bytes(&[CUSTODY_ENDOWMENT_TAG]))
@@ -72,6 +70,14 @@ pub struct FeeParams {
     /// ([`super::params::BudParams::fee_schedule`]); the stored value is
     /// not read.
     pub epochs_per_day: u64,
+    /// The share of the storage fee an open reference map pays for the
+    /// bytes it borrows from foreign bases, in ppm.
+    #[serde(default = "default_reference_share_ppm")]
+    pub reference_share_ppm: u32,
+}
+
+const fn default_reference_share_ppm() -> u32 {
+    100_000
 }
 
 impl FeeParams {
@@ -81,6 +87,7 @@ impl FeeParams {
         price_per_gib_year: DEFAULT_PRICE_PER_GIB_YEAR_BUD,
         min_fee: MIN_STORAGE_FEE_BUD,
         epochs_per_day: 86_400u64.div_ceil(super::params::TESTNET_EPOCH_SECS),
+        reference_share_ppm: 100_000,
     };
 }
 
@@ -136,6 +143,37 @@ impl FeeRecord {
         let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
             return Self::default();
         };
+        // A layout has at most two distinct `k` values (full segments and
+        // the last one), so the per-segment sum is a closed form: the work
+        // does not grow with the segment count.
+        let per = |k: u64| k.saturating_add(2).saturating_mul(3).div_ceil(2);
+        let full = seg.full_segments();
+        let tail = if full == seg.count() {
+            0
+        } else {
+            per(seg.last_source_symbols())
+        };
+        let symbols = full
+            .saturating_mul(per(seg.max_source_symbols_per_segment()))
+            .saturating_add(tail);
+        Self {
+            user_physical_bytes: symbols.saturating_mul(symbol_bytes),
+            decentralization_physical_bytes: 0,
+        }
+    }
+
+    /// The per-segment walk the closed form replaces, kept so tests can
+    /// hold the two equal on random layouts.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_layout_by_segments(
+        object_len: u64,
+        profile: &super::limits::Profile,
+    ) -> Self {
+        let symbol_bytes = u64::from(profile.symbol_size);
+        let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
+            return Self::default();
+        };
         let symbols = (0..seg.count()).fold(0u64, |acc, i| {
             let k = seg.source_symbols(i).unwrap_or(0);
             acc.saturating_add((k.saturating_add(2)).saturating_mul(3).div_ceil(2))
@@ -155,6 +193,9 @@ impl FeeRecord {
 }
 
 /// Exact 95% / 5% storage fee split between the Custody Endowment and upload gateway.
+///
+/// Convenience: what `split_storage_fee` returns; `src/bud/registry.rs` splits every storage
+/// fee with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FeeSplit {
     /// Total storage fee charged to the payer.
@@ -179,14 +220,15 @@ pub const fn split_storage_fee(total_fee: u64) -> FeeSplit {
     }
 }
 
-/// Convenience: compute the storage fee for `user_physical_bytes` over `lifetime_days`:
+/// Compute the storage fee for `user_physical_bytes` over `lifetime_days`:
 /// `max(min_fee, ceil(user_physical_bytes * lifetime_days * P_s / (2^30 * 365)))`.
 ///
 /// # Errors
 ///
 /// Returns [`FeeError`] if `user_physical_bytes == 0`, `lifetime_days == 0`, or
 /// the result overflows `u64`.
-pub fn storage_fee_for_days(
+#[cfg(test)]
+fn storage_fee_for_days(
     user_physical_bytes: u64,
     lifetime_days: u64,
     params: &FeeParams,
@@ -210,7 +252,7 @@ pub fn storage_fee_for_days(
 /// `max(min_fee, ceil(user_physical_bytes * lifetime_epochs * P_s / (2^30 * 365 * epochs_per_day)))`.
 ///
 /// When `lifetime_epochs == lifetime_days * epochs_per_day`, integer ceiling
-/// division makes this identical to [`storage_fee_for_days`].
+/// division makes this identical to `storage_fee_for_days`.
 ///
 /// # Errors
 ///
@@ -240,7 +282,7 @@ pub fn storage_fee_for_epochs(
     Ok(raw.max(params.min_fee))
 }
 
-/// Convenience: compute a new NFT reference's share of a shared public object's
+/// Compute a new NFT reference's share of a shared public object's
 /// physical bytes (`ceil(user_physical_bytes / total_references_after_bind)`).
 /// Earlier NFT holders receive no refund.
 ///
@@ -263,10 +305,11 @@ pub fn shared_public_reference_fee_epochs(
     storage_fee_for_epochs(share_bytes, remaining_epochs, params)
 }
 
-/// Convenience: second and subsequent bindings by the same owner to the same
+/// Second and subsequent bindings by the same owner to the same
 /// sealed content incur zero additional storage fee.
 #[must_use]
-pub const fn same_owner_sealed_dedup_fee() -> u64 {
+#[cfg(test)]
+const fn same_owner_sealed_dedup_fee() -> u64 {
     0
 }
 
@@ -284,10 +327,11 @@ pub fn renewal_fee_epochs(
     storage_fee_for_epochs(user_physical_bytes, extra_epochs, params)
 }
 
-/// Convenience: replacing or burning an object never refunds prior storage fees;
+/// Replacing or burning an object never refunds prior storage fees;
 /// any unspent difference stays with the Custody Endowment / Network Security Pool.
 #[must_use]
-pub const fn replace_object_refund() -> u64 {
+#[cfg(test)]
+const fn replace_object_refund() -> u64 {
     0
 }
 
@@ -341,6 +385,9 @@ pub struct ShareRewardInput {
 }
 
 /// Deterministic outcome of settling custody rewards for an epoch.
+///
+/// Convenience: what `distribute_object_endowment_epoch` returns; `src/bud/registry.rs` settles
+/// each epoch with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochCustodySettlement {
     /// Base units earned by each eligible share holder (`validator -> amount`).
@@ -414,6 +461,48 @@ pub fn distribute_object_endowment_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fee_of_a_layout_is_the_same_by_formula_and_by_segments() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let profiles = [
+            super::super::limits::Profile::P0,
+            super::super::limits::Profile {
+                id: 0,
+                qr_version: 1,
+                symbol_size: 7,
+                fps: 1,
+                k_max: 3,
+            },
+            super::super::limits::Profile {
+                id: 0,
+                qr_version: 1,
+                symbol_size: 128,
+                fps: 1,
+                k_max: 16,
+            },
+        ];
+        for profile in &profiles {
+            let seg = profile.segment_bytes();
+            let mut lengths = vec![0, 1, seg - 1, seg, seg + 1, 3 * seg, 3 * seg + 5];
+            for _ in 0..400 {
+                lengths.push(next() % (seg.saturating_mul(40)));
+            }
+            for len in lengths {
+                assert_eq!(
+                    FeeRecord::from_layout(len, profile),
+                    FeeRecord::from_layout_by_segments(len, profile),
+                    "length {len}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn one_gib_for_one_year_costs_one_bud_and_tiny_objects_pay_minimum() {

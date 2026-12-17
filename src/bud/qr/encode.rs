@@ -245,6 +245,30 @@ const ALIGN: [[u8; 7]; 40] = [
     [6, 30, 58, 86, 114, 142, 170],
 ];
 
+/// The level-L tables as JavaScript constants, `CAP` and `ALIGN`, indexed
+/// by `version - 1`: the numbers this encoder reads, for a page that draws
+/// the same symbols in a browser.
+#[must_use]
+pub fn level_l_tables_js() -> String {
+    let rows = |items: Vec<String>| items.join(",");
+    let cap = rows(
+        CAP_L
+            .iter()
+            .map(|(a, b, c, d, e, f)| format!("[{a},{b},{c},{d},{e},{f}]"))
+            .collect(),
+    );
+    let align = rows(
+        ALIGN
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row.iter().map(u8::to_string).collect();
+                format!("[{}]", cells.join(","))
+            })
+            .collect(),
+    );
+    format!("const CAP=[{cap}];\nconst ALIGN=[{align}];\n")
+}
+
 const fn side_len(version: u8) -> usize {
     17 + 4 * version as usize
 }
@@ -336,7 +360,11 @@ impl BitWriter {
 
 /// Terminated, padded and block-interleaved codeword stream.
 fn build_codewords(data: &[u8]) -> Result<(Vec<u8>, u8), QrError> {
-    let version = version_for(data.len())?;
+    build_codewords_at(data, version_for(data.len())?)
+}
+
+/// [`build_codewords`] at `version`, which must hold `data`.
+fn build_codewords_at(data: &[u8], version: u8) -> Result<(Vec<u8>, u8), QrError> {
     let dcw = data_codewords(version);
     let count_bits = if version < 10 { 8 } else { 16 };
     let mut bits = BitWriter::new();
@@ -623,6 +651,21 @@ fn place_function_patterns(
 /// Propagates `QrError` from the step that failed; its variants name the refused conditions.
 pub fn encode(data: &[u8]) -> Result<EncodedMatrix, QrError> {
     let (stream, version) = build_codewords(data)?;
+    place_and_mask(&stream, version, data)
+}
+
+/// Encodes a byte-mode, level-L symbol for `data` at exactly `version`, so
+/// every symbol of one picture layout has the same size.
+///
+/// # Errors
+///
+/// [`QrError::TooLong`] when `data` does not fit `version` or the version
+/// is outside `1..=40`, and [`QrError::Undecodable`].
+pub fn encode_at_version(data: &[u8], version: u8) -> Result<EncodedMatrix, QrError> {
+    if !(1..=40).contains(&version) || version_for(data.len())? > version {
+        return Err(QrError::TooLong(data.len()));
+    }
+    let (stream, version) = build_codewords_at(data, version)?;
     place_and_mask(&stream, version, data)
 }
 

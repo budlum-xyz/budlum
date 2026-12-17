@@ -33,7 +33,7 @@
 //! not its own frame (a screenshot cut by hand, a little inside or outside
 //! the edges), looks for the frame around the edges before it gives up.
 //!
-//! WIRING: `bud storage link --mark` puts the link into a preview with
+//! `bud storage link --mark` (`src/bin/support/storage_cli.rs`) puts the link into a preview with
 //! `embed_mark`, and `bud storage link --scan` reads it back with
 //! `read_mark` and resolves it, while [`MARK_OPEN`] is set. It opened once
 //! the read rate under re-encoding, half-size downscaling and screenshots
@@ -45,25 +45,27 @@ use crate::core::hash::hash_fields_bytes;
 /// Domain of a link's check.
 pub const LINK_TAG: &[u8] = b"bud/embedded-link/v1";
 /// Domain of the mark's chip sequences.
-pub const MARK_TAG: &[u8] = b"bud/embedded-mark/v1";
+const MARK_TAG: &[u8] = b"bud/embedded-mark/v1";
 /// The link version this tree writes.
-pub const LINK_VERSION: u8 = 1;
+const LINK_VERSION: u8 = 1;
 /// A link's length in bytes.
-pub const LINK_BYTES: usize = 16;
+const LINK_BYTES: usize = 16;
 /// The commitment prefix a link carries, in bytes (96 bits).
-pub const PREFIX_BYTES: usize = 12;
+const PREFIX_BYTES: usize = 12;
 /// Whether previews carry the mark: open, its read rate measured at 99 %
 /// or more under every target transform.
 pub const MARK_OPEN: bool = true;
 /// The side of the square the mark lives on.
-pub const CANON_SIDE: usize = 256;
-/// The shortest side a picture needs to be marked.
-pub const MIN_MARK_SIDE: usize = 256;
+const CANON_SIDE: usize = 256;
+test_visible! {
+    /// The shortest side a picture needs to be marked.
+    const MIN_MARK_SIDE: usize = 256;
+}
 /// The shortest side a picture needs to be read: a marked picture at half
 /// size still reads.
-pub const MIN_READ_SIDE: usize = 128;
+const MIN_READ_SIDE: usize = 128;
 /// The longest side a picture may have to be marked or read.
-pub const MAX_MARK_SIDE: usize = 4096;
+const MAX_MARK_SIDE: usize = 4096;
 
 const BLOCK: usize = 8;
 const BLOCKS_PER_SIDE: usize = CANON_SIDE / BLOCK;
@@ -107,16 +109,19 @@ const MAX_AMPLITUDE_Q8: i64 = STRENGTH_Q8 * 6;
 /// bits that fall short.
 const ROUNDS: usize = 6;
 /// The side of the fine square a reader looks for a picture's frame on.
-pub const FINE_SIDE: usize = CANON_SIDE * 4;
+const FINE_SIDE: usize = CANON_SIDE * 4;
 /// How far past each edge a reader looks for the frame, either way, in
 /// samples of the fine square: about 2.9 % of a side.
-pub const FRAME_REACH: i64 = 30;
+const FRAME_REACH: i64 = 30;
 /// The grid step of the even search, in fine samples.
 const EVEN_STEP: i64 = 5;
 /// The steps each pair of edges then takes, coarse to fine.
 const FRAME_STEPS: [i64; 3] = [3, 2, 1];
 
 /// Why a link or a mark does not hold.
+///
+/// Convenience: the error of `embed_mark` and `read_mark`, which
+/// `src/bin/support/storage_cli.rs` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LinkError {
     /// A version this tree does not read.
@@ -729,7 +734,7 @@ fn search_frame(luma: &[u8], width: usize, height: usize) -> Option<EmbeddedLink
 ///
 /// The picture is read first as its own frame. When that fails the reader
 /// looks for the frame a little inside or outside the picture's edges (up
-/// to [`FRAME_REACH`] fine samples of [`FINE_SIDE`] each way), which is how
+/// to `FRAME_REACH` fine samples of `FINE_SIDE` each way), which is how
 /// a screenshot cut by hand lands. Each frame tried is one more chance for
 /// random bits to pass the 32 bits of version and check; the search tries
 /// about two hundred and twenty, so an unmarked picture reads as marked with odds

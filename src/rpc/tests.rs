@@ -2180,6 +2180,15 @@ mod rpc_tests {
             RpcMode::Public,
         );
 
+        // A name that binds content serves its app bundle: the name's
+        // proof, its owner and the record it serves. A malformed name is
+        // refused before the chain is asked.
+        let livebud = String::from("livebud.bud");
+        let bundle = pub_server.bns_get_app_bundle(livebud).await.unwrap();
+        assert_eq!(bundle["name"], "livebud.bud");
+        let malformed = String::from("Not A Name");
+        assert!(pub_server.bns_get_app_bundle(malformed).await.is_err());
+
         let full_hex = format!("0x{}", hex::encode(holder_first));
         let mob_hex = format!("0x{}", hex::encode(holder_second));
         let pub_hex = format!("0x{}", hex::encode(pub_key));

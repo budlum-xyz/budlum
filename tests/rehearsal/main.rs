@@ -5,11 +5,10 @@ use std::collections::BTreeSet;
 
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::content_id::ContentId;
-use budlum_core::bud::limits::{BudLimits, Profile};
-use budlum_core::bud::pipeline::{committed_symbols, prepare_public_upload};
+use budlum_core::bud::limits::Profile;
+use budlum_core::bud::pipeline::{verify_object_symbols, view_public};
 use budlum_core::bud::placement::{Class, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
-use budlum_core::bud::view::{view_from_network, MemorySymbolNetwork};
 use budlum_core::bud::volume::{root_of, AggregationVolume, Visibility};
 use budlum_core::core::address::Address;
 use budlum_core::registry::handover::HandoverCoordinator;
@@ -91,24 +90,25 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         .collect();
     let directory = Directory::new(holders);
     bud.set_directory(directory.clone());
-    let space = committed_symbols(&P, bud.params()).unwrap();
-    let up = prepare_public_upload(&payload, &P, &BudLimits::default(), space).unwrap();
+    let up = session_upload(&payload, &P, &bud).unwrap();
     let key = up.record.commitment;
     let nft_id = [0xEE; 32];
     bud.register_object([1u8; 32], up.record.clone(), 1, 30)
         .unwrap();
     let due = 1 + bud.params().placement.seed_lag_epochs;
     bud.begin_epoch(due, [0x5E; 32], [0x5E; 32], directory);
-    let first: BTreeSet<[u8; 32]> = bud
-        .shares_of(&key)
-        .iter()
-        .map(|s| s.share.validator)
+    let custodians: Vec<[u8; 32]> = (0..8u8)
+        .map(|i| [i + 1; 32])
+        .chain((0..4u8).map(|m| [100 + m; 32]))
         .collect();
+    let live_shares: Vec<_> = custodians
+        .iter()
+        .flat_map(|holder| bud.holder_shares(&key, holder))
+        .collect();
+    let first: BTreeSet<[u8; 32]> = live_shares.iter().map(|s| s.share.validator).collect();
     for holder in &first {
         assert!(bud.ack(&key, holder).unwrap() > 0);
     }
-    let mut net = MemorySymbolNetwork::default();
-    assert!(net.push_object(&bud, &key, &up.segments, &up.segment_roots) > 0);
     bud.bind_nft(nft_id, [1u8; 32], Some([1u8; 32]), &key)
         .unwrap();
 
@@ -127,7 +127,22 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
         presence.advance_epoch(epoch).unwrap();
     }
     assert!(presence.state_of(&Address([100u8; 32])).unwrap().suspended);
-    let read_t1 = view_from_network(&bud, &key, None, &net).unwrap();
+    // Only the Full seats answer: the read takes their shares alone.
+    let full_symbols: Vec<_> = live_shares
+        .iter()
+        .filter(|s| s.share.validator[0] < 100)
+        .flat_map(|s| {
+            let first = s.share.first_esi as usize;
+            let end = first + s.share.symbols as usize;
+            up.segments
+                .get(s.segment as usize)
+                .and_then(|segment| segment.get(first..end.min(segment.len())))
+                .unwrap_or_default()
+                .to_vec()
+        })
+        .collect();
+    let verified = verify_object_symbols(&up.record, full_symbols).unwrap();
+    let read_t1 = view_public(&up.record, verified).unwrap();
     assert_eq!(read_t1, payload);
 
     // T-3: > 1/3 Full seats silent for 50 blocks triggers disaster recovery
@@ -157,7 +172,8 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     let mut vol = AggregationVolume::new(Visibility::Public, 1 << 20).unwrap();
     for idx in 0..32u16 {
         let small = idx.to_le_bytes();
-        let obj = Object::raw_public(&small);
+        let obj = Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, small.to_vec(), &small)
+            .unwrap();
         let cid = ContentId::public(&small);
         vol.push(
             &cid,
@@ -208,4 +224,30 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     let suite_summary =
         budlum_core::registry::rehearsal::run_rehearsal_suite(&topo, &report, &jsonl).unwrap();
     assert_eq!(suite_summary, field_summary);
+}
+
+/// A public upload of `content` through the gateway's session path
+/// (`bud_storageUploadOpen`, `Chunk`, `Finish`), as holders receive it.
+fn session_upload(
+    content: &[u8],
+    profile: &budlum_core::bud::limits::Profile,
+    registry: &budlum_core::bud::registry::BudRegistry,
+) -> Result<budlum_core::bud::pipeline::PreparedUpload, budlum_core::bud::upload::UploadError> {
+    let params = *registry.params();
+    let mut sessions = budlum_core::bud::upload::UploadSessionManager::new(params.limits);
+    let sid = sessions.open_session_for_days(
+        ([0x5A; 32], [0; 16]),
+        content.len() as u64,
+        0,
+        30,
+        false,
+        (1, &params),
+    )?;
+    sessions.append_chunk(sid, content, 1)?;
+    let done = sessions.finish_session(sid, profile, registry, 1)?;
+    Ok(budlum_core::bud::pipeline::PreparedUpload {
+        record: done.record,
+        segments: done.segments,
+        segment_roots: done.segment_roots,
+    })
 }

@@ -273,14 +273,14 @@ jobs:
       - name: CLI (bud) tests
         if: always() && steps.rust.outcome == 'success'
         # The CLI carries the publish path's own end-to-end tests - the site
-        # bundle, the B.U.D. registration and the proof JSON a user is shown.
+        # manifest, the B.U.D. registration and the proof JSON a user is shown.
         # Nothing tested them: `bud` was built in the rehearsal workflow and
         # never run, so a payload fixture that the executor had started refusing
         # stayed red without a single job saying so.
         run: |
           set -euo pipefail
           cargo test --bin bud 2>&1 | tee /tmp/bud-tests.log
-          for name in site_bundle_and_publish_site_payloads_execute_cleanly_in_consensus_and_verify_proof_json; do
+          for name in a_published_site_manifest_executes_in_consensus_and_its_proof_verifies publish_site_delivers_every_share_before_it_returns a_second_publish_uploads_only_changed_files offline_play_checks_the_expected_commitment a_derivative_plays_back_to_its_content_through_its_base a_self_contained_directory_plays_without_the_network the_cli_text_form_is_the_canonical_text_byte_for_byte text_imports_back_to_the_content_it_came_from text_and_frames_convert_both_ways_without_the_chain the_text_of_a_fully_referenced_content_fits_in_one_kibibyte a_map_text_imports_to_the_whole_content call_records_round_trip_and_an_oversized_one_is_refused a_party_record_needs_consent_and_reads_its_heads_in_party_order a_party_confirms_only_the_heads_it_keeps_and_mints_the_latest_confirmed_record a_promotion_grants_each_other_party_once; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-tests.log || {
               echo "::error::CLI regression $name did not pass"
               exit 1
@@ -297,7 +297,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --bin budlum-gateway --bin budlum-indexer --bin budlum-light --bin budlum-relayer 2>&1 | tee /tmp/service-bin-tests.log
-          for name in deposit_proof_builder_is_fail_closed_until_real_impl_exists; do
+          for name in deposit_proof_builder_is_fail_closed_until_real_impl_exists the_gateway_serves_an_objects_text_from_proven_symbols the_served_text_decodes_to_the_registered_commitment; do
             grep -Eq "${name} \.\.\. ok" /tmp/service-bin-tests.log || {
               echo "::error::service binary regression $name did not pass"
               exit 1
@@ -1896,6 +1896,26 @@ jobs:
           shared-key: fuzz
       - name: Install cargo-fuzz
         run: cargo +nightly-2026-10-09 install --locked cargo-fuzz
+      # The sanitized, coverage-instrumented budlum-core is one compiler
+      # process close to the runner's memory: main's build finishes in about
+      # 23 minutes, and a larger tree had the runner stopped ("received a
+      # shutdown signal") 22 to 25 minutes in, mid-build, three runs in a row.
+      # A swap file turns that cliff into a slower build. The process is one
+      # process because cargo-fuzz compiles a release build as a single
+      # codegen unit unless told otherwise: with swap alone the runner was
+      # still lost twice an hour in ("lost communication with the server"),
+      # so the fuzz step asks for 16 units, which cargo-fuzz documents as
+      # the faster build at the cost of a somewhat slower run, the right
+      # trade for a 60 second round.
+      - name: Swap for the instrumented build
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 12G /swapfile-fuzz
+          sudo chmod 600 /swapfile-fuzz
+          sudo mkswap /swapfile-fuzz
+          sudo swapon /swapfile-fuzz
+          free -m
+          df -h /
       # The corpus is carried across runs. Without this every run starts from
       # an empty corpus, so the same 60 seconds re-explores the same shallow
       # surface each time and the gate never gets deeper. `fuzz-nightly.yml`
@@ -1956,7 +1976,7 @@ jobs:
           # one slow input would eat the 60 second budget for the target.
           for t in "${targets[@]}"; do
             echo "=== fuzz-quick: $t (60s) ==="
-            cargo +nightly-2026-10-09 fuzz run "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
+            cargo +nightly-2026-10-09 fuzz run --codegen-units 16 "$t" -- -max_total_time=60 -timeout=25 -print_final_stats=1
           done
           echo "All fuzz targets clean."
       - name: Crash artifact (if any)

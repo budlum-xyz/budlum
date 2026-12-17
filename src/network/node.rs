@@ -129,6 +129,11 @@ struct PendingBudSymbolRequest {
     sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
+struct PendingPartyRequest {
+    peer_id: PeerId,
+    sender: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
+}
+
 struct PendingBudCustodyRequest {
     peer_id: PeerId,
     request: crate::network::bud_protocol::BudCustodyRequest,
@@ -145,7 +150,7 @@ const MAX_LDF_SERVES_PER_PEER: usize = 2;
 const MAX_PENDING_LDF_REQUESTS: usize = 128;
 const LDF_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How long a partly received LDF certificate is kept.
-const LDF_ASSEMBLY_TTL: Duration = Duration::from_secs(120);
+const LDF_ASSEMBLY_TTL: Duration = Duration::from_mins(2);
 /// Most attestations (both lanes) an LDF certificate may carry on the wire.
 /// The lane check at import is the exact bound; this one only limits what is
 /// buffered before it.
@@ -564,7 +569,7 @@ fn log_prefix(s: &str, max_chars: usize) -> String {
 /// peer in the same bucket the dial path computes here.
 pub(crate) fn subnet_bucket(addr: &Multiaddr) -> Option<crate::network::peer_manager::SubnetKey> {
     use libp2p::multiaddr::Protocol;
-    for proto in addr.iter() {
+    for proto in addr {
         match proto {
             Protocol::Ip4(ip) => {
                 if ip.is_loopback() {
@@ -633,7 +638,7 @@ fn advertised_address_is_allowed(addr: &Multiaddr, private_ok: bool) -> bool {
     if private_ok {
         return true;
     }
-    for proto in addr.iter() {
+    for proto in addr {
         let ip = match proto {
             Protocol::Ip4(ip) => std::net::IpAddr::V4(ip),
             Protocol::Ip6(ip) => std::net::IpAddr::V6(ip),
@@ -684,21 +689,22 @@ fn is_globally_routable(ip: std::net::IpAddr) -> bool {
                 // can dial it either.
                 || (o[0] == 100 && (64..128).contains(&o[1])))
         }
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_globally_routable(std::net::IpAddr::V4(v4)),
-            None => {
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                is_globally_routable(std::net::IpAddr::V4(v4))
+            } else {
                 let o = v6.octets();
                 !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    // fc00::/7: unique local.
-                    || (o[0] & 0xfe) == 0xfc
-                    // fe80::/10: unicast link local.
-                    || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
-                    // 2001:db8::/32: documentation, never a public peer.
-                    || (o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8))
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7: unique local.
+                || (o[0] & 0xfe) == 0xfc
+                // fe80::/10: unicast link local.
+                || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
+                // 2001:db8::/32: documentation, never a public peer.
+                || (o[0] == 0x20 && o[1] == 0x01 && o[2] == 0x0d && o[3] == 0xb8))
             }
-        },
+        }
     }
 }
 
@@ -723,6 +729,8 @@ pub struct BudlumBehaviour {
     bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
     /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
+    /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
+    bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -797,6 +805,12 @@ pub enum NodeCommand {
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// Send one party request over `/budlum/bud/party/1`.
+    PartyRequest {
+        peer_id: PeerId,
+        request: crate::bud::party::wire::PartyRequest,
+        response: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
+    },
 }
 #[derive(Clone)]
 pub struct NodeClient {
@@ -804,8 +818,15 @@ pub struct NodeClient {
     pub peer_id: PeerId,
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
+    party: Option<Arc<crate::network::party::PartyService>>,
 }
 impl NodeClient {
+    /// The node's party service, when this node is a validator that keeps
+    /// party sessions.
+    #[must_use]
+    pub fn party(&self) -> Option<Arc<crate::network::party::PartyService>> {
+        self.party.clone()
+    }
     pub async fn subscribe(&self, topic: String) {
         let _ = self.sender.send(NodeCommand::Subscribe(topic)).await;
     }
@@ -1049,7 +1070,7 @@ fn handshake_requires_rfc9380_bls_scheme() {
 }
 
 pub const MAX_PEERS: usize = 50;
-pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(300);
+pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
 /// so it is never readable by other users, not even briefly, and the write is
@@ -1452,6 +1473,10 @@ pub struct Node {
     bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
     /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
     bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
+    /// Party requests in flight on `/budlum/bud/party/1`.
+    bud_party_requests: HashMap<request_response::OutboundRequestId, PendingPartyRequest>,
+    /// The party service of a validator that keeps party sessions.
+    pub party: Option<Arc<crate::network::party::PartyService>>,
     /// Per-peer rate and custody stream limits for B.U.D. protocols.
     bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter,
     /// Single-flight guard ensuring peer-supplied fork batches can keep at
@@ -2705,7 +2730,7 @@ impl Node {
                 // so genuine fork recovery is never punished.
                 peer_manager
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .report_sync_success(&peer);
                 info!("Reorg to the chain of {peer} done");
             }
@@ -3179,6 +3204,13 @@ impl Node {
                 StreamProtocol::new(crate::bud::symbol_protocol::CUSTODY_PROTOCOL_ID),
                 request_response::ProtocolSupport::Full,
             )],
+            req_cfg.clone(),
+        );
+        let bud_party = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(crate::bud::party::wire::PARTY_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
             req_cfg,
         );
 
@@ -3197,6 +3229,7 @@ impl Node {
             witness,
             bud_symbols,
             bud_custody,
+            bud_party,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3428,6 +3461,8 @@ impl Node {
             witness_requests: HashMap::new(),
             bud_symbol_requests: HashMap::new(),
             bud_custody_requests: HashMap::new(),
+            bud_party_requests: HashMap::new(),
+            party: None,
             bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reorg_last_completed_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3607,6 +3642,34 @@ impl Node {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+
+    /// Keep party sessions as the validator `me`, in `kv`, with session
+    /// secrets under the store key of `data_root`. Set before
+    /// [`Self::get_client`], so the clients reach the service.
+    ///
+    /// # Errors
+    ///
+    /// A `[party]` section that does not parse, or a receive key that does
+    /// not derive.
+    pub fn enable_party(
+        &mut self,
+        kv: Box<dyn crate::bud::party::store::PartyKv + Send>,
+        me: crate::bud::registry::Address,
+        data_root: &[u8; 32],
+        config: &crate::network::party::PartyConfig,
+    ) -> Result<(), String> {
+        let service = crate::network::party::PartyService::new(
+            kv,
+            me,
+            data_root,
+            config,
+            self.chain.clone(),
+            self.command_tx.clone(),
+        )?
+        .with_metrics(self.metrics.clone());
+        self.party = Some(Arc::new(service));
+        Ok(())
     }
 
     /// Configures the sentry-node architecture policy (shielded validator or
@@ -3791,6 +3854,7 @@ impl Node {
             peer_id: self.peer_id,
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
+            party: self.party.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -4191,6 +4255,9 @@ impl Node {
 
     pub async fn run(&mut self) {
         info!("Node running...");
+        if let Some(party) = self.party.clone() {
+            tokio::spawn(party.run_delivery());
+        }
 
         // Load durable banned peers
         self.load_banned_peers_from_db();
@@ -4222,9 +4289,9 @@ impl Node {
             }
         }
 
-        let mut gc_interval = tokio::time::interval(Duration::from_secs(60));
+        let mut gc_interval = tokio::time::interval(Duration::from_mins(1));
         let mut sentry_reconnect_interval = tokio::time::interval(Duration::from_secs(5));
-        let mut discovery_interval = tokio::time::interval(Duration::from_secs(300));
+        let mut discovery_interval = tokio::time::interval(Duration::from_mins(5));
         discovery_interval.reset();
         // The vote beat. A checkpoint is `finality_checkpoint_interval` blocks
         // away (two on the devnet, about 2.4 s) and an aggregator holds one
@@ -4240,8 +4307,8 @@ impl Node {
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
-        let mut banning_interval = tokio::time::interval(Duration::from_secs(60));
-        let mut ban_persist_interval = tokio::time::interval(Duration::from_secs(300));
+        let mut banning_interval = tokio::time::interval(Duration::from_mins(1));
+        let mut ban_persist_interval = tokio::time::interval(Duration::from_mins(5));
         if let Some(ref profile) = self.mobile_profile {
             info!(
                 summary = %profile.summary(),
@@ -5065,6 +5132,38 @@ impl Node {
                                     );
                                 }
                             }
+                            NodeCommand::PartyRequest {
+                                peer_id,
+                                request,
+                                response,
+                            } => {
+                                self.bud_party_requests
+                                    .retain(|_, pending| !pending.sender.is_closed());
+                                if self.peer_manager_lock().is_banned(&peer_id) {
+                                    let _ = response.send(Err(format!(
+                                        "refused a party request to banned peer {peer_id}"
+                                    )));
+                                } else if self.bud_party_requests.len()
+                                    >= MAX_INFLIGHT_BUD_REQUESTS
+                                {
+                                    let _ = response.send(Err(String::from(
+                                        "party request limit reached",
+                                    )));
+                                } else {
+                                    let req_id = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_party
+                                        .send_request(&peer_id, request);
+                                    self.bud_party_requests.insert(
+                                        req_id,
+                                        PendingPartyRequest {
+                                            peer_id,
+                                            sender: response,
+                                        },
+                                    );
+                                }
+                            }
                             NodeCommand::BudPushCustody {
                                 peer_id,
                                 request,
@@ -5125,6 +5224,11 @@ impl Node {
                             );
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            // A party that comes back is tried at once, not
+                            // after its backoff.
+                            if let Some(party) = &self.party {
+                                party.peer_connected();
+                            }
                             let remote = endpoint.get_remote_address();
                             let subnet = subnet_bucket(remote);
                             // Sentry architecture firewall: a shielded validator
@@ -5527,7 +5631,7 @@ impl Node {
                                 );
                                 self.gossip_dedup
                                     .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .forget(&message.data);
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
@@ -5552,7 +5656,7 @@ impl Node {
                                         // be ignored rather than graylisting the peer.
                                         self.gossip_dedup
                                             .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                                             .forget(&message.data);
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
@@ -5974,22 +6078,7 @@ impl Node {
                                             let start_idx = blocks[0].index;
                                             let our_block_at_start = self.chain.get_block(start_idx).await;
                                             if let Some(our_b) = our_block_at_start {
-                                                if our_b.hash != blocks[0].hash {
-                                                    // An unsolicited batch on a fork does NOT
-                                                    // start a reconstruction. Adopting a fork
-                                                    // means rebuilding the whole chain from
-                                                    // genesis inside the chain actor, and
-                                                    // anybody who completes the handshake can
-                                                    // publish a batch - so the work has to be
-                                                    // self-initiated to be worth paying for.
-                                                    // A node that is genuinely behind asks for
-                                                    // the blocks it lacks (`/sync`, `GetBlocksRange`)
-                                                    // and the answer to that request is the only
-                                                    // peer-driven path into a reconstruction.
-                                                    warn!("Ignoring gossip block batch from {peer_id}: fork at {} (reorgs follow our own /sync)", blocks[0].index);
-                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                                    continue;
-                                                } else {
+                                                if our_b.hash == blocks[0].hash {
                                                     for block in blocks {
                                                         let h = self.chain.get_height().await;
                                                         if block.index == h + 1 {
@@ -6005,6 +6094,21 @@ impl Node {
                                                             }
                                                         }
                                                     }
+                                                } else {
+                                                    // An unsolicited batch on a fork does NOT
+                                                    // start a reconstruction. Adopting a fork
+                                                    // means rebuilding the whole chain from
+                                                    // genesis inside the chain actor, and
+                                                    // anybody who completes the handshake can
+                                                    // publish a batch - so the work has to be
+                                                    // self-initiated to be worth paying for.
+                                                    // A node that is genuinely behind asks for
+                                                    // the blocks it lacks (`/sync`, `GetBlocksRange`)
+                                                    // and the answer to that request is the only
+                                                    // peer-driven path into a reconstruction.
+                                                    warn!("Ignoring gossip block batch from {peer_id}: fork at {} (reorgs follow our own /sync)", blocks[0].index);
+                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                    continue;
                                                 }
                                             } else {
                                                 for block in blocks {
@@ -6263,11 +6367,11 @@ impl Node {
                                                         )
                                                         .await;
                                                     if !authentic {
-                                                        if !e.contains("Voter not in validator set") {
+                                                        if e.contains("Voter not in validator set") {
+                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                        } else {
                                                             self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        } else {
-                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                         }
                                                         continue;
                                                     }
@@ -6291,7 +6395,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6348,7 +6452,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6452,11 +6556,11 @@ impl Node {
                                                         )
                                                         .await;
                                                     if !authentic {
-                                                        if !e.contains("Voter not in validator set") {
+                                                        if e.contains("Voter not in validator set") {
+                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                        } else {
                                                             self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                                        } else {
-                                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                         }
                                                         continue;
                                                     }
@@ -6483,7 +6587,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6536,7 +6640,7 @@ impl Node {
                                                         {
                                                             self.gossip_dedup
                                                                 .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                                 .record_valid(&peer_id, now.as_millis() as u64);
                                                         }
                                                     } else {
@@ -6877,7 +6981,7 @@ impl Node {
                                 {
                                     self.gossip_dedup
                                         .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .record_valid(&peer_id, now.as_millis() as u64);
                                 }
                                 }
@@ -7142,16 +7246,16 @@ impl Node {
                                             if let Some((expected_peer, expected_height)) =
                                                 self.cert_fetches.remove(&request_id)
                                             {
-                                                if peer != expected_peer {
-                                                    self.peer_manager_lock()
-                                                        .report_bad_behavior(&peer);
-                                                } else {
+                                                if peer == expected_peer {
                                                     self.handle_finality_cert_response(
                                                         peer,
                                                         expected_height,
                                                         &response,
                                                     )
                                                     .await;
+                                                } else {
+                                                    self.peer_manager_lock()
+                                                        .report_bad_behavior(&peer);
                                                 }
                                                 continue;
                                             }
@@ -7648,18 +7752,18 @@ impl Node {
                                                                 .duration_since(UNIX_EPOCH)
                                                                 .unwrap_or_default()
                                                                 .as_secs();
-                                                            if !self.fork_rewalk.may_walk(now) {
-                                                                info!(
-                                                                    peer = %peer,
-                                                                    backoff_secs = self.fork_rewalk.backoff_secs(),
-                                                                    "fork re-sync deferred: the locator was walked too recently"
-                                                                );
-                                                            } else {
+                                                            if self.fork_rewalk.may_walk(now) {
                                                                 self.fork_rewalk.record_walk(now);
                                                                 let locator = self.chain.get_locator().await;
                                                                 if !self.request_headers_from_peer(None, locator, 500) {
                                                                     info!(peer = %peer, "fork re-sync deferred: a sync round is already open");
                                                                 }
+                                                            } else {
+                                                                info!(
+                                                                    peer = %peer,
+                                                                    backoff_secs = self.fork_rewalk.backoff_secs(),
+                                                                    "fork re-sync deferred: the locator was walked too recently"
+                                                                );
                                                             }
                                                         } else {
                                                             if joined > 0 {
@@ -7968,6 +8072,74 @@ impl Node {
                                     {
                                         let _ = sender.send(Err(format!(
                                             "B.U.D. symbol request to {peer} failed: {error:?}"
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudParty(event)) => {
+                            match event {
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Request {
+                                            request, channel, ..
+                                        },
+                                    ..
+                                } => {
+                                    if self.peer_manager_lock().is_banned(&peer) {
+                                        continue;
+                                    }
+                                    // A node that keeps no party sessions
+                                    // stores no byte of one.
+                                    let reply = match self.party.clone() {
+                                        Some(party) => party.answer(peer, request).await,
+                                        None => crate::bud::party::wire::PartyResponse::Reject {
+                                            reason:
+                                                crate::bud::party::wire::RejectReason::UnknownSession,
+                                        },
+                                    };
+                                    let _ = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_party
+                                        .send_response(channel, reply);
+                                }
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Response {
+                                            request_id,
+                                            response,
+                                        },
+                                    ..
+                                } => {
+                                    let Some(PendingPartyRequest { peer_id, sender }) =
+                                        self.bud_party_requests.remove(&request_id)
+                                    else {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        continue;
+                                    };
+                                    if peer_id != peer {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        let _ = sender
+                                            .send(Err(String::from("party answer peer mismatch")));
+                                        continue;
+                                    }
+                                    let _ = sender.send(Ok(response));
+                                }
+                                request_response::Event::OutboundFailure {
+                                    peer,
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(PendingPartyRequest { sender, .. }) =
+                                        self.bud_party_requests.remove(&request_id)
+                                    {
+                                        let _ = sender.send(Err(format!(
+                                            "party request to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }
@@ -10167,7 +10339,7 @@ fn drain_expired_unhandshaked_peers(
     // of a connection. A handshaked peer is therefore still reaped once it has
     // been silent for `HANDSHAKED_IDLE_DEADLINE`, measured from the last
     // activity its score record shows rather than from the moment it connected.
-    const HANDSHAKED_IDLE_DEADLINE: Duration = Duration::from_secs(600);
+    const HANDSHAKED_IDLE_DEADLINE: Duration = Duration::from_mins(10);
     let mut expired = Vec::new();
     let mut spent = Vec::new();
     for (peer, admitted) in connected_at.iter() {

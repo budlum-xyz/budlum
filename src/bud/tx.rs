@@ -63,8 +63,9 @@ pub enum BudTx {
         /// The NFT.
         nft: NftId,
     },
-    /// Delete an object outright. Signed by the object's owner. Third-party
-    /// NFT references do not block the owner; they are unbound with it.
+    /// Delete an object. Signed by the object's owner. An object others
+    /// stand on is handed over to one of them instead, drawn from a later
+    /// epoch's seed; one with only the owner's own dependents is refused.
     DeleteObject {
         /// The object.
         object: ObjectKey,
@@ -255,6 +256,79 @@ pub enum BudTx {
         /// The listing.
         listing: [u8; 32],
     },
+    /// Confirm the signer's shares of up to
+    /// [`super::registry::MAX_ACK_BATCH`] objects at once, keys strictly
+    /// ascending. All or nothing: an entry that confirms no share refuses
+    /// the whole batch. Signed by the holder.
+    CustodyAckBatch {
+        /// The objects, strictly ascending.
+        objects: Vec<ObjectKey>,
+    },
+    /// Register a reference map: an object (codec 28 public, codec 0
+    /// sealed) that copies byte ranges of up to
+    /// [`bud_codec::map::MAX_MAP_BASES`] bases. Its record's map field binds
+    /// `bases`; `parts` names, as places in `bases`, the signer's own bases
+    /// that are parts of this map and go when it goes. Signed by the
+    /// uploader, who pays its storage, the extension of its bases to its
+    /// end and, on a public map, the reference share.
+    RegisterMap {
+        /// The map's object record.
+        record: ObjectRecord,
+        /// The bases, strictly ascending.
+        bases: Vec<ObjectKey>,
+        /// The parts, as places in `bases`, strictly ascending.
+        parts: Vec<u16>,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it.
+        gateway: Option<Address>,
+    },
+    /// Record the heads a party session's parties agreed on. Signed by one
+    /// of the parties, who pays the minimum fee for every started year of
+    /// `lifetime_epochs` and confirms it; every other party confirms with
+    /// its own [`BudTx::ConfirmPartyRecord`]. Every party must be in the
+    /// validator directory.
+    RegisterPartyRecord {
+        /// The session.
+        session_id: [u8; 32],
+        /// The parties, sorted and distinct, the signer among them.
+        parties: Vec<Address>,
+        /// One head a party, in party order.
+        heads: Vec<crate::bud::party::chain::PartyHead>,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+    },
+    /// Confirm a party record. Signed by a party that has not confirmed it.
+    ConfirmPartyRecord {
+        /// The record key.
+        record: [u8; 32],
+    },
+    /// Bind an NFT the signer owns to a record every party confirmed: one
+    /// NFT a party. A bound NFT does not transfer. Signed by the party.
+    BindPartyNft {
+        /// The NFT.
+        nft: NftId,
+        /// The record key.
+        record: [u8; 32],
+    },
+    /// Take the signer's NFT off the party record it is bound to.
+    UnbindPartyNft {
+        /// The NFT.
+        nft: NftId,
+    },
+    /// Extend a party record at the registration rate. Signed by a party.
+    RenewPartyRecord {
+        /// The record key.
+        record: [u8; 32],
+        /// Epochs added to its end.
+        extra_epochs: u64,
+    },
+    /// Leave a party record: the signer's confirmation and NFT binding go,
+    /// and a record no party confirms any more is deleted.
+    LeavePartyRecord {
+        /// The record key.
+        record: [u8; 32],
+    },
 }
 
 /// What an applied transaction did.
@@ -268,8 +342,11 @@ pub enum Applied {
     Proved(usize),
     /// A lost holder reclaimed this many shares.
     Reclaimed(usize),
-    /// NFT bound.
+    /// NFT bound; it paid nothing.
     Bound,
+    /// A delete or a burn began a handover; the fee it paid into the
+    /// object's endowment.
+    HandedOver(u64),
     /// Reference burned; `true` when the object was deleted.
     Burned(bool),
     /// Object deleted by its owner.
@@ -304,6 +381,11 @@ pub enum Applied {
     RetireCompleted(Option<(NftId, Address)>),
     /// A Polen sale step; the atoms it moves through the sale escrow.
     SaleMoved(crate::data_market::sale::SaleFlow),
+    /// A party record was registered or renewed; the fee it paid.
+    PartyPaid(u64),
+    /// A party record was confirmed or left, or a party NFT bound or
+    /// unbound.
+    PartyMoved,
     /// Public content taken down: objects deleted now, objects kept for
     /// their dependents until those are gone.
     TakenDown {
@@ -312,6 +394,9 @@ pub enum Applied {
         /// Objects retiring.
         retiring: usize,
     },
+    /// NFT bound to another account's public object; the share it paid
+    /// into that object's endowment.
+    BoundPaying(u64),
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -408,15 +493,40 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::ReclaimShare { object, proofs } => registry
             .reclaim(&signer, &object, &proofs)
             .map(Applied::Reclaimed),
-        BudTx::BindNft { nft, object } => registry
-            .bind_nft(nft, signer, verified_nft_owner, &object)
-            .map(|()| Applied::Bound),
-        BudTx::BurnReference { nft } => registry
-            .burn_reference(&nft, &signer, epoch)
-            .map(Applied::Burned),
-        BudTx::DeleteObject { object } => registry
-            .delete_object(&object, &signer, epoch)
-            .map(|()| Applied::Deleted),
+        BudTx::BindNft { nft, object } => {
+            // A reference to another account's public object pays its
+            // share into that object's endowment.
+            let fee = registry.reference_fee(&signer, &object, epoch)?;
+            registry.bind_nft(nft, signer, verified_nft_owner, &object)?;
+            registry.deposit_fee(&object, fee);
+            Ok(if fee == 0 {
+                Applied::Bound
+            } else {
+                Applied::BoundPaying(fee)
+            })
+        }
+        BudTx::BurnReference { nft } => {
+            let key = registry.nft_object(&nft);
+            let fee = key.map_or(0, |k| registry.handover_fee(&k, &signer, Some(&nft)));
+            let deleted = registry.burn_reference(&nft, &signer, epoch)?;
+            match key {
+                Some(k) if fee > 0 => {
+                    registry.deposit_fee(&k, fee);
+                    Ok(Applied::HandedOver(fee))
+                }
+                _ => Ok(Applied::Burned(deleted)),
+            }
+        }
+        BudTx::DeleteObject { object } => {
+            let fee = registry.handover_fee(&object, &signer, None);
+            registry.delete_object(&object, &signer, epoch)?;
+            if fee > 0 {
+                registry.deposit_fee(&object, fee);
+                Ok(Applied::HandedOver(fee))
+            } else {
+                Ok(Applied::Deleted)
+            }
+        }
         BudTx::RenewObject {
             object,
             extra_epochs,
@@ -549,6 +659,54 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::Delist { listing } => registry
             .delist_sale(&signer, &listing)
             .map(Applied::SaleMoved),
+        BudTx::CustodyAckBatch { objects } => {
+            registry.ack_batch(&objects, &signer).map(Applied::Acked)
+        }
+        BudTx::RegisterMap {
+            record,
+            bases,
+            parts,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::RegisterPartyRecord {
+            session_id,
+            parties,
+            heads,
+            lifetime_epochs,
+        } => {
+            let validators: std::collections::BTreeSet<Address> =
+                validator_keys.keys().copied().collect();
+            let claim = super::registry::PartyClaim {
+                session_id: &session_id,
+                parties: &parties,
+                heads: &heads,
+                lifetime_epochs,
+            };
+            registry
+                .register_party_record(signer, &claim, &validators, epoch)
+                .map(Applied::PartyPaid)
+        }
+        BudTx::ConfirmPartyRecord { record } => registry
+            .confirm_party_record(&signer, &record, epoch)
+            .map(|()| Applied::PartyMoved),
+        BudTx::BindPartyNft { nft, record } => registry
+            .bind_party_nft(signer, verified_nft_owner, nft, &record)
+            .map(|()| Applied::PartyMoved),
+        BudTx::UnbindPartyNft { nft } => registry
+            .unbind_party_nft(&signer, &nft)
+            .map(|()| Applied::PartyMoved),
+        BudTx::RenewPartyRecord {
+            record,
+            extra_epochs,
+        } => registry
+            .renew_party_record(&signer, &record, extra_epochs)
+            .map(Applied::PartyPaid),
+        BudTx::LeavePartyRecord { record } => registry
+            .leave_party_record(&signer, &record)
+            .map(|()| Applied::PartyMoved),
     }
 }
 
@@ -614,6 +772,9 @@ mod tests {
             ),
             Err(RegistryError::NotAuthorized)
         );
+        // A binding to another account's public object pays its share.
+        let share = r.reference_fee(&[2; 32], &key, 1).unwrap();
+        assert!(share > 0);
         assert_eq!(
             apply_with_validators_and_nft_owner(
                 &mut r,
@@ -627,7 +788,7 @@ mod tests {
                 Some([2; 32]),
                 &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             ),
-            Ok(Applied::Bound)
+            Ok(Applied::BoundPaying(share))
         );
         assert_eq!(
             apply(
@@ -641,14 +802,10 @@ mod tests {
             ),
             Ok(Applied::Renewed(55))
         );
-        // Only the NFT holder burns, and a non-owner cannot burn the sole reference.
+        // Only the NFT holder burns.
         let before = r.state_root();
         assert_eq!(
             apply(&mut r, [3; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
-            Err(RegistryError::NotAuthorized)
-        );
-        assert_eq!(
-            apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
             Err(RegistryError::NotAuthorized)
         );
         assert_eq!(r.state_root(), before, "a refusal writes nothing");
@@ -667,10 +824,13 @@ mod tests {
             ),
             Ok(Applied::Bound)
         );
+        // A holder burns its own reference; the owner's object stays.
         assert_eq!(
             apply(&mut r, [2; 32], BudTx::BurnReference { nft: [7; 32] }, 3),
             Ok(Applied::Burned(false))
         );
+        assert!(r.object(&key).is_some());
+        // The owner burning the last reference deletes the object.
         assert_eq!(
             apply(&mut r, [1; 32], BudTx::BurnReference { nft: [8; 32] }, 3),
             Ok(Applied::Burned(true))

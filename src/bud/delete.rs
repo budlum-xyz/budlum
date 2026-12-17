@@ -1,7 +1,7 @@
 //! Reference dependencies, cryptographic shredding (`SocialDelete`), and DAO
 //! public content deletion.
 //!
-//! exposed for `BudRegistry`, `BudTx::SocialDelete`, and governance takedown.
+//! `src/bud/registry.rs` and `src/bud/tx.rs` apply it.
 //!
 //! * Same-owner base dependencies (delta codec 11 / crop derivation codec 10):
 //!   a dependent object may only reference a base object owned by the same
@@ -16,10 +16,12 @@
 //!   and all placed shares, recording a permanent tombstone.
 
 use super::registry::{Address, ObjectKey};
+#[cfg(test)]
 use crate::core::hash::hash_fields_bytes;
 use std::collections::BTreeSet;
 
 /// Domain tag for deterministic [`DeletionSet`] commitment roots.
+#[cfg(test)]
 const DELETION_SET_TAG: &[u8] = b"BDLM_BUD_DELETION_SET_V1";
 
 /// Cryptographic erasure tombstone set (`deletion_set`) tracking revoked
@@ -35,26 +37,27 @@ pub struct DeletionSet {
 }
 
 impl DeletionSet {
-    /// WIRING: exposed to consent and compute verifiers that build revocation
-    /// snapshots. Record an unlinkable grant tag as cryptographically erased.
+    /// Record an unlinkable grant tag as cryptographically erased.
+    #[cfg(test)]
     pub fn tombstone_grant(&mut self, grant_tag: [u8; 32]) {
         self.revoked_grants.insert(grant_tag);
     }
 
     /// Record a sealed or consented object commitment as deleted.
-    pub fn tombstone_object(&mut self, object: ObjectKey) {
+    #[cfg(test)]
+    fn tombstone_object(&mut self, object: ObjectKey) {
         self.deleted_objects.insert(object);
     }
 
     /// True if `grant_tag` has been tombstoned.
     #[must_use]
-    pub fn contains_grant(&self, grant_tag: &[u8; 32]) -> bool {
+    fn contains_grant(&self, grant_tag: &[u8; 32]) -> bool {
         self.revoked_grants.contains(grant_tag)
     }
 
     /// True if `object` has been tombstoned.
     #[must_use]
-    pub fn contains_object(&self, object: &ObjectKey) -> bool {
+    fn contains_object(&self, object: &ObjectKey) -> bool {
         self.deleted_objects.contains(object)
     }
 
@@ -78,10 +81,10 @@ impl DeletionSet {
         self.revoked_grants.is_empty() && self.deleted_objects.is_empty()
     }
 
-    /// WIRING: exposed to transaction builders and indexers that commit the
-    /// canonical domain-separated root of the sorted tombstone sets.
+    /// The canonical domain-separated root of the sorted tombstone sets.
     #[must_use]
-    pub fn deletion_root(&self) -> [u8; 32] {
+    #[cfg(test)]
+    fn deletion_root(&self) -> [u8; 32] {
         let mut acc = hash_fields_bytes(&[DELETION_SET_TAG, b"INIT"]);
         for tag in &self.revoked_grants {
             acc = hash_fields_bytes(&[DELETION_SET_TAG, b"GRANT", &acc, tag]);
@@ -119,17 +122,6 @@ pub struct ShredOutcome {
 #[must_use]
 pub fn check_same_owner_dependency(dependent_owner: &Address, base_owner: &Address) -> bool {
     dependent_owner == base_owner
-}
-
-/// Convenience: marker helper documenting that NFT transfer of a dependent object
-/// requires standalone rehydration first when `from_owner != to_owner`.
-#[must_use]
-pub fn requires_rehydration_before_transfer(
-    has_base_dependency: bool,
-    from_owner: &Address,
-    to_owner: &Address,
-) -> bool {
-    has_base_dependency && from_owner != to_owner
 }
 
 #[cfg(test)]

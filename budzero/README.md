@@ -27,7 +27,9 @@ A compact deterministic ISA, a gas-metered VM that emits execution traces, and a
 
 Budlum-core depends on `bud-isa`, `bud-vm`, and `bud-proof` directly from this
 in-tree workspace (`budzero/`). L1 and proof-system compatibility now share one
-repository commit.
+repository commit. The committed `Cargo.lock` is included in the source-tree
+integrity pins (`xtask/gates/pins/budzero-tree.pins`); dependency lock updates
+must refresh that pin in the same commit.
 
 ---
 
