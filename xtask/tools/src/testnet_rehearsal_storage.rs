@@ -704,6 +704,31 @@ fn pin_checkpoint(file: &std::path::Path, pinned: &mut Vec<String>) -> Result<()
     fs::write(file, pinned.join("\n")).map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
+/// The site publisher's wait must cover the same three-epoch placement
+/// window as the rehearsal's outer storage-step wait.
+fn site_publish_args<'a>(
+    key_file: &'a str,
+    name: &'a str,
+    path: &'a str,
+    days: &'a str,
+    wait_secs: &'a str,
+) -> [&'a str; 12] {
+    [
+        "bns",
+        "publish-site",
+        "--key-file",
+        key_file,
+        "--name",
+        name,
+        "--path",
+        path,
+        "--days",
+        days,
+        "--wait-secs",
+        wait_secs,
+    ]
+}
+
 /// Step 7: publish a site under the BNS step's name, read it through the
 /// gateway, change it, publish again and read the change.
 pub(super) fn scenario_site(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
@@ -716,24 +741,20 @@ pub(super) fn scenario_site(backend: &Backend<'_>, wallets: &Wallets) -> Result<
     let label = BNS_NAME.trim_end_matches(".bud");
     let host = format!("{label}.{GATEWAY_SUFFIX}");
     let site_path = site.display().to_string();
+    let wait_secs = (u64::from(STORAGE_TRIES) * PAUSE.as_secs()).to_string();
     let mut pinned = Vec::new();
     let mut said = Vec::new();
     for version in 1..=2 {
         let page = site_page(version);
         fs::write(site.join("index.html"), &page)
             .map_err(|e| format!("cannot write index.html: {e}"))?;
-        let out = backend.bud(&[
-            "bns",
-            "publish-site",
-            "--key-file",
+        let out = backend.bud(&site_publish_args(
             &wallets.bob_file,
-            "--name",
             BNS_NAME,
-            "--path",
             &site_path,
-            "--days",
             UPLOAD_DAYS,
-        ])?;
+            &wait_secs,
+        ))?;
         said.push(out.lines().last().unwrap_or_default().trim().to_string());
         let mut last = String::new();
         let served = wait_long(|| {
@@ -835,6 +856,28 @@ pub(super) fn scenario_large(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_publish_wait_covers_the_outer_three_epoch_placement_window() {
+        let wait_secs = (u64::from(STORAGE_TRIES) * PAUSE.as_secs()).to_string();
+        assert_eq!(
+            site_publish_args("bob.key", BNS_NAME, "site", UPLOAD_DAYS, &wait_secs),
+            [
+                "bns",
+                "publish-site",
+                "--key-file",
+                "bob.key",
+                "--name",
+                BNS_NAME,
+                "--path",
+                "site",
+                "--days",
+                UPLOAD_DAYS,
+                "--wait-secs",
+                wait_secs.as_str(),
+            ]
+        );
+    }
 
     #[test]
     fn the_local_rehearsal_runs_the_seven_storage_steps() {
