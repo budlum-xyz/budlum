@@ -371,6 +371,46 @@ impl Blockchain {
         }
     }
 
+    /// LDF health for the scrape: how far the head runs past the last lane
+    /// B lock, checkpoints without a certificate, provisional blocks and
+    /// skipped leader rounds over the last [`RECENT_BLOCKS`] blocks, the echo
+    /// domains still attesting, and this node's lane B leaf counter.
+    ///
+    /// [`RECENT_BLOCKS`]: crate::core::metrics::RECENT_BLOCKS
+    fn emit_ldf_metrics(&self, m: &crate::core::metrics::Metrics, head_height: u64) {
+        use crate::consensus::ldf::lock::LaneFlags;
+        let ldf = &self.state.settlement.ldf;
+        let to_gauge = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        m.lock_lag_blocks
+            .set(to_gauge(head_height.saturating_sub(ldf.ladder.0)));
+        m.checkpoints_without_quorum
+            .set(to_gauge(ldf.checkpoints_without_quorum));
+        // The block nonce is the leader round only under PoS; another
+        // engine's nonce (a PoW nonce) says nothing about missed slots.
+        let rounds_in_nonce = self.consensus.consensus_type() == "PoS";
+        let recent = self
+            .chain
+            .iter()
+            .rev()
+            .take(crate::core::metrics::RECENT_BLOCKS);
+        let (provisional, skipped) = recent.fold((0u64, 0u64), |(p, r), block| {
+            let round = if rounds_in_nonce { block.nonce } else { 0 };
+            (
+                p + u64::from(block.lane_flags.has(LaneFlags::PROVISIONAL)),
+                r.saturating_add(round),
+            )
+        });
+        m.provisional_blocks_recent.set(to_gauge(provisional));
+        m.skipped_leader_rounds_recent.set(to_gauge(skipped));
+        let domains: std::collections::BTreeSet<u32> =
+            ldf.echoes.keys().map(|(_, domain)| *domain).collect();
+        m.echo_domains_in_window
+            .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
+        let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
+        m.lane_b_leaves_left.set(i64::from(left));
+        m.lane_b_leaves_total.set(i64::from(total));
+    }
+
     pub(crate) fn emit_chain_metrics(&self) {
         if let Some(ref m) = self.metrics {
             let height = self.chain.len() as i64;
@@ -454,6 +494,7 @@ impl Blockchain {
                 .set(i64::try_from(lag / checkpoint).unwrap_or(i64::MAX));
             let stalled = self.recovery_tracker.is_stalled() || lag >= checkpoint.saturating_mul(8);
             m.finality_stalled.set(i64::from(stalled));
+            self.emit_ldf_metrics(m, head_height);
             self.emit_bud_metrics(m);
             m.mempool_size.set(self.mempool.len() as i64);
             // Exported alongside the count because the count does not bound

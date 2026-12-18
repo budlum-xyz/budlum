@@ -1413,6 +1413,12 @@ impl ConsensusEngine for PoSEngine {
             }
         }
     }
+    fn lane_b_leaves(&self) -> Option<(u32, u32)> {
+        self.lane_b
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|(_, signer)| signer.lms_leaves()))
+    }
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         self.lane_b
             .lock()

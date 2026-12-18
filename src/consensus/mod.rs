@@ -456,6 +456,11 @@ pub trait ConsensusEngine: Send + Sync {
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         None
     }
+    /// `(left, total)` LMS leaves of this node's lane B key, when it holds
+    /// one: the hash signature leaf counter the monitoring reads.
+    fn lane_b_leaves(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// The lane A member id of this node (its validator address), when it
     /// holds validator keys.
     fn lane_a_member(&self) -> Option<[u8; 32]> {
