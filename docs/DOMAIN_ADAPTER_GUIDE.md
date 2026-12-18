@@ -61,12 +61,12 @@ bud domain selftest --adapter zkvm --network <label> --golden golden.json \
 Every family runs with the spec the registration will carry:
 
 ```
-bud domain selftest --spec-file spec.json --golden golden.json \
-    [--policy-file policy.json] [--now <time>]
+bud domain selftest --spec-file <spec file> --golden golden.json \
+    [--policy-file <policy file>] [--now <time>]
 ```
 
-`spec.json` is an `AdapterSpec` and `policy.json` a `VerificationPolicy`, both
-in JSON; without `--policy-file` the strict policy at `--now` applies. The
+The spec file holds an `AdapterSpec` and the policy file a
+`VerificationPolicy`, both in JSON; without `--policy-file` the strict policy at `--now` applies. The
 adapter is built exactly as the node builds it at registration
 (`intake::admit_spec`). The registration additionally requires that
 governance pinned the spec's committee or anchor for its network and checks
