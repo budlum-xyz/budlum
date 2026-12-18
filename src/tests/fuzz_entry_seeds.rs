@@ -340,11 +340,38 @@ fn both_transaction_doors_have_seeds_and_refusals_write_nothing() {
     )));
     let submit_evidence =
         TransactionType::ExternalDomain(ExternalDomainTx::SubmitEvidence(Box::new(golden)));
+    // A commitment that delivers no hub message: the shape the fuzzer found
+    // re-encoding shorter than it decodes while the empty list was skipped.
+    let submit_commitment = TransactionType::Settlement(SettlementTx::SubmitCommitment(Box::new(
+        crate::domain::types::VerifiedDomainCommitment {
+            commitment: DomainCommitment {
+                domain_id: 4242,
+                domain_height: 7,
+                domain_block_hash: [1; 32],
+                parent_domain_block_hash: [2; 32],
+                state_root: [3; 32],
+                tx_root: [4; 32],
+                event_root: [5; 32],
+                finality_proof_hash: [6; 32],
+                consensus_kind: ConsensusKind::Dag,
+                validator_set_hash: [7; 32],
+                timestamp_ms: 1,
+                sequence: 1,
+                producer: Some(sender),
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+            proof: FinalityProof::Raw(vec![0; 4]),
+        },
+    )));
 
     for (name, tx_type) in [
         ("register-domain", register_domain),
         ("register-external", register_external),
         ("submit-evidence", submit_evidence),
+        ("submit-commitment-no-deliveries", submit_commitment),
     ] {
         let bytes = seed(target, name, &bincode::serialize(&tx_type).unwrap());
         replay(fuzz_entry::settlement_door_execute, &bytes, 128);

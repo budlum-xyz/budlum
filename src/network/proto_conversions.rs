@@ -4290,4 +4290,116 @@ mod tests {
             "expected size limit refusal, got: {err}"
         );
     }
+
+    /// A signed transaction survives the network codec unchanged.
+    fn crosses_the_wire(mut tx: Transaction) {
+        let keypair = KeyPair::generate().unwrap();
+        tx.from = Address::from(keypair.public_key_bytes());
+        tx.sign(&keypair);
+        let decoded = Transaction::try_from(pb::ProtoTransaction::from(&tx))
+            .unwrap_or_else(|e| panic!("a signed transaction does not decode: {e}"));
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded.hash, tx.hash);
+    }
+
+    /// The hub wraps every domain commitment it takes in into a settlement
+    /// transaction and puts it in a block, so peers decode it from the
+    /// wire. A commitment that delivers no hub message - the common case -
+    /// and an echo with no delivery root must decode as they were written:
+    /// `bincode` is not self describing, and a field skipped while empty
+    /// shortens the payload, so the reader runs into the proof behind it.
+    #[test]
+    fn a_domain_commitment_without_deliveries_crosses_the_wire() {
+        use crate::domain::types::{ConsensusKind, DomainCommitment, HubEcho};
+        let commitment = DomainCommitment {
+            domain_id: 4242,
+            domain_height: 7,
+            domain_block_hash: [1; 32],
+            parent_domain_block_hash: [2; 32],
+            state_root: [3; 32],
+            tx_root: [4; 32],
+            event_root: [5; 32],
+            finality_proof_hash: [6; 32],
+            consensus_kind: ConsensusKind::PoA,
+            validator_set_hash: [7; 32],
+            timestamp_ms: 1_700_000_000_000,
+            sequence: 3,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: Some(HubEcho {
+                hub_chain_id: 45261,
+                checkpoint_height: 10,
+                checkpoint_hash: [8; 32],
+                certificate_digest: [9; 32],
+                delivered_root: [0; 32],
+            }),
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        let submit = |commitment: DomainCommitment| {
+            Transaction::new_with_chain_id(
+                Address::zero(),
+                Address::zero(),
+                0,
+                0,
+                1,
+                Vec::new(),
+                45261,
+                TransactionType::Settlement(
+                    crate::settlement::domains::SettlementTx::SubmitCommitment(Box::new(
+                        crate::domain::types::VerifiedDomainCommitment {
+                            commitment,
+                            proof: crate::domain::finality_adapter::FinalityProof::Raw(vec![
+                                1, 2, 3,
+                            ]),
+                        },
+                    )),
+                ),
+            )
+        };
+        crosses_the_wire(submit(commitment.clone()));
+        let mut delivering = commitment;
+        delivering.delivered = vec![[0xAB; 32]];
+        if let Some(echo) = delivering.hub_echo.as_mut() {
+            echo.delivered_root = [0xCD; 32];
+        }
+        crosses_the_wire(submit(delivering));
+    }
+
+    /// A proof-carrying transaction whose binding proof names no archive
+    /// object decodes as it was written, for the same reason.
+    #[test]
+    fn a_binding_proof_without_an_archive_crosses_the_wire() {
+        use crate::settlement::binding_proof::{
+            BindingProof, CommitmentPointer, Opening, OpeningScheme, ProofAttachment,
+        };
+        let proof = BindingProof {
+            domain: 7,
+            height: 12,
+            kind: crate::settlement::registries::FactKind::StateRoot,
+            subject: [1; 32],
+            value_hash: [2; 32],
+            opening: Opening {
+                scheme: OpeningScheme::CommitmentRoot,
+                bytes: Vec::new(),
+            },
+            commitment: CommitmentPointer {
+                sequence: 4,
+                block_hash: [3; 32],
+            },
+            archive: None,
+        };
+        for archive in [None, Some([4; 32])] {
+            let mut tx =
+                Transaction::new_with_fee(Address::zero(), Address::zero(), 0, 1, 1, Vec::new());
+            tx.proofs = vec![
+                ProofAttachment::Binding(Box::new(BindingProof {
+                    archive,
+                    ..proof.clone()
+                })),
+                ProofAttachment::Fact([5; 32]),
+            ];
+            crosses_the_wire(tx);
+        }
+    }
 }

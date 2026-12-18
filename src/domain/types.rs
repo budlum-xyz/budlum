@@ -294,8 +294,10 @@ pub struct HubEcho {
     /// The root of the hub messages the block takes in
     /// ([`crate::settlement::delivery::delivered_root`]); zero when it takes
     /// in none. The block's header commits it through [`HubEcho::digest`],
-    /// so the domain's finality proof binds the delivery list.
-    #[serde(default, skip_serializing_if = "is_zero_hash")]
+    /// so the domain's finality proof binds the delivery list. Serialized
+    /// even when zero: `bincode` is not self describing, and a skipped field
+    /// shortens the wire payload so the reader runs into the next field.
+    #[serde(default)]
     pub delivered_root: Hash32,
 }
 
@@ -440,8 +442,9 @@ pub struct DomainCommitment {
     /// The hub messages this domain block takes in (in-tree domains,
     /// mandatory inclusion: see `crate::settlement::delivery`). Bound by
     /// `hub_echo.delivered_root`, which the block header commits: the hub
-    /// checks the list against it through `echo_opening`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// checks the list against it through `echo_opening`. Serialized even
+    /// when empty, for the same reason as `HubEcho::delivered_root`.
+    #[serde(default)]
     pub delivered: Vec<crate::cross_domain::message::MessageId>,
 }
 
