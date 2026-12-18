@@ -19,8 +19,8 @@
 //! the disk), which finishes a delivery that was cut short.
 
 use super::{
-    open_key_entropy, parse_rpc_u64, rpc_call, send_v5_hash, v5_template, TransactionType,
-    V5Signer, WalletKey,
+    open_key_entropy, parse_rpc_u64, rpc_call, rpc_call_within, send_v5_hash, v5_template,
+    TransactionType, V5Signer, WalletKey, RESPONSE_READ_ERROR,
 };
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client::{self, GrantRequest, Share};
@@ -78,11 +78,20 @@ const PUSH_PAUSE: Duration = Duration::from_secs(1);
 /// The longest pause between two offers of one batch.
 const PUSH_PAUSE_MAX: Duration = Duration::from_secs(8);
 
+/// How long one push waits for the node's answer. The node stores the batch,
+/// then relays it and waits up to 15 seconds for the holder's receipt
+/// (`BUD_PUSH_TIMEOUT` in the node), so an answer can take longer than an
+/// ordinary call's timeout. A client that gave up first counted a push the
+/// node was still finishing as a failure.
+const PUSH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Hand one batch to its holder through `call` (`bud_storagePutSymbols`),
-/// offering it again while the holder refuses it, until `deadline`. A batch
-/// the holder never took is an error: its share is not whole, so the holder
-/// cannot acknowledge the object, and a delivery that went on would report
-/// an object that can never be confirmed.
+/// offering it again while the holder refuses it or the node's answer does
+/// not arrive in time, until `deadline`. Offering a batch again is safe: a
+/// holder keeps a symbol once. A batch the holder never took is an error:
+/// its share is not whole, so the holder cannot acknowledge the object, and
+/// a delivery that went on would report an object that can never be
+/// confirmed. Any other RPC failure ends the delivery at once.
 fn push_batch(
     call: &mut dyn FnMut() -> Result<Value, String>,
     deadline: Instant,
@@ -90,12 +99,16 @@ fn push_batch(
 ) -> Result<(), String> {
     let mut pause = first_pause;
     loop {
-        let answer = call()?;
-        let Some(err) = answer.get("relay_error").and_then(Value::as_str) else {
-            return Ok(());
+        let err = match call() {
+            Ok(answer) => match answer.get("relay_error").and_then(Value::as_str) {
+                None => return Ok(()),
+                Some(err) => err.to_string(),
+            },
+            Err(err) if err.starts_with(RESPONSE_READ_ERROR) => err,
+            Err(err) => return Err(err),
         };
         if Instant::now() >= deadline {
-            return Err(err.to_string());
+            return Err(err);
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(PUSH_PAUSE_MAX);
@@ -1689,6 +1702,16 @@ impl Session {
         rpc_call(&self.rpc, method, json!([request]))
     }
 
+    /// One custody push through the node, awaited for [`PUSH_CALL_TIMEOUT`].
+    fn push(&self, request: Value) -> Result<Value, String> {
+        rpc_call_within(
+            &self.rpc,
+            "bud_storagePutSymbols",
+            json!([request]),
+            PUSH_CALL_TIMEOUT,
+        )
+    }
+
     fn address_hex(&self) -> String {
         hex::encode(self.key.address().0)
     }
@@ -1954,7 +1977,7 @@ impl Session {
                     "items": items,
                 });
                 push_batch(
-                    &mut || self.call("bud_storagePutSymbols", request.clone()),
+                    &mut || self.push(request.clone()),
                     Instant::now() + PUSH_RETRY_FOR,
                     PUSH_PAUSE,
                 )
@@ -3848,6 +3871,58 @@ mod tests {
             Err(String::from("node down")),
             "an RPC failure is not a refusal to wait out"
         );
+    }
+
+    /// The node answers a push only after it relayed the batch and waited
+    /// for the holder's receipt. A client whose read gave up first used to
+    /// end the whole delivery on a batch the node was still finishing (the
+    /// 4 GiB nightly round trip failed that way); the push now waits longer
+    /// than the node does, and a timed-out read is offered again.
+    #[test]
+    fn a_push_waits_out_the_nodes_relay_and_offers_a_timed_out_batch_again() {
+        assert!(
+            PUSH_CALL_TIMEOUT
+                > Duration::from_secs(15) + Duration::from_secs(super::super::RPC_TIMEOUT_SECS),
+            "a push must outwait the node's 15 s relay budget plus an ordinary call"
+        );
+        let timed_out =
+            format!("{RESPONSE_READ_ERROR}: Resource temporarily unavailable (os error 11)");
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![Ok(taken), Err(timed_out.clone())];
+        let mut offers = 0;
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers
+                    .pop()
+                    .unwrap_or_else(|| Err(String::from("asked too often")))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect("the batch is taken once the node answers");
+        assert_eq!(offers, 2, "a timed-out read is followed by one more offer");
+
+        let err = push_batch(
+            &mut || Err(timed_out.clone()),
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch whose answer never arrives is an error");
+        assert_eq!(err, timed_out);
+
+        let mut refused_rpc = 0;
+        let err = push_batch(
+            &mut || {
+                refused_rpc += 1;
+                Err(String::from("JSON-RPC error: invalid params"))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect_err("an RPC refusal ends the delivery");
+        assert_eq!(err, "JSON-RPC error: invalid params");
+        assert_eq!(refused_rpc, 1, "an RPC refusal is not offered again");
     }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {

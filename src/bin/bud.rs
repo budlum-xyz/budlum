@@ -34,6 +34,10 @@ use std::time::Duration;
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8545";
 const RPC_TIMEOUT_SECS: u64 = 15;
 
+/// How a failed or timed-out read of an RPC answer begins: the node took
+/// the request and may still be working on it.
+const RESPONSE_READ_ERROR: &str = "response read error";
+
 /// Ceiling for one RPC response body. CLI answers are kilobytes; a hostile
 /// or broken endpoint that streams forever must hit a wall, not the heap.
 const MAX_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -1752,26 +1756,52 @@ fn parse_rpc_url(url: &str) -> Result<(String, u16), String> {
 /// to parse as JSON (RT-002). The key is read from the file named by
 /// [`BUDLUM_RPC_API_KEY_FILE`](budlum_core::rpc::client_auth::API_KEY_FILE_ENV) - a
 /// path in the environment, never the secret, and never an argument.
-fn http_post_json(host: &str, port: u16, body: &str) -> Result<String, String> {
+///
+/// The answer is awaited up to `timeout`: [`RPC_TIMEOUT_SECS`] for an
+/// ordinary call, longer for a call the node answers only after a bounded
+/// wait of its own.
+fn http_post_json_within(
+    host: &str,
+    port: u16,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let api_key = budlum_core::rpc::client_auth::api_key_from_env()?;
-    http_post_json_with_key(host, port, body, api_key.as_deref())
+    http_post_json_with_key_within(host, port, body, api_key.as_deref(), timeout)
 }
 
-/// [`http_post_json`] with the caller's already-loaded key, so the file is read
-/// once per call site and a test can drive the header without the environment.
+/// [`http_post_json_within`] with the caller's already-loaded key and the
+/// ordinary timeout, so a test can drive the header without the environment.
+#[cfg(test)]
 fn http_post_json_with_key(
     host: &str,
     port: u16,
     body: &str,
     api_key: Option<&str>,
 ) -> Result<String, String> {
+    http_post_json_with_key_within(
+        host,
+        port,
+        body,
+        api_key,
+        Duration::from_secs(RPC_TIMEOUT_SECS),
+    )
+}
+
+fn http_post_json_with_key_within(
+    host: &str,
+    port: u16,
+    body: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect((host, port))
         .map_err(|e| format!("connection error ({host}:{port}): {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(RPC_TIMEOUT_SECS)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| format!("read_timeout setting: {e}"))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(RPC_TIMEOUT_SECS)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("write_timeout setting: {e}"))?;
 
     // Header values are positional in the request line, so the key cannot be
@@ -1792,7 +1822,7 @@ fn http_post_json_with_key(
     let mut limited = stream.take(MAX_RPC_RESPONSE_BYTES + 1);
     limited
         .read_to_end(&mut raw)
-        .map_err(|e| format!("response read error: {e}"))?;
+        .map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
     if raw.len() as u64 > MAX_RPC_RESPONSE_BYTES {
         return Err(format!(
             "response over {MAX_RPC_RESPONSE_BYTES} bytes refused"
@@ -1851,6 +1881,21 @@ fn rpc_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    rpc_call_within(
+        rpc_url,
+        method,
+        params,
+        Duration::from_secs(RPC_TIMEOUT_SECS),
+    )
+}
+
+/// [`rpc_call`] that waits up to `timeout` for the answer.
+fn rpc_call_within(
+    rpc_url: &str,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let (host, port) = parse_rpc_url(rpc_url)?;
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1860,7 +1905,7 @@ fn rpc_call(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    let resp_text = http_post_json(&host, port, &body_str)?;
+    let resp_text = http_post_json_within(&host, port, &body_str, timeout)?;
     let v: serde_json::Value =
         serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
     rpc_result(&v)
