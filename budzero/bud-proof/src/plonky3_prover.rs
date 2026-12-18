@@ -3330,6 +3330,62 @@ mod tests {
         );
     }
 
+    /// The root group compares the node the last level produced, not a node the prover
+    /// chooses. A walk that misses the claimed root is forged into a pass by writing
+    /// that root into the held node of every root row and making the comparisons, the
+    /// running product and the carried result agree with it, without touching a path
+    /// row. Only the binding of the last level's Poseidon output to the held node can
+    /// refuse it: an earlier AIR compared a cell nothing tied to the walk, and this
+    /// forgery verified there.
+    #[test]
+    fn rejects_verify_merkle_root_not_produced_by_the_path() {
+        let key = 5u64;
+        let leaf = [1, 1, 1, 1];
+        let siblings = merkle_siblings();
+        let mut root = merkle_root_of(key, leaf, &siblings);
+        root[1] ^= 1;
+        let (program, vm) = merkle_run(&merkle_window(key, leaf, &siblings, root));
+        assert_eq!(
+            vm.registers[1], 0,
+            "the honest walk misses the claimed root"
+        );
+        let mut trace = vm.trace.clone();
+        trace[0].dst_val = 1;
+        trace[0].registers[1] = 1;
+        for step in trace.iter_mut().skip(1) {
+            step.registers[1] = 1;
+        }
+        let first_root_round = bud_vm::MERKLE_ROUNDS - 4;
+        let verdict = verify_forged_matrix_full(
+            &program,
+            &trace,
+            vm.gas_limit,
+            vm.gas_used,
+            None,
+            |values| {
+                for round in 0..bud_vm::MERKLE_ROUNDS {
+                    let row = (1 + round) * TRACE_WIDTH;
+                    values[row + COL_MERKLE_RESULT] = Goldilocks::ONE;
+                    if round < first_root_round {
+                        continue;
+                    }
+                    for (k, word) in root.iter().enumerate() {
+                        values[row + COL_MERKLE_CUR + k] = Goldilocks::new(*word);
+                    }
+                    values[row + COL_MERKLE_EQ] = Goldilocks::ONE;
+                    values[row + COL_MERKLE_DINV] = Goldilocks::ZERO;
+                    values[row + COL_MERKLE_ACC] = Goldilocks::ONE;
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(
+            verdict.is_err(),
+            "a root written into the held node instead of produced by the path \
+             verified. verdict={verdict:?}"
+        );
+    }
+
     /// Run the program, tamper the trace, and assert that proving FAILS.
     fn prove_fails_after_tamper(
         program: Vec<u64>,
@@ -6962,54 +7018,58 @@ mod tests {
 
     // --- (security audit) security audit
     //
-    // The ZK soundness of the `VerifyMerkle` opcode (0x1E) has two layers:
+    // The ZK soundness of the `VerifyMerkle` opcode (0x1E) has three layers:
     //
-    //   (a) **Selector binding (partial fix).** The prover can no
-    //       Longer set `is_verify_merkle = 0` on a row where
-    //       `COL_OPCODE = 0x1E` - the AIR forces
-    //       `is_verify_merkle * (opcode - 0x1E) = 0`. This closes the
-    //       Trivial "set the selector to 0 and pick any rd_val_new" attack.
+    //   (a) **Selector binding.** The prover can no longer set
+    //       `is_verify_merkle = 0` on a row where `COL_OPCODE = 0x1E` - the
+    //       AIR forces `is_verify_merkle * (opcode - 0x1E) = 0`. This closes
+    //       the trivial "set the selector to 0 and pick any rd_val_new"
+    //       attack.
     //
-    //   (b) **Path verification (implemented).** The path is recomputed
-    //       In-circuit over expansion rows: the sibling and direction bit
-    //       Of each round are witness columns, the Poseidon chain is
-    //       Constrained round by round, and `COL_MERKLE_KEY_REM` ties the
-    //       Direction bits to `merkle_key` through the shift chain
-    //       `rem == 2 * rem' + bit` (terminating at zero, which also pins
-    //       The key to 64 bits). The sibling values are bound to the
-    //       Memory they were read from by the LogUp memory argument, so a
-    //       Prover cannot substitute a path it never loaded. See
-    //       `plonky3_air.rs` around `COL_MERKLE_KEY_REM` for the
-    //       Constraints and `budzero/docs/BudL_SPEC.md` ("VerifyMerkle
-    //       Soundness") for the argument.
+    //   (b) **Path verification.** The path is recomputed in-circuit over
+    //       expansion rows: the sibling and direction bit of each round are
+    //       witness columns, the Poseidon chain is constrained round by
+    //       round, and `COL_MERKLE_KEY_REM` ties the direction bits to
+    //       `merkle_key` through the shift chain `rem == 2 * rem' + bit`
+    //       (terminating at zero, which also pins the key to 64 bits). The
+    //       sibling values are bound to the memory they were read from by
+    //       the LogUp memory argument, so a prover cannot substitute a path
+    //       it never loaded. See `plonky3_air.rs` around
+    //       `COL_MERKLE_KEY_REM` for the constraints and
+    //       `budzero/docs/BudL_SPEC.md` ("VerifyMerkle Soundness") for the
+    //       argument.
     //
-    //   (c) **Binding the path's result to the root.** (a) and (b) were
-    //       long considered sufficient, and they were not. The chain was
-    //       computed correctly row by row and **where it arrived was bound
-    //       to nothing**: the root comparison looks at the original row's
-    //       `merkle_current` cell, and no constraint forced the round-64
-    //       output to be written into that cell. Without touching the
-    //       expansion rows at all, a prover writing the claimed root itself
-    //       into the original row produced a proof that verified - it was
-    //       measured, and it did. `COL_MERKLE_FINAL_FLAG` now carries the
-    //       expected value through the expansion and its equality with the
-    //       output produced in the last round is checked.
-    //       Test: `rejects_verify_merkle_root_not_produced_by_the_path`.
+    //   (c) **Binding the path's result to the root.** (a) and (b) alone
+    //       are not enough: a chain computed correctly row by row proves
+    //       nothing unless where it arrives is the node compared with the
+    //       root. The AIR binds it: on the last path group the Poseidon
+    //       output becomes the root group's `COL_MERKLE_CUR`
+    //       (`nxt[COL_MERKLE_CUR + k] == out_k` under the path selector),
+    //       `COL_MERKLE_CUR` is held across the four root rows, each root
+    //       row compares one word with the root through `COL_MERKLE_EQ`
+    //       and its inverse witness `COL_MERKLE_DINV`, `COL_MERKLE_ACC`
+    //       multiplies the four verdicts, and the product is handed to
+    //       `COL_MERKLE_RESULT`, the `rd` value of the original row. A
+    //       prover that claims a pass for a walk that misses the root -
+    //       writing the root into the held node and 1 into every verdict -
+    //       is refused. Test:
+    //       `rejects_verify_merkle_root_not_produced_by_the_path`, which
+    //       goes red when the last-level output binding is removed.
     //
     // What this does *not* license: `verify_merkle_enabled` stays `false`
-    // In the default ISA config. That flag is gated on external review of
-    // The soundness argument, which is a process step, not a missing
-    // Constraint. Do not flip it on the strength of this comment.
+    // in the default ISA config. That flag is gated on external review of
+    // the soundness argument, which is a process step, not a missing
+    // constraint. Do not flip it on the strength of this comment.
     //
-    // (c) also shows why that distinction is kept: an earlier version of
-    // this comment declared (b) "implemented" and the declaration was true -
-    // what was missing was not (b) but (c), which nobody had written down as
-    // a separate item. That is precisely what an internal review misses.
+    // (c) also shows why the items are kept apart: declaring (b) done says
+    // nothing about (c), and an internal review that checks only the
+    // declared items misses the one nobody wrote down.
     //
     // Tests: `verify_merkle_opcode_is_deprecated_for_zk_proofs` pins the
-    // 0x1E encoding, `rejects_verify_merkle_with_zero_selector` covers (a),
-    // And `rejects_verify_merkle_with_flipped_direction_bit` and its
-    // Neighbours cover (b).
+    // 0x1E encoding, `rejects_verify_merkle_row_with_zero_selector` covers
+    // (a), `rejects_verify_merkle_with_flipped_direction_bit` and its
+    // neighbours cover (b), and
+    // `rejects_verify_merkle_root_not_produced_by_the_path` covers (c).
 
     #[test]
     fn verify_merkle_opcode_is_deprecated_for_zk_proofs() {
