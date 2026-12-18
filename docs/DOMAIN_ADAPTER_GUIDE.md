@@ -58,9 +58,27 @@ bud domain selftest --adapter zkvm --network <label> --golden golden.json \
     [--program-hash <hex>] [--chain-id <id>] [--now <time>]
 ```
 
+Every family runs with the spec the registration will carry:
+
+```
+bud domain selftest --spec-file spec.json --golden golden.json \
+    [--policy-file policy.json] [--now <time>]
+```
+
+`spec.json` is an `AdapterSpec` and `policy.json` a `VerificationPolicy`, both
+in JSON; without `--policy-file` the strict policy at `--now` applies. The
+adapter is built exactly as the node builds it at registration
+(`intake::admit_spec`). The registration additionally requires that
+governance pinned the spec's committee or anchor for its network and checks
+the economics; those are node state, so the self-test does not answer them.
+
 `golden.json` is a `RawConsensusEvidence` in JSON. The command prints the
 admission report and exits non-zero when the adapter would not be
 admitted.
+
+Registration, evidence and the other external domain doors are sent with
+`bud tx submit --tx-type-file <file>`, the file holding the
+`ExternalDomain` transaction type as JSON.
 
 ## 3. Registering and operating
 

@@ -982,12 +982,26 @@ enum DomainAction {
     /// verify and every fault probe must be refused. Exits non-zero when
     /// the adapter would not be admitted.
     Selftest {
-        /// Adapter family. `zkvm` is the `BudZKVM` proof adapter.
+        /// Adapter family for the flag form: `zkvm` (the `BudZKVM` proof
+        /// adapter) or `tendermint`. Every family runs with `--spec-file`.
         #[arg(long, default_value = "zkvm")]
         adapter: String,
-        /// The external network label the adapter serves.
-        #[arg(long, required = true)]
-        network: String,
+        /// The external network label the adapter serves (flag form).
+        #[arg(long, required_unless_present = "spec_file")]
+        network: Option<String>,
+        /// Any family: the `AdapterSpec` the registration will carry, as
+        /// JSON. The adapter is built exactly as the node builds it at
+        /// registration; `--adapter`, `--network` and the family flags are
+        /// not used.
+        #[arg(
+            long,
+            conflicts_with_all = ["program_hash", "chain_id", "tm_chain_id", "tm_pin_set_hash"]
+        )]
+        spec_file: Option<std::path::PathBuf>,
+        /// The `VerificationPolicy` the registration will carry, as JSON
+        /// (with `--spec-file`). Without it: the strict policy at `--now`.
+        #[arg(long, requires = "spec_file")]
+        policy_file: Option<std::path::PathBuf>,
         /// The golden evidence sample (JSON `RawConsensusEvidence`).
         #[arg(long, required = true)]
         golden: std::path::PathBuf,
@@ -3072,7 +3086,9 @@ fn run_domain_register_poa(
 /// Options forwarded from `bud domain selftest` into [`run_domain_selftest`].
 struct DomainSelftestArgs<'a> {
     adapter: &'a str,
-    network: &'a str,
+    network: Option<&'a str>,
+    spec_file: Option<&'a std::path::Path>,
+    policy_file: Option<&'a std::path::Path>,
     golden: &'a std::path::Path,
     program_hash: Option<&'a str>,
     chain_id: Option<u64>,
@@ -3081,10 +3097,37 @@ struct DomainSelftestArgs<'a> {
     now: u64,
 }
 
+/// The admission report of the spec in `spec_file` over `golden`, under the
+/// policy in `policy_file` or the strict policy at `now`: the registration's
+/// own admission test (`intake::admit_spec`).
+fn selftest_spec_report(
+    spec_file: &std::path::Path,
+    policy_file: Option<&std::path::Path>,
+    golden: budlum_core::cross_domain::external::RawConsensusEvidence,
+    now: u64,
+) -> Result<budlum_core::cross_domain::external::AdmissionReport, String> {
+    use budlum_core::cross_domain::external::{AdapterSpec, VerificationPolicy};
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let spec: AdapterSpec = serde_json::from_str(&read(spec_file)?)
+        .map_err(|e| format!("{} is not an adapter spec: {e}", spec_file.display()))?;
+    let policy = match policy_file {
+        Some(path) => serde_json::from_str::<VerificationPolicy>(&read(path)?)
+            .map_err(|e| format!("{} is not a verification policy: {e}", path.display()))?,
+        None => VerificationPolicy::strict(now),
+    };
+    Ok(budlum_core::cross_domain::external::intake::admit_spec(
+        &spec, golden, &policy,
+    ))
+}
+
 fn run_domain_selftest(args: DomainSelftestArgs<'_>) -> Result<(), String> {
     let DomainSelftestArgs {
         adapter,
         network,
+        spec_file,
+        policy_file,
         golden,
         program_hash,
         chain_id,
@@ -3100,49 +3143,55 @@ fn run_domain_selftest(args: DomainSelftestArgs<'_>) -> Result<(), String> {
         .map_err(|e| format!("cannot read {}: {e}", golden.display()))?;
     let sample: RawConsensusEvidence =
         serde_json::from_str(&text).map_err(|e| format!("golden sample: {e}"))?;
-    let report = match adapter {
-        "zkvm" => {
-            let program_hash = match program_hash {
-                Some(hex) => {
-                    let bytes = hex_bytes(hex, "--program-hash")?;
-                    Some(
-                        <[u8; 32]>::try_from(bytes.as_slice())
-                            .map_err(|_| "--program-hash must be 32 bytes".to_string())?,
-                    )
-                }
-                None => None,
-            };
-            let adapter =
-                ZkVmFinalityAdapter::new(network, program_hash, chain_id).with_golden(sample);
-            admit(&adapter, &VerificationPolicy::proven(now))
-        }
-        "tendermint" => {
-            // The chain id is a pin, so it is a required argument rather than
-            // something read out of the sample being tested: a pin the sample
-            // supplies is not a pin.
-            let chain_id = tm_chain_id.ok_or_else(|| {
-                "the tendermint family needs --tm-chain-id (e.g. noble-1)".to_string()
-            })?;
-            // The unpinned constructor verifies whatever set the evidence
-            // carries, which is the F-T1 hole: the admission report would say
-            // "admitted" for five keys an attacker just minted. The self-test
-            // is the gate an operator reads before registering, so it runs the
-            // pinned adapter and asks for the pin explicitly.
-            let pin = tm_pin_set_hash.ok_or_else(|| {
+    let report = if let Some(spec_file) = spec_file {
+        selftest_spec_report(spec_file, policy_file, sample, now)?
+    } else {
+        let network = network.ok_or("--network is required without --spec-file")?;
+        match adapter {
+            "zkvm" => {
+                let program_hash = match program_hash {
+                    Some(hex) => {
+                        let bytes = hex_bytes(hex, "--program-hash")?;
+                        Some(
+                            <[u8; 32]>::try_from(bytes.as_slice())
+                                .map_err(|_| "--program-hash must be 32 bytes".to_string())?,
+                        )
+                    }
+                    None => None,
+                };
+                let adapter =
+                    ZkVmFinalityAdapter::new(network, program_hash, chain_id).with_golden(sample);
+                admit(&adapter, &VerificationPolicy::proven(now))
+            }
+            "tendermint" => {
+                // The chain id is a pin, so it is a required argument rather than
+                // something read out of the sample being tested: a pin the sample
+                // supplies is not a pin.
+                let chain_id = tm_chain_id.ok_or_else(|| {
+                    "the tendermint family needs --tm-chain-id (e.g. noble-1)".to_string()
+                })?;
+                // The unpinned constructor verifies whatever set the evidence
+                // carries, which is the F-T1 hole: the admission report would say
+                // "admitted" for five keys an attacker just minted. The self-test
+                // is the gate an operator reads before registering, so it runs the
+                // pinned adapter and asks for the pin explicitly.
+                let pin = tm_pin_set_hash.ok_or_else(|| {
                 "the tendermint family needs --tm-pin-set-hash (the chain's own ValidatorSet.Hash())"
                     .to_string()
             })?;
-            let pin_bytes = hex_bytes(pin, "--tm-pin-set-hash")?;
-            let pin = <[u8; 32]>::try_from(pin_bytes.as_slice())
-                .map_err(|_| "--tm-pin-set-hash must be 32 bytes".to_string())?;
-            let adapter = TendermintFinalityAdapter::new_pinned(network, chain_id, Some(pin))
-                .with_golden(sample);
-            admit(&adapter, &VerificationPolicy::strict(now))
-        }
-        other => {
-            return Err(format!(
-                "unknown adapter family: {other} (known: zkvm, tendermint)"
-            ))
+                let pin_bytes = hex_bytes(pin, "--tm-pin-set-hash")?;
+                let pin = <[u8; 32]>::try_from(pin_bytes.as_slice())
+                    .map_err(|_| "--tm-pin-set-hash must be 32 bytes".to_string())?;
+                let adapter = TendermintFinalityAdapter::new_pinned(network, chain_id, Some(pin))
+                    .with_golden(sample);
+                admit(&adapter, &VerificationPolicy::strict(now))
+            }
+            other => {
+                return Err(format!(
+                    "unknown adapter family: {other} (flag form: zkvm, tendermint; \
+                 every family runs with --spec-file)"
+                ))
+            }
         }
     };
     println!(
@@ -5614,6 +5663,8 @@ fn main() {
             DomainAction::Selftest {
                 adapter,
                 network,
+                spec_file,
+                policy_file,
                 golden,
                 program_hash,
                 chain_id,
@@ -5622,7 +5673,9 @@ fn main() {
                 now,
             } => run_domain_selftest(DomainSelftestArgs {
                 adapter,
-                network,
+                network: network.as_deref(),
+                spec_file: spec_file.as_deref(),
+                policy_file: policy_file.as_deref(),
                 golden,
                 program_hash: program_hash.as_deref(),
                 chain_id: *chain_id,
@@ -7082,6 +7135,50 @@ mod rpc_auth_tests {
         let mut registry = budlum_core::bud::registry::BudRegistry::default();
         registry.set_params(budlum_core::bud::params::BudParams::TESTNET);
         registry
+    }
+
+    /// `bud domain selftest --spec-file` runs the registration's admission
+    /// test for a family the flag form does not know: a spec and policy read
+    /// from files reach `admit_spec`, a golden sample the spec cannot verify
+    /// is not admitted, and a file that is not a spec is refused by name.
+    #[test]
+    fn selftest_spec_file_runs_the_registration_admission_test() {
+        use budlum_core::cross_domain::external::{
+            AdapterSpec, RawConsensusEvidence, VerificationPolicy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spec = AdapterSpec::BabylonEots {
+            network: "babylon-test".to_string(),
+            pinned: None,
+        };
+        let spec_file = dir.path().join("spec.json");
+        std::fs::write(&spec_file, serde_json::to_string(&spec).unwrap()).unwrap();
+        let policy = VerificationPolicy::strict(7);
+        let policy_file = dir.path().join("policy.json");
+        std::fs::write(&policy_file, serde_json::to_string(&policy).unwrap()).unwrap();
+        let golden = RawConsensusEvidence {
+            adapter: budlum_core::cross_domain::external::AdapterId([0x01; 32]),
+            evidence_version: 1,
+            network: "babylon-test".to_string(),
+            payload: vec![0xFF; 16],
+            declared_height: 1,
+            declared_root: [0u8; 32],
+            submitter: Address::zero(),
+        };
+        let report =
+            selftest_spec_report(&spec_file, Some(&policy_file), golden.clone(), 0).unwrap();
+        assert_eq!(
+            report,
+            budlum_core::cross_domain::external::intake::admit_spec(&spec, golden.clone(), &policy)
+        );
+        assert!(!report.admitted);
+        assert!(!report.golden_verified);
+
+        let junk = dir.path().join("junk.json");
+        std::fs::write(&junk, "{\"NoSuchFamily\":{}}").unwrap();
+        assert!(selftest_spec_report(&junk, None, golden, 0)
+            .unwrap_err()
+            .contains("is not an adapter spec"));
     }
 
     /// `bud governance propose` and `vote` lay out the payload the executor

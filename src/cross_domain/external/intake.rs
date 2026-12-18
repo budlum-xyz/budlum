@@ -915,6 +915,28 @@ impl AdapterSpec {
     }
 }
 
+/// The admission test a registration runs, for an adapter author to run
+/// before bonding anything: the spec is built exactly as
+/// [`IntakeState::register_domain`] builds it, with the node's pairing check
+/// where the family needs one, and judged by [`admit`].
+///
+/// Only the adapter's own test runs here. The registration also requires that
+/// governance pinned the spec's committee or anchor for its network, and it
+/// checks the economics; those are the node's state, not the author's file.
+#[must_use]
+pub fn admit_spec(
+    spec: &AdapterSpec,
+    golden: RawConsensusEvidence,
+    policy: &VerificationPolicy,
+) -> crate::cross_domain::external::AdmissionReport {
+    let bls: Option<Box<dyn BlsVerifier>> = if matches!(spec, AdapterSpec::EthereumSync { .. }) {
+        Some(Box::new(PairingBls))
+    } else {
+        None
+    };
+    admit(spec.build(bls, Some(golden)).as_ref(), policy)
+}
+
 fn box_with_golden<A: ExternalFinalityAdapter + 'static>(
     make: impl FnOnce() -> A,
     golden: Option<RawConsensusEvidence>,
@@ -8041,6 +8063,39 @@ mod tests {
             poster,
             golden,
         }
+    }
+
+    /// `admit_spec` is the registration's own admission test: the Babylon
+    /// and Cardano fixtures the registration tests admit are admitted, and
+    /// a golden sample of another family is refused by the same spec.
+    #[test]
+    fn admit_spec_runs_the_registration_admission_for_any_family() {
+        let babylon = babylon_request(
+            Some(crate::cross_domain::external::babylon_eots::test_support::pinned()),
+            IntakeState::conservative_economics(1_000),
+            addr(9),
+        );
+        let report = admit_spec(&babylon.spec, babylon.golden.clone(), &babylon.policy);
+        assert!(report.admitted, "{report:?}");
+        assert!(report.golden_verified);
+
+        let cardano = {
+            use crate::cross_domain::external::ouroboros_mithril::tests::{
+                stake_distribution, CHAIN_ID, EPOCH,
+            };
+            cardano_request(
+                crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs {
+                    chain_id: CHAIN_ID,
+                    epochs: vec![stake_distribution(EPOCH)],
+                },
+            )
+        };
+        let report = admit_spec(&cardano.spec, cardano.golden.clone(), &cardano.policy);
+        assert!(report.admitted, "{report:?}");
+
+        let crossed = admit_spec(&babylon.spec, cardano.golden, &babylon.policy);
+        assert!(!crossed.admitted);
+        assert!(!crossed.golden_verified);
     }
 
     #[test]
