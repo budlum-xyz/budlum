@@ -101,3 +101,10 @@ jobs:
           name: testnet-large-rehearsal-report
           path: target/testnet-large-rehearsal.md
           if-no-files-found: warn
+      - name: Keep the node logs of a failed large rehearsal
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-large-rehearsal-logs
+          path: target/testnet-rehearsal-logs/
+          if-no-files-found: warn
