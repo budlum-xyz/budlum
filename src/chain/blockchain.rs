@@ -8691,11 +8691,7 @@ impl Blockchain {
         if fork_point == 0 {
             return Err("Reorg replay cannot start at the configured genesis".into());
         }
-        let mut current_state = Self::rebuild_state(
-            &chain[..fork_point],
-            &self.genesis_config,
-            self.consensus.domain_kind(),
-        )?;
+        let (_, mut current_state) = self.replay_base(chain, fork_point)?;
         // The rebuild starts from a fresh state; carry the engine's
         // domain over before re-executing blocks, or a reorg after an
         // identity write would replay it as a refusal and fork the node
@@ -8744,6 +8740,57 @@ impl Blockchain {
             on_block(block, &current_state)?;
         }
         Ok(snapshots)
+    }
+
+    /// The committed state after `chain[fork_point - 1]`, and the height of
+    /// the block the replay that produced it started after (`0` is genesis).
+    ///
+    /// A reorg used to rebuild this state from genesis, twice (the dry run and
+    /// the durable replay), so adopting a one-block fork cost the whole chain
+    /// and held the single-threaded chain actor for as long: on the rehearsal
+    /// network a one-block fork at height 1470 replayed 1470 blocks twice and
+    /// every RPC read queued behind it ran past the client's timeout. The
+    /// rolling reorg anchors `validate_candidate_chain` already starts from
+    /// bound the replay by the anchor spacing. An anchor is used only when the
+    /// block it was taken after is the block `chain` holds at that height, and
+    /// every replayed block's state root is checked as before; a prefix with
+    /// no such anchor still replays from genesis.
+    fn replay_base(
+        &self,
+        chain: &[Block],
+        fork_point: usize,
+    ) -> Result<(usize, AccountState), String> {
+        let anchor = self.reorg_anchors.iter().rev().find(|(idx, hash, _)| {
+            *idx > 0 && *idx < fork_point && chain.get(*idx).is_some_and(|b| &b.hash == hash)
+        });
+        let Some((anchor_index, _, anchored_state)) = anchor else {
+            let state = Self::rebuild_state(
+                &chain[..fork_point],
+                &self.genesis_config,
+                self.consensus.domain_kind(),
+            )?;
+            return Ok((0, state));
+        };
+        let mut state = anchored_state.clone();
+        state.execution_domain = self.consensus.domain_kind();
+        let aggregation = self.aggregation_params();
+        for index in anchor_index.saturating_add(1)..fork_point {
+            let block = chain
+                .get(index)
+                .ok_or_else(|| format!("reorg replay prefix ends before height {index}"))?;
+            let preceding = Self::checked_replay_prefix(chain, index)?;
+            let mut next_state = Self::apply_block_effects(&state, block, preceding, &aggregation)
+                .map_err(|e| format!("Failed to rebuild state at block {}: {}", block.index, e))?;
+            Self::apply_block_end_roots(&mut next_state, block, preceding, self.chain_id);
+            if next_state.calculate_state_root() != block.state_root {
+                return Err(format!(
+                    "Failed to rebuild state root at block {}",
+                    block.index
+                ));
+            }
+            state = next_state;
+        }
+        Ok((*anchor_index, state))
     }
 
     pub fn get_state_root(&self, height: u64) -> Option<String> {
@@ -15202,6 +15249,37 @@ mod bond_and_reorg_tests {
             node_a.state.calculate_state_root(),
             node_b.state.calculate_state_root()
         );
+    }
+
+    #[test]
+    fn a_reorg_replay_starts_at_the_nearest_anchor_not_at_genesis() {
+        let pow_cfg = crate::consensus::PoWConfig {
+            difficulty: 0,
+            adjustment_interval: 0,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::new(dir.path().join("a").to_str().unwrap()).unwrap();
+        let mut node = Blockchain::new(
+            std::sync::Arc::new(crate::consensus::PoWEngine::with_config(pow_cfg)),
+            Some(store),
+            45262,
+            None,
+        );
+        let miner = Address::from([0x93; 32]);
+        for _ in 1..=120 {
+            node.produce_block(miner).unwrap();
+        }
+        // A one-block fork at the tip: the state under it is the state after
+        // block 119. The replay must start from the anchor at 100, so its
+        // cost is bounded by the anchor spacing and not by the chain length.
+        let (start, mut state) = node.replay_base(&node.chain, 120).unwrap();
+        assert_eq!(start, 100);
+        assert_eq!(state.calculate_state_root(), node.chain[119].state_root);
+        // A fork point below every anchor still has the genesis replay.
+        let (start, mut state) = node.replay_base(&node.chain, 40).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(state.calculate_state_root(), node.chain[39].state_root);
     }
 
     #[test]
