@@ -21,7 +21,7 @@ locks it.
 | Move (`0x04`) | Aptos OIDC keyless accounts | Classical/OIDC witness complexity excluded at T-Launch | `src/execution/coordinator/foreign/aptos.rs` | `uel_foreign_tx_replay_refused` |
 | BudZero (`0x00`) | `VerifyMerkle` and `VerifyInference` closed in the default production profile until their opening gates pass | The path proof does not bind a challenged shard, so no storage credit or slashing follows from it; testnet `45261` cannot opt into `full()` | `budzero/bud-isa/src/lib.rs`, `budzero/bud-cli/src/main.rs`, `src/execution/budzero_ee/mod.rs` | `verify_merkle_is_closed_on_testnet`, `verify_inference_is_closed_on_testnet`, `testnet_rejects_noncanonical_activation` |
 | All EEs | Cross-environment re-entrancy (`A -> B -> A`) and call depth `> 8` | Each stateless worker holds one execution stack at T-Launch (`ReentrancyForbidden`) | `src/execution/coordinator/overlay.rs` | `uel_reentrancy_forbidden`, `uel_depth_limit` |
-| Foreign Lane | Classical foreign account touching post-quantum holdings | Prevents quantum key compromise of classical ECDSA/Ed25519 accounts from draining PQ holdings | `src/execution/coordinator/foreign/mod.rs` | `foreign_account_cannot_touch_pq_holding` | <!-- claim:L-WALLET-01 -->
+| Foreign Lane | Classical foreign account touching post-quantum holdings | Prevents quantum key compromise of classical ECDSA/Ed25519 accounts from draining PQ holdings | `src/execution/coordinator/foreign/mod.rs` | `foreign_account_cannot_touch_pq_holdings` | <!-- claim:L-WALLET-01 -->
 
 ---
 

@@ -66,7 +66,7 @@ All environments share the single Budlum BUD supply:
  per-block base-fee step).
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
-- Fee distribution (`settle_bgu_fee_split`): `10%` of base fee burned, `90%` of
+- Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
  base fee routed to `reward_pool`, `100%` of priority tip routed to the block
  proposer.
 
@@ -151,7 +151,7 @@ STARK proving on every call.
 - Foreign envelope (`src/execution/coordinator/foreign/aptos.rs`): BCS `SignedTransaction`
  for chain ID `205` (`45261 mod 256`), verifying `Ed25519`, `MultiEd25519`, and
  `SingleKey` (`Ed25519` / `Secp256k1Ecdsa`) authenticators while refusing OIDC keyless
- accounts, expired timestamps, and sequence-number replays (`uel_foreign_tx_replay_refused_aptos`).
+ accounts, expired timestamps, and sequence-number replays (`uel_foreign_tx_replay_refused`, its Aptos leg).
 
 ## 12. Conformance, Gas Calibration, and Cross-Architecture Determinism
 
