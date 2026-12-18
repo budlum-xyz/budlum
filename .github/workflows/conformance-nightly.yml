@@ -157,8 +157,11 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add wasm32-unknown-unknown
-          cargo build --manifest-path contracts/object-layer/cosmwasm/Cargo.toml \
-            --lib --release --target wasm32-unknown-unknown
+          # CosmWasm host APIs are imports supplied by the runtime; allow only
+          # the explicit symbol list, not every unresolved link symbol.
+          RUSTFLAGS="-C link-arg=--allow-undefined-file=$GITHUB_WORKSPACE/contracts/object-layer/cosmwasm/wasm-host-imports.txt" \
+            cargo build --manifest-path contracts/object-layer/cosmwasm/Cargo.toml \
+              --lib --release --target wasm32-unknown-unknown
       - name: The endpoint's interface has not drifted
         run: |
           set -euo pipefail
