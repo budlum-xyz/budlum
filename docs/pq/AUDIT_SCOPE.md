@@ -73,8 +73,8 @@ Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the LDF dual-lane finality
 (`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
 lock, echo, leak), the LMS signer (`crates/budl/src/lms.rs`), and
-regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
-`regen_mempool.rs`, `regeneration_stage.rs`).
+regeneration (`src/domain/pq_canonical.rs`, `src/chain/state_recovery/health.rs`,
+`src/chain/state_recovery/mempool.rs`, `src/chain/state_recovery/stage.rs`).
 
 Threat: a witness deleted before finality, a one-lane certificate, a deep lock
 without its bridge, or a lane set change that `next_lane_set_root` does not

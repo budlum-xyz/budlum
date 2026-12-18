@@ -207,7 +207,7 @@ is not evidence, so the canary is part of the gate rather than an extra.
 | `cargo bloat` | binary size | report, not a gate, no calibrated threshold yet |
 | Kani | bond arithmetic, QC Merkle paths, finality bitmap accounting, fee and seat arithmetic | gate |
 
-**Kani is integrated for bond arithmetic.** An earlier `scripts/check-kani.sh`
+**Kani is integrated for bond arithmetic.** An earlier shell script under `scripts/`
 printed a stub message and pointed at a `src/crypto/kani.rs` that was not in the
 tree; no workflow ran it, and there were no `#[kani::proof]` harnesses anywhere.
 It was removed rather than left to imply coverage that did not exist.

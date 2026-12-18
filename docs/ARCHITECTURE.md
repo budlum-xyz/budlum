@@ -1905,7 +1905,7 @@ relationship.
 
 ### Solution: regenerate the value, do not trust the code
 
-`xtask/gates/src/gates/regeneration.rs` implements Keccak-256 **inside itself**,
+`xtask/gates/src/gates/canonical_programs_reproduce.rs` implements Keccak-256 **inside itself**,
 using none of the hash libraries in the tree. Then:
 
 1. It validates its own implementation against known vectors (empty input,

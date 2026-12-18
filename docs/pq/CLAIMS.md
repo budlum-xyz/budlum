@@ -5,8 +5,9 @@ crate READMEs) carries a claim id from this file, and the claim has to be backed
 `pq_claims_are_backed` gate (INV-11) enforces both. A claim is backed when its status reaches
 its rung and every piece of evidence it names exists in the tree.
 
-This file is the only place a rung sentence can be raised. A rung is reached when its phases are
-`DONE` in `STATUS.md`; until then its claim stays at status `none` and no document may cite it.
+This file is the only place a rung sentence can be raised. A claim's status is raised in its own
+row, in the same change that lands the evidence the row names; until then its status stays `none`
+and no document may cite it.
 
 ## How to read a row
 
