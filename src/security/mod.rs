@@ -2,4 +2,5 @@
 //! what its alarm changes.
 
 pub mod alarm_effects;
+pub mod fuzz_entry;
 pub mod quantum_canary;

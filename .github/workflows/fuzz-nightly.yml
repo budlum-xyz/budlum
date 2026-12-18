@@ -94,6 +94,14 @@ jobs:
           - evm_mpt_verify
           - evm_deployment_proof
           - uel_foreign_envelopes
+          # The consensus decoders a peer, a relayer or a sender reaches
+          # (src/security/fuzz_entry.rs): every external adapter family, the
+          # in-tree finality adapters, both transaction doors, the gossip
+          # and witness codecs.
+          - external_adapter_verify
+          - finality_proof_verify
+          - settlement_door_execute
+          - network_message_decode
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

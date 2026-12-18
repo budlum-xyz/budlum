@@ -286,3 +286,31 @@ path = "fuzz_targets/bud_party_wire_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "external_adapter_verify"
+path = "fuzz_targets/external_adapter_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finality_proof_verify"
+path = "fuzz_targets/finality_proof_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "settlement_door_execute"
+path = "fuzz_targets/settlement_door_execute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "network_message_decode"
+path = "fuzz_targets/network_message_decode.rs"
+test = false
+doc = false
+bench = false
