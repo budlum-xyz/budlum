@@ -124,16 +124,26 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 
 ## What is open
 
-Everything is open from the first block: locked blocks, LDF finality, deep
+The testnet opens with the rows that are open in
+`.quality/testnet-feature-matrix.toml`; a closed row opens closed, refuses on
+every entry point, and opens when its exit test passes. Open from the first
+block: locked blocks, LDF finality, deep
 locks and echo grades; the in-tree PoW, BFT and PoA domains; B.U.D. sealed and
 public storage, custody, repair and deletion; direct grants; text, QR and
 single-frame codes; enshrined, user-carried and pull carriage and the
 settlement registry; the key release board; Polen; the wallet catalog,
 guardian recovery and per-device keys; the reference fabric, successor
 assignment and lineage proofs; embedded links; outbound data facts and
-external echoes; live content; shared dictionaries for public content. Private transfers open with real zero-knowledge
-masking; there is no unmasked private transfer. Cross-owner deduplication of
-sealed content is off by design. Each verdict is proved by a test named in
+external echoes; live content; shared dictionaries for public content.
+Private transfers and the note registry are closed on the testnet (open on a
+devnet only); there is no unmasked private transfer on any network.
+Closed at launch, among the 33 closed rows: the object layer and object
+replacement, the parallel scheduler, the Cairo, Move on Sui, NEAR WASM,
+Plutus, PolkaVM, TVM and UTXO environments, AI execution proofs and
+`VerifyInference`, Ethereum sync committee finality, shared security and app
+binding, live streams, optical camera capture and the party relay.
+Cross-owner deduplication of sealed content is off by design. Each verdict,
+open or closed, is proved by a test named in
 `.quality/testnet-feature-matrix.toml`.
 
 ## Network shape

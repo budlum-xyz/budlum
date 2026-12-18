@@ -14,19 +14,22 @@ Every execution environment therefore runs in a dedicated worker binary
 (`budlum-ee-budzero`, `budlum-ee-evm`, `budlum-ee-wasm`, `budlum-ee-svm`,
 `budlum-ee-move`) compiled with `[profile.release] panic = "unwind"` (enforced
 by the `ee-workers-build-with-unwind` CI gate) and supervised by
-`src/execution/coordinator/worker_manager.rs` over Unix domain sockets
+`src/execution/coordinator/worker.rs` over Unix domain sockets
 (`crates/uel-abi`):
 
-- Per-request wall-clock watchdog: `2s` (`WORKER_WATCHDOG`).
+- Per-request wall-clock watchdog: `2s` (`WATCHDOG` in `crates/uel-abi/src/transport.rs`).
+ A missed watchdog is a transport failure (below), never a receipt: the
+ wall clock decides whether a block attempt is retried, not what it computes
+ (`uel_abi_watchdog_trips_the_nondeterministic_class`).
 - Per-worker address-space ceiling: `4 GiB` (`WORKER_RLIMIT_AS_BYTES`).
 - Deterministic refusal (`Revert`, `OutOfGas`, `InvalidCode`, `EeRefusal`):
  transaction overlay frame is discarded, gas is charged, block continues.
 - Caught deterministic engine panic (`EeFault { ee, panic_digest }`):
  transaction overlay is discarded, full `gas_limit` is charged, worker
  reconnects/restarts, `budlum_ee_fault_total{ee}` increments, block continues.
-- Non-deterministic worker death (`TransportError`):
+- Non-deterministic worker death (`WorkerError::Transport`):
  the entire block attempt is discarded without committing state, workers are
- restarted, and the block is retried up to `3` times (`MAX_BLOCK_WORKER_ATTEMPTS`).
+ restarted, and the block is retried up to `3` times (`MAX_BLOCK_WORKER_RETRIES`).
  After three consecutive transport failures the node halts fail-closed.
 
 ## 2. Coordinator State Access and Block Read Cache
