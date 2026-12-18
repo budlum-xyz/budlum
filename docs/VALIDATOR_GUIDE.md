@@ -278,6 +278,32 @@ the pool holds) to the active, unjailed, unslashed validators, in proportion
 to stake. There is no fixed yield: what a validator earns is what the
 transition paid, readable from its balance history.
 
+## Governance
+
+An eligible lane A validator proposes and votes with its own account; a lane
+B member votes from its wallet with its bond. Both are a `Vote` transaction.
+
+```text
+bud governance propose --validator-key-file <keys> --proposal-file <proposal.json> --duration <epochs>
+bud governance vote --validator-key-file <keys> --proposal <id> [--against]
+bud governance vote --key-file <wallet> --proposal <id>            # lane B member
+bud governance proposals [--before-id <id>]                        # bud_getProposals
+bud governance proposal --id <id>                                  # bud_getProposal
+```
+
+The proposal file holds one `ProposalType` as JSON, for example
+`{"WhitelistVerifier":{"address":"<hex>"}}`. A proposal costs the escalating
+proposal fee: `2^n` times the base fee, where `n` is the number of proposals
+the proposer already made in the epoch. Without `--fee` the CLI takes the
+node's `bud_estimateGas` quote.
+
+Transactions of an existing type without a subcommand of their own (`PoA`
+onboarding, identity, settlement doors, external domains, bridge) are sent
+with `bud tx submit --tx-type-file <file>`, the file holding the
+`TransactionType` as JSON. `bud domain poa-onboarding --id <domain>`
+(`bud_getPoaOnboarding`) reads a domain's admins, membership records and
+audit trail; the chain holds KYC commitments, not dossiers.
+
 ## 11. Resource measurement (open)
 
 The launch checklist asks for measured CPU, memory, disk and bandwidth for

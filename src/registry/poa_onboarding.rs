@@ -168,6 +168,33 @@ impl PoAWhitelist {
     }
 }
 
+/// One membership record of a `PoA` domain as `bud_getPoaOnboarding` reads it.
+///
+/// `kyc_commitment` is the hash the applicant submitted: the chain holds the
+/// commitment, never the dossier, and does not judge what the dossier says.
+/// `live` is the enforcement answer at the height it was read: the record is
+/// `Approved` and its KYC horizon has not elapsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoaMemberRecord {
+    pub account: Address,
+    pub status: MembershipStatus,
+    pub kyc_commitment: KycCommitment,
+    pub decided_by: Option<Address>,
+    pub kyc_expiry_block: Option<u64>,
+    pub live: bool,
+}
+
+/// What the onboarding registry holds for one `PoA` domain: its admins, every
+/// membership record and the retained audit trail of that domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoaDomainRecord {
+    pub domain: DomainId,
+    pub at_block: u64,
+    pub admins: Vec<Address>,
+    pub members: Vec<PoaMemberRecord>,
+    pub audit: Vec<OnboardingEvent>,
+}
+
 /// The onboarding lifecycle manager for a set of `PoA` domains. Owns the
 /// Underlying [`PoaMembershipRegistry`] plus the compliance layer
 /// (audit trail + KYC expiry tracking).
@@ -715,6 +742,42 @@ impl PoAOnboarding {
         self.whitelist(domain, now_block).contains(account)
     }
 
+    /// The read-only record of `domain` at `now_block`. Unlike
+    /// [`Self::whitelist`] it appends nothing to the audit trail: a read
+    /// must not change consensus state.
+    #[must_use]
+    pub fn get_domain_record(&self, domain: DomainId, now_block: u64) -> PoaDomainRecord {
+        let members = self
+            .registry
+            .members_of(domain)
+            .into_iter()
+            .map(|member| {
+                let kyc_expiry_block = self.kyc_expiry.get(&(domain, member.account)).copied();
+                PoaMemberRecord {
+                    account: member.account,
+                    status: member.status,
+                    kyc_commitment: member.kyc_commitment,
+                    decided_by: member.decided_by,
+                    kyc_expiry_block,
+                    live: member.is_authorized()
+                        && kyc_expiry_block.is_some_and(|expiry| now_block <= expiry),
+                }
+            })
+            .collect();
+        PoaDomainRecord {
+            domain,
+            at_block: now_block,
+            admins: self.registry.admins_of(domain),
+            members,
+            audit: self
+                .audit
+                .iter()
+                .filter(|event| event.domain == domain)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Read-only live admission set at `now_block` (without mutating the
     /// audit trail), keeping only administratively authorized members whose
     /// KYC horizon has not elapsed.
@@ -904,6 +967,49 @@ mod tests {
         assert!(!poa.whitelist(0, 0).contains(&member));
         assert!(poa.approve(0, admin, member, 0, 1_000).is_ok());
         assert!(poa.whitelist(0, 0).contains(&member));
+    }
+
+    /// The read model names every record of one domain, says `live` only
+    /// for an approved member inside its KYC horizon, keeps the other
+    /// domain's records out, and appends nothing to the audit trail.
+    #[test]
+    fn the_domain_record_reads_one_domain_without_writing_the_audit_trail() {
+        let admin = addr(0xAD);
+        let approved = addr(0xA1);
+        let pending = addr(0xA2);
+        let elsewhere = addr(0xB1);
+        let mut poa = PoAOnboarding::new();
+        poa.add_admin(7, admin);
+        poa.add_admin(8, admin);
+        poa.submit_application(7, approved, kyc(1), 0).unwrap();
+        poa.submit_application(7, pending, kyc(2), 0).unwrap();
+        poa.submit_application(8, elsewhere, kyc(3), 0).unwrap();
+        poa.approve(7, admin, approved, 10, 100).unwrap();
+        let audit_before = poa.audit_event_count();
+
+        let record = poa.get_domain_record(7, 50);
+        assert_eq!(record.domain, 7);
+        assert_eq!(record.admins, vec![admin]);
+        let accounts: Vec<Address> = record.members.iter().map(|m| m.account).collect();
+        assert_eq!(accounts, vec![approved, pending]);
+        let approved_row = &record.members[0];
+        assert_eq!(approved_row.status, MembershipStatus::Approved);
+        assert_eq!(approved_row.kyc_commitment, kyc(1));
+        assert_eq!(approved_row.decided_by, Some(admin));
+        assert_eq!(approved_row.kyc_expiry_block, Some(110));
+        assert!(approved_row.live);
+        assert_eq!(record.members[1].status, MembershipStatus::Pending);
+        assert!(!record.members[1].live);
+        assert!(record.audit.iter().all(|event| event.domain == 7));
+        assert_eq!(record.audit.len(), 3);
+
+        // Past the horizon the member is still `Approved` but no longer live,
+        // and the read still writes nothing.
+        let lapsed = poa.get_domain_record(7, 111);
+        assert_eq!(lapsed.members[0].status, MembershipStatus::Approved);
+        assert!(!lapsed.members[0].live);
+        assert_eq!(poa.audit_event_count(), audit_before);
+        assert!(poa.get_domain_record(9, 0).members.is_empty());
     }
 
     /// The first admin of a domain arrives through

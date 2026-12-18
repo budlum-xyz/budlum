@@ -419,8 +419,6 @@ src/core/transaction.rs	fn	new_contract_call
 src/core/transaction.rs	fn	new_ai_operator_bond
 src/core/transaction.rs	fn	new_ai_operator_unbond
 src/core/transaction.rs	fn	new_ai_operator_withdraw
-src/core/transaction.rs	fn	new_proposal
-src/core/transaction.rs	fn	new_vote
 src/core/transaction.rs	fn	new_with_fee
 src/cross_domain/bridge_relayer.rs	fn	event_proof
 src/cross_domain/chain_adapter.rs	fn	supports
