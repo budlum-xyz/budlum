@@ -38,7 +38,12 @@ fn seed(target: &str, name: &str, bytes: &[u8]) -> Vec<u8> {
         std::fs::write(&path, bytes).unwrap();
     }
     let read = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(read, bytes, "{} is not what the writer makes", path.display());
+    assert_eq!(
+        read,
+        bytes,
+        "{} is not what the writer makes",
+        path.display()
+    );
     read
 }
 
@@ -109,8 +114,7 @@ fn every_external_adapter_family_has_a_seed_and_the_goldens_verify() {
     policy.require_slashable = false;
     let babylon = (
         AdapterSpec::BabylonEots {
-            network: crate::cross_domain::external::babylon_eots::test_support::NETWORK
-                .to_string(),
+            network: crate::cross_domain::external::babylon_eots::test_support::NETWORK.to_string(),
             pinned: Some(crate::cross_domain::external::babylon_eots::test_support::pinned()),
         },
         crate::cross_domain::external::babylon_eots::test_support::golden_evidence(),
@@ -309,15 +313,11 @@ fn every_in_tree_adapter_has_a_finality_seed() {
 fn both_transaction_doors_have_seeds_and_refusals_write_nothing() {
     let target = "settlement_door_execute";
     let sender = Address::from([0x5au8; 32]);
-    let mut domain = crate::domain::plugin::default_domain(
-        4242,
-        ConsensusKind::Dag,
-        4242,
-        "dag-tip-vote-v1",
-        1,
-    );
+    let mut domain =
+        crate::domain::plugin::default_domain(4242, ConsensusKind::Dag, 4242, "dag-tip-vote-v1", 1);
     domain.operator = Some(sender);
-    let register_domain = TransactionType::Settlement(SettlementTx::RegisterDomain(Box::new(domain)));
+    let register_domain =
+        TransactionType::Settlement(SettlementTx::RegisterDomain(Box::new(domain)));
 
     let golden = crate::cross_domain::external::babylon_eots::test_support::golden_evidence();
     let mut policy = VerificationPolicy::strict(0);

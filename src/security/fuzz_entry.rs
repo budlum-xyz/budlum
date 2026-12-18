@@ -20,10 +20,9 @@ use crate::core::transaction::TransactionType;
 use crate::cross_domain::external::intake::AdapterSpec;
 use crate::cross_domain::external::spec::{RawConsensusEvidence, VerificationPolicy};
 use crate::domain::finality_adapter::{
-    AiInferenceFinalityAdapter, BftFinalityAdapter, BitcoinSpvFinalityAdapter,
-    DagFinalityAdapter, DomainFinalityAdapter, FinalityProof, FinalityStatus,
-    PoAFinalityAdapter, PoSFinalityAdapter, PoWHeaderChainFinalityAdapter, PohFinalityAdapter,
-    PospaceFinalityAdapter, ZkFinalityAdapter,
+    AiInferenceFinalityAdapter, BftFinalityAdapter, BitcoinSpvFinalityAdapter, DagFinalityAdapter,
+    DomainFinalityAdapter, FinalityProof, FinalityStatus, PoAFinalityAdapter, PoSFinalityAdapter,
+    PoWHeaderChainFinalityAdapter, PohFinalityAdapter, PospaceFinalityAdapter, ZkFinalityAdapter,
 };
 use crate::domain::types::{ConsensusKind, DomainCommitment};
 use crate::network::bounded_bincode::decode_bounded_bincode;
@@ -76,7 +75,10 @@ pub fn external_adapter_verify(data: &[u8]) {
 
     let first = format!("{:?}", adapter.verify(&evidence, &policy));
     let second = format!("{:?}", adapter.verify(&evidence, &policy));
-    assert_eq!(first, second, "external adapter verdict is not deterministic");
+    assert_eq!(
+        first, second,
+        "external adapter verdict is not deterministic"
+    );
 
     let mut foreign = evidence;
     foreign.adapter = descriptor.id;
@@ -123,13 +125,12 @@ pub fn finality_proof_verify(data: &[u8]) {
     let Some((header, _)) = split_header(data) else {
         return;
     };
-    let Ok((kind, spv, domain_chain_id, commitment, proof)) = decode_bounded_bincode::<(
-        ConsensusKind,
-        bool,
-        u64,
-        DomainCommitment,
-        FinalityProof,
-    )>(header, MAX_TX_SIZE) else {
+    let Ok((kind, spv, domain_chain_id, commitment, proof)) =
+        decode_bounded_bincode::<(ConsensusKind, bool, u64, DomainCommitment, FinalityProof)>(
+            header,
+            MAX_TX_SIZE,
+        )
+    else {
         return;
     };
     let Some(adapter) = in_tree_adapter(&kind, spv) else {
@@ -190,7 +191,11 @@ pub fn settlement_door_execute(data: &[u8]) {
     let encoded = encode(&tx_type);
     let again: TransactionType = decode_bounded_bincode(&encoded, MAX_TX_SIZE)
         .unwrap_or_else(|e| panic!("a decoded transaction type does not decode again: {e}"));
-    assert_eq!(encode(&again), encoded, "transaction type encoding is not stable");
+    assert_eq!(
+        encode(&again),
+        encoded,
+        "transaction type encoding is not stable"
+    );
 
     let sender = crate::core::address::Address::from([0x5au8; 32]);
     let chain_id = Network::Testnet.chain_id().value();
@@ -216,8 +221,7 @@ pub fn settlement_door_execute(data: &[u8]) {
                 fee: 1,
                 bls: crate::cross_domain::external::IntakeState::production_bls,
             };
-            crate::cross_domain::external::execute_external_domain_tx(&mut state, &ctx, tx)
-                .is_err()
+            crate::cross_domain::external::execute_external_domain_tx(&mut state, &ctx, tx).is_err()
         }
         _ => return,
     };
@@ -263,7 +267,11 @@ pub fn network_message_decode(data: &[u8]) {
         }
         _ => {
             if let Some(response) = WitnessResponse::decode(bytes) {
-                assert_eq!(response.encode(), bytes, "witness response is not canonical");
+                assert_eq!(
+                    response.encode(),
+                    bytes,
+                    "witness response is not canonical"
+                );
             }
         }
     }

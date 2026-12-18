@@ -7003,7 +7003,12 @@ mod tests {
         // only through the external framework, whose evidence is decoded from
         // the proof envelope and checked by the intake; the table claims
         // nothing for them, so nothing has to bind.
-        let rows: Vec<(ConsensusKind, &str, Vec<&FinalityProof>, Vec<&FinalityProof>)> = vec![
+        let rows: Vec<(
+            ConsensusKind,
+            &str,
+            Vec<&FinalityProof>,
+            Vec<&FinalityProof>,
+        )> = vec![
             (
                 ConsensusKind::PoA,
                 "poa-authority-quorum",
@@ -7117,7 +7122,11 @@ mod tests {
             // Raw bytes are refused by every adapter and license nothing.
             let raw = CommitmentAttestation::for_proof(&domain, &FinalityProof::Raw(vec![1]));
             assert!(raw.is_bound_by(0), "{adapter}");
-            table.push(((*adapter).to_string(), attestation.parent, attestation.state_root));
+            table.push((
+                (*adapter).to_string(),
+                attestation.parent,
+                attestation.state_root,
+            ));
         }
 
         // The guide's table, row for row.

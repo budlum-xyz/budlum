@@ -45,7 +45,6 @@ pub mod bridge_negatives;
 pub mod bud_custody_acceptance;
 #[cfg(test)]
 pub mod bud_fuzz_seeds;
-pub mod fuzz_entry_seeds;
 #[cfg(test)]
 pub mod bud_party_records;
 #[cfg(test)]
@@ -87,6 +86,7 @@ pub mod finality_adversarial;
 pub mod finality_live_path;
 #[cfg(test)]
 pub mod fork_choice_locks;
+pub mod fuzz_entry_seeds;
 #[cfg(test)]
 pub mod genesis_repro;
 #[cfg(test)]
