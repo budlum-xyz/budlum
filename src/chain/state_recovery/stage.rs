@@ -1009,6 +1009,58 @@ mod tests {
         );
     }
 
+    /// A canonical commitment is not enough: the target must rest on a
+    /// post-quantum seal of its own stage and height. An unsealed target and
+    /// one carrying the seal of another height are refused by `revert` and by
+    /// `grow`, and neither refusal moves the node.
+    #[test]
+    fn a_target_without_its_post_quantum_seal_is_refused_and_leaves_no_trace() {
+        let mut unsealed = snapshot(Stage::Ephyra, 60);
+        unsealed.seal = None;
+        let mut borrowed = snapshot(Stage::Ephyra, 60);
+        borrowed.seal = Some(crate::domain::pq_canonical::test_seal(Stage::Ephyra, 61));
+        let mut wrong_stage = snapshot(Stage::Ephyra, 60);
+        wrong_stage.seal = Some(crate::domain::pq_canonical::test_seal(Stage::Polyp, 60));
+        for target in [&unsealed, &borrowed, &wrong_stage] {
+            assert!(!target.is_pq_sealed());
+            let mut ledger =
+                RecoveryLedger::at(100, canonical(Stage::Medusa, 100).unwrap_or([0; 32]));
+            let err = ledger
+                .revert(
+                    target,
+                    Stress::Divergence,
+                    &ReversionPolicy::default(),
+                    &canonical,
+                )
+                .unwrap_err();
+            assert_eq!(err, ReversionError::TargetNotPqSealed { height: 60 });
+            assert_eq!(ledger.stage, Stage::Medusa);
+            assert_eq!(ledger.height, 100);
+            assert!(ledger.reversion_events.is_empty());
+
+            let mut growing =
+                RecoveryLedger::at(10, canonical(Stage::Medusa, 10).unwrap_or([0; 32]));
+            growing.stage = Stage::Polyp;
+            let err = growing.grow(target, &canonical).unwrap_err();
+            assert_eq!(err, ReversionError::TargetNotPqSealed { height: 60 });
+            assert_eq!(
+                growing.stage,
+                Stage::Polyp,
+                "a refused growth moved the node"
+            );
+        }
+        // The same target with its own seal goes through both doors.
+        let mut ledger = RecoveryLedger::at(100, canonical(Stage::Medusa, 100).unwrap_or([0; 32]));
+        ledger
+            .revert(
+                &snapshot(Stage::Ephyra, 60),
+                Stress::Divergence,
+                &ReversionPolicy::default(),
+                &canonical,
+            )
+            .expect("the sealed target is accepted");
+    }
+
     #[test]
     fn a_canonical_target_is_accepted_and_the_ledger_moves() {
         let mut ledger = RecoveryLedger::at(100, canonical(Stage::Medusa, 100).unwrap_or([0; 32]));
@@ -1517,6 +1569,31 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err, ReversionError::TargetNotCanonical { height: 0 });
+        }
+
+        #[test]
+        fn the_forgery_door_refuses_a_target_without_its_post_quantum_seal() {
+            for seal in [
+                None,
+                Some(crate::domain::pq_canonical::test_seal(Stage::Polyp, 1)),
+            ] {
+                let mut ledger = with_forged_trail();
+                let err = ledger
+                    .revert_after_forgery(
+                        &StageSnapshot {
+                            stage: Stage::Polyp,
+                            height: 0,
+                            commitment: canonical(Stage::Polyp, 0).unwrap_or([0; 32]),
+                            carried: Default::default(),
+                            seal,
+                        },
+                        Stress::RepairFailed,
+                        &ReversionPolicy::default(),
+                        &canonical,
+                    )
+                    .unwrap_err();
+                assert_eq!(err, ReversionError::TargetNotPqSealed { height: 0 });
+            }
         }
 
         #[test]
