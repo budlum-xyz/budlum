@@ -9456,6 +9456,11 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
         let mut relayed: Option<usize> = None;
         let mut relay_error: Option<String> = None;
+        if holder_peer.is_none() {
+            // The items stay in this node's cache for readers, but the holder
+            // keeps nothing: say so, or the caller counts the share as handed.
+            relay_error = Some(String::from("the holder names no peer this node can reach"));
+        }
         if let Some(peer_id) = holder_peer.filter(|_| !own) {
             match self
                 .node

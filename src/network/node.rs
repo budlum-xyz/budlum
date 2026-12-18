@@ -7939,14 +7939,17 @@ impl Node {
                                         },
                                     ..
                                 } => {
+                                    // The rate budget of a symbol read is the
+                                    // B.U.D. limiter's below, not the general
+                                    // message budget: a large read would drain
+                                    // the budget the peer's blocks and votes
+                                    // travel on, and be cut at its burst.
                                     let allowed = {
-                                        let mut pm = self.peer_manager_lock();
-                                        !pm.is_banned(&peer)
-                                            && pm.is_handshaked(&peer)
-                                            && pm.check_rate_limit(&peer)
+                                        let pm = self.peer_manager_lock();
+                                        !pm.is_banned(&peer) && pm.is_handshaked(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
@@ -8160,19 +8163,31 @@ impl Node {
                                         },
                                     ..
                                 } => {
+                                    // A custody push spends the B.U.D.
+                                    // limiter's push budget, not the general
+                                    // message budget: a share of a large
+                                    // object is hundreds of pushes, and the
+                                    // general burst cut it, unanswered, so
+                                    // the holder never held it whole.
                                     let allowed = {
-                                        let mut pm = self.peer_manager_lock();
-                                        !pm.is_banned(&peer)
-                                            && pm.is_handshaked(&peer)
-                                            && pm.check_rate_limit(&peer)
+                                        let pm = self.peer_manager_lock();
+                                        !pm.is_banned(&peer) && pm.is_handshaked(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
-                                    if let Err(err) =
-                                        self.bud_peer_limiter.open_custody_stream(&peer_key)
+                                    let now_sec = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    if let Err(err) = self
+                                        .bud_peer_limiter
+                                        .check_custody_push(&peer_key, now_sec)
+                                        .and_then(|()| {
+                                            self.bud_peer_limiter.open_custody_stream(&peer_key)
+                                        })
                                     {
                                         let _ = self
                                             .swarm
@@ -8988,6 +9003,36 @@ mod sync_handler_order_tests {
             .split_once("#[cfg(test)]")
             .map(|(before, _)| before)
             .unwrap_or("")
+    }
+
+    /// The B.U.D. symbol and custody arms are rate limited by the B.U.D.
+    /// limiter, not by the general message budget: a large share or read is
+    /// hundreds of requests, which that budget cut at its burst.
+    #[test]
+    fn bud_streams_spend_the_bud_budget_not_the_general_one() {
+        let code = production();
+        for (start, limiter) in [
+            (
+                "BudlumBehaviourEvent::BudSymbols(event)",
+                "check_symbol_request(",
+            ),
+            (
+                "BudlumBehaviourEvent::BudCustody(event)",
+                "check_custody_push(",
+            ),
+        ] {
+            let arm = code
+                .split_once(start)
+                .and_then(|(_, after)| after.split_once("request_response::Message::Response"))
+                .map(|(arm, _)| arm)
+                .unwrap_or("");
+            assert!(arm.contains(limiter), "{start} must call {limiter}");
+            assert!(arm.contains("is_banned(&peer)"), "{start} keeps the ban");
+            assert!(
+                !arm.contains("check_rate_limit("),
+                "{start} must not charge the general message budget"
+            );
+        }
     }
 
     /// A multi byte character on the cut must not panic.

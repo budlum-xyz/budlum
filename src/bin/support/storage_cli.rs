@@ -66,6 +66,42 @@ const CATALOG_DAYS: u64 = 365;
 /// How often a wait polls the node.
 const POLL: Duration = Duration::from_secs(3);
 
+/// How long one batch is offered again to a holder that refused it. A
+/// holder takes pushes against a per-second budget, so a refusal from it
+/// clears within seconds.
+const PUSH_RETRY_FOR: Duration = Duration::from_secs(120);
+
+/// The first pause before a refused batch is offered again; it doubles up
+/// to [`PUSH_PAUSE_MAX`].
+const PUSH_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause between two offers of one batch.
+const PUSH_PAUSE_MAX: Duration = Duration::from_secs(8);
+
+/// Hand one batch to its holder through `call` (`bud_storagePutSymbols`),
+/// offering it again while the holder refuses it, until `deadline`. A batch
+/// the holder never took is an error: its share is not whole, so the holder
+/// cannot acknowledge the object, and a delivery that went on would report
+/// an object that can never be confirmed.
+fn push_batch(
+    call: &mut dyn FnMut() -> Result<Value, String>,
+    deadline: Instant,
+    first_pause: Duration,
+) -> Result<(), String> {
+    let mut pause = first_pause;
+    loop {
+        let answer = call()?;
+        let Some(err) = answer.get("relay_error").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if Instant::now() >= deadline {
+            return Err(err.to_string());
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(PUSH_PAUSE_MAX);
+    }
+}
+
 /// Base candidates a near-copy upload views before storing alone.
 const BASE_CANDIDATES: usize = 3;
 
@@ -1911,21 +1947,24 @@ impl Session {
                 .map_err(|e| format!("cutting a share: {e}"))?
             {
                 let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-                let answer = self.call(
-                    "bud_storagePutSymbols",
-                    json!({
-                        "holder": hex::encode(share.holder),
-                        "object": object_hex,
-                        "segment": segment,
-                        "items": items,
-                    }),
-                )?;
-                if let Some(err) = answer.get("relay_error").and_then(Value::as_str) {
-                    eprintln!(
-                        "note: holder {} did not take segment {segment} yet: {err}",
+                let request = json!({
+                    "holder": hex::encode(share.holder),
+                    "object": object_hex,
+                    "segment": segment,
+                    "items": items,
+                });
+                push_batch(
+                    &mut || self.call("bud_storagePutSymbols", request.clone()),
+                    Instant::now() + PUSH_RETRY_FOR,
+                    PUSH_PAUSE,
+                )
+                .map_err(|err| {
+                    format!(
+                        "holder {} did not take segment {segment} of {object_hex}: {err}; \
+                         run `bud storage deliver {object_hex} --file <the file>` later",
                         hex::encode(share.holder)
-                    );
-                }
+                    )
+                })?;
             }
         }
         Ok(())
@@ -3767,6 +3806,49 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch the holder refused is offered again until it is taken; one
+    /// that is never taken fails the delivery instead of being reported as
+    /// handed over. A refusal used to print a note and move on, so the
+    /// holder's share stayed short and the object was never confirmed.
+    #[test]
+    fn a_refused_batch_is_offered_again_and_a_lasting_refusal_fails_the_delivery() {
+        let refused = json!({ "relay_error": "RateLimited" });
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![taken.clone(), refused.clone(), refused.clone()];
+        let mut offers = 0;
+        let far = Instant::now() + Duration::from_secs(60);
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers.pop().ok_or_else(|| String::from("asked too often"))
+            },
+            far,
+            Duration::ZERO,
+        )
+        .expect("the third offer is taken");
+        assert_eq!(offers, 3, "each refusal is followed by one more offer");
+
+        let mut lasting = 0;
+        let err = push_batch(
+            &mut || {
+                lasting += 1;
+                Ok(refused.clone())
+            },
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch never taken is an error");
+        assert_eq!(err, "RateLimited");
+        assert_eq!(lasting, 1, "a passed deadline stops at the first refusal");
+
+        let mut broken = || Err::<Value, String>(String::from("node down"));
+        assert_eq!(
+            push_batch(&mut broken, far, Duration::ZERO),
+            Err(String::from("node down")),
+            "an RPC failure is not a refusal to wait out"
+        );
+    }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {
         CatalogEntry {
