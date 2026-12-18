@@ -269,3 +269,41 @@ fn recovery_threshold_uses_the_running_checkpoint_interval() {
     assert!(tracker.observe_block_at_interval(80, 1, 0, 10));
     assert!(!tracker.observe_finality_at_interval(80, 1, 80, 10));
 }
+
+/// Production derives no recovery committee and does not call
+/// `proposer_round_for_timestamps`: `RecoveryTracker` only feeds the
+/// `budlum_finality_stalled` reading, the proposers price rounds with
+/// `affordable_leader_round` directly, and finality always waits for both LDF
+/// lanes. The module used to say a committee was derived after one epoch of
+/// recovery and that `PoS` called the round helper; neither had a caller. A
+/// production caller added later fails this test until the module
+/// documentation and its partition analysis are revisited with it.
+#[test]
+fn recovery_committee_and_round_helper_have_no_production_caller() {
+    use super::wall_clock_locks::{production_sources, without_test_modules};
+    for name in [
+        "derive_recovery_committee(",
+        "proposer_round_for_timestamps(",
+    ] {
+        let definition = format!("fn {name}");
+        let callers: Vec<String> = production_sources()
+            .into_iter()
+            .filter_map(|path| {
+                let body = without_test_modules(&std::fs::read_to_string(&path).ok()?);
+                let calls = body
+                    .matches(name)
+                    .count()
+                    .saturating_sub(body.matches(definition.as_str()).count());
+                (calls > 0).then(|| path.display().to_string())
+            })
+            .collect();
+        assert!(
+            callers.is_empty(),
+            "`{name}` gained a production caller in {callers:?}: revisit the \
+             recovery-mode documentation in src/validators/handover.rs"
+        );
+    }
+    let module = include_str!("../validators/handover.rs");
+    assert!(module.contains("No production path derives a recovery committee"));
+    assert!(!module.contains("`PoS` calls"));
+}

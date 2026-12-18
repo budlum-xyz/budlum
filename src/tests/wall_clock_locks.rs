@@ -25,7 +25,7 @@ fn repo_root() -> PathBuf {
 }
 
 /// Every `.rs` file under `src/`, excluding the test tree itself.
-fn production_sources() -> Vec<PathBuf> {
+pub(super) fn production_sources() -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -49,7 +49,7 @@ fn production_sources() -> Vec<PathBuf> {
 
 /// Strip `#[cfg(test)]` modules so a test helper's `unwrap()` is not counted
 /// as a production panic.
-fn without_test_modules(body: &str) -> String {
+pub(super) fn without_test_modules(body: &str) -> String {
     let mut kept = Vec::new();
     let mut depth: Option<i32> = None;
     let mut armed = false;

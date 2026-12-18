@@ -7,24 +7,30 @@
 //! disaster recovery mode when more than one third of active finality seats go
 //! silent simultaneously.
 //!
-//! # Residual Partition Risk (`R-03`)
+//! # Recovery mode is a reading, not a committee
 //!
-//! If finality remains stalled for `FINALITY_STALL_BLOCKS` (8 checkpoint
-//! intervals = 40 blocks on testnet), nodes raise `budlum_finality_stalled = 1`
-//! and enter recovery mode. After `RECOVERY_COMMITTEE_WAIT_EPOCHS` (1 full
-//! epoch) in recovery mode without finality, the next epoch's committee is
-//! derived from the available chain's presence records (Full validators only).
-//! Under a clean mass crash, all surviving nodes share one available chain and
-//! converge on the same recovery committee. Under a network partition lasting
-//! longer than one epoch where both sides still produce blocks, each side can
-//! derive a distinct recovery committee (`R-03`, the same residual safety/liveness
-//! trade-off as Ethereum's inactivity leak), requiring post-partition social
-//! coordination if conflicting checkpoints finalize.
+//! If finality stays stalled for `FINALITY_STALL_BLOCKS` (8 checkpoint
+//! intervals = 40 blocks on testnet), `RecoveryTracker` marks the node as
+//! stalled and `budlum_finality_stalled` reads 1. That is all recovery mode
+//! does on a running node. No production path derives a recovery committee:
+//! [`RecoveryTracker::derive_recovery_committee`] has no caller outside the
+//! tests, and finality keeps waiting for two thirds of both LDF lanes, however
+//! long the stall lasts.
 //!
-//! WIRING: `Blockchain` owns `RecoveryTracker` and `PoS` calls
-//! `proposer_round_for_timestamps`. The seat, custody, repair and presence
-//! helpers remain drill/churn utilities until their state-transition callers
-//! adopt them; those harnesses are not production activation evidence.
+//! The derivation it models, a next-epoch committee drawn from the presence
+//! records of the available chain after `RECOVERY_COMMITTEE_WAIT_EPOCHS` in
+//! recovery, would carry a residual partition risk (`R-03`): a partition longer
+//! than one epoch in which both sides keep producing blocks lets each side
+//! derive its own committee, and conflicting checkpoints could finalize. That
+//! contradicts the rule that only both lanes finalize, so the derivation stays
+//! unwired; wiring it is a protocol decision, not a refactor.
+//!
+//! WIRING: `Blockchain` owns `RecoveryTracker`, which feeds the stall reading.
+//! The proposers price rounds with `affordable_leader_round` directly;
+//! `proposer_round_for_timestamps` is its test-facing alias. The seat,
+//! custody, repair and presence helpers remain drill/churn utilities until
+//! their state-transition callers adopt them; those harnesses are not
+//! production activation evidence.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
