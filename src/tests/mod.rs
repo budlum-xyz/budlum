@@ -14,6 +14,8 @@ pub mod conformance_locks;
 pub mod finality_write_path;
 #[cfg(test)]
 pub mod global_header_sequence;
+#[cfg(test)]
+pub mod kani_mirror;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
 // production/validation and atomic cross-shard transfers.
