@@ -805,6 +805,14 @@ pub enum NodeCommand {
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// The answer to an inbound custody push, stored off the event loop.
+    /// The loop sends it on the push's channel and frees the peer's stream.
+    BudCustodyAnswer {
+        channel:
+            request_response::ResponseChannel<crate::network::bud_protocol::BudCustodyResponse>,
+        peer_key: [u8; 32],
+        reply: crate::network::bud_protocol::BudCustodyResponse,
+    },
     /// Send one party request over `/budlum/bud/party/1`.
     PartyRequest {
         peer_id: PeerId,
@@ -5164,6 +5172,18 @@ impl Node {
                                     );
                                 }
                             }
+                            NodeCommand::BudCustodyAnswer {
+                                channel,
+                                peer_key,
+                                reply,
+                            } => {
+                                self.bud_peer_limiter.close_custody_stream(&peer_key);
+                                let _ = self
+                                    .swarm
+                                    .behaviour_mut()
+                                    .bud_custody
+                                    .send_response(channel, reply);
+                            }
                             NodeCommand::BudPushCustody {
                                 peer_id,
                                 request,
@@ -8153,7 +8173,7 @@ impl Node {
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::BudCustody(event)) => {
                             use crate::network::bud_protocol::{
-                                custody_receipt_digest, verify_bud_custody_response,
+                                verify_bud_custody_response,
                                 BudCustodyResponse,
                             };
                             match event {
@@ -8201,49 +8221,31 @@ impl Node {
                                             );
                                         continue;
                                     }
-                                    let holder = request.holder;
-                                    let object = request.object;
-                                    let segment = request.segment;
+                                    // Checking and storing a share waits on
+                                    // the chain actor. Awaited here, it held
+                                    // the whole event loop: on the rehearsal
+                                    // network a holder taking a 4 GiB object
+                                    // stopped answering sync and custody
+                                    // requests for minutes, and the next push
+                                    // timed out. The store runs beside the
+                                    // loop, bounded by the per-peer stream
+                                    // cap opened above, and its answer comes
+                                    // back as a command.
                                     let chain = self.chain.clone();
                                     let local_peer = self.peer_id;
-                                    let is_target_holder = matches!(
-                                        chain.validator_peer_id(holder).await,
-                                        Ok(Some(pk))
-                                            if crate::network::bud_protocol::ed25519_key_to_peer_id(
-                                                &pk,
-                                            ) == Ok(local_peer)
-                                    );
-                                    let res = if is_target_holder {
-                                        chain
-                                            .bud_store_verified_symbols(
-                                                holder,
-                                                object,
-                                                segment,
-                                                request.items,
-                                                true,
-                                            )
-                                            .await
-                                    } else {
-                                        Ok(Err(String::from(
-                                            "node is not the registered custody holder",
-                                        )))
-                                    };
-                                    self.bud_peer_limiter.close_custody_stream(&peer_key);
-                                    let reply = match res {
-                                        Ok(Ok(stored)) => BudCustodyResponse::Accepted {
-                                            stored,
-                                            receipt_digest: custody_receipt_digest(
-                                                &holder, &object, segment, stored,
-                                            ),
-                                        },
-                                        Ok(Err(err)) => BudCustodyResponse::Rejected(err),
-                                        Err(err) => BudCustodyResponse::Rejected(err.to_string()),
-                                    };
-                                    let _ = self
-                                        .swarm
-                                        .behaviour_mut()
-                                        .bud_custody
-                                        .send_response(channel, reply);
+                                    let answers = self.command_tx.clone();
+                                    tokio::spawn(async move {
+                                        let reply =
+                                            Self::answer_custody_push(&chain, local_peer, request)
+                                                .await;
+                                        let _ = answers
+                                            .send(NodeCommand::BudCustodyAnswer {
+                                                channel,
+                                                peer_key,
+                                                reply,
+                                            })
+                                            .await;
+                                    });
                                 }
                                 request_response::Event::Message {
                                     peer,
@@ -8309,6 +8311,46 @@ impl Node {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Node {
+    /// Check and keep one inbound custody push as its holder, and say how it
+    /// went. Takes the chain handle, not `&self`, so it runs beside the
+    /// event loop.
+    async fn answer_custody_push(
+        chain: &ChainHandle,
+        local_peer: PeerId,
+        request: crate::network::bud_protocol::BudCustodyRequest,
+    ) -> crate::network::bud_protocol::BudCustodyResponse {
+        use crate::network::bud_protocol::{custody_receipt_digest, BudCustodyResponse};
+        let crate::network::bud_protocol::BudCustodyRequest {
+            holder,
+            object,
+            segment,
+            items,
+        } = request;
+        let is_target_holder = matches!(
+            chain.validator_peer_id(holder).await,
+            Ok(Some(pk))
+                if crate::network::bud_protocol::ed25519_key_to_peer_id(&pk) == Ok(local_peer)
+        );
+        if !is_target_holder {
+            return BudCustodyResponse::Rejected(String::from(
+                "node is not the registered custody holder",
+            ));
+        }
+        match chain
+            .bud_store_verified_symbols(holder, object, segment, items, true)
+            .await
+        {
+            Ok(Ok(stored)) => BudCustodyResponse::Accepted {
+                stored,
+                receipt_digest: custody_receipt_digest(&holder, &object, segment, stored),
+            },
+            Ok(Err(err)) => BudCustodyResponse::Rejected(err),
+            Err(err) => BudCustodyResponse::Rejected(err.to_string()),
         }
     }
 }
@@ -10946,5 +10988,149 @@ mod identity_file_tests {
         chain_a_task.abort();
         chain_b_task.abort();
         chain_val_task.abort();
+    }
+
+    /// A custody push whose store waits on the chain actor does not hold the
+    /// holder's event loop. The holder's actor is fronted by a proxy that
+    /// never answers the holder lookup of the pushed share; while that push
+    /// waits, the holder still answers a command. Before, the handler awaited
+    /// the actor inside the loop: on the rehearsal network a holder taking a
+    /// 4 GiB object stopped answering sync and custody requests for minutes.
+    #[tokio::test]
+    async fn a_custody_push_waiting_on_the_chain_does_not_hold_the_event_loop() {
+        use crate::bud::custody::{CustodyProof, SUB_BLOCK};
+        use crate::bud::fountain::Symbol;
+        use crate::bud::symbol_protocol::VerifiedSymbolItem;
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::{ChainActor, ChainCommand, ChainHandle};
+        use crate::consensus::pow::PoWEngine;
+        use crate::network::bud_protocol::BudCustodyRequest;
+
+        const HOLDER: [u8; 32] = [7u8; 32];
+
+        let make_actor = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let blockchain = Blockchain::new(consensus, None, 45262, None);
+            let (actor, handle) = ChainActor::new(blockchain);
+            let task = tokio::spawn(async move {
+                actor.run().await;
+            });
+            (handle, task)
+        };
+
+        let (pusher_chain, pusher_actor) = make_actor();
+        let (holder_actor_handle, holder_actor) = make_actor();
+        let actor_tx = holder_actor_handle.command_sender();
+        let (proxy_tx, mut proxy_rx) = mpsc::channel::<ChainCommand>(1000);
+        let (lookup_seen_tx, mut lookup_seen_rx) = mpsc::channel::<()>(4);
+        let proxy = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(command) = proxy_rx.recv().await {
+                match command {
+                    ChainCommand::ValidatorPeerId(owner, reply) if owner == HOLDER => {
+                        held.push(reply);
+                        let _ = lookup_seen_tx.send(()).await;
+                    }
+                    other => {
+                        if actor_tx.send(other).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let make_node = |chain: ChainHandle| {
+            let mut node =
+                Node::with_key(chain, identity::Keypair::generate_ed25519(), false, false)
+                    .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        async fn next_listen_addr(node: &mut Node) -> Multiaddr {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    node.swarm.select_next_some().await
+                {
+                    return format!("{address}/p2p/{}", node.peer_id)
+                        .parse()
+                        .expect("full multiaddr");
+                }
+            }
+        }
+
+        let mut pusher = make_node(pusher_chain);
+        let mut holder = make_node(ChainHandle::new(proxy_tx));
+        let holder_addr = next_listen_addr(&mut holder).await;
+        let _ = next_listen_addr(&mut pusher).await;
+        let pusher_id = pusher.peer_id;
+        let holder_id = holder.peer_id;
+        pusher
+            .dial(&holder_addr.to_string())
+            .expect("dial the holder");
+        let pusher_pm = pusher.peer_manager.clone();
+        let holder_pm = holder.peer_manager.clone();
+        let pusher_client = pusher.get_client();
+        let holder_client = holder.get_client();
+        let pusher_task = tokio::spawn(async move { pusher.run().await });
+        let holder_task = tokio::spawn(async move { holder.run().await });
+
+        let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
+            pm.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_handshaked(peer)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !(handshaked(&pusher_pm, &holder_id) && handshaked(&holder_pm, &pusher_id)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the two nodes never handshaked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let request = BudCustodyRequest {
+            holder: HOLDER,
+            object: [9u8; 32],
+            segment: 0,
+            items: vec![VerifiedSymbolItem {
+                symbol: Symbol {
+                    segment: 0,
+                    esi: 0,
+                    data: vec![0u8; 8],
+                },
+                proof: CustodyProof {
+                    segment: 0,
+                    esi: 0,
+                    position: 0,
+                    sub_block: 0,
+                    bytes: [0u8; SUB_BLOCK],
+                    symbol_path: Vec::new(),
+                    root_path: Vec::new(),
+                    segment_root: [0u8; 32],
+                    segment_path: Vec::new(),
+                },
+            }],
+        };
+        let push =
+            tokio::spawn(async move { pusher_client.bud_push_custody(holder_id, request).await });
+        tokio::time::timeout(Duration::from_secs(30), lookup_seen_rx.recv())
+            .await
+            .expect("the holder never took up the push")
+            .expect("the proxy is running");
+
+        holder_client
+            .admin_list_banned_peers()
+            .await
+            .expect("the holder's event loop answers while the push waits on its chain");
+
+        push.abort();
+        pusher_task.abort();
+        holder_task.abort();
+        proxy.abort();
+        pusher_actor.abort();
+        holder_actor.abort();
     }
 }

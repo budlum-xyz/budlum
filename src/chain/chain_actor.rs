@@ -692,6 +692,13 @@ impl ChainHandle {
         Self { tx }
     }
 
+    /// The actor's command sender, for tests that stand between a node and
+    /// its actor.
+    #[cfg(test)]
+    pub(crate) fn command_sender(&self) -> mpsc::Sender<ChainCommand> {
+        self.tx.clone()
+    }
+
     pub async fn get_height(&self) -> u64 {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetHeight(tx)).await;
