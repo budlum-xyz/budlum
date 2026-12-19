@@ -627,6 +627,11 @@ pub enum ChainCommand {
         owner: Address,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
+    /// The members of the Garden this chain is, by address; empty on any
+    /// other chain.
+    GardenMembers {
+        response: oneshot::Sender<Vec<Address>>,
+    },
     /// The open folders among `owner`'s NFTs, each with its members in order.
     VaultFoldersOf {
         owner: Address,
@@ -2824,6 +2829,16 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// The members of the Garden this chain is; empty on any other chain.
+    pub async fn garden_members(&self) -> Vec<Address> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GardenMembers { response: tx })
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
     /// The open folders among `owner`'s NFTs, each with its members.
     pub async fn vault_folders_of(&self, owner: Address) -> Vec<(u64, Vec<u64>)> {
         let (tx, rx) = oneshot::channel();
@@ -4308,6 +4323,14 @@ impl ChainActor {
                         .cloned()
                         .collect();
                     let _ = response.send(nfts);
+                }
+                ChainCommand::GardenMembers { response } => {
+                    let members = if crate::garden::is_garden_chain_id(self.blockchain.chain_id) {
+                        crate::garden::membership::members(&self.blockchain.state)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = response.send(members);
                 }
                 ChainCommand::VaultFoldersOf { owner, response } => {
                     let state = &self.blockchain.state;

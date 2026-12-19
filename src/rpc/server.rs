@@ -7069,6 +7069,16 @@ impl BudlumApiServer for RpcServer {
         }
     }
 
+    async fn garden_members(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let members = self.chain.garden_members().await;
+        Ok(serde_json::Value::Array(
+            members
+                .into_iter()
+                .map(|a| serde_json::Value::String(format!("0x{}", a.to_hex())))
+                .collect(),
+        ))
+    }
+
     async fn vault_folders(&self, address: String) -> Result<serde_json::Value, ErrorObjectOwned> {
         let clean = address.strip_prefix("0x").unwrap_or(&address);
         let owner = Address::from_hex(clean).map_err(|e| {

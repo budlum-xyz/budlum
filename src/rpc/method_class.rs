@@ -236,6 +236,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_socialGetPost", Public, Read),
     row("bud_socialGetProfile", Public, Read),
     row("bud_socialGetFeed", Public, Read),
+    row("bud_gardenMembers", Public, Read),
     row("bud_vaultFolders", Public, Read),
     row("bud_socialPreparePost", Public, TxSubmit),
     row("bud_gatewayFetchContent", Public, Read),

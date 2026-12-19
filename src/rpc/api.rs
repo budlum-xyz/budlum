@@ -1099,6 +1099,11 @@ pub trait BudlumApi {
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The members of the Garden this node serves, by address. Empty on a
+    /// chain that is not a Garden.
+    #[method(name = "bud_gardenMembers")]
+    async fn garden_members(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The open vault folders `address` owns, each with its member NFTs in
     /// order. A folder holds posts by id; nothing is copied into it.
     #[method(name = "bud_vaultFolders")]

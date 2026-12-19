@@ -3443,6 +3443,19 @@
       "x-listener": "public"
     },
     {
+      "description": "The members of the Garden this node serves, by address. Empty on a\nchain that is not a Garden.",
+      "name": "bud_gardenMembers",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The members of the Garden this node serves, by address.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The open vault folders `address` owns, each with its member NFTs in\norder. A folder holds posts by id; nothing is copied into it.",
       "name": "bud_vaultFolders",
       "paramStructure": "by-position",

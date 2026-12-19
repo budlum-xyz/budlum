@@ -33,3 +33,10 @@ async fn vault_folders_refuses_an_unreadable_address() {
     let refused = server.vault_folders("not-an-address".to_string()).await.expect_err("refused");
     assert_eq!(refused.code(), -32602);
 }
+
+#[tokio::test]
+async fn garden_members_is_empty_off_a_garden() {
+    let server = server().await;
+    let members = server.garden_members().await.expect("answered");
+    assert_eq!(members, serde_json::json!([]));
+}
