@@ -331,6 +331,8 @@ pub struct View<'a> {
     pub directory: &'a Directory,
     /// The chain parameters.
     pub params: &'a BudParams,
+    /// Whether the Garden small-cluster rule is in force.
+    pub small_cluster: bool,
 }
 
 impl View<'_> {
@@ -356,6 +358,7 @@ impl View<'_> {
     #[must_use]
     pub const fn rule(&self) -> Rule {
         Rule::new(&self.params.placement, self.record.symbols_per_segment)
+            .with_small_cluster(self.small_cluster)
     }
 
     fn seed(&self) -> Option<[u8; 32]> {

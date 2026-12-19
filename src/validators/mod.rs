@@ -141,6 +141,14 @@ pub enum ValidatorTx {
     /// `ResumeValidator`: lift a suspension. Takes effect
     /// one epoch later. The mobile app sends it by itself.
     Resume,
+    /// Join a Garden with an invite a member signed. Open only on a Garden
+    /// chain id ([`crate::garden::membership`]); the sender becomes a
+    /// validator with no stake.
+    GardenJoin {
+        invite: Box<crate::garden::invite::GardenInvite>,
+    },
+    /// Leave a Garden. The sender leaves; nobody can name anyone else.
+    GardenLeave,
 }
 
 fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
@@ -310,7 +318,10 @@ impl ValidatorTx {
                 }
                 Ok(())
             }
-            Self::Resume => Ok(()),
+            Self::Resume | Self::GardenLeave => Ok(()),
+            Self::GardenJoin { invite } => invite.check_shape().map_err(|refusal| {
+                ValidatorError::new(refusal.code(), refusal.reason())
+            }),
         }
     }
 }

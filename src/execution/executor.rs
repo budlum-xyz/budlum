@@ -4311,6 +4311,30 @@ impl Executor {
                     ValidatorTx::Resume => {
                         state.liveness.request_resume(&tx.from, epoch);
                     }
+                    // A Garden join or leave moves no value (`check_join`
+                    // and `check_leave` refuse an amount or a fee), so the
+                    // balance step below takes nothing.
+                    ValidatorTx::GardenJoin { invite } => {
+                        crate::garden::membership::apply_join(
+                            state,
+                            tx.chain_id,
+                            &tx.from,
+                            tx.amount,
+                            tx.fee,
+                            invite,
+                        )
+                        .map_err(|e| BudlumError::validation(e.code, e.message))?;
+                    }
+                    ValidatorTx::GardenLeave => {
+                        crate::garden::membership::apply_leave(
+                            state,
+                            tx.chain_id,
+                            &tx.from,
+                            tx.amount,
+                            tx.fee,
+                        )
+                        .map_err(|e| BudlumError::validation(e.code, e.message))?;
+                    }
                 }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(total_cost).ok_or_else(|| {

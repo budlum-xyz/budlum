@@ -1380,6 +1380,13 @@ async fn async_main() {
     .with_metrics(metrics.clone())
     .with_sharding(sharding_config);
 
+    // The Garden profile is in force only on a Garden chain id: there the
+    // B.U.D. small-cluster rule lets one to three members hold every object.
+    if budlum_core::garden::profile_for(chain_id).is_some() {
+        blockchain.state.bud.enable_small_cluster();
+        tracing::info!("Garden profile in force on chain {chain_id}");
+    }
+
     if let Some((backup_storage, backup_dir, backup_interval, retention_count)) = backup_schedule {
         tokio::spawn(async move {
             // Blockchain initialization (including genesis) completed before
@@ -1628,10 +1635,14 @@ async fn async_main() {
         eprintln!("CRITICAL SECURITY FAILURE: {e}");
         std::process::exit(1);
     });
+    // A Garden finds its members on one local network without internet, so
+    // its profile turns local discovery on unless the operator said no.
+    let garden_discovery = budlum_core::garden::profile_for(chain_id)
+        .is_some_and(|profile| profile.local_discovery);
     let mdns_enabled = !sentry_policy.is_discovery_disabled()
         && config
             .mdns_enabled
-            .unwrap_or(network.security_config().mdns_enabled);
+            .unwrap_or(garden_discovery || network.security_config().mdns_enabled);
 
     // The party store keeps session secrets under a key only this node's
     // identity derives.
@@ -2322,6 +2333,16 @@ async fn async_main() {
                 let mut hold_deadline: Option<tokio::time::Instant> = None;
                 loop {
                     tick.tick().await;
+                    // Under the Garden profile a node that has nothing to
+                    // include produces nothing: an idle Garden spends no
+                    // battery on empty blocks. Every other chain keeps its
+                    // own schedule (`should_produce` is always true there).
+                    if !budlum_core::garden::should_produce(
+                        chain_id,
+                        chain_p.get_mempool_size().await,
+                    ) {
+                        continue;
+                    }
                     // A node that is catching up produces nothing. Two nodes on
                     // a mesh that is still forming otherwise build the same
                     // height at once - each has only genesis, each is the

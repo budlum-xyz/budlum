@@ -3860,6 +3860,33 @@ impl AccountState {
                     ));
                 }
             }
+            ValidatorTx::GardenJoin { invite } => {
+                crate::garden::membership::check_join(
+                    self,
+                    tx.chain_id,
+                    &tx.from,
+                    tx.amount,
+                    tx.fee,
+                    invite,
+                )
+                .map_err(|e| ValidatorError {
+                    code: e.code,
+                    message: e.message,
+                })?;
+            }
+            ValidatorTx::GardenLeave => {
+                crate::garden::membership::check_leave(
+                    self,
+                    tx.chain_id,
+                    &tx.from,
+                    tx.amount,
+                    tx.fee,
+                )
+                .map_err(|e| ValidatorError {
+                    code: e.code,
+                    message: e.message,
+                })?;
+            }
             ValidatorTx::Resume => {
                 if tx.amount != 0 {
                     return Err(refuse(

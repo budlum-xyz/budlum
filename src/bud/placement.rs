@@ -163,7 +163,14 @@ pub struct Rule {
     pub max_mobile: u32,
     /// Committed symbols per segment (`E_max`).
     pub space: u32,
+    /// The Garden profile's small-cluster rule: below four Full holders,
+    /// every holder takes a share of every segment instead of the segment
+    /// being refused. Off everywhere else.
+    pub small_cluster: bool,
 }
+
+/// Below this many Full holders the small-cluster rule applies.
+pub const SMALL_CLUSTER_BELOW: u32 = 4;
 
 impl Rule {
     /// The rule of `params` over a committed space of `space` symbols.
@@ -174,7 +181,15 @@ impl Rule {
             max_full: params.max_full_holders,
             max_mobile: params.max_mobile_holders,
             space,
+            small_cluster: false,
         }
+    }
+
+    /// The same rule with the small-cluster rule turned on or off.
+    #[must_use]
+    pub const fn with_small_cluster(mut self, on: bool) -> Self {
+        self.small_cluster = on;
+        self
     }
 }
 
@@ -350,6 +365,9 @@ pub fn place_segment(
     }
     let full_ranked = rank(seed, commitment, segment, directory, Class::Full);
     let available = u32::try_from(full_ranked.len()).unwrap_or(u32::MAX);
+    if rule.small_cluster && available >= 1 && available < SMALL_CLUSTER_BELOW {
+        return place_small_cluster(&full_ranked, k, directory, rule);
+    }
     let needed = rule.min_full.max(4);
     if available < needed {
         return Err(PlacementError::NotEnoughHolders {
@@ -441,6 +459,52 @@ pub fn place_segment(
     })
 }
 
+/// The small-cluster placement: with one to three Full holders every holder
+/// takes the same number of symbols, as many as the first half of the
+/// committed space allows up to `k + 2`, so each holder alone can decode the
+/// segment when the space is wide enough. The tolerated failures are the
+/// holders that can go while the rest still hold `k + 2`.
+fn place_small_cluster(
+    full_ranked: &[usize],
+    k: u32,
+    directory: &Directory,
+    rule: &Rule,
+) -> Result<SegmentPlacement, PlacementError> {
+    let n = u32::try_from(full_ranked.len()).unwrap_or(u32::MAX);
+    let need = k.saturating_add(2);
+    let half = u64::from(rule.space) / 2;
+    let fit = u32::try_from(half / u64::from(n.max(1))).unwrap_or(u32::MAX);
+    let s = need.min(fit);
+    if s == 0 || u64::from(s) * u64::from(n) < u64::from(need) {
+        return Err(PlacementError::SpaceTooSmall {
+            needed: u64::from(need).saturating_mul(2),
+            space: rule.space,
+        });
+    }
+    let holding = need.div_ceil(s);
+    let faults = n.saturating_sub(holding);
+    let mut shares = Vec::with_capacity(full_ranked.len());
+    let mut next: u32 = 0;
+    for &i in full_ranked {
+        let Some(h) = directory.holders.get(i) else {
+            continue;
+        };
+        shares.push(Share {
+            validator: h.address,
+            class: Class::Full,
+            first_esi: next,
+            symbols: s,
+        });
+        next = next.saturating_add(s);
+    }
+    Ok(SegmentPlacement {
+        shares,
+        full: n,
+        faults,
+        per_holder: s,
+    })
+}
+
 /// The holder a lost share of a segment moves to: the best-ranked holder of
 /// the same class (a Full holder when no Mobile one is left) that is not in
 /// `exclude`. `seed` is the seed of the epoch the loss is final in.
@@ -487,6 +551,7 @@ mod tests {
         max_full: 128,
         max_mobile: 1024,
         space: 16_384,
+        small_cluster: false,
     };
 
     #[test]

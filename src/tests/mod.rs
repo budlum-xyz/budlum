@@ -201,6 +201,8 @@ pub mod regression_ops_crypto;
 
 // Validator classes and the single registration door.
 #[cfg(test)]
+pub mod garden;
+#[cfg(test)]
 pub mod validator_classes;
 
 // The B.U.D. storage door end to end.

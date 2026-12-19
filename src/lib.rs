@@ -31,6 +31,8 @@ pub mod education_domain;
 pub mod error;
 pub mod execution;
 pub mod explorer_evidence;
+/// The Garden profile: an isolated `PoA` network that grows by invitation.
+pub mod garden;
 pub mod light_client;
 pub mod mempool;
 pub mod network;

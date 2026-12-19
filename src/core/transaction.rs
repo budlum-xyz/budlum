@@ -3024,6 +3024,23 @@ fn encode_validator_tx(tx: &crate::validators::ValidatorTx, out: &mut Vec<u8>) {
         ValidatorTx::Resume => {
             put_u8(out, 4);
         }
+        ValidatorTx::GardenJoin { invite } => {
+            put_u8(out, 5);
+            put_u64(out, invite.chain_id);
+            put_fixed(out, &invite.genesis);
+            put_fixed(out, &invite.inviter);
+            put_u64(out, invite.expires_unix_secs);
+            put_u64(out, u64::from(invite.max_uses));
+            put_fixed(out, &invite.nonce);
+            put_u64(out, invite.peers.len() as u64);
+            for peer in &invite.peers {
+                put_string(out, peer);
+            }
+            put_bytes(out, &invite.signature);
+        }
+        ValidatorTx::GardenLeave => {
+            put_u8(out, 6);
+        }
     }
 }
 

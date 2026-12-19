@@ -905,6 +905,11 @@ pub struct BudRegistry {
     /// The node-local similarity index: not consensus state, rebuilt from
     /// the records' sketches.
     sketch_index: SketchIndex,
+    /// The Garden small-cluster rule ([`super::placement::Rule::small_cluster`]).
+    /// Node configuration, not consensus state: every node of a Garden turns
+    /// it on from the chain id when it starts, no other chain ever does, and
+    /// it is never serialized, so testnet and mainnet roots are unchanged.
+    small_cluster: bool,
     /// The chain's B.U.D. parameters, from genesis and governance.
     params: BudParams,
     /// The custodian directory of the current epoch.
@@ -1178,6 +1183,7 @@ impl From<FlatRegistry> for BudRegistry {
             party_nfts: f.party_nfts.into_iter().collect(),
             epoch_roots: f.epoch_roots.into_iter().collect(),
             sketch_index,
+            small_cluster: false,
             params: f.params,
             directory: f.directory,
             snapshots: f.snapshots.into_iter().collect(),
@@ -2207,7 +2213,7 @@ impl BudRegistry {
         let standalone = quote(object_len)?;
         let derivative = delta_len.map(quote).transpose()?;
         let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
-        let needed = self.params.placement.min_full_holders.max(4);
+        let needed = self.needed_holders();
         let (fault_tolerance, symbols_per_holder) =
             super::placement::fault_base(full, standalone.max_source_symbols);
         Ok(StoragePlan {
@@ -2235,11 +2241,33 @@ impl BudRegistry {
         })
     }
 
+    /// Turn the Garden small-cluster rule on. A node calls this at start when
+    /// its chain id is a Garden chain id ([`crate::garden::profile_for`]).
+    pub fn enable_small_cluster(&mut self) {
+        self.small_cluster = true;
+    }
+
+    /// Whether the Garden small-cluster rule is in force.
+    #[must_use]
+    pub const fn small_cluster(&self) -> bool {
+        self.small_cluster
+    }
+
+    /// The Full custodians a registration needs: four for the fault base,
+    /// one under the Garden small-cluster rule.
+    fn needed_holders(&self) -> u32 {
+        if self.small_cluster {
+            1
+        } else {
+            self.params.placement.min_full_holders.max(4)
+        }
+    }
+
     /// Refuse a registration while the directory has fewer Full custodians
     /// than the fault base needs.
     fn check_holders(&self) -> Result<(), RegistryError> {
         let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
-        let needed = self.params.placement.min_full_holders.max(4);
+        let needed = self.needed_holders();
         if full < needed {
             return Err(RegistryError::NotEnoughHolders { full, needed });
         }
@@ -2297,6 +2325,7 @@ impl BudRegistry {
             custody: &obj.custody,
             directory,
             params: &self.params,
+            small_cluster: self.small_cluster,
         })
     }
 
