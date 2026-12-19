@@ -23,6 +23,8 @@
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
 
+#[path = "testnet_rehearsal_machine.rs"]
+mod machine;
 #[path = "testnet_rehearsal_storage.rs"]
 mod storage;
 use std::collections::BTreeSet;
@@ -403,6 +405,9 @@ struct LocalStack {
     storage_door: String,
     validators: Vec<Option<Child>>,
     services: Vec<Child>,
+    /// Writes `machine.log` beside the node logs while the stack runs, so a
+    /// kept log set says whether the machine itself ran short.
+    _machine: Box<machine::MachineWatch>,
 }
 
 impl Drop for LocalStack {
@@ -553,6 +558,10 @@ impl LocalStack {
             let _ = fs::set_permissions(&ceremony_dir, fs::Permissions::from_mode(0o700));
         }
 
+        let watch = Box::new(machine::MachineWatch::start(
+            logs_dir.join("machine.log"),
+            work_dir.clone(),
+        ));
         let mut stack = Self {
             work_dir,
             ceremony_dir,
@@ -564,6 +573,7 @@ impl LocalStack {
             storage_door: String::new(),
             validators: (0..seats).map(|_| None).collect(),
             services: Vec::new(),
+            _machine: watch,
         };
         stack.assemble_ceremony(root)?;
         stack.storage_door = stack.storage_door_identity(root)?;
