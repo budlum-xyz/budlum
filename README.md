@@ -237,8 +237,9 @@ budlum-core --config config/testnet.toml
 
 `<TESTNET_DOMAIN>` is published by the operators at launch. The testnet is a
 multi-device network: at least eight validators in each lane plus the echo
-domains' own operators. There is no single-device mode, and Garden also needs
-more than one device.
+domains' own operators. There is no single-device testnet. A Garden is
+different: it is an isolated `PoA` network of its own, and a Garden of one
+device produces blocks (`garden_one_device_produces_blocks`).
 
 ### Wallet, funds, first transaction
 

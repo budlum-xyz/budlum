@@ -138,8 +138,9 @@ sealed content is off by design. Each verdict is proved by a test named in
 
 ## Network shape
 
-The testnet is a multi-device network. There is no single-device mode, and
-Garden also needs more than one device. The smallest healthy network is eight
+The testnet is a multi-device network with no single-device mode. A Garden
+is not part of it: a Garden is an isolated `PoA` network, and a Garden of one
+device produces blocks (`garden_one_device_produces_blocks`). The smallest healthy network is eight
 lane A validators, eight lane B validators, four PoA authorities, four BFT
 validators and at least one PoW miner, each on its own machine.
 

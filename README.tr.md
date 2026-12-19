@@ -205,7 +205,9 @@ budlum-core --config config/testnet.toml
 
 `<TESTNET_DOMAIN>` lansmanda işletmecilerce yayımlanır. Testnet çok cihazlı
 bir ağdır: her şeritte en az sekiz doğrulayıcı ve yankı alanlarının kendi
-işletmecileri. Tek cihaz kipi yoktur; Garden da birden çok cihaz ister.
+işletmecileri. Tek cihazlı testnet yoktur. Garden ise kendi başına yalıtılmış
+bir `PoA` ağıdır ve tek cihazlı bir Garden blok üretir
+(`garden_one_device_produces_blocks`).
 
 ### Cüzdan, bakiye, ilk işlem
 

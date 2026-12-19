@@ -36,7 +36,9 @@ never rebuild the words. With neither the words nor guardian shares, your
 sealed data cannot be opened.
 
 **Can I run a node or Garden on one device?**
-No. The network is multi-device, and Garden also needs more than one device.
+Not the testnet: it is a multi-device network. A Garden, yes: it is an
+isolated `PoA` network, every member is a validator, and a Garden of one
+device produces blocks (`garden_one_device_produces_blocks`).
 
 **Can I take back content I shared?**
 You can revoke the grant (`bud storage revoke`). To change the key as well,
