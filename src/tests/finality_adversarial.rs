@@ -1978,3 +1978,89 @@ fn an_invalid_nonempty_lane_attestation_cannot_claim_a_slot() -> Result<(), Stri
     assert!(harness.node.handle_precommit(authentic)?.is_none());
     Ok(())
 }
+
+/// A round opened over a subject the node no longer holds starts over on the
+/// subject it holds, and a refusal that only reflects the node's view of the
+/// checkpoint is told apart from misbehaviour. On the rehearsal network a node
+/// that had just reorged refused every honest attestation as another subject,
+/// banned the RPC node relaying them, and every B.U.D. push that node relayed
+/// from then on closed with `ConnectionClosed`.
+#[test]
+fn a_superseded_round_starts_over_and_a_view_difference_is_not_misbehaviour() -> Result<(), String>
+{
+    use crate::consensus::ldf::aggregate::{LdfAttestation, LdfRound};
+    use crate::consensus::ldf::sig::Lane;
+
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    let height = harness.height;
+    let held = harness
+        .node
+        .ldf_subjects
+        .get(&height)
+        .cloned()
+        .ok_or("checkpoint subject")?;
+    let mut superseded = held.clone();
+    superseded.block_hash[0] ^= 1;
+    harness
+        .node
+        .ldf_rounds
+        .insert(height, LdfRound::new(superseded.clone()));
+
+    harness.attest_lane_b(1)?;
+    assert_eq!(
+        harness.node.ldf_rounds.get(&height).map(LdfRound::digest),
+        Some(held.digest())
+    );
+
+    let (member, signer) = harness.committee.get_mut(1).ok_or("seat 1")?;
+    let other_subject = LdfAttestation {
+        lane: Lane::B,
+        checkpoint_height: height,
+        subject_digest: superseded.digest(),
+        member: *member,
+        signature: signer.sign(height, &superseded.message(Lane::B))?,
+    };
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(other_subject.clone())
+        .err()
+        .ok_or("another subject was taken")?;
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
+
+    let ahead = LdfAttestation {
+        checkpoint_height: height + 1,
+        ..other_subject
+    };
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(ahead)
+        .err()
+        .ok_or("an attestation without a subject was taken")?;
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
+
+    let (member, signer) = harness.committee.get_mut(2).ok_or("seat 2")?;
+    let mut forged = LdfAttestation {
+        lane: Lane::B,
+        checkpoint_height: height,
+        subject_digest: held.digest(),
+        member: *member,
+        signature: signer.sign(height, &held.message(Lane::B))?,
+    };
+    forged.signature[5] ^= 1;
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(forged)
+        .err()
+        .ok_or("a forged attestation was taken")?;
+    assert!(
+        !Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
+    Ok(())
+}

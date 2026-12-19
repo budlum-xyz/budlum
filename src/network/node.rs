@@ -6888,9 +6888,11 @@ impl Node {
                                                 self.peer_manager_lock().report_good_behavior(&peer_id);
                                             }
                                             Ok(None) => {}
-                                            Err(e) if e.contains("No checkpoint subject") => {
+                                            Err(e) if crate::chain::blockchain::Blockchain::ldf_refusal_is_a_view_difference(&e) => {
                                                 // This node has not applied the checkpoint
-                                                // yet: information, not misbehaviour.
+                                                // yet, or holds another block at it: a view,
+                                                // not misbehaviour.
+                                                tracing::debug!("LdfAttestation from {peer_id} not taken: {e}");
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 continue;
                                             }

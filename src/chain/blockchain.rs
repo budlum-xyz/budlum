@@ -3926,35 +3926,90 @@ impl Blockchain {
     /// the block committed, the previous certificate and the lane set roots,
     /// all as of the end of the block.
     fn record_ldf_subject(&mut self, block: &Block) {
-        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
-            return;
-        }
-        let decode = |hex_str: &str| {
-            hex::decode(hex_str)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        };
-        let (Some(block_hash), Some(state_root)) = (decode(&block.hash), decode(&block.state_root))
+        let Some(subject) = Self::ldf_subject_of(self.chain_id, block, &self.state.settlement.ldf)
         else {
             return;
-        };
-        let ldf = &self.state.settlement.ldf;
-        let subject = crate::consensus::ldf::certificate::CheckpointSubject {
-            chain_id: self.chain_id,
-            height: block.index,
-            block_hash,
-            lock_hash: ldf.last_lock_hash(),
-            state_root,
-            prev_certificate: ldf.last_certificate,
-            lane_set_roots: ldf.lane_set_roots(),
-            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
-                .finality_policy_id,
         };
         self.ldf_subjects.insert(block.index, subject);
         let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
         self.ldf_subjects = self.ldf_subjects.split_off(&floor);
         self.ldf_rounds = self.ldf_rounds.split_off(&floor);
         self.ldf_signed = self.ldf_signed.split_off(&floor);
+    }
+
+    /// The checkpoint subject of `block` as of the end of the block, given
+    /// the LDF state the block committed; `None` off a checkpoint height or
+    /// for a block whose hash or state root is not 32 bytes of hex.
+    fn ldf_subject_of(
+        chain_id: u64,
+        block: &Block,
+        ldf: &crate::consensus::ldf::LdfState,
+    ) -> Option<crate::consensus::ldf::certificate::CheckpointSubject> {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, chain_id) {
+            return None;
+        }
+        let decode = |hex_str: &str| {
+            hex::decode(hex_str)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        };
+        Some(crate::consensus::ldf::certificate::CheckpointSubject {
+            chain_id,
+            height: block.index,
+            block_hash: decode(&block.hash)?,
+            lock_hash: ldf.last_lock_hash(),
+            state_root: decode(&block.state_root)?,
+            prev_certificate: ldf.last_certificate,
+            lane_set_roots: ldf.lane_set_roots(),
+            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(chain_id)
+                .finality_policy_id,
+        })
+    }
+
+    /// After a reorg from `fork_point`, hold the subjects of the adopted
+    /// chain. Every subject and every open round at or above the fork point
+    /// was derived from the abandoned blocks: kept, it refuses each honest
+    /// attestation of the checkpoint as another subject, so the node never
+    /// gathers that certificate and treats every peer relaying the
+    /// attestations as misbehaving. `ldf_signed` is kept on purpose: this
+    /// node already signed the abandoned subject at those heights, and
+    /// signing the new one as well would be equivocation.
+    fn replace_ldf_subjects_from(
+        &mut self,
+        fork_point: u64,
+        subjects: Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+    ) {
+        self.ldf_subjects.retain(|height, _| *height < fork_point);
+        self.ldf_rounds.retain(|height, _| *height < fork_point);
+        for subject in subjects {
+            if subject.height >= fork_point {
+                self.ldf_subjects.insert(subject.height, subject);
+            }
+        }
+        let tip = self.chain.last().map_or(0, |block| block.index);
+        let floor = tip.saturating_sub(Self::LDF_ROUND_WINDOW);
+        self.ldf_subjects = self.ldf_subjects.split_off(&floor);
+    }
+
+    /// Whether a refusal from [`Self::handle_ldf_attestation`] says only that
+    /// this node sees the checkpoint differently from the attestation: no
+    /// subject for the height yet, or another subject at it (a node that has
+    /// not applied the checkpoint, or sits on the other side of a fork). That
+    /// is no evidence against the peer that sent or relayed it, so the
+    /// network layer ignores the message instead of scoring the peer: on the
+    /// rehearsal network a node that had just reorged banned the RPC node
+    /// relaying the honest attestations, and every B.U.D. push that node
+    /// relayed to it from then on closed with `ConnectionClosed`. A
+    /// non-member signer, a signature that does not verify or a full round
+    /// is still misbehaviour.
+    #[must_use]
+    pub fn ldf_refusal_is_a_view_difference(error: &str) -> bool {
+        error.starts_with("No checkpoint subject")
+            || error
+                == format!(
+                    "LDF attestation refused: {:?}",
+                    crate::consensus::ldf::aggregate::AggregateError::WrongSubject
+                )
     }
 
     /// Take one lane attestation into the round of its checkpoint, and import
@@ -3980,6 +4035,16 @@ impl Blockchain {
             .get(&height)
             .cloned()
             .ok_or_else(|| format!("No checkpoint subject for height {height} yet"))?;
+        // A round opened over a subject this node no longer holds gathers
+        // nothing: every honest attestation would be refused as another
+        // subject. It starts over on the subject held now.
+        if self
+            .ldf_rounds
+            .get(&height)
+            .is_some_and(|round| round.digest() != subject.digest())
+        {
+            self.ldf_rounds.remove(&height);
+        }
         let ldf = &self.state.settlement.ldf;
         let round = self
             .ldf_rounds
@@ -8070,6 +8135,23 @@ impl Blockchain {
     }
 
     fn validate_candidate_chain(&self, chain: &[Block]) -> Result<AccountState, String> {
+        self.replay_candidate_chain(chain).map(|(state, _)| state)
+    }
+
+    /// [`Self::validate_candidate_chain`], also returning the checkpoint
+    /// subject of every checkpoint block it replayed, each derived from the
+    /// state that block committed.
+    fn replay_candidate_chain(
+        &self,
+        chain: &[Block],
+    ) -> Result<
+        (
+            AccountState,
+            Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+        ),
+        String,
+    > {
+        let mut subjects = Vec::new();
         let aggregation = self.aggregation_params();
         let genesis = chain
             .first()
@@ -8226,9 +8308,14 @@ impl Blockchain {
             }
             self.validate_shards_root(&next_state, block)
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
+            subjects.extend(Self::ldf_subject_of(
+                self.chain_id,
+                block,
+                &next_state.settlement.ldf,
+            ));
             state = next_state;
         }
-        Ok(state)
+        Ok((state, subjects))
     }
 
     /// The shards commitment rule, the same on the tip and on a reorg
@@ -8500,7 +8587,7 @@ impl Blockchain {
             return Err("Candidate chain conflicts with finalized checkpoint hash".into());
         }
 
-        let new_state = self.validate_candidate_chain(&new_chain)?;
+        let (new_state, new_subjects) = self.replay_candidate_chain(&new_chain)?;
 
         // Replay the new fork the way it will be persisted, BEFORE anything
         // changes. A state root mismatch here (for example the PoA stamp
@@ -8538,6 +8625,7 @@ impl Blockchain {
         self.reorg_anchors.retain(|(idx, _, _)| *idx < fork_point);
         self.chain = new_chain;
         self.state = new_state;
+        self.replace_ldf_subjects_from(fork_point as u64, new_subjects);
         self.aggregation_after_commit(fork_point);
         if let Some(tip) = self.chain.last().cloned() {
             self.maybe_record_reorg_anchor(tip.index as usize, &tip.hash, &tip.state_root);
@@ -14716,6 +14804,52 @@ mod bond_and_reorg_tests {
         assert!(left
             .validator_snapshots
             .contains_key(&left.state.epoch_index));
+    }
+
+    /// A reorg across a checkpoint height holds the subject of the adopted
+    /// block there, and drops the round opened over the abandoned one. Before,
+    /// the abandoned subject stayed: every honest attestation of the
+    /// checkpoint was refused as another subject and the node never gathered
+    /// that certificate.
+    #[test]
+    fn a_reorg_across_a_checkpoint_holds_the_adopted_subject() {
+        use crate::consensus::ldf::aggregate::LdfRound;
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let checkpoint =
+            crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("left.db").to_str().unwrap()).unwrap();
+        let mut left = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), chain_id, None);
+        let mut right = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        let common_producer = Address::from([1u8; 32]);
+        for _ in 1..checkpoint {
+            left.produce_block(common_producer).unwrap();
+            right.produce_block(common_producer).unwrap();
+        }
+        left.produce_block(Address::from([2u8; 32])).unwrap();
+        for _ in 0..2 {
+            right.produce_block(Address::from([3u8; 32])).unwrap();
+        }
+        let abandoned = left.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        let adopted = right.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        assert_ne!(abandoned.digest(), adopted.digest());
+        left.ldf_rounds.insert(checkpoint, LdfRound::new(abandoned));
+        let earlier = left
+            .ldf_subjects
+            .range(..checkpoint)
+            .last()
+            .map(|(h, s)| (*h, s.clone()));
+
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+
+        assert_eq!(left.ldf_subjects.get(&checkpoint), Some(&adopted));
+        assert!(!left.ldf_rounds.contains_key(&checkpoint));
+        if let Some((height, subject)) = earlier {
+            assert_eq!(left.ldf_subjects.get(&height), Some(&subject));
+        }
     }
 
     /// A reorg returns the transactions of the orphaned blocks to the
