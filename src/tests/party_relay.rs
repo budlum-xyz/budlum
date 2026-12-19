@@ -113,6 +113,12 @@ fn a_node_behind_nat_reserves_on_a_hop_relay() {
 /// address, and a ping round-trips over the relayed, encrypted connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_unreachable_nodes_meet_through_a_relay() {
+    meet_through_a_relay().await;
+}
+
+/// Run a relay and two nodes with no reachable listen address, and require
+/// the second to reach the first through the relay alone.
+pub(crate) async fn meet_through_a_relay() {
     let mut relay_node = server();
     let relay_id = *relay_node.local_peer_id();
     let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap_or_else(|_| Multiaddr::empty());

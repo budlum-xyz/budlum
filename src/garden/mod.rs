@@ -17,6 +17,8 @@
 //! * [`membership`]: the two Garden transactions, join and leave. There is
 //!   no transaction that removes, mutes or freezes another member, or that
 //!   closes the Garden: the type does not exist.
+//! * [`availability`]: an object whose holders are away is unreachable, not
+//!   lost; it is lost only when no member may still keep a share.
 //! * [`GardenProfile`]: the parameters of a network that moves no value: no
 //!   stake, no fee and no reward, discovery on the local network, and no
 //!   empty block while nothing is pending.
@@ -26,6 +28,7 @@
 //! ingest ([`crate::settlement::domains::check_ingest_garden_domain_reservation`]),
 //! so a Garden never registers with the testnet and bridges nothing.
 
+pub mod availability;
 pub mod invite;
 pub mod membership;
 
