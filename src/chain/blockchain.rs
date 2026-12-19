@@ -4589,6 +4589,56 @@ impl Blockchain {
         }
     }
 
+    /// Whether `tx` is a deep lock record the chain can no longer take:
+    /// the state already holds a deep lock at its height or above, and
+    /// `apply_deep_lock` refuses every record that is not above the last
+    /// one. Every validator submits the record of the same checkpoint from
+    /// its own account, so all but the first one included end up here.
+    fn deep_lock_is_settled(&self, tx: &Transaction) -> bool {
+        use crate::core::transaction::TransactionType;
+        use crate::settlement::domains::SettlementTx;
+        let TransactionType::Settlement(SettlementTx::DeepLock(lock)) = &tx.tx_type else {
+            return false;
+        };
+        self.state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .is_some_and(|held| lock.height() <= held.height())
+    }
+
+    /// Take out of the pool the deep lock records the chain can no longer
+    /// take. Left in, such a record never enters a block (the producer's
+    /// execution refuses it) and never fails the pool's own check, so it
+    /// holds its sender's nonce until its TTL: the validator's custody duty
+    /// and every other transaction of its account stall behind it.
+    fn drop_settled_deep_locks(&mut self) {
+        let Some(held) = self
+            .state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .map(|l| l.height())
+        else {
+            return;
+        };
+        let dropped = self.mempool.remove_dead(|tx| {
+            use crate::core::transaction::TransactionType;
+            use crate::settlement::domains::SettlementTx;
+            matches!(
+                &tx.tx_type,
+                TransactionType::Settlement(SettlementTx::DeepLock(lock)) if lock.height() <= held
+            )
+        });
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
+            }
+        }
+    }
+
     /// How many heights of lane B locks the pool keeps behind the tip.
     const LOCK_POOL_WINDOW: u64 = 8;
 
@@ -5192,6 +5242,11 @@ impl Blockchain {
         // must not wait here: the block built from it would be invalid.
         crate::aggregation::chain::check_pool_transaction(&self.aggregation_params(), tx)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(tx)?;
+        if self.deep_lock_is_settled(tx) {
+            return Err(
+                "the chain already holds a deep lock at or above this record's height".into(),
+            );
+        }
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
         self.state.validate_transaction_with_context(
@@ -7407,6 +7462,7 @@ impl Blockchain {
                 let _ = store.remove_mempool_tx(&tx.hash);
             }
         }
+        self.drop_settled_deep_locks();
 
         self.mempool.set_min_fee(self.state.base_fee);
         self.recovery_tracker.observe_block_at_interval(
@@ -8032,6 +8088,7 @@ impl Blockchain {
                 }
             }
         }
+        self.drop_settled_deep_locks();
 
         if let (Some(pruning_manager), Some(last_block)) =
             (self.pruning_manager.as_ref(), self.chain.last())
@@ -16374,6 +16431,184 @@ mod bond_and_reorg_tests {
             .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
+    }
+
+    /// Every validator submits the deep lock record of the same checkpoint
+    /// from its own account. Once one is in a block, the rest can never
+    /// execute: the producer's execution skips them and the pool's own
+    /// check passes them, so they sat in the pool for an hour holding their
+    /// senders' next nonce, and every later transaction of those accounts,
+    /// the custody duty with them, was a replacement the RBF rule refused.
+    #[test]
+    fn a_deep_lock_the_chain_already_holds_leaves_the_pool_and_frees_its_nonce() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock_at = |height: u64| DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 10_000_000);
+        let signed = |bc: &Blockchain, tx_type: TransactionType, nonce: u64| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                0,
+                nonce,
+                Vec::new(),
+                chain_id,
+                tx_type,
+            );
+            tx.fee = bc.state.required_fee(&tx).max(bc.state.base_fee);
+            tx.sign(&kp);
+            tx
+        };
+        let deep_lock =
+            |height| TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock_at(height))));
+
+        // This validator's record went into the pool while the chain held no
+        // deep lock; another validator's record of the same checkpoint then
+        // went into a block.
+        let duplicate = signed(&bc, deep_lock(1200), 0);
+        bc.add_transaction(duplicate.clone()).unwrap();
+        bc.state.settlement.ldf.deep_lock = Some(lock_at(1200));
+        bc.produce_block(Address::from([1u8; 32])).unwrap();
+
+        assert!(
+            bc.mempool.get(&duplicate.hash).is_none(),
+            "a deep lock record the chain can no longer take stays in the pool"
+        );
+        assert_eq!(bc.get_nonce(&sender), 0, "the record never executed");
+        // The sender's next transaction takes the nonce the record held, at
+        // the fee the record paid: no replacement bump is owed to a record
+        // that could never be included.
+        let mut next = Transaction::new_with_chain_id(
+            sender,
+            Address::from([0x44; 32]),
+            1,
+            duplicate.fee,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Transfer,
+        );
+        next.sign(&kp);
+        bc.add_transaction(next).unwrap();
+        // A copy that arrives later is refused at the door, at any nonce.
+        let late = signed(&bc, deep_lock(1200), 1);
+        let refusal = bc.add_transaction(late).unwrap_err();
+        assert!(
+            refusal.contains("deep lock"),
+            "unexpected refusal: {refusal}"
+        );
+        // A record above the one the chain holds is still admitted.
+        let above = signed(&bc, deep_lock(2400), 1);
+        bc.add_transaction(above).unwrap();
+    }
+
+    /// A follower that takes the block from a peer drops a settled deep
+    /// lock record from its pool too, not only the producer of the block.
+    #[test]
+    fn a_follower_drops_a_settled_deep_lock_too() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock = DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height: 1200,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let genesis = || GenesisConfig::new(chain_id).with_allocation(sender, 10_000_000);
+        let chain = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                None,
+                chain_id,
+                None,
+                Some(genesis()),
+            )
+        };
+        let (mut leader, mut follower) = (chain(), chain());
+        let mut record = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            0,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock.clone()))),
+        );
+        record.fee = follower
+            .state
+            .required_fee(&record)
+            .max(follower.state.base_fee);
+        record.sign(&kp);
+
+        // The follower holds the record; the chain then records the deep
+        // lock, and the follower takes the next block from the leader.
+        follower.add_transaction(record.clone()).unwrap();
+        leader.state.settlement.ldf.deep_lock = Some(lock.clone());
+        follower.state.settlement.ldf.deep_lock = Some(lock);
+        let block = leader.produce_block(Address::from([1u8; 32])).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+        assert!(
+            follower.mempool.get(&record.hash).is_none(),
+            "a follower keeps a deep lock record the chain can no longer take"
+        );
     }
 }
 

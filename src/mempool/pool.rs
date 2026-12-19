@@ -775,6 +775,24 @@ impl Mempool {
         None
     }
 
+    /// Remove every pending transaction `dead` says can never execute, and
+    /// return them. A transaction that will never execute holds its sender's
+    /// nonce slot until its TTL: every later transaction of the sender at
+    /// that nonce is a replacement the RBF rule refuses, and every one above
+    /// it waits behind a gap.
+    pub fn remove_dead(&mut self, mut dead: impl FnMut(&Transaction) -> bool) -> Vec<Transaction> {
+        let hashes: Vec<String> = self
+            .transactions
+            .iter()
+            .filter(|(_, pending)| dead(&pending.tx))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        hashes
+            .iter()
+            .filter_map(|hash| self.remove_transaction(hash))
+            .collect()
+    }
+
     /// Admit a bundle's members all or none.
     ///
     /// Each member goes through the ordinary admission door, so the same
