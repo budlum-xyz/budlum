@@ -17,6 +17,8 @@
 //! * [`membership`]: the two Garden transactions, join and leave. There is
 //!   no transaction that removes, mutes or freezes another member, or that
 //!   closes the Garden: the type does not exist.
+//! * [`duty`]: the testnet duty a Garden phone runs beside its gardens, and
+//!   the one state it shows, which claims nothing the chain has not proven.
 //! * [`availability`]: an object whose holders are away is unreachable, not
 //!   lost; it is lost only when no member may still keep a share.
 //! * [`GardenProfile`]: the parameters of a network that moves no value: no
@@ -29,6 +31,7 @@
 //! so a Garden never registers with the testnet and bridges nothing.
 
 pub mod availability;
+pub mod duty;
 pub mod invite;
 pub mod membership;
 
