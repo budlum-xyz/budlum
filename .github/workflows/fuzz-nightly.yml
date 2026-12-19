@@ -14,6 +14,11 @@ on:
   schedule:
     - cron: "17 0 * * 0"
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzz time per target in seconds (the schedule uses 14400). A short dispatch proves every target builds and runs."
+        required: false
+        default: "14400"
 
 concurrency:
   group: fuzz-nightly-${{ github.ref }}
@@ -94,6 +99,14 @@ jobs:
           - evm_mpt_verify
           - evm_deployment_proof
           - uel_foreign_envelopes
+          # The consensus decoders a peer, a relayer or a sender reaches
+          # (src/security/fuzz_entry.rs): every external adapter family, the
+          # in-tree finality adapters, both transaction doors, the gossip
+          # and witness codecs.
+          - external_adapter_verify
+          - finality_proof_verify
+          - settlement_door_execute
+          - network_message_decode
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,9 +116,11 @@ jobs:
       - name: Install Rust (nightly, which cargo-fuzz requires)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
-          toolchain: nightly
+          # The same pin as Fuzz Quick in ci.yml: a floating nightly is how
+          # the later compiler ICE in p3-goldilocks reached the quick job.
+          toolchain: nightly-2026-10-09
       - name: Override the rust-toolchain.toml pin (nightly is required)
-        run: rustup override set nightly
+        run: rustup override set nightly-2026-10-09
       # Install protoc from the runner's package index rather than
       # arduino/setup-protoc. That action resolves the release through an
       # unauthenticated GitHub API call and the nightly matrix runs eight jobs
@@ -122,6 +137,21 @@ jobs:
           shared-key: fuzz
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
+      # The sanitized, coverage-instrumented budlum-core is one compiler
+      # process close to the runner's memory. The 2026-12-13 sweep lost 15 of
+      # 21 jobs to "The runner has received a shutdown signal" (exit 143)
+      # about ten minutes into that build, before any target ran. Fuzz Quick
+      # measured the same cliff and survives it with a swap file and a
+      # 16-unit build; the deep sweep now does the same.
+      - name: Swap for the instrumented build
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 12G /swapfile-fuzz
+          sudo chmod 600 /swapfile-fuzz
+          sudo mkswap /swapfile-fuzz
+          sudo swapon /swapfile-fuzz
+          free -m
+          df -h /
       - name: Corpus cache (per target, rolling)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -133,10 +163,16 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz 4 hours - ${{ matrix.target }}
         # cargo-fuzz runs from the repository root (see the fuzz-quick note in ci.yml).
+        env:
+          TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ inputs.seconds || '14400' }}
         run: |
           set -euo pipefail
-          cargo fuzz run "${{ matrix.target }}" -- \
-            -max_total_time=14400 \
+          case "$FUZZ_SECONDS" in
+            ''|*[!0-9]*) echo "seconds must be a whole number, got '$FUZZ_SECONDS'" >&2; exit 1 ;;
+          esac
+          cargo fuzz run --codegen-units 16 "$TARGET" -- \
+            -max_total_time="$FUZZ_SECONDS" \
             -timeout=25 \
             -print_final_stats=1
       # A four-hour fuzz run that finds a crash and then loses the input has

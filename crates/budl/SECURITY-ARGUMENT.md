@@ -433,10 +433,11 @@ constant-time proof.
   knob the R-3 posture tightens).
 - Merkle: path tamper + L3-row path checks in the backend battery;
   node/leaf domains as section 2.
-- Backend equivalence: `backends_are_three_distinct_functions`; full
-  24-case cross-backend battery; permutation-level p3 KAT pinned at
-  module level and from an external caller; SHAKE-256 FIPS-202 vectors
-  at four rate boundaries.
+- Backend equivalence: `backends_are_two_distinct_functions`; the
+  cross-backend battery runs the same ten cases under each of the two
+  backends (`backend_battery!` in `tests_backends.rs`, twenty in all);
+  SHAKE-256 FIPS-202 vectors (`nist_empty_message_vector`, `abc_vector`,
+  `rate_boundary_vectors`); `shake_is_not_sha3_over_the_same_frame`.
 
 ## 10. Appendix: domain tags and parameters
 

@@ -55,6 +55,67 @@ groups:
         annotations:
           summary: "Nodes disagree on the chain height by {{ $value }} blocks"
 
+      - alert: BudlumLockLagHigh
+        # Each block normally carries a lane B lock over its parent, so the
+        # head runs one or two blocks past the last locked block. Twenty
+        # blocks is a minute of blocks without a lock.
+        expr: budlum_lock_lag_blocks > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Head is {{ $value }} blocks past the last lane B lock on {{ $labels.node }}"
+
+      - alert: BudlumCheckpointsWithoutQuorum
+        # Checkpoints closing without an LDF certificate, well before the
+        # eight-checkpoint recovery threshold.
+        expr: budlum_checkpoints_without_quorum >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} checkpoints in a row without an LDF certificate on {{ $labels.node }}"
+
+      - alert: BudlumProvisionalBlocks
+        # Blocks accepted without a lane B lock among the last 100: lane B is
+        # under quorum or its lock leaders do not deliver.
+        expr: budlum_provisional_blocks_recent > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} of the last 100 blocks are provisional on {{ $labels.node }}"
+
+      - alert: BudlumMissedSlotsHigh
+        # Leader rounds that passed without a block, summed over the last 100
+        # blocks: above 50, half a round is lost per block on average.
+        expr: budlum_skipped_leader_rounds_recent > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} leader rounds skipped over the last 100 blocks on {{ $labels.node }}"
+
+      - alert: BudlumEchoDomainStale
+        # An echo domain that stops attesting drops out of the certificate
+        # window: fewer domains now than at any point of the last six hours.
+        expr: budlum_echo_domains_in_window < max_over_time(budlum_echo_domains_in_window[6h])
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Only {{ $value }} echo domains attest in the window on {{ $labels.node }}"
+
+      - alert: BudlumLaneBLeavesLow
+        # A lane B LMS leaf signs once. Under a tenth of the key left, the
+        # member must register a new key before the old one runs out.
+        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_leaves_left < 0.1 * budlum_lane_b_leaves_total
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} lane B leaves left on {{ $labels.node }}"
+
   - name: budlum-network
     rules:
       - alert: BudlumPeerCountLow

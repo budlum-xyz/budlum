@@ -1876,7 +1876,7 @@ jobs:
     # minutes and the whole job 36 to 43, and one run hit the old 60 minute
     # limit before it finished. 90 minutes leaves room for a slow runner
     # without hiding a hang.
-    name: Fuzz Quick (60s x 13 targets)
+    name: Fuzz Quick (60s x 17 targets)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1957,6 +1957,14 @@ jobs:
             # Light-client header segment linking: one hash per header and at
             # most 32 headers per input.
             light_client_header_chain
+            # The consensus decoders a peer, a relayer or a sender reaches:
+            # every external adapter family's verify, the in-tree finality
+            # adapters, the settlement and external-domain doors, and the
+            # gossip and witness codecs. Bodies in src/security/fuzz_entry.rs.
+            external_adapter_verify
+            finality_proof_verify
+            settlement_door_execute
+            network_message_decode
           )
           # evm_rlp_decode and evm_mpt_verify run in fuzz-nightly.yml. This
           # comment used to say "nightly/manual" while the nightly matrix did

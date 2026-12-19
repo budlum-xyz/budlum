@@ -163,6 +163,18 @@ jobs:
           printf 'genesis=%s\nprogram=%s\nmatmul=%s\nsyscall=%s\nset=%s\nrelay=%s\ntreepin=%s\n' "${GENESIS}" "${PROGRAM}" "${MATMUL}" "${SYSCALL}" "${SET}" "${RELAYTOK}" "${TREEPIN_OK}" > "digests-${{ matrix.label }}.txt"
           cat "digests-${{ matrix.label }}.txt"
 
+      # The digest step sends each gate's output to a file, so a red step
+      # showed only "exit code 1" (schedule run of 2026-12-17). The files are
+      # the evidence; print them when the step fails.
+      - name: Gate output (on failure)
+        if: failure()
+        run: |
+          for f in /tmp/genesis.txt /tmp/proghash.txt /tmp/relay.txt; do
+            if [ -f "$f" ]; then
+              echo "--- $f"
+              tail -n 80 "$f"
+            fi
+          done
       - name: Upload digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

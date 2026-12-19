@@ -1,8 +1,10 @@
 # Testnet launch checklist
 
-Internal. Everything is open on the first day: the testnet launches only when
-every row below holds, and no feature opens later. The go / no-go decision is
-the last row.
+Internal. The testnet opens with the rows that are open in
+`.quality/testnet-feature-matrix.toml`. A closed row opens closed: it stays
+fail-closed on every entry point and opens only when its exit test passes. The
+testnet launches when every row below holds. The go / no-go decision is the
+last row.
 
 | # | Topic | Condition | Where it is checked |
 |---|---|---|---|
@@ -16,11 +18,11 @@ the last row.
 | 8 | Public services | Seed nodes, RPC, faucet (a live transfer proven), explorer API, content gateway, status page | `docs/TESTNET.md`, Services |
 | 9 | Monitoring | Alerts for finality latency, lock latency, missed slots, provisional block count, hash signature leaf counters, domain staleness, custody health and the repair queue | `ops/monitoring/` |
 | 10 | Documents | `README.md`, `README.tr.md`, `docs/TESTNET.md`, `docs/BUD.md`, `docs/VALIDATOR_GUIDE.md`; every `<...>` value filled; `pq_claims_are_backed` green | `xtask/gates/` |
-| 11 | Gates | The `no_legacy_storage` and `no_numbered_bud` baselines empty; every row of the feature matrix open and bound to its opening test | `launch_matrix_tests_exist` |
+| 11 | Gates | The `no_legacy_storage` and `no_numbered_bud` baselines empty; every row of the feature matrix bound to its test: an open row to its opening test and launch gates, a closed row to the test that proves it refuses | `launch_matrix_tests_exist` |
 | 12 | Reset and incident process | The reset announcement rule, the incident channel and the disclosure address are published | `docs/SECURITY.md`, `docs/TESTNET.md` |
 | 13 | Go / no-go | Rows 1 to 12 done; no open critical finding | Release owner |
 
-A feature that is closed in the matrix holds the launch: it is either made to
-pass its exit test or taken out of the tree before the testnet opens. Private
-sealed deduplication between owners is closed by design and is not a launch
-feature.
+A feature that is closed in the matrix does not hold the launch and is not
+taken out of the tree: it launches closed, every entry point refuses it, and it
+opens in a later release once its exit test passes. Private sealed
+deduplication between owners is closed by design and is not a launch feature.

@@ -37,6 +37,15 @@ test_visible! {
 /// Maximum concurrent `/budlum/bud/custody/1` streams per peer.
 const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
 
+test_visible! {
+    /// Maximum `/budlum/bud/custody/1` pushes taken from one peer per second:
+    /// one full segment of source symbols ([`MAX_SYMBOLS_PER_REQUEST`] each),
+    /// so a gateway can hand a holder its share of the widest segment within
+    /// one second's budget.
+    const MAX_CUSTODY_PUSHES_PER_SEC: u32 =
+        crate::bud::limits::Profile::P0.k_max / MAX_SYMBOLS_PER_REQUEST;
+}
+
 /// Maximum distinct peer identifiers tracked concurrently in [`SymbolPeerLimiter`].
 const MAX_TRACKED_SYMBOL_PEERS: usize = 4_096;
 
@@ -116,7 +125,8 @@ pub struct SymbolRangeResponse {
 pub enum SymbolProtocolError {
     /// `count == 0` or `count > MAX_SYMBOLS_PER_REQUEST` (64).
     InvalidSymbolCount,
-    /// Peer exceeded `MAX_SYMBOL_REQUESTS_PER_SEC` (16 req/s).
+    /// Peer exceeded `MAX_SYMBOL_REQUESTS_PER_SEC` (16 req/s) or
+    /// `MAX_CUSTODY_PUSHES_PER_SEC` (64 pushes/s).
     RateLimited,
     /// Mobile validator is on metered cellular without available daily allowance.
     MeteredNetworkBlocked,
@@ -130,7 +140,33 @@ pub enum SymbolProtocolError {
 #[derive(Debug, Default)]
 pub struct SymbolPeerLimiter {
     window_sec: BTreeMap<[u8; 32], (u64, u32)>,
+    custody_window_sec: BTreeMap<[u8; 32], (u64, u32)>,
     active_custody_streams: BTreeMap<[u8; 32], u32>,
+}
+
+/// Count one event of `peer` at `now_sec` in a one-second window capped at
+/// `cap`, tracking at most [`MAX_TRACKED_SYMBOL_PEERS`] peers.
+fn count_in_window(
+    window: &mut BTreeMap<[u8; 32], (u64, u32)>,
+    peer: &[u8; 32],
+    now_sec: u64,
+    cap: u32,
+) -> Result<(), SymbolProtocolError> {
+    if !window.contains_key(peer) && window.len() >= MAX_TRACKED_SYMBOL_PEERS {
+        window.retain(|_, (sec, _)| *sec >= now_sec);
+        if window.len() >= MAX_TRACKED_SYMBOL_PEERS {
+            return Err(SymbolProtocolError::RateLimited);
+        }
+    }
+    let entry = window.entry(*peer).or_insert((now_sec, 0));
+    if now_sec > entry.0 {
+        *entry = (now_sec, 0);
+    }
+    if entry.1 >= cap {
+        return Err(SymbolProtocolError::RateLimited);
+    }
+    entry.1 += 1;
+    Ok(())
 }
 
 impl SymbolPeerLimiter {
@@ -148,22 +184,34 @@ impl SymbolPeerLimiter {
         if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
             return Err(SymbolProtocolError::InvalidSymbolCount);
         }
-        if !self.window_sec.contains_key(peer) && self.window_sec.len() >= MAX_TRACKED_SYMBOL_PEERS
-        {
-            self.window_sec.retain(|_, (sec, _)| *sec >= now_sec);
-            if self.window_sec.len() >= MAX_TRACKED_SYMBOL_PEERS {
-                return Err(SymbolProtocolError::RateLimited);
-            }
-        }
-        let entry = self.window_sec.entry(*peer).or_insert((now_sec, 0));
-        if now_sec > entry.0 {
-            *entry = (now_sec, 0);
-        }
-        if entry.1 >= MAX_SYMBOL_REQUESTS_PER_SEC {
-            return Err(SymbolProtocolError::RateLimited);
-        }
-        entry.1 += 1;
-        Ok(())
+        count_in_window(
+            &mut self.window_sec,
+            peer,
+            now_sec,
+            MAX_SYMBOL_REQUESTS_PER_SEC,
+        )
+    }
+
+    /// Check and record one `/budlum/bud/custody/1` push from `peer` at
+    /// `now_sec`. This is the push's rate budget: the general message budget
+    /// of the peer manager is not charged for it, so a large share neither
+    /// drains the budget the sender's blocks and votes travel on nor is cut
+    /// at that budget's burst.
+    ///
+    /// # Errors
+    ///
+    /// [`SymbolProtocolError::RateLimited`].
+    pub fn check_custody_push(
+        &mut self,
+        peer: &[u8; 32],
+        now_sec: u64,
+    ) -> Result<(), SymbolProtocolError> {
+        count_in_window(
+            &mut self.custody_window_sec,
+            peer,
+            now_sec,
+            MAX_CUSTODY_PUSHES_PER_SEC,
+        )
     }
 
     /// Open a `/budlum/bud/custody/1` stream from `peer` (capped at 4 per peer).
@@ -545,6 +593,42 @@ mod tests {
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::prepare_public_upload;
     use super::*;
+
+    /// A holder's share of the widest segment is pushed within one second's
+    /// custody budget, and that budget is per peer. The general message
+    /// budget, which used to charge every push as well, cuts the same share
+    /// at its burst on the testnet profile: the pushes past it were dropped
+    /// unanswered, so a holder of a large object never held its share whole.
+    #[test]
+    fn a_share_of_the_widest_segment_fits_the_push_budget_and_not_the_general_one() {
+        let pushes = Profile::P0.k_max.div_ceil(MAX_SYMBOLS_PER_REQUEST);
+        assert_eq!(pushes, MAX_CUSTODY_PUSHES_PER_SEC);
+        let mut limiter = SymbolPeerLimiter::default();
+        let (gateway, other) = ([9u8; 32], [8u8; 32]);
+        for _ in 0..pushes {
+            assert_eq!(limiter.check_custody_push(&gateway, 1_000), Ok(()));
+        }
+        assert_eq!(
+            limiter.check_custody_push(&gateway, 1_000),
+            Err(SymbolProtocolError::RateLimited),
+            "the budget is bounded"
+        );
+        assert_eq!(limiter.check_custody_push(&other, 1_000), Ok(()));
+        assert_eq!(limiter.check_custody_push(&gateway, 1_001), Ok(()));
+
+        let mut general = crate::network::peer_manager::PeerManager::new();
+        general
+            .apply_security_config(crate::core::chain_config::Network::Testnet.security_config());
+        let sender = libp2p::PeerId::random();
+        let admitted = (0..pushes)
+            .filter(|_| general.check_rate_limit(&sender))
+            .count();
+        assert!(
+            admitted < usize::try_from(pushes).unwrap_or(usize::MAX),
+            "the general budget takes {admitted} of {pushes} pushes: \
+             it is not the budget a share can travel on"
+        );
+    }
 
     #[test]
     fn bud_symbol_store_verifies_on_store_read_loss_and_tombstone() {

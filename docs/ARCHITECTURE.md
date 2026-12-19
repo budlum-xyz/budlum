@@ -296,8 +296,7 @@ flowchart TD
     BL1 --> BL2[expiry_queue.push]
     Type -->|NftBoost| NB1["booster.balance >= amount + fee"]
     NB1 --> NB2[creator.checked_add creator_share 16%]
-    NB2 --> NB3["pending_bud_boost_share += bud_share 4%"]
-    NB3 --> NB4[treasury.checked_add protocol_share 80%]
+    NB2 --> NB3["record_destroyed protocol_share 84%"]
   end
 
   subgraph sg3[Fee deduction -all tx types]
@@ -1905,7 +1904,7 @@ relationship.
 
 ### Solution: regenerate the value, do not trust the code
 
-`xtask/gates/src/gates/regeneration.rs` implements Keccak-256 **inside itself**,
+`xtask/gates/src/gates/canonical_programs_reproduce.rs` implements Keccak-256 **inside itself**,
 using none of the hash libraries in the tree. Then:
 
 1. It validates its own implementation against known vectors (empty input,

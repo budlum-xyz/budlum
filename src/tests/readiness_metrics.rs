@@ -367,3 +367,107 @@ fn parse_labelled(body: &str, name: &str, label: &str) -> i64 {
         .parse()
         .expect("series value is an integer")
 }
+
+/// The LDF health series the launch monitoring reads come from the chain and
+/// from this node's lane B key, and each one moves with what it measures.
+///
+/// A lock that stops shows as a lock lag, a lane under quorum as provisional
+/// blocks and checkpoints without a certificate, leaders that do not deliver
+/// as skipped rounds, a stopped echo domain as a domain missing from the
+/// window, and a lane B key running out as its leaf counter.
+#[test]
+fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
+    use crate::consensus::ldf::echo::EchoAttestation;
+    use crate::consensus::ldf::lanes::WorkHcleChain;
+    use crate::consensus::ldf::lock::LaneFlags;
+    use crate::consensus::ldf::sig::LaneSigner;
+    use crate::consensus::pos::{PoSConfig, PoSEngine};
+    use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
+    use budlum_budl::lms::LmsHeight;
+
+    const MEMBER: [u8; 32] = [0x4d; 32];
+    // Seven leaves already spent of the 32 an H5 key holds.
+    let signer = LaneSigner::lms_resume(LmsHeight::H5, [0x11; 32], [0x22; 16], 7);
+    let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
+    let engine =
+        PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle);
+    let metrics = Arc::new(Metrics::new().expect("metric names are literals in metrics.rs"));
+    let mut bc = Blockchain::new(Arc::new(engine), None, 45262, None).with_metrics(metrics.clone());
+
+    let genesis = bc.chain[0].clone();
+    bc.chain = (0..6u64)
+        .map(|index| {
+            let mut block = genesis.clone();
+            block.index = index;
+            block
+        })
+        .collect();
+    // Two blocks went on without a lane B lock, and two blocks were made
+    // in a later leader round: 3 and 2 rounds passed without a block.
+    bc.chain[3].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
+    bc.chain[4].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
+    bc.chain[4].nonce = 3;
+    bc.chain[5].nonce = 2;
+    let echo = |checkpoint: u64, domain_id: u32| EchoAttestation {
+        checkpoint,
+        checkpoint_hash: [1; 32],
+        certificate_digest: [2; 32],
+        domain_id,
+        family: FinalityFamily::Work,
+        domain_height: 1,
+        commitment_digest: [3; 32],
+        domain_finality_digest: [4; 32],
+        confirmations: 6,
+        guarantee: FinalityGuarantee::settlement_hub(),
+    };
+    {
+        let ldf = &mut bc.state.settlement.ldf;
+        ldf.ladder = (2, [9; 32]);
+        ldf.checkpoints_without_quorum = 2;
+        // Domain 7 echoed two checkpoints, domain 8 one: two domains.
+        ldf.echoes.insert((2, 7), echo(2, 7));
+        ldf.echoes.insert((4, 7), echo(4, 7));
+        ldf.echoes.insert((2, 8), echo(2, 8));
+    }
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.lock_lag_blocks.get(), 3, "head 5, last lock at 2");
+    assert_eq!(metrics.checkpoints_without_quorum.get(), 2);
+    assert_eq!(metrics.provisional_blocks_recent.get(), 2);
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 5);
+    assert_eq!(metrics.echo_domains_in_window.get(), 2);
+    assert_eq!(metrics.lane_b_leaves_left.get(), 25);
+    assert_eq!(metrics.lane_b_leaves_total.get(), 32);
+
+    // Domain 8 stops echoing: once the window drops its last echo, the
+    // gauge reads one domain fewer.
+    bc.state.settlement.ldf.echoes.remove(&(2, 8));
+    // The lock catches up and the network recovers: the gauges describe the
+    // gap, not a latch.
+    bc.state.settlement.ldf.ladder = (5, [9; 32]);
+    bc.state.settlement.ldf.checkpoints_without_quorum = 0;
+    for block in &mut bc.chain {
+        block.lane_flags = LaneFlags::default();
+        block.nonce = 0;
+    }
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.echo_domains_in_window.get(), 1);
+    assert_eq!(metrics.lock_lag_blocks.get(), 0);
+    assert_eq!(metrics.checkpoints_without_quorum.get(), 0);
+    assert_eq!(metrics.provisional_blocks_recent.get(), 0);
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
+}
+
+/// A node without a lane B key reads 0 leaves of 0, and a PoW nonce is not
+/// read as skipped leader rounds.
+#[test]
+fn ldf_health_gauges_read_zero_without_a_lane_b_key_or_a_round_nonce() {
+    let (mut bc, metrics) = chain_with_metrics(45262);
+    let mut block = bc.chain[0].clone();
+    block.index = 1;
+    block.nonce = 123_456;
+    bc.chain.push(block);
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
+    assert_eq!(metrics.lane_b_leaves_left.get(), 0);
+    assert_eq!(metrics.lane_b_leaves_total.get(), 0);
+}

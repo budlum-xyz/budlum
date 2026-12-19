@@ -371,6 +371,46 @@ impl Blockchain {
         }
     }
 
+    /// LDF health for the scrape: how far the head runs past the last lane
+    /// B lock, checkpoints without a certificate, provisional blocks and
+    /// skipped leader rounds over the last [`RECENT_BLOCKS`] blocks, the echo
+    /// domains still attesting, and this node's lane B leaf counter.
+    ///
+    /// [`RECENT_BLOCKS`]: crate::core::metrics::RECENT_BLOCKS
+    fn emit_ldf_metrics(&self, m: &crate::core::metrics::Metrics, head_height: u64) {
+        use crate::consensus::ldf::lock::LaneFlags;
+        let ldf = &self.state.settlement.ldf;
+        let to_gauge = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        m.lock_lag_blocks
+            .set(to_gauge(head_height.saturating_sub(ldf.ladder.0)));
+        m.checkpoints_without_quorum
+            .set(to_gauge(ldf.checkpoints_without_quorum));
+        // The block nonce is the leader round only under PoS; another
+        // engine's nonce (a PoW nonce) says nothing about missed slots.
+        let rounds_in_nonce = self.consensus.consensus_type() == "PoS";
+        let recent = self
+            .chain
+            .iter()
+            .rev()
+            .take(crate::core::metrics::RECENT_BLOCKS);
+        let (provisional, skipped) = recent.fold((0u64, 0u64), |(p, r), block| {
+            let round = if rounds_in_nonce { block.nonce } else { 0 };
+            (
+                p + u64::from(block.lane_flags.has(LaneFlags::PROVISIONAL)),
+                r.saturating_add(round),
+            )
+        });
+        m.provisional_blocks_recent.set(to_gauge(provisional));
+        m.skipped_leader_rounds_recent.set(to_gauge(skipped));
+        let domains: std::collections::BTreeSet<u32> =
+            ldf.echoes.keys().map(|(_, domain)| *domain).collect();
+        m.echo_domains_in_window
+            .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
+        let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
+        m.lane_b_leaves_left.set(i64::from(left));
+        m.lane_b_leaves_total.set(i64::from(total));
+    }
+
     pub(crate) fn emit_chain_metrics(&self) {
         if let Some(ref m) = self.metrics {
             let height = self.chain.len() as i64;
@@ -454,6 +494,7 @@ impl Blockchain {
                 .set(i64::try_from(lag / checkpoint).unwrap_or(i64::MAX));
             let stalled = self.recovery_tracker.is_stalled() || lag >= checkpoint.saturating_mul(8);
             m.finality_stalled.set(i64::from(stalled));
+            self.emit_ldf_metrics(m, head_height);
             self.emit_bud_metrics(m);
             m.mempool_size.set(self.mempool.len() as i64);
             // Exported alongside the count because the count does not bound
@@ -3885,35 +3926,90 @@ impl Blockchain {
     /// the block committed, the previous certificate and the lane set roots,
     /// all as of the end of the block.
     fn record_ldf_subject(&mut self, block: &Block) {
-        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
-            return;
-        }
-        let decode = |hex_str: &str| {
-            hex::decode(hex_str)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        };
-        let (Some(block_hash), Some(state_root)) = (decode(&block.hash), decode(&block.state_root))
+        let Some(subject) = Self::ldf_subject_of(self.chain_id, block, &self.state.settlement.ldf)
         else {
             return;
-        };
-        let ldf = &self.state.settlement.ldf;
-        let subject = crate::consensus::ldf::certificate::CheckpointSubject {
-            chain_id: self.chain_id,
-            height: block.index,
-            block_hash,
-            lock_hash: ldf.last_lock_hash(),
-            state_root,
-            prev_certificate: ldf.last_certificate,
-            lane_set_roots: ldf.lane_set_roots(),
-            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
-                .finality_policy_id,
         };
         self.ldf_subjects.insert(block.index, subject);
         let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
         self.ldf_subjects = self.ldf_subjects.split_off(&floor);
         self.ldf_rounds = self.ldf_rounds.split_off(&floor);
         self.ldf_signed = self.ldf_signed.split_off(&floor);
+    }
+
+    /// The checkpoint subject of `block` as of the end of the block, given
+    /// the LDF state the block committed; `None` off a checkpoint height or
+    /// for a block whose hash or state root is not 32 bytes of hex.
+    fn ldf_subject_of(
+        chain_id: u64,
+        block: &Block,
+        ldf: &crate::consensus::ldf::LdfState,
+    ) -> Option<crate::consensus::ldf::certificate::CheckpointSubject> {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, chain_id) {
+            return None;
+        }
+        let decode = |hex_str: &str| {
+            hex::decode(hex_str)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        };
+        Some(crate::consensus::ldf::certificate::CheckpointSubject {
+            chain_id,
+            height: block.index,
+            block_hash: decode(&block.hash)?,
+            lock_hash: ldf.last_lock_hash(),
+            state_root: decode(&block.state_root)?,
+            prev_certificate: ldf.last_certificate,
+            lane_set_roots: ldf.lane_set_roots(),
+            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(chain_id)
+                .finality_policy_id,
+        })
+    }
+
+    /// After a reorg from `fork_point`, hold the subjects of the adopted
+    /// chain. Every subject and every open round at or above the fork point
+    /// was derived from the abandoned blocks: kept, it refuses each honest
+    /// attestation of the checkpoint as another subject, so the node never
+    /// gathers that certificate and treats every peer relaying the
+    /// attestations as misbehaving. `ldf_signed` is kept on purpose: this
+    /// node already signed the abandoned subject at those heights, and
+    /// signing the new one as well would be equivocation.
+    fn replace_ldf_subjects_from(
+        &mut self,
+        fork_point: u64,
+        subjects: Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+    ) {
+        self.ldf_subjects.retain(|height, _| *height < fork_point);
+        self.ldf_rounds.retain(|height, _| *height < fork_point);
+        for subject in subjects {
+            if subject.height >= fork_point {
+                self.ldf_subjects.insert(subject.height, subject);
+            }
+        }
+        let tip = self.chain.last().map_or(0, |block| block.index);
+        let floor = tip.saturating_sub(Self::LDF_ROUND_WINDOW);
+        self.ldf_subjects = self.ldf_subjects.split_off(&floor);
+    }
+
+    /// Whether a refusal from [`Self::handle_ldf_attestation`] says only that
+    /// this node sees the checkpoint differently from the attestation: no
+    /// subject for the height yet, or another subject at it (a node that has
+    /// not applied the checkpoint, or sits on the other side of a fork). That
+    /// is no evidence against the peer that sent or relayed it, so the
+    /// network layer ignores the message instead of scoring the peer: on the
+    /// rehearsal network a node that had just reorged banned the RPC node
+    /// relaying the honest attestations, and every B.U.D. push that node
+    /// relayed to it from then on closed with `ConnectionClosed`. A
+    /// non-member signer, a signature that does not verify or a full round
+    /// is still misbehaviour.
+    #[must_use]
+    pub fn ldf_refusal_is_a_view_difference(error: &str) -> bool {
+        error.starts_with("No checkpoint subject")
+            || error
+                == format!(
+                    "LDF attestation refused: {:?}",
+                    crate::consensus::ldf::aggregate::AggregateError::WrongSubject
+                )
     }
 
     /// Take one lane attestation into the round of its checkpoint, and import
@@ -3939,6 +4035,16 @@ impl Blockchain {
             .get(&height)
             .cloned()
             .ok_or_else(|| format!("No checkpoint subject for height {height} yet"))?;
+        // A round opened over a subject this node no longer holds gathers
+        // nothing: every honest attestation would be refused as another
+        // subject. It starts over on the subject held now.
+        if self
+            .ldf_rounds
+            .get(&height)
+            .is_some_and(|round| round.digest() != subject.digest())
+        {
+            self.ldf_rounds.remove(&height);
+        }
         let ldf = &self.state.settlement.ldf;
         let round = self
             .ldf_rounds
@@ -4479,6 +4585,56 @@ impl Blockchain {
             Err(e) => {
                 warn!(height, "deep lock not submitted: {e}");
                 false
+            }
+        }
+    }
+
+    /// Whether `tx` is a deep lock record the chain can no longer take:
+    /// the state already holds a deep lock at its height or above, and
+    /// `apply_deep_lock` refuses every record that is not above the last
+    /// one. Every validator submits the record of the same checkpoint from
+    /// its own account, so all but the first one included end up here.
+    fn deep_lock_is_settled(&self, tx: &Transaction) -> bool {
+        use crate::core::transaction::TransactionType;
+        use crate::settlement::domains::SettlementTx;
+        let TransactionType::Settlement(SettlementTx::DeepLock(lock)) = &tx.tx_type else {
+            return false;
+        };
+        self.state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .is_some_and(|held| lock.height() <= held.height())
+    }
+
+    /// Take out of the pool the deep lock records the chain can no longer
+    /// take. Left in, such a record never enters a block (the producer's
+    /// execution refuses it) and never fails the pool's own check, so it
+    /// holds its sender's nonce until its TTL: the validator's custody duty
+    /// and every other transaction of its account stall behind it.
+    fn drop_settled_deep_locks(&mut self) {
+        let Some(held) = self
+            .state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .map(|l| l.height())
+        else {
+            return;
+        };
+        let dropped = self.mempool.remove_dead(|tx| {
+            use crate::core::transaction::TransactionType;
+            use crate::settlement::domains::SettlementTx;
+            matches!(
+                &tx.tx_type,
+                TransactionType::Settlement(SettlementTx::DeepLock(lock)) if lock.height() <= held
+            )
+        });
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
             }
         }
     }
@@ -5086,6 +5242,11 @@ impl Blockchain {
         // must not wait here: the block built from it would be invalid.
         crate::aggregation::chain::check_pool_transaction(&self.aggregation_params(), tx)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(tx)?;
+        if self.deep_lock_is_settled(tx) {
+            return Err(
+                "the chain already holds a deep lock at or above this record's height".into(),
+            );
+        }
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
         self.state.validate_transaction_with_context(
@@ -7301,6 +7462,7 @@ impl Blockchain {
                 let _ = store.remove_mempool_tx(&tx.hash);
             }
         }
+        self.drop_settled_deep_locks();
 
         self.mempool.set_min_fee(self.state.base_fee);
         self.recovery_tracker.observe_block_at_interval(
@@ -7926,6 +8088,7 @@ impl Blockchain {
                 }
             }
         }
+        self.drop_settled_deep_locks();
 
         if let (Some(pruning_manager), Some(last_block)) =
             (self.pruning_manager.as_ref(), self.chain.last())
@@ -8029,6 +8192,23 @@ impl Blockchain {
     }
 
     fn validate_candidate_chain(&self, chain: &[Block]) -> Result<AccountState, String> {
+        self.replay_candidate_chain(chain).map(|(state, _)| state)
+    }
+
+    /// [`Self::validate_candidate_chain`], also returning the checkpoint
+    /// subject of every checkpoint block it replayed, each derived from the
+    /// state that block committed.
+    fn replay_candidate_chain(
+        &self,
+        chain: &[Block],
+    ) -> Result<
+        (
+            AccountState,
+            Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+        ),
+        String,
+    > {
+        let mut subjects = Vec::new();
         let aggregation = self.aggregation_params();
         let genesis = chain
             .first()
@@ -8185,9 +8365,14 @@ impl Blockchain {
             }
             self.validate_shards_root(&next_state, block)
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
+            subjects.extend(Self::ldf_subject_of(
+                self.chain_id,
+                block,
+                &next_state.settlement.ldf,
+            ));
             state = next_state;
         }
-        Ok(state)
+        Ok((state, subjects))
     }
 
     /// The shards commitment rule, the same on the tip and on a reorg
@@ -8459,7 +8644,7 @@ impl Blockchain {
             return Err("Candidate chain conflicts with finalized checkpoint hash".into());
         }
 
-        let new_state = self.validate_candidate_chain(&new_chain)?;
+        let (new_state, new_subjects) = self.replay_candidate_chain(&new_chain)?;
 
         // Replay the new fork the way it will be persisted, BEFORE anything
         // changes. A state root mismatch here (for example the PoA stamp
@@ -8497,6 +8682,7 @@ impl Blockchain {
         self.reorg_anchors.retain(|(idx, _, _)| *idx < fork_point);
         self.chain = new_chain;
         self.state = new_state;
+        self.replace_ldf_subjects_from(fork_point as u64, new_subjects);
         self.aggregation_after_commit(fork_point);
         if let Some(tip) = self.chain.last().cloned() {
             self.maybe_record_reorg_anchor(tip.index as usize, &tip.hash, &tip.state_root);
@@ -8691,11 +8877,7 @@ impl Blockchain {
         if fork_point == 0 {
             return Err("Reorg replay cannot start at the configured genesis".into());
         }
-        let mut current_state = Self::rebuild_state(
-            &chain[..fork_point],
-            &self.genesis_config,
-            self.consensus.domain_kind(),
-        )?;
+        let (_, mut current_state) = self.replay_base(chain, fork_point)?;
         // The rebuild starts from a fresh state; carry the engine's
         // domain over before re-executing blocks, or a reorg after an
         // identity write would replay it as a refusal and fork the node
@@ -8744,6 +8926,57 @@ impl Blockchain {
             on_block(block, &current_state)?;
         }
         Ok(snapshots)
+    }
+
+    /// The committed state after `chain[fork_point - 1]`, and the height of
+    /// the block the replay that produced it started after (`0` is genesis).
+    ///
+    /// A reorg used to rebuild this state from genesis, twice (the dry run and
+    /// the durable replay), so adopting a one-block fork cost the whole chain
+    /// and held the single-threaded chain actor for as long: on the rehearsal
+    /// network a one-block fork at height 1470 replayed 1470 blocks twice and
+    /// every RPC read queued behind it ran past the client's timeout. The
+    /// rolling reorg anchors `validate_candidate_chain` already starts from
+    /// bound the replay by the anchor spacing. An anchor is used only when the
+    /// block it was taken after is the block `chain` holds at that height, and
+    /// every replayed block's state root is checked as before; a prefix with
+    /// no such anchor still replays from genesis.
+    fn replay_base(
+        &self,
+        chain: &[Block],
+        fork_point: usize,
+    ) -> Result<(usize, AccountState), String> {
+        let anchor = self.reorg_anchors.iter().rev().find(|(idx, hash, _)| {
+            *idx > 0 && *idx < fork_point && chain.get(*idx).is_some_and(|b| &b.hash == hash)
+        });
+        let Some((anchor_index, _, anchored_state)) = anchor else {
+            let state = Self::rebuild_state(
+                &chain[..fork_point],
+                &self.genesis_config,
+                self.consensus.domain_kind(),
+            )?;
+            return Ok((0, state));
+        };
+        let mut state = anchored_state.clone();
+        state.execution_domain = self.consensus.domain_kind();
+        let aggregation = self.aggregation_params();
+        for index in anchor_index.saturating_add(1)..fork_point {
+            let block = chain
+                .get(index)
+                .ok_or_else(|| format!("reorg replay prefix ends before height {index}"))?;
+            let preceding = Self::checked_replay_prefix(chain, index)?;
+            let mut next_state = Self::apply_block_effects(&state, block, preceding, &aggregation)
+                .map_err(|e| format!("Failed to rebuild state at block {}: {}", block.index, e))?;
+            Self::apply_block_end_roots(&mut next_state, block, preceding, self.chain_id);
+            if next_state.calculate_state_root() != block.state_root {
+                return Err(format!(
+                    "Failed to rebuild state root at block {}",
+                    block.index
+                ));
+            }
+            state = next_state;
+        }
+        Ok((*anchor_index, state))
     }
 
     pub fn get_state_root(&self, height: u64) -> Option<String> {
@@ -14630,6 +14863,52 @@ mod bond_and_reorg_tests {
             .contains_key(&left.state.epoch_index));
     }
 
+    /// A reorg across a checkpoint height holds the subject of the adopted
+    /// block there, and drops the round opened over the abandoned one. Before,
+    /// the abandoned subject stayed: every honest attestation of the
+    /// checkpoint was refused as another subject and the node never gathered
+    /// that certificate.
+    #[test]
+    fn a_reorg_across_a_checkpoint_holds_the_adopted_subject() {
+        use crate::consensus::ldf::aggregate::LdfRound;
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let checkpoint =
+            crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("left.db").to_str().unwrap()).unwrap();
+        let mut left = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), chain_id, None);
+        let mut right = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        let common_producer = Address::from([1u8; 32]);
+        for _ in 1..checkpoint {
+            left.produce_block(common_producer).unwrap();
+            right.produce_block(common_producer).unwrap();
+        }
+        left.produce_block(Address::from([2u8; 32])).unwrap();
+        for _ in 0..2 {
+            right.produce_block(Address::from([3u8; 32])).unwrap();
+        }
+        let abandoned = left.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        let adopted = right.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        assert_ne!(abandoned.digest(), adopted.digest());
+        left.ldf_rounds.insert(checkpoint, LdfRound::new(abandoned));
+        let earlier = left
+            .ldf_subjects
+            .range(..checkpoint)
+            .last()
+            .map(|(h, s)| (*h, s.clone()));
+
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+
+        assert_eq!(left.ldf_subjects.get(&checkpoint), Some(&adopted));
+        assert!(!left.ldf_rounds.contains_key(&checkpoint));
+        if let Some((height, subject)) = earlier {
+            assert_eq!(left.ldf_subjects.get(&height), Some(&subject));
+        }
+    }
+
     /// A reorg returns the transactions of the orphaned blocks to the
     /// pool.
     #[test]
@@ -15202,6 +15481,37 @@ mod bond_and_reorg_tests {
             node_a.state.calculate_state_root(),
             node_b.state.calculate_state_root()
         );
+    }
+
+    #[test]
+    fn a_reorg_replay_starts_at_the_nearest_anchor_not_at_genesis() {
+        let pow_cfg = crate::consensus::PoWConfig {
+            difficulty: 0,
+            adjustment_interval: 0,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::new(dir.path().join("a").to_str().unwrap()).unwrap();
+        let mut node = Blockchain::new(
+            std::sync::Arc::new(crate::consensus::PoWEngine::with_config(pow_cfg)),
+            Some(store),
+            45262,
+            None,
+        );
+        let miner = Address::from([0x93; 32]);
+        for _ in 1..=120 {
+            node.produce_block(miner).unwrap();
+        }
+        // A one-block fork at the tip: the state under it is the state after
+        // block 119. The replay must start from the anchor at 100, so its
+        // cost is bounded by the anchor spacing and not by the chain length.
+        let (start, mut state) = node.replay_base(&node.chain, 120).unwrap();
+        assert_eq!(start, 100);
+        assert_eq!(state.calculate_state_root(), node.chain[119].state_root);
+        // A fork point below every anchor still has the genesis replay.
+        let (start, mut state) = node.replay_base(&node.chain, 40).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(state.calculate_state_root(), node.chain[39].state_root);
     }
 
     #[test]
@@ -16121,6 +16431,184 @@ mod bond_and_reorg_tests {
             .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
+    }
+
+    /// Every validator submits the deep lock record of the same checkpoint
+    /// from its own account. Once one is in a block, the rest can never
+    /// execute: the producer's execution skips them and the pool's own
+    /// check passes them, so they sat in the pool for an hour holding their
+    /// senders' next nonce, and every later transaction of those accounts,
+    /// the custody duty with them, was a replacement the RBF rule refused.
+    #[test]
+    fn a_deep_lock_the_chain_already_holds_leaves_the_pool_and_frees_its_nonce() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock_at = |height: u64| DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 10_000_000);
+        let signed = |bc: &Blockchain, tx_type: TransactionType, nonce: u64| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                0,
+                nonce,
+                Vec::new(),
+                chain_id,
+                tx_type,
+            );
+            tx.fee = bc.state.required_fee(&tx).max(bc.state.base_fee);
+            tx.sign(&kp);
+            tx
+        };
+        let deep_lock =
+            |height| TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock_at(height))));
+
+        // This validator's record went into the pool while the chain held no
+        // deep lock; another validator's record of the same checkpoint then
+        // went into a block.
+        let duplicate = signed(&bc, deep_lock(1200), 0);
+        bc.add_transaction(duplicate.clone()).unwrap();
+        bc.state.settlement.ldf.deep_lock = Some(lock_at(1200));
+        bc.produce_block(Address::from([1u8; 32])).unwrap();
+
+        assert!(
+            bc.mempool.get(&duplicate.hash).is_none(),
+            "a deep lock record the chain can no longer take stays in the pool"
+        );
+        assert_eq!(bc.get_nonce(&sender), 0, "the record never executed");
+        // The sender's next transaction takes the nonce the record held, at
+        // the fee the record paid: no replacement bump is owed to a record
+        // that could never be included.
+        let mut next = Transaction::new_with_chain_id(
+            sender,
+            Address::from([0x44; 32]),
+            1,
+            duplicate.fee,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Transfer,
+        );
+        next.sign(&kp);
+        bc.add_transaction(next).unwrap();
+        // A copy that arrives later is refused at the door, at any nonce.
+        let late = signed(&bc, deep_lock(1200), 1);
+        let refusal = bc.add_transaction(late).unwrap_err();
+        assert!(
+            refusal.contains("deep lock"),
+            "unexpected refusal: {refusal}"
+        );
+        // A record above the one the chain holds is still admitted.
+        let above = signed(&bc, deep_lock(2400), 1);
+        bc.add_transaction(above).unwrap();
+    }
+
+    /// A follower that takes the block from a peer drops a settled deep
+    /// lock record from its pool too, not only the producer of the block.
+    #[test]
+    fn a_follower_drops_a_settled_deep_lock_too() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock = DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height: 1200,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let genesis = || GenesisConfig::new(chain_id).with_allocation(sender, 10_000_000);
+        let chain = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                None,
+                chain_id,
+                None,
+                Some(genesis()),
+            )
+        };
+        let (mut leader, mut follower) = (chain(), chain());
+        let mut record = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            0,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock.clone()))),
+        );
+        record.fee = follower
+            .state
+            .required_fee(&record)
+            .max(follower.state.base_fee);
+        record.sign(&kp);
+
+        // The follower holds the record; the chain then records the deep
+        // lock, and the follower takes the next block from the leader.
+        follower.add_transaction(record.clone()).unwrap();
+        leader.state.settlement.ldf.deep_lock = Some(lock.clone());
+        follower.state.settlement.ldf.deep_lock = Some(lock);
+        let block = leader.produce_block(Address::from([1u8; 32])).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+        assert!(
+            follower.mempool.get(&record.hash).is_none(),
+            "a follower keeps a deep lock record the chain can no longer take"
+        );
     }
 }
 

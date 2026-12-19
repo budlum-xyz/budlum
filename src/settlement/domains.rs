@@ -989,13 +989,7 @@ pub fn verify_commitment_finality_observed(
             // adapter cannot anchor a root its own proof does not bind: the
             // shape is what the signatures actually cover, and it is not
             // trusted - it is the table this module's tests pin.
-            let attestation = CommitmentAttestation::for_domain(domain);
-            let shape = proof.shape();
-            if attestation.state_root && shape.binds & BINDS_STATE_ROOT == 0
-                || attestation.tx_root && shape.binds & BINDS_TX_ROOT == 0
-                || attestation.event_root && shape.binds & BINDS_EVENT_ROOT == 0
-                || attestation.parent && shape.binds & BINDS_PARENT_HASH == 0
-            {
+            if !CommitmentAttestation::for_domain(domain).is_bound_by(proof.shape().binds) {
                 return Err(format!(
                     "Domain {} proof does not bind a field settlement anchors for it",
                     commitment.domain_id
@@ -1090,6 +1084,18 @@ impl CommitmentAttestation {
     #[must_use]
     pub const fn binds_every_commitment(self) -> bool {
         self.state_root && self.tx_root && self.event_root && self.parent
+    }
+
+    /// Every field this attestation claims is among `binds`, the fields a
+    /// proof's signatures or claim actually cover (`FinalityProof::shape`).
+    /// Settlement refuses a finalized proof for which this is false, so a
+    /// domain never anchors a root its proof does not bind.
+    #[must_use]
+    pub(crate) const fn is_bound_by(self, binds: u32) -> bool {
+        !(self.state_root && binds & BINDS_STATE_ROOT == 0
+            || self.tx_root && binds & BINDS_TX_ROOT == 0
+            || self.event_root && binds & BINDS_EVENT_ROOT == 0
+            || self.parent && binds & BINDS_PARENT_HASH == 0)
     }
 
     /// What the proof family registered for `kind` binds.
@@ -6866,5 +6872,293 @@ mod tests {
         let err = accept_commitment(&mut state, retry)
             .expect_err("quarantined unavailable commitment must be rejected on readmission");
         assert!(err.contains("quarantined"), "unexpected err: {err}");
+    }
+
+    /// The attestation table is checked against `FinalityProof::shape` when a
+    /// commitment anchors (`is_bound_by`). This pins the table from both sides:
+    /// for every registrable adapter it lists the proof families that adapter
+    /// actually verifies (the variant arms of its `verify_finality_in`), and it
+    /// requires that the table claims nothing beyond what at least one of them
+    /// binds - otherwise no honest commitment of that kind could ever anchor -
+    /// and that every family which does not bind the claimed fields is the one
+    /// settlement refuses. The guide's section 5 table is read from the file
+    /// and must say what the code says.
+    #[test]
+    fn the_attestation_table_matches_what_the_adapters_actually_bind() {
+        use crate::chain::finality::{FinalityCert, ValidatorEntry, ValidatorSetSnapshot};
+        use crate::core::address::Address;
+        use crate::domain::finality_adapter::{PoAAuthorityKey, PoAAuthoritySignature};
+        use crate::domain::finality_proof_model::{BINDS_BLOCK_HASH, BINDS_HEIGHT};
+
+        const Z: [u8; 32] = [0u8; 32];
+        let cert = FinalityCert {
+            epoch: 1,
+            checkpoint_height: 9,
+            checkpoint_hash: hex::encode([1u8; 32]),
+            chain_id: 1,
+            agg_sig_bls: Vec::new(),
+            bitmap: Vec::new(),
+            set_hash: hex::encode([2u8; 32]),
+            seat_table_version: 0,
+        };
+        let snapshot = ValidatorSetSnapshot {
+            epoch: 1,
+            validators: vec![ValidatorEntry {
+                address: Address::from([3u8; 32]),
+                stake: 1,
+                bls_public_key: Vec::new(),
+                pop_signature: Vec::new(),
+                lane_key: Vec::new(),
+            }],
+            set_hash: hex::encode([2u8; 32]),
+            total_stake: 1,
+        };
+        let who = vec![Address::from([3u8; 32])];
+        let no_keys: Vec<PoAAuthorityKey> = Vec::new();
+        let no_sigs: Vec<PoAAuthoritySignature> = Vec::new();
+        let pos = FinalityProof::PoS {
+            cert: cert.clone(),
+            validator_snapshot: snapshot.clone(),
+        };
+        let pos_pq = FinalityProof::PoSPq {
+            cert: cert.clone(),
+            validator_snapshot: snapshot.clone(),
+            lanes: Vec::new(),
+        };
+        let bft = FinalityProof::Bft {
+            round: 1,
+            commit_hash: Z,
+            cert: cert.clone(),
+            validator_snapshot: snapshot.clone(),
+        };
+        let bft_pq = FinalityProof::BftPq {
+            round: 1,
+            commit_hash: Z,
+            cert,
+            validator_snapshot: snapshot,
+            lanes: Vec::new(),
+        };
+        let poa = FinalityProof::PoA {
+            authorities: who.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let poa_pq = FinalityProof::PoAPq {
+            authorities: no_keys.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let dag = FinalityProof::Dag {
+            round: 1,
+            anchor: Z,
+            parent_anchor: Z,
+            authorities: who.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let dag_pq = FinalityProof::DagPq {
+            round: 1,
+            anchor: Z,
+            parent_anchor: Z,
+            authorities: no_keys.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let poh = FinalityProof::Poh {
+            chain: Vec::new(),
+            authorities: who.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let poh_pq = FinalityProof::PohPq {
+            chain: Vec::new(),
+            authorities: no_keys.clone(),
+            signatures: no_sigs.clone(),
+        };
+        let pospace = FinalityProof::Pospace {
+            prover: Address::from([3u8; 32]),
+            plot_id: Z,
+            quality_bits: 1,
+            prover_signature: Vec::new(),
+            authorities: who,
+            signatures: no_sigs.clone(),
+        };
+        let pospace_pq = FinalityProof::PospacePq {
+            prover: Address::from([3u8; 32]),
+            plot_id: Z,
+            quality_bits: 1,
+            prover_signature: Vec::new(),
+            authorities: no_keys,
+            signatures: no_sigs,
+        };
+        let zk = FinalityProof::Zk {
+            domain_id: 1,
+            target_height: 2,
+            final_state_root: Z,
+        };
+        let pow = FinalityProof::PoWHeaderChain {
+            headers: Vec::new(),
+        };
+        let spv = FinalityProof::BitcoinSpv {
+            headers: Vec::new(),
+        };
+
+        // (kind, adapter name, the proof families that adapter verifies, the
+        // families that bind what the table claims). Custom domains finalize
+        // only through the external framework, whose evidence is decoded from
+        // the proof envelope and checked by the intake; the table claims
+        // nothing for them, so nothing has to bind.
+        let rows: Vec<(
+            ConsensusKind,
+            &str,
+            Vec<&FinalityProof>,
+            Vec<&FinalityProof>,
+        )> = vec![
+            (
+                ConsensusKind::PoA,
+                "poa-authority-quorum",
+                vec![&poa, &poa_pq],
+                vec![&poa, &poa_pq],
+            ),
+            (
+                ConsensusKind::PoW,
+                crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+                vec![&pow],
+                vec![&pow],
+            ),
+            (
+                ConsensusKind::PoW,
+                crate::domain::types::BITCOIN_SPV_ADAPTER,
+                vec![&spv],
+                vec![&spv],
+            ),
+            // The attester quorum also verifies stake certificates, which
+            // bind no root: a PoS or BFT certificate reaches the adapter and is
+            // then refused by settlement because it does not bind the roots
+            // this table licenses for an inference domain.
+            (
+                ConsensusKind::AiInference,
+                crate::domain::types::AI_INFERENCE_ADAPTER,
+                vec![&poa, &poa_pq, &pos, &bft],
+                vec![&poa, &poa_pq],
+            ),
+            (
+                ConsensusKind::Zk,
+                "zk-proof-verification",
+                vec![&zk],
+                vec![&zk],
+            ),
+            (
+                ConsensusKind::PoS,
+                "pos-qc-finality",
+                vec![&pos, &pos_pq],
+                vec![&pos, &pos_pq],
+            ),
+            (
+                ConsensusKind::Bft,
+                "bft-quorum-commit",
+                vec![&bft, &bft_pq],
+                vec![&bft, &bft_pq],
+            ),
+            (
+                ConsensusKind::Dag,
+                "dag-tip-vote-v1",
+                vec![&bft, &bft_pq, &dag, &dag_pq],
+                vec![&bft, &bft_pq, &dag, &dag_pq],
+            ),
+            // A PoH or PoSpace domain finalizes on a stake certificate as well
+            // as on its own quorum. A certificate binds no parent, so the table
+            // must not claim one: the parent is held by the adapter's slot or
+            // plot equation instead, which runs before any certificate is read.
+            (
+                ConsensusKind::Poh,
+                "poh-hash-chain-v1",
+                vec![&pos, &pos_pq, &bft, &bft_pq, &poh, &poh_pq],
+                vec![&pos, &pos_pq, &bft, &bft_pq, &poh, &poh_pq],
+            ),
+            (
+                ConsensusKind::Pospace,
+                "pospace-plot-v1",
+                vec![&poa, &poa_pq, &bft, &bft_pq, &pospace, &pospace_pq],
+                vec![&poa, &poa_pq, &bft, &bft_pq, &pospace, &pospace_pq],
+            ),
+            (
+                ConsensusKind::Custom("external".into()),
+                crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+
+        let mut table: Vec<(String, bool, bool)> = Vec::new();
+        for (kind, adapter, verified, binding) in &rows {
+            let mut domain = default_domain(40, kind.clone(), 4000, *adapter, 1);
+            if matches!(kind, ConsensusKind::Custom(_)) {
+                domain.plugin_code_hash = Some([7u8; 32]);
+            }
+            validate_domain_registration(&domain)
+                .unwrap_or_else(|e| panic!("{adapter} must be registrable for {kind:?}: {e}"));
+            let attestation = CommitmentAttestation::for_domain(&domain);
+            for proof in verified {
+                let bound = attestation.is_bound_by(proof.shape().binds);
+                let expected = binding.iter().any(|b| std::ptr::eq(*b, *proof));
+                assert_eq!(
+                    bound, expected,
+                    "{adapter}: whether settlement accepts {proof:?} under {attestation:?}"
+                );
+                // Every family an adapter verifies binds the checkpoint it
+                // finalizes.
+                assert_eq!(
+                    proof.shape().binds & (BINDS_HEIGHT | BINDS_BLOCK_HASH),
+                    if matches!(proof, FinalityProof::Zk { .. }) {
+                        BINDS_HEIGHT
+                    } else {
+                        BINDS_HEIGHT | BINDS_BLOCK_HASH
+                    },
+                    "{adapter}: {proof:?}"
+                );
+            }
+            if !matches!(kind, ConsensusKind::Custom(_)) {
+                assert!(
+                    !binding.is_empty(),
+                    "{adapter}: no proof it verifies binds what the table claims"
+                );
+            }
+            // Raw bytes are refused by every adapter and license nothing.
+            let raw = CommitmentAttestation::for_proof(&domain, &FinalityProof::Raw(vec![1]));
+            assert!(raw.is_bound_by(0), "{adapter}");
+            table.push((
+                (*adapter).to_string(),
+                attestation.parent,
+                attestation.state_root,
+            ));
+        }
+
+        // The guide's table, row for row.
+        let guide = include_str!("../../docs/DOMAIN_ADAPTER_GUIDE.md");
+        let section = guide
+            .split("## 5. What each adapter actually checks")
+            .nth(1)
+            .expect("the guide has section 5");
+        let mut documented: Vec<(String, bool, bool)> = Vec::new();
+        for line in section.lines().skip_while(|l| !l.starts_with("| Adapter")) {
+            if !line.starts_with('|') {
+                break;
+            }
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cells.len() < 4 || !cells[1].starts_with('`') {
+                continue;
+            }
+            let yes = |cell: &str| match cell {
+                "yes" => true,
+                "no" => false,
+                other => panic!("guide cell {other:?} must be yes or no"),
+            };
+            for name in cells[1].split(',') {
+                documented.push((
+                    name.trim().trim_matches('`').to_string(),
+                    yes(cells[2]),
+                    yes(cells[3]),
+                ));
+            }
+        }
+        table.sort();
+        documented.sort();
+        assert_eq!(documented, table, "docs/DOMAIN_ADAPTER_GUIDE.md section 5");
     }
 }

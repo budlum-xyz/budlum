@@ -34,6 +34,10 @@ use std::time::Duration;
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8545";
 const RPC_TIMEOUT_SECS: u64 = 15;
 
+/// How a failed or timed-out read of an RPC answer begins: the node took
+/// the request and may still be working on it.
+const RESPONSE_READ_ERROR: &str = "response read error";
+
 /// Ceiling for one RPC response body. CLI answers are kilobytes; a hostile
 /// or broken endpoint that streams forever must hit a wall, not the heap.
 const MAX_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
@@ -326,6 +330,11 @@ enum Command {
         #[command(subcommand)]
         action: BridgeAction,
     },
+    /// Governance: propose, vote, and read proposals with their votes.
+    Governance {
+        #[command(subcommand)]
+        action: GovernanceAction,
+    },
     /// Validate a canonical `budlum:pay/v1?...` payment request URI and check expiry.
     PaymentUri {
         /// Canonical payment request URI string.
@@ -334,6 +343,70 @@ enum Command {
         /// Current Unix timestamp in seconds for deadline verification.
         #[arg(long, required = true)]
         now_unix_secs: u64,
+    },
+}
+
+/// Who signs a transaction a client door sends: a lane A validator key set
+/// (`bud validator init`) or a wallet. Governance takes the validator's own
+/// account; a work-lane member votes from its wallet.
+#[derive(clap::Args, Clone, Debug)]
+struct DoorSigner {
+    /// The validator key set `bud validator init` wrote.
+    #[arg(
+        long,
+        conflicts_with = "key_file",
+        required_unless_present = "key_file"
+    )]
+    validator_key_file: Option<std::path::PathBuf>,
+    /// A wallet key file (`bud wallet create` or `import`).
+    #[arg(long)]
+    key_file: Option<std::path::PathBuf>,
+    /// A file holding the wallet password; else `BUD_WALLET_PASSWORD`.
+    #[arg(long, requires = "key_file")]
+    password_file: Option<std::path::PathBuf>,
+    /// Fee (base units; defaults to the network's quote via `bud_estimateGas`,
+    /// which carries the escalating price of a governance proposal).
+    #[arg(long, value_parser = parse_positive_fee)]
+    fee: Option<u64>,
+}
+
+#[derive(Subcommand)]
+enum GovernanceAction {
+    /// Create a proposal (`TransactionType::Vote` carrying the proposal).
+    /// The file holds one `ProposalType` as JSON, for example
+    /// `{"WhitelistVerifier":{"address":"<hex>"}}`.
+    Propose {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The proposal file (JSON `ProposalType`).
+        #[arg(long, required = true)]
+        proposal_file: std::path::PathBuf,
+        /// Voting period, in epochs.
+        #[arg(long, required = true)]
+        duration: u64,
+    },
+    /// Vote on a proposal: for, or against with `--against`.
+    Vote {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The proposal id.
+        #[arg(long, required = true)]
+        proposal: u64,
+        /// Vote against instead of for.
+        #[arg(long)]
+        against: bool,
+    },
+    /// List proposals with their votes, newest first (`bud_getProposals`).
+    Proposals {
+        /// Only proposals with an id below this one (paging).
+        #[arg(long)]
+        before_id: Option<u64>,
+    },
+    /// Read one proposal with its votes (`bud_getProposal`).
+    Proposal {
+        /// The proposal id.
+        #[arg(long, required = true)]
+        id: u64,
     },
 }
 
@@ -869,6 +942,14 @@ enum DeviceAction {
 
 #[derive(Subcommand)]
 enum DomainAction {
+    /// Read a domain's `PoA` onboarding record: admins, membership records
+    /// with their KYC commitment and horizon, and its audit trail
+    /// (`bud_getPoaOnboarding`).
+    PoaOnboarding {
+        /// The settlement domain id.
+        #[arg(long, required = true)]
+        id: u32,
+    },
     /// Register a proof-of-work domain (header-chain finality) with the
     /// wallet as its operator; the operator bond is escrowed from it.
     RegisterPow {
@@ -905,12 +986,26 @@ enum DomainAction {
     /// verify and every fault probe must be refused. Exits non-zero when
     /// the adapter would not be admitted.
     Selftest {
-        /// Adapter family. `zkvm` is the `BudZKVM` proof adapter.
+        /// Adapter family for the flag form: `zkvm` (the `BudZKVM` proof
+        /// adapter) or `tendermint`. Every family runs with `--spec-file`.
         #[arg(long, default_value = "zkvm")]
         adapter: String,
-        /// The external network label the adapter serves.
-        #[arg(long, required = true)]
-        network: String,
+        /// The external network label the adapter serves (flag form).
+        #[arg(long, required_unless_present = "spec_file")]
+        network: Option<String>,
+        /// Any family: the `AdapterSpec` the registration will carry, as
+        /// JSON. The adapter is built exactly as the node builds it at
+        /// registration; `--adapter`, `--network` and the family flags are
+        /// not used.
+        #[arg(
+            long,
+            conflicts_with_all = ["program_hash", "chain_id", "tm_chain_id", "tm_pin_set_hash"]
+        )]
+        spec_file: Option<std::path::PathBuf>,
+        /// The `VerificationPolicy` the registration will carry, as JSON
+        /// (with `--spec-file`). Without it: the strict policy at `--now`.
+        #[arg(long, requires = "spec_file")]
+        policy_file: Option<std::path::PathBuf>,
         /// The golden evidence sample (JSON `RawConsensusEvidence`).
         #[arg(long, required = true)]
         golden: std::path::PathBuf,
@@ -1594,6 +1689,27 @@ enum TxAction {
         #[arg(long)]
         file: std::path::PathBuf,
     },
+    /// Sign and send one transaction of an existing type read from a file.
+    ///
+    /// The file holds a `TransactionType` as JSON - the form
+    /// `bud_getTransactionByHash` answers with - for the doors without a
+    /// subcommand of their own: `PoaOnboarding`, `Identity`, `Settlement`
+    /// (sovereign template, zk program and proof, message delivery),
+    /// `ExternalDomain` and `Bridge`. Nothing here judges the payload:
+    /// the node checks it at admission and the executor in the block.
+    Submit {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The transaction type file (JSON `TransactionType`).
+        #[arg(long, required = true)]
+        tx_type_file: std::path::PathBuf,
+        /// Recipient address (hex); zero when omitted.
+        #[arg(long)]
+        to: Option<String>,
+        /// Amount (base units) the transaction carries.
+        #[arg(long, default_value_t = 0)]
+        amount: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1640,26 +1756,52 @@ fn parse_rpc_url(url: &str) -> Result<(String, u16), String> {
 /// to parse as JSON (RT-002). The key is read from the file named by
 /// [`BUDLUM_RPC_API_KEY_FILE`](budlum_core::rpc::client_auth::API_KEY_FILE_ENV) - a
 /// path in the environment, never the secret, and never an argument.
-fn http_post_json(host: &str, port: u16, body: &str) -> Result<String, String> {
+///
+/// The answer is awaited up to `timeout`: [`RPC_TIMEOUT_SECS`] for an
+/// ordinary call, longer for a call the node answers only after a bounded
+/// wait of its own.
+fn http_post_json_within(
+    host: &str,
+    port: u16,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let api_key = budlum_core::rpc::client_auth::api_key_from_env()?;
-    http_post_json_with_key(host, port, body, api_key.as_deref())
+    http_post_json_with_key_within(host, port, body, api_key.as_deref(), timeout)
 }
 
-/// [`http_post_json`] with the caller's already-loaded key, so the file is read
-/// once per call site and a test can drive the header without the environment.
+/// [`http_post_json_within`] with the caller's already-loaded key and the
+/// ordinary timeout, so a test can drive the header without the environment.
+#[cfg(test)]
 fn http_post_json_with_key(
     host: &str,
     port: u16,
     body: &str,
     api_key: Option<&str>,
 ) -> Result<String, String> {
+    http_post_json_with_key_within(
+        host,
+        port,
+        body,
+        api_key,
+        Duration::from_secs(RPC_TIMEOUT_SECS),
+    )
+}
+
+fn http_post_json_with_key_within(
+    host: &str,
+    port: u16,
+    body: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect((host, port))
         .map_err(|e| format!("connection error ({host}:{port}): {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(RPC_TIMEOUT_SECS)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| format!("read_timeout setting: {e}"))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(RPC_TIMEOUT_SECS)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("write_timeout setting: {e}"))?;
 
     // Header values are positional in the request line, so the key cannot be
@@ -1680,7 +1822,7 @@ fn http_post_json_with_key(
     let mut limited = stream.take(MAX_RPC_RESPONSE_BYTES + 1);
     limited
         .read_to_end(&mut raw)
-        .map_err(|e| format!("response read error: {e}"))?;
+        .map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
     if raw.len() as u64 > MAX_RPC_RESPONSE_BYTES {
         return Err(format!(
             "response over {MAX_RPC_RESPONSE_BYTES} bytes refused"
@@ -1739,6 +1881,21 @@ fn rpc_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    rpc_call_within(
+        rpc_url,
+        method,
+        params,
+        Duration::from_secs(RPC_TIMEOUT_SECS),
+    )
+}
+
+/// [`rpc_call`] that waits up to `timeout` for the answer.
+fn rpc_call_within(
+    rpc_url: &str,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let (host, port) = parse_rpc_url(rpc_url)?;
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1748,7 +1905,7 @@ fn rpc_call(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    let resp_text = http_post_json(&host, port, &body_str)?;
+    let resp_text = http_post_json_within(&host, port, &body_str, timeout)?;
     let v: serde_json::Value =
         serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
     rpc_result(&v)
@@ -2393,6 +2550,27 @@ fn send_signed(
     fee: Option<u64>,
     tx_type: TransactionType,
 ) -> Result<String, String> {
+    send_signed_with(
+        rpc_url,
+        keys,
+        Address::zero(),
+        amount,
+        fee,
+        Vec::new(),
+        tx_type,
+    )
+}
+
+/// As [`send_signed`], with a recipient and a payload.
+fn send_signed_with(
+    rpc_url: &str,
+    keys: &budlum_core::crypto::primitives::ValidatorKeys,
+    to: Address,
+    amount: u64,
+    fee: Option<u64>,
+    data: Vec<u8>,
+    tx_type: TransactionType,
+) -> Result<String, String> {
     let from = keys.address();
     let nonce_value = rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.to_hex()]))?;
     let nonce = parse_rpc_u64(&nonce_value, "bud_getNonce")?;
@@ -2402,11 +2580,11 @@ fn send_signed(
     let chain_id = node_chain_id(rpc_url)?;
     let mut tx = Transaction::new_with_chain_id(
         from,
-        Address::zero(),
+        to,
         amount,
         fee.unwrap_or(0),
         nonce,
-        Vec::new(),
+        data,
         chain_id,
         tx_type,
     );
@@ -2416,6 +2594,104 @@ fn send_signed(
     tx.sign(&keys.sig_key);
     let r = rpc_call(rpc_url, "bud_sendRawTransaction", serde_json::json!([tx]))?;
     Ok(r.as_str().map_or_else(|| r.to_string(), str::to_string))
+}
+
+/// Sign a client-door transaction with whichever key [`DoorSigner`] names
+/// and send it.
+fn send_door(
+    rpc_url: &str,
+    signer: &DoorSigner,
+    tx_type: TransactionType,
+    to: Address,
+    amount: u64,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    if let Some(path) = &signer.validator_key_file {
+        check_key_file_mode(path)?;
+        let keys = budlum_core::crypto::primitives::ValidatorKeys::load(path)
+            .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+        let sent = send_signed_with(rpc_url, &keys, to, amount, signer.fee, data, tx_type)?;
+        println!("sent: {sent}");
+        return Ok(());
+    }
+    let key_file = signer
+        .key_file
+        .as_deref()
+        .ok_or("name a signer: --validator-key-file or --key-file")?;
+    let key = open_wallet_file(key_file, signer.password_file.as_deref())?;
+    let mut tx = v5_template(tx_type, amount, signer.fee);
+    tx.to = to;
+    tx.data = data;
+    send_v5(rpc_url, &key, tx, None)
+}
+
+/// Read a `TransactionType` from a JSON file for `bud tx submit`.
+fn read_tx_type_file(path: &std::path::Path) -> Result<TransactionType, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("{} is not a transaction type: {e}", path.display()))
+}
+
+/// The payload of a governance proposal: the duration and the proposal, laid
+/// out by the library's own constructor so the CLI cannot drift from it.
+fn proposal_payload(path: &std::path::Path, duration: u64) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let proposal: budlum_core::core::governance::ProposalType = serde_json::from_str(&text)
+        .map_err(|e| format!("{} is not a governance proposal: {e}", path.display()))?;
+    Ok(Transaction::new_proposal(Address::zero(), proposal, duration, 0).data)
+}
+
+/// The payload of a governance vote, laid out by the library's constructor.
+fn vote_payload(proposal: u64, vote_for: bool) -> Vec<u8> {
+    Transaction::new_vote(Address::zero(), proposal, vote_for, 0).data
+}
+
+/// Print a read-only RPC answer as pretty JSON.
+fn print_rpc_read(rpc_url: &str, method: &str, params: serde_json::Value) -> Result<(), String> {
+    let answer = rpc_call(rpc_url, method, params)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// `bud governance`.
+fn run_governance(rpc_url: &str, action: &GovernanceAction) -> Result<(), String> {
+    match action {
+        GovernanceAction::Propose {
+            signer,
+            proposal_file,
+            duration,
+        } => send_door(
+            rpc_url,
+            signer,
+            TransactionType::Vote,
+            Address::zero(),
+            0,
+            proposal_payload(proposal_file, *duration)?,
+        ),
+        GovernanceAction::Vote {
+            signer,
+            proposal,
+            against,
+        } => send_door(
+            rpc_url,
+            signer,
+            TransactionType::Vote,
+            Address::zero(),
+            0,
+            vote_payload(*proposal, !*against),
+        ),
+        GovernanceAction::Proposals { before_id } => {
+            print_rpc_read(rpc_url, "bud_getProposals", serde_json::json!([before_id]))
+        }
+        GovernanceAction::Proposal { id } => {
+            print_rpc_read(rpc_url, "bud_getProposal", serde_json::json!([id]))
+        }
+    }
 }
 
 /// `bud validator join`: `Stake`, then `RegisterConsensusKeys`.
@@ -2855,7 +3131,9 @@ fn run_domain_register_poa(
 /// Options forwarded from `bud domain selftest` into [`run_domain_selftest`].
 struct DomainSelftestArgs<'a> {
     adapter: &'a str,
-    network: &'a str,
+    network: Option<&'a str>,
+    spec_file: Option<&'a std::path::Path>,
+    policy_file: Option<&'a std::path::Path>,
     golden: &'a std::path::Path,
     program_hash: Option<&'a str>,
     chain_id: Option<u64>,
@@ -2864,10 +3142,37 @@ struct DomainSelftestArgs<'a> {
     now: u64,
 }
 
+/// The admission report of the spec in `spec_file` over `golden`, under the
+/// policy in `policy_file` or the strict policy at `now`: the registration's
+/// own admission test (`intake::admit_spec`).
+fn selftest_spec_report(
+    spec_file: &std::path::Path,
+    policy_file: Option<&std::path::Path>,
+    golden: budlum_core::cross_domain::external::RawConsensusEvidence,
+    now: u64,
+) -> Result<budlum_core::cross_domain::external::AdmissionReport, String> {
+    use budlum_core::cross_domain::external::{AdapterSpec, VerificationPolicy};
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let spec: AdapterSpec = serde_json::from_str(&read(spec_file)?)
+        .map_err(|e| format!("{} is not an adapter spec: {e}", spec_file.display()))?;
+    let policy = match policy_file {
+        Some(path) => serde_json::from_str::<VerificationPolicy>(&read(path)?)
+            .map_err(|e| format!("{} is not a verification policy: {e}", path.display()))?,
+        None => VerificationPolicy::strict(now),
+    };
+    Ok(budlum_core::cross_domain::external::intake::admit_spec(
+        &spec, golden, &policy,
+    ))
+}
+
 fn run_domain_selftest(args: DomainSelftestArgs<'_>) -> Result<(), String> {
     let DomainSelftestArgs {
         adapter,
         network,
+        spec_file,
+        policy_file,
         golden,
         program_hash,
         chain_id,
@@ -2883,49 +3188,55 @@ fn run_domain_selftest(args: DomainSelftestArgs<'_>) -> Result<(), String> {
         .map_err(|e| format!("cannot read {}: {e}", golden.display()))?;
     let sample: RawConsensusEvidence =
         serde_json::from_str(&text).map_err(|e| format!("golden sample: {e}"))?;
-    let report = match adapter {
-        "zkvm" => {
-            let program_hash = match program_hash {
-                Some(hex) => {
-                    let bytes = hex_bytes(hex, "--program-hash")?;
-                    Some(
-                        <[u8; 32]>::try_from(bytes.as_slice())
-                            .map_err(|_| "--program-hash must be 32 bytes".to_string())?,
-                    )
-                }
-                None => None,
-            };
-            let adapter =
-                ZkVmFinalityAdapter::new(network, program_hash, chain_id).with_golden(sample);
-            admit(&adapter, &VerificationPolicy::proven(now))
-        }
-        "tendermint" => {
-            // The chain id is a pin, so it is a required argument rather than
-            // something read out of the sample being tested: a pin the sample
-            // supplies is not a pin.
-            let chain_id = tm_chain_id.ok_or_else(|| {
-                "the tendermint family needs --tm-chain-id (e.g. noble-1)".to_string()
-            })?;
-            // The unpinned constructor verifies whatever set the evidence
-            // carries, which is the F-T1 hole: the admission report would say
-            // "admitted" for five keys an attacker just minted. The self-test
-            // is the gate an operator reads before registering, so it runs the
-            // pinned adapter and asks for the pin explicitly.
-            let pin = tm_pin_set_hash.ok_or_else(|| {
+    let report = if let Some(spec_file) = spec_file {
+        selftest_spec_report(spec_file, policy_file, sample, now)?
+    } else {
+        let network = network.ok_or("--network is required without --spec-file")?;
+        match adapter {
+            "zkvm" => {
+                let program_hash = match program_hash {
+                    Some(hex) => {
+                        let bytes = hex_bytes(hex, "--program-hash")?;
+                        Some(
+                            <[u8; 32]>::try_from(bytes.as_slice())
+                                .map_err(|_| "--program-hash must be 32 bytes".to_string())?,
+                        )
+                    }
+                    None => None,
+                };
+                let adapter =
+                    ZkVmFinalityAdapter::new(network, program_hash, chain_id).with_golden(sample);
+                admit(&adapter, &VerificationPolicy::proven(now))
+            }
+            "tendermint" => {
+                // The chain id is a pin, so it is a required argument rather than
+                // something read out of the sample being tested: a pin the sample
+                // supplies is not a pin.
+                let chain_id = tm_chain_id.ok_or_else(|| {
+                    "the tendermint family needs --tm-chain-id (e.g. noble-1)".to_string()
+                })?;
+                // The unpinned constructor verifies whatever set the evidence
+                // carries, which is the F-T1 hole: the admission report would say
+                // "admitted" for five keys an attacker just minted. The self-test
+                // is the gate an operator reads before registering, so it runs the
+                // pinned adapter and asks for the pin explicitly.
+                let pin = tm_pin_set_hash.ok_or_else(|| {
                 "the tendermint family needs --tm-pin-set-hash (the chain's own ValidatorSet.Hash())"
                     .to_string()
             })?;
-            let pin_bytes = hex_bytes(pin, "--tm-pin-set-hash")?;
-            let pin = <[u8; 32]>::try_from(pin_bytes.as_slice())
-                .map_err(|_| "--tm-pin-set-hash must be 32 bytes".to_string())?;
-            let adapter = TendermintFinalityAdapter::new_pinned(network, chain_id, Some(pin))
-                .with_golden(sample);
-            admit(&adapter, &VerificationPolicy::strict(now))
-        }
-        other => {
-            return Err(format!(
-                "unknown adapter family: {other} (known: zkvm, tendermint)"
-            ))
+                let pin_bytes = hex_bytes(pin, "--tm-pin-set-hash")?;
+                let pin = <[u8; 32]>::try_from(pin_bytes.as_slice())
+                    .map_err(|_| "--tm-pin-set-hash must be 32 bytes".to_string())?;
+                let adapter = TendermintFinalityAdapter::new_pinned(network, chain_id, Some(pin))
+                    .with_golden(sample);
+                admit(&adapter, &VerificationPolicy::strict(now))
+            }
+            other => {
+                return Err(format!(
+                    "unknown adapter family: {other} (flag form: zkvm, tendermint; \
+                 every family runs with --spec-file)"
+                ))
+            }
         }
     };
     println!(
@@ -5194,6 +5505,15 @@ fn main() {
                 *nonce,
             ),
             TxAction::Bundle { file } => run_tx_bundle(&cli.rpc_url, file),
+            TxAction::Submit {
+                signer,
+                tx_type_file,
+                to,
+                amount,
+            } => read_tx_type_file(tx_type_file).and_then(|tx_type| {
+                let to = to.as_deref().map_or(Ok(Address::zero()), parse_address)?;
+                send_door(&cli.rpc_url, signer, tx_type, to, *amount, Vec::new())
+            }),
         },
         Command::Query { action } => match action {
             QueryAction::Balance { address } => run_query_balance(&cli.rpc_url, address),
@@ -5368,6 +5688,11 @@ fn main() {
             run_claim_rewards(&cli.rpc_url, signer, validator)
         }
         Command::Domain { action } => match action {
+            DomainAction::PoaOnboarding { id } => print_rpc_read(
+                &cli.rpc_url,
+                "bud_getPoaOnboarding",
+                serde_json::json!([id]),
+            ),
             DomainAction::RegisterPow {
                 signer,
                 id,
@@ -5383,6 +5708,8 @@ fn main() {
             DomainAction::Selftest {
                 adapter,
                 network,
+                spec_file,
+                policy_file,
                 golden,
                 program_hash,
                 chain_id,
@@ -5391,7 +5718,9 @@ fn main() {
                 now,
             } => run_domain_selftest(DomainSelftestArgs {
                 adapter,
-                network,
+                network: network.as_deref(),
+                spec_file: spec_file.as_deref(),
+                policy_file: policy_file.as_deref(),
                 golden,
                 program_hash: program_hash.as_deref(),
                 chain_id: *chain_id,
@@ -5674,6 +6003,7 @@ fn main() {
         Command::RewardPool { epoch } => run_reward_pool(*epoch),
         Command::Notary { action } => run_notary(action),
         Command::Bridge { action } => run_bridge_door(&cli.rpc_url, action),
+        Command::Governance { action } => run_governance(&cli.rpc_url, action),
         Command::EventBus { action } => run_event_bus(action),
         Command::QuoteCheck {
             observations,
@@ -6850,6 +7180,168 @@ mod rpc_auth_tests {
         let mut registry = budlum_core::bud::registry::BudRegistry::default();
         registry.set_params(budlum_core::bud::params::BudParams::TESTNET);
         registry
+    }
+
+    /// `bud domain selftest --spec-file` runs the registration's admission
+    /// test for a family the flag form does not know: a spec and policy read
+    /// from files reach `admit_spec`, a golden sample the spec cannot verify
+    /// is not admitted, and a file that is not a spec is refused by name.
+    #[test]
+    fn selftest_spec_file_runs_the_registration_admission_test() {
+        use budlum_core::cross_domain::external::{
+            AdapterSpec, RawConsensusEvidence, VerificationPolicy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spec = AdapterSpec::BabylonEots {
+            network: "babylon-test".to_string(),
+            pinned: None,
+        };
+        let spec_file = dir.path().join("spec.json");
+        std::fs::write(&spec_file, serde_json::to_string(&spec).unwrap()).unwrap();
+        let policy = VerificationPolicy::strict(7);
+        let policy_file = dir.path().join("policy.json");
+        std::fs::write(&policy_file, serde_json::to_string(&policy).unwrap()).unwrap();
+        let golden = RawConsensusEvidence {
+            adapter: budlum_core::cross_domain::external::AdapterId([0x01; 32]),
+            evidence_version: 1,
+            network: "babylon-test".to_string(),
+            payload: vec![0xFF; 16],
+            declared_height: 1,
+            declared_root: [0u8; 32],
+            submitter: Address::zero(),
+        };
+        let report =
+            selftest_spec_report(&spec_file, Some(&policy_file), golden.clone(), 0).unwrap();
+        assert_eq!(
+            report,
+            budlum_core::cross_domain::external::intake::admit_spec(&spec, golden.clone(), &policy)
+        );
+        assert!(!report.admitted);
+        assert!(!report.golden_verified);
+
+        let junk = dir.path().join("junk.json");
+        std::fs::write(&junk, "{\"NoSuchFamily\":{}}").unwrap();
+        assert!(selftest_spec_report(&junk, None, golden, 0)
+            .unwrap_err()
+            .contains("is not an adapter spec"));
+    }
+
+    /// `bud governance propose` and `vote` lay out the payload the executor
+    /// reads: a proposal built from a file is created, and a vote on it is
+    /// counted.
+    #[test]
+    fn governance_doors_build_transactions_the_executor_accepts() {
+        use budlum_core::core::account::AccountState;
+        use budlum_core::core::governance::ProposalType;
+        use budlum_core::execution::executor::Executor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = Address::from([0x5A; 32]);
+        let file = dir.path().join("proposal.json");
+        std::fs::write(
+            &file,
+            serde_json::to_string(&ProposalType::WhitelistVerifier { address: verifier }).unwrap(),
+        )
+        .unwrap();
+        let kp = KeyPair::generate().unwrap();
+        let validator = Address::from(kp.public_key_bytes());
+        let mut state = AccountState::new();
+        state.add_balance(&validator, 1_000_000);
+        state.add_validator(validator, 1_000);
+
+        let fee = state.required_governance_proposal_fee(&validator);
+        let mut propose = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            0,
+            fee,
+            0,
+            proposal_payload(&file, 10).unwrap(),
+            45261,
+            TransactionType::Vote,
+        );
+        propose.max_fee = fee;
+        propose.sign(&kp);
+        Executor::apply_transaction_checked(&mut state, &propose).unwrap();
+        assert_eq!(state.governance.proposals.len(), 1);
+        let proposal = state.governance.proposals[0].clone();
+        assert_eq!(
+            proposal.p_type,
+            ProposalType::WhitelistVerifier { address: verifier }
+        );
+
+        let mut vote = Transaction::new_with_chain_id(
+            validator,
+            Address::zero(),
+            0,
+            state.base_fee,
+            1,
+            vote_payload(proposal.id, true),
+            45261,
+            TransactionType::Vote,
+        );
+        vote.max_fee = state.base_fee;
+        vote.sign(&kp);
+        Executor::apply_transaction_checked(&mut state, &vote).unwrap();
+        let counted = &state.governance.proposals[0];
+        assert_eq!(counted.voters.get(&validator), Some(&true));
+        assert!(counted.votes_for > 0);
+
+        // A file that is not a proposal is refused before anything is signed.
+        let junk = dir.path().join("junk.json");
+        std::fs::write(&junk, "{\"NoSuchProposal\":1}").unwrap();
+        assert!(proposal_payload(&junk, 10)
+            .unwrap_err()
+            .contains("is not a governance proposal"));
+    }
+
+    /// `bud tx submit` reads the JSON form of an existing transaction type
+    /// back into the same value, and the transaction it carries executes: a
+    /// `PoA` application lands in the onboarding record.
+    #[test]
+    fn tx_submit_reads_a_transaction_type_the_executor_accepts() {
+        use budlum_core::core::account::AccountState;
+        use budlum_core::execution::executor::Executor;
+        use budlum_core::registry::poa_onboarding::PoAOnboardingTx;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tx_type = TransactionType::PoaOnboarding(PoAOnboardingTx::SubmitApplication {
+            domain: 4,
+            kyc_commitment: [7u8; 32],
+        });
+        let file = dir.path().join("tx-type.json");
+        std::fs::write(&file, serde_json::to_string(&tx_type).unwrap()).unwrap();
+        let read = read_tx_type_file(&file).unwrap();
+        assert_eq!(read, tx_type);
+
+        let kp = KeyPair::generate().unwrap();
+        let applicant = Address::from(kp.public_key_bytes());
+        let mut state = AccountState::new();
+        state.add_balance(&applicant, 1_000_000);
+        state.poa_onboarding.add_admin(4, Address::from([0x61; 32]));
+        let fee = state.base_fee.max(1);
+        let mut tx = Transaction::new_with_chain_id(
+            applicant,
+            Address::zero(),
+            0,
+            fee,
+            0,
+            Vec::new(),
+            45261,
+            read,
+        );
+        tx.max_fee = fee;
+        tx.sign(&kp);
+        Executor::apply_transaction_checked(&mut state, &tx).unwrap();
+        let record = state.poa_onboarding.get_domain_record(4, 0);
+        assert_eq!(record.members.len(), 1);
+        assert_eq!(record.members[0].account, applicant);
+
+        let junk = dir.path().join("junk.json");
+        std::fs::write(&junk, "[1,2,3]").unwrap();
+        assert!(read_tx_type_file(&junk)
+            .unwrap_err()
+            .contains("is not a transaction type"));
     }
 
     #[test]

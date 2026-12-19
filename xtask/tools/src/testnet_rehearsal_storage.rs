@@ -250,6 +250,29 @@ fn confirmed(commitment: &str) -> bool {
     object(commitment).is_some_and(|o| flag(&o, "custody_confirmed"))
 }
 
+/// The most characters of a chain read an unconfirmed-object report quotes.
+const REPORT_READ_CHARS: usize = 4_000;
+
+/// Why an object is still unconfirmed, in the chain's own words: its record
+/// and its placement with each holder's acknowledgement, as the RPC node
+/// answers them at the moment the wait gave up. "Not acknowledged by all its
+/// holders" alone named no holder, so a red nightly run said nothing about
+/// which node had stopped acknowledging.
+fn unconfirmed_report(commitment: &str) -> String {
+    let quote = |value: Option<Value>| {
+        value.map_or_else(
+            || String::from("(no answer)"),
+            |v| format!("{v:?}").chars().take(REPORT_READ_CHARS).collect(),
+        )
+    };
+    format!(
+        "the object {commitment} was not acknowledged by all its holders; \
+         record: {}; placement: {}",
+        quote(object(commitment)),
+        quote(placement(commitment, None)),
+    )
+}
+
 /// Read `target` with `key_file` into `out` and check it is `expected`.
 fn read_back(
     backend: &Backend<'_>,
@@ -350,8 +373,14 @@ pub(super) fn scenario_put(
         &uploads.file("public.bin"),
         &["--public"],
     )?;
-    wait_long(|| (confirmed(&sealed) && confirmed(&public)).then_some(()))
-        .ok_or("the uploads were not acknowledged by all their holders")?;
+    wait_long(|| (confirmed(&sealed) && confirmed(&public)).then_some(())).ok_or_else(|| {
+        [&sealed, &public]
+            .into_iter()
+            .filter(|o| !confirmed(o))
+            .map(|o| unconfirmed_report(o))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    })?;
     let holders = placement(&public, None)
         .map(|p| rows(&p, "holders").len())
         .unwrap_or_default();
@@ -820,8 +849,7 @@ pub(super) fn scenario_large(
     let object = line_value(&said, "object: ")
         .map(|hex| hex.trim().trim_start_matches("0x").to_string())
         .ok_or_else(|| format!("`bud storage put` printed no object: {said}"))?;
-    wait_long(|| confirmed(&object).then_some(()))
-        .ok_or("the large object was not acknowledged by all its holders")?;
+    wait_long(|| confirmed(&object).then_some(())).ok_or_else(|| unconfirmed_report(&object))?;
     let output_arg = output.display().to_string();
     let _ = fs::remove_file(&output);
     let (_, get_peak) = backend.bud_peak(&[

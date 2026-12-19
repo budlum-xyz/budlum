@@ -5621,6 +5621,72 @@
       "x-listener": "public"
     },
     {
+      "description": "Governance proposals with their votes, newest first: at most 100, each\nwith an id below `before_id` when one is given.",
+      "name": "bud_getProposals",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "before_id",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Governance proposals with their votes, newest first: at most 100, each with an id below `before_id` when one is given.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "One governance proposal with its votes by id, or `null`.",
+      "name": "bud_getProposal",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "One governance proposal with its votes by id, or `null`.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The `PoA` onboarding record of a settlement domain: its admins, every\nmembership record with its KYC commitment and horizon, and the\ndomain's retained audit trail. The chain holds commitments, not\ndossiers.",
+      "name": "bud_getPoaOnboarding",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The `PoA` onboarding record of a settlement domain: its admins, every membership record with its KYC commitment and horizon, and the domain's retained audit trail.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "Return the canonical universal blockchain domain catalog and its Merkle root.",
       "name": "bud_getUniversalDomains",
       "paramStructure": "by-position",

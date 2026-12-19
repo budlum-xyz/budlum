@@ -73,15 +73,25 @@ Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the LDF dual-lane finality
 (`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
 lock, echo, leak), the LMS signer (`crates/budl/src/lms.rs`), and
-regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
-`regen_mempool.rs`, `regeneration_stage.rs`).
+regeneration (`src/domain/pq_canonical.rs`, `src/chain/state_recovery/health.rs`,
+`src/chain/state_recovery/mempool.rs`, `src/chain/state_recovery/stage.rs`).
 
 Threat: a witness deleted before finality, a one-lane certificate, a deep lock
 without its bridge, or a lane set change that `next_lane_set_root` does not
 commit accepted, an LMS leaf reused,
 a node regenerated onto a fork from a classical or unsigned source.
 
-Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
+Evidence: witness retention (`a_witness_above_finality_is_kept`,
+`a_finalized_witness_waits_for_the_retention_period` in
+`src/persistence/witness_retention.rs`), the one-lane refusal
+(`one_lane_alone_never_certifies` in `src/consensus/ldf/certificate.rs`), and
+the state-recovery doors in `src/chain/state_recovery/stage.rs`
+(`a_non_canonical_target_is_refused_and_leaves_no_trace`,
+`a_target_without_its_post_quantum_seal_is_refused_and_leaves_no_trace`,
+`the_forgery_door_refuses_a_target_without_its_post_quantum_seal`,
+`material_is_reclassified_not_discarded`). The claims INV-06, INV-10, INV-13
+and INV-14 in `CLAIMS.md` stay `planned` until their rows name evidence the
+`pq-claims-are-backed` gate accepts; no document cites them before that.
 
 ## A5 BudZero parameters, VerifyMerkle, Poseidon set
 

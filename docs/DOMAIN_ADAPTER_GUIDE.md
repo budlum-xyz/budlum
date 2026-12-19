@@ -58,9 +58,27 @@ bud domain selftest --adapter zkvm --network <label> --golden golden.json \
     [--program-hash <hex>] [--chain-id <id>] [--now <time>]
 ```
 
+Every family runs with the spec the registration will carry:
+
+```
+bud domain selftest --spec-file <spec file> --golden golden.json \
+    [--policy-file <policy file>] [--now <time>]
+```
+
+The spec file holds an `AdapterSpec` and the policy file a
+`VerificationPolicy`, both in JSON; without `--policy-file` the strict policy at `--now` applies. The
+adapter is built exactly as the node builds it at registration
+(`intake::admit_spec`). The registration additionally requires that
+governance pinned the spec's committee or anchor for its network and checks
+the economics; those are node state, so the self-test does not answer them.
+
 `golden.json` is a `RawConsensusEvidence` in JSON. The command prints the
 admission report and exits non-zero when the adapter would not be
 admitted.
+
+Registration, evidence and the other external domain doors are sent with
+`bud tx submit --tx-type-file <file>`, the file holding the
+`ExternalDomain` transaction type as JSON.
 
 ## 3. Registering and operating
 
@@ -128,7 +146,7 @@ cannot be verified in a block are refused.
 
 ## 5. What each adapter actually checks
 
-This table is the contract `CommitmentAttestation::for_kind` encodes; the
+This table is the contract `CommitmentAttestation::for_domain` encodes; the
 settlement layer reads it to decide which commitment fields a proof licenses
 (bridging, event-root trust, external-root anchoring). It is pinned by
 `settlement::domains::tests::the_attestation_table_matches_what_the_adapters_actually_bind`.
@@ -136,15 +154,22 @@ settlement layer reads it to decide which commitment fields a proof licenses
 | Adapter | Binds parent | Binds `state_root` | Notes |
 |---|---|---|---|
 | `poa-authority-quorum` | yes | yes | authorities sign the whole commitment digest |
-| `pow-header-chain-v1`, `bitcoin-spv-v1` | yes | PoW only / no (SPV) | header carries parent, roots, timestamp |
-| `storage-attestation-v1`, `ai-inference-threshold` | yes | yes | reuse the `PoA` signing message |
+| `pow-header-chain-v1` | yes | yes | header carries parent, roots, timestamp |
+| `bitcoin-spv-v1` | yes | no | header carries parent, merkle root, timestamp; no state root |
+| `ai-inference-threshold` | yes | yes | attesters reuse the `PoA` signing message; a stake certificate reaches the adapter but binds no root, so settlement refuses it |
 | `zk-proof-verification` | no | yes | the accepted claim binds the state root |
 | `pos-qc-finality`, `bft-quorum-commit` | no | no | the certificate signs `(chain_id, epoch, height, hash)` |
 | `dag-tip-vote-v1` | no | no | same certificate shape |
-| `poh-hash-chain-v1` | yes | no | quorum arm: block hash is the parent digest advanced one slot |
-| `pospace-plot-v1` | yes | no | quorum arm: block hash is the plot response to the parent-derived challenge |
+| `poh-hash-chain-v1` | no | no | parent held by the adapter's slot equation: block hash is the parent digest advanced one slot |
+| `pospace-plot-v1` | no | no | parent held by the adapter's plot equation: block hash is the plot response to the parent-derived challenge |
+| `external-domain-finality-v1` | no | no | `Custom` domains; the external intake checks the evidence, the table licenses nothing |
 
-The two last rows exist because those adapters were previously vacuous: PoH
+The parent column describes the proof, not the domain. A PoH or PoSpace
+domain also finalizes on a stake certificate, which signs no parent, so the
+table cannot claim one; the parent is protected instead by the equation the
+adapter checks for every proof variant before the certificate is read.
+
+The PoH and PoSpace rows exist because those adapters were previously vacuous: PoH
 called `verify_poh_sequence(hash, height, 0, hash)`  -  zero steps from a value
 to itself  -  and PoSpace computed `compute_plot_response(block_hash,
 state_root)` and verified that value against itself. Both are true for every

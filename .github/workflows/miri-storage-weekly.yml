@@ -128,7 +128,14 @@ jobs:
             with_storage_refuses_unreadable_accounts
             pruning_witnesses_keeps_the_block_hash_and_happens_once
             ldf_certificate_storage_round_trips_and_refuses_another_height
+            # Opens a sled database in a tempdir (getrlimit). Run 49273429007
+            # shard 22 drew only this test, Miri refused it as an unsupported
+            # operation, and the shard passed zero tests.
+            bud_verified_symbols_persist_across_reopen_and_delete_by_object
             # Reach `zstd-safe` (`ZSTD_createCCtx`), which Miri cannot call.
+            # The sealed-upload pipeline compresses before it seals; run
+            # 49273429007 shard 26 drew only this test and passed zero.
+            register_object_scoped_claimant_dedup_waives_duplicate_storage_fee
             paid_view_receipts_cap_per_payer_and_reap_stale_entries
             bud_storage_get_content_blocks_paid_view_receipt_replay
             bud_storage_get_placement_and_fetch_bundle_follow_replace_redirect
@@ -217,6 +224,12 @@ jobs:
               echo "::error::Miri storage shard $shard: $name failed under Miri (exit $rc)."
             fi
           done
+          # The unrunnable list is evidence, so it goes to the log: run
+          # 49273429007 failed two shards on tests it never named.
+          echo "Shard $shard: $passed passed, $unrun cannot run under Miri, $real_failures failed."
+          if [ -s /tmp/miri-storage-ffi.txt ]; then
+            cat /tmp/miri-storage-ffi.txt
+          fi
           if [ "$passed" -lt 1 ]; then
             echo "::error::Miri storage shard $shard passed ${passed} tests - a shard that inspects nothing is not a pass."
             exit 1

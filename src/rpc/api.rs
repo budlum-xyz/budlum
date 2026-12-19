@@ -1814,6 +1814,28 @@ pub trait BudlumApi {
     #[method(name = "bud_getAsset")]
     async fn get_asset(&self, asset_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Governance proposals with their votes, newest first: at most 100, each
+    /// with an id below `before_id` when one is given.
+    #[method(name = "bud_getProposals")]
+    async fn get_proposals(
+        &self,
+        before_id: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// One governance proposal with its votes by id, or `null`.
+    #[method(name = "bud_getProposal")]
+    async fn get_proposal(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The `PoA` onboarding record of a settlement domain: its admins, every
+    /// membership record with its KYC commitment and horizon, and the
+    /// domain's retained audit trail. The chain holds commitments, not
+    /// dossiers.
+    #[method(name = "bud_getPoaOnboarding")]
+    async fn get_poa_onboarding(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Return the canonical universal blockchain domain catalog and its Merkle root.
     #[method(name = "bud_getUniversalDomains")]
     async fn get_universal_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned>;

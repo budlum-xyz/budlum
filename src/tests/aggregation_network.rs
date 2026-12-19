@@ -99,7 +99,15 @@ mod aggregation_network_tests {
             let mut node = Node::new(chain.clone()).expect("node");
             node.bootstrap_peers = bootstrap;
             let port = free_port();
-            let _ = node.listen(port);
+            // Loopback, which is the only address the peers dial. Listening
+            // on every interface also starts libp2p's netlink interface
+            // watcher, whose fd tokio registers from a worker thread while the
+            // driver turns on another; ThreadSanitizer cannot see the epoll
+            // ordering between them and reported 25 races in tokio's
+            // `RegistrationSet::allocate` (security-hardening run 48925745548),
+            // none in this crate.
+            node.listen_on(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+                .expect("listen on loopback");
             let client = node.get_client();
             let peer_id = node.peer_id.to_string();
             let node_task = tokio::spawn(async move {

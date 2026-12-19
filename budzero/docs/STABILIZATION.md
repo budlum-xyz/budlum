@@ -151,11 +151,13 @@ This computation is redone in the
 `partial_round_count_matches_the_interpolation_bound` test; if the constant is
 edited by hand the test falls.
 
-**The set in use really is a prefix.** This is no longer folklore: the
-`four_round_set_is_a_prefix_of_full` test verifies that `POSEIDON_RC` is byte
-for byte identical to the first four rows of `POSEIDON_RC_FULL`.
+**The set then in use was a prefix.** The four-round constants of that time
+were the first four rows of `POSEIDON_RC_FULL`. The four-round copy is gone
+since the change applied below: the VM, the AIR and the prover read the one
+30-round set, and `vm_hash_still_matches_the_air_round_count` holds the VM to
+the AIR's round count, so there is no second set left to compare.
 
-**Why do four rounds still run?** Because the AIR constrains four rounds
+**Why did four rounds still run then?** Because the AIR constrained four rounds
 (`plonky3_air.rs`, `for r in 0..4`). Moving the VM alone to 30 rounds would mean
 the proof verifies a function **other** than the one the VM executes, a
 soundness break decidedly worse than a weak hash. Therefore:
@@ -163,9 +165,8 @@ soundness break decidedly worse than a weak hash. Therefore:
 - `POSEIDON_RC_FULL`, `POSEIDON_FULL_ROUNDS`, `POSEIDON_PARTIAL_ROUNDS` and
   `POSEIDON_ALPHA` were added, the exact target the AIR work will aim at.
 - A `poseidon_full_hash_state` reference implementation was added; the AIR can
-  be verified against it. `full_permutation_differs_from_truncated_one` shows
-  the two functions really differ on every sampled input (otherwise the target
-  would be decoration).
+  be verified against it. The truncated permutation it was then compared with
+  no longer exists (see "Applied" below).
 - `vm_hash_still_matches_the_air_round_count` falls if the VM changes
   one-sidedly and forces the AIR to move in the same change.
 
@@ -208,7 +209,9 @@ and `sum_conservation_enabled` are now **ON** under
 `MainnetActivation::default()`. The gate went because the reason for the gate
 went. `verify_merkle_enabled` stays closed until the path proof is bound to
 the challenged shard bytes (the AIR path alone is not a storage witness).
-`verify_inference_enabled` is independent and active with its 30-round AIR.
+`verify_inference_enabled` is closed as well: `VerifyInference` opens only
+through an explicit activation schedule once its opening gates and its own
+security review pass (`verify_inference_is_closed_on_testnet`).
 
 Lock: `privacy_opcodes_are_open_only_while_poseidon_is_strong` falls if the
 round count drops below 30 - an open gate depends on the strong-permutation

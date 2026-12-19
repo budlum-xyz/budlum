@@ -3,6 +3,10 @@ use prometheus::{
 };
 use std::sync::Arc;
 
+/// The window, in blocks, of the `*_recent` gauges: long enough to show a
+/// rate, short enough that a recovered network reads clean within minutes.
+pub const RECENT_BLOCKS: usize = 100;
+
 /// Convenience: exposed for integer-only consensus audit latency observation.
 #[must_use]
 pub fn histogram_seconds_from_u64(seconds: u64) -> f64 {
@@ -82,6 +86,24 @@ pub struct Metrics {
     /// 1 when the recovery tracker is stalled or finality lag reaches the
     /// chain-specific eight-checkpoint recovery threshold.
     pub finality_stalled: IntGauge,
+    /// Blocks between the head and the last block a lane B lock covers.
+    pub lock_lag_blocks: IntGauge,
+    /// Checkpoints in a row that closed without an LDF certificate.
+    pub checkpoints_without_quorum: IntGauge,
+    /// Blocks among the last [`RECENT_BLOCKS`] accepted without a lane B lock.
+    pub provisional_blocks_recent: IntGauge,
+    /// Leader rounds that passed without a block, summed over the last
+    /// [`RECENT_BLOCKS`] blocks: each block's claimed round is the number of
+    /// earlier rounds of its height that produced nothing.
+    pub skipped_leader_rounds_recent: IntGauge,
+    /// Distinct echo domains with an attestation for a checkpoint of the LDF
+    /// certificate window: a domain that stops echoing drops out of it once
+    /// the window slides past its last echo.
+    pub echo_domains_in_window: IntGauge,
+    /// LMS leaves this node's lane B key has left; 0 without a lane B key.
+    pub lane_b_leaves_left: IntGauge,
+    /// LMS leaves of this node's lane B key; 0 without a lane B key.
+    pub lane_b_leaves_total: IntGauge,
     pub storage_db_size_bytes: IntGauge,
     pub storage_write_seconds: Histogram,
     pub storage_read_seconds: Histogram,
@@ -484,6 +506,34 @@ impl Metrics {
         let finality_stalled = IntGauge::new(
             "budlum_finality_stalled",
             "1 when recovery is stalled or finality lag reaches eight chain-specific checkpoint intervals",
+        )?;
+        let lock_lag_blocks = IntGauge::new(
+            "budlum_lock_lag_blocks",
+            "Head height minus the height of the last block a lane B lock covers",
+        )?;
+        let checkpoints_without_quorum = IntGauge::new(
+            "budlum_checkpoints_without_quorum",
+            "Checkpoints in a row that closed without an LDF certificate",
+        )?;
+        let provisional_blocks_recent = IntGauge::new(
+            "budlum_provisional_blocks_recent",
+            "Blocks among the last 100 accepted without a lane B lock (provisional)",
+        )?;
+        let skipped_leader_rounds_recent = IntGauge::new(
+            "budlum_skipped_leader_rounds_recent",
+            "Leader rounds that passed without a block, summed over the last 100 blocks",
+        )?;
+        let echo_domains_in_window = IntGauge::new(
+            "budlum_echo_domains_in_window",
+            "Distinct echo domains with an attestation in the LDF certificate window",
+        )?;
+        let lane_b_leaves_left = IntGauge::new(
+            "budlum_lane_b_leaves_left",
+            "LMS leaves this node's lane B key has left (0 without a lane B key)",
+        )?;
+        let lane_b_leaves_total = IntGauge::new(
+            "budlum_lane_b_leaves_total",
+            "LMS leaves of this node's lane B key (0 without a lane B key)",
         )?;
         let storage_db_size_bytes = IntGauge::new(
             "budlum_storage_db_size_bytes",
@@ -1002,6 +1052,13 @@ impl Metrics {
         registry.register(Box::new(consensus_round_seconds.clone()))?;
         registry.register(Box::new(finality_lag.clone()))?;
         registry.register(Box::new(finality_stalled.clone()))?;
+        registry.register(Box::new(lock_lag_blocks.clone()))?;
+        registry.register(Box::new(checkpoints_without_quorum.clone()))?;
+        registry.register(Box::new(provisional_blocks_recent.clone()))?;
+        registry.register(Box::new(skipped_leader_rounds_recent.clone()))?;
+        registry.register(Box::new(echo_domains_in_window.clone()))?;
+        registry.register(Box::new(lane_b_leaves_left.clone()))?;
+        registry.register(Box::new(lane_b_leaves_total.clone()))?;
         registry.register(Box::new(storage_db_size_bytes.clone()))?;
         registry.register(Box::new(storage_write_seconds.clone()))?;
         registry.register(Box::new(storage_read_seconds.clone()))?;
@@ -1157,6 +1214,13 @@ impl Metrics {
             consensus_round_seconds,
             finality_lag,
             finality_stalled,
+            lock_lag_blocks,
+            checkpoints_without_quorum,
+            provisional_blocks_recent,
+            skipped_leader_rounds_recent,
+            echo_domains_in_window,
+            lane_b_leaves_left,
+            lane_b_leaves_total,
             storage_db_size_bytes,
             storage_write_seconds,
             storage_read_seconds,

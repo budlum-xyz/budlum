@@ -32,6 +32,9 @@ const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
 
 /// The most members one `bud_sendTxBundle` call admits.
 const MAX_BUNDLE_TXS: usize = 16;
+/// The most governance proposals one `bud_getProposals` answer carries; a
+/// reader pages back with `before_id`.
+const MAX_PROPOSALS_PER_READ: usize = 100;
 
 /// Retrieval challenges establish only that an operator responded for the
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
@@ -5464,6 +5467,45 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_proposals(
+        &self,
+        before_id: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proposals = self
+            .chain
+            .governance_proposals(before_id, MAX_PROPOSALS_PER_READ)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
+        serde_json::to_value(proposals)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_proposal(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let Some(proposal) = self
+            .chain
+            .governance_proposal(id)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?
+        else {
+            return Ok(serde_json::Value::Null);
+        };
+        serde_json::to_value(proposal)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_poa_onboarding(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let record = self
+            .chain
+            .poa_onboarding_record(domain_id)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
+        serde_json::to_value(record)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_asset_class(
         &self,
         class_id: String,
@@ -9414,6 +9456,11 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
         let mut relayed: Option<usize> = None;
         let mut relay_error: Option<String> = None;
+        if holder_peer.is_none() {
+            // The items stay in this node's cache for readers, but the holder
+            // keeps nothing: say so, or the caller counts the share as handed.
+            relay_error = Some(String::from("the holder names no peer this node can reach"));
+        }
         if let Some(peer_id) = holder_peer.filter(|_| !own) {
             match self
                 .node

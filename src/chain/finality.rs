@@ -104,6 +104,28 @@ impl ValidatorSetSnapshot {
         self.validators.iter().find(|v| &v.address == address)
     }
 
+    /// The stake a certificate bitmap votes: the bitmap is walked over the
+    /// validators in snapshot order, and each signer's stake is read by its
+    /// address, exactly as [`FinalityCert::verify_with_committee`] counts
+    /// it. A bit past the last validator counts nothing.
+    ///
+    /// `src/tests/kani_mirror.rs` compares this with the bounded model the
+    /// Kani harnesses prove (`kani/src/model.rs::bitmap_voted_stake`).
+    /// WIRING: counted by `FinalityCert::verify_with_committee` in this file.
+    pub(crate) fn bitmap_voted_stake(&self, bitmap: &[u8]) -> u128 {
+        self.validators
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                bitmap
+                    .get(idx / 8)
+                    .is_some_and(|byte| byte & (1 << (idx % 8)) != 0)
+            })
+            .filter_map(|(_, validator)| self.find_validator(&validator.address))
+            .map(|validator| u128::from(validator.stake))
+            .sum()
+    }
+
     /// This method is exposed for the tests in `src/tests/integration.rs`.
     ///
     #[must_use]
@@ -1207,11 +1229,7 @@ impl FinalityCert {
                 committee.quorum_seats()
             ));
         }
-        let voted_stake: u128 = signer_addresses
-            .iter()
-            .filter_map(|address| snapshot.find_validator(address))
-            .map(|validator| u128::from(validator.stake))
-            .sum();
+        let voted_stake = snapshot.bitmap_voted_stake(&self.bitmap);
         if voted_stake < snapshot.quorum_stake() {
             return Err(format!(
                 "Insufficient stake quorum: {} < {}",

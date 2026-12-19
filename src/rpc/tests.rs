@@ -1946,6 +1946,102 @@ mod rpc_tests {
         assert!(err.message().contains("not initialized"));
     }
 
+    /// The governance and `PoA` onboarding reads answer what state holds:
+    /// proposals newest first with paging, one proposal by id or `null`,
+    /// and the onboarding record of one domain.
+    #[tokio::test]
+    async fn rpc_governance_and_poa_onboarding_reads_answer_state() {
+        use crate::core::governance::ProposalType;
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let proposer = Address::from([0x51; 32]);
+        for byte in 1..=3u8 {
+            blockchain
+                .state
+                .governance
+                .create_proposal(
+                    proposer,
+                    ProposalType::WhitelistVerifier {
+                        address: Address::from([byte; 32]),
+                    },
+                    0,
+                    10,
+                )
+                .unwrap();
+        }
+        let admin = Address::from([0x61; 32]);
+        let applicant = Address::from([0x62; 32]);
+        blockchain.state.poa_onboarding.add_admin(4, admin);
+        blockchain
+            .state
+            .poa_onboarding
+            .submit_application(4, applicant, [7u8; 32], 0)
+            .unwrap();
+        let ids = blockchain
+            .state
+            .governance
+            .proposals
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let all = server.get_proposals(None).await.unwrap();
+        let listed = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        let mut newest_first = ids.clone();
+        newest_first.reverse();
+        assert_eq!(listed, newest_first);
+        let paged = server.get_proposals(Some(ids[2])).await.unwrap();
+        assert_eq!(paged.as_array().unwrap().len(), 2);
+        assert_eq!(paged[0]["id"].as_u64(), Some(ids[1]));
+
+        let one = server.get_proposal(ids[0]).await.unwrap();
+        assert_eq!(one["id"].as_u64(), Some(ids[0]));
+        assert_eq!(one["proposer"], serde_json::to_value(proposer).unwrap());
+        assert_eq!(
+            server.get_proposal(u64::MAX).await.unwrap(),
+            serde_json::Value::Null
+        );
+
+        let record = server.get_poa_onboarding(4).await.unwrap();
+        assert_eq!(record["domain"].as_u64(), Some(4));
+        assert_eq!(record["admins"], serde_json::to_value(vec![admin]).unwrap());
+        assert_eq!(record["members"][0]["status"], "Pending");
+        assert_eq!(record["members"][0]["live"], false);
+        assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        let empty = server.get_poa_onboarding(5).await.unwrap();
+        assert!(empty["members"].as_array().unwrap().is_empty());
+    }
+
+    /// With the chain actor gone the governance and `PoA` reads refuse
+    /// instead of answering "nothing": an empty list would claim a state
+    /// nobody read.
+    #[tokio::test]
+    async fn rpc_governance_and_poa_onboarding_reads_refuse_without_the_chain() {
+        let blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let (chain_actor, chain) = ChainActor::new(blockchain);
+        drop(chain_actor);
+        let node_client = Node::new(chain.clone()).unwrap().get_client();
+        let server = RpcServer::with_security_and_mode(
+            chain,
+            node_client,
+            RpcSecurityConfig::operator_default(),
+            RpcMode::Operator,
+        );
+        for err in [
+            server.get_proposals(None).await.unwrap_err(),
+            server.get_proposal(0).await.unwrap_err(),
+            server.get_poa_onboarding(4).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code(), -32603);
+            assert!(err.message().contains("chain actor closed"));
+        }
+    }
+
     #[tokio::test]
     async fn rpc_object_layer_reads_refuse_until_state_proofs_are_activated() {
         let blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45260, None);

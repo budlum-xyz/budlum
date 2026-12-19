@@ -666,9 +666,10 @@ impl ValidatorKeys {
         })
     }
 
-    /// (`tur15-pr-6`) Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk
-    /// MUST NOT contain plaintext `bls_key` or lane seed secret key material unless an external HSM
-    /// Backend is explicitly bound or `allow_plaintext_bls_pq_for_testing` is set.
+    /// Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk do not
+    /// contain plaintext `bls_key` or lane seed secret key material. There is
+    /// no override: on mainnet the signer is a PKCS#11 hardware backend and a
+    /// validator key file is refused outright.
     ///
     /// # Errors
     ///

@@ -535,6 +535,27 @@ impl PoaMembershipRegistry {
             .collect()
     }
 
+    /// Every admin of `domain`, in address order.
+    #[must_use]
+    pub fn admins_of(&self, domain: DomainId) -> Vec<Address> {
+        self.admins
+            .range((domain, Address::zero())..)
+            .take_while(|((d, _), ())| *d == domain)
+            .map(|((_, admin), ())| *admin)
+            .collect()
+    }
+
+    /// Every membership record of `domain`, whatever its status, in address
+    /// order.
+    #[must_use]
+    pub fn members_of(&self, domain: DomainId) -> Vec<&PoaMember> {
+        self.members
+            .range((domain, Address::zero())..)
+            .take_while(|((d, _), _)| *d == domain)
+            .map(|(_, m)| m)
+            .collect()
+    }
+
     fn require_admin(&self, domain: DomainId, caller: &Address) -> Result<(), PoaMembershipError> {
         if self.is_admin(domain, caller) {
             Ok(())

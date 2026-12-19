@@ -5,8 +5,10 @@
 //! proof side, so the verifier can warn - or refuse - when a proof was
 //! produced for a program that is not part of the canonical set. The two
 //! sides are cross-pinned: the gate checks that this file still lists the
-//! exact values it pins, and `prove_and_verify_canonical_program` proves
-//! that a canonical proof survives the check.
+//! exact values it pins (`the_four_programs_are_pinned_exactly_as_the_gate_pins_them`
+//! and `gate_token_crosscheck` below), and
+//! `Plonky3Adapter::verify_canonical_program` refuses a proof for a program
+//! outside the set.
 //!
 //! The hashes are Keccak-256 over the little-endian instruction words,
 //! matching `adapter.rs::program_hash_of`.

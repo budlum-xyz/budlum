@@ -19,8 +19,8 @@
 //! the disk), which finishes a delivery that was cut short.
 
 use super::{
-    open_key_entropy, parse_rpc_u64, rpc_call, send_v5_hash, v5_template, TransactionType,
-    V5Signer, WalletKey,
+    open_key_entropy, parse_rpc_u64, rpc_call, rpc_call_within, send_v5_hash, v5_template,
+    TransactionType, V5Signer, WalletKey, RESPONSE_READ_ERROR,
 };
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client::{self, GrantRequest, Share};
@@ -65,6 +65,55 @@ const CATALOG_DAYS: u64 = 365;
 
 /// How often a wait polls the node.
 const POLL: Duration = Duration::from_secs(3);
+
+/// How long one batch is offered again to a holder that refused it. A
+/// holder takes pushes against a per-second budget, so a refusal from it
+/// clears within seconds.
+const PUSH_RETRY_FOR: Duration = Duration::from_secs(120);
+
+/// The first pause before a refused batch is offered again; it doubles up
+/// to [`PUSH_PAUSE_MAX`].
+const PUSH_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause between two offers of one batch.
+const PUSH_PAUSE_MAX: Duration = Duration::from_secs(8);
+
+/// How long one push waits for the node's answer. The node stores the batch,
+/// then relays it and waits up to 15 seconds for the holder's receipt
+/// (`BUD_PUSH_TIMEOUT` in the node), so an answer can take longer than an
+/// ordinary call's timeout. A client that gave up first counted a push the
+/// node was still finishing as a failure.
+const PUSH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Hand one batch to its holder through `call` (`bud_storagePutSymbols`),
+/// offering it again while the holder refuses it or the node's answer does
+/// not arrive in time, until `deadline`. Offering a batch again is safe: a
+/// holder keeps a symbol once. A batch the holder never took is an error:
+/// its share is not whole, so the holder cannot acknowledge the object, and
+/// a delivery that went on would report an object that can never be
+/// confirmed. Any other RPC failure ends the delivery at once.
+fn push_batch(
+    call: &mut dyn FnMut() -> Result<Value, String>,
+    deadline: Instant,
+    first_pause: Duration,
+) -> Result<(), String> {
+    let mut pause = first_pause;
+    loop {
+        let err = match call() {
+            Ok(answer) => match answer.get("relay_error").and_then(Value::as_str) {
+                None => return Ok(()),
+                Some(err) => err.to_string(),
+            },
+            Err(err) if err.starts_with(RESPONSE_READ_ERROR) => err,
+            Err(err) => return Err(err),
+        };
+        if Instant::now() >= deadline {
+            return Err(err);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(PUSH_PAUSE_MAX);
+    }
+}
 
 /// Base candidates a near-copy upload views before storing alone.
 const BASE_CANDIDATES: usize = 3;
@@ -1653,6 +1702,16 @@ impl Session {
         rpc_call(&self.rpc, method, json!([request]))
     }
 
+    /// One custody push through the node, awaited for [`PUSH_CALL_TIMEOUT`].
+    fn push(&self, request: Value) -> Result<Value, String> {
+        rpc_call_within(
+            &self.rpc,
+            "bud_storagePutSymbols",
+            json!([request]),
+            PUSH_CALL_TIMEOUT,
+        )
+    }
+
     fn address_hex(&self) -> String {
         hex::encode(self.key.address().0)
     }
@@ -1911,21 +1970,24 @@ impl Session {
                 .map_err(|e| format!("cutting a share: {e}"))?
             {
                 let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-                let answer = self.call(
-                    "bud_storagePutSymbols",
-                    json!({
-                        "holder": hex::encode(share.holder),
-                        "object": object_hex,
-                        "segment": segment,
-                        "items": items,
-                    }),
-                )?;
-                if let Some(err) = answer.get("relay_error").and_then(Value::as_str) {
-                    eprintln!(
-                        "note: holder {} did not take segment {segment} yet: {err}",
+                let request = json!({
+                    "holder": hex::encode(share.holder),
+                    "object": object_hex,
+                    "segment": segment,
+                    "items": items,
+                });
+                push_batch(
+                    &mut || self.push(request.clone()),
+                    Instant::now() + PUSH_RETRY_FOR,
+                    PUSH_PAUSE,
+                )
+                .map_err(|err| {
+                    format!(
+                        "holder {} did not take segment {segment} of {object_hex}: {err}; \
+                         run `bud storage deliver {object_hex} --file <the file>` later",
                         hex::encode(share.holder)
-                    );
-                }
+                    )
+                })?;
             }
         }
         Ok(())
@@ -3767,6 +3829,101 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch the holder refused is offered again until it is taken; one
+    /// that is never taken fails the delivery instead of being reported as
+    /// handed over. A refusal used to print a note and move on, so the
+    /// holder's share stayed short and the object was never confirmed.
+    #[test]
+    fn a_refused_batch_is_offered_again_and_a_lasting_refusal_fails_the_delivery() {
+        let refused = json!({ "relay_error": "RateLimited" });
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![taken.clone(), refused.clone(), refused.clone()];
+        let mut offers = 0;
+        let far = Instant::now() + Duration::from_secs(60);
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers.pop().ok_or_else(|| String::from("asked too often"))
+            },
+            far,
+            Duration::ZERO,
+        )
+        .expect("the third offer is taken");
+        assert_eq!(offers, 3, "each refusal is followed by one more offer");
+
+        let mut lasting = 0;
+        let err = push_batch(
+            &mut || {
+                lasting += 1;
+                Ok(refused.clone())
+            },
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch never taken is an error");
+        assert_eq!(err, "RateLimited");
+        assert_eq!(lasting, 1, "a passed deadline stops at the first refusal");
+
+        let mut broken = || Err::<Value, String>(String::from("node down"));
+        assert_eq!(
+            push_batch(&mut broken, far, Duration::ZERO),
+            Err(String::from("node down")),
+            "an RPC failure is not a refusal to wait out"
+        );
+    }
+
+    /// The node answers a push only after it relayed the batch and waited
+    /// for the holder's receipt. A client whose read gave up first used to
+    /// end the whole delivery on a batch the node was still finishing (the
+    /// 4 GiB nightly round trip failed that way); the push now waits longer
+    /// than the node does, and a timed-out read is offered again.
+    #[test]
+    fn a_push_waits_out_the_nodes_relay_and_offers_a_timed_out_batch_again() {
+        assert!(
+            PUSH_CALL_TIMEOUT
+                > Duration::from_secs(15) + Duration::from_secs(super::super::RPC_TIMEOUT_SECS),
+            "a push must outwait the node's 15 s relay budget plus an ordinary call"
+        );
+        let timed_out =
+            format!("{RESPONSE_READ_ERROR}: Resource temporarily unavailable (os error 11)");
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![Ok(taken), Err(timed_out.clone())];
+        let mut offers = 0;
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers
+                    .pop()
+                    .unwrap_or_else(|| Err(String::from("asked too often")))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect("the batch is taken once the node answers");
+        assert_eq!(offers, 2, "a timed-out read is followed by one more offer");
+
+        let err = push_batch(
+            &mut || Err(timed_out.clone()),
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch whose answer never arrives is an error");
+        assert_eq!(err, timed_out);
+
+        let mut refused_rpc = 0;
+        let err = push_batch(
+            &mut || {
+                refused_rpc += 1;
+                Err(String::from("JSON-RPC error: invalid params"))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect_err("an RPC refusal ends the delivery");
+        assert_eq!(err, "JSON-RPC error: invalid params");
+        assert_eq!(refused_rpc, 1, "an RPC refusal is not offered again");
+    }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {
         CatalogEntry {

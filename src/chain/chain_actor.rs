@@ -598,6 +598,19 @@ pub enum ChainCommand {
         domain_id: u32,
         response: oneshot::Sender<Option<crate::object_layer::DomainCharter>>,
     },
+    GovernanceProposals {
+        before_id: Option<u64>,
+        limit: usize,
+        response: oneshot::Sender<Vec<crate::core::governance::Proposal>>,
+    },
+    GovernanceProposal {
+        id: u64,
+        response: oneshot::Sender<Option<crate::core::governance::Proposal>>,
+    },
+    PoaOnboardingRecord {
+        domain_id: u32,
+        response: oneshot::Sender<crate::registry::poa_onboarding::PoaDomainRecord>,
+    },
     ObjectLayerAssetClass {
         class_id: crate::object_layer::AssetClassId,
         response: oneshot::Sender<Option<(crate::object_layer::registry::AssetClass, u128)>>,
@@ -677,6 +690,13 @@ impl ChainHandle {
     #[must_use]
     pub const fn new(tx: mpsc::Sender<ChainCommand>) -> Self {
         Self { tx }
+    }
+
+    /// The actor's command sender, for tests that stand between a node and
+    /// its actor.
+    #[cfg(test)]
+    pub(crate) fn command_sender(&self) -> mpsc::Sender<ChainCommand> {
+        self.tx.clone()
     }
 
     pub async fn get_height(&self) -> u64 {
@@ -2731,6 +2751,52 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
+    /// Governance proposals, newest first: at most `limit`, each with an id
+    /// below `before_id` when one is named.
+    pub async fn governance_proposals(
+        &self,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<crate::core::governance::Proposal>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::GovernanceProposals {
+                before_id,
+                limit,
+                response: tx,
+            })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
+    }
+
+    pub async fn governance_proposal(
+        &self,
+        id: u64,
+    ) -> Result<Option<crate::core::governance::Proposal>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::GovernanceProposal { id, response: tx })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
+    }
+
+    pub async fn poa_onboarding_record(
+        &self,
+        domain_id: u32,
+    ) -> Result<crate::registry::poa_onboarding::PoaDomainRecord, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::PoaOnboardingRecord {
+                domain_id,
+                response: tx,
+            })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
+    }
+
     pub async fn object_layer_asset_class(
         &self,
         class_id: crate::object_layer::AssetClassId,
@@ -4210,6 +4276,45 @@ impl ChainActor {
                             .get(&domain_id)
                             .cloned(),
                     );
+                }
+                ChainCommand::GovernanceProposals {
+                    before_id,
+                    limit,
+                    response,
+                } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .governance
+                            .proposals
+                            .iter()
+                            .rev()
+                            .filter(|p| before_id.is_none_or(|before| p.id < before))
+                            .take(limit)
+                            .cloned()
+                            .collect(),
+                    );
+                }
+                ChainCommand::GovernanceProposal { id, response } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .governance
+                            .proposals
+                            .iter()
+                            .find(|p| p.id == id)
+                            .cloned(),
+                    );
+                }
+                ChainCommand::PoaOnboardingRecord {
+                    domain_id,
+                    response,
+                } => {
+                    let _ =
+                        response.send(self.blockchain.state.poa_onboarding.get_domain_record(
+                            domain_id,
+                            self.blockchain.state.current_block_height,
+                        ));
                 }
                 ChainCommand::ObjectLayerAssetClass { class_id, response } => {
                     let uol = &self.blockchain.state.settlement.object_layer;

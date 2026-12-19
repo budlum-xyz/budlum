@@ -47,19 +47,50 @@ The finality protocol uses BLS12-381 signatures for aggregated threshold verific
 - `sign_bls(sk, msg)` hashes the message to G1 (`hash_to_g1`) and multiplies by the secret key, producing a 48-byte compressed G1 signature.
 - `verify_bls_sig(pk, msg, sig)` verifies the pairing: `e(sig, G2_gen) == e(H(msg), pk)`.
 
-#### 3.2.3 Protocol Tasks
-At each checkpoint height (`FINALITY_CHECKPOINT_INTERVAL = 10`):
+#### 3.2.3 Checkpoints and Locked Dual Finality
 
-1. **Prevote **: Started automatically when a node produces a checkpoint block. Validators sign prevotes with their BLS secret key via `Blockchain::sign_prevote()`. Votes are broadcast via GossipSub.
+A checkpoint is every `finality_checkpoint_interval` blocks: 10 on mainnet,
+5 on the testnet, 2 on a devnet (`ConsensusParams`,
+`src/core/chain_config.rs`; `FINALITY_CHECKPOINT_INTERVAL = 10` is only the
+fallback for an unknown chain id).
 
-2. **Precommit **: The periodic voting loop polls `get_aggregator_state()`. When prevote quorum (2/3 stake) is detected, validators automatically sign and broadcast precommits via `Blockchain::sign_precommit()`.
+A checkpoint is final only under Locked Dual Finality (LDF,
+`src/consensus/ldf/`): an `LdfCertificate` carries two separately counted
+attestations of the same checkpoint subject, and both must reach two thirds.
 
-3. **Certificate Production**: Once precommit quorum is reached, `FinalityAggregator::try_produce_cert()` aggregates all G1 precommit signatures, produces a signer bitmap, and creates a `FinalityCert`. The cert is gossiped network-wide.
+1. **Lane A (stake lane).** PoS validators sign the checkpoint subject
+   (`CheckpointSubject::message`) with BUDL-2 over SHAKE-256; two thirds of
+   lane A weight are required.
+2. **Lane B (work lane).** The epoch's work-lane committee
+   (`min(32, 2 x lane B validators)` seats) signs the same subject with LMS
+   over SHA-256; two thirds of the committee seats are required.
 
-#### 3.2.4 Certificate Verification
+   Both lanes sign with hash signatures from two different hash families
+   (`src/consensus/ldf/sig.rs`), so breaking one LDF attestation needs a
+   break of both SHAKE-256 and SHA-256. There is no BLS or lattice signature
+   on this path.
+3. **Certificate.** `LdfCertificate::verify` checks both legs against the
+   committed lane sets; the highest checkpoint a verified certificate covers
+   is `final_height`, which never decreases. Every block between checkpoints
+   is locked by the lane B lock leader (T0); an hourly deep lock keeps one
+   certificate forever (T2); echo domains raise the grade of a final
+   checkpoint but never make one final.
+
+If either lane loses quorum, blocks continue as provisional and finality
+pauses until the lane returns.
+
+#### 3.2.4 BLS Finality Certificates
+The BLS prevote/precommit round is the certificate shape of the PoS and BFT
+finality proofs (`FinalityProof::PoS`, `FinalityProof::Bft`) that domains
+present to settlement; a BLS `FinalityCert` alone never makes a hub
+checkpoint final. Validators sign prevotes (`Blockchain::sign_prevote()`),
+then precommits once prevote quorum (2/3 of stake) is observed
+(`Blockchain::sign_precommit()`), and `FinalityAggregator::try_produce_cert()`
+aggregates the G1 precommit signatures with a signer bitmap.
+
 `FinalityCert::verify(snapshot)`:
 1. Validates `set_hash` and epoch match.
-2. Builds signer list from bitmap, sums voted stake, checks ≥ quorum.
+2. Builds signer list from bitmap, sums voted stake, checks quorum.
 3. Aggregates G2 public keys of signers.
 4. Verifies BLS pairing: `e(agg_sig, -G2_gen) + e(H(msg), agg_pk) == 0`.
 

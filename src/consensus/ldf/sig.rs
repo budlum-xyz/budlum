@@ -407,6 +407,17 @@ impl LaneSigner {
         }
     }
 
+    /// `(left, total)` LMS leaves of a lane B signer; `None` for lane A.
+    /// A leaf signs once, so `left` is the number of lane B signatures this
+    /// key can still give before the member must register a new one.
+    #[must_use]
+    pub fn lms_leaves(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Lms(s) => Some((s.remaining(), s.public().height.leaves())),
+            _ => None,
+        }
+    }
+
     /// The public key.
     #[must_use]
     pub fn key(&self) -> LaneKey {

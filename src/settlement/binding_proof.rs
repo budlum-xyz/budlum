@@ -112,8 +112,10 @@ pub struct BindingProof {
     pub opening: Opening,
     /// The commitment the root comes from (zero for a hub checkpoint).
     pub commitment: CommitmentPointer,
-    /// The public B.U.D. object that archives the opening.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The public B.U.D. object that archives the opening. Serialized even
+    /// when `None`: a proof-carrying transaction crosses the wire in
+    /// `bincode`, which is not self describing.
+    #[serde(default)]
     pub archive: Option<[u8; 32]>,
 }
 
