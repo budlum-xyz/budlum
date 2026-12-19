@@ -209,6 +209,11 @@ impl GardenInvite {
         if ctx.now_unix_secs >= self.expires_unix_secs {
             return Err(InviteRefusal::Expired);
         }
+        // An invite lives at most `MAX_LIFETIME_SECS`: one dated further out
+        // would be a standing key to the garden, so the chain refuses it.
+        if self.expires_unix_secs - ctx.now_unix_secs > MAX_LIFETIME_SECS {
+            return Err(InviteRefusal::Malformed);
+        }
         if ctx.uses >= u64::from(self.max_uses) {
             return Err(InviteRefusal::UsedUp);
         }

@@ -250,6 +250,11 @@ fn garden_invalid_invite_says_why() {
     let expired = invite(&g, &founder, 1_999, 1);
     assert_eq!(join(&mut g, &second, &expired).unwrap_err(), InviteRefusal::Expired.code());
 
+    // Dated past the longest lifetime an invite may have: refused, not kept
+    // as a standing key to the garden.
+    let standing = invite(&g, &founder, u64::MAX, 1);
+    assert_eq!(join(&mut g, &second, &standing).unwrap_err(), InviteRefusal::Malformed.code());
+
     let mut forged = invite(&g, &founder, 10_000, 1);
     forged.max_uses = 1_000;
     assert_eq!(

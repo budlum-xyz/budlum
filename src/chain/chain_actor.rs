@@ -45,6 +45,11 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// Most folders one `bud_vaultFolders` read returns.
+pub const MAX_FOLDERS_PER_READ: usize = 256;
+/// Most members of one folder a `bud_vaultFolders` read returns.
+pub const MAX_FOLDER_MEMBERS_PER_READ: usize = 1024;
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -4341,9 +4346,17 @@ impl ChainActor {
                         .map(|owned| owned.iter().copied().collect())
                         .unwrap_or_default();
                     ids.sort_unstable();
+                    // A public read: bounded in folders and in members per
+                    // folder, so one address with many NFTs cannot hold the
+                    // chain actor or size the answer.
                     let folders: Vec<(u64, Vec<u64>)> = ids
                         .into_iter()
-                        .filter_map(|id| state.vault.open(id).map(|members| (id, members.to_vec())))
+                        .filter_map(|id| {
+                            state.vault.open(id).map(|members| {
+                                (id, members.iter().take(MAX_FOLDER_MEMBERS_PER_READ).copied().collect())
+                            })
+                        })
+                        .take(MAX_FOLDERS_PER_READ)
                         .collect();
                     let _ = response.send(folders);
                 }
