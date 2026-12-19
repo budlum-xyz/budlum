@@ -129,6 +129,9 @@ const CALLS: &[(&str, Class)] = &[
     // writes only the node's symbol cache and, with `persist`, its own `sled`
     // tree.
     ("admit_bud_symbols", NodeLocal),
+    // The same verification and cache write as `admit_bud_symbols`, without
+    // the disk write: the actor leaves that to a blocking task.
+    ("admit_bud_symbols_to_cache", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),

@@ -11242,6 +11242,38 @@ impl Blockchain {
         items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
         persist: bool,
     ) -> Result<usize, String> {
+        let (live_key, accepted) =
+            self.admit_bud_symbols_to_cache(holder, object, segment, items)?;
+        if let Some(store) = self.storage.as_ref().filter(|_| persist) {
+            store
+                .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
+                .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
+        }
+        Ok(accepted.len())
+    }
+
+    /// The part of [`Self::admit_bud_symbols`] that needs the chain: verify
+    /// the items against the live object and keep them in the bounded cache.
+    /// Returns the live object key and the accepted items, which the caller
+    /// writes to disk when the share is its own. The write is apart so the
+    /// chain actor can leave the disk flush to a blocking task.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or tombstoned object, or items the cache refuses.
+    pub(crate) fn admit_bud_symbols_to_cache(
+        &mut self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
+    ) -> Result<
+        (
+            [u8; 32],
+            Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        ),
+        String,
+    > {
         let (live_key, _) = self
             .state
             .bud
@@ -11251,12 +11283,7 @@ impl Blockchain {
             .bud_symbols
             .insert_verified(&self.state.bud, holder, &live_key, segment, items)
             .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
-        if let Some(store) = self.storage.as_ref().filter(|_| persist) {
-            store
-                .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
-                .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
-        }
-        Ok(accepted.len())
+        Ok((live_key, accepted))
     }
 
     /// Fetch up to `count` (`1..=64`) verified B.U.D. symbol items and the

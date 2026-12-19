@@ -3018,6 +3018,36 @@ pub struct ChainActor {
     /// The node's B.U.D. RPC service: the one answer to every
     /// `bud_storage*` method the server declares.
     bud_rpc: crate::bud::rpc::BudRpcService,
+    /// Where a test holds custody symbol writes; nothing outside tests.
+    symbol_write_gate: SymbolWriteGate,
+}
+
+/// Set by a test to see a custody symbol write reach the disk step (the
+/// sender) and to hold it there (the lock).
+#[cfg(test)]
+type SymbolWriteGate = Option<(
+    std::sync::mpsc::Sender<()>,
+    std::sync::Arc<std::sync::Mutex<()>>,
+)>;
+/// Outside tests there is no gate.
+#[cfg(not(test))]
+#[derive(Clone, Default)]
+struct SymbolWriteGate;
+
+/// Run a custody symbol write, through the test's gate when one is set.
+#[cfg(test)]
+fn through_symbol_write_gate<T>(gate: &SymbolWriteGate, write: impl FnOnce() -> T) -> T {
+    let _held = gate.as_ref().map(|(reached, release)| {
+        let _ = reached.send(());
+        release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    write()
+}
+#[cfg(not(test))]
+fn through_symbol_write_gate<T>(_gate: &SymbolWriteGate, write: impl FnOnce() -> T) -> T {
+    write()
 }
 
 impl ChainActor {
@@ -3044,9 +3074,22 @@ impl ChainActor {
                 blockchain,
                 rx,
                 bud_rpc: crate::bud::rpc::BudRpcService::default(),
+                symbol_write_gate: Default::default(),
             },
             ChainHandle { tx },
         )
+    }
+
+    /// Make every custody symbol write say on `reached` that it is about
+    /// to touch the disk, then wait for `release`, so a test can hold one
+    /// in flight.
+    #[cfg(test)]
+    pub(crate) fn hold_symbol_writes_on(
+        &mut self,
+        reached: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<std::sync::Mutex<()>>,
+    ) {
+        self.symbol_write_gate = Some((reached, release));
     }
 
     /// Proof for one account, drawn from the consensus accounts tree the
@@ -3486,10 +3529,46 @@ impl ChainActor {
                     persist,
                     reply,
                 } => {
-                    let res = self
-                        .blockchain
-                        .admit_bud_symbols(&holder, &object, segment, &items, persist);
-                    let _ = reply.send(res);
+                    // The flush of a share this node keeps is an fsync per
+                    // batch. Run here, it held the actor for every push of a
+                    // large object, and every other command waited behind
+                    // it: on the B.U.D. nightly the holders of a 4 GiB
+                    // object answered no sync request for minutes and the
+                    // pushing node banned them. The actor verifies and
+                    // caches; a blocking task writes and flushes, and the
+                    // caller's answer still waits for the flush, so no
+                    // receipt is signed for a share that is not on disk.
+                    let store = self.blockchain.storage.clone().filter(|_| persist);
+                    if let Some(store) = store {
+                        match self
+                            .blockchain
+                            .admit_bud_symbols_to_cache(&holder, &object, segment, &items)
+                        {
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                            Ok((live_key, accepted)) => {
+                                let gate = self.symbol_write_gate.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = through_symbol_write_gate(&gate, || {
+                                        store.put_bud_verified_symbols(
+                                            &holder, &live_key, segment, &accepted,
+                                        )
+                                    })
+                                    .map(|()| accepted.len())
+                                    .map_err(|e| {
+                                        format!("failed to persist verified symbols: {e}")
+                                    });
+                                    let _ = reply.send(res);
+                                });
+                            }
+                        }
+                    } else {
+                        let res = self
+                            .blockchain
+                            .admit_bud_symbols(&holder, &object, segment, &items, false);
+                        let _ = reply.send(res);
+                    }
                 }
                 ChainCommand::BudGetSymbols {
                     holder,
@@ -4553,5 +4632,119 @@ mod proof_cache_tests {
         actor.blockchain.state.epoch_index = 0;
         actor.blockchain.state.current_block_height = 37;
         assert_eq!(actor.ai_query_height(), 37);
+    }
+
+    /// A custody symbol write of a share this node keeps flushes the disk.
+    /// It ran on the actor, so every command waited behind every flush: on
+    /// the B.U.D. nightly the holders of a 4 GiB object answered no sync
+    /// request for minutes and the node pushing to them banned them. The
+    /// actor now answers while a write is still on its way to disk, and the
+    /// write's own answer still waits for the flush.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_actor_answers_while_a_custody_symbol_write_is_on_its_way_to_disk() {
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::persistence::db::Storage;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_str().expect("utf-8")).expect("open sled");
+        let p = crate::bud::limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let up = crate::bud::pipeline::prepare_public_upload(
+            &b"a share whose write is held".repeat(8),
+            &p,
+            &crate::bud::limits::BudLimits::default(),
+            crate::bud::pipeline::test_space(&p),
+        )
+        .expect("prepare upload");
+        let object = up.record.commitment;
+        let mut registry = crate::bud::registry::BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([0x01u8; 32], up.record.clone(), 0, 20)
+            .expect("register");
+        let share = registry
+            .object_view(&object)
+            .expect("object")
+            .live_shares(0)[0]
+            .share;
+        let (holder, first, count) = (share.validator, share.first_esi, share.symbols.min(4));
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
+            .collect();
+        let items = build_symbol_range_response(
+            &SymbolRangeRequest {
+                object,
+                segment: 0,
+                first_esi: first,
+                count,
+            },
+            &leaves,
+            &up.segments[0][first as usize..(first + count) as usize],
+        )
+        .expect("build range")
+        .items;
+        let mut bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(storage.clone()),
+            45262,
+            None,
+        );
+        bc.state.bud = registry;
+
+        // The gate is held on a thread of its own until `release` is sent
+        // or dropped, so no lock guard lives across an await here.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (locked_tx, locked) = std::sync::mpsc::channel::<()>();
+        let held_gate = gate.clone();
+        let holding = std::thread::spawn(move || {
+            let _held = held_gate.lock().expect("gate");
+            let _ = locked_tx.send(());
+            let _ = released.recv();
+        });
+        locked.recv().expect("the gate is held");
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (mut actor, handle) = ChainActor::new(bc);
+        actor.hold_symbol_writes_on(reached_tx, gate.clone());
+        tokio::spawn(actor.run());
+
+        let writer = handle.clone();
+        let write = tokio::spawn(async move {
+            writer
+                .bud_store_verified_symbols(holder, object, 0, items, true)
+                .await
+        });
+        // The write has reached the disk step and is held there; the actor
+        // answers meanwhile.
+        tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("join")
+            .expect("the write reaches the disk step");
+        let height = tokio::time::timeout(Duration::from_secs(5), handle.get_height())
+            .await
+            .expect("the actor answers while a symbol write is held");
+        assert_eq!(height, 0);
+        assert!(!write.is_finished(), "the write answered before its flush");
+        assert!(storage.list_bud_symbol_objects().expect("list").is_empty());
+
+        release.send(()).expect("release the gate");
+        holding.join().expect("the gate thread");
+        let stored = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("the write answers once released")
+            .expect("join")
+            .expect("actor")
+            .expect("stored");
+        assert_eq!(stored, count as usize);
+        assert_eq!(
+            storage.list_bud_symbol_objects().expect("list"),
+            vec![object]
+        );
     }
 }
