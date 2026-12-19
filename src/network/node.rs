@@ -8262,8 +8262,16 @@ impl Node {
                                         sender,
                                     }) = self.bud_custody_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. custody response from {peer}");
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to
+                                        // requests this node sent, so a
+                                        // missing entry is a push whose
+                                        // caller gave up (its 15 s wait ran
+                                        // out) and that a later push cleared.
+                                        // The holder answered late, not out
+                                        // of turn: charging it banned honest
+                                        // holders that a large upload had
+                                        // slowed down.
+                                        tracing::debug!("Late B.U.D. custody answer from {peer} to an abandoned push");
                                         continue;
                                     };
                                     if asked != peer {
@@ -11127,6 +11135,198 @@ mod identity_file_tests {
             .expect("the holder's event loop answers while the push waits on its chain");
 
         push.abort();
+        pusher_task.abort();
+        holder_task.abort();
+        proxy.abort();
+        pusher_actor.abort();
+        holder_actor.abort();
+    }
+
+    /// A holder that answers a push after its caller gave up is not charged
+    /// for it. The pusher's caller waits 15 s; when that runs out, the next
+    /// push clears the entry, and the holder's answer, when it comes, used to
+    /// be read as unsolicited and cost the holder ten points. On the
+    /// rehearsal network a 4 GiB upload slowed every holder, and each late
+    /// answer counted toward a ban.
+    #[tokio::test]
+    async fn a_late_answer_to_an_abandoned_custody_push_does_not_charge_the_holder() {
+        use crate::bud::custody::{CustodyProof, SUB_BLOCK};
+        use crate::bud::fountain::Symbol;
+        use crate::bud::symbol_protocol::VerifiedSymbolItem;
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::{ChainActor, ChainCommand, ChainHandle};
+        use crate::consensus::pow::PoWEngine;
+        use crate::network::bud_protocol::BudCustodyRequest;
+
+        const HELD: [u8; 32] = [7u8; 32];
+        const ANSWERED: [u8; 32] = [8u8; 32];
+
+        let make_actor = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let blockchain = Blockchain::new(consensus, None, 45263, None);
+            let (actor, handle) = ChainActor::new(blockchain);
+            let task = tokio::spawn(async move {
+                actor.run().await;
+            });
+            (handle, task)
+        };
+
+        // The holder's actor is fronted by a proxy that keeps the holder
+        // lookup of `HELD` unanswered until the test releases it.
+        let (pusher_chain, pusher_actor) = make_actor();
+        let (holder_actor_handle, holder_actor) = make_actor();
+        let actor_tx = holder_actor_handle.command_sender();
+        let (proxy_tx, mut proxy_rx) = mpsc::channel::<ChainCommand>(1000);
+        let (lookup_seen_tx, mut lookup_seen_rx) = mpsc::channel::<()>(4);
+        let (release_tx, mut release_rx) = mpsc::channel::<()>(1);
+        let proxy = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    command = proxy_rx.recv() => match command {
+                        Some(ChainCommand::ValidatorPeerId(owner, reply)) if owner == HELD => {
+                            held.push(reply);
+                            let _ = lookup_seen_tx.send(()).await;
+                        }
+                        Some(other) => {
+                            if actor_tx.send(other).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    Some(()) = release_rx.recv() => {
+                        for reply in held.drain(..) {
+                            let _ = reply.send(None);
+                        }
+                    }
+                }
+            }
+        });
+
+        let make_node = |chain: ChainHandle| {
+            let mut node =
+                Node::with_key(chain, identity::Keypair::generate_ed25519(), false, false)
+                    .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        async fn next_listen_addr(node: &mut Node) -> Multiaddr {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    node.swarm.select_next_some().await
+                {
+                    return format!("{address}/p2p/{}", node.peer_id)
+                        .parse()
+                        .expect("full multiaddr");
+                }
+            }
+        }
+
+        let mut pusher = make_node(pusher_chain);
+        let mut holder = make_node(ChainHandle::new(proxy_tx));
+        let holder_addr = next_listen_addr(&mut holder).await;
+        let _ = next_listen_addr(&mut pusher).await;
+        let pusher_id = pusher.peer_id;
+        let holder_id = holder.peer_id;
+        pusher
+            .dial(&holder_addr.to_string())
+            .expect("dial the holder");
+        let pusher_pm = pusher.peer_manager.clone();
+        let holder_pm = holder.peer_manager.clone();
+        let pusher_client = pusher.get_client();
+        let pusher_task = tokio::spawn(async move { pusher.run().await });
+        let holder_task = tokio::spawn(async move { holder.run().await });
+
+        let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
+            pm.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_handshaked(peer)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !(handshaked(&pusher_pm, &holder_id) && handshaked(&holder_pm, &pusher_id)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the two nodes never handshaked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let request = |holder: [u8; 32]| BudCustodyRequest {
+            holder,
+            object: [9u8; 32],
+            segment: 0,
+            items: vec![VerifiedSymbolItem {
+                symbol: Symbol {
+                    segment: 0,
+                    esi: 0,
+                    data: vec![0u8; 8],
+                },
+                proof: CustodyProof {
+                    segment: 0,
+                    esi: 0,
+                    position: 0,
+                    sub_block: 0,
+                    bytes: [0u8; SUB_BLOCK],
+                    symbol_path: Vec::new(),
+                    root_path: Vec::new(),
+                    segment_root: [0u8; 32],
+                    segment_path: Vec::new(),
+                },
+            }],
+        };
+        let score = || {
+            pusher_pm
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_score(&holder_id)
+        };
+
+        // The first push waits on the holder; its caller gives up.
+        let abandoned_client = pusher_client.clone();
+        let abandoned = tokio::spawn(async move {
+            abandoned_client
+                .bud_push_custody(holder_id, request(HELD))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), lookup_seen_rx.recv())
+            .await
+            .expect("the holder never took up the push")
+            .expect("the proxy is running");
+        abandoned.abort();
+        assert!(abandoned.await.is_err(), "the abandoned caller was dropped");
+
+        // A later push clears the abandoned entry.
+        pusher_client
+            .bud_push_custody(holder_id, request(ANSWERED))
+            .await
+            .expect_err("the holder is not registered for this share");
+        let before = score();
+
+        // The holder now answers the abandoned push; a push behind it on the
+        // same connection marks when that answer has been read.
+        release_tx.send(()).await.expect("release the held lookup");
+        pusher_client
+            .bud_push_custody(holder_id, request(ANSWERED))
+            .await
+            .expect_err("the holder is not registered for this share");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert!(
+            score() >= before,
+            "a late answer to an abandoned push cost the holder {} points",
+            before - score()
+        );
+        assert!(
+            !pusher_pm
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_banned(&holder_id),
+            "the holder must not be banned"
+        );
+
         pusher_task.abort();
         holder_task.abort();
         proxy.abort();
