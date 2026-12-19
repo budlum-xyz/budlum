@@ -36,6 +36,8 @@ pub mod garden;
 pub mod light_client;
 pub mod mempool;
 pub mod network;
+/// The node start-up as a library call: the binary and a phone share it.
+pub mod node_entry;
 pub mod object_layer;
 pub mod persistence;
 pub mod privacy;

@@ -89,7 +89,7 @@ const BASELINE: &[&str] = &[
     "src/execution/zkvm.rs",
     "src/light_client/mod.rs",
     "src/ai_inference/mod.rs",
-    "src/main.rs",
+    "src/node_entry.rs",
     "src/network/mobile.rs",
     "src/network/node.rs",
     "src/network/protocol.rs",

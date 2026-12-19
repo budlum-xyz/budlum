@@ -846,7 +846,7 @@ async fn an_unconfigured_worker_refuses_every_external_chain() {
             "{flag} is back: the removed EVM registration surface returned"
         );
     }
-    let main_src = include_str!("../main.rs");
+    let main_src = include_str!("../node_entry.rs");
     assert!(
         !main_src.contains("EvmChainAdapter::new"),
         "main.rs must not construct an EVM adapter from node configuration"

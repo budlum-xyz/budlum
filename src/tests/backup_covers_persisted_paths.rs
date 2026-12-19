@@ -115,10 +115,10 @@ fn restore_refuses_a_target_that_is_not_empty() {
 /// was written.
 #[test]
 fn the_restore_is_checked_after_it_is_written() {
-    let main = read("src/main.rs");
+    let main = read("src/node_entry.rs");
     let restore = main
         .find("config.restore_backup")
-        .expect("the restore path exists in main.rs");
+        .expect("the restore path exists in the node entry");
     let check = main[restore..]
         .find("restored and integrity-checked")
         .expect("the restore path reports an integrity check");

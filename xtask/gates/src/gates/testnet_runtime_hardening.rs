@@ -146,7 +146,8 @@ fn check_sources(
 }
 
 pub fn run(root: &Path) -> Result<String, String> {
-    let main_rs = read_text(root, "src/main.rs")?;
+    // The node start-up moved from the binary into the library entry.
+    let main_rs = read_text(root, "src/node_entry.rs")?;
     let peer_manager_rs = read_text(root, "src/network/peer_manager.rs")?;
     let node_rs = read_text(root, "src/network/node.rs")?;
     let launcher_path = root.join("ops/testnet-local-validator.py");
