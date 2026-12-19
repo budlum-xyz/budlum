@@ -108,7 +108,7 @@ impl Object {
     /// Returns [`Bof1Error`] on syntax, bounds, header, root or commitment
     /// mismatch, or a text that is not canonical.
     #[cfg(test)]
-    fn decode_text(text: &str, meter: &mut Meter) -> Result<Self, Bof1Error> {
+    pub(crate) fn decode_text(text: &str, meter: &mut Meter) -> Result<Self, Bof1Error> {
         if text.is_empty() || !text.ends_with('\n') {
             return Err(Bof1Error::TextFormat("missing trailing newline"));
         }

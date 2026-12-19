@@ -80,7 +80,12 @@ fn join(g: &mut Garden, who: &KeyPair, with: &GardenInvite) -> Result<(), String
 }
 
 fn leave(g: &mut Garden, who: &KeyPair, nonce: u64) -> Result<(), String> {
-    let tx = garden_tx(address(who), nonce, g.genesis.chain_id, ValidatorTx::GardenLeave);
+    let tx = garden_tx(
+        address(who),
+        nonce,
+        g.genesis.chain_id,
+        ValidatorTx::GardenLeave,
+    );
     Executor::apply_transaction_checked(&mut g.state, &tx).map_err(|e| e.code().to_string())
 }
 
@@ -234,9 +239,11 @@ fn garden_any_member_invites() {
     let second = key();
     let third = key();
     let mut g = found(&founder);
-    join(&mut g, &second, &invite(&g, &founder, 10_000, 1)).unwrap();
+    let with = invite(&g, &founder, 10_000, 1);
+    join(&mut g, &second, &with).unwrap();
     // The second member's invite is checked exactly like the founder's.
-    join(&mut g, &third, &invite(&g, &second, 10_000, 1)).unwrap();
+    let with = invite(&g, &second, 10_000, 1);
+    join(&mut g, &third, &with).unwrap();
     assert_eq!(membership::members(&g.state).len(), 3);
 }
 
@@ -248,12 +255,18 @@ fn garden_invalid_invite_says_why() {
     let outsider = key();
 
     let expired = invite(&g, &founder, 1_999, 1);
-    assert_eq!(join(&mut g, &second, &expired).unwrap_err(), InviteRefusal::Expired.code());
+    assert_eq!(
+        join(&mut g, &second, &expired).unwrap_err(),
+        InviteRefusal::Expired.code()
+    );
 
     // Dated past the longest lifetime an invite may have: refused, not kept
     // as a standing key to the garden.
     let standing = invite(&g, &founder, u64::MAX, 1);
-    assert_eq!(join(&mut g, &second, &standing).unwrap_err(), InviteRefusal::Malformed.code());
+    assert_eq!(
+        join(&mut g, &second, &standing).unwrap_err(),
+        InviteRefusal::Malformed.code()
+    );
 
     let mut forged = invite(&g, &founder, 10_000, 1);
     forged.max_uses = 1_000;
@@ -271,7 +284,10 @@ fn garden_invalid_invite_says_why() {
     let once = invite(&g, &founder, 10_000, 1);
     join(&mut g, &second, &once).unwrap();
     let third = key();
-    assert_eq!(join(&mut g, &third, &once).unwrap_err(), InviteRefusal::UsedUp.code());
+    assert_eq!(
+        join(&mut g, &third, &once).unwrap_err(),
+        InviteRefusal::UsedUp.code()
+    );
 
     let mut other_garden = invite(&g, &founder, 10_000, 1);
     other_garden.chain_id = garden::derive_chain_id(&founder.public_key_bytes(), 8);
@@ -290,7 +306,10 @@ fn garden_invalid_invite_says_why() {
     );
 
     // A damaged record says so; every refusal carries a readable reason.
-    assert_eq!(GardenInvite::from_record("!!"), Err(InviteRefusal::Malformed));
+    assert_eq!(
+        GardenInvite::from_record("!!"),
+        Err(InviteRefusal::Malformed)
+    );
     let record = invite(&g, &founder, 10_000, 1).to_record().unwrap();
     assert_eq!(
         GardenInvite::from_record(&record[..record.len() - 4]),
@@ -321,7 +340,8 @@ fn garden_silent_member_does_not_stall() {
     let founder = key();
     let silent = key();
     let mut g = found(&founder);
-    join(&mut g, &silent, &invite(&g, &founder, 10_000, 1)).unwrap();
+    let with = invite(&g, &founder, 10_000, 1);
+    join(&mut g, &silent, &with).unwrap();
     let active = g.state.get_active_validators();
     let engine = PoAEngine::new(PoAConfig::default(), None);
     // Find a parent whose round-0 leader is the silent member.
@@ -372,7 +392,10 @@ fn garden_signature_is_bound_to_chain_id() {
     assert!(tx.verify());
     let mut on_testnet = tx.clone();
     on_testnet.chain_id = TESTNET;
-    assert!(!on_testnet.verify(), "a Garden signature must not pass on testnet");
+    assert!(
+        !on_testnet.verify(),
+        "a Garden signature must not pass on testnet"
+    );
     let mut testnet_tx = Transaction::new_with_chain_id(
         address(&founder),
         Address::from([9; 32]),
@@ -386,7 +409,10 @@ fn garden_signature_is_bound_to_chain_id() {
     testnet_tx.sign(&founder);
     let mut in_garden = testnet_tx.clone();
     in_garden.chain_id = g.genesis.chain_id;
-    assert!(!in_garden.verify(), "a testnet signature must not pass in a Garden");
+    assert!(
+        !in_garden.verify(),
+        "a testnet signature must not pass in a Garden"
+    );
     // The Garden transactions themselves are refused on testnet.
     let mut state = AccountState::new();
     let joiner = key();
@@ -463,7 +489,14 @@ fn garden_small_garden_places_objects() {
     let four = holders(4);
     assert_eq!(
         place_segment(&[1; 32], &[2; 32], 0, 400, &four, &rule),
-        place_segment(&[1; 32], &[2; 32], 0, 400, &four, &rule.with_small_cluster(true))
+        place_segment(
+            &[1; 32],
+            &[2; 32],
+            0,
+            400,
+            &four,
+            &rule.with_small_cluster(true)
+        )
     );
     let mut registry = crate::bud::registry::BudRegistry::default();
     assert!(!registry.small_cluster());
@@ -506,7 +539,9 @@ fn garden_genesis_starts_on_the_devnet_profile_only() {
     assert!(config.allocations.is_empty());
     assert_eq!(config.validators, vec![address(&founder)]);
     assert!(config.validate_consensus_ceremony(Network::Devnet).is_ok());
-    assert!(config.validate_consensus_ceremony(Network::Testnet).is_err());
+    assert!(config
+        .validate_consensus_ceremony(Network::Testnet)
+        .is_err());
     assert_eq!(
         epoch_len_for_chain_id(g.genesis.chain_id),
         Network::Devnet.epoch_len()
@@ -544,7 +579,8 @@ fn garden_message_stays_with_its_parties() {
     assert_eq!(members.len(), 3);
     let (a, b, c) = (address(&founder).0, address(&second).0, address(&third).0);
     let directory = Members(members);
-    let session = PartySession::new(vec![a, b], [5; 32], PartyKind::Message, 8, &directory).unwrap();
+    let session =
+        PartySession::new(vec![a, b], [5; 32], PartyKind::Message, 8, &directory).unwrap();
     let secret = SessionSecret::from_bytes([7; 32]);
     let mut sa = PartyStore::new(MemoryKv::default(), a, [10; 32], 1 << 20);
     let mut sb = PartyStore::new(MemoryKv::default(), b, [11; 32], 1 << 20);
@@ -552,9 +588,14 @@ fn garden_message_stays_with_its_parties() {
     sa.open(&session, &a, Some(&secret)).unwrap();
     sb.open(&session, &a, Some(&secret)).unwrap();
     let id = *session.id();
-    let (seq, _) = sa.send(&id, b"for you only", LinkCodec::Raw, [1; 32]).unwrap();
+    let (seq, _) = sa
+        .send(&id, b"for you only", LinkCodec::Raw, [1; 32])
+        .unwrap();
     let link = sa.link(&id, &a, seq).unwrap();
-    assert!(matches!(sb.accept_push(&a, &id, &a, seq, &link), PartyResponse::Receipt { .. }));
+    assert!(matches!(
+        sb.accept_push(&a, &id, &a, seq, &link),
+        PartyResponse::Receipt { .. }
+    ));
     // The third member of the same Garden is no party.
     assert!(sc.open(&session, &a, Some(&secret)).is_err());
     assert_eq!(
@@ -646,7 +687,8 @@ fn garden_post(g: &mut Garden, author: &KeyPair, content: &[u8]) -> ([u8; 32], u
     .unwrap();
     let owner = address(author);
     g.state.add_balance(&owner, 1_000_000_000_000);
-    let Ok(Registered::New(object)) = g.state.bud.register_placed(owner.0, up.record, 0, 100) else {
+    let Ok(Registered::New(object)) = g.state.bud.register_placed(owner.0, up.record, 0, 100)
+    else {
         panic!("the post's object registers");
     };
     let before = g.state.nft_registry.ids_over_object(&owner, &object);
@@ -813,7 +855,10 @@ fn garden_unreachable_is_not_shown_as_lost() {
         online: true,
         member: true,
     };
-    assert_eq!(availability(1, &[here, away(ShareHealth::Healthy)]), Availability::Readable);
+    assert_eq!(
+        availability(1, &[here, away(ShareHealth::Healthy)]),
+        Availability::Readable
+    );
     assert_eq!(
         availability(2, &[here, away(ShareHealth::Healthy)]),
         Availability::Unreachable
@@ -823,10 +868,7 @@ fn garden_unreachable_is_not_shown_as_lost() {
         availability(1, &[away(ShareHealth::Lost), away(ShareHealth::Suspect)]),
         Availability::Unreachable
     );
-    assert_ne!(
-        availability(1, &[away(ShareHealth::Lost)]).code(),
-        "lost"
-    );
+    assert_ne!(availability(1, &[away(ShareHealth::Lost)]).code(), "lost");
     // Every holder left: nothing keeps it.
     let left = Holder {
         health: ShareHealth::Lost,
@@ -882,7 +924,10 @@ fn garden_works_on_one_wifi_without_internet() {
     }
     // The invite carries the inviter's local address; no server is named.
     let inv = invite(&g, &founder, 10_000, 1);
-    assert!(inv.peers.iter().all(|p| p.starts_with("/ip4/") || p.starts_with("/ip6/")));
+    assert!(inv
+        .peers
+        .iter()
+        .all(|p| p.starts_with("/ip4/") || p.starts_with("/ip6/")));
     produce_and_check(&g.state, &founder, &parent_at(10_000));
 }
 
@@ -901,8 +946,18 @@ fn garden_phone_key_comes_from_the_words() {
     let a = crate::garden::identity::phone_keys(words).expect("keys");
     let b = crate::garden::identity::phone_keys(&words.replace(' ', "  ")).expect("keys");
     assert_eq!(a.sig_key.public_key_bytes(), b.sig_key.public_key_bytes());
-    assert_eq!(a.bls_key.as_ref().map(|k| k.public_key.clone()), b.bls_key.as_ref().map(|k| k.public_key.clone()));
-    let other = crate::garden::identity::phone_keys(&words.replace("actual", "adapt")).expect("keys");
-    assert_ne!(a.sig_key.public_key_bytes(), other.sig_key.public_key_bytes());
-    assert_eq!(crate::garden::identity::phone_address(words).expect("address"), a.sig_key.public_key_bytes());
+    assert_eq!(
+        a.bls_key.as_ref().map(|k| k.public_key.clone()),
+        b.bls_key.as_ref().map(|k| k.public_key.clone())
+    );
+    let other =
+        crate::garden::identity::phone_keys(&words.replace("actual", "adapt")).expect("keys");
+    assert_ne!(
+        a.sig_key.public_key_bytes(),
+        other.sig_key.public_key_bytes()
+    );
+    assert_eq!(
+        crate::garden::identity::phone_address(words).expect("address"),
+        a.sig_key.public_key_bytes()
+    );
 }

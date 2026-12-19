@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use libp2p::{
-    futures::StreamExt, multiaddr::Protocol, noise, ping, relay,
+    futures::StreamExt,
+    multiaddr::Protocol,
+    noise, ping, relay,
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder,
 };
@@ -32,39 +34,39 @@ struct RelayedPeer {
 }
 
 fn server() -> Swarm<RelayServer> {
-    let swarm = SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default);
+    let swarm = SwarmBuilder::with_new_identity().with_tokio().with_tcp(
+        tcp::Config::default(),
+        noise::Config::new,
+        yamux::Config::default,
+    );
     let Ok(swarm) = swarm else {
         panic!("tcp transport");
     };
     let Ok(swarm) = swarm.with_behaviour(|key| RelayServer {
         relay: relay::Behaviour::new(key.public().to_peer_id(), relay_service_config()),
         ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_millis(200))),
-    }) else {
-        panic!("relay server behaviour");
-    };
+    });
     swarm
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
         .build()
 }
 
 fn relayed() -> Swarm<RelayedPeer> {
-    let swarm = SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default);
+    let swarm = SwarmBuilder::with_new_identity().with_tokio().with_tcp(
+        tcp::Config::default(),
+        noise::Config::new,
+        yamux::Config::default,
+    );
     let Ok(swarm) = swarm else {
         panic!("tcp transport");
     };
     let Ok(swarm) = swarm.with_relay_client(noise::Config::new, yamux::Config::default) else {
         panic!("relay client transport");
     };
-    let Ok(swarm) = swarm.with_behaviour(|key, relay_client| RelayedPeer {
+    let Ok(swarm) = swarm.with_behaviour(|_key, relay_client| RelayedPeer {
         relay_client,
         ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_millis(200))),
-    }) else {
-        panic!("relayed peer behaviour");
-    };
+    });
     swarm
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
         .build()
@@ -90,16 +92,30 @@ fn a_node_behind_nat_reserves_on_a_hop_relay() {
     let relay = PeerId::random();
     let mut held = HashSet::new();
     assert!(wants_relay_reservation(true, true, &held, &relay));
-    assert!(!wants_relay_reservation(false, true, &held, &relay), "reachable");
-    assert!(!wants_relay_reservation(true, false, &held, &relay), "no hop");
+    assert!(
+        !wants_relay_reservation(false, true, &held, &relay),
+        "reachable"
+    );
+    assert!(
+        !wants_relay_reservation(true, false, &held, &relay),
+        "no hop"
+    );
     held.insert(relay);
-    assert!(!wants_relay_reservation(true, true, &held, &relay), "already held");
+    assert!(
+        !wants_relay_reservation(true, true, &held, &relay),
+        "already held"
+    );
     while held.len() < MAX_RELAY_RESERVATIONS {
         held.insert(PeerId::random());
     }
-    assert!(!wants_relay_reservation(true, true, &held, &PeerId::random()), "cap");
+    assert!(
+        !wants_relay_reservation(true, true, &held, &PeerId::random()),
+        "cap"
+    );
     assert_eq!(RELAY_HOP_PROTOCOL, "/libp2p/circuit/relay/0.2.0/hop");
-    let addr: Multiaddr = "/ip4/203.0.113.7/tcp/4001".parse().unwrap_or_else(|_| Multiaddr::empty());
+    let addr: Multiaddr = "/ip4/203.0.113.7/tcp/4001"
+        .parse()
+        .unwrap_or_else(|_| Multiaddr::empty());
     let circuit = relay_circuit_addr(&addr, relay);
     let mut parts = circuit.iter();
     assert!(matches!(parts.next(), Some(Protocol::Ip4(_))));
@@ -121,7 +137,9 @@ async fn two_unreachable_nodes_meet_through_a_relay() {
 pub(crate) async fn meet_through_a_relay() {
     let mut relay_node = server();
     let relay_id = *relay_node.local_peer_id();
-    let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap_or_else(|_| Multiaddr::empty());
+    let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0"
+        .parse()
+        .unwrap_or_else(|_| Multiaddr::empty());
     assert!(relay_node.listen_on(listen).is_ok());
     let relay_addr = loop {
         if let SwarmEvent::NewListenAddr { address, .. } = relay_node.select_next_some().await {
@@ -150,7 +168,11 @@ pub(crate) async fn meet_through_a_relay() {
         }
     })
     .await;
-    assert_eq!(reserved.ok(), Some(relay_id), "the relay accepted the reservation");
+    assert_eq!(
+        reserved.ok(),
+        Some(relay_id),
+        "the relay accepted the reservation"
+    );
     let (pinged_tx, mut pinged_rx) = tokio::sync::mpsc::channel::<PeerId>(4);
     tokio::spawn(async move {
         loop {
@@ -183,9 +205,16 @@ pub(crate) async fn meet_through_a_relay() {
         }
     })
     .await;
-    assert_eq!(met.ok(), Some(listener_id), "the dialer reached the listener through the relay");
+    assert_eq!(
+        met.ok(),
+        Some(listener_id),
+        "the dialer reached the listener through the relay"
+    );
     let back = tokio::time::timeout(Duration::from_secs(20), pinged_rx.recv()).await;
-    assert!(back.ok().flatten().is_some(), "the listener saw the dialer over the circuit");
+    assert!(
+        back.ok().flatten().is_some(),
+        "the listener saw the dialer over the circuit"
+    );
 }
 
 /// Parties behind NAT can meet on testnet: libp2p carries relay, hole

@@ -4353,7 +4353,14 @@ impl ChainActor {
                         .into_iter()
                         .filter_map(|id| {
                             state.vault.open(id).map(|members| {
-                                (id, members.iter().take(MAX_FOLDER_MEMBERS_PER_READ).copied().collect())
+                                (
+                                    id,
+                                    members
+                                        .iter()
+                                        .take(MAX_FOLDER_MEMBERS_PER_READ)
+                                        .copied()
+                                        .collect(),
+                                )
                             })
                         })
                         .take(MAX_FOLDERS_PER_READ)

@@ -54,6 +54,19 @@ pub struct NodeHandle {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// The node's multi-threaded runtime, with the worker stack the verifier
+/// needs. The binary and an embedding app build it the same way.
+///
+/// # Errors
+///
+/// When the runtime cannot be built.
+pub fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
+        .build()
+}
+
 impl NodeHandle {
     /// Start a node with `args` (the first is the program name) on a runtime
     /// of its own.
@@ -63,10 +76,7 @@ impl NodeHandle {
     /// When the runtime cannot be built.
     pub fn start(args: Vec<String>) -> std::io::Result<Self> {
         EMBEDDED.store(true, Ordering::SeqCst);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(WORKER_THREAD_STACK_BYTES)
-            .build()?;
+        let runtime = build_tokio_runtime()?;
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = runtime.spawn(run(args, async move {
             let _ = stopped.await;
@@ -242,8 +252,8 @@ fn load_aggregator_key(
     path: &str,
     network: crate::core::chain_config::Network,
 ) -> Result<crate::aggregation::agg_key::AggregatorKey, String> {
-    use budlum_budl::lms::LmsHeight;
     use crate::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    use budlum_budl::lms::LmsHeight;
     let seed = read_aggregator_seed(path)?;
     let height = if network == crate::core::chain_config::Network::Devnet {
         LmsHeight::H10
@@ -983,8 +993,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
     // role and a validator key file signed through the software fallback with
     // no HSM custody and no post-quantum key at all. The key is the fact; the
     // role is a label a config file can make up.
-    let mainnet_signs_consensus = config.network
-        == crate::core::chain_config::Network::Mainnet
+    let mainnet_signs_consensus = config.network == crate::core::chain_config::Network::Mainnet
         && (config.role == "validator" || local_signer_address.is_some());
 
     // `[features] verify_merkle` does not reach the VM: `bud-vm` decodes
@@ -1052,9 +1061,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
             let known = crate::crypto::pkcs11::yubihsm2_default_capabilities();
             for (which, raw) in mechanisms {
                 let id =
-                    match crate::crypto::pkcs11::Pkcs11Signer::validate_vendor_mechanism_id(
-                        raw,
-                    ) {
+                    match crate::crypto::pkcs11::Pkcs11Signer::validate_vendor_mechanism_id(raw) {
                         Ok(id) => id,
                         Err(e) => {
                             eprintln!("CRITICAL: invalid PKCS#11 {which} mechanism id: {e}");
@@ -1307,9 +1314,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
             let engine = match work_key_file {
                 Some(path) => {
                     if config.network == crate::core::chain_config::Network::Testnet
-                        && !crate::crypto::key_file::file_is_sealed(std::path::Path::new(
-                            &path,
-                        ))
+                        && !crate::crypto::key_file::file_is_sealed(std::path::Path::new(&path))
                     {
                         eprintln!(
                             "CRITICAL: the work-lane key file {path} is not sealed; the testnet takes only a sealed key file (bud work init with {})",
@@ -1407,8 +1412,8 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
             eprintln!("CRITICAL: Failed to read genesis file {path}: {e}");
             exit_node(1);
         });
-        let custom_genesis: crate::chain::genesis::GenesisConfig =
-            serde_json::from_str(&data).unwrap_or_else(|e| {
+        let custom_genesis: crate::chain::genesis::GenesisConfig = serde_json::from_str(&data)
+            .unwrap_or_else(|e| {
                 eprintln!("CRITICAL: Failed to parse genesis JSON {path}: {e}");
                 exit_node(1);
             });
@@ -1573,9 +1578,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
             _ => continue,
         };
 
-        let plugin: std::sync::Arc<dyn crate::domain::ConsensusDomainPlugin> = match &domain
-            .kind
-        {
+        let plugin: std::sync::Arc<dyn crate::domain::ConsensusDomainPlugin> = match &domain.kind {
             ConsensusKind::PoW => {
                 // A PoW domain registered under the Bitcoin SPV adapter must
                 // get a plugin that verifies Bitcoin's chainwork, not the
@@ -1723,9 +1726,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
         } else {
             config.dns_seeds.clone()
         };
-        if let Some(bad) =
-            crate::core::chain_config::first_placeholder_peer(&effective_dns_seeds)
-        {
+        if let Some(bad) = crate::core::chain_config::first_placeholder_peer(&effective_dns_seeds) {
             eprintln!("CRITICAL SECURITY FAILURE: Mainnet placeholder DNS seed detected: {bad}");
             eprintln!("The ceremony must publish real _dnsaddr records.");
             exit_node(1);
@@ -1733,9 +1734,8 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
     }
 
     // Load or generate persistent P2P identity
-    let identity_key = crate::network::node::load_or_generate_identity_key(
-        config.p2p_identity_file.as_deref(),
-    );
+    let identity_key =
+        crate::network::node::load_or_generate_identity_key(config.p2p_identity_file.as_deref());
 
     let sentry_policy = config.sentry_policy().unwrap_or_else(|e| {
         eprintln!("CRITICAL SECURITY FAILURE: {e}");
@@ -1743,13 +1743,12 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
     });
     // A Garden finds its members on one local network without internet, so
     // its profile turns local discovery on unless the operator said no.
-    let garden_discovery = crate::garden::profile_for(chain_id)
-        .is_some_and(|profile| profile.local_discovery);
+    let garden_discovery =
+        crate::garden::profile_for(chain_id).is_some_and(|profile| profile.local_discovery);
     // A Garden relays for its own members; a testnet node relays only when
     // its operator says so. A shielded validator never relays.
     crate::network::node::set_relay_service(
-        !sentry_policy.is_discovery_disabled()
-            && config.relay_service.unwrap_or(garden_discovery),
+        !sentry_policy.is_discovery_disabled() && config.relay_service.unwrap_or(garden_discovery),
     );
     let mdns_enabled = !sentry_policy.is_discovery_disabled()
         && config
@@ -1853,8 +1852,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
             "Validator sentry shield enabled: public bootnodes, DNS seeds, mDNS, and Kademlia DHT server mode disabled; speaking only with configured sentry peers"
         );
     } else {
-        if config.role == "validator" && network != crate::core::chain_config::Network::Devnet
-        {
+        if config.role == "validator" && network != crate::core::chain_config::Network::Devnet {
             tracing::warn!(
                 "Validator is starting on a public network without --sentry-peers / [p2p] sentry_peers; configure sentry shield nodes to hide validator P2P endpoints from direct public exposure"
             );
@@ -2449,10 +2447,7 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
                     // include produces nothing: an idle Garden spends no
                     // battery on empty blocks. Every other chain keeps its
                     // own schedule (`should_produce` is always true there).
-                    if !crate::garden::should_produce(
-                        chain_id,
-                        chain_p.get_mempool_size().await,
-                    ) {
+                    if !crate::garden::should_produce(chain_id, chain_p.get_mempool_size().await) {
                         continue;
                     }
                     // A node that is catching up produces nothing. Two nodes on
@@ -2602,8 +2597,8 @@ mod tests {
     fn zero_retention_refuses_backup_without_deleting_existing_files() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let db_path = dir.path().join("db");
-        let storage = crate::persistence::db::Storage::new(db_path.to_str().unwrap())
-            .expect("open database");
+        let storage =
+            crate::persistence::db::Storage::new(db_path.to_str().unwrap()).expect("open database");
         let backups = dir.path().join("backups");
         std::fs::create_dir(&backups).unwrap();
         let existing = backups.join("budlum-9.budbak");
@@ -2636,9 +2631,8 @@ mod tests {
     #[test]
     fn backup_refuses_concurrent_writer_without_pruning() {
         let dir = tempfile::tempdir().unwrap();
-        let storage =
-            crate::persistence::db::Storage::new(dir.path().join("db").to_str().unwrap())
-                .expect("open database");
+        let storage = crate::persistence::db::Storage::new(dir.path().join("db").to_str().unwrap())
+            .expect("open database");
         let backups = dir.path().join("backups");
         std::fs::create_dir(&backups).unwrap();
         let existing = backups.join("budlum-1.budbak");
@@ -2653,9 +2647,8 @@ mod tests {
     #[test]
     fn backup_returns_a_verified_existing_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let storage =
-            crate::persistence::db::Storage::new(dir.path().join("db").to_str().unwrap())
-                .expect("open database");
+        let storage = crate::persistence::db::Storage::new(dir.path().join("db").to_str().unwrap())
+            .expect("open database");
         let path =
             write_database_backup(&storage, &dir.path().join("backups"), 1).expect("write backup");
         assert!(path.is_file());

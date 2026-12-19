@@ -121,9 +121,8 @@ fn io_error(code: &'static str) -> impl Fn(std::io::Error) -> CoreError {
 }
 
 fn encode_share(record: &ShareRecord) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        FILE_HEAD + record.symbol.len() + record.placed.len() * 36 + DIGEST,
-    );
+    let mut out =
+        Vec::with_capacity(FILE_HEAD + record.symbol.len() + record.placed.len() * 36 + DIGEST);
     out.extend_from_slice(FILE_MAGIC);
     out.extend_from_slice(&record.id.0.to_le_bytes());
     out.extend_from_slice(&record.object);
@@ -185,7 +184,17 @@ fn decode_share(bytes: &[u8]) -> Option<(u64, AssignedShare)> {
         let e = u32::from_le_bytes(take(body, &mut at)?);
         placed.push((e, take::<32>(body, &mut at)?));
     }
-    Some((id, AssignedShare { object, segment, esi, position, symbol, placed }))
+    Some((
+        id,
+        AssignedShare {
+            object,
+            segment,
+            esi,
+            position,
+            symbol,
+            placed,
+        },
+    ))
 }
 
 fn sync_dir(dir: &Path) -> Result<(), CoreError> {
@@ -214,7 +223,10 @@ impl ShareStore {
     /// [`CoreError`] when the directory cannot be created or read.
     pub fn open(dir: &Path) -> Result<(Self, usize), CoreError> {
         fs::create_dir_all(dir).map_err(io_error("mobile_store_open"))?;
-        let mut store = Self { dir: Some(dir.to_path_buf()), ..Self::default() };
+        let mut store = Self {
+            dir: Some(dir.to_path_buf()),
+            ..Self::default()
+        };
         let mut dropped = 0usize;
         let mut names: Vec<_> = fs::read_dir(dir)
             .map_err(io_error("mobile_store_open"))?
@@ -228,7 +240,10 @@ impl ShareStore {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let Some(id_text) = name.strip_prefix(FILE_PREFIX).and_then(|n| n.strip_suffix(FILE_SUFFIX)) else {
+            let Some(id_text) = name
+                .strip_prefix(FILE_PREFIX)
+                .and_then(|n| n.strip_suffix(FILE_SUFFIX))
+            else {
                 continue;
             };
             let named = id_text.parse::<u64>().ok();
@@ -239,15 +254,18 @@ impl ShareStore {
             match loaded {
                 Some((id, share)) => {
                     store.next_id = store.next_id.max(id.saturating_add(1));
-                    store.shares.insert(id, ShareRecord {
-                        id: ShareId(id),
-                        object: share.object,
-                        segment: share.segment,
-                        esi: share.esi,
-                        position: share.position,
-                        symbol: share.symbol,
-                        placed: share.placed,
-                    });
+                    store.shares.insert(
+                        id,
+                        ShareRecord {
+                            id: ShareId(id),
+                            object: share.object,
+                            segment: share.segment,
+                            esi: share.esi,
+                            position: share.position,
+                            symbol: share.symbol,
+                            placed: share.placed,
+                        },
+                    );
                 }
                 None => {
                     dropped += 1;
@@ -264,7 +282,8 @@ impl ShareStore {
         let name = format!("{FILE_PREFIX}{}{FILE_SUFFIX}", record.id.0);
         let tmp = dir.join(format!("{name}{TMP_SUFFIX}"));
         let mut file = fs::File::create(&tmp).map_err(io_error("mobile_store_write"))?;
-        file.write_all(&encode_share(record)).map_err(io_error("mobile_store_write"))?;
+        file.write_all(&encode_share(record))
+            .map_err(io_error("mobile_store_write"))?;
         file.sync_all().map_err(io_error("mobile_store_write"))?;
         drop(file);
         fs::rename(&tmp, dir.join(name)).map_err(io_error("mobile_store_write"))?;
@@ -652,13 +671,21 @@ mod tests {
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("budlum-share-store-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("budlum-share-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
 
     fn assigned(object: u8, symbol: Vec<u8>) -> AssignedShare {
-        AssignedShare { object: [object; 32], segment: 0, esi: 0, position: 0, placed: vec![(0, symbol_leaf(&symbol))], symbol }
+        AssignedShare {
+            object: [object; 32],
+            segment: 0,
+            esi: 0,
+            position: 0,
+            placed: vec![(0, symbol_leaf(&symbol))],
+            symbol,
+        }
     }
 
     #[test]
@@ -684,7 +711,10 @@ mod tests {
         let (mut store, _) = ShareStore::open(&dir)?;
         let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
         // A write cut short: the temporary file of the next share is half there.
-        let mut half = encode_share(&ShareRecord { id: ShareId(5), ..held.clone() });
+        let mut half = encode_share(&ShareRecord {
+            id: ShareId(5),
+            ..held.clone()
+        });
         half.truncate(half.len() / 2);
         std::fs::write(dir.join("share-5.bin.tmp"), &half).map_err(|_| CoreError::new("t", "t"))?;
         drop(store);
@@ -719,7 +749,11 @@ mod tests {
         let (mut store, _) = ShareStore::open(&dir)?;
         let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
         drop(store);
-        std::fs::rename(dir.join(format!("share-{}.bin", held.id.0)), dir.join("share-9.bin")).map_err(|_| CoreError::new("t", "t"))?;
+        std::fs::rename(
+            dir.join(format!("share-{}.bin", held.id.0)),
+            dir.join("share-9.bin"),
+        )
+        .map_err(|_| CoreError::new("t", "t"))?;
         let (store, dropped) = ShareStore::open(&dir)?;
         assert_eq!((store.len(), dropped), (0, 1));
         let _ = std::fs::remove_dir_all(&dir);
@@ -741,7 +775,15 @@ mod tests {
 
     #[test]
     fn a_share_file_decoder_refuses_lengths_past_the_bounds() {
-        let held = ShareRecord { id: ShareId(0), object: [1; 32], segment: 0, esi: 0, position: 0, symbol: vec![1; 4], placed: vec![(0, [0; 32])] };
+        let held = ShareRecord {
+            id: ShareId(0),
+            object: [1; 32],
+            segment: 0,
+            esi: 0,
+            position: 0,
+            symbol: vec![1; 4],
+            placed: vec![(0, [0; 32])],
+        };
         let mut bytes = encode_share(&held);
         // Claim a symbol longer than the bound and fix the digest: still refused.
         let at = 4 + 8 + 32 + 8 + 4 + 8;
@@ -752,5 +794,4 @@ mod tests {
         assert!(decode_share(&bytes).is_none());
         assert!(decode_share(&[]).is_none());
     }
-
 }

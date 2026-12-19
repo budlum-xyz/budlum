@@ -181,7 +181,10 @@ impl GardenInvite {
     /// [`InviteRefusal::Malformed`] for any broken bound.
     pub fn check_shape(&self) -> Result<(), InviteRefusal> {
         if self.peers.len() > MAX_PEERS
-            || self.peers.iter().any(|p| p.is_empty() || p.len() > MAX_PEER_BYTES)
+            || self
+                .peers
+                .iter()
+                .any(|p| p.is_empty() || p.len() > MAX_PEER_BYTES)
             || self.signature.len() != SIGNATURE_BYTES
             || self.max_uses == 0
             || !super::is_garden_chain_id(self.chain_id)

@@ -7,12 +7,7 @@
 /// (128 KiB default `pthread` stack).
 const WORKER_THREAD_STACK_BYTES: usize = budlum_core::node_entry::WORKER_THREAD_STACK_BYTES;
 
-fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
-        .build()
-}
+use budlum_core::node_entry::build_tokio_runtime;
 
 fn main() {
     // Configure the global Rayon pool with an explicit 8 MiB stack before any
