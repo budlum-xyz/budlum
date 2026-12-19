@@ -32,3 +32,15 @@ unmeasured number is not written.
 This slice keeps shares in memory (`ShareStore`). The host
 will mount a crash-safe backend once the measurement in this file names
 one. Until then no production phone build ships.
+
+## Garden phones
+
+The Garden app runs the whole node in its own process
+(`budlum_core::node_entry::NodeHandle`), so a Garden phone keeps its chain,
+its party sessions and its B.U.D. shares in the node's own store, not in this
+crate's `ShareStore`. That store is the one the node uses on servers; no
+second store is written for the phone.
+
+No measurement of either candidate, or of the node's store on a phone, has
+been taken yet. The comparison above is still open and nothing here claims a
+size, a speed or a crash result.

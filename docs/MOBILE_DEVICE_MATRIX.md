@@ -64,3 +64,11 @@ Feed compatible telemetry to the Rust analyzer documented in
 it does not independently prove uptime, absence of timeout events, battery
 methodology, or connectivity. Attach raw evidence and reviewed results for each
 slot. Do not adjust testnet defaults on the basis of synthetic fixtures.
+
+## Garden app
+
+The Garden app (`com.budlum.garden`) runs the node in process and joins the
+rehearsal network as a Mobile validator. Its testnet duty is measured with the
+same procedure as above. No Garden run has been recorded on a real device or
+an emulator yet; this section lists none, and a result is added here only with
+its raw evidence.
