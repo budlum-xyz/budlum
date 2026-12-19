@@ -783,6 +783,21 @@ impl MobileNode {
         }))
     }
 
+    /// Keep the custody shares in `dir` (the app's `noBackupFilesDir/bud`),
+    /// one crash-safe file per share, and hold the whole shares already
+    /// there. Returns the number of damaged files dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`MobileError::Refused`] when the node runs or already holds shares,
+    /// or when the directory cannot be used.
+    pub fn open_store(&self, dir: String) -> Result<u64, MobileError> {
+        lock(&self.core)
+            .open_store(std::path::Path::new(&dir))
+            .map(|dropped| dropped as u64)
+            .map_err(MobileError::from)
+    }
+
     /// Register the host's event listener, replacing any earlier one.
     pub fn set_listener(&self, listener: Arc<dyn NodeListener>) {
         *lock(&self.listener) = Some(listener);

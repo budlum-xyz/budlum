@@ -156,6 +156,27 @@ impl MobileCore {
         }
     }
 
+    /// Keep this core's shares in `dir`, one crash-safe file per share, and
+    /// hold every whole share already there. Returns how many damaged files
+    /// were dropped. Only a stopped core with no shares may switch, so no
+    /// share held in memory is lost by the switch.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] `mobile_store_busy` when the core runs or holds shares,
+    /// or the store's own error when the directory cannot be used.
+    pub fn open_store(&mut self, dir: &std::path::Path) -> Result<usize, CoreError> {
+        if self.running || !self.store.is_empty() {
+            return Err(CoreError::new(
+                "mobile_store_busy",
+                "the store is chosen before the core starts and before it holds a share",
+            ));
+        }
+        let (store, dropped) = ShareStore::open(dir)?;
+        self.store = store;
+        Ok(dropped)
+    }
+
     /// Start the duty loop.
     pub fn start(&mut self) {
         self.running = true;

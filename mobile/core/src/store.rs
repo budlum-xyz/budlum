@@ -1,11 +1,24 @@
-//! In-memory share store. The durable backend is chosen in `DB_CHOICE.md`.
+//! Share store: in memory, or written through to a directory with one file
+//! per share. `DB_CHOICE.md` records why the directory is the durable form.
+//!
+//! On disk every share is `share-<id>.bin`: a bounded record followed by the
+//! SHA-256 of the record. A share is written to a `.tmp` file, synced and
+//! renamed into place, and the directory is synced, so a kill at any point
+//! leaves either the whole share or no share. Opening the directory drops
+//! leftover `.tmp` files and refuses any file whose length, bounds, digest
+//! or placement does not check, so the invariant "every file is a whole
+//! share, every held id has a file" holds after a crash.
 //!
 //! WIRING: [`crate::duty::MobileCore`] is the only caller.
 
 use crate::custody::{prove, symbol_leaf, symbol_root, Audit, CustodyProof, ProofContext};
 use crate::error::CoreError;
 use crate::quota::fits;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Identifier of a stored share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,13 +104,180 @@ pub struct AssignedShare {
 pub struct ShareStore {
     next_id: u64,
     shares: BTreeMap<u64, ShareRecord>,
+    dir: Option<PathBuf>,
+}
+
+const FILE_MAGIC: &[u8; 4] = b"BMS1";
+const FILE_PREFIX: &str = "share-";
+const FILE_SUFFIX: &str = ".bin";
+const TMP_SUFFIX: &str = ".tmp";
+/// Fixed part of a share file: magic, id, object, segment, esi, position,
+/// symbol length and placement count.
+const FILE_HEAD: usize = 4 + 8 + 32 + 8 + 4 + 8 + 4 + 4;
+const DIGEST: usize = 32;
+
+fn io_error(code: &'static str) -> impl Fn(std::io::Error) -> CoreError {
+    move |_| CoreError::new(code, "the share directory could not be read or written")
+}
+
+fn encode_share(record: &ShareRecord) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        FILE_HEAD + record.symbol.len() + record.placed.len() * 36 + DIGEST,
+    );
+    out.extend_from_slice(FILE_MAGIC);
+    out.extend_from_slice(&record.id.0.to_le_bytes());
+    out.extend_from_slice(&record.object);
+    out.extend_from_slice(&record.segment.to_le_bytes());
+    out.extend_from_slice(&record.esi.to_le_bytes());
+    out.extend_from_slice(&record.position.to_le_bytes());
+    out.extend_from_slice(&(record.symbol.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(record.placed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&record.symbol);
+    for (esi, leaf) in &record.placed {
+        out.extend_from_slice(&esi.to_le_bytes());
+        out.extend_from_slice(leaf);
+    }
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
+    out
+}
+
+/// Read one share file. Every length is checked against the store's bounds
+/// before anything is allocated, and the digest covers every byte.
+fn decode_share(bytes: &[u8]) -> Option<(u64, AssignedShare)> {
+    fn take<const N: usize>(bytes: &[u8], at: &mut usize) -> Option<[u8; N]> {
+        let end = at.checked_add(N)?;
+        let out = bytes.get(*at..end)?.try_into().ok()?;
+        *at = end;
+        Some(out)
+    }
+    if bytes.len() < FILE_HEAD + DIGEST {
+        return None;
+    }
+    let (body, digest) = bytes.split_at(bytes.len() - DIGEST);
+    if Sha256::digest(body).as_slice() != digest {
+        return None;
+    }
+    let mut at = 0usize;
+    if &take::<4>(body, &mut at)? != FILE_MAGIC {
+        return None;
+    }
+    let id = u64::from_le_bytes(take(body, &mut at)?);
+    let object = take::<32>(body, &mut at)?;
+    let segment = u64::from_le_bytes(take(body, &mut at)?);
+    let esi = u32::from_le_bytes(take(body, &mut at)?);
+    let position = u64::from_le_bytes(take(body, &mut at)?);
+    let symbol_len = usize::try_from(u32::from_le_bytes(take(body, &mut at)?)).ok()?;
+    let placed_len = usize::try_from(u32::from_le_bytes(take(body, &mut at)?)).ok()?;
+    if symbol_len > MAX_SYMBOL_BYTES || placed_len > MAX_PLACED_ENTRIES {
+        return None;
+    }
+    let expected = FILE_HEAD
+        .checked_add(symbol_len)?
+        .checked_add(placed_len.checked_mul(36)?)?;
+    if body.len() != expected {
+        return None;
+    }
+    let symbol = body.get(at..at + symbol_len)?.to_vec();
+    at += symbol_len;
+    let mut placed = Vec::with_capacity(placed_len);
+    for _ in 0..placed_len {
+        let e = u32::from_le_bytes(take(body, &mut at)?);
+        placed.push((e, take::<32>(body, &mut at)?));
+    }
+    Some((id, AssignedShare { object, segment, esi, position, symbol, placed }))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), CoreError> {
+    // A directory handle can be synced on the platforms the core ships to;
+    // where it cannot be opened the rename is still atomic.
+    if let Ok(handle) = fs::File::open(dir) {
+        handle.sync_all().map_err(io_error("mobile_store_sync"))?;
+    }
+    Ok(())
 }
 
 impl ShareStore {
-    /// Empty store.
+    /// Empty store in memory.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A store written through to `dir`, holding every whole share already
+    /// there. Leftover temporary files are removed; a damaged or out of
+    /// bound file is removed too and reported in the returned count, so a
+    /// share the network still assigns is fetched again.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] when the directory cannot be created or read.
+    pub fn open(dir: &Path) -> Result<(Self, usize), CoreError> {
+        fs::create_dir_all(dir).map_err(io_error("mobile_store_open"))?;
+        let mut store = Self { dir: Some(dir.to_path_buf()), ..Self::default() };
+        let mut dropped = 0usize;
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .map_err(io_error("mobile_store_open"))?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let path = dir.join(&name);
+            if name.ends_with(TMP_SUFFIX) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let Some(id_text) = name.strip_prefix(FILE_PREFIX).and_then(|n| n.strip_suffix(FILE_SUFFIX)) else {
+                continue;
+            };
+            let named = id_text.parse::<u64>().ok();
+            let bytes = fs::read(&path).map_err(io_error("mobile_store_open"))?;
+            let loaded = decode_share(&bytes)
+                .filter(|(id, _)| Some(*id) == named)
+                .and_then(|(id, share)| store.check(&share, None).ok().map(|()| (id, share)));
+            match loaded {
+                Some((id, share)) => {
+                    store.next_id = store.next_id.max(id.saturating_add(1));
+                    store.shares.insert(id, ShareRecord {
+                        id: ShareId(id),
+                        object: share.object,
+                        segment: share.segment,
+                        esi: share.esi,
+                        position: share.position,
+                        symbol: share.symbol,
+                        placed: share.placed,
+                    });
+                }
+                None => {
+                    dropped += 1;
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        sync_dir(dir)?;
+        Ok((store, dropped))
+    }
+
+    fn write(&self, record: &ShareRecord) -> Result<(), CoreError> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let name = format!("{FILE_PREFIX}{}{FILE_SUFFIX}", record.id.0);
+        let tmp = dir.join(format!("{name}{TMP_SUFFIX}"));
+        let mut file = fs::File::create(&tmp).map_err(io_error("mobile_store_write"))?;
+        file.write_all(&encode_share(record)).map_err(io_error("mobile_store_write"))?;
+        file.sync_all().map_err(io_error("mobile_store_write"))?;
+        drop(file);
+        fs::rename(&tmp, dir.join(name)).map_err(io_error("mobile_store_write"))?;
+        sync_dir(dir)
+    }
+
+    fn erase(&self, id: ShareId) -> Result<(), CoreError> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        match fs::remove_file(dir.join(format!("{FILE_PREFIX}{}{FILE_SUFFIX}", id.0))) {
+            Ok(()) => sync_dir(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_error("mobile_store_release")(e)),
+        }
     }
 
     /// Bytes currently stored, saturating at `u64::MAX` rather than wrapping or panicking.
@@ -130,6 +310,32 @@ impl ShareStore {
         assigned: AssignedShare,
         quota: u64,
     ) -> Result<ShareRecord, CoreError> {
+        self.check(&assigned, Some(quota))?;
+        let id = self.next_id;
+        let next_id = id.checked_add(1).ok_or_else(|| {
+            CoreError::new(
+                "mobile_share_id_exhausted",
+                "the local share identifier space is exhausted",
+            )
+        })?;
+        let record = ShareRecord {
+            id: ShareId(id),
+            object: assigned.object,
+            segment: assigned.segment,
+            esi: assigned.esi,
+            position: assigned.position,
+            symbol: assigned.symbol,
+            placed: assigned.placed,
+        };
+        // Written before it is held: a share the disk refused is not held.
+        self.write(&record)?;
+        self.shares.insert(id, record.clone());
+        self.next_id = next_id;
+        Ok(record)
+    }
+
+    /// Every rule a share must meet to be held, with the quota when given.
+    fn check(&self, assigned: &AssignedShare, quota: Option<u64>) -> Result<(), CoreError> {
         if assigned.object == [0u8; 32] {
             return Err(CoreError::new(
                 "mobile_zero_object",
@@ -155,7 +361,7 @@ impl ShareStore {
             ));
         }
         let incoming = share_retained_bytes(assigned.symbol.len(), assigned.placed.len());
-        if !fits(self.stored_bytes(), incoming, quota) {
+        if quota.is_some_and(|quota| !fits(self.stored_bytes(), incoming, quota)) {
             return Err(CoreError::new(
                 "mobile_quota_exceeded",
                 "accepting this share would exceed the custody quota",
@@ -219,25 +425,7 @@ impl ShareStore {
                 ));
             }
         }
-        let id = self.next_id;
-        let next_id = id.checked_add(1).ok_or_else(|| {
-            CoreError::new(
-                "mobile_share_id_exhausted",
-                "the local share identifier space is exhausted",
-            )
-        })?;
-        let record = ShareRecord {
-            id: ShareId(id),
-            object: assigned.object,
-            segment: assigned.segment,
-            esi: assigned.esi,
-            position: assigned.position,
-            symbol: assigned.symbol,
-            placed: assigned.placed,
-        };
-        self.shares.insert(id, record.clone());
-        self.next_id = next_id;
-        Ok(record)
+        Ok(())
     }
 
     /// The share at `id`.
@@ -246,8 +434,13 @@ impl ShareStore {
         self.shares.get(&id.0)
     }
 
-    /// Drop `id` and return the bytes it occupied.
+    /// Drop `id` and return the bytes it occupied. On disk the file goes
+    /// first; if the disk refuses, the share stays held and nothing is
+    /// returned, so it is never reported released while its file remains.
     pub fn release(&mut self, id: ShareId) -> Option<u64> {
+        if !self.shares.contains_key(&id.0) || self.erase(id).is_err() {
+            return None;
+        }
         self.shares.remove(&id.0).map(|r| r.size())
     }
 
@@ -457,4 +650,107 @@ mod tests {
             )
             .unwrap();
     }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("budlum-share-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn assigned(object: u8, symbol: Vec<u8>) -> AssignedShare {
+        AssignedShare { object: [object; 32], segment: 0, esi: 0, position: 0, placed: vec![(0, symbol_leaf(&symbol))], symbol }
+    }
+
+    #[test]
+    fn a_share_written_to_the_directory_is_held_again_after_reopening() -> Result<(), CoreError> {
+        let dir = scratch("reopen");
+        let (mut store, dropped) = ShareStore::open(&dir)?;
+        assert_eq!(dropped, 0);
+        let first = store.accept(assigned(1, vec![7; 64]), 10_000)?;
+        let second = store.accept(assigned(2, vec![9; 32]), 10_000)?;
+        drop(store);
+        let (store, dropped) = ShareStore::open(&dir)?;
+        assert_eq!(dropped, 0);
+        assert_eq!(store.get(first.id), Some(&first));
+        assert_eq!(store.get(second.id), Some(&second));
+        assert_eq!(store.next_id, second.id.0 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_kill_before_the_rename_leaves_no_share_and_no_temporary_file() -> Result<(), CoreError> {
+        let dir = scratch("kill");
+        let (mut store, _) = ShareStore::open(&dir)?;
+        let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
+        // A write cut short: the temporary file of the next share is half there.
+        let mut half = encode_share(&ShareRecord { id: ShareId(5), ..held.clone() });
+        half.truncate(half.len() / 2);
+        std::fs::write(dir.join("share-5.bin.tmp"), &half).map_err(|_| CoreError::new("t", "t"))?;
+        drop(store);
+        let (store, dropped) = ShareStore::open(&dir)?;
+        assert_eq!(dropped, 0);
+        assert_eq!(store.len(), 1);
+        assert!(!dir.join("share-5.bin.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_share_file_is_dropped_not_held() -> Result<(), CoreError> {
+        let dir = scratch("damaged");
+        let (mut store, _) = ShareStore::open(&dir)?;
+        let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
+        drop(store);
+        let path = dir.join(format!("share-{}.bin", held.id.0));
+        let mut bytes = std::fs::read(&path).map_err(|_| CoreError::new("t", "t"))?;
+        bytes[60] ^= 1;
+        std::fs::write(&path, &bytes).map_err(|_| CoreError::new("t", "t"))?;
+        let (store, dropped) = ShareStore::open(&dir)?;
+        assert_eq!((store.len(), dropped), (0, 1));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_file_under_another_id_is_refused() -> Result<(), CoreError> {
+        let dir = scratch("renamed");
+        let (mut store, _) = ShareStore::open(&dir)?;
+        let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
+        drop(store);
+        std::fs::rename(dir.join(format!("share-{}.bin", held.id.0)), dir.join("share-9.bin")).map_err(|_| CoreError::new("t", "t"))?;
+        let (store, dropped) = ShareStore::open(&dir)?;
+        assert_eq!((store.len(), dropped), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_released_share_leaves_no_file() -> Result<(), CoreError> {
+        let dir = scratch("release");
+        let (mut store, _) = ShareStore::open(&dir)?;
+        let held = store.accept(assigned(1, vec![7; 64]), 10_000)?;
+        assert_eq!(store.release(held.id), Some(held.size()));
+        assert!(!dir.join(format!("share-{}.bin", held.id.0)).exists());
+        let (store, _) = ShareStore::open(&dir)?;
+        assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_file_decoder_refuses_lengths_past_the_bounds() {
+        let held = ShareRecord { id: ShareId(0), object: [1; 32], segment: 0, esi: 0, position: 0, symbol: vec![1; 4], placed: vec![(0, [0; 32])] };
+        let mut bytes = encode_share(&held);
+        // Claim a symbol longer than the bound and fix the digest: still refused.
+        let at = 4 + 8 + 32 + 8 + 4 + 8;
+        bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let body = bytes.len() - DIGEST;
+        let digest = Sha256::digest(&bytes[..body]);
+        bytes[body..].copy_from_slice(&digest);
+        assert!(decode_share(&bytes).is_none());
+        assert!(decode_share(&[]).is_none());
+    }
+
 }
