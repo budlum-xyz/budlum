@@ -487,3 +487,30 @@ fn garden_profile_off_keeps_testnet_unchanged() {
     b.add_balance(&Address::from([4; 32]), 10);
     assert_eq!(a.calculate_state_root(), b.calculate_state_root());
 }
+
+#[test]
+fn garden_genesis_starts_on_the_devnet_profile_only() {
+    use crate::core::chain_config::{
+        check_epoch_len_matches_chain_id, epoch_len_for_chain_id, Network,
+    };
+    let founder = key();
+    let g = found(&founder);
+    let config = g.genesis.to_genesis_config();
+    assert_eq!(config.base_fee, 0);
+    assert_eq!(config.block_reward, 0);
+    assert!(config.allocations.is_empty());
+    assert_eq!(config.validators, vec![address(&founder)]);
+    assert!(config.validate_consensus_ceremony(Network::Devnet).is_ok());
+    assert!(config.validate_consensus_ceremony(Network::Testnet).is_err());
+    assert_eq!(
+        epoch_len_for_chain_id(g.genesis.chain_id),
+        Network::Devnet.epoch_len()
+    );
+    assert!(check_epoch_len_matches_chain_id(
+        g.genesis.chain_id,
+        Network::Devnet.consensus_params().epoch_len
+    )
+    .is_ok());
+    // Primary networks keep their own epoch lengths.
+    assert_eq!(epoch_len_for_chain_id(45261), Network::Testnet.epoch_len());
+}

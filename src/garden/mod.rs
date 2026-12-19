@@ -146,6 +146,22 @@ impl GardenGenesis {
         ])
     }
 
+    /// The genesis file the node starts the Garden from: the founder as the
+    /// only validator, no allocation, no fee and no block reward. Run with
+    /// `--network devnet --consensus poa --chain-id <chain_id>`.
+    #[must_use]
+    pub fn to_genesis_config(&self) -> crate::chain::genesis::GenesisConfig {
+        crate::chain::genesis::GenesisConfig {
+            chain_id: self.chain_id,
+            allocations: Vec::new(),
+            validators: self.initial_validators(),
+            block_reward: GARDEN_PROFILE.block_reward,
+            base_fee: GARDEN_PROFILE.base_fee,
+            timestamp: u128::from(self.created_unix_secs).saturating_mul(1_000),
+            ..crate::chain::genesis::GenesisConfig::default()
+        }
+    }
+
     /// The validator set the node starts from: the founder alone.
     #[must_use]
     pub fn initial_validators(&self) -> Vec<crate::core::address::Address> {

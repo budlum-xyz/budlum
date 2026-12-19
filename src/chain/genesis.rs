@@ -764,7 +764,11 @@ impl GenesisConfig {
             .validate(self.chain_id)
             .map_err(|e| format!("genesis ldf parameters: {e}"))?;
         self.validate_reward_pool_flag()?;
-        if self.chain_id != network.chain_id().value() {
+        // A Garden starts from the devnet profile with a chain id of its own
+        // in the Garden range; no primary network accepts it.
+        let garden_on_devnet =
+            network == Network::Devnet && crate::garden::is_garden_chain_id(self.chain_id);
+        if self.chain_id != network.chain_id().value() && !garden_on_devnet {
             return Err(format!(
                 "Genesis chain ID {} does not match {} profile chain ID {}",
                 self.chain_id,

@@ -384,6 +384,11 @@ pub fn unbonding_epochs_for_chain_id(chain_id: u64) -> u64 {
 
 #[must_use]
 pub fn epoch_len_for_chain_id(chain_id: u64) -> u64 {
+    // A Garden runs the devnet profile under its own chain id
+    // ([`crate::garden`]); every other id keeps its rule.
+    if crate::garden::is_garden_chain_id(chain_id) {
+        return Network::Devnet.epoch_len();
+    }
     Network::from_chain_id(chain_id).map_or(EPOCH_LEN, |network| network.epoch_len())
 }
 
