@@ -889,3 +889,15 @@ async fn garden_two_phones_behind_nat_connect() {
     assert!(entry.contains("config.relay_service.unwrap_or(garden_discovery)"));
     crate::tests::party_relay::meet_through_a_relay().await;
 }
+
+#[test]
+fn garden_phone_key_comes_from_the_words() {
+    let words = "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual";
+    let a = crate::garden::identity::phone_keys(words).expect("keys");
+    let b = crate::garden::identity::phone_keys(&words.replace(' ', "  ")).expect("keys");
+    assert_eq!(a.sig_key.public_key_bytes(), b.sig_key.public_key_bytes());
+    assert_eq!(a.bls_key.as_ref().map(|k| k.public_key.clone()), b.bls_key.as_ref().map(|k| k.public_key.clone()));
+    let other = crate::garden::identity::phone_keys(&words.replace("actual", "adapt")).expect("keys");
+    assert_ne!(a.sig_key.public_key_bytes(), other.sig_key.public_key_bytes());
+    assert_eq!(crate::garden::identity::phone_address(words).expect("address"), a.sig_key.public_key_bytes());
+}
